@@ -5,6 +5,8 @@ export const PAVRA = {
   home: ".pavra-next",
   desktopId: "com.oldpan.pavranext.desktop",
   mobileId: "com.oldpan.pavranext",
+  androidReleases: "https://github.com/Oldpan/pavra/releases",
+  androidApk: "pavra-arm64.apk",
   scheme: "pavra-next",
   service: "com.oldpan.pavranext.server",
   port: 24873,
@@ -14,6 +16,15 @@ export const PAVRA = {
   systemServices: false,
   sshBootstrap: false,
 } as const;
+
+export function pavraAndroidRelease(version: string) {
+  const tag = `pavra-v${version}`;
+  return {
+    tag,
+    page: `${PAVRA.androidReleases}/tag/${tag}`,
+    url: `${PAVRA.androidReleases}/download/${tag}/${PAVRA.androidApk}`,
+  };
+}
 
 /** A terminal opened by another host inherits its live credentials, launcher and target URLs. */
 export function pavraEnvironment(

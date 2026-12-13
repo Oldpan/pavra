@@ -298,6 +298,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
+    versionCode: 2,
     ...(repoEnv.PAVRA_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.PAVRA_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),

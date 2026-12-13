@@ -10,6 +10,7 @@ import {
   type AppUpdateClient,
   type AppUpdateEnvironment,
 } from "./app-updates";
+import { findPavraApkUpdate } from "./pavra-apk";
 
 vi.mock("expo-updates", () => ({
   isEnabled: true,
@@ -75,6 +76,48 @@ function makeAvailableUpdateClient(overrides: Partial<AppUpdateClient> = {}): Ap
     ...overrides,
   });
 }
+
+describe("Pavra APK releases", () => {
+  const url = "https://github.com/Oldpan/pavra/releases/download/pavra-v2.6.0/pavra-arm64.apk";
+  const release = {
+    schema: 1,
+    packageName: "com.oldpan.pavranext",
+    version: "2.6.0",
+    versionCode: 3,
+    tag: "pavra-v2.6.0",
+    assets: { arm64: { name: "pavra-arm64.apk", size: 100, sha256: "a".repeat(64), url } },
+  };
+
+  it("offers the exact APK for a newer Android build and never offers a downgrade", async () => {
+    using request = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json(release));
+    expect(await findPavraApkUpdate("2.5.0", 2)).toEqual({ version: "2.6.0", url });
+    expect(request).toHaveBeenCalledWith(
+      "https://github.com/Oldpan/pavra/releases/latest/download/update.json",
+      expect.objectContaining({ credentials: "omit" }),
+    );
+    expect(await findPavraApkUpdate("2.6.0", 3)).toBeNull();
+    expect(await findPavraApkUpdate("2.5.0", 4)).toBeNull();
+    expect(await findPavraApkUpdate("2.7.0", 2)).toBeNull();
+  });
+
+  it("rejects other packages, mismatched tags and off-repository APK links", async () => {
+    using request = vi.spyOn(globalThis, "fetch");
+    for (const mismatch of [
+      { packageName: "com.oldpan.pavranext.dev" },
+      { tag: "pavra-v2.6.1" },
+      {
+        assets: { arm64: { ...release.assets.arm64, url: "https://example.org/pavra-arm64.apk" } },
+      },
+    ]) {
+      request.mockResolvedValueOnce(Response.json({ ...release, ...mismatch }));
+      await expect(findPavraApkUpdate("2.5.0", 2)).rejects.toThrow();
+    }
+    request.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await expect(findPavraApkUpdate("2.5.0", 2)).rejects.toThrow();
+  });
+});
 
 describe("runAppUpdateCheck", () => {
   it("disables official OTA update checks by default when PAVRA.updates is false", async () => {

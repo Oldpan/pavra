@@ -4,13 +4,18 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import * as Application from "expo-application";
 import Constants from "expo-constants";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
+import { AsyncResult } from "effect/reactivity";
 import { useRef, useState } from "react";
-import { Pressable, View } from "react-native";
+import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
+import { ListActionRow } from "../../components/ui/ListActionRow";
 import { useDeadlinePassed } from "../../lib/clock";
+import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { findPavraApkUpdate } from "../updates/pavra-apk";
 import {
   type AppUpdateCheckState,
   isAppUpdateCheckAvailable,
@@ -37,6 +42,60 @@ export function SettingsAboutRouteScreen() {
         <AppSettingsSection />
       </ScrollView>
     </SettingsScreen>
+  );
+}
+
+function PavraApkUpdates(props: { readonly version: string; readonly versionCode: number }) {
+  const gt = useGT();
+  const [state, setState] = useState<
+    "idle" | "checking" | "current" | "failed" | { readonly url: string; readonly version: string }
+  >("idle");
+  const inFlight = useRef(false);
+
+  async function check() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setState("checking");
+    const result = await settlePromise(() => findPavraApkUpdate(props.version, props.versionCode));
+    setState(AsyncResult.isSuccess(result) ? (result.value ?? "current") : "failed");
+    inFlight.current = false;
+  }
+
+  async function open(url: string) {
+    if (!(await tryOpenExternalUrl(url))) Dialog.alert(gt`Could not open link`, url);
+  }
+
+  return (
+    <>
+      <ListActionRow
+        icon="arrow.clockwise"
+        label={gt`Check for updates`}
+        description={
+          state === "failed"
+            ? gt`Could not check for updates.`
+            : state === "current"
+              ? gt`Up to date`
+              : gt`GitHub Releases`
+        }
+        loading={state === "checking"}
+        onPress={() => void check()}
+      />
+      {typeof state === "object" ? (
+        <SettingsRow
+          icon="arrow.down.circle"
+          label={gt`Download ${{ name: `Pavra ${state.version}` }}`}
+          value={gt`Open in browser`}
+          onPress={() => void open(state.url)}
+        />
+      ) : state === "failed" ? (
+        <SettingsRow
+          icon="safari"
+          label={gt`Open in browser`}
+          value={gt`GitHub Releases`}
+          onPress={() => void open(`${PAVRA.androidReleases}/latest`)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -149,6 +208,12 @@ function AppSettingsSection() {
       ) : (
         versionRow
       )}
+      {Platform.OS === "android" &&
+      variant === "production" &&
+      Application.applicationId === PAVRA.mobileId &&
+      Number(build) > 0 ? (
+        <PavraApkUpdates version={version} versionCode={Number(build)} />
+      ) : null}
     </SettingsSection>
   );
 }

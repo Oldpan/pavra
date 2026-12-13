@@ -15,6 +15,14 @@ The second command reopens the same profile. Quit with Command-Q. The launcher b
 
 **Keep installations separate.** Start with a fresh, marked Pavra profile. Never import another app's database, credentials, provider sessions or pairings. The standalone backend uses `PAVRA_HOME` or `~/.pavra-next`. Keep upstream installers, service management, SSH bootstrap, database seeding and automatic updates disabled. Leave occupied ports and existing services alone.
 
+## Install or update on Android
+
+Download [pavra-arm64.apk](https://github.com/Oldpan/pavra/releases/latest/download/pavra-arm64.apk) on a 64-bit ARM device running Android 7 or later. Use [GitHub Releases](https://github.com/Oldpan/pavra/releases/latest) to review the changes and checksum. Each release includes a versioned link, so you can check its APK against the matching `SHA256SUMS` even after a newer release appears.
+
+In the production Android app, tap **Settings → About → Check for updates**. Only a manual check fetches the [release manifest](https://github.com/Oldpan/pavra/releases/latest/download/update.json) from GitHub. If a newer version and build number are available, tap **Download**. Open the downloaded APK and confirm the update in Android. Keep the installed app and its data in place between signed releases.
+
+**Earlier debug builds have a different signing key.** Android cannot install the public APK over a debug build of `com.oldpan.pavranext`. Before removing a debug build, save local drafts and make sure you can pair again with each host. Uninstalling deletes its local data and device keys. Revoke the old device sessions on those hosts. The earlier Paseo-based app has its own package and can stay installed.
+
 ## Pair a device
 
 Pavra currently serves one person. You can connect without a cloud account. Pair each client separately with the coordinator and with any member whose supervisor, projects or files you want to open directly. A member can receive work from the coordinator even when the phone has no direct pairing with that member.
@@ -78,15 +86,17 @@ The relay uses one loopback listener and an outbound tunnel. The optional [cpola
 
 Use `apps/mobile` with a private Android SDK and a separate build home. The production package is `com.oldpan.pavranext`, scheme `pavra-next`. The development package adds `.dev` and uses `pavra-next-dev`. The Mac bundle is `com.oldpan.pavranext.desktop`. Keep Expo Observe and App Metrics out of this build. The native modules initialize before JavaScript can switch off reporting and the upstream EAS project belongs to a different app.
 
-For the ARM64 test build, install the repository dependencies first. Use JDK 17, SDK platform 37, Build Tools 37.0.0 and NDK 27.1.12297006. Set `JAVA_HOME` and `ANDROID_HOME` to those installations. Run these commands in a dedicated shell from a fresh checkout. Expo generates the ignored native Android project. Keep any local native edits backed up before regenerating it.
+Install the repository dependencies first. Use JDK 17 and the Android SDK packages `platforms;android-37.0`, `build-tools;37.0.0` and `ndk;27.1.12297006`. Set `JAVA_HOME` and `ANDROID_HOME` to those installations. Run these commands in a dedicated shell from a fresh checkout. Expo generates the ignored native Android project. Keep any local native edits backed up before regenerating it.
 
 ```sh
 export HOME="$(mktemp -d)"
 export GRADLE_USER_HOME="$HOME/gradle" ANDROID_USER_HOME="$HOME/.android"
 export JAVA_TOOL_OPTIONS="-Duser.home=$HOME" PATH="$JAVA_HOME/bin:$PATH"
 export APP_VARIANT=production EXPO_NO_DOTENV=1 EXPO_NO_TELEMETRY=1
+export CFLAGS="-ffile-prefix-map=$PWD=/build -ffile-prefix-map=$GRADLE_USER_HOME=/gradle"
+export CXXFLAGS="$CFLAGS"
 cd apps/mobile
-pnpm exec expo prebuild --platform android --no-install
+node node_modules/expo/bin/cli prebuild --platform android --no-install
 cd android
 ./gradlew --no-daemon --max-workers=2 --no-build-cache \
   -PreactNativeArchitectures=arm64-v8a \
@@ -95,7 +105,24 @@ cd android
   :app:createBundleReleaseJsAndAssets --rerun :app:assembleRelease
 ```
 
-The output is `app/build/outputs/apk/release/app-release.apk` relative to the Android project. The release variant uses a debug signature for local testing. Use a private release signing key before distributing a build. Keep the package name and signing identity consistent for in-place updates.
+The output is `app/build/outputs/apk/release/app-release.apk` relative to the Android project. The generated Gradle project uses a debug signature even for this release variant. Keep that intermediate file private.
+
+### Publish an Android release
+
+Increase the production version and Android `versionCode` in [app.config.ts](../../apps/mobile/app.config.ts) together before the next release. Update the expected version in [the config test](../../apps/mobile/app.config.test.ts). Build from the exact product commit you will tag. Keep a secure backup of the Pavra signing key and its password outside the repository. Losing this identity prevents in-place updates.
+
+From the repository root, put Android Build Tools 37 on `PATH`. Set `SIGNING` to the private signing directory and `OUT` to a fresh private staging directory. Supply the public summary in `NOTES`. The preparation command verifies the release certificate, package, architecture and alignment before generating the assets.
+
+```sh
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/build-tools/37.0.0:$PATH"
+apksigner sign --ks "$SIGNING/pavra-android.p12" --ks-key-alias pavra \
+  --ks-pass "file:$SIGNING/password" --v4-signing-enabled false \
+  --out "$OUT/signed.apk" apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+pnpm run pavra:release:apk --apk "$OUT/signed.apk" --output "$OUT/assets" --notes "$NOTES"
+(cd "$OUT/assets" && shasum -a 256 -c SHA256SUMS)
+```
+
+Test a fresh install and an update over the previous signed APK. Create a draft in `Oldpan/pavra` with the tag from `update.json` and the full commit SHA from `pavra/main`. The default branch is the upstream mirror. Attach exactly `pavra-arm64.apk`, `update.json` and `SHA256SUMS`. Verify the uploaded hashes, publish as **Latest**, then download all three from the public links and verify again. Keep the `pavra-v` tag prefix to avoid triggering upstream release workflows. Ship fixes under a new version so published links stay stable.
 
 ## Current limits
 
@@ -109,7 +136,7 @@ On 2026-12-13, a separate macOS Electron profile and an Android 16 ARM64 emulato
 
 A separate loopback relay verified the Mac sharing dialog. A fresh emulator scanned the QR code generated by the desktop app, registered as a new device and exchanged messages in the same assistant thread in both directions.
 
-The local artifacts under `.pavra-next/artifacts` and `.pavra-next/verification` are ignored by Git. The ARM64 APK carries a debug signature. These checks used neither a physical phone nor a commercial model login.
+The local artifacts under `.pavra-next/artifacts` and `.pavra-next/verification` are ignored by Git. The pairing checks used a debug-signed build, an emulator and a test provider. Public APKs use the separate release certificate.
 
 Start with a clean product branch. Check the upstream default branch and inspect changes before merging.
 

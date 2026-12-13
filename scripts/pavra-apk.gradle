@@ -1,0 +1,17 @@
+// The Android Gradle plugin overrides CXXFLAGS. Keep __FILE__ strings in the
+// release libraries independent of both the checkout and the Gradle cache.
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    project.pluginManager.withPlugin('com.android.application') {
+        def flags = project.android.defaultConfig.externalNativeBuild.cmake.cppFlags
+        def checkout = project.rootDir.parentFile.parentFile.parentFile
+        [checkout: checkout, gradle: project.gradle.gradleUserHomeDir].each { label, dir ->
+            // macOS tools can spell the same path as either /tmp or /private/tmp.
+            def paths = [dir.absolutePath, dir.canonicalPath] as Set
+            if (dir.canonicalPath.startsWith('/private/')) {
+                paths.add(dir.canonicalPath.substring('/private'.length()))
+            }
+            paths.each { path -> flags.add("-ffile-prefix-map=${path}=/${label}".toString()) }
+        }
+    }
+}

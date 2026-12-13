@@ -93,19 +93,18 @@ export HOME="$(mktemp -d)"
 export GRADLE_USER_HOME="$HOME/gradle" ANDROID_USER_HOME="$HOME/.android"
 export JAVA_TOOL_OPTIONS="-Duser.home=$HOME" PATH="$JAVA_HOME/bin:$PATH"
 export APP_VARIANT=production EXPO_NO_DOTENV=1 EXPO_NO_TELEMETRY=1
-export CFLAGS="-ffile-prefix-map=$PWD=/build -ffile-prefix-map=$GRADLE_USER_HOME=/gradle"
-export CXXFLAGS="$CFLAGS"
 cd apps/mobile
 node node_modules/expo/bin/cli prebuild --platform android --no-install
 cd android
 ./gradlew --no-daemon --max-workers=2 --no-build-cache \
+  --init-script ../../../scripts/pavra-apk.gradle \
   -PreactNativeArchitectures=arm64-v8a \
   -Pandroid.enableMinifyInReleaseBuilds=false \
   -Pandroid.enableShrinkResourcesInReleaseBuilds=false \
   :app:createBundleReleaseJsAndAssets --rerun :app:assembleRelease
 ```
 
-The output is `app/build/outputs/apk/release/app-release.apk` relative to the Android project. The generated Gradle project uses a debug signature even for this release variant. Keep that intermediate file private.
+The [Gradle init script](../../scripts/pavra-apk.gradle) keeps local checkout and cache paths out of the generated C++ libraries. The output is `app/build/outputs/apk/release/app-release.apk` relative to the Android project. The generated Gradle project uses a debug signature even for this release variant. Keep that intermediate file private.
 
 ### Publish an Android release
 

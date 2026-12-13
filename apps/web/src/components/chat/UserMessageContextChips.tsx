@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import { getFiletypeFromFileName } from "@pierre/diffs/utils/getFiletypeFromFileName";
 import { msg, T, useGT, useMessages } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";
@@ -240,7 +241,7 @@ function UserMessagePreviewAnnotationDetails(props: {
             if (preview) ctx.onImageExpand(preview);
           }}
         >
-          <img
+          <MediaImage
             src={props.image.previewUrl}
             alt={gt`Annotated preview crop`}
             className="max-h-64 w-full object-contain"

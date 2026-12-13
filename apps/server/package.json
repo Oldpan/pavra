@@ -1,7 +1,7 @@
 {
   "name": "t3",
-  "private": true,
   "version": "0.1.16",
+  "private": true,
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -83,6 +83,7 @@
     "tldts": "catalog:",
     "transcribe-cpp": "0.6.0",
     "undici": "catalog:",
+    "ws": "8.22.0",
     "yaml": "catalog:",
     "yauzl": "^3.4.0",
     "zod": "^4.6.5"
@@ -105,6 +106,7 @@
     "@t3tools/web": "workspace:*",
     "@types/node": "catalog:",
     "@types/proper-lockfile": "^4.1.4",
+    "@types/ws": "8.18.2",
     "@types/yauzl": "^3.4.0",
     "effect-acp": "workspace:*",
     "effect-codex-app-server": "workspace:*",

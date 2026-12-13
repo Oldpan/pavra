@@ -14173,5 +14173,33 @@
   "01e7c00ec3e2c1ae": "Memória vazia",
   "0b7e489f907bdf1a": "Carregar versão mais recente",
   "e871a2740cf53513": "Manter meu rascunho",
-  "c68e17105384190e": "Enviado pelo Pavra"
+  "c68e17105384190e": "Enviado pelo Pavra",
+  "d3acf50609bc5c48": "Relay criptografado do Pavra",
+  "b6f246a4b6091c37": "Use o relay criptografado do Pavra ou um endereço local. As credenciais do modelo ficam na máquina.",
+  "3a3ae2f4f40d974f": "Não foi possível carregar a memória",
+  "024f47045b95a2d7": "Não foi possível abrir o supervisor da máquina",
+  "544eb92f21eb8e7b": "Supervisor da máquina",
+  "f14108a30adb313d": "Supervisores das máquinas",
+  "673bd82dc1f6be42": [["machine"], " offline"],
+  "b476a742b0ed7afc": "Coordenador offline",
+  "7de5e681d2cb7dc4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " máquina"],
+        "other": [["count"], " máquinas"]
+      }
+    ]
+  ],
+  "8a048b7f834d12ff": "Reabra este supervisor de máquina para editar a memória.",
+  "6bb4b89cc052df4a": "Memória do supervisor",
+  "fc258432e945534d": [
+    "Salvo em ",
+    ["computer"],
+    ". O Pavra compartilha essas notas com o supervisor desta máquina na sua próxima mensagem."
+  ],
+  "8fe407a9ab6c24a1": "O que o supervisor desta máquina deve lembrar?",
+  "523859b379d8118b": "Ainda não há threads de projeto",
+  "3104cd40c6f2e901": "Selecione “Nova thread” para trabalhar em um projeto."
 }

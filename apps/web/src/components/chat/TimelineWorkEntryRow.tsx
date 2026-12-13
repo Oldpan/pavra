@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 import {
@@ -960,7 +961,7 @@ function QuestionAnswerHistory({
                     className="text-sm underline"
                   >
                     {attachment.type === "image" && url ? (
-                      <img
+                      <MediaImage
                         src={url}
                         alt={attachment.name}
                         className="h-20 max-w-32 rounded object-contain"

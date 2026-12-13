@@ -18,7 +18,11 @@ import {
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import type { ThreadSelectionState } from "@t3tools/client-runtime/state/thread-selection";
-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
+import {
+  isPavraAgentThread,
+  type EnvironmentId,
+  type SidebarProjectGroupingMode,
+} from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,
@@ -1027,6 +1031,12 @@ export function HomeScreen(props: HomeScreenProps) {
         title={gt`No threads in ${{ name: selectedEnvironmentLabel }}`}
         detail={gt`Choose another environment or create a new task.`}
         variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : assistant && props.threads.some((thread) => isPavraAgentThread(thread.id)) ? (
+      <EmptyState
+        title={gt`No project threads yet`}
+        detail={gt`Choose New thread to work on a project.`}
+        variant="plain"
       />
     ) : (
       <EmptyState

@@ -1,4 +1,5 @@
 import { useIsFocused } from "@react-navigation/native";
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { useAudioPlayerStatus } from "expo-audio";
@@ -11,6 +12,7 @@ import { PierreEntryIcon } from "../../components/PierreEntryIcon";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { useFullscreenVideoOpen, useMediaAudioSessionHold } from "../../lib/videoAudioSession";
+import { acquirePavraCachedFile, type PavraCachedFile } from "../../lib/pavraMedia";
 import { useRefreshAssetUrlSuccess } from "../../state/assets";
 import { ThreadMediaRetainContext, ThreadMediaVisibleContext } from "./ThreadMarkdownVideo";
 import {
@@ -87,12 +89,16 @@ function InlineAudio(
   const playRequested = useRef(false);
   const loadedRevision = useRef<string | undefined>(undefined);
   const audioToken = useRef<ReturnType<typeof acquireAudioSession> | null>(null);
+  const pavraLease = useRef<PavraCachedFile | null>(null);
+  const pavraLoadController = useRef<AbortController | null>(null);
   const [playbackRequested, setPlaybackRequested] = useState(false);
   const requestPlayback = (requested: boolean) => {
     playRequested.current = requested;
     setPlaybackRequested(requested);
     if (!requested) {
       requestGeneration.current += 1;
+      pavraLoadController.current?.abort();
+      pavraLoadController.current = null;
       setLoading(false);
       if (audioToken.current) {
         void releaseAudioSession(audioToken.current).catch(() => {});
@@ -131,6 +137,10 @@ function InlineAudio(
       active.current = false;
       playRequested.current = false;
       requestGeneration.current += 1;
+      pavraLoadController.current?.abort();
+      pavraLoadController.current = null;
+      pavraLease.current?.dispose();
+      pavraLease.current = null;
       if (audioToken.current) {
         void releaseAudioSession(audioToken.current).catch(() => {});
         audioToken.current = null;
@@ -168,6 +178,33 @@ function InlineAudio(
       isAudioSessionOwner(token);
     setLoading(true);
     setError(false);
+    const replaceWithPlayableUrl = async (url: string): Promise<boolean> => {
+      if (!isPavraVirtualUrl(url)) {
+        pavraLease.current?.dispose();
+        pavraLease.current = null;
+        player.replace({ uri: url });
+        return true;
+      }
+      pavraLoadController.current?.abort();
+      const controller = new AbortController();
+      pavraLoadController.current = controller;
+      const file = await acquirePavraCachedFile({
+        url,
+        signal: controller.signal,
+        ephemeral: true,
+        mimeType: props.source.mimeType,
+      });
+      if (pavraLoadController.current === controller) pavraLoadController.current = null;
+      if (!file) return false;
+      if (!isCurrentRequest() || AppState.currentState !== "active") {
+        file.dispose();
+        return false;
+      }
+      pavraLease.current?.dispose();
+      pavraLease.current = file;
+      player.replace({ uri: file.uri });
+      return true;
+    };
     void Promise.resolve()
       .then(async () => {
         if (!isCurrentRequest()) return;
@@ -181,7 +218,7 @@ function InlineAudio(
             return;
           }
           loadedRevision.current = resolved.fileRevision;
-          player.replace({ uri: resolved.url });
+          if (!(await replaceWithPlayableUrl(resolved.url))) return;
         } else if (status.didJustFinish || status.currentTime >= status.duration) {
           // A workspace recording can be overwritten at the same path; replay loads the new bytes.
           const resolved = props.revisioned ? await props.resolveUri() : null;
@@ -191,7 +228,7 @@ function InlineAudio(
             resolved.fileRevision !== loadedRevision.current
           ) {
             loadedRevision.current = resolved.fileRevision;
-            player.replace({ uri: resolved.url });
+            if (!(await replaceWithPlayableUrl(resolved.url))) return;
           } else {
             await player.seekTo(0);
           }

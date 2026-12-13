@@ -120,6 +120,7 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import { useAssetUrl } from "../../state/assets";
+import { usePavraMediaUri } from "../../lib/usePavraMediaUri";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { useOpenLinkedThread, useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 import { useThreadShell } from "../../state/entities";
@@ -1850,10 +1851,14 @@ function NativeAppToolActivityIcon(props: {
     _tag: "native-app-icon",
     app: props.app,
   });
-  return source ? (
+  const resolved = usePavraMediaUri(source, {
+    cacheKey: `t3-native-app-icon:${props.environmentId}:${props.app}`,
+  });
+  return resolved.uri ? (
     <ToolActivityImage
-      key={source}
-      source={source}
+      key={resolved.uri}
+      source={resolved.uri}
+      cachePolicy={resolved.isPavra ? "memory" : "memory-disk"}
       fallback={props.fallback}
       color={props.color}
       themeAppearance={props.themeAppearance}
@@ -1865,6 +1870,7 @@ function NativeAppToolActivityIcon(props: {
 
 function ToolActivityImage(props: {
   readonly source: string;
+  readonly cachePolicy?: "memory" | "memory-disk";
   readonly fallback: WorkContentIcon;
   readonly color: ColorValue;
   readonly themeAppearance: "light" | "dark";
@@ -1883,7 +1889,7 @@ function ToolActivityImage(props: {
         >
           <Image
             source={props.source}
-            cachePolicy="memory-disk"
+            cachePolicy={props.cachePolicy ?? "memory-disk"}
             contentFit="contain"
             style={[
               StyleSheet.absoluteFill,

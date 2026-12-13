@@ -82,6 +82,7 @@ export function AddEnvironmentDialog({
   routeTarget,
   error,
   savedEnvironments,
+  hideHostedRelay = false,
   onOpenChange,
   onErrorChange,
 }: {
@@ -91,6 +92,7 @@ export function AddEnvironmentDialog({
   readonly routeTarget: EnvironmentPresentation | null;
   readonly error: string | null;
   readonly savedEnvironments: ReadonlyArray<EnvironmentPresentation>;
+  readonly hideHostedRelay?: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onErrorChange: (error: string | null) => void;
 }) {
@@ -460,6 +462,7 @@ export function AddEnvironmentDialog({
     </div>
   );
   const relayRouteOffer =
+    !hideHostedRelay &&
     routeTarget !== null &&
     !routeTarget.relayManaged &&
     relayDiscoveryState.environments.has(routeTarget.environmentId)

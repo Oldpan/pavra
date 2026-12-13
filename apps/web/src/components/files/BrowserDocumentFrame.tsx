@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type KeybindingCommand,
@@ -39,6 +40,7 @@ import {
 } from "react";
 import { isElectron } from "~/env";
 import { FileSurfaceLoading } from "./fileSurfaceChrome";
+import { PavraDocument } from "./PavraDocument";
 import type { PdfViewState } from "./PdfViewer";
 
 import { useOpenLink } from "~/browser/useOpenLink";
@@ -169,6 +171,8 @@ export function BrowserDocumentFrame(props: {
   /** Toolbar actions for the in-app PDF viewer; Chromium's own viewer brings its own. */
   readonly pdfActions?: ReactNode;
 }) {
+  if (!props.pdf && isPavraVirtualUrl(props.src))
+    return <PavraDocument src={props.src} title={props.title} />;
   const key = props.documentKey ?? props.src;
   return props.pdf ? (
     <PdfDocument
@@ -306,7 +310,7 @@ function FileDocument(props: {
 }
 
 /** Keep the initial URL while mounted; re-signing must not reload the page. */
-export function HtmlRenderDocument(props: {
+interface HtmlRenderDocumentProps {
   readonly src: string;
   readonly title: string;
   readonly frameRef?: React.RefObject<HTMLIFrameElement | null>;
@@ -318,7 +322,15 @@ export function HtmlRenderDocument(props: {
   readonly containScroll?: boolean | undefined;
   /** Reports fullscreen changes so virtualized rows can stay mounted. */
   readonly onFullscreenChange?: ((fullscreen: boolean) => void) | undefined;
-}) {
+}
+export function HtmlRenderDocument(props: HtmlRenderDocumentProps) {
+  return isPavraVirtualUrl(props.src) ? (
+    <PavraDocument src={props.src} title={props.title} className={props.className} />
+  ) : (
+    <InteractiveHtmlRenderDocument {...props} />
+  );
+}
+function InteractiveHtmlRenderDocument(props: HtmlRenderDocumentProps) {
   const theme = useHtmlRenderTheme();
   const internalFrameRef = useRef<HTMLIFrameElement>(null);
   const frameRef = props.frameRef ?? internalFrameRef;

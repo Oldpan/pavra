@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { epubPreviewUrl } from "@t3tools/shared/filePreview";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
@@ -14,7 +15,7 @@ export function EpubFilePreview(props: { readonly uri: string | null; readonly n
   const url = props.uri ? epubPreviewUrl(props.uri, props.name) : null;
   const [failed, setFailed] = useState(false);
   if (!props.uri) return <FilePreviewLoading message={gt`Loading file...`} />;
-  if (!url || failed) {
+  if (!url || isPavraVirtualUrl(url) || failed) {
     return (
       <View className="flex-1 bg-sheet" style={{ paddingTop: header }}>
         <FilePreviewNotice title={gt`No preview for this file`}>

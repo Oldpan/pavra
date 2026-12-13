@@ -1,5 +1,4 @@
 {
-  "eb7a98801da6a8d7": "Ten katalog domowy T3 jest niedostępny",
   "a296e790f9a214aa": ["Przełączyć na ", ["requestedApp"], "?"],
   "0ce4afa127b42905": [
     "Przełączenie zamknie ",
@@ -24,7 +23,6 @@
   "72dea87608e4858d": ["Zaktualizuj do wersji ", ["version"]],
   "542df728e6d87def": "Sprawdź dostępne aktualizacje na stronie wydań.",
   "c53bda742e62e95f": "Otwórz stronę wydań",
-  "1b72f23fba113a64": "Ta wersja T3 Code nie obsługuje historii migracji bazy danych. Użyj wersji, która ostatnio zapisała dane w tej bazie, lub zainstaluj zgodną aktualizację.",
   "2a1bb6d6e945a5e9": "Skopiuj szczegóły",
   "36376190a4b2e0fa": "Zakończ",
   "8ac85f6f6b935f15": "Serwer nie zwrócił żadnych komunikatów.",
@@ -231,5 +229,6 @@
   "3a7f885966f72d33": "Nowa wersja Pavra jest gotowa do instalacji.",
   "7f9160a24d67cd9f": ["Pavra ", ["version"], " jest gotowy do instalacji."],
   "23be58b0d1933815": "Pavra uruchomi się ponownie, aby ją zainstalować. Wszystkie uruchomione zadania zostaną przerwane.",
-  "5bbc3b453a0abf9f": "Pavra wczyta ten interfejs przy uruchomieniu. W każdej chwili możesz wrócić do wbudowanego interfejsu w menu Widok."
+  "5bbc3b453a0abf9f": "Pavra wczyta ten interfejs przy uruchomieniu. W każdej chwili możesz wrócić do wbudowanego interfejsu w menu Widok.",
+  "91f7613cf00bb8b6": "Ta wersja Pavra nie może otworzyć tej bazy danych. Użyj wersji Pavra, która ostatnio zapisała w niej dane."
 }

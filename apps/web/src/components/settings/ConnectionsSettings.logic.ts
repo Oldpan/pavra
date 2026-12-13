@@ -4,8 +4,13 @@ import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { msg, plural, part as gtPart } from "gt-react";
 
 import { resolveDesktopPairingUrl, resolveHostedPairingUrl } from "./pairingUrls";
-import { getPairingTokenFromUrl, setPairingTokenOnUrl } from "@t3tools/shared/remote";
+import {
+  getPairingTokenFromUrl,
+  readPairingAppLink,
+  setPairingTokenOnUrl,
+} from "@t3tools/shared/remote";
 import { readHostedPairingRequest } from "../../hostedPairing";
+import { isPavraRelayEndpoint, PAVRA_RELAY_DEFAULT_PREFERENCE_KEY } from "../../pavra/pairingRelay";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { formatDateTimeTimestamp } from "../../timestampFormat";
 import {
@@ -245,12 +250,14 @@ export function parsePairingUrlFields(
   const trimmed = input.trim();
   if (!trimmed) return null;
 
+  const unwrapped = readPairingAppLink(trimmed) ?? trimmed;
   try {
     const urlLikeInput =
-      /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//u.test(trimmed) || trimmed.startsWith("//")
-        ? trimmed
-        : `https://${trimmed}`;
-    const url = new URL(urlLikeInput, window.location.origin);
+      /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//u.test(unwrapped) || unwrapped.startsWith("//")
+        ? unwrapped
+        : `https://${unwrapped}`;
+    const baseOrigin = typeof window !== "undefined" ? window.location.origin : undefined;
+    const url = baseOrigin ? new URL(urlLikeInput, baseOrigin) : new URL(urlLikeInput);
     const hostedPairingRequest = readHostedPairingRequest(url);
     if (hostedPairingRequest) {
       return {
@@ -260,7 +267,7 @@ export function parsePairingUrlFields(
     }
 
     const pairingCode = getPairingTokenFromUrl(url);
-    if (!pairingCode) return null;
+    if (!pairingCode || url.origin === "null") return null;
     return {
       host: url.origin,
       pairingCode,
@@ -416,6 +423,9 @@ export function isTailscaleHttpsEndpoint(endpoint: AdvertisedEndpoint): boolean 
 }
 
 export function endpointDefaultPreferenceKey(endpoint: AdvertisedEndpoint): string {
+  if (isPavraRelayEndpoint(endpoint)) {
+    return PAVRA_RELAY_DEFAULT_PREFERENCE_KEY;
+  }
   if (endpoint.id.startsWith("desktop-loopback:")) {
     return "desktop-core:loopback:http";
   }
@@ -443,8 +453,13 @@ export function endpointDefaultPreferenceKey(endpoint: AdvertisedEndpoint): stri
 export function resolveAdvertisedEndpointPairingUrl(
   endpoint: AdvertisedEndpoint,
   credential: string,
+  options?: { readonly allowHostedAppUrl?: boolean },
 ): string {
-  if (endpoint.compatibility.hostedHttpsApp === "compatible") {
+  if (
+    options?.allowHostedAppUrl !== false &&
+    !isPavraRelayEndpoint(endpoint) &&
+    endpoint.compatibility.hostedHttpsApp === "compatible"
+  ) {
     return (
       resolveHostedPairingUrl(endpoint.httpBaseUrl, credential) ??
       resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential)
@@ -479,6 +494,9 @@ export function endpointShareHint(
   url: string,
   resolve: MessageResolver = m,
 ): string {
+  if (isPavraRelayEndpoint(endpoint)) {
+    return resolve(msg("End-to-end encrypted for this machine"));
+  }
   if (isHostedAppPairingUrl(url)) {
     return resolve(msg("Opens the hosted app, no install needed"));
   }

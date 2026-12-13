@@ -5,7 +5,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   CommandId,
-  PAVRA_ASSISTANT_THREAD_PREFIX,
+  isPavraAgentThread,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   findProviderHandoffAtRewindBoundary,
   latestProviderTurnForAttempt,
@@ -2231,7 +2231,7 @@ export const layer: Layer.Layer<
           let nativeForkFailure: string | undefined;
           // Assistant notes only live in the native prompt. Fork the visible history without them.
           if (
-            !nativeForkTransfer.sourceThreadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
+            !isPavraAgentThread(nativeForkTransfer.sourceThreadId) &&
             (sourceRun.status === "completed" || sourceRun.status === "waiting") &&
             (!sourceBusy ||
               canForkBusySourceNatively(
@@ -2743,7 +2743,7 @@ export const layer: Layer.Layer<
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
       // Native continuation and provider wakes need their original adapter flags and no new prompt.
       const assistantTurn =
-        projection.thread.id.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
+        isPavraAgentThread(projection.thread.id) &&
         !slashCommand &&
         !goalCommand &&
         !isProviderCommand(providerMessage) &&

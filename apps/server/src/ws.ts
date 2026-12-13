@@ -2596,7 +2596,7 @@ export const layerWsRpc = (
           ...(clientRpcRequiredScopes(WS_METHODS.pavraAssistant, undefined).every((scope) =>
             currentSession.scopes.includes(scope),
           )
-            ? { pavraAssistant: true as const }
+            ? pavraAssistant.features()
             : {}),
           ...Option.match(scratchWorkspaceRoot, {
             onNone: () => ({}),

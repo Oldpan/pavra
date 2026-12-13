@@ -6,6 +6,7 @@ import {
 } from "@t3tools/shared/htmlRender";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
@@ -33,6 +34,28 @@ vi.mock(import("~/state/server"), async (original) => {
     { key: "mod+shift+]", command: "thread.next" },
   ]);
   return { ...actual, primaryServerKeybindingsAtom: Atom.make(keybindings) };
+});
+
+it("renders a remote report without navigating to a private grant or loading active content", async () => {
+  const origin = pavraRelayOrigin("wss://relay.example", new Uint8Array(32).fill(5));
+  const src = origin + "/api/assets/test.sig/report.html";
+  const report =
+    '<h2>Test results</h2><script>parent.postMessage("leak","*")</script><img src="other.png"><form action="/submit"></form>';
+  using fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(
+      new Response(report, { headers: { "Content-Type": "text/html; charset=utf-8" } }),
+    );
+  await using screen = await render(<HtmlRenderDocument src={src} title="Report" />);
+  const documentFrame = () => screen.container.querySelector("iframe");
+  await expect.poll(() => documentFrame()?.srcdoc).toContain("Test results");
+  expect(documentFrame()?.getAttribute("src")).toBeNull();
+  expect(documentFrame()?.getAttribute("sandbox")).toBe("");
+  expect(documentFrame()?.srcdoc).not.toMatch(/pavra\.invalid|other\.png|<script|<form/);
+  expect(fetch).toHaveBeenCalledWith(
+    src,
+    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  );
 });
 
 const sizeChanged = (height: number) => ({

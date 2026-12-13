@@ -1,5 +1,4 @@
 {
-  "eb7a98801da6a8d7": "Dieses T3-Home ist nicht verfügbar",
   "a296e790f9a214aa": ["Zu ", ["requestedApp"], " wechseln?"],
   "0ce4afa127b42905": [
     "Beim Wechsel wird ",
@@ -28,7 +27,6 @@
   "72dea87608e4858d": ["Auf ", ["version"], " aktualisieren"],
   "542df728e6d87def": "Auf der Releases-Seite findest du Updates.",
   "c53bda742e62e95f": "Releases öffnen",
-  "1b72f23fba113a64": "Diese Version von T3 Code unterstützt den Migrationsverlauf der Datenbank nicht. Verwende den Build, der zuletzt in die Datenbank geschrieben hat, oder installiere ein kompatibles Update.",
   "2a1bb6d6e945a5e9": "Details kopieren",
   "36376190a4b2e0fa": "Beenden",
   "8ac85f6f6b935f15": "Der Server hat keine Ausgabe geschrieben.",
@@ -233,5 +231,6 @@
   "3a7f885966f72d33": "Eine neue Version von Pavra ist bereit zur Installation.",
   "7f9160a24d67cd9f": ["Pavra ", ["version"], " ist bereit zur Installation."],
   "23be58b0d1933815": "Pavra startet zur Installation neu. Laufende Aufgaben werden unterbrochen.",
-  "5bbc3b453a0abf9f": "Pavra lädt dieses Frontend beim Start. Über „Ansicht“ kannst du jederzeit zurückwechseln."
+  "5bbc3b453a0abf9f": "Pavra lädt dieses Frontend beim Start. Über „Ansicht“ kannst du jederzeit zurückwechseln.",
+  "91f7613cf00bb8b6": "Diese Version von Pavra kann diese Datenbank nicht öffnen. Verwende die Pavra-Version, die zuletzt in die Datenbank geschrieben hat."
 }

@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./pavra/noise": "./src/pavra/noise/index.ts",
+    "./pavra/relay": "./src/pavra/relay.ts",
     "./pavraIdentity": "./src/pavraIdentity.ts",
     "./pavraProfile": "./src/pavraProfile.ts",
     "./read-aloud": "./src/readAloud.ts",
@@ -763,6 +765,7 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
+    "@noble/ciphers": "2.4.0",
     "@noble/curves": "catalog:",
     "@noble/hashes": "catalog:",
     "@t3tools/contracts": "workspace:*",

@@ -1,3 +1,4 @@
+import { usePavraMediaSource } from "~/assets/pavraMedia";
 import { useEffect, useRef, useState, type ComponentProps, type SyntheticEvent } from "react";
 import { isHeicImageFile } from "../../lib/imageCompression";
 
@@ -16,8 +17,10 @@ export function AttachmentImage({
   mimeType,
   allowLargeFile = false,
   onDecodeError,
-  ...props
+  ...attributes
 }: AttachmentImageProps) {
+  const src = usePavraMediaSource(attributes.src);
+  const props = { ...attributes, src };
   const fallback =
     isHeicImageFile({ name, type: mimeType ?? "" }) ||
     /\.tiff?$/i.test(name) ||

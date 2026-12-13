@@ -1,5 +1,6 @@
 import type { ServerConfig } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import * as Option from "effect/Option";
 import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -189,11 +190,23 @@ function isAgentSignInMcpUrl(mcpUrl: string): boolean {
   return url.protocol === "https:" || isLocalLoopbackHost(url.hostname);
 }
 
+function isPavraVirtualUrl(url: URL): boolean {
+  try {
+    return parsePavraRelayUrl(url) !== null;
+  } catch {
+    return true;
+  }
+}
+
 function mcpUrlFromBase(httpBaseUrl: string): string | null {
   let url: URL;
   try {
     url = new URL(httpBaseUrl);
   } catch {
+    return null;
+  }
+  // Synthetic *.pavra.invalid origins only work inside Pavra clients, never for external MCP clients.
+  if (isPavraVirtualUrl(url)) {
     return null;
   }
   url.pathname = "/mcp";

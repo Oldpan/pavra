@@ -184,7 +184,9 @@ import { Image as ExpoImage } from "expo-image";
 import { useResolveClassNames } from "uniwind";
 import { useReduceMotionEnabled } from "../../lib/appState";
 import { useFilePreviewGallery, FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
-import { assetImageSource } from "../../lib/assetImageSource";
+import { assetImageCacheKey, assetImageSource } from "../../lib/assetImageSource";
+import { invalidatePavraCachedFile } from "../../lib/pavraMedia";
+import { usePavraMediaUri } from "../../lib/usePavraMediaUri";
 import {
   filePreviewSourceIdentifier,
   remoteAttachmentImageSource,
@@ -686,6 +688,7 @@ function AssistantShareButton(props: {
 
 function MessageImage(props: {
   readonly source: ComponentPropsWithRef<typeof ExpoImage>["source"];
+  readonly cachePolicy?: "memory" | "memory-disk";
   readonly className: string;
   readonly maxWidth?: number;
   readonly height?: number;
@@ -730,7 +733,7 @@ function MessageImage(props: {
     >
       <ExpoImage
         source={props.source}
-        cachePolicy="memory-disk"
+        cachePolicy={props.cachePolicy ?? "memory-disk"}
         style={{ width: "100%", height: "100%" }}
         contentFit={contentFit}
         placeholder={props.handoff ? { uri: props.handoff.uri } : undefined}
@@ -763,28 +766,53 @@ function MessageAttachmentImage(props: {
   const { resource } = previewSource;
   const sourceIdentifier = filePreviewSourceIdentifier(previewSource);
   const uri = useAssetUrl(props.environmentId, resource);
+  const cacheKey = assetImageCacheKey(props.environmentId, resource);
+  const [retryKey, setRetryKey] = useState(0);
+  const resolved = usePavraMediaUri(uri, { cacheKey, mimeType: props.mimeType, retryKey });
   const refreshAssetUrl = useRefreshAssetUrl(props.environmentId, resource);
   const retriedImage = useRef(false);
   const { handoff } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- re-mints once when a Pavra image transfer fails so an expired signed URL recovers
+  useEffect(() => {
+    if (resolved.error === null || retriedImage.current) return;
+    retriedImage.current = true;
+    void refreshAssetUrl();
+  }, [resolved.error, refreshAssetUrl]);
   const source =
-    uri !== null
-      ? assetImageSource(props.environmentId, resource, uri)
+    resolved.uri !== null
+      ? resolved.isPavra
+        ? { uri: resolved.uri }
+        : assetImageSource(props.environmentId, resource, resolved.uri)
       : handoff !== undefined
         ? { uri: handoff.uri }
         : null;
 
   if (source === null) {
+    const placeholderStyle =
+      props.maxWidth !== undefined
+        ? { width: Math.min(props.maxWidth, MARKDOWN_IMAGE_MAX_WIDTH), aspectRatio: 1.3 }
+        : props.height !== undefined
+          ? { height: props.height }
+          : undefined;
+    if (resolved.error !== null) {
+      return (
+        <Pressable
+          accessibilityRole="imagebutton"
+          accessibilityLabel={gt`Open ${{ name: props.name }}`}
+          onPress={() => {
+            retriedImage.current = false;
+            setRetryKey((value) => value + 1);
+            void refreshAssetUrl();
+          }}
+          className={`${props.className} items-center justify-center`}
+          style={placeholderStyle}
+        >
+          <SymbolView name="photo" size={20} tintColorClassName="accent-foreground-muted" />
+        </Pressable>
+      );
+    }
     return (
-      <View
-        className={`${props.className} items-center justify-center`}
-        style={
-          props.maxWidth !== undefined
-            ? { width: Math.min(props.maxWidth, MARKDOWN_IMAGE_MAX_WIDTH), aspectRatio: 1.3 }
-            : props.height !== undefined
-              ? { height: props.height }
-              : undefined
-        }
-      >
+      <View className={`${props.className} items-center justify-center`} style={placeholderStyle}>
         <AppActivityIndicator />
       </View>
     );
@@ -795,6 +823,7 @@ function MessageAttachmentImage(props: {
       <MessageImage
         key={props.attachmentId}
         source={source}
+        cachePolicy={resolved.isPavra ? "memory" : "memory-disk"}
         className={props.className}
         maxWidth={props.maxWidth}
         height={props.height}
@@ -807,6 +836,9 @@ function MessageAttachmentImage(props: {
             props.onImageLoad?.({ uri: handoff.uri, aspectRatio: size.width / size.height });
         }}
         onError={() => {
+          if (resolved.isPavra && cacheKey !== undefined) {
+            invalidatePavraCachedFile(cacheKey);
+          }
           if (retriedImage.current) return;
           retriedImage.current = true;
           void refreshAssetUrl();
@@ -2679,7 +2711,11 @@ function renderFeedEntry(
                 <AgentMessageFoldHeader
                   environmentId={senderRef?.environmentId ?? props.environmentId}
                   senderThreadId={senderRef?.threadId}
-                  {...(message.linkedSender ? { senderTitle: message.linkedSender.title } : {})}
+                  {...(message.linkedSender
+                    ? { senderTitle: message.linkedSender.title }
+                    : presentation.agentLabel
+                      ? { senderTitle: presentation.agentLabel }
+                      : {})}
                   summary={composerFileLinksToPlainText(
                     replaceComposerContextReferences(presentation.text, (ref) => ref.label)
                       .split(/\r?\n/)

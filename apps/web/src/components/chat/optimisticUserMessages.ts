@@ -1,3 +1,4 @@
+import { pavraMediaSourceAtom } from "~/assets/pavraMedia";
 import type { MessageId, ThreadId } from "@t3tools/contracts";
 import { parseUrl } from "@t3tools/shared/url";
 import * as Effect from "effect/Effect";
@@ -157,17 +158,22 @@ const preloadImage = Effect.fn("optimisticUserMessages.preloadImage")(function* 
  */
 const handoffPreloadAtom = Atom.family((key: string) => {
   const [serverUrls, blobUrls] = JSON.parse(key) as [string[], string[]];
-  return Atom.make(
-    typeof Image === "undefined"
+  return Atom.make((get) => {
+    const sources = serverUrls.map((url) => {
+      const source = pavraMediaSourceAtom(url);
+      return source === null ? url : AsyncResult.getOrElse(get(source), () => null);
+    });
+    const ready = sources.filter((url) => url !== null);
+    return typeof Image === "undefined" || ready.length !== sources.length
       ? Effect.never
-      : Effect.forEach(serverUrls, preloadImage, { concurrency: "unbounded", discard: true }).pipe(
+      : Effect.forEach(ready, preloadImage, { concurrency: "unbounded", discard: true }).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               for (const blobUrl of blobUrls) URL.revokeObjectURL(blobUrl);
             }),
           ),
-        ),
-  );
+        );
+  });
 });
 
 /**

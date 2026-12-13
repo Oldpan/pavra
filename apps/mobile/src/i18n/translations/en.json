@@ -13972,5 +13972,33 @@
   "01e7c00ec3e2c1ae": "Empty memory",
   "0b7e489f907bdf1a": "Load latest",
   "e871a2740cf53513": "Keep my draft",
-  "c68e17105384190e": "Sent by Pavra"
+  "c68e17105384190e": "Sent by Pavra",
+  "d3acf50609bc5c48": "Pavra encrypted relay",
+  "b6f246a4b6091c37": "Use the Pavra encrypted relay or a local address. Model credentials stay on the machine.",
+  "3a3ae2f4f40d974f": "Could not load memory",
+  "024f47045b95a2d7": "Could not open machine supervisor",
+  "544eb92f21eb8e7b": "Machine supervisor",
+  "f14108a30adb313d": "Machine supervisors",
+  "673bd82dc1f6be42": [["machine"], " offline"],
+  "b476a742b0ed7afc": "Coordinator offline",
+  "7de5e681d2cb7dc4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " machine"],
+        "other": [["count"], " machines"]
+      }
+    ]
+  ],
+  "8a048b7f834d12ff": "Reopen this machine supervisor to edit memory.",
+  "6bb4b89cc052df4a": "Supervisor memory",
+  "fc258432e945534d": [
+    "Saved on ",
+    ["computer"],
+    ". Pavra shares these notes with this machine's supervisor on your next message."
+  ],
+  "8fe407a9ab6c24a1": "What should this machine supervisor remember?",
+  "523859b379d8118b": "No project threads yet",
+  "3104cd40c6f2e901": "Choose New thread to work on a project."
 }

@@ -1,3 +1,7 @@
+# Pavra
+
+Start with the [Pavra setup and pairing guide](./operations/pavra.md). See the [personal assistant design](./operations/pavra-assistant-design.md) for the planned memory controls. The upstream guides below use T3 Code identities, profiles and services.
+
 # T3 Code docs
 
 ## Using T3 Code

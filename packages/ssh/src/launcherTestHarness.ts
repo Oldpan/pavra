@@ -11,7 +11,10 @@ import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import { deploymentEnabled } from "./deployment.ts";
 import { launchOrReuseRemoteServer, type RemoteT3RunnerOptions } from "./tunnel.ts";
+
+export const launcherPolicy = Layer.succeed(deploymentEnabled, true);
 
 // Capture exactly the script sent over SSH, then run it with fake remote commands.
 export const captureLauncherFor = Effect.fn("test.captureLauncher")(function* (
@@ -49,6 +52,7 @@ export const captureLauncherFor = Effect.fn("test.captureLauncher")(function* (
   ).pipe(
     Effect.provide(
       Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),

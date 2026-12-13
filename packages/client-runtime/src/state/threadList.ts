@@ -1,4 +1,10 @@
-import { ProjectId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
+import {
+  ProjectId,
+  type EnvironmentId,
+  type ThreadId,
+  isPavraAgentThread,
+  isPavraAssistantProject,
+} from "@t3tools/contracts";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
 
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
@@ -177,6 +183,24 @@ export type PartitionableThread = Pick<
 > & {
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest">;
 };
+
+/** Preserve search results and decisions that need attention even when a role has its own row. */
+export function threadsAlongsidePavraShortcuts<T extends PartitionableThread>(
+  threads: readonly T[],
+  search: string,
+): readonly T[] {
+  if (search.trim()) return threads;
+  const visible = (t: T) =>
+    !isPavraAgentThread(t.id) ||
+    !isPavraAssistantProject(t.projectId) ||
+    t.pinnedAt != null ||
+    t.group != null ||
+    t.hasPendingApprovals ||
+    t.hasPendingUserInput ||
+    t.hasActionableProposedPlan ||
+    t.pendingSubagentRequest != null;
+  return threads.every(visible) ? threads : threads.filter(visible);
+}
 
 export interface PartitionThreadListInput<T extends PartitionableThread> {
   readonly threads: readonly T[];

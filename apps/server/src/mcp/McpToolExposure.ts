@@ -2,6 +2,8 @@ import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSessi
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
+import { PAVRA_TASK_TOOL_NAME } from "./pavraPolicy.ts";
+
 export const TOOL_SEARCH = "tool_search";
 export const TOOL_CALL = "tool_call";
 
@@ -10,6 +12,7 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "orchestrator_capabilities",
   "delegate_task",
   "task_status",
+  PAVRA_TASK_TOOL_NAME,
   TOOL_SEARCH,
 ]);
 

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import * as Effect from "effect/Effect";
 import { Atom, AsyncResult } from "effect/reactivity";
 import { Image } from "expo-image";
@@ -24,7 +25,9 @@ const videoThumbnailAtom = Atom.family((target: VideoThumbnailTarget) =>
         target.cacheKey,
         async (sourceSignal) =>
           typeof target.source === "string"
-            ? { uri: target.source, dispose: () => undefined }
+            ? isPavraVirtualUrl(target.source)
+              ? null
+              : { uri: target.source, dispose: () => undefined }
             : loadLocalAttachmentPreview(target.source, sourceSignal),
         signal,
       ),

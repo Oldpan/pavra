@@ -1,3 +1,4 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
@@ -31,6 +32,17 @@ describe("PDF navigation", () => {
       expect(pdfLinkUrl(href, "https://environment.test/a.pdf")).toBeNull();
     },
   );
+
+  it("never resolves PDF links to *.pavra.invalid URLs", () => {
+    const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(4));
+    expect(pdfLinkUrl("./other.pdf", `${pavraOrigin}/api/assets/tok/a.pdf`)).toBeNull();
+    expect(
+      pdfLinkUrl(`${pavraOrigin}/api/assets/tok/b.pdf`, "https://example.com/a.pdf"),
+    ).toBeNull();
+    expect(pdfLinkUrl("https://example.com/ref", `${pavraOrigin}/api/assets/tok/a.pdf`)).toBe(
+      "https://example.com/ref",
+    );
+  });
 
   it("recognizes signed PDF links with queries and page fragments", () => {
     expect(

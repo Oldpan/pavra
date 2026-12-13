@@ -20,6 +20,7 @@ import { filePreviewKind } from "@t3tools/shared/filePreview";
 import { imageMimeType } from "@t3tools/shared/image";
 import { isFileQuoteReviewComment } from "@t3tools/shared/reviewCommentFormat";
 import { videoMimeType } from "@t3tools/shared/video";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { msg } from "gt-i18n";
 
 /** The working row while T3 Code's own compaction runs. */
@@ -107,6 +108,49 @@ export function resolveUserMessageFileCards(message: {
   return remaining.trim() === "" ? files : null;
 }
 
+// The server sends instructions for the receiving agent on the first line,
+// followed by a JSON value. Only transform identified server deliveries.
+function pavraDelivery(id: string, text: string) {
+  const match = /^pavra-message-(notice|worker-result|result)-([a-f0-9]{64})$/.exec(id);
+  const boundary = text.indexOf("\n");
+  if (!match || boundary < 0) return;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text.slice(boundary + 1));
+  } catch {
+    return;
+  }
+  if (match[1] === "notice" && typeof payload === "string")
+    return { text: payload, agentLabel: PAVRA.name };
+  if (!payload || typeof payload !== "object") return;
+  if (
+    match[1] === "worker-result" &&
+    "state" in payload &&
+    typeof payload.state === "string" &&
+    "summary" in payload &&
+    typeof payload.summary === "string"
+  )
+    return { text: payload.summary || payload.state, agentLabel: PAVRA.name };
+  if (
+    match[1] === "result" &&
+    "taskId" in payload &&
+    payload.taskId === match[2] &&
+    "status" in payload &&
+    typeof payload.status === "string"
+  ) {
+    return {
+      text:
+        "result" in payload && typeof payload.result === "string" && payload.result
+          ? payload.result
+          : payload.status,
+      agentLabel:
+        "machineName" in payload && typeof payload.machineName === "string"
+          ? payload.machineName
+          : PAVRA.name,
+    };
+  }
+}
+
 export function resolveUserMessagePresentation(message: {
   readonly id?: string;
   readonly role: string;
@@ -121,6 +165,7 @@ export function resolveUserMessagePresentation(message: {
   readonly scheduledTaskId: ScheduledTaskId | undefined;
   /** Set when `attribution` is "guest". */
   readonly guestName?: string;
+  readonly agentLabel?: string;
 } {
   if (message.role !== "user") {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
@@ -141,6 +186,10 @@ export function resolveUserMessagePresentation(message: {
       attribution: "automation",
       scheduledTaskId: message.scheduledTaskId,
     };
+  }
+  if (message.createdBy === "agent" && message.creationSource === "server" && message.id) {
+    const delivery = pavraDelivery(message.id, message.text);
+    if (delivery) return { ...delivery, attribution: "agent", scheduledTaskId: undefined };
   }
   const legacyPrefix = LEGACY_AUTOMATION_PREFIX.exec(message.text);
   const legacyTaskId = legacyPrefix

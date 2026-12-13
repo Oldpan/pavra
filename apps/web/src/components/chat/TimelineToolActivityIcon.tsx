@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { type ToolActivityIcon } from "@t3tools/contracts";
 import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
@@ -200,7 +201,7 @@ function ToolActivityImageIcon(props: {
             props.muted && "dark:opacity-70",
           )}
         >
-          <img
+          <MediaImage
             src={displayedSrc}
             alt=""
             aria-hidden
@@ -212,7 +213,7 @@ function ToolActivityImageIcon(props: {
         </span>
       ) : null}
       {isLoading ? (
-        <img
+        <MediaImage
           src={props.src}
           alt=""
           aria-hidden

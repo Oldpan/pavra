@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
@@ -685,7 +686,7 @@ function QueuedMessage(props: {
                     }}
                   >
                     {thumbnail.previewUrl ? (
-                      <img
+                      <MediaImage
                         src={thumbnail.previewUrl}
                         alt={thumbnail.name}
                         className="size-full object-cover"

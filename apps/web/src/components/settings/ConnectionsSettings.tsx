@@ -158,6 +158,12 @@ import {
 } from "./SavedEnvironmentRows";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
+  composePairingAdvertisedEndpoints,
+  createPavraRelayAdvertisedEndpoint,
+  resolvePairingDefaultEndpoint,
+  shouldHideUpstreamHostedGuidance,
+} from "../../pavra/pairingRelay";
+import {
   type ConnectDeviceRevokeRequest,
   RevokeConnectDeviceDialog,
 } from "./RevokeConnectDeviceDialog";
@@ -359,9 +365,20 @@ function ConnectionsSettingsContent({
   const [createdPairingCredentials, setCreatedPairingCredentials] = useState<
     ReadonlyMap<string, string>
   >(() => new Map());
+  const [createdPairingEndpointIds, setCreatedPairingEndpointIds] = useState<
+    ReadonlyMap<string, string>
+  >(() => new Map());
   const [newestPairingLinkId, setNewestPairingLinkId] = useState<string | null>(null);
-  const handlePairingLinkCreated = (created: AuthPairingCredentialResult) => {
+  const handlePairingLinkCreated = (
+    created: AuthPairingCredentialResult,
+    preferredEndpointId?: string | null,
+  ) => {
     setCreatedPairingCredentials((current) => new Map(current).set(created.id, created.credential));
+    if (preferredEndpointId) {
+      setCreatedPairingEndpointIds((current) =>
+        new Map(current).set(created.id, preferredEndpointId),
+      );
+    }
     setNewestPairingLinkId(created.id);
   };
   const [revokingDesktopPairingLinkId, setRevokingDesktopPairingLinkId] = useState<string | null>(
@@ -852,6 +869,10 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
       void handleRevokeOtherDesktopClients();
     }
   };
+  const accessServerConfig = accessEnvironment?.serverConfig ?? null;
+  const hideAccessUpstreamHostedGuidance = shouldHideUpstreamHostedGuidance(accessServerConfig);
+  const hidePrimaryUpstreamHostedGuidance = shouldHideUpstreamHostedGuidance(primaryServerConfig);
+  const pavraRelayEndpoint = createPavraRelayAdvertisedEndpoint(accessServerConfig, m);
   const tailscaleHttpsEndpoint = desktopAdvertisedEndpoints.find(isTailscaleHttpsEndpoint) ?? null;
   const visibleDesktopNetworkAdvertisedEndpoints = isLocalBackendNetworkAccessible
     ? desktopAdvertisedEndpoints.filter((endpoint) => !isTailscaleHttpsEndpoint(endpoint))
@@ -859,18 +880,23 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
   const visibleDesktopAdvertisedEndpoints = tailscaleHttpsEndpoint
     ? [...visibleDesktopNetworkAdvertisedEndpoints, tailscaleHttpsEndpoint]
     : visibleDesktopNetworkAdvertisedEndpoints;
+  const pairingAdvertisedEndpoints = composePairingAdvertisedEndpoints({
+    pavraRelayEndpoint,
+    desktopEndpoints: visibleDesktopAdvertisedEndpoints,
+  });
   const defaultDesktopNetworkAdvertisedEndpoint = selectPairingEndpoint(
     visibleDesktopNetworkAdvertisedEndpoints,
     defaultAdvertisedEndpointKey,
   );
-  const defaultDesktopAdvertisedEndpoint =
-    defaultDesktopNetworkAdvertisedEndpoint ??
-    selectPairingEndpoint(
-      tailscaleHttpsEndpoint ? [tailscaleHttpsEndpoint] : [],
-      defaultAdvertisedEndpointKey,
-    );
-  const defaultDesktopAdvertisedEndpointKey = defaultDesktopAdvertisedEndpoint
-    ? endpointDefaultPreferenceKey(defaultDesktopAdvertisedEndpoint)
+  const defaultPairingAdvertisedEndpoint = resolvePairingDefaultEndpoint({
+    pavraRelayEndpoint,
+    desktopNetworkEndpoints: visibleDesktopNetworkAdvertisedEndpoints,
+    tailscaleHttpsEndpoint,
+    preferredEndpointKey: defaultAdvertisedEndpointKey,
+    selectEndpoint: selectPairingEndpoint,
+  });
+  const defaultPairingAdvertisedEndpointKey = defaultPairingAdvertisedEndpoint
+    ? endpointDefaultPreferenceKey(defaultPairingAdvertisedEndpoint)
     : null;
   const handleSetDefaultAdvertisedEndpoint = (endpoint: AdvertisedEndpoint) => {
     setDefaultAdvertisedEndpointKey(endpointDefaultPreferenceKey(endpoint));
@@ -894,7 +920,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
             <AdvertisedEndpointListRow
               key={endpoint.id}
               endpoint={endpoint}
-              isDefault={endpointKey === defaultDesktopAdvertisedEndpointKey}
+              isDefault={endpointKey === defaultPairingAdvertisedEndpointKey}
               onSetDefault={handleSetDefaultAdvertisedEndpoint}
               onSetupTailscaleServe={handleStartTailscaleServeSetup}
               onDisableTailscaleServe={handleStartTailscaleServeDisable}
@@ -1189,8 +1215,11 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     <PairingClientsList
       servedByEnvironment={isPrimaryAccess}
       endpointUrl={desktopServerExposureState?.endpointUrl}
-      endpoints={visibleDesktopAdvertisedEndpoints}
-      defaultEndpointKey={defaultDesktopAdvertisedEndpointKey}
+      endpoints={pairingAdvertisedEndpoints}
+      defaultEndpointKey={defaultPairingAdvertisedEndpointKey}
+      preferredEndpointIds={createdPairingEndpointIds}
+      allowHostedAppPairing={!hideAccessUpstreamHostedGuidance}
+      hasPavraRelay={pavraRelayEndpoint !== null}
       isLoading={isLoadingDesktopAccessManagement}
       pairingLinks={pairingLinks}
       createdPairingCredentials={createdPairingCredentials}
@@ -1285,7 +1314,6 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     />
   );
 
-  const accessServerConfig = accessEnvironment?.serverConfig ?? null;
   const renameDialog = renameEnvironment ? (
     <RenameEnvironmentDialog
       open
@@ -1423,6 +1451,50 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                 }
               />
             ) : null}
+            {pavraRelayEndpoint && (canReadAccess || canWriteAccess || canManageLocalBackend) ? (
+              <SettingsRow
+                title={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{pavraRelayEndpoint.label}</span>
+                    <span className="inline-flex h-5 items-center rounded-md border border-primary/30 bg-primary/10 px-1.5 text-3xs font-medium text-primary">
+                      {gt({ context: "recommended pairing endpoint badge" })`Recommended`}
+                    </span>
+                  </span>
+                }
+                description={
+                  <T>
+                    Dedicated end-to-end encrypted address for pairing this machine. Other addresses
+                    below remain optional.
+                  </T>
+                }
+                status={
+                  <SharedTooltipTrigger
+                    render={
+                      <code className="block max-w-full truncate font-mono text-2xs text-muted-foreground">
+                        {pavraRelayEndpoint.httpBaseUrl}
+                      </code>
+                    }
+                    label={pavraRelayEndpoint.httpBaseUrl}
+                  />
+                }
+                control={
+                  endpointDefaultPreferenceKey(pavraRelayEndpoint) ===
+                  defaultPairingAdvertisedEndpointKey ? (
+                    <span className="inline-flex h-6 items-center rounded-md border border-primary/30 bg-primary/10 px-1.5 text-3xs text-primary">
+                      {gt({ context: "default endpoint badge" })`Default`}
+                    </span>
+                  ) : (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => handleSetDefaultAdvertisedEndpoint(pavraRelayEndpoint)}
+                    >
+                      <T>Set as default</T>
+                    </Button>
+                  )
+                }
+              />
+            ) : null}
             {canManageLocalBackend && desktopBridge ? (
               <>
                 {renderNetworkAccessRow()}
@@ -1433,7 +1505,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
             ) : canManageLocalBackend ? (
               renderDisabledNetworkAccessRow()
             ) : null}
-            {canReadRelay || canManageRelay ? (
+            {!hideAccessUpstreamHostedGuidance && (canReadRelay || canManageRelay) ? (
               <CloudLinkRow
                 environmentId={accessEnvironmentId}
                 canReadRelay={canReadRelay}
@@ -1449,7 +1521,10 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
               />
             ) : null}
             {isPrimaryAccess && accessEnvironment ? (
-              <LocalEnvironmentMcpUrlRow entry={accessEnvironment.entry} />
+              <LocalEnvironmentMcpUrlRow
+                entry={accessEnvironment.entry}
+                hideHostedRelay={hideAccessUpstreamHostedGuidance}
+              />
             ) : null}
             {accessServerConfig?.environment.capabilities.previewTunnelSetting ? (
               <SettingsRow
@@ -1504,6 +1579,9 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                   <AuthorizedClientsHeaderAction
                     environmentId={accessEnvironmentId}
                     delegatableScopes={currentSessionScopes ?? []}
+                    pairingEndpoints={pairingAdvertisedEndpoints}
+                    defaultEndpointKey={defaultPairingAdvertisedEndpointKey}
+                    hasPavraRelay={pavraRelayEndpoint !== null}
                     onPairingLinkCreated={handlePairingLinkCreated}
                     clientSessions={
                       canReadAccess &&
@@ -1569,7 +1647,9 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                 <AlertDialogDescription>
                   {pendingDesktopServerExposureMode === "network-accessible"
                     ? gt`Let your other devices connect to T3 Code over the network. Pair devices to give them access. T3 Code will restart.`
-                    : gt`Devices connected over your local network will disconnect. Existing tunnels, such as T3 Connect or Tailscale HTTPS, keep working. T3 Code will restart.`}
+                    : pavraRelayEndpoint !== null
+                      ? gt`Devices connected over your local network will disconnect. Pavra encrypted relay and Tailscale HTTPS keep working. Pavra will restart.`
+                      : gt`Devices connected over your local network will disconnect. Existing tunnels, such as T3 Connect or Tailscale HTTPS, keep working. T3 Code will restart.`}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -1888,6 +1968,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
               routeTarget={routeTarget}
               error={savedBackendError}
               savedEnvironments={savedEnvironments}
+              hideHostedRelay={hidePrimaryUpstreamHostedGuidance}
               onOpenChange={handleAddBackendDialogOpenChange}
               onErrorChange={setSavedBackendError}
             />
@@ -1914,13 +1995,15 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                 />
               ) : null
             }
-            renderConnectMachine={(environmentId) => (
-              <CloudRemoteEnvironmentRows
-                only={environmentId}
-                primaryEnvironmentId={primaryEnvironmentId}
-                savedEnvironments={savedEnvironments}
-              />
-            )}
+            renderConnectMachine={(environmentId) =>
+              hidePrimaryUpstreamHostedGuidance ? null : (
+                <CloudRemoteEnvironmentRows
+                  only={environmentId}
+                  primaryEnvironmentId={primaryEnvironmentId}
+                  savedEnvironments={savedEnvironments}
+                />
+              )
+            }
           />
         ) : (
           <>
@@ -1955,6 +2038,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
             <CloudRemoteEnvironmentRows
               primaryEnvironmentId={primaryEnvironmentId}
               savedEnvironments={savedEnvironments}
+              hideHostedRelay={hidePrimaryUpstreamHostedGuidance}
             />
           </>
         )}

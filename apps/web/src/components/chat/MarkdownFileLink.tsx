@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import { useNativeFileDrag } from "../../useNativeFileDrag";
 import { useFileMetadata } from "../../hooks/useFileMetadata";
 import { useAssetUrlState } from "../../assets/assetUrls";
@@ -507,7 +508,7 @@ function AppBundleIcon(props: { environmentId: EnvironmentId | null; path: strin
     >
       <FolderIcon className={cn("size-full text-icon-muted", loaded && "invisible")} />
       {url !== null && (
-        <img
+        <MediaImage
           src={url}
           alt=""
           className={cn("absolute inset-0 size-full object-contain", !loaded && "invisible")}

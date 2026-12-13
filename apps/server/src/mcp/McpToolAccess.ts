@@ -34,6 +34,13 @@ import {
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import {
+  isPavraAgentScope,
+  isPavraBlockedOrchestrationTool,
+  pavraCrossMachineDenied,
+  pavraOrchestrationDenied,
+  pavraOtherThreadWriteDenied,
+} from "./pavraPolicy.ts";
+import {
   assertBroadestAccess,
   assertFullAccess,
   assertLiveCaller,
@@ -238,8 +245,11 @@ export const writesThreads = <P, A, E, R>(
     (params: P) =>
       Effect.gen(function* () {
         const caller = yield* writingCaller;
+        const callerThreadId = caller.scope.thread?.threadId;
+        const pavraCaller = isPavraAgentScope(caller.scope);
         for (const threadId of threads(params)) {
-          if (threadId === undefined || threadId === caller.scope.thread?.threadId) continue;
+          if (threadId === undefined || threadId === callerThreadId) continue;
+          if (pavraCaller) return yield* pavraOtherThreadWriteDenied();
           const target = yield* caller.threads
             .getThreadShell(threadId)
             .pipe(Effect.mapError(unavailable));
@@ -446,6 +456,7 @@ const linksUnavailable = new OrchestratorMcpFailure({
 const THREAD_ONLY = new Set<unknown>([
   McpInvocationContext.hiddenFromOutsideClients,
   McpInvocationContext.hiddenWithoutBackgroundWait,
+  McpInvocationContext.pavraAgentThreadsOnly,
 ]);
 
 /**
@@ -489,6 +500,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);
+        if (isPavraAgentScope(scope)) return yield* pavraCrossMachineDenied(name);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
@@ -501,9 +513,20 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
   }
   // The MCP result of a declared failure is its message, so its code is noted here for analytics.
   for (const [name, handle] of Object.entries(handlers)) {
+    const run = handle as (
+      params: unknown,
+    ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
+    const blockedForPavra = isPavraBlockedOrchestrationTool(name);
     handlers[name] = (params: unknown) =>
-      (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
-        params,
+      (blockedForPavra
+        ? Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+            Effect.flatMap((scope) =>
+              Option.isSome(scope) && isPavraAgentScope(scope.value)
+                ? Effect.fail(pavraOrchestrationDenied(name) as Tool.Failure<Tools[keyof Tools]>)
+                : run(params),
+            ),
+          )
+        : run(params)
       ).pipe(
         Effect.tapError(
           Effect.fnUntraced(function* (error) {

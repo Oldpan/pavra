@@ -40,6 +40,7 @@ import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { uuidv4 } from "../../lib/uuid";
 import { webViewDecelerationRate } from "../../lib/webViewDecelerationRate";
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { useAssetUrlState } from "../../state/assets";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { resolveThreadLink, useThreadShell } from "../../state/entities";
@@ -524,8 +525,9 @@ export function ThreadMcpApp(props: {
     };
   });
 
+  const pavraBlocked = appDocument !== null && isPavraVirtualUrl(appDocument.uri);
   const source =
-    appDocument === null
+    appDocument === null || pavraBlocked
       ? null
       : {
           html: mcpAppRelayDocument(
@@ -654,7 +656,7 @@ export function ThreadMcpApp(props: {
             userActive.current = false;
           }}
         />
-      ) : asset._tag === "Failure" || crashed ? (
+      ) : asset._tag === "Failure" || crashed || pavraBlocked ? (
         <View className="flex-1 items-center justify-center">
           <Text className="text-sm text-foreground-muted">
             <T>

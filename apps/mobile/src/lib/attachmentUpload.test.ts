@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "@effect/vitest";
 import { beforeEach, vi } from "vite-plus/test";
@@ -15,9 +16,11 @@ const mocks = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
   readAtom: vi.fn(),
   upload: vi.fn(),
+  pavraFetch: vi.fn(),
   writeFile: vi.fn(),
   deleteFile: vi.fn(),
   readBase64: vi.fn(),
+  readBytes: vi.fn(),
   // Verification and minting run as Effects; tests steer them with the settled results above.
   settledEffect: (
     Effect: typeof import("effect/Effect"),
@@ -85,6 +88,10 @@ vi.mock("./uuid", () => ({
   uuidv4: () => "uuid",
 }));
 
+vi.mock("./pavraMedia", () => ({
+  pavraFetch: (...args: ReadonlyArray<unknown>) => mocks.pavraFetch(...args),
+}));
+
 vi.mock("expo-file-system", () => ({
   File: class {
     readonly uri: string;
@@ -102,6 +109,10 @@ vi.mock("expo-file-system", () => ({
 
     async base64() {
       return mocks.readBase64(this.uri);
+    }
+
+    async bytes() {
+      return mocks.readBytes(this.uri);
     }
 
     upload(url: string, options: unknown) {
@@ -196,10 +207,14 @@ describe("prepareTurnAttachments", () => {
     mocks.runAtomCommand.mockReset();
     mocks.readAtom.mockReset();
     mocks.upload.mockReset();
+    mocks.pavraFetch.mockReset();
     mocks.writeFile.mockReset();
     mocks.deleteFile.mockReset();
     mocks.readBase64.mockReset();
     mocks.readBase64.mockResolvedValue("YWJj");
+    mocks.readBytes.mockReset();
+    mocks.readBytes.mockResolvedValue(new Uint8Array([1, 2, 3]));
+    mocks.pavraFetch.mockResolvedValue(new Response(null, { status: 204 }));
     mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: "https://environment.example/" }));
     mocks.runAtomCommand.mockImplementation(async (_registry: unknown, command: unknown) =>
       command === mocks.createUploadUrl
@@ -532,6 +547,80 @@ describe("prepareTurnAttachments", () => {
         expect.anything(),
         expect.anything(),
       );
+    }),
+  );
+
+  it.effect(
+    "uploads file-backed attachments over Pavra fetch read-only without touching native upload or mutating the original file",
+    () =>
+      Effect.gen(function* () {
+        const pavraOrigin = pavraRelayOrigin(
+          "wss://relay.example.test",
+          new Uint8Array(32).fill(7),
+        );
+        mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: pavraOrigin }));
+        const payload = new Uint8Array([9, 8, 7, 6]);
+        mocks.readBytes.mockResolvedValue(payload);
+        const progress: Array<number> = [];
+
+        const prepared = yield* prepare({
+          environmentId,
+          attachments: [file],
+          onUploadProgress: (_, value) => progress.push(value),
+        });
+
+        expect(prepared.status).toBe("ready");
+        expect(mocks.upload).not.toHaveBeenCalled();
+        expect(mocks.writeFile).not.toHaveBeenCalled();
+        expect(mocks.deleteFile).not.toHaveBeenCalled();
+        expect(mocks.readBytes).toHaveBeenCalledExactlyOnceWith(file.fileUri);
+        expect(mocks.pavraFetch).toHaveBeenCalledWith(
+          `${pavraOrigin}/api/attachments/upload/signed`,
+          expect.objectContaining({
+            method: "POST",
+            headers: { "Content-Type": "application/pdf" },
+            body: payload,
+          }),
+        );
+        expect(progress).toEqual([1]);
+      }),
+  );
+
+  it.effect("uploads inline image data over Pavra fetch without staging a cache file", () =>
+    Effect.gen(function* () {
+      const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(5));
+      mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: pavraOrigin }));
+
+      const prepared = yield* prepare({
+        environmentId,
+        attachments: [image],
+        supportsImageUploads: true,
+      });
+
+      expect(prepared.status).toBe("ready");
+      expect(mocks.upload).not.toHaveBeenCalled();
+      expect(mocks.writeFile).not.toHaveBeenCalled();
+      expect(mocks.deleteFile).not.toHaveBeenCalled();
+      expect(mocks.pavraFetch).toHaveBeenCalledWith(
+        `${pavraOrigin}/api/attachments/upload/signed`,
+        expect.objectContaining({
+          method: "POST",
+          headers: { "Content-Type": "image/png" },
+          body: new Uint8Array([97, 98, 99]),
+        }),
+      );
+    }),
+  );
+
+  it.effect("rejects malformed *.pavra.invalid upload URLs without calling native upload", () =>
+    Effect.gen(function* () {
+      mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: "http://bad.pavra.invalid" }));
+
+      const error = yield* Effect.flip(prepare({ environmentId, attachments: [file] }));
+      expect(error.message).toMatch(/pavra|relay/i);
+      expect(mocks.upload).not.toHaveBeenCalled();
+      expect(mocks.pavraFetch).not.toHaveBeenCalled();
+      expect(removeCallsFor(MINTED_ID)).toBe(1);
     }),
   );
 });

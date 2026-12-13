@@ -77,6 +77,7 @@ import {
   isHostedAppPairingUrl,
   endpointShareHint,
 } from "./ConnectionsSettings.logic";
+import { isPavraRelayEndpoint } from "../../pavra/pairingRelay";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 function AccessScopeSummary({
@@ -148,6 +149,9 @@ type PairingLinkListRowProps = {
   endpointUrl: string | null | undefined;
   endpoints: ReadonlyArray<AdvertisedEndpoint>;
   defaultEndpointKey: string | null;
+  initialEndpointId?: string | null;
+  allowHostedAppPairing?: boolean;
+  hasPavraRelay?: boolean;
   revokingPairingLinkId: string | null;
   onRevoke: (id: string) => void;
   canRevoke: boolean;
@@ -161,6 +165,9 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   endpointUrl,
   endpoints,
   defaultEndpointKey,
+  initialEndpointId = null,
+  allowHostedAppPairing = true,
+  hasPavraRelay = false,
   revokingPairingLinkId,
   onRevoke,
   canRevoke,
@@ -169,68 +176,16 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   const m = useMessages();
   const nowMs = useNowSecond();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
-  const expiresAtMs = new Date(pairingLink.expiresAt).getTime();
   const [isRevealDialogOpen, setIsRevealDialogOpen] = useState(false);
   const [isQrPanelOpen, setIsQrPanelOpen] = useState(defaultShareOpen);
   const [qrEndpointId, setQrEndpointId] = useState<string | null>(null);
-  const qrPanelId = useId();
-
-  const currentOriginPairingUrl = credential ? resolveCurrentOriginPairingUrl(credential) : null;
-  const hostedPairingUrl =
-    credential && endpointUrl != null && endpointUrl !== ""
-      ? resolveHostedPairingUrl(endpointUrl, credential)
-      : null;
-  const endpointPairingUrl = (() => {
-    const endpoint = selectPairingEndpoint(endpoints, defaultEndpointKey);
-    return endpoint && credential
-      ? resolveAdvertisedEndpointPairingUrl(endpoint, credential)
-      : null;
-  })();
-  const endpointCopyOptions = (() => {
-    const options: Array<{
-      readonly id: string;
-      readonly preferenceKey: string;
-      readonly label: string;
-      readonly url: string;
-      readonly detail: string;
-      readonly qrShareable: boolean;
-    }> = [];
-    if (!credential) return options;
-    for (const endpoint of endpoints) {
-      if (endpoint.status === "unavailable") {
-        continue;
-      }
-      const url = resolveAdvertisedEndpointPairingUrl(endpoint, credential);
-      options.push({
-        id: endpoint.id,
-        preferenceKey: endpointDefaultPreferenceKey(endpoint),
-        label: endpoint.label,
-        url,
-        detail: endpointShareHint(endpoint, url, m),
-        qrShareable: isQrShareableEndpoint(endpoint),
-      });
-    }
-    return options;
-  })();
-  const shareablePairingUrl =
-    endpointPairingUrl ??
-    (credential && endpointUrl != null && endpointUrl !== ""
-      ? (hostedPairingUrl ?? resolveDesktopPairingUrl(endpointUrl, credential))
-      : servedByEnvironment
-        ? currentOriginPairingUrl
-        : null);
   const [failedCopyValue, setFailedCopyValue] = useState<string | null>(null);
-  const revealValue = failedCopyValue ?? shareablePairingUrl ?? credential ?? "";
-  const isRevealValueUrl = revealValue !== credential;
-  const isRevealValueHostedAppPairingUrl = isRevealValueUrl && isHostedAppPairingUrl(revealValue);
-  const isRevealValueQrShareable =
-    endpointCopyOptions.find((option) => option.url === revealValue)?.qrShareable ?? true;
+  const [copiedValue, setCopiedValue] = useState<string | null>(null);
+  const qrPanelId = useId();
   const canCopyToClipboard =
     typeof window !== "undefined" &&
     window.isSecureContext &&
     navigator.clipboard?.writeText != null;
-
-  const [copiedValue, setCopiedValue] = useState<string | null>(null);
   const { copyToClipboard, isCopied } = useCopyToClipboard<{
     value: string;
     kind: "code" | "hosted-link" | "link";
@@ -257,12 +212,76 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
     },
   });
 
+  const expiresAtMs = new Date(pairingLink.expiresAt).getTime();
+  const currentOriginPairingUrl = credential ? resolveCurrentOriginPairingUrl(credential) : null;
+  const hostedPairingUrl =
+    allowHostedAppPairing && credential && endpointUrl != null && endpointUrl !== ""
+      ? resolveHostedPairingUrl(endpointUrl, credential)
+      : null;
+  const endpointPairingUrl = (() => {
+    const endpoint = selectPairingEndpoint(endpoints, defaultEndpointKey);
+    return endpoint && credential
+      ? resolveAdvertisedEndpointPairingUrl(endpoint, credential, {
+          allowHostedAppUrl: allowHostedAppPairing,
+        })
+      : null;
+  })();
+  const endpointCopyOptions = (() => {
+    const options: Array<{
+      readonly id: string;
+      readonly preferenceKey: string;
+      readonly label: string;
+      readonly url: string;
+      readonly detail: string;
+      readonly qrShareable: boolean;
+      readonly recommended: boolean;
+    }> = [];
+    if (!credential) return options;
+    for (const endpoint of endpoints) {
+      if (endpoint.status === "unavailable") {
+        continue;
+      }
+      const url = resolveAdvertisedEndpointPairingUrl(endpoint, credential, {
+        allowHostedAppUrl: allowHostedAppPairing,
+      });
+      options.push({
+        id: endpoint.id,
+        preferenceKey: endpointDefaultPreferenceKey(endpoint),
+        label: endpoint.label,
+        url,
+        detail: endpointShareHint(endpoint, url, m),
+        qrShareable: isQrShareableEndpoint(endpoint),
+        recommended: isPavraRelayEndpoint(endpoint),
+      });
+    }
+    return options;
+  })();
+  const shareablePairingUrl =
+    endpointPairingUrl ??
+    (credential && endpointUrl != null && endpointUrl !== ""
+      ? (hostedPairingUrl ?? resolveDesktopPairingUrl(endpointUrl, credential))
+      : servedByEnvironment
+        ? currentOriginPairingUrl
+        : null);
+  const selectedQrOption = selectQrEndpointOption(
+    endpointCopyOptions,
+    qrEndpointId ?? initialEndpointId,
+    defaultEndpointKey,
+  );
+  const qrPairingUrl = selectedQrOption?.url ?? shareablePairingUrl;
+  const revealValue = failedCopyValue ?? qrPairingUrl ?? credential ?? "";
+  const isRevealValueUrl = revealValue !== credential;
+  const isRevealValueHostedAppPairingUrl =
+    allowHostedAppPairing && isRevealValueUrl && isHostedAppPairingUrl(revealValue);
+  const isRevealValueQrShareable =
+    endpointCopyOptions.find((option) => option.url === revealValue)?.qrShareable ?? true;
+
   const copyPairingValue = (value: string, kind: "code" | "hosted-link" | "link") => {
     copyToClipboard(value, { value, kind });
   };
 
   const copyKindForUrl = (url: string): "hosted-link" | "link" =>
-    isHostedAppPairingUrl(url) ? "hosted-link" : "link";
+    allowHostedAppPairing && isHostedAppPairingUrl(url) ? "hosted-link" : "link";
 
   const handleCopyCode = () => {
     if (credential) copyPairingValue(credential, "code");
@@ -272,14 +291,10 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   const expiresAbsolute = formatAccessTimestamp(pairingLink.expiresAt, timestampFormat);
 
   const primaryLabel = pairingLink.label ?? gt`Pairing link`;
-  const selectedQrOption = selectQrEndpointOption(
-    endpointCopyOptions,
-    qrEndpointId,
-    defaultEndpointKey,
-  );
-  const qrPairingUrl = selectedQrOption?.url ?? shareablePairingUrl;
   const isLinkCopied = isCopied && copiedValue === qrPairingUrl;
   const canRenderQrForSelection = selectedQrOption?.qrShareable ?? true;
+  const showEndpointSelector =
+    endpointCopyOptions.length > 1 || (hasPavraRelay && endpointCopyOptions.length > 0);
   if (expiresAtMs <= nowMs) {
     return null;
   }
@@ -383,6 +398,14 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
                     />
                   </div>
                 ) : null}
+                {hasPavraRelay && isRevealValueUrl ? (
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    <T>
+                      One-time pairing only. Never share this QR code, link, or pairing code with
+                      third parties.
+                    </T>
+                  </p>
+                ) : null}
               </DialogPanel>
               <DialogFooter variant="bare">
                 <Button variant="outline" onClick={() => setIsRevealDialogOpen(false)}>
@@ -413,7 +436,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
           className="mt-3 flex flex-col gap-4 border-t border-border/50 pt-3 sm:flex-row sm:items-start sm:justify-between"
         >
           <div className="min-w-0 flex-1 space-y-3">
-            {endpointCopyOptions.length > 1 ? (
+            {showEndpointSelector ? (
               <div
                 className="space-y-1.5"
                 role="radiogroup"
@@ -440,18 +463,31 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
                     >
                       <span
                         className={cn(
-                          "text-xs font-medium",
+                          "shrink-0 text-xs font-medium",
                           isSelected ? "text-foreground" : "text-muted-foreground",
                         )}
                       >
                         {option.label}
                       </span>
+                      {option.recommended ? (
+                        <span className="inline-flex shrink-0 items-center rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-3xs font-medium text-primary">
+                          {gt({ context: "recommended pairing endpoint badge" })`Recommended`}
+                        </span>
+                      ) : null}
                       <span className="min-w-0 truncate text-2xs text-muted-foreground/70">
                         {option.detail}
                       </span>
                     </button>
                   );
                 })}
+                {hasPavraRelay && endpointCopyOptions.length === 1 ? (
+                  <p className="text-2xs text-muted-foreground/70">
+                    <T>
+                      Turn on Network access or Tailscale if you also want to pair over another
+                      address.
+                    </T>
+                  </p>
+                ) : null}
               </div>
             ) : null}
             <div className="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1.5">
@@ -477,6 +513,23 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
               {isCodeCopied ? <CheckIcon aria-hidden /> : null}
               {isCodeCopied ? gt`Copied` : gt`Copy code only`}
             </Button>
+            {hasPavraRelay ? (
+              <p className="text-2xs leading-relaxed text-muted-foreground">
+                {selectedQrOption?.recommended ? (
+                  <T>
+                    End-to-end encrypted address dedicated to this machine. One-time pairing only.
+                    Do not share this QR code, link, or code with third parties. Paired devices use
+                    native device-key sign-in (DPoP) in a revocable session with the scopes above.
+                  </T>
+                ) : (
+                  <T>
+                    One-time pairing only. Do not share this QR code, link, or code with third
+                    parties. Paired devices use native device-key sign-in (DPoP) in a revocable
+                    session with the scopes above.
+                  </T>
+                )}
+              </p>
+            ) : null}
           </div>
           {canRenderQrForSelection ? (
             <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start">
@@ -606,11 +659,17 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
 
 type AuthorizedClientsHeaderActionProps = {
   environmentId: EnvironmentId;
-  onPairingLinkCreated: (result: AuthPairingCredentialResult) => void;
+  onPairingLinkCreated: (
+    result: AuthPairingCredentialResult,
+    preferredEndpointId?: string | null,
+  ) => void;
   clientSessions: ReadonlyArray<ServerClientSessionRecord> | null;
   isRevokingOtherClients: boolean;
   onRevokeOtherClients: () => void;
   delegatableScopes: ReadonlyArray<AuthEnvironmentScope>;
+  pairingEndpoints?: ReadonlyArray<AdvertisedEndpoint>;
+  defaultEndpointKey?: string | null;
+  hasPavraRelay?: boolean;
 };
 
 export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHeaderAction({
@@ -620,6 +679,9 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   isRevokingOtherClients,
   onRevokeOtherClients,
   delegatableScopes,
+  pairingEndpoints,
+  defaultEndpointKey = null,
+  hasPavraRelay = false,
 }: AuthorizedClientsHeaderActionProps) {
   const gt = useGT();
   const m = useMessages();
@@ -637,16 +699,36 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   const [pairingScopes, setPairingScopes] = useState<ReadonlyArray<AuthGrantScope>>([
     ...AuthStandardClientScopes,
   ]);
+  const [selectedEndpointId, setSelectedEndpointId] = useState<string | null>(null);
+  const [isCreatingPairingLink, setIsCreatingPairingLink] = useState(false);
   const selectedScopes = pairingScopes.filter((scope) => delegatableScopes.includes(scope));
   const terminalSelected = selectedScopes.includes(AuthTerminalOperateScope);
   const relayAdminSelected = selectedScopes.includes(AuthRelayConfigureScope);
-  const [isCreatingPairingLink, setIsCreatingPairingLink] = useState(false);
+  const dialogEndpointOptions = hasPavraRelay
+    ? (pairingEndpoints ?? [])
+        .filter((endpoint) => endpoint.status !== "unavailable")
+        .map((endpoint) => ({
+          id: endpoint.id,
+          preferenceKey: endpointDefaultPreferenceKey(endpoint),
+          label: endpoint.label,
+          url: endpoint.httpBaseUrl,
+          detail: endpointShareHint(endpoint, endpoint.httpBaseUrl, m),
+          qrShareable: isQrShareableEndpoint(endpoint),
+          recommended: isPavraRelayEndpoint(endpoint),
+        }))
+    : [];
+  const selectedDialogEndpoint = selectQrEndpointOption(
+    dialogEndpointOptions,
+    selectedEndpointId,
+    defaultEndpointKey,
+  );
 
   const handlePairingDialogOpenChange = (open: boolean) => {
     setDialogOpen(open);
     if (!open) {
       pairingDialogSessionRef.current += 1;
       setPairingLabel("");
+      setSelectedEndpointId(null);
       setPairingScopes(
         AuthStandardClientScopes.filter((scope) => delegatableScopes.includes(scope)),
       );
@@ -661,6 +743,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     )
       return;
     const dialogSession = pairingDialogSessionRef.current;
+    const chosenEndpointId = selectedDialogEndpoint?.id ?? null;
     setIsCreatingPairingLink(true);
     const trimmedLabel = pairingLabel.trim();
     const result = await createPairingCredential({
@@ -668,7 +751,7 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
       input: { ...(trimmedLabel ? { label: trimmedLabel } : {}), scopes: selectedScopes },
     });
     if (result._tag === "Success") {
-      onPairingLinkCreated(result.value);
+      onPairingLinkCreated(result.value, chosenEndpointId);
       if (dialogSession === pairingDialogSessionRef.current) {
         handlePairingDialogOpenChange(false);
       }
@@ -767,6 +850,88 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                 }}
               />
             </label>
+            {hasPavraRelay && dialogEndpointOptions.length > 0 ? (
+              <section className="space-y-2">
+                <div>
+                  <h3 className="text-xs font-medium text-foreground">
+                    <T>Pairing address</T>
+                  </h3>
+                  <p className="text-xs text-muted-foreground">
+                    {dialogEndpointOptions.length > 1 ? (
+                      <T>
+                        Choose which address the link and QR code use. This machine&apos;s encrypted
+                        relay is recommended, and other addresses stay available.
+                      </T>
+                    ) : (
+                      <T>
+                        Uses this machine&apos;s encrypted relay by default. Turn on Network access
+                        or Tailscale if you also want to pair over another address.
+                      </T>
+                    )}
+                  </p>
+                </div>
+                <div className="space-y-1.5" role="radiogroup" aria-label={gt`Pairing address`}>
+                  {dialogEndpointOptions.map((option) => {
+                    const isSelected = option.id === selectedDialogEndpoint?.id;
+                    return (
+                      <button
+                        key={option.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        disabled={isCreatingPairingLink}
+                        className={cn(
+                          "flex w-full flex-col gap-0.5 rounded-lg border px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring forced-colors:focus-visible:outline-2 forced-colors:focus-visible:outline-dashed forced-colors:focus-visible:-outline-offset-2 forced-colors:aria-checked:focus-visible:outline-4 forced-colors:aria-checked:focus-visible:outline-double forced-colors:aria-checked:focus-visible:-outline-offset-4",
+                          isSelected
+                            ? "border-foreground/60 bg-muted/30 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2"
+                            : "border-border/50 hover:bg-muted/20",
+                        )}
+                        onClick={() => setSelectedEndpointId(option.id)}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "shrink-0 text-xs font-medium",
+                              isSelected ? "text-foreground" : "text-muted-foreground",
+                            )}
+                          >
+                            {option.label}
+                          </span>
+                          {option.recommended ? (
+                            <span className="inline-flex shrink-0 items-center rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-3xs font-medium text-primary">
+                              {gt({ context: "recommended pairing endpoint badge" })`Recommended`}
+                            </span>
+                          ) : null}
+                          <span className="min-w-0 truncate text-2xs text-muted-foreground/70">
+                            {option.detail}
+                          </span>
+                        </span>
+                        <span className="truncate font-mono text-2xs text-muted-foreground/80">
+                          {option.url}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                  {selectedDialogEndpoint?.recommended ? (
+                    <T>
+                      This synthetic address is dedicated to this machine&apos;s end-to-end
+                      encrypted relay. Each pairing link works once with only the permissions
+                      selected below, binds to the device&apos;s native key (DPoP), and creates a
+                      revocable session. Never share the QR code, link, or pairing code with third
+                      parties.
+                    </T>
+                  ) : (
+                    <T>
+                      Each pairing link works once with only the permissions selected below, binds
+                      to the device&apos;s native key (DPoP), and creates a revocable session. Never
+                      share the QR code, link, or pairing code with third parties.
+                    </T>
+                  )}
+                </p>
+              </section>
+            ) : null}
             <section className="space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <div>
@@ -883,6 +1048,9 @@ type PairingClientsListProps = {
   endpointUrl: string | null | undefined;
   endpoints: ReadonlyArray<AdvertisedEndpoint>;
   defaultEndpointKey: string | null;
+  preferredEndpointIds?: ReadonlyMap<string, string>;
+  allowHostedAppPairing?: boolean;
+  hasPavraRelay?: boolean;
   isLoading: boolean;
   pairingLinks: ReadonlyArray<ServerPairingLinkRecord>;
   createdPairingCredentials: ReadonlyMap<string, string>;
@@ -900,6 +1068,9 @@ export const PairingClientsList = memo(function PairingClientsList({
   endpointUrl,
   endpoints,
   defaultEndpointKey,
+  preferredEndpointIds,
+  allowHostedAppPairing = true,
+  hasPavraRelay = false,
   isLoading,
   pairingLinks,
   createdPairingCredentials,
@@ -923,6 +1094,9 @@ export const PairingClientsList = memo(function PairingClientsList({
           endpointUrl={endpointUrl}
           endpoints={endpoints}
           defaultEndpointKey={defaultEndpointKey}
+          initialEndpointId={preferredEndpointIds?.get(pairingLink.id) ?? null}
+          allowHostedAppPairing={allowHostedAppPairing}
+          hasPavraRelay={hasPavraRelay}
           revokingPairingLinkId={revokingPairingLinkId}
           onRevoke={onRevokePairingLink}
           canRevoke={canRevoke}

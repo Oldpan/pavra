@@ -19,7 +19,7 @@ import {
 } from "@t3tools/shared/filePreview";
 import { LegendList } from "@legendapp/list/react-native";
 import * as Schema from "effect/Schema";
-import { fetch } from "expo/fetch";
+import { fetch as expoFetch } from "expo/fetch";
 import { File } from "expo-file-system";
 import { useNavigation, usePreventRemove } from "@react-navigation/native";
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react-native";
@@ -43,6 +43,7 @@ import {
   shareGeneratedAttachment,
   writeGeneratedAttachmentFile,
 } from "../../lib/attachmentDownload";
+import { pavraFetchWithFallback } from "../../lib/pavraMedia";
 import { attachmentDocumentPresentation } from "../../lib/attachmentDocumentPresentation";
 import {
   createComposerFileAttachment,
@@ -229,7 +230,11 @@ function useZipArchive(input: {
         return openArchive(await file.arrayBuffer(), abort.signal);
       }
       downloadUrl = (await refresh()) ?? uri;
-      const response = await fetch(downloadUrl, { signal: abort.signal });
+      const response = await pavraFetchWithFallback(
+        downloadUrl,
+        { signal: abort.signal },
+        expoFetch,
+      );
       const headerSize = filePreviewResponseSize(response);
       if (response.status === 413 || (headerSize ?? 0) > limit) {
         void response.body?.cancel().catch(() => undefined);
@@ -264,7 +269,9 @@ function useZipArchive(input: {
         const failure = isZipFailureError(cause) ? cause.failure : NETWORK;
         setState({ status: "failed", failure });
         if (failure.canLoadAnyway && failure.sizeBytes === undefined) {
-          void readFilePreviewSize(downloadUrl, abort.signal, fetch).then((size) => {
+          void readFilePreviewSize(downloadUrl, abort.signal, (src, options) =>
+            pavraFetchWithFallback(src, options, expoFetch),
+          ).then((size) => {
             if (!abort.signal.aborted && size !== undefined)
               setState({ status: "failed", failure: { ...failure, sizeBytes: size } });
           });

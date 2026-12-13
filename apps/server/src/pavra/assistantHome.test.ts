@@ -90,7 +90,40 @@ it.effect("leaves a native restart untouched and loads current notes if its sess
     const replacement = yield* assistantTurnContext(turn, { replacement: true });
     expect(replacement).toContain("You are Pavra");
     expect(replacement).toContain("New preference");
+    expect(replacement).not.toContain("pavra_task");
     expect(yield* assistantTurnContext({ ...turn, cwd: stateDir }, { replacement: true })).toBe("");
+  }),
+);
+
+it.effect("refuses the old personal memory after binding its host as a member", () =>
+  Effect.gen(function* () {
+    const stateDir = yield* Effect.promise(temporaryHome);
+    const home = assistantHome(stateDir);
+    const binding = yield* Effect.promise(home.initialize);
+    const turn = {
+      stateDir,
+      cwd: home.directory(binding),
+      thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+    };
+    const secretDir = NodePath.join(stateDir, "secrets");
+    yield* Effect.promise(async () => {
+      await NodeFSP.mkdir(secretDir, { mode: 0o700 });
+      await NodeFSP.writeFile(
+        NodePath.join(secretDir, "pavra-network.json"),
+        JSON.stringify({
+          version: 1,
+          name: "Test",
+          role: "member",
+          members: [],
+          projects: [],
+          secretKey: "11".repeat(32),
+          registrationKey: "22".repeat(32),
+          relayUrl: "ws://127.0.0.1:24931",
+        }),
+        { mode: 0o600 },
+      );
+    });
+    expect(yield* Effect.isFailure(assistantTurnContext(turn))).toBe(true);
   }),
 );
 

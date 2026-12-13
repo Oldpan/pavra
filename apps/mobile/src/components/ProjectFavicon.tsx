@@ -32,6 +32,7 @@ import {
   markProjectFaviconFailed,
   markProjectFaviconLoaded,
 } from "../lib/projectFaviconRequests";
+import { usePavraMediaUri } from "../lib/usePavraMediaUri";
 
 const EMPTY_FAVICON_URL = Atom.make<string | null>(null);
 
@@ -207,6 +208,9 @@ function ProjectFaviconImage(props: {
 
   const { themeAppearance } = useAppearancePreferences();
   const requestFaviconUrl = faviconRequest?.faviconUrl;
+  const resolvedFavicon = usePavraMediaUri(requestFaviconUrl ?? null, {
+    cacheKey: faviconRequest?.cacheKey ?? undefined,
+  });
   const inlineFaviconUrl = useMemo(
     () =>
       requestFaviconUrl?.startsWith("data:")
@@ -215,7 +219,7 @@ function ProjectFaviconImage(props: {
     [requestFaviconUrl, themeAppearance],
   );
 
-  const showImage = faviconRequest !== null && status === "loaded";
+  const showImage = faviconRequest !== null && resolvedFavicon.uri !== null && status === "loaded";
   const fallbackGlyph = showImage ? null : projectAutoMonogram(props.projectTitle);
 
   return (
@@ -238,15 +242,19 @@ function ProjectFaviconImage(props: {
         />
       )}
 
-      {faviconRequest !== null ? (
+      {faviconRequest !== null && resolvedFavicon.uri !== null ? (
         <Image
-          key={faviconRequest.faviconUrl}
+          key={resolvedFavicon.uri}
           source={
             inlineFaviconUrl !== null
               ? { uri: inlineFaviconUrl }
-              : { uri: faviconRequest.faviconUrl, cacheKey: faviconRequest.cacheKey }
+              : resolvedFavicon.isPavra
+                ? { uri: resolvedFavicon.uri }
+                : { uri: resolvedFavicon.uri, cacheKey: faviconRequest.cacheKey }
           }
-          cachePolicy={inlineFaviconUrl !== null ? "memory" : "memory-disk"}
+          cachePolicy={
+            inlineFaviconUrl !== null || resolvedFavicon.isPavra ? "memory" : "memory-disk"
+          }
           recyclingKey={faviconRequest.cacheKey}
           accessibilityLabel={gt`${{ projectTitle: props.projectTitle }} favicon`}
           style={{

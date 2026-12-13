@@ -5,6 +5,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { checkPavraProfile } from "@t3tools/shared/pavraProfile";
+import { noisePublicKey } from "@t3tools/shared/pavra/noise";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthStandardClientScopes, ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts";
@@ -330,6 +332,63 @@ describe("pavra-next pair", () => {
         off: () => undefined,
       }),
     ),
+  );
+
+  it.effect(
+    "pairs with the bound relay only, without printing host secrets or publishing a new tunnel",
+    () =>
+      withDescriptorServer((origin) =>
+        Effect.gen(function* () {
+          const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "pavra-pair-"));
+          checkPavraProfile(baseDir, true);
+          const stateDir = NodePath.join(baseDir, "userdata");
+          yield* persistServerRuntimeState({
+            path: NodePath.join(stateDir, "server-runtime.json"),
+            state: yield* makePersistedServerRuntimeState({
+              config: { host: "127.0.0.1", devUrl: undefined },
+              port: Number(new URL(origin).port),
+            }),
+          });
+          const args = ["pair", "--base-dir", baseDir, "--pavra-relay"];
+          const missing = yield* provideCliTestLayers(runCli(args).pipe(Effect.flip));
+          assert.include(String(missing), "bound Pavra");
+          const binding = {
+            version: 1,
+            role: "coordinator",
+            name: "Test machine",
+            secretKey: "09".repeat(32),
+            registrationKey: "0b".repeat(32),
+            relayUrl: "wss://relay.example",
+            projects: [],
+            members: [],
+          };
+          NodeFS.mkdirSync(NodePath.join(stateDir, "secrets"), { recursive: true });
+          const path = NodePath.join(stateDir, "secrets", "pavra-network.json");
+          NodeFS.writeFileSync(path, JSON.stringify(binding), { mode: 0o600 });
+          const conflict = yield* provideCliTestLayers(
+            runCli([...args, "--tailscale"]).pipe(
+              Effect.provideService(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make(() => Effect.die("tailscale must not run")),
+              ),
+              Effect.flip,
+            ),
+          );
+          assert.include(String(conflict), "--tailscale");
+          assert.isFalse(NodeFS.existsSync(NodePath.join(stateDir, "statev2.sqlite")));
+          const output = yield* captureStdout(runCli(args));
+          const pinned = pavraRelayOrigin(
+            binding.relayUrl,
+            noisePublicKey(new Uint8Array(32).fill(9)),
+          );
+          assert.include(output, `Pairing URL: ${pinned}/pair#token=`);
+          assert.notInclude(output, binding.secretKey);
+          assert.notInclude(output, binding.registrationKey);
+          assert.notInclude(output, binding.relayUrl);
+          assert.notInclude(output, "only reachable from this machine");
+          assert.include(output, "App link: pavra-next://");
+        }),
+      ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("refuses --tailscale before turning on Serve when the policy keeps clients local", () =>

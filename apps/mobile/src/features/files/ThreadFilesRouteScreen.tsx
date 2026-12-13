@@ -50,6 +50,7 @@ import { useMediaActions } from "../../state/mediaActions";
 import { type MediaActionsSource } from "../../lib/mediaActionsSource";
 import { useThreadSelection } from "../../state/use-thread-selection";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { useFreshAssetUrl } from "../../state/assets";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentPresentation } from "../../state/presentation";
@@ -1066,7 +1067,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
               }),
           } as const)
         : null,
-      isBrowserFile && typeof assetPreviewUri === "string"
+      isBrowserFile && typeof assetPreviewUri === "string" && !isPavraVirtualUrl(assetPreviewUri)
         ? ({
             id: "open-browser",
             title: Platform.OS === "ios" ? gt`Open in Safari` : gt`Open in browser`,

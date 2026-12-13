@@ -1695,7 +1695,11 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(StorageCleanup.StorageCleanup)({}),
   Layer.mock(DatabaseStorage.DatabaseStorage)({}),
   Layer.mock(TerminalManager.TerminalManager)({}),
-  Layer.mock(PavraAssistant)({}),
+  Layer.mock(PavraAssistant)({
+    network: null,
+    provision: Effect.void,
+    features: () => ({ pavraAssistant: true }),
+  }),
   Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
   Layer.mock(ThreadManagement.ThreadManagementService)({}),
   Layer.mock(ThreadSearch.ThreadSearch)({}),

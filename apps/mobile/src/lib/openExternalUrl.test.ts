@@ -1,3 +1,4 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { Linking } from "react-native";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -32,6 +33,18 @@ describe("tryOpenExternalUrl", () => {
     expect(diagnostics).not.toContain("private-state");
     expect(diagnostics).not.toContain("private-challenge");
     expect(diagnostics).not.toContain("43123");
+  });
+
+  it("refuses *.pavra.invalid synthetic URLs without calling Linking.openURL", async () => {
+    const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(6));
+    await expect(
+      tryOpenExternalUrl(`${pavraOrigin}/api/assets/tok/a.png`, "file-preview"),
+    ).resolves.toBe(false);
+    await expect(
+      tryOpenExternalUrl("http://bad.pavra.invalid/file", "external-link"),
+    ).resolves.toBe(false);
+    await expect(tryOpenWebLink(`${pavraOrigin}/page.html`, "file-preview")).resolves.toBe(false);
+    expect(openURL).not.toHaveBeenCalled();
   });
 });
 

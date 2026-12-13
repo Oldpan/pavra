@@ -1,3 +1,5 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
+import { usePavraMediaSource } from "~/assets/pavraMedia";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { AsyncResult } from "effect/reactivity";
 import { PlayIcon, RotateCwIcon, TriangleAlertIcon } from "lucide-react";
@@ -62,6 +64,10 @@ export function MediaVideoPlayer({
   const sourceRevision = playbackSource === null ? revision : playbackSource.revision;
   const failed = src !== null ? failedSrc === src : sourceFailed;
   const preloaded = preloadedSrc === src || typeof IntersectionObserver === "undefined";
+
+  const display = usePavraMediaSource(
+    failed || (src && isPavraVirtualUrl(src) && onOpen && preload === "visible") ? null : src,
+  );
 
   // Re-signing must not reload a loaded source. Changed files load once playback pauses.
   if (
@@ -169,7 +175,7 @@ export function MediaVideoPlayer({
         <video
           key={loadAttempt}
           ref={attachVideo}
-          src={src}
+          src={display}
           aria-label={label || gt`Video preview`}
           aria-hidden={onOpen ? true : undefined}
           autoPlay={onOpen ? false : autoPlay}

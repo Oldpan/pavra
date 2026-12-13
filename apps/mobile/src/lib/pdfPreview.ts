@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { downloadAttachmentForPreview } from "./attachmentDownload";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
@@ -19,6 +20,7 @@ export function pdfLinkUrl(href: string, sourceUri: string): string | null {
   if (href.trim().length === 0) return null;
   try {
     const url = new URL(href, sourceUri);
+    if (isPavraVirtualUrl(url.href)) return null;
     return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
   } catch {
     return null;

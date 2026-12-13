@@ -541,16 +541,24 @@ export function SavedBackendListRow({
 }
 
 /** Copying the host's own MCP address, for hosted agents or agents on this machine. */
-export function LocalEnvironmentMcpUrlRow({ entry }: { readonly entry: ConnectionCatalogEntry }) {
+export function LocalEnvironmentMcpUrlRow({
+  entry,
+  hideHostedRelay = false,
+}: {
+  readonly entry: ConnectionCatalogEntry;
+  readonly hideHostedRelay?: boolean;
+}) {
   const cloudLink = usePrimaryCloudLinkState();
   const setting = useSearchableSetting();
   const gt = useGT();
   const { copyToClipboard: copyMcpUrl } = useCopyMcpUrl();
-  const tunnelMcpUrl = t3ConnectMcpUrl({
-    thisMachine: true,
-    tunnelHostname: cloudLink.data?.tunnelHostname,
-    relayEndpoint: undefined,
-  });
+  const tunnelMcpUrl = hideHostedRelay
+    ? null
+    : t3ConnectMcpUrl({
+        thisMachine: true,
+        tunnelHostname: cloudLink.data?.tunnelHostname,
+        relayEndpoint: undefined,
+      });
   const mcpUrl = tunnelMcpUrl ?? localEnvironmentMcpUrl({ entry });
   if (mcpUrl === null) return null;
   const tunnelAvailable = tunnelMcpUrl !== null;
@@ -1006,12 +1014,15 @@ export function CloudRemoteEnvironmentRows({
   primaryEnvironmentId,
   savedEnvironments,
   only,
+  hideHostedRelay = false,
 }: {
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly savedEnvironments: ReadonlyArray<EnvironmentPresentation>;
   readonly only?: EnvironmentId;
+  readonly hideHostedRelay?: boolean;
 }) {
   if (only !== undefined) {
+    if (hideHostedRelay) return null;
     return (
       <CloudEnvironmentConnectRows
         only={only}
@@ -1020,7 +1031,7 @@ export function CloudRemoteEnvironmentRows({
       />
     );
   }
-  return hasCloudPublicConfig() ? (
+  return !hideHostedRelay && hasCloudPublicConfig() ? (
     <CloudEnvironmentConnectRows
       primaryEnvironmentId={primaryEnvironmentId}
       savedEnvironments={savedEnvironments}

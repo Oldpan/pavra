@@ -1,5 +1,4 @@
 {
-  "eb7a98801da6a8d7": "Este T3 home não está disponível",
   "a296e790f9a214aa": ["Mudar para ", ["requestedApp"], "?"],
   "0ce4afa127b42905": [
     "Ao mudar, ",
@@ -24,7 +23,6 @@
   "72dea87608e4858d": ["Atualizar para ", ["version"]],
   "542df728e6d87def": "Confira se há atualizações na página de versões.",
   "c53bda742e62e95f": "Abrir versões",
-  "1b72f23fba113a64": "Esta versão do T3 Code não é compatível com o histórico de migrações do banco de dados. Use a versão que gravou dados nele pela última vez ou instale uma atualização compatível.",
   "2a1bb6d6e945a5e9": "Copiar detalhes",
   "36376190a4b2e0fa": "Sair",
   "8ac85f6f6b935f15": "O servidor não gerou saída.",
@@ -230,5 +228,6 @@
   "3a7f885966f72d33": "Uma nova versão do Pavra está pronta para instalar.",
   "7f9160a24d67cd9f": ["O Pavra ", ["version"], " está pronto para instalar."],
   "23be58b0d1933815": "O Pavra será reiniciado para instalá-la. As tarefas em execução serão interrompidas.",
-  "5bbc3b453a0abf9f": "O Pavra carregará esta interface ao iniciar. Você pode voltar à anterior em Exibir."
+  "5bbc3b453a0abf9f": "O Pavra carregará esta interface ao iniciar. Você pode voltar à anterior em Exibir.",
+  "91f7613cf00bb8b6": "Esta versão do Pavra não consegue abrir este banco de dados. Use a versão do Pavra que gravou dados nele pela última vez."
 }

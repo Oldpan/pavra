@@ -1,3 +1,4 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -11,6 +12,7 @@ const navigation = vi.hoisted(() => ({ remove: null as (() => void) | null }));
 const server = vi.hoisted(() => ({
   capabilities: { repositoryIdentity: false } as ServerConfig["environment"]["capabilities"],
   refresh: vi.fn(async () => "file:///first.zip"),
+  pavraFetch: vi.fn(),
 }));
 
 vi.mock("../../state/entities", () => ({
@@ -95,6 +97,20 @@ vi.mock("expo-file-system", () => ({
   },
 }));
 vi.mock("expo/fetch", () => ({ fetch: vi.fn() }));
+vi.mock("../../lib/pavraMedia", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/pavraMedia")>();
+  return {
+    ...actual,
+    pavraFetchWithFallback: (
+      url: string,
+      init: RequestInit | undefined,
+      fallback: (u: string, i?: RequestInit) => Promise<Response>,
+    ) =>
+      url.includes(".pavra.invalid")
+        ? server.pavraFetch(url, init)
+        : actual.pavraFetchWithFallback(url, init, fallback),
+  };
+});
 vi.mock("expo-crypto", () => ({ randomUUID: vi.fn() }));
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ canGoBack: () => false }),
@@ -263,4 +279,35 @@ it("opens an oversized ZIP chat attachment after the user confirms", async () =>
     (button) => button.textContent === "Add to chat",
   );
   expect(add?.disabled).toBe(false);
+});
+
+it("downloads *.pavra.invalid ZIP archives over Pavra relay without calling expo/fetch", async () => {
+  const screen = setup();
+  const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(12));
+  const pavraZipUrl = `${pavraOrigin}/api/assets/tok/archive.zip`;
+  const { fetch } = await import("expo/fetch");
+  vi.mocked(fetch).mockReset();
+  server.refresh.mockResolvedValue(pavraZipUrl);
+  server.pavraFetch.mockReset().mockImplementation(async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: new Response(Uint8Array.from(files.get("file:///first.zip")!)).body,
+  }));
+
+  await screen.render({
+    ...screen.props,
+    uri: pavraZipUrl,
+    isLocal: false,
+    sizeBytes: files.get("file:///first.zip")!.byteLength,
+  });
+  await screen.settle(() =>
+    expect(screen.container.querySelector('[aria-label="first.txt"]')).not.toBeNull(),
+  );
+
+  expect(server.pavraFetch).toHaveBeenCalledWith(
+    pavraZipUrl,
+    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  );
+  expect(vi.mocked(fetch)).not.toHaveBeenCalled();
 });

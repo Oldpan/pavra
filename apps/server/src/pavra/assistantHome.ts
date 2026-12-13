@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import {
   PAVRA_ASSISTANT_PROJECT_PREFIX,
   PAVRA_ASSISTANT_THREAD_PREFIX,
+  PAVRA_SUPERVISOR_THREAD_PREFIX,
   PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_LINES,
   ProjectId,
@@ -92,21 +93,28 @@ function memorySnapshot(content: string) {
   };
 }
 
-export function newBinding(id: string = NodeCrypto.randomUUID()): Binding {
+export type AgentRole = "personal" | "supervisor";
+export function newBinding(
+  id: string = NodeCrypto.randomUUID(),
+  role: AgentRole = "personal",
+): Binding {
   return {
     version: 1,
     launched: false,
     id,
     projectId: ProjectId.make(PAVRA_ASSISTANT_PROJECT_PREFIX + NodeCrypto.randomUUID()),
-    threadId: ThreadId.make(PAVRA_ASSISTANT_THREAD_PREFIX + NodeCrypto.randomUUID()),
+    threadId: ThreadId.make(
+      (role === "supervisor" ? PAVRA_SUPERVISOR_THREAD_PREFIX : PAVRA_ASSISTANT_THREAD_PREFIX) +
+        NodeCrypto.randomUUID(),
+    ),
   };
 }
 
 /** Only the assistant's working folder is a project. Its binding stays outside that folder. */
-export function assistantHome(stateDir: string) {
+export function assistantHome(stateDir: string, role: AgentRole = "personal") {
   const root = NodePath.join(stateDir, "pavra");
-  const metadata = NodePath.join(root, "assistant.json");
-  const assistants = NodePath.join(root, "assistants");
+  const metadata = NodePath.join(root, role === "personal" ? "assistant.json" : "supervisor.json");
+  const assistants = NodePath.join(root, role === "personal" ? "assistants" : "supervisors");
   const directory = (binding: Binding) => NodePath.join(assistants, binding.id);
   const memoryPath = (binding: Binding) => NodePath.join(directory(binding), "MEMORY.md");
 
@@ -130,7 +138,7 @@ export function assistantHome(stateDir: string) {
     await directoryAt(directory(binding), create);
   }
   async function initialize() {
-    const binding = (await readBinding()) ?? (await storeBinding(newBinding()));
+    const binding = (await readBinding()) ?? (await storeBinding(newBinding(undefined, role)));
     await checkDirectories(binding, true);
     for (const name of ["notes", "playbooks"]) {
       await directoryAt(NodePath.join(directory(binding), name), true);

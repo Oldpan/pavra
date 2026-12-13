@@ -14050,5 +14050,33 @@
   "01e7c00ec3e2c1ae": "Tomt minne",
   "0b7e489f907bdf1a": "Läs in senaste versionen",
   "e871a2740cf53513": "Behåll mitt utkast",
-  "c68e17105384190e": "Skickat av Pavra"
+  "c68e17105384190e": "Skickat av Pavra",
+  "d3acf50609bc5c48": "Pavra krypterad relä",
+  "b6f246a4b6091c37": "Använd Pavras krypterade relä eller en lokal adress. Modellens inloggningsuppgifter finns kvar på datorn.",
+  "3a3ae2f4f40d974f": "Det gick inte att läsa in minnet",
+  "024f47045b95a2d7": "Det gick inte att öppna maskinövervakaren",
+  "544eb92f21eb8e7b": "Maskinövervakare",
+  "f14108a30adb313d": "Maskinövervakare",
+  "673bd82dc1f6be42": [["machine"], " offline"],
+  "b476a742b0ed7afc": "Koordinator offline",
+  "7de5e681d2cb7dc4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " maskin"],
+        "other": [["count"], " maskiner"]
+      }
+    ]
+  ],
+  "8a048b7f834d12ff": "Öppna den här maskinövervakaren igen för att redigera minnet.",
+  "6bb4b89cc052df4a": "Övervakarminne",
+  "fc258432e945534d": [
+    "Sparat på ",
+    ["computer"],
+    ". Pavra delar dessa anteckningar med den här maskinens övervakare vid ditt nästa meddelande."
+  ],
+  "8fe407a9ab6c24a1": "Vad ska den här maskinövervakaren komma ihåg?",
+  "523859b379d8118b": "Inga projekttrådar än",
+  "3104cd40c6f2e901": "Välj ”Ny tråd” för att arbeta med ett projekt."
 }

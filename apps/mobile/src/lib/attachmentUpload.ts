@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl, resolvePavraRelayUrl } from "@t3tools/client-runtime/pavra";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   isAssetAttachmentNotFoundFailure,
@@ -18,7 +19,10 @@ import {
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Base64 from "effect/encoding/Base64";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import { PAVRA_MAX_BODY } from "@t3tools/shared/pavra/relay";
 
 import { appAtomRegistry } from "../state/atom-registry";
 import { assetEnvironment } from "../state/assets";
@@ -33,6 +37,7 @@ import {
   type DraftComposerImageAttachment,
 } from "./composerImages";
 import { imageMimeType } from "@t3tools/shared/image";
+import { pavraFetch } from "./pavraMedia";
 import { uuidv4 } from "./uuid";
 import {
   attachmentUploadError,
@@ -208,6 +213,114 @@ async function composerImageAttachmentDataUrl(
 
 const UPLOAD_STALL_CHECK_MS = 10_000;
 
+function decodeInlineDataUrlBytes(dataUrl: string): Uint8Array<ArrayBuffer> {
+  const commaIndex = dataUrl.indexOf(",");
+  if (commaIndex === -1) {
+    throw new Error("Invalid inline attachment data URL.");
+  }
+  const decoded = Base64.decode(dataUrl.slice(commaIndex + 1));
+  if (!Result.isSuccess(decoded)) {
+    throw new Error("Invalid inline attachment base64 payload.");
+  }
+  const bytes = new Uint8Array(new ArrayBuffer(decoded.success.byteLength));
+  bytes.set(decoded.success);
+  return bytes;
+}
+
+async function readLocalFileBytesReadOnly(
+  file: InstanceType<(typeof import("expo-file-system"))["File"]>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (typeof file.bytes === "function") {
+    return file.bytes();
+  }
+  if (typeof file.arrayBuffer === "function") {
+    return new Uint8Array(await file.arrayBuffer());
+  }
+  const decoded = Base64.decode(await file.base64());
+  if (!Result.isSuccess(decoded)) {
+    throw new Error("Could not decode local attachment bytes.");
+  }
+  const bytes = new Uint8Array(new ArrayBuffer(decoded.success.byteLength));
+  bytes.set(decoded.success);
+  return bytes;
+}
+
+async function uploadPavraFileBytes(input: {
+  readonly attachment: DraftComposerAttachment;
+  readonly url: string;
+  readonly signal: AbortSignal;
+  readonly onProgress?: ((progress: number) => void) | undefined;
+  readonly onTransportFailure?: (() => void) | undefined;
+}): Promise<void> {
+  const resolved = resolvePavraRelayUrl(input.url, "http");
+  if (resolved === null) {
+    throw new TypeError("Invalid Pavra relay address.");
+  }
+  if (input.attachment.sizeBytes > PAVRA_MAX_BODY) {
+    throw new Error("Attachment exceeds the encrypted relay size limit.");
+  }
+  const fileUri = input.attachment.fileUri;
+  const inlineDataUrl = input.attachment.type === "image" ? input.attachment.dataUrl : undefined;
+  let bytes: Uint8Array<ArrayBuffer>;
+  if (fileUri === undefined) {
+    if (inlineDataUrl === undefined) {
+      throw new Error(`'${input.attachment.name}' is no longer available. Attach the image again.`);
+    }
+    bytes = decodeInlineDataUrlBytes(inlineDataUrl);
+  } else {
+    const { File, Paths } = await import("expo-file-system");
+    const source = new File(
+      resolveOwnedComposerAttachmentFileUri(fileUri, Paths.document.uri) ?? fileUri,
+    );
+    if (!source.exists) {
+      throw new Error(`'${input.attachment.name}' is no longer available. Attach the file again.`);
+    }
+    if (typeof source.size === "number" && source.size > PAVRA_MAX_BODY) {
+      throw new Error("Attachment exceeds the encrypted relay size limit.");
+    }
+    bytes = await readLocalFileBytesReadOnly(source);
+  }
+  if (bytes.byteLength > PAVRA_MAX_BODY) {
+    throw new Error("Attachment exceeds the encrypted relay size limit.");
+  }
+  if (input.signal.aborted) {
+    throw new Error("Upload cancelled.");
+  }
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const armStallCheck = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      input.onTransportFailure?.();
+      armStallCheck();
+    }, UPLOAD_STALL_CHECK_MS);
+  };
+  armStallCheck();
+  let response: Response;
+  try {
+    response = await pavraFetch(resolved.url, {
+      method: "POST",
+      headers: { "Content-Type": composerAttachmentWireMimeType(input.attachment) },
+      body: bytes,
+      signal: input.signal,
+    });
+  } catch (cause) {
+    if (!input.signal.aborted) {
+      input.onTransportFailure?.();
+    }
+    throw cause;
+  } finally {
+    clearTimeout(stallTimer);
+  }
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(
+      m(
+        msg`Upload failed for '${{ name: input.attachment.name }}' (${{ status: String(response.status) }}).`,
+      ),
+    );
+  }
+  input.onProgress?.(1);
+}
+
 async function uploadFileBytes(
   environmentId: EnvironmentId,
   attachment: DraftComposerAttachment,
@@ -216,11 +329,15 @@ async function uploadFileBytes(
   onProgress?: (progress: number) => void,
   onTransportFailure?: () => void,
 ): Promise<void> {
-  const { File, Paths, UploadType } = await import("expo-file-system");
   if (signal.aborted) throw new Error("Upload cancelled.");
   if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
     throw new Error(m(msg("This connection cannot upload attachments.")));
   }
+  if (isPavraVirtualUrl(url)) {
+    await uploadPavraFileBytes({ attachment, url, signal, onProgress, onTransportFailure });
+    return;
+  }
+  const { File, Paths, UploadType } = await import("expo-file-system");
   const fileUri = attachment.fileUri;
   const inlineDataUrl = attachment.type === "image" ? attachment.dataUrl : undefined;
   if (fileUri === undefined && inlineDataUrl === undefined) {

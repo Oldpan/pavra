@@ -4,6 +4,7 @@ import {
   isSharedAddressSpaceHost,
   isTailnetHost,
 } from "@t3tools/shared/hostClassification";
+import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 
@@ -110,14 +111,18 @@ export function routeHttpBaseUrl(route: ConnectionRoute): string | null {
   return profile?._tag === "BearerConnectionProfile" ? profile.httpBaseUrl : null;
 }
 
-function routeHostname(route: ConnectionRoute): string | null {
+function routeUrl(route: ConnectionRoute): URL | null {
   const httpBaseUrl = routeHttpBaseUrl(route);
   if (httpBaseUrl === null) return null;
   try {
-    return new URL(httpBaseUrl).hostname;
+    return new URL(httpBaseUrl);
   } catch {
     return null;
   }
+}
+
+function routeHostname(route: ConnectionRoute): string | null {
+  return routeUrl(route)?.hostname ?? null;
 }
 
 function directAddressKind(hostname: string, tailscale = false) {
@@ -271,8 +276,18 @@ export function connectionRouteLabelText(route: ConnectionRoute, resolve: M = mF
         ? `SSH ${profile.target.username ? `${profile.target.username}@` : ""}${profile.target.hostname}`
         : "SSH";
     }
-    case "public":
-      return routeHostname(route) ?? resolve(msg("Remote link"));
+    case "public": {
+      const url = routeUrl(route);
+      if (url === null) return resolve(msg("Remote link"));
+      try {
+        if (parsePavraRelayUrl(url) !== null) {
+          return resolve(msg("Pavra encrypted relay"));
+        }
+      } catch {
+        return resolve(msg("Remote link"));
+      }
+      return url.hostname;
+    }
   }
 }
 

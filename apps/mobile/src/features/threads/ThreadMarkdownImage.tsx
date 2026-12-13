@@ -6,7 +6,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { Image } from "expo-image";
 import { T, useGT } from "gt-react-native";
 import { createContext, useContext, useId, useState } from "react";
-import { fetch } from "expo/fetch";
+import { fetch as expoFetch } from "expo/fetch";
 import { parse, SvgAst, type JsxAST } from "react-native-svg";
 import { Pressable, StyleSheet, View, type ViewStyle } from "react-native";
 
@@ -23,6 +23,8 @@ import { WorkspaceMutationIdContext } from "./workspaceMutationIdContext";
 import { ZoomableImagePressable } from "./ZoomableImagePressable";
 import { assetImageCacheKey } from "../../lib/assetImageSource";
 import { filePreviewSourceIdentifier } from "../../lib/filePreviewGallery";
+import { invalidatePavraCachedFile, pavraFetchWithFallback } from "../../lib/pavraMedia";
+import { usePavraMediaUri } from "../../lib/usePavraMediaUri";
 import {
   decodeDataUriComponent,
   INLINE_SVG_DATA_URL,
@@ -55,7 +57,7 @@ async function readSvgXml(uri: string, signal: AbortSignal): Promise<string> {
     );
   }
   // expo/fetch, not the runtime HttpClient: it is the one that reads file:// URIs.
-  const response = await fetch(uri, { signal });
+  const response = await pavraFetchWithFallback(uri, { signal }, expoFetch);
   if (!response.ok && !(response.status === 0 && uri.startsWith("file://")))
     throw new Error(`SVG request failed: ${response.status}`);
   return response.text();
@@ -121,6 +123,9 @@ export function ThreadMarkdownImageView(props: {
     props.format === "svg" && props.uri !== null ? svgDocumentAtom(props.uri) : noSvgDocumentAtom,
   );
   const svgDocument = AsyncResult.isSuccess(svg) ? svg.value : null;
+  const rasterMedia = usePavraMediaUri(props.format === "svg" ? null : props.uri, {
+    cacheKey: props.cacheKey,
+  });
   // Keyed by source so a new source drops the previous image's decoded dimensions.
   const [decoded, setDecoded] = useState<{ sourceKey: string; size: ImageSize } | null>(null);
   const decodedSize =
@@ -140,6 +145,7 @@ export function ThreadMarkdownImageView(props: {
         });
   const failed =
     props.unavailable ||
+    rasterMedia.error !== null ||
     (props.uri !== null && failure.uri === props.uri && failure.failed) ||
     AsyncResult.isFailure(svg);
   const placeholderWidth: ViewStyle["width"] =
@@ -199,10 +205,13 @@ export function ThreadMarkdownImageView(props: {
             >
               {props.format === "svg" ? (
                 <ThreadMarkdownSvg ast={svgDocument?.ast ?? null} />
+              ) : rasterMedia.uri === null ? (
+                <ThreadMarkdownImageLoading />
               ) : (
                 <ThreadMarkdownImageRequest
-                  uri={props.uri}
-                  cacheKey={props.cacheKey}
+                  uri={rasterMedia.uri}
+                  cacheKey={rasterMedia.isPavra ? undefined : props.cacheKey}
+                  cachePolicy={rasterMedia.isPavra ? "memory" : "memory-disk"}
                   onLoad={(size) =>
                     // Only the first decode counts: later loads report the bitmap
                     // downsampled for the current frame (969 vs 970 wide), so keeping
@@ -213,7 +222,12 @@ export function ThreadMarkdownImageView(props: {
                         : { sourceKey: props.sourceKey, size },
                     )
                   }
-                  onError={() => setFailure({ uri: props.uri, failed: true })}
+                  onError={() => {
+                    if (rasterMedia.isPavra && props.cacheKey) {
+                      invalidatePavraCachedFile(props.cacheKey);
+                    }
+                    setFailure({ uri: props.uri, failed: true });
+                  }}
                 />
               )}
             </ZoomableImagePressable>
@@ -232,6 +246,7 @@ export function ThreadMarkdownImageView(props: {
 function ThreadMarkdownImageRequest(props: {
   readonly uri: string;
   readonly cacheKey: string | undefined;
+  readonly cachePolicy: "memory" | "memory-disk";
   readonly onLoad: (sourceSize: ImageSize) => void;
   readonly onError: () => void;
 }) {
@@ -242,7 +257,7 @@ function ThreadMarkdownImageRequest(props: {
       <Image
         source={{ uri: props.uri, cacheKey: props.cacheKey }}
         contentFit="contain"
-        cachePolicy="memory-disk"
+        cachePolicy={props.cachePolicy}
         accessible={false}
         onLoad={(event) => {
           setLoaded(true);

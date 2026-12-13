@@ -9,6 +9,7 @@ import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/Fi
 import { PresentationSource } from "../../components/ui/NativePresentation";
 import { useMediaActions } from "../../state/mediaActions";
 import { type MediaActionsSource } from "../../lib/mediaActionsSource";
+import { usePavraMediaUri } from "../../lib/usePavraMediaUri";
 import { MediaActionsMenu } from "../../components/MediaActionsMenu";
 
 function ResolvedWorkspaceFileImagePreview(props: {
@@ -22,7 +23,22 @@ function ResolvedWorkspaceFileImagePreview(props: {
   const [preview, setPreview] = useState<FilePreviewSource | null>(null);
   const sourceIdentifier = useId();
   const mediaActions = useMediaActions(props.actionsSource);
-  const imageSource = { uri: props.uri, cache: "force-cache" as const };
+  const resolved = usePavraMediaUri(props.uri, {
+    mimeType: props.actionsSource?.mimeType,
+  });
+  if (resolved.loading) {
+    return <FilePreviewLoading message={gt`Preparing image preview...`} background="card" />;
+  }
+  const effectiveError =
+    loadError ??
+    (resolved.error ? resolved.error.message || gt`The image could not be rendered.` : null);
+  const displayUri = resolved.uri;
+  const imageSource =
+    displayUri === null
+      ? null
+      : resolved.isPavra
+        ? { uri: displayUri }
+        : { uri: displayUri, cache: "force-cache" as const };
 
   return (
     <View className="relative flex-1 bg-subtle" style={{ marginTop: barOverlap }}>
@@ -33,38 +49,41 @@ function ResolvedWorkspaceFileImagePreview(props: {
           accessibilityHint={
             mediaActions.actions.length > 0 ? gt`Touch and hold for media actions` : undefined
           }
-          disabled={loadError !== null}
+          disabled={effectiveError !== null || displayUri === null}
           className="flex-1 p-4 active:bg-subtle-strong"
-          onPress={() =>
+          onPress={() => {
+            if (displayUri === null) return;
             setPreview({
               kind: "image",
               uri: props.uri,
               name: props.accessibilityLabel,
               sourceIdentifier,
               actionsSource: props.actionsSource,
-            })
-          }
+            });
+          }}
         >
-          <PresentationSource identifier={sourceIdentifier} style={{ flex: 1 }}>
-            <Image
-              accessible={false}
-              source={imageSource}
-              className="h-full w-full"
-              resizeMode="contain"
-              onLoadStart={() => setLoadError(null)}
-              onError={(event) => {
-                setLoadError(event.nativeEvent.error || gt`The image could not be rendered.`);
-              }}
-            />
-          </PresentationSource>
+          {imageSource !== null ? (
+            <PresentationSource identifier={sourceIdentifier} style={{ flex: 1 }}>
+              <Image
+                accessible={false}
+                source={imageSource}
+                className="h-full w-full"
+                resizeMode="contain"
+                onLoadStart={() => setLoadError(null)}
+                onError={(event) => {
+                  setLoadError(event.nativeEvent.error || gt`The image could not be rendered.`);
+                }}
+              />
+            </PresentationSource>
+          ) : null}
         </Pressable>
       </MediaActionsMenu>
-      {loadError !== null ? (
+      {effectiveError !== null ? (
         <View
           pointerEvents="none"
           className="absolute inset-0 items-center justify-center bg-card px-6"
         >
-          <EmptyState title={gt`Image unavailable`} detail={loadError} />
+          <EmptyState title={gt`Image unavailable`} detail={effectiveError} />
         </View>
       ) : null}
       <FilePreviewModal source={preview} onRequestClose={() => setPreview(null)} />

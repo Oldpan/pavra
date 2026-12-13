@@ -1,5 +1,4 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { canCreateProjectInEnvironment } from "@t3tools/client-runtime/operations/projects";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -10,8 +9,9 @@ import {
   type EnvironmentId,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
+  type ThreadId,
 } from "@t3tools/contracts";
-import { useGT, useMessages } from "gt-react-native";
+import { part, plural, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
 import { View } from "react-native";
 
@@ -28,32 +28,58 @@ import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { OpenThread } from "../home/HostPressurePill";
 
+import {
+  buildMemoryReadRequest,
+  buildMemorySaveRequest,
+  buildPersonalOpenRequest,
+  buildSupervisorOpenRequest,
+  classifyMemorySaveResult,
+  doesMemorySnapshotMatchTarget,
+  isExpectedRoleThread,
+  resolveMobilePavraTargets,
+  resolveMobileThreadMemoryTarget,
+  type MobilePavraSupervisorTarget,
+  type MobilePavraThreadMemoryTarget,
+  type PavraAgentRole,
+} from "./assistantTargets.logic";
+
+export { resolveMobileThreadMemoryTarget };
+
+type BusyKind = "personal" | "supervisor" | "memory" | null;
+
 function useAssistantCommand() {
   const gt = useGT();
   const m = useMessages();
   const command = useAtomCommand(projectEnvironment.pavraAssistant, { reportFailure: false });
   const lock = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const request = async (environmentId: EnvironmentId, input: PavraAssistantRequest) => {
+  const [busyKind, setBusyKind] = useState<BusyKind>(null);
+  const request = async (
+    environmentId: EnvironmentId,
+    input: PavraAssistantRequest,
+    kind: Exclude<BusyKind, null>,
+  ) => {
     if (lock.current) return;
     lock.current = true;
-    setBusy(true);
-    try {
-      const result = await command({ environmentId, input });
-      if (result._tag === "Success") return result.value;
-      if (!isAtomCommandInterrupted(result)) {
-        Dialog.alert(
-          input.action === "save" ? gt`Could not save memory` : gt`Could not open your assistant`,
-          thrownErrorMessage(squashAtomCommandFailure(result), m) ??
-            gt`Check the connection and try again.`,
-        );
-      }
-    } finally {
-      lock.current = false;
-      setBusy(false);
+    setBusyKind(kind);
+    const result = await command({ environmentId, input });
+    lock.current = false;
+    setBusyKind(null);
+    if (result._tag === "Success") return result.value;
+    if (!isAtomCommandInterrupted(result)) {
+      Dialog.alert(
+        input.action === "save"
+          ? gt`Could not save memory`
+          : input.action === "read"
+            ? gt`Could not load memory`
+            : input.role === "supervisor"
+              ? gt`Could not open machine supervisor`
+              : gt`Could not open your assistant`,
+        thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+          gt`Check the connection and try again.`,
+      );
     }
   };
-  return { busy, request };
+  return { busy: busyKind !== null, busyKind, request };
 }
 
 export function AssistantEntry(props: {
@@ -62,70 +88,264 @@ export function AssistantEntry(props: {
 }) {
   const gt = useGT();
   const { environments } = useEnvironments();
-  const { busy, request } = useAssistantCommand();
-  const targets = environments.filter(
-    (entry) =>
-      (props.environmentId === null || props.environmentId === entry.environmentId) &&
-      entry.serverConfig?.pavraAssistant &&
-      canCreateProjectInEnvironment(entry.connection.phase),
-  );
-  const first = targets[0];
-  if (!first) return null;
-  const label = gt`Personal assistant`;
-  const open = async (environmentId: EnvironmentId) => {
-    const result = await request(environmentId, { action: "open", initialTitle: label });
-    if (result) props.onOpenThread({ environmentId, threadId: result.threadId });
+  const { busy, busyKind, request } = useAssistantCommand();
+
+  const resolved = resolveMobilePavraTargets({
+    environments,
+    selectedEnvironmentId: props.environmentId,
+  });
+
+  const personalLabel = gt`Personal assistant`;
+  const supervisorLabel = gt`Machine supervisor`;
+  const supervisorsLabel = gt`Machine supervisors`;
+
+  const openPersonal = async (environmentId: EnvironmentId) => {
+    const result = await request(
+      environmentId,
+      buildPersonalOpenRequest(personalLabel),
+      "personal",
+    );
+    if (!result) return;
+    if (!isExpectedRoleThread("personal", result.threadId)) {
+      Dialog.alert(gt`Could not open your assistant`);
+      return;
+    }
+    props.onOpenThread({ environmentId, threadId: result.threadId });
   };
-  if (targets.length === 1) {
+
+  const openSupervisor = async (supervisor: MobilePavraSupervisorTarget) => {
+    if (!supervisor.connected) return;
+    const result = await request(
+      supervisor.environmentId,
+      buildSupervisorOpenRequest(),
+      "supervisor",
+    );
+    if (!result) return;
+    if (!isExpectedRoleThread("supervisor", result.threadId)) {
+      Dialog.alert(gt`Could not open machine supervisor`);
+      return;
+    }
+    props.onOpenThread({ environmentId: supervisor.environmentId, threadId: result.threadId });
+  };
+
+  if (resolved.mode === "standalone") {
+    const first = resolved.personalTargets[0];
+    if (!first) return null;
+    if (resolved.personalTargets.length === 1) {
+      return (
+        <ListActionRow
+          icon="brain"
+          label={personalLabel}
+          detail={first.label}
+          loading={busyKind === "personal"}
+          disabled={busy}
+          onPress={() => void openPersonal(first.environmentId)}
+        />
+      );
+    }
     return (
-      <ListActionRow
-        icon="brain"
-        label={label}
-        detail={first.label}
-        loading={busy}
-        onPress={() => void open(first.environmentId)}
-      />
+      <Menu
+        accessibilityLabel={personalLabel}
+        accessibilityRole="button"
+        actions={resolved.personalTargets.map((entry) => ({
+          id: entry.environmentId,
+          title: entry.label,
+        }))}
+        onPressAction={({ nativeEvent }) => {
+          const selected = resolved.personalTargets.find(
+            (entry) => entry.environmentId === nativeEvent.event,
+          );
+          if (selected) void openPersonal(selected.environmentId);
+        }}
+      >
+        <View className="bg-grouped-card">
+          <ListRowLayout
+            icon="brain"
+            label={personalLabel}
+            detail={busyKind === "personal" ? gt`Opening…` : gt`Computer`}
+          />
+        </View>
+      </Menu>
     );
   }
+
+  const singleCoordinator =
+    resolved.personalTargets.length === 1 ? resolved.personalTargets[0] : null;
+  const singleSupervisor =
+    resolved.visibleSupervisors.length === 1 ? resolved.visibleSupervisors[0] : null;
+  const connectedSupervisorCount = resolved.visibleSupervisors.filter(
+    (entry) => entry.connected,
+  ).length;
+  const count = connectedSupervisorCount;
+
   return (
-    <Menu
-      accessibilityLabel={label}
-      accessibilityRole="button"
-      actions={targets.map((entry) => ({ id: entry.environmentId, title: entry.label }))}
-      onPressAction={({ nativeEvent }) => {
-        const selected = targets.find((entry) => entry.environmentId === nativeEvent.event);
-        if (selected) void open(selected.environmentId);
-      }}
-    >
-      <View>
-        <ListRowLayout icon="brain" label={label} detail={busy ? gt`Opening…` : gt`Computer`} />
-      </View>
-    </Menu>
+    <View>
+      {singleCoordinator ? (
+        <ListActionRow
+          icon="brain"
+          label={personalLabel}
+          detail={singleCoordinator.label}
+          loading={busyKind === "personal"}
+          disabled={busy}
+          onPress={() => void openPersonal(singleCoordinator.environmentId)}
+        />
+      ) : resolved.personalTargets.length > 1 ? (
+        <Menu
+          accessibilityLabel={personalLabel}
+          accessibilityRole="button"
+          actions={resolved.personalTargets.map((entry) => ({
+            id: entry.environmentId,
+            title: entry.label,
+          }))}
+          onPressAction={({ nativeEvent }) => {
+            const selected = resolved.personalTargets.find(
+              (entry) => entry.environmentId === nativeEvent.event,
+            );
+            if (selected) void openPersonal(selected.environmentId);
+          }}
+        >
+          <View className="bg-grouped-card">
+            <ListRowLayout
+              icon="brain"
+              label={personalLabel}
+              detail={busyKind === "personal" ? gt`Opening…` : gt`Computer`}
+            />
+          </View>
+        </Menu>
+      ) : (
+        <ListActionRow
+          icon="brain"
+          label={personalLabel}
+          detail={
+            resolved.offlineCoordinatorName
+              ? gt`${{ machine: resolved.offlineCoordinatorName }} offline`
+              : gt`Coordinator offline`
+          }
+          disabled
+          onPress={() => {}}
+        />
+      )}
+
+      {resolved.visibleSupervisors.length > 0 ? (
+        <View className="border-t border-border-subtle">
+          {singleSupervisor ? (
+            <ListActionRow
+              icon="server.rack"
+              label={supervisorLabel}
+              detail={
+                singleSupervisor.connected
+                  ? singleSupervisor.machineName
+                  : gt`${{ machine: singleSupervisor.machineName }} offline`
+              }
+              loading={busyKind === "supervisor"}
+              disabled={!singleSupervisor.connected || busy}
+              onPress={() => void openSupervisor(singleSupervisor)}
+            />
+          ) : connectedSupervisorCount === 0 ? (
+            <ListActionRow
+              icon="server.rack"
+              label={supervisorsLabel}
+              detail={gt`Offline`}
+              disabled
+              onPress={() => {}}
+            />
+          ) : (
+            <Menu
+              accessibilityLabel={supervisorsLabel}
+              accessibilityRole="button"
+              title={supervisorsLabel}
+              actions={resolved.visibleSupervisors.map((entry) => ({
+                id: entry.environmentId,
+                title: entry.machineName,
+                subtitle: entry.connected ? undefined : gt`Offline`,
+                attributes: entry.connected ? undefined : { disabled: true },
+              }))}
+              onPressAction={({ nativeEvent }) => {
+                const selected = resolved.visibleSupervisors.find(
+                  (entry) => entry.environmentId === nativeEvent.event && entry.connected,
+                );
+                if (selected) void openSupervisor(selected);
+              }}
+            >
+              <View className="bg-grouped-card">
+                <ListRowLayout
+                  icon="server.rack"
+                  label={supervisorsLabel}
+                  detail={
+                    busyKind === "supervisor"
+                      ? gt`Opening…`
+                      : gt`${plural(
+                          { count },
+                          {
+                            one: part`${{ count }} machine`,
+                            other: part`${{ count }} machines`,
+                          },
+                        )}`
+                  }
+                />
+              </View>
+            </Menu>
+          )}
+        </View>
+      ) : null}
+    </View>
   );
 }
 
 interface Editor {
+  readonly role: PavraAgentRole;
   readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
   readonly label: string;
   readonly snapshot: PavraAssistantSnapshot;
 }
 
-export function useAssistantMemory(environmentId: EnvironmentId, threadId: string, label: string) {
+export function useAssistantMemory(target: MobilePavraThreadMemoryTarget | null) {
   const gt = useGT();
   const { busy, request } = useAssistantCommand();
   const [editor, setEditor] = useState<Editor | null>(null);
   const open = async () => {
-    const snapshot = await request(environmentId, { action: "read" });
+    if (!target) return;
+    const snapshot = await request(
+      target.environmentId,
+      buildMemoryReadRequest(target.role),
+      "memory",
+    );
     if (!snapshot) return;
-    if (snapshot.threadId !== threadId) {
-      Dialog.alert(gt`Reopen your personal assistant to edit memory.`);
+    if (
+      !doesMemorySnapshotMatchTarget({
+        role: target.role,
+        snapshot,
+        expectedThreadId: target.threadId,
+      })
+    ) {
+      Dialog.alert(
+        target.role === "supervisor"
+          ? gt`Reopen this machine supervisor to edit memory.`
+          : gt`Reopen your personal assistant to edit memory.`,
+      );
       return;
     }
-    setEditor({ environmentId, label, snapshot });
+    setEditor({
+      role: target.role,
+      environmentId: target.environmentId,
+      threadId: target.threadId,
+      label: target.label,
+      snapshot,
+    });
   };
   const sheet =
-    editor && editor.environmentId === environmentId && editor.snapshot.threadId === threadId ? (
-      <MemorySheet editor={editor} close={() => setEditor(null)} />
+    target &&
+    editor &&
+    editor.role === target.role &&
+    editor.environmentId === target.environmentId &&
+    editor.threadId === target.threadId &&
+    editor.snapshot.threadId === target.threadId ? (
+      <MemorySheet
+        key={`${editor.role}:${editor.environmentId}:${editor.threadId}`}
+        editor={editor}
+        close={() => setEditor(null)}
+      />
     ) : null;
   return { open, busy, sheet };
 }
@@ -137,26 +357,46 @@ function MemorySheet({ editor, close }: { readonly editor: Editor; readonly clos
   const [content, setContent] = useState(snapshot.content);
   const [changed, setChanged] = useState<PavraAssistantSnapshot | null>(null);
   const tooLong = content.trimEnd().split(/\r\n?|\n/).length > PAVRA_MEMORY_LINES;
+  const isSupervisor = editor.role === "supervisor";
   const save = async () => {
-    const result = await request(editor.environmentId, {
-      action: "save",
-      id: snapshot.id,
-      revision: snapshot.revision,
-      content,
-    });
+    const result = await request(
+      editor.environmentId,
+      buildMemorySaveRequest({ role: editor.role, snapshot, content }),
+      "memory",
+    );
     if (!result) return;
-    if (result.conflict) setChanged(result);
+    const outcome = classifyMemorySaveResult({
+      role: editor.role,
+      expectedThreadId: editor.threadId,
+      expectedId: snapshot.id,
+      result,
+    });
+    if (outcome.kind === "mismatch") {
+      Dialog.alert(
+        isSupervisor
+          ? gt`Reopen this machine supervisor to edit memory.`
+          : gt`Reopen your personal assistant to edit memory.`,
+      );
+      return;
+    }
+    if (outcome.kind === "conflict") setChanged(outcome.latest);
     else close();
   };
   return (
-    <Sheet title={gt`Assistant memory`} onClose={close} dismissDisabled={busy}>
+    <Sheet
+      title={isSupervisor ? gt`Supervisor memory` : gt`Assistant memory`}
+      onClose={close}
+      dismissDisabled={busy}
+    >
       <SheetScrollView
         automaticallyAdjustKeyboardInsets
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 12, gap: 12 }}
       >
         <AppText textRole="footnote" className="text-foreground-muted">
-          {gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with the selected model on your next message.`}
+          {isSupervisor
+            ? gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with this machine's supervisor on your next message.`
+            : gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with the selected model on your next message.`}
         </AppText>
         <AppTextInput
           multiline
@@ -166,8 +406,12 @@ function MemorySheet({ editor, close }: { readonly editor: Editor; readonly clos
           maxLength={PAVRA_MEMORY_CHARS}
           value={content}
           editable={!busy}
-          accessibilityLabel={gt`Assistant memory`}
-          placeholder={gt`What should Pavra remember about you?`}
+          accessibilityLabel={isSupervisor ? gt`Supervisor memory` : gt`Assistant memory`}
+          placeholder={
+            isSupervisor
+              ? gt`What should this machine supervisor remember?`
+              : gt`What should Pavra remember about you?`
+          }
           onChangeText={setContent}
         />
         <AppText

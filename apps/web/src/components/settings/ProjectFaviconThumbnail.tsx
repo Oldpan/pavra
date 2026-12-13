@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { type ReactNode, useState } from "react";
 
@@ -40,7 +41,7 @@ export function ProjectFaviconThumbnail(props: {
     >
       {!imageLoaded ? props.fallback : null}
       {showImage ? (
-        <img
+        <MediaImage
           key={url}
           alt=""
           className={`absolute max-h-8 max-w-8 rounded-sm object-contain${imageLoaded ? "" : " invisible"}`}

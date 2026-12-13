@@ -123,7 +123,14 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
+import { PavraToolkit } from "./toolkits/pavra/tools.ts";
+import * as PavraHandlers from "./toolkits/pavra/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
+import {
+  isPavraAgentScope,
+  isPavraBlockedOrchestrationTool,
+  pavraOrchestrationDenied,
+} from "./pavraPolicy.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -1577,6 +1584,23 @@ const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandle
 
 export const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
+const layerPavraVisibility = McpServer.visibility(
+  Effect.succeed(
+    // Untraced: runs once per tool on every list request.
+    Effect.fnUntraced(function* ({ method, target }: McpServer.MiddlewareOptions) {
+      if (method !== "tools/list" || !isPavraBlockedOrchestrationTool(target)) return true;
+      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      return !isPavraAgentScope(Option.getOrUndefined(scope));
+    }),
+  ),
+  { global: true },
+);
+
+export const layerPavraToolkit = Layer.mergeAll(
+  toolkitRegistration(PavraToolkit, PavraHandlers.layer),
+  layerPavraVisibility,
+);
+
 const layerWorktreeToolkitRegistration = toolkitRegistration(
   WorktreeToolkit,
   WorktreeHandlers.layer,
@@ -1683,6 +1707,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  layerPavraToolkit,
 );
 
 const enabledWhenFallbackClient = {
@@ -1694,11 +1719,18 @@ const enabledWhenFallbackClient = {
 const isToolRegistrationEnabled = (
   annotations: Context.Context<never>,
   initializePayload?: (typeof McpSchema.Initialize.payloadSchema)["Type"],
+  toolName?: string,
 ): boolean => {
+  const fiber = Fiber.getCurrent();
+  if (toolName !== undefined && isPavraBlockedOrchestrationTool(toolName)) {
+    const scope = fiber
+      ? Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext)
+      : undefined;
+    if (isPavraAgentScope(scope)) return false;
+  }
   const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
   if (enabledWhen === undefined) return true;
   if (initializePayload !== undefined) return enabledWhen(initializePayload);
-  const fiber = Fiber.getCurrent();
   const client = fiber
     ? Context.getOrUndefined(fiber.context, McpSchema.McpServerClient)
     : undefined;
@@ -1715,7 +1747,7 @@ const layerToolExposure = Layer.effect(
           name: tool.name,
           description: tool.description ?? "",
           inputSchema: tool.inputSchema,
-          isEnabled: () => isToolRegistrationEnabled(annotations),
+          isEnabled: () => isToolRegistrationEnabled(annotations, undefined, tool.name),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
@@ -1779,6 +1811,17 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
             new McpSchema.InvalidParams({ message: `Cannot invoke '${name}' via tool_call.` }),
           );
         }
+        if (isPavraAgentScope(invocation) && isPavraBlockedOrchestrationTool(name)) {
+          const denied = pavraOrchestrationDenied(name);
+          const encoded = { _tag: denied._tag, code: denied.code, message: denied.message };
+          return Effect.succeed(
+            new McpSchema.CallToolResult({
+              isError: true,
+              structuredContent: encoded,
+              content: [{ type: "text", text: encodeJsonText(encoded) }],
+            }),
+          );
+        }
         const rawArgs = record?.arguments;
         if (
           rawArgs !== undefined &&
@@ -1822,7 +1865,11 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
                   const entry = server.tools.find(
                     (candidate) =>
                       candidate.tool.name === name &&
-                      isToolRegistrationEnabled(candidate.annotations, client.initializePayload),
+                      isToolRegistrationEnabled(
+                        candidate.annotations,
+                        client.initializePayload,
+                        candidate.tool.name,
+                      ),
                   );
                   if (entry !== undefined) {
                     return Effect.succeed(
@@ -1863,7 +1910,11 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const currentScope = Option.getOrUndefined(scope);
+      if (isPavraAgentScope(currentScope) && isPavraBlockedOrchestrationTool(target)) {
+        return false;
+      }
+      const providerSessionId = currentScope?.thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&

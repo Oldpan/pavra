@@ -1,0 +1,58 @@
+Pavra Noise_NK_25519_ChaChaPoly_SHA256 E2EE Module
+===================================================
+
+This directory contains Derivative Works adapted from Paseo's Noise protocol
+implementation (`packages/relay/src/noise/`), originally licensed under the
+Apache License, Version 2.0:
+
+  Copyright (c) 2025-present Mohamed Boudra
+  Licensed under the Apache License, Version 2.0 (see ./LICENSE).
+
+Paseo did not ship a separate root NOTICE file; the copyright notice and full
+Apache License, Version 2.0 text from Paseo's `LICENSE` file are preserved
+verbatim in `./LICENSE`.
+
+Summary of Modifications for Pavra
+----------------------------------
+- `cipherState.ts` (derived from Paseo `cipher-state.ts`):
+  - Added `NOISE_MAX_PLAINTEXT_BYTES` (65519), `NOISE_MAX_NONCE`, and pure
+    `Uint8Array` copying/validation helpers (`copyBytes`, `isUint8Array`) so
+    caller buffers (including Node Buffer views) are never mutated or zeroed.
+  - Replaced `class NoiseProtocolError extends Error` with `noiseProtocolError`
+    to stay portable and compliant with this repository's lint rules.
+  - Cleared previous key material when re-keying `CipherState` and rejected
+    ciphertext shorter than the 16-byte Poly1305 tag before AEAD decryption.
+- `symmetricState.ts` (derived from Paseo `symmetric-state.ts`):
+  - Replaced `TextEncoder` with a pure ASCII byte encoder for Noise protocol
+    names, avoiding runtime globals.
+  - Wiped superseded chaining keys, temporary HKDF key/info buffers, and
+    derived key copies on `mixKey`, `split`, and `clear`.
+- `handshake.ts` (derived from Paseo `index.ts`):
+  - Removed implicit `globalThis.crypto` randomness (`generateNoiseKeyPair`);
+    all randomness is injected explicitly via `randomBytes(length)`.
+  - Defensively copied all caller-supplied static/ephemeral keys so internal
+    zeroization on `split()` or `destroy()` never clears caller keys.
+  - Added fail-closed `destroy()` cleanup on mid-message handshake errors.
+- `index.ts` (new Pavra E2EE facade over `handshake.ts` and `cipherState.ts`):
+  - Exposed the fixed synchronous Pavra API: `noisePublicKey`,
+    `createClientHandshake`, `acceptHostHandshake`, and `PavraCipher`.
+  - Pinned protocol `Noise_NK_25519_ChaChaPoly_SHA256`, UTF-8 prologue
+    `'pavra-relay-e2ee/1'`, empty 48-byte handshake messages, out-of-band host
+    public key pinning, single-use handshakes, 65519-byte max plaintext, and
+    fail-closed cipher destruction on any `open()` failure (reflection, replay,
+    dropped/out-of-order frame, or decryption/framing error).
+  - No legacy Paseo encryption code was copied.
+- `noise.test.ts` (derived from Paseo `noise.test.ts` and expanded for Pavra):
+  - Removed `Buffer` usage in favor of pure `Uint8Array` helpers.
+  - Retained the official Noise_NK_25519_ChaChaPoly_SHA256 vector tests and
+    added full coverage for the Pavra API, bidirectional and multi-channel
+    sessions, replay/reflection/drop destruction, wrong host, malicious
+    ciphertext, boundary sizes, caller key preservation, and lifecycle cleanup.
+
+Third-Party Test Vectors
+------------------------
+`fixtures/nk-25519-chachapoly-sha256.json` is reused verbatim from Paseo
+`packages/relay/src/noise/fixtures/nk-25519-chachapoly-sha256.json`, which
+incorporates Noise Protocol Framework rev 34 test vectors sourced from:
+- https://raw.githubusercontent.com/rweather/noise-c/master/tests/vector/cacophony.txt
+- https://raw.githubusercontent.com/rweather/noise-c/master/tests/vector/noise-c-basic.txt

@@ -9,9 +9,21 @@ import {
   findLinkedRoute,
   findStackRoute,
   restoreDraftLinkState,
+  pathForAppNavigation,
   shouldHandleAppLink,
   updateLinkedRoute,
 } from "./appLinking";
+
+it("opens manual pairing for a system link without keeping its grant in navigation history", () => {
+  const link =
+    "pair?pairingUrl=https%3A%2F%2Fbad.example%2F%23token%3Dcode&routeFor=saved&autoConnect=1";
+  expect(pathForAppNavigation(link)).toBe("connections/new?mode=direct");
+  expect(pathForAppNavigation("/pair/#token=code")).toBe("connections/new?mode=direct");
+  expect(pathForAppNavigation("threads/a/pair?prompt=hello")).toBe("threads/a/pair?prompt=hello");
+  expect(pathForAppNavigation("connections/new?autoConnect=1")).toBe(
+    "connections/new?autoConnect=1",
+  );
+});
 
 describe("shouldHandleAppLink", () => {
   it.each([`${PAVRA.scheme}://`, `${PAVRA.scheme}-dev://`, `${PAVRA.scheme}-preview://`])(

@@ -1,5 +1,4 @@
 {
-  "eb7a98801da6a8d7": "Este directorio de T3 no está disponible",
   "a296e790f9a214aa": ["¿Cambiar a ", ["requestedApp"], "?"],
   "0ce4afa127b42905": [
     "Al cambiar, se cerrará ",
@@ -28,7 +27,6 @@
   "72dea87608e4858d": ["Actualizar a ", ["version"]],
   "542df728e6d87def": "Busca actualizaciones en la página de versiones.",
   "c53bda742e62e95f": "Abrir versiones",
-  "1b72f23fba113a64": "Esta versión de T3 Code no admite el historial de migraciones de la base de datos. Usa la compilación que escribió por última vez en la base de datos o instala una actualización compatible.",
   "2a1bb6d6e945a5e9": "Copiar detalles",
   "36376190a4b2e0fa": "Salir",
   "8ac85f6f6b935f15": "El servidor no escribió ninguna salida.",
@@ -235,5 +233,6 @@
   "3a7f885966f72d33": "Una nueva versión de Pavra está lista para instalarse.",
   "7f9160a24d67cd9f": ["Pavra ", ["version"], " está listo para instalarse."],
   "23be58b0d1933815": "Pavra se reiniciará para instalarla. Las tareas en ejecución se interrumpirán.",
-  "5bbc3b453a0abf9f": "Pavra cargará esta interfaz al iniciarse. Puedes volver a la anterior desde Ver."
+  "5bbc3b453a0abf9f": "Pavra cargará esta interfaz al iniciarse. Puedes volver a la anterior desde Ver.",
+  "91f7613cf00bb8b6": "Esta versión de Pavra no puede abrir esta base de datos. Usa la última versión de Pavra que escribió en ella."
 }

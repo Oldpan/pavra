@@ -1,9 +1,12 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   directories: new Set<string>(),
   deleted: vi.fn(),
   download: vi.fn(),
+  pavraDownload: vi.fn(),
+  write: vi.fn(),
   copy: vi.fn(),
   share: vi.fn(),
   shareFromSource: vi.fn(),
@@ -56,10 +59,18 @@ vi.mock("expo-file-system", () => {
     async copy(destination: File): Promise<void> {
       await mocks.copy(this.uri, destination.uri);
     }
+
+    async write(content: Uint8Array): Promise<void> {
+      await mocks.write(this.uri, content);
+    }
   }
 
   return { Directory, File, Paths: { cache: "file:///cache" } };
 });
+
+vi.mock("./pavraMedia", () => ({
+  downloadPavraUrlToFile: (...args: ReadonlyArray<unknown>) => mocks.pavraDownload(...args),
+}));
 
 vi.mock("expo", () => ({ requireNativeModule: () => ({ openFile: mocks.open }) }));
 
@@ -74,6 +85,7 @@ vi.mock("./shareFileFromSource", () => ({ shareFileFromSource: mocks.shareFromSo
 import {
   downloadAndShareAttachment,
   downloadAttachmentForPreview,
+  openAttachmentInViewer,
   shareLocalAttachment,
 } from "./attachmentDownload";
 import { isForegroundHandoffActive } from "./foreground-handoff";
@@ -90,12 +102,16 @@ beforeEach(() => {
   mocks.directories.clear();
   mocks.deleted.mockReset();
   mocks.download.mockReset();
+  mocks.pavraDownload.mockReset();
+  mocks.write.mockReset();
   mocks.copy.mockReset();
   mocks.share.mockReset();
   mocks.shareFromSource.mockReset();
   mocks.available.mockReset();
   mocks.uuid.mockReset();
   mocks.download.mockImplementation(async (_url: string, file: { uri: string }) => file);
+  mocks.pavraDownload.mockResolvedValue({ sizeBytes: 4, contentType: "application/pdf" });
+  mocks.write.mockResolvedValue(undefined);
   mocks.copy.mockResolvedValue(undefined);
   mocks.share.mockResolvedValue(undefined);
   mocks.shareFromSource.mockResolvedValue(undefined);
@@ -175,5 +191,50 @@ describe("attachment preview files", () => {
     expect(mocks.share).toHaveBeenCalledWith(mocks.copy.mock.calls[0]![1], expect.any(Object));
     expect(mocks.download).not.toHaveBeenCalled();
     expect(mocks.deleted).not.toHaveBeenCalled();
+  });
+
+  it("downloads *.pavra.invalid URLs through Pavra transport without calling native downloadFileAsync", async () => {
+    const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(3));
+    const pavraUrl = `${pavraOrigin}/api/assets/tok/report.pdf`;
+    const controller = new AbortController();
+
+    const preview = await downloadAttachmentForPreview({
+      url: pavraUrl,
+      attachment: input.attachment,
+      signal: controller.signal,
+    });
+    expect(preview?.uri.endsWith("/report.pdf")).toBe(true);
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.pavraDownload).toHaveBeenCalledWith(
+      pavraUrl,
+      expect.objectContaining({ uri: preview!.uri }),
+      controller.signal,
+    );
+    preview?.dispose();
+    expect(mocks.deleted).toHaveBeenCalledTimes(1);
+
+    await openAttachmentInViewer({
+      uri: pavraUrl,
+      attachment: input.attachment,
+      signal: controller.signal,
+    });
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.open).toHaveBeenCalledWith(
+      expect.stringMatching(/^file:\/\/\/cache\/.+\/report\.pdf$/),
+      "application/pdf",
+    );
+  });
+
+  it("cleans up the temp directory and skips native download when a *.pavra.invalid transfer fails", async () => {
+    mocks.pavraDownload.mockRejectedValueOnce(new TypeError("Invalid Pavra relay address."));
+    await expect(
+      downloadAttachmentForPreview({
+        url: "http://bad.pavra.invalid/report.pdf",
+        attachment: input.attachment,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow(/Could not download/);
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.deleted).toHaveBeenCalledTimes(1);
   });
 });

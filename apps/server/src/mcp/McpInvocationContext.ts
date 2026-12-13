@@ -2,6 +2,7 @@ import {
   type AgentFeedbackMode,
   type AuthMcpClientAccess,
   type EnvironmentId,
+  isPavraAgentThread,
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
@@ -226,6 +227,21 @@ export const hiddenFromOutsideClients = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope === undefined || scope.thread !== undefined;
+};
+
+/**
+ * `McpSchema.EnabledWhen` for Pavra personal assistant and supervisor tools: hidden from outside
+ * clients, peer links, subagents, and ordinary threads. Handlers still enforce caller checks.
+ */
+export const pavraAgentThreadsOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return (
+    scope?.client === undefined &&
+    scope?.thread !== undefined &&
+    scope.thread.subagent !== true &&
+    isPavraAgentThread(scope.thread.threadId)
+  );
 };
 
 /** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */

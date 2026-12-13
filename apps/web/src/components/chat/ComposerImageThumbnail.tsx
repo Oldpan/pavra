@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import { memo, useLayoutEffect, useState, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
@@ -66,7 +67,7 @@ export const ComposerImageThumbnail = memo(function ComposerImageThumbnail({
   return src && failedSrc !== src ? (
     <span className="relative block size-full">
       {loadedSrc !== src && fallback}
-      <img
+      <MediaImage
         ref={(image) => {
           if (image?.complete && image.naturalWidth > 0) setLoadedSrc(src);
         }}

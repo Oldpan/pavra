@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import { mFallback } from "gt-i18n";
@@ -114,6 +115,34 @@ describe("connection routes", () => {
     expect(
       connectionRouteLabelText(direct("ts", "http://desk.tail1234.ts.net:3773/"), resolve),
     ).toBe("Tailscale");
+  });
+
+  it("labels canonical *.pavra.invalid routes as Pavra encrypted relay instead of their hex hostname", () => {
+    const resolve: M = (encodedMsg, options) => {
+      const english = mFallback(encodedMsg, options);
+      return `[${english}]` as typeof english;
+    };
+    const key = new Uint8Array(32).fill(9);
+    const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", key);
+    const loopbackRelayOrigin = pavraRelayOrigin("ws://127.0.0.1:24879", key);
+    const pavraRoute = direct("pavra", `${pavraOrigin}/`);
+    const loopbackRelayRoute = direct("pavra-lo", `${loopbackRelayOrigin}/`);
+
+    expect(connectionRouteLabelText(pavraRoute)).toBe("Pavra encrypted relay");
+    expect(connectionRouteLabelText(pavraRoute, resolve)).toBe("[Pavra encrypted relay]");
+    expect(connectionRouteLabelText(loopbackRelayRoute)).toBe("Pavra encrypted relay");
+    expect(connectionRouteLabelText(pavraRoute)).not.toContain(".pavra.invalid");
+
+    // Malformed or downgraded *.pavra.invalid routes fail closed without exposing raw hex names.
+    expect(connectionRouteLabelText(direct("pavra-bad", "https://bad.pavra.invalid/"))).toBe(
+      "Remote link",
+    );
+    expect(
+      connectionRouteLabelText(
+        direct("pavra-http", `${pavraOrigin.replace("https://", "http://")}/`),
+      ),
+    ).toBe("Remote link");
+    expect(connectionRouteLabelText(PUBLIC)).toBe("desk.example.com");
   });
 
   it("places a new route after faster kinds and ahead of T3 Connect", () => {

@@ -66,6 +66,7 @@ import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as PavraAssistant from "../pavra/PavraAssistant.ts";
+import * as PavraTaskEngine from "../pavra/PavraTaskEngine.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -426,7 +427,8 @@ export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
 
 export const layerProduction = Layer.mergeAll(
-  PavraAssistant.layer.pipe(
+  PavraTaskEngine.layer.pipe(
+    Layer.provideMerge(PavraAssistant.layer),
     Layer.provide(Layer.merge(layerThreadLaunchProvided, layerThreadManagementProvided)),
   ),
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),

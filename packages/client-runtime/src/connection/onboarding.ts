@@ -5,6 +5,7 @@ import type {
   EnvironmentId,
   ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
+import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -119,10 +120,48 @@ export class ConnectionOnboarding extends Context.Service<
   }
 >()("@t3tools/client-runtime/connection/onboarding/ConnectionOnboarding") {}
 
+function parseValidatedPavraRelayUrl(httpBaseUrl: string) {
+  const parsed = parsePavraRelayUrl(httpBaseUrl);
+  if (parsed !== null && new URL(httpBaseUrl).protocol !== "https:") {
+    throw new TypeError("Invalid Pavra relay address or frame.");
+  }
+  return parsed;
+}
+
+function pavraDpopRequiredError() {
+  return new ConnectionBlockedError({
+    reason: "authentication",
+    ...translatableDetail(msg("This device could not sign the pairing request.")),
+    hop: "device",
+  });
+}
+
 const resolvePairingTarget = Effect.fn("clientRuntime.connection.onboarding.resolvePairingTarget")(
   function* (input: PairingConnectionInput) {
     return yield* Effect.try({
-      try: () => resolveRemotePairingTarget(input),
+      try: () => {
+        const rawPairingUrl = input.pairingUrl?.trim() ?? "";
+        let outerUrl: URL | null = null;
+        if (rawPairingUrl.length > 0) {
+          try {
+            outerUrl = new URL(rawPairingUrl);
+          } catch {
+            // Let resolveRemotePairingTarget report RemotePairingUrlInvalidError below.
+          }
+          if (outerUrl !== null) {
+            const outerPavra = parsePavraRelayUrl(outerUrl);
+            if (outerPavra !== null && outerUrl.searchParams.has("host")) {
+              throw new TypeError("Invalid Pavra relay address or frame.");
+            }
+          }
+        }
+        const target = resolveRemotePairingTarget(input);
+        const pavraRelay = parseValidatedPavraRelayUrl(target.httpBaseUrl);
+        if (pavraRelay !== null && outerUrl !== null && outerUrl.searchParams.has("host")) {
+          throw new TypeError("Invalid Pavra relay address or frame.");
+        }
+        return { ...target, requiresDpop: pavraRelay !== null };
+      },
       catch: (cause) =>
         new ConnectionBlockedError({
           reason: "configuration",
@@ -151,6 +190,10 @@ export const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
 )(function* (input: PairingConnectionInput) {
   const target = yield* resolvePairingTarget(input);
+  const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
+  if (target.requiresDpop && Option.isNone(signer)) {
+    return yield* pavraDpopRequiredError();
+  }
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
     httpBaseUrl: target.httpBaseUrl,
@@ -187,9 +230,49 @@ export const preparePairingRegistration = Effect.fn(
   if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
     return yield* compatibilityError;
   }
+  if (target.requiresDpop) {
+    if (Option.isNone(signer)) {
+      return yield* pavraDpopRequiredError();
+    }
+    const dpopProof = yield* signer.value
+      .createProof({
+        method: "POST",
+        url: environmentEndpointUrl(target.httpBaseUrl, "/oauth/token"),
+      })
+      .pipe(Effect.mapError(() => pavraDpopRequiredError()));
+    if (dpopProof.trim().length === 0) {
+      return yield* pavraDpopRequiredError();
+    }
+    const access = yield* exchangeRemoteDpopAccessToken({
+      httpBaseUrl: target.httpBaseUrl,
+      credential: target.credential,
+      clientMetadata: presentation.metadata,
+      dpopProof,
+    }).pipe(
+      // A rejected pairing code carries no DPoP reason; only a reported DPoP failure gets its hint.
+      Effect.mapError((error) =>
+        error._tag === "EnvironmentAuthInvalidError" && error.dpopFailureReason !== undefined
+          ? mapRemoteDpopEnvironmentError(error, "direct")
+          : mapRemoteEnvironmentError(error),
+      ),
+    );
+    if (access.token_type !== "DPoP") {
+      return yield* new ConnectionBlockedError({
+        reason: "authentication",
+        ...translatableDetail(msg("The environment rejected the authentication request.")),
+        hop: "server",
+      });
+    }
+    return new BearerConnectionRegistration({
+      ...route,
+      credential: new DpopConnectionCredential({
+        accessToken: access.access_token,
+        expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+      }),
+    });
+  }
   // A key-bound session renews itself, but only on a host that can renew it. The proof is made
   // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
-  const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
   const dpopProof =
     descriptor.capabilities.accessTokenRenewal === true && Option.isSome(signer)
       ? yield* signer.value
@@ -375,7 +458,11 @@ const REACHABILITY_TIMEOUT_MS = 6_000;
 const reachesEnvironment = Effect.fn("clientRuntime.connection.onboarding.reachesEnvironment")(
   function* (input: { readonly host: string; readonly environmentId: EnvironmentId }) {
     const httpBaseUrl = yield* Effect.try({
-      try: () => normalizeHttpBaseUrl(input.host),
+      try: () => {
+        const normalized = normalizeHttpBaseUrl(input.host);
+        parseValidatedPavraRelayUrl(normalized);
+        return normalized;
+      },
       catch: () =>
         new ConnectionBlockedError({
           reason: "configuration",
@@ -449,8 +536,12 @@ export const prepareBearerConnectionUpdate = Effect.fn(
 
   // The server names itself, so a new address keeps the saved name.
   const label = entry.target.label;
-  const httpBaseUrl = yield* Effect.try({
-    try: () => normalizeHttpBaseUrl(options.input.httpBaseUrl),
+  const { httpBaseUrl, requiresDpop } = yield* Effect.try({
+    try: () => {
+      const normalized = normalizeHttpBaseUrl(options.input.httpBaseUrl);
+      const pavraRelay = parseValidatedPavraRelayUrl(normalized);
+      return { httpBaseUrl: normalized, requiresDpop: pavraRelay !== null };
+    },
     catch: (cause) =>
       new ConnectionBlockedError({
         reason: "configuration",
@@ -459,6 +550,9 @@ export const prepareBearerConnectionUpdate = Effect.fn(
           : translatableDetail(msg("The environment URL is invalid."))),
       }),
   });
+  if (requiresDpop && credential.value._tag !== "DpopConnectionCredential") {
+    return yield* pavraDpopRequiredError();
+  }
   const connectionId = entry.target.connectionId;
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget({

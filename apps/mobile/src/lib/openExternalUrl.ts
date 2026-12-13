@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import * as Schema from "effect/Schema";
 import { Linking } from "react-native";
 
@@ -45,6 +46,9 @@ export async function tryOpenExternalUrl(
   url: string,
   target: ExternalUrlTarget = "external-link",
 ): Promise<boolean> {
+  if (isPavraVirtualUrl(url)) {
+    return false;
+  }
   try {
     await Linking.openURL(url);
     return true;

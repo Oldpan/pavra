@@ -14234,5 +14234,33 @@
   "01e7c00ec3e2c1ae": "Mémoire vide",
   "0b7e489f907bdf1a": "Charger la dernière version",
   "e871a2740cf53513": "Garder mon brouillon",
-  "c68e17105384190e": "Envoyé par Pavra"
+  "c68e17105384190e": "Envoyé par Pavra",
+  "d3acf50609bc5c48": "Relais chiffré Pavra",
+  "b6f246a4b6091c37": "Utilisez le relais chiffré de Pavra ou une adresse locale. Les identifiants du modèle restent sur la machine.",
+  "3a3ae2f4f40d974f": "Impossible de charger la mémoire",
+  "024f47045b95a2d7": "Impossible d'ouvrir le superviseur de la machine",
+  "544eb92f21eb8e7b": "Superviseur de machine",
+  "f14108a30adb313d": "Superviseurs de machines",
+  "673bd82dc1f6be42": [["machine"], " hors ligne"],
+  "b476a742b0ed7afc": "Coordinateur hors ligne",
+  "7de5e681d2cb7dc4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " machine"],
+        "other": [["count"], " machines"]
+      }
+    ]
+  ],
+  "8a048b7f834d12ff": "Rouvrez ce superviseur de machine pour modifier la mémoire.",
+  "6bb4b89cc052df4a": "Mémoire du superviseur",
+  "fc258432e945534d": [
+    "Enregistré sur ",
+    ["computer"],
+    ". Pavra partage ces notes avec le superviseur de cette machine lors de votre prochain message."
+  ],
+  "8fe407a9ab6c24a1": "De quoi ce superviseur de machine doit-il se souvenir ?",
+  "523859b379d8118b": "Aucun fil de projet pour l’instant",
+  "3104cd40c6f2e901": "Choisissez « Nouveau fil » pour travailler sur un projet."
 }

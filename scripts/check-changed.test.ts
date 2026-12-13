@@ -14,12 +14,26 @@ import {
   changedInputCategories,
   compactStepOutput,
   runSteps,
+  splitTests,
   type InputCategoryDigests,
   type Step,
 } from "./check-changed.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 
 describe("check:changed", () => {
+  it("runs the standalone relay and CI scripts under node:test", () => {
+    expect(
+      splitTests([
+        "infra/pavra-relay/server.test.mjs",
+        ".github/scripts/setup.test.mjs",
+        "apps/web/src/chat.test.ts",
+      ]),
+    ).toEqual({
+      nodeTests: ["infra/pavra-relay/server.test.mjs", ".github/scripts/setup.test.mjs"],
+      vitestTests: ["apps/web/src/chat.test.ts"],
+    });
+  });
+
   it.effect(
     "keeps weighted steps within the budget, in order, and serial steps one at a time",
     () =>

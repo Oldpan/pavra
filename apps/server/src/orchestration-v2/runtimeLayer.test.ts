@@ -76,6 +76,8 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PavraAssistant from "../pavra/PavraAssistant.ts";
+import * as PavraTaskEngine from "../pavra/PavraTaskEngine.ts";
+import { taskKey } from "../pavra/taskLedger.ts";
 import { assistantHome } from "../pavra/assistantHome.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -4245,6 +4247,162 @@ it.layer(layerSharedApplicationDataPlaneTest)("Pavra assistant", (it) => {
         ),
       ),
     ),
+  );
+});
+
+it.layer(layerSharedApplicationDataPlaneTest)("Pavra assistant network", (it) => {
+  it.effect(
+    "binds one supervisor, delivers once across restart and launches only a local approved project",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const projects = yield* ProjectService.ProjectService;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const projectId = ProjectId.make("allowed-pavra-project");
+        yield* projects.create({
+          commandId: CommandId.make("pavra-test-project"),
+          projectId,
+          title: "Test target",
+          workspaceRoot: yield* fs.makeTempDirectoryScoped({ prefix: "pavra-task-target-" }),
+        });
+        yield* fs.makeDirectory(config.secretsDir, { recursive: true, mode: 0o700 });
+        const networkFile = path.join(config.secretsDir, "pavra-network.json");
+        const bind = (role: "member" | "coordinator") =>
+          fs.writeFileString(
+            networkFile,
+            JSON.stringify({
+              version: 1,
+              name: "Test host",
+              role,
+              projects: [projectId],
+              secretKey: "11".repeat(32),
+              registrationKey: "22".repeat(32),
+              relayUrl: "ws://127.0.0.1:24931",
+              members: [],
+            }),
+            { mode: 0o600 },
+          );
+        yield* bind("member");
+        const member = yield* PavraAssistant.make;
+        assert.isTrue(
+          yield* Effect.isFailure(member.request({ action: "open", role: "supervisor" })),
+        );
+        assert.isTrue(yield* Effect.isFailure(member.request({ action: "open" })));
+        yield* member.provision;
+        const boss = yield* member.request({ action: "open", role: "supervisor" });
+        assert.isUndefined(member.features().pavraAssistant);
+        assert.equal(member.features().pavraMachine?.supervisorThreadId, boss.threadId);
+        const memory = yield* member.request({
+          action: "save",
+          role: "supervisor",
+          id: boss.id,
+          revision: boss.revision,
+          content: "Host only.",
+        });
+
+        yield* bind("coordinator");
+        const roles = yield* PavraAssistant.make;
+        yield* roles.provision;
+        assert.deepEqual(yield* roles.request({ action: "open", role: "supervisor" }), memory);
+        const personal = yield* roles.request({ action: "open" });
+        assert.notEqual(personal.projectId, boss.projectId);
+        assert.equal(personal.content, "");
+        const createEngine = PavraTaskEngine.make.pipe(
+          Effect.provideService(PavraAssistant.PavraAssistant, roles),
+        );
+        const engine = yield* createEngine;
+        const target = Option.getOrThrow(Option.fromNullishOr(roles.network));
+        const notify = {
+          action: "notify",
+          requestId: "intent-1",
+          machineId: target.id,
+          text: "Inspect this project.",
+        } as const;
+        assert.isTrue(yield* Effect.isFailure(engine.run(boss.threadId, notify)));
+        assert.isTrue(
+          yield* Effect.isFailure(engine.run(ThreadId.make("pavra-assistant-impostor"), notify)),
+        );
+        const result = yield* engine.run(personal.threadId, notify);
+        const taskId = taskKey(target.id, personal.id, notify.requestId);
+        assert.include(result.message, taskId);
+        assert.isTrue(
+          yield* Effect.isFailure(
+            engine.run(personal.threadId, { ...notify, text: "Different work." }),
+          ),
+        );
+        const restarted = yield* createEngine;
+        yield* restarted.tick;
+        yield* restarted.tick;
+        yield* restarted.run(personal.threadId, notify);
+        yield* restarted.tick;
+        const active = yield* restarted.run(personal.threadId, { action: "status" });
+        assert.include(active.message, taskId);
+        assert.notInclude(active.message, notify.text);
+        assert.include((yield* restarted.run(boss.threadId, { action: "status" })).message, taskId);
+        const stopKey = "cancel-before-notice";
+        const stoppedId = taskKey(target.id, personal.id, stopKey);
+        yield* restarted.run(personal.threadId, { ...notify, requestId: stopKey });
+        yield* restarted.tick;
+        yield* restarted.run(personal.threadId, { action: "cancel", taskId: stoppedId });
+        yield* restarted.tick;
+        yield* restarted.tick;
+        const dispatched = yield* threads.getThreadProjection(boss.threadId);
+        assert.isFalse(dispatched.messages.some((m) => m.text.includes(stoppedId)));
+        assert.include(
+          (yield* restarted.run(personal.threadId, { action: "status", taskId: stoppedId }))
+            .message,
+          "cancelled",
+        );
+        assert.equal(dispatched.messages.filter((m) => m.text.includes(taskId)).length, 1);
+        const assign = {
+          action: "assign",
+          taskId,
+          requestId: "unit-1",
+          text: "Inspect only",
+          projectId,
+        } as const;
+        assert.isTrue(yield* Effect.isFailure(restarted.run(personal.threadId, assign)));
+        assert.isTrue(
+          yield* Effect.isFailure(
+            restarted.run(boss.threadId, { ...assign, projectId: personal.projectId }),
+          ),
+        );
+        const worker = yield* restarted.run(boss.threadId, assign);
+        const workerId = ThreadId.make("pavra-worker-" + taskKey(taskId, assign.requestId));
+        assert.include(worker.message, workerId);
+        const afterLaunch = yield* createEngine;
+        assert.deepEqual(yield* afterLaunch.run(boss.threadId, assign), worker);
+        const projection = yield* threads.getThreadProjection(workerId);
+        assert.equal(projection.thread.projectId, projectId);
+        assert.equal(projection.thread.runtimeMode, "approval-required");
+        assert.equal(projection.messages[0]?.senderThreadId, boss.threadId);
+        assert.equal(projection.runs.length, 1);
+        assert.isTrue(
+          yield* Effect.isFailure(
+            afterLaunch.run(boss.threadId, { action: "report", taskId, text: "Premature" }),
+          ),
+        );
+        const cancel = yield* afterLaunch.run(personal.threadId, { action: "cancel", taskId });
+        assert.include(cancel.message, "cancelling");
+        yield* afterLaunch.tick;
+        yield* afterLaunch.tick;
+        assert.isTrue(
+          yield* Effect.isFailure(
+            afterLaunch.run(boss.threadId, { ...assign, requestId: "unit-2" }),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerWorkflowAgentThreadsDependencies,
+            layerServerConfig,
+            NodeCrypto.layer,
+            NodeServices.layer,
+          ),
+        ),
+      ),
   );
 });
 

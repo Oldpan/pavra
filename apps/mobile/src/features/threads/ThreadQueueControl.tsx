@@ -47,7 +47,8 @@ import { useQuietThreadShell } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
-import { assetImageSource } from "../../lib/assetImageSource";
+import { assetImageCacheKey, assetImageSource } from "../../lib/assetImageSource";
+import { usePavraMediaUri } from "../../lib/usePavraMediaUri";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { beginQueuedRunEdit, useQueuedRunEdit } from "../../state/queued-run-edit";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
@@ -572,6 +573,10 @@ function QueueAttachmentThumbnail(props: {
 }) {
   const resource = queueAttachmentResource(props.attachment);
   const url = useAssetUrl(props.environmentId, resource);
+  const resolved = usePavraMediaUri(url, {
+    cacheKey: assetImageCacheKey(props.environmentId, resource),
+    mimeType: props.attachment.mimeType,
+  });
   const gt = useGT();
   return (
     // Its own press target, so tapping an image previews it instead of editing the message.
@@ -582,12 +587,16 @@ function QueueAttachmentThumbnail(props: {
       onPress={props.onPress}
       className="active:opacity-70"
     >
-      {url === null ? (
+      {resolved.uri === null ? (
         <View className="h-6 w-6 rounded bg-subtle" />
       ) : (
         <Image
-          source={assetImageSource(props.environmentId, resource, url)}
-          cachePolicy="memory-disk"
+          source={
+            resolved.isPavra
+              ? { uri: resolved.uri }
+              : assetImageSource(props.environmentId, resource, resolved.uri)
+          }
+          cachePolicy={resolved.isPavra ? "memory" : "memory-disk"}
           contentFit="cover"
           style={{ width: 24, height: 24, borderRadius: 4 }}
           accessibilityIgnoresInvertColors

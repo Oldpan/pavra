@@ -1,6 +1,7 @@
 import { useEvent } from "expo";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { useIsFocused } from "@react-navigation/native";
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { T, useGT } from "gt-react-native";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
@@ -16,6 +17,7 @@ import { type MediaActionsSource } from "../lib/mediaActionsSource";
 import { useMediaVideoPlayback } from "../lib/useMediaVideoPlayback";
 import { MediaActionsMenu } from "./MediaActionsMenu";
 import { createAudioPlaybackSession } from "../lib/audioSession";
+import { acquirePavraCachedFile, type PavraCachedFile } from "../lib/pavraMedia";
 
 function LoadedMediaVideo(props: {
   readonly uri: string;
@@ -70,14 +72,33 @@ function LoadedMediaVideo(props: {
     };
   }, [active, fullscreen, player, playback]);
   const { status } = useEvent(player, "statusChange", { status: player.status });
+  const pavraLease = useRef<PavraCachedFile | null>(null);
   const loadSource = useEffectEvent(async (signal: AbortSignal) => {
     const playIfUninterrupted = createPlayRequest();
-    const uri = props.resolvePlaybackUri ? await props.resolvePlaybackUri() : props.uri;
+    const rawUri = props.resolvePlaybackUri ? await props.resolvePlaybackUri() : props.uri;
     if (signal.aborted) return;
-    if (uri === null) throw new Error("Video unavailable");
+    if (rawUri === null) throw new Error("Video unavailable");
+    let playableUri = rawUri;
+    let nextLease: PavraCachedFile | null = null;
+    if (isPavraVirtualUrl(rawUri)) {
+      nextLease = await acquirePavraCachedFile({ url: rawUri, signal, ephemeral: true });
+      if (signal.aborted) {
+        nextLease?.dispose();
+        return;
+      }
+      if (nextLease === null) throw new Error("Video unavailable");
+      playableUri = nextLease.uri;
+    }
     playback.pause();
     previousPlaybackRequested.current = false;
-    await player.replaceAsync({ uri, contentType: "progressive" });
+    try {
+      await player.replaceAsync({ uri: playableUri, contentType: "progressive" });
+    } catch (error) {
+      nextLease?.dispose();
+      throw error;
+    }
+    pavraLease.current?.dispose();
+    pavraLease.current = nextLease;
     if (!signal.aborted && props.playRequested) await playIfUninterrupted();
   });
 
@@ -95,7 +116,11 @@ function LoadedMediaVideo(props: {
         if (!controller.signal.aborted) setLoadState("error");
       },
     );
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      pavraLease.current?.dispose();
+      pavraLease.current = null;
+    };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- A play request or Retry (attempt) reloads the source into the same player.
   }, [player, props.playRequested, attempt]);
 
@@ -316,7 +341,14 @@ function MediaVideoPlayerContent(props: MediaVideoPlayerProps) {
     : gt`Video unavailable`;
   const [videoSize, setVideoSize] = useState<{ width: number; height: number } | null>(null);
   const [bounds, setBounds] = useState<{ width: number; height: number } | null>(null);
-  const sizeSource = props.fitToVideo && isFocused && videoSize === null ? props.uri : null;
+  const sizeSource =
+    props.fitToVideo &&
+    isFocused &&
+    videoSize === null &&
+    props.uri !== null &&
+    !isPavraVirtualUrl(props.uri)
+      ? props.uri
+      : null;
   // Queue before the poster so early Play cannot cancel the extraction that supplies frame dimensions.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads native thumbnail dimensions independently of the poster's lifetime
   useLayoutEffect(() => {

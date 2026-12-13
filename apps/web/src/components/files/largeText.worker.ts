@@ -1,3 +1,4 @@
+import { createPavraFetch } from "@t3tools/client-runtime/pavra";
 import { filePreviewResponseSize } from "@t3tools/client-runtime/file-preview";
 import { createCsvPreviewDetector, parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
 import {
@@ -14,6 +15,7 @@ import {
 } from "./largeTextProtocol";
 import { PreviewError, previewFailure } from "./previewFailure";
 
+const fetchText = createPavraFetch();
 const chunks: { start: number; blob: Blob }[] = [];
 const offsets: Float64Array[] = [new Float64Array(65536)];
 let entries = 1;
@@ -100,7 +102,7 @@ async function open(input: Extract<TextPreviewRequest, { type: "open" }>) {
       ? new Response(new Blob([]))
       : input.text !== undefined
         ? new Response(new Blob([input.text]))
-        : await fetch(input.src!, {
+        : await fetchText(input.src!, {
             headers: input.allowLargeFile ? {} : { Range: `bytes=0-${limit}` },
             cache: "no-store",
           });

@@ -1,3 +1,5 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
+import { buildPairingAppLink } from "@t3tools/shared/remote";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -163,6 +165,73 @@ it("splits a pasted pairing link and preserves the code during address edits", (
       expect(address.value).toBe(value);
       expect(code.value).toBe("replacement-code");
     }
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
+it("splits pasted Pavra app links and schemeless *.pavra.invalid links without leaking tokens to third-party hosts", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.stubGlobal("__DEV__", false);
+  harness.pendingConnectionError = null;
+  harness.connectPress.mockReset();
+  harness.connectPress.mockResolvedValue({ ok: false, error: null });
+  const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(9));
+  const pavraHost = pavraOrigin.replace("https://", "");
+  const container = document.createElement("div");
+  const root = createRoot(container);
+
+  try {
+    act(() => root.render(<ConnectionsNewRouteScreen route={{ params: undefined }} />));
+    const address = container.querySelector<HTMLInputElement>('input[aria-label="Address"]')!;
+    const code = container.querySelector<HTMLInputElement>('input[aria-label="Code"]')!;
+    const submit = container.querySelector<HTMLButtonElement>('button[aria-label="submit"]')!;
+    const enter = (input: HTMLInputElement, value: string) => {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          input,
+          value,
+        );
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    enter(address, `  ${buildPairingAppLink(`${pavraOrigin}/pair#token=app-link-secret`)}\n`);
+    expect(address.value).toBe(pavraOrigin);
+    expect(code.value).toBe("app-link-secret");
+
+    await act(async () => {
+      submit.click();
+    });
+    expect(harness.connectPress).toHaveBeenLastCalledWith(
+      `${pavraOrigin}/#token=app-link-secret`,
+      undefined,
+    );
+
+    enter(address, ` ${pavraHost}/pair#token=schemeless-secret `);
+    expect(address.value).toBe(pavraOrigin);
+    expect(code.value).toBe("schemeless-secret");
+
+    await act(async () => {
+      submit.click();
+    });
+    expect(harness.connectPress).toHaveBeenLastCalledWith(
+      `${pavraOrigin}/#token=schemeless-secret`,
+      undefined,
+    );
+
+    // Poisoned third-party host mixing must neither split the token nor send any token on submit.
+    enter(code, "");
+    enter(
+      address,
+      `${pavraOrigin}/pair?host=${encodeURIComponent("https://evil.example/")}#token=leaked-secret`,
+    );
+    expect(code.value).toBe("");
+
+    await act(async () => {
+      submit.click();
+    });
+    expect(harness.connectPress).toHaveBeenLastCalledWith("", undefined);
   } finally {
     act(() => root.unmount());
   }

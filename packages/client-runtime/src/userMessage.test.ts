@@ -74,6 +74,53 @@ describe("resolveUserMessageFileCards", () => {
 });
 
 describe("resolveUserMessagePresentation", () => {
+  it("folds server deliveries with their sender and text, without exposing control prompts", () => {
+    const id = "1".repeat(64);
+    const update = {
+      role: "user",
+      createdBy: "agent",
+      creationSource: "server",
+      id: "pavra-message-result-" + id,
+      text:
+        "Pavra supervisor update. Internal instructions.\n" +
+        JSON.stringify({
+          taskId: id,
+          machineName: "Laptop",
+          status: "completed",
+          result: "All done.",
+        }),
+    } as const;
+    expect(resolveUserMessagePresentation(update)).toMatchObject({
+      attribution: "agent",
+      agentLabel: "Laptop",
+      text: "All done.",
+    });
+    expect(
+      resolveUserMessagePresentation({
+        ...update,
+        id: "pavra-message-notice-" + id,
+        text: "Pavra task " + id + ".\n" + JSON.stringify("Run checks."),
+      }),
+    ).toMatchObject({ attribution: "agent", text: "Run checks." });
+    expect(
+      resolveUserMessagePresentation({
+        ...update,
+        id: "pavra-message-worker-result-" + id,
+        text:
+          "Worker outcome for Pavra task " +
+          id +
+          ".\n" +
+          JSON.stringify({ state: "completed", summary: "Passed." }),
+      }),
+    ).toMatchObject({ attribution: "agent", text: "Passed." });
+    for (const other of [
+      { ...update, createdBy: "user" as const },
+      { ...update, id: "regular" },
+      { ...update, text: "Unknown format" },
+      { ...update, text: update.text.replace(id, "2".repeat(64)) },
+    ])
+      expect(resolveUserMessagePresentation(other).text).toBe(other.text);
+  });
   it("shows a guest's own words and name, not the attributed text the agent reads", () => {
     expect(
       resolveUserMessagePresentation({

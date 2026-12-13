@@ -7,7 +7,8 @@ import { Pressable, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { useAssetUrl } from "../../state/assets";
-import { assetImageSource } from "../../lib/assetImageSource";
+import { assetImageCacheKey, assetImageSource } from "../../lib/assetImageSource";
+import { usePavraMediaUri } from "../../lib/usePavraMediaUri";
 
 export function ComposerQueuedEditBanner(props: {
   readonly saving: boolean;
@@ -76,13 +77,21 @@ function QueuedEditAttachmentChip(props: {
     disposition: "inline",
   } as const;
   const url = useAssetUrl(props.environmentId, isImage ? resource : null);
+  const resolved = usePavraMediaUri(url, {
+    cacheKey: assetImageCacheKey(props.environmentId, resource),
+    mimeType: attachment.mimeType,
+  });
 
   return (
     <View className="max-w-[180px] flex-row items-center gap-2 rounded-xl border border-border bg-card py-1 pl-1 pr-2">
-      {isImage && url !== null ? (
+      {isImage && resolved.uri !== null ? (
         <Image
-          source={assetImageSource(props.environmentId, resource, url)}
-          cachePolicy="memory-disk"
+          source={
+            resolved.isPavra
+              ? { uri: resolved.uri }
+              : assetImageSource(props.environmentId, resource, resolved.uri)
+          }
+          cachePolicy={resolved.isPavra ? "memory" : "memory-disk"}
           contentFit="cover"
           style={{ width: 24, height: 24, borderRadius: 6 }}
           accessibilityIgnoresInvertColors

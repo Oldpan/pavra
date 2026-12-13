@@ -8,9 +8,25 @@ import "./src/features/files/text-decoder-polyfill";
 import "./src/features/observability/observe";
 // Pin the splash screen and start storage/connection startup before evaluating App's UI graph.
 import { waitForEarlyStartup } from "./src/startup";
+import {
+  createChunkedRandomBytes,
+  defaultPavraRandomBytes,
+  installPavraGlobalTransport,
+} from "@t3tools/client-runtime/pavra";
 import { registerRootComponent } from "expo";
+import * as ExpoCrypto from "expo-crypto";
 import { createElement, useEffect, useState, type ComponentType } from "react";
 import { LogBox } from "react-native";
+
+installPavraGlobalTransport({
+  randomBytes: createChunkedRandomBytes(
+    (size) =>
+      typeof ExpoCrypto.getRandomBytes === "function"
+        ? ExpoCrypto.getRandomBytes(size)
+        : defaultPavraRandomBytes(size),
+    1024,
+  ),
+});
 
 if (process.env.EXPO_PUBLIC_SHOWCASE === "1") {
   LogBox.ignoreAllLogs();

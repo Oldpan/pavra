@@ -1,3 +1,4 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -10,6 +11,12 @@ type Transform = [{ translateX: number }, { translateY: number }, { scale: numbe
 const harness = vi.hoisted(() => ({
   failImage: () => {},
   loadImage: (_event: { source: { width: number; height: number } }) => {},
+  imageProps: [] as Array<{
+    readonly source?: { readonly uri?: string; readonly cacheKey?: string };
+    readonly cachePolicy?: string;
+  }>,
+  acquirePavraCachedFile: vi.fn(),
+  pavraFetchWithFallback: vi.fn(),
   Passthrough: ({ children }: { children?: unknown }) => children,
   pressable: {} as HandlerProps,
   gestures: {} as Record<string, GestureHandlers>,
@@ -70,14 +77,33 @@ vi.mock("react-native-reanimated", async () => {
 });
 vi.mock("expo-image", () => ({
   Image: (props: {
+    source?: { readonly uri?: string; readonly cacheKey?: string };
+    cachePolicy?: string;
     onError: () => void;
     onLoad: (event: { source: { width: number; height: number } }) => void;
   }) => {
+    harness.imageProps.push({ source: props.source, cachePolicy: props.cachePolicy });
     harness.failImage = props.onError;
     harness.loadImage = props.onLoad;
     return <img alt="" />;
   },
 }));
+vi.mock("../../lib/pavraMedia", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/pavraMedia")>();
+  return {
+    ...actual,
+    acquirePavraCachedFile: (...args: ReadonlyArray<unknown>) =>
+      harness.acquirePavraCachedFile(...args),
+    pavraFetchWithFallback: (
+      url: string,
+      init: RequestInit | undefined,
+      fallback: (u: string, i?: RequestInit) => Promise<Response>,
+    ) =>
+      harness.pavraFetchWithFallback.getMockImplementation()
+        ? harness.pavraFetchWithFallback(url, init, fallback)
+        : actual.pavraFetchWithFallback(url, init, fallback),
+  };
+});
 vi.mock("expo/fetch", () => ({ fetch: vi.fn() }));
 vi.mock("react-native-svg", () => ({ parse: vi.fn(), SvgAst: () => null }));
 vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
@@ -296,4 +322,53 @@ it("zooms the inline image around the pinch and keeps it until the source or fra
   } finally {
     await act(async () => root.unmount());
   }
+});
+
+it("materializes *.pavra.invalid raster images to local cache files and never passes *.pavra.invalid to expo-image", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  harness.imageProps.length = 0;
+  const dispose = vi.fn();
+  const deferred = Promise.withResolvers<{ readonly uri: string; readonly dispose: () => void }>();
+  harness.acquirePavraCachedFile.mockReset().mockImplementation(() => deferred.promise);
+  const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(2));
+  const pavraUrl = `${pavraOrigin}/api/assets/tok/photo.png`;
+
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ThreadMarkdownImageView
+          uri={pavraUrl}
+          sourceKey="attachment:pavra-1"
+          cacheKey="t3-attachment:pavra-1"
+          unavailable={false}
+          alt={null}
+          onPressPreview={() => {}}
+        />,
+      ),
+    );
+    expect(harness.imageProps).toHaveLength(0);
+    expect(container.textContent).toContain("Loading image");
+
+    deferred.resolve({
+      uri: "file:///private-cache/pavra-media-cache/opaque.png",
+      dispose,
+    });
+    await act(async () => {
+      await deferred.promise;
+    });
+
+    expect(harness.imageProps).toHaveLength(1);
+    expect(harness.imageProps[0]).toEqual({
+      source: { uri: "file:///private-cache/pavra-media-cache/opaque.png", cacheKey: undefined },
+      cachePolicy: "memory",
+    });
+    expect(harness.imageProps.every((entry) => !entry.source?.uri?.includes("pavra.invalid"))).toBe(
+      true,
+    );
+  } finally {
+    await act(async () => root.unmount());
+  }
+  expect(dispose).toHaveBeenCalledOnce();
 });

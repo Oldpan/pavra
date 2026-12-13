@@ -29,6 +29,7 @@ import type { WorktreeSetupSnapshot } from "@t3tools/contracts";
 import { deriveTimelineMinimapItems } from "./timelineMinimapItems";
 import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
+  PAVRA_SUPERVISOR_THREAD_PREFIX,
   type AssistantCitation,
   type EnvironmentId,
   type MessageId,
@@ -481,9 +482,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
   topFadeEnabled = false,
   historyControls,
 }: MessagesTimelineProps) {
-  const windowsHost =
-    useAtomValue(serverEnvironment.configValueAtom(activeThreadEnvironmentId))?.environment.platform
-      .os === "windows";
+  const serverConfig = useAtomValue(serverEnvironment.configValueAtom(activeThreadEnvironmentId));
+  const windowsHost = serverConfig?.environment.platform.os === "windows";
   const gt = useGT();
   const canvas = use(ChatCanvasTimelineContext);
   const previewEndInset = canvas?.previewEndInset;
@@ -1719,6 +1719,20 @@ const ConversationTimeline = memo(function ConversationTimeline({
                   </EmptyTitle>
                   <EmptyDescription>
                     <T>Ask Pavra to plan your day or remember a preference.</T>
+                  </EmptyDescription>
+                </EmptyHeader>
+              ) : citationThreadRef?.threadId.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX) ? (
+                <EmptyHeader>
+                  <EmptyTitle>
+                    <T>Machine supervisor</T>
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    {serverConfig?.pavraMachine?.name &&
+                    citationThreadRef.environmentId === activeThreadEnvironmentId ? (
+                      gt`Ask the supervisor on ${{ machine: serverConfig.pavraMachine.name }} to coordinate work on this machine.`
+                    ) : (
+                      <T>Ask this machine's supervisor to coordinate work on this machine.</T>
+                    )}
                   </EmptyDescription>
                 </EmptyHeader>
               ) : (

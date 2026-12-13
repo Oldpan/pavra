@@ -1,5 +1,4 @@
 {
-  "eb7a98801da6a8d7": "Ce home T3 n’est pas disponible",
   "a296e790f9a214aa": ["Passer à ", ["requestedApp"], " ?"],
   "0ce4afa127b42905": [
     "Le changement fermera ",
@@ -28,7 +27,6 @@
   "72dea87608e4858d": ["Mettre à jour vers ", ["version"]],
   "542df728e6d87def": "Consultez la page des versions pour trouver une mise à jour.",
   "c53bda742e62e95f": "Ouvrir les versions",
-  "1b72f23fba113a64": "Cette version de T3 Code ne prend pas en charge l’historique des migrations de la base de données. Utilisez la version qui a écrit en dernier dans la base ou installez une mise à jour compatible.",
   "2a1bb6d6e945a5e9": "Copier les détails",
   "36376190a4b2e0fa": "Quitter",
   "8ac85f6f6b935f15": "Le serveur n’a écrit aucune sortie.",
@@ -238,5 +236,6 @@
   "3a7f885966f72d33": "Une nouvelle version de Pavra est prête à être installée.",
   "7f9160a24d67cd9f": ["Pavra ", ["version"], " est prêt à être installé."],
   "23be58b0d1933815": "Pavra va redémarrer pour l’installer. Les tâches en cours seront interrompues.",
-  "5bbc3b453a0abf9f": "Pavra chargera cette interface au démarrage. Revenez à l’originale via Affichage."
+  "5bbc3b453a0abf9f": "Pavra chargera cette interface au démarrage. Revenez à l’originale via Affichage.",
+  "91f7613cf00bb8b6": "Cette version de Pavra ne peut pas ouvrir cette base de données. Utilisez la version de Pavra qui y a écrit en dernier."
 }

@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -85,8 +86,16 @@ export function useLongLivedAssetUrl(
       : longLivedAssetUrl({ environmentId, input: { resource } }),
   );
   if (blocked !== null) return blocked;
-  return assetUrlStateFromResult(
+  const state = assetUrlStateFromResult(
     result,
     preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null,
   );
+  if (
+    resource._tag === "attachment" &&
+    resource.renderIntent === "mcp-app" &&
+    state._tag === "Success" &&
+    isPavraVirtualUrl(state.url)
+  )
+    return { _tag: "Failure" };
+  return state;
 }

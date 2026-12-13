@@ -14,6 +14,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import { vi } from "vite-plus/test";
 
+import { checkPavraProfile } from "@t3tools/shared/pavraProfile";
 import { cli } from "../binCli.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -64,6 +65,7 @@ const readSettings = (baseDir: string): Record<string, unknown> => {
 };
 
 const writeSettings = (baseDir: string, settings: Record<string, unknown>) => {
+  checkPavraProfile(baseDir, true);
   NodeFS.mkdirSync(NodePath.dirname(settingsPathFor(baseDir)), { recursive: true });
   NodeFS.writeFileSync(settingsPathFor(baseDir), `${JSON.stringify(settings, null, 2)}\n`);
 };

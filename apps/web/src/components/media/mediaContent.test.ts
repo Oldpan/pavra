@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 
 import { readMediaPng } from "./mediaContent";
 
@@ -30,6 +31,19 @@ it("reads media the renderer cannot fetch through the desktop main process", asy
     expect(fetch).toHaveBeenCalledOnce();
     expect(readMedia).toHaveBeenCalledWith("https://example.com/image.png");
     expect([...new Uint8Array(await png.arrayBuffer())]).toEqual(PNG_BYTES);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps failed private media requests out of the desktop HTTP fallback", async () => {
+  using _fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
+  const readMedia = vi.fn().mockResolvedValue(null);
+  const origin = pavraRelayOrigin("wss://relay.example", new Uint8Array(32).fill(7));
+  vi.stubGlobal("window", { desktopBridge: { readMedia } });
+  try {
+    await expect(readMediaPng(origin + "/api/assets/test.sig/photo.png")).rejects.toThrow();
+    expect(readMedia).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();
   }

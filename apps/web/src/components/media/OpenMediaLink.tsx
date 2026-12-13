@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { useGT } from "gt-react";
 import { DownloadIcon, ExternalLinkIcon } from "lucide-react";
 
@@ -17,6 +18,7 @@ export function OpenMediaLink(props: {
   const source = originalUrl ?? props.src;
   if (!source) return null;
   const url = resolveProtocolRelativeMediaUrl(source);
+  if (isPavraVirtualUrl(url)) return null;
   let isBlob = false;
   try {
     const protocol = new URL(url).protocol;

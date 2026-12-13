@@ -1,10 +1,6 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useAtomValue } from "@effect/atom-react";
-import {
-  AuthOrchestrationOperateScope,
-  EnvironmentId,
-  PAVRA_ASSISTANT_THREAD_PREFIX,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -14,7 +10,7 @@ import { shellEnvironment } from "../../state/shell";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 
-import { useAssistantMemory } from "../pavra/AssistantEntry";
+import { resolveMobileThreadMemoryTarget, useAssistantMemory } from "../pavra/AssistantEntry";
 import { AppBar } from "../../components/ui/AppBar";
 import type { AppBarAction, AppBarMenu } from "../../components/ui/AppBar.types";
 import {
@@ -53,18 +49,17 @@ export function ThreadHeader(props: {
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
-  const memory = useAssistantMemory(
+  const memoryTarget = resolveMobileThreadMemoryTarget({
     environmentId,
-    props.gitControls.threadId,
-    serverConfig?.environment.label ?? "",
-  );
+    threadId: props.gitControls.threadId,
+    serverConfig,
+  });
+  const memory = useAssistantMemory(memoryTarget);
   const actions: AppBarAction[] = [];
-  if (
-    serverConfig?.pavraAssistant &&
-    props.gitControls.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX)
-  ) {
+  if (memoryTarget) {
     actions.push({
-      accessibilityLabel: gt`Assistant memory`,
+      accessibilityLabel:
+        memoryTarget.role === "supervisor" ? gt`Supervisor memory` : gt`Assistant memory`,
       icon: "brain",
       disabled: memory.busy,
       onPress: memory.open,

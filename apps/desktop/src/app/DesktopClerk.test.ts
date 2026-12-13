@@ -79,6 +79,7 @@ const layerDesktopClerk = (
     appVersion: "0.1.15",
   });
   const environment = DesktopEnvironment.DesktopEnvironment.of({
+    baseDir: clerkStateDir,
     stateDir,
     isDevelopment,
     appVersion: "0.1.15",

@@ -37,21 +37,31 @@ afterEach(() => {
 });
 
 describe("clientPersistenceStorage", () => {
+  it("ignores settings from an upstream installation", async () => {
+    const { localStorage } = getTestWindow();
+    const key = "t3code:client-settings:v1";
+    const value = '{"wordWrap":"invalid"}';
+    localStorage.setItem(key, value);
+    const { readBrowserClientSettings } = await import("./clientPersistenceStorage");
+    expect(readBrowserClientSettings()).toBeNull();
+    expect(localStorage.getItem(key)).toBe(value);
+  });
+
   it.each(['{"wordWrap":"invalid"}'])(
     "does not treat invalid saved settings as absent: %s",
     async (value) => {
       const testWindow = getTestWindow();
-      testWindow.localStorage.setItem("t3code:client-settings:v1", value);
+      testWindow.localStorage.setItem("pavra-next:client-settings:v1", value);
       const { readBrowserClientSettings } = await import("./clientPersistenceStorage");
 
       expect(() => readBrowserClientSettings()).toThrow(
         expect.objectContaining({
           _tag: "LocalStorageOperationError",
           operation: "decode",
-          storageKey: "t3code:client-settings:v1",
+          storageKey: "pavra-next:client-settings:v1",
         }),
       );
-      expect(testWindow.localStorage.getItem("t3code:client-settings:v1")).toBe(value);
+      expect(testWindow.localStorage.getItem("pavra-next:client-settings:v1")).toBe(value);
     },
   );
 });

@@ -1,12 +1,15 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
 import { useEnvironmentPresentation } from "../state/presentation";
 import { useEnvironmentQuery } from "../state/query";
+import { assetImageCacheKey } from "../lib/assetImageSource";
 import { resolveMobileMarkdownMediaSource } from "../lib/markdownMediaSource";
+import { acquirePavraCachedFile } from "../lib/pavraMedia";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { MarkdownImageSourceResolver } from "./SelectableMarkdownText.types";
 import { normalizeNativeMarkdownUrl } from "../lib/markdownLinks";
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import * as Option from "effect/Option";
 
 import { m } from "../i18n/messages";
@@ -36,6 +39,19 @@ export function useMarkdownImageSource(props: {
   );
   const httpBaseUrl = Option.isSome(connection) ? connection.value.httpBaseUrl : null;
   const createUrl = useAtomQueryRunner(assetEnvironment.createUrl, { reportFailure: false });
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const leasesRef = useRef<Array<() => void>>([]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases Pavra cached image leases when the markdown host unmounts
+  useEffect(() => {
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    return () => {
+      controller.abort();
+      if (abortControllerRef.current === controller) abortControllerRef.current = null;
+      for (const dispose of leasesRef.current) dispose();
+      leasesRef.current = [];
+    };
+  }, []);
   return useCallback(
     async (image) => {
       const media = resolveMobileMarkdownMediaSource(image.href, {
@@ -43,7 +59,13 @@ export function useMarkdownImageSource(props: {
         workspaceRoot,
         imageEmbed: true,
       });
-      if (media?.access === "direct") return { uri: normalizeNativeMarkdownUrl(media.uri) };
+      if (media?.access === "direct") {
+        const directUri = normalizeNativeMarkdownUrl(media.uri);
+        if (isPavraVirtualUrl(directUri)) {
+          throw new Error("Markdown image is unavailable");
+        }
+        return { uri: directUri };
+      }
       if (
         captured ||
         !fileAccess.canReadFiles ||
@@ -60,7 +82,23 @@ export function useMarkdownImageSource(props: {
       if (result._tag !== "Success") throw new Error("Could not authorize Markdown image");
       const uri = resolveAssetUrl(httpBaseUrl, result.value.relativeUrl);
       if (uri === null) throw new Error("Markdown image URL is invalid");
-      return { uri };
+      if (!isPavraVirtualUrl(uri)) return { uri };
+      const controller = abortControllerRef.current;
+      if (controller === null || controller.signal.aborted) {
+        throw new Error("Markdown image is unavailable");
+      }
+      const cached = await acquirePavraCachedFile({
+        url: uri,
+        signal: controller.signal,
+        cacheKey: assetImageCacheKey(environmentId, media.resource, result.value.fileRevision),
+      });
+      if (cached === null) throw new Error("Markdown image is unavailable");
+      if (controller.signal.aborted) {
+        cached.dispose();
+        throw new Error("Markdown image is unavailable");
+      }
+      leasesRef.current.push(cached.dispose);
+      return { uri: cached.uri };
     },
     [
       captured,

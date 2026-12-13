@@ -42,6 +42,7 @@ import {
 import {
   deriveThreadListShelves,
   partitionThreadList,
+  threadsAlongsidePavraShortcuts,
   PROJECT_FOLDER_PREVIEW_COUNT,
   resolveOlderSettledScopes,
   searchThreadList,
@@ -1387,7 +1388,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
-    threads: listedThreads,
+    threads: threadsAlongsidePavraShortcuts(listedThreads, threadSearchQuery),
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,

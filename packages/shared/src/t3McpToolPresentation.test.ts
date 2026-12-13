@@ -47,5 +47,13 @@ describe("resolveT3McpSummaryAction", () => {
       "schedule-update",
     );
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
+    expect(resolveT3McpSummaryAction("pavra_task", { action: "machines" })).toBe(
+      "environment-links",
+    );
+    expect(resolveT3McpSummaryAction("pavra_task", { action: "projects" })).toBe("project-list");
+    expect(resolveT3McpSummaryAction("pavra_task", { action: "status" })).toBe("task-status");
+    expect(resolveT3McpSummaryAction("pavra_task", { action: "cancel" })).toBe("task-cancel");
+    expect(resolveT3McpSummaryAction("pavra_task", { action: "notify" })).toBe("thread-send");
+    expect(resolveT3McpSummaryAction("pavra_task", { action: "assign" })).toBe("delegate");
   });
 });

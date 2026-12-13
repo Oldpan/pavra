@@ -178,15 +178,7 @@ function PairingForm({
 
     setScannerLocked(true);
 
-    try {
-      const pairingUrl = extractPairingUrlFromQrPayload(data);
-      const { host, code } = parsePairingUrl(pairingUrl);
-      setHostInput(host);
-      setCodeInput(code);
-      onChangeConnectionPairingUrl(pairingUrl);
-      setScannerPaused(true);
-      setScannerLocked(false);
-    } catch (error) {
+    const rejectScan = (error?: unknown) => {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       Dialog.alert(
         gt`Invalid QR code`,
@@ -197,6 +189,21 @@ function PairingForm({
       setTimeout(() => {
         setScannerLocked(false);
       }, 600);
+    };
+    try {
+      const pairingUrl = extractPairingUrlFromQrPayload(data);
+      const { host, code } = parsePairingUrl(pairingUrl);
+      if (!host) {
+        rejectScan();
+        return;
+      }
+      setHostInput(host);
+      setCodeInput(code);
+      onChangeConnectionPairingUrl(buildPairingUrl(host, code));
+      setScannerPaused(true);
+      setScannerLocked(false);
+    } catch (error) {
+      rejectScan(error);
     }
   };
 
@@ -322,7 +329,7 @@ function PairingForm({
               {pairingConnectionError ??
                 (linked
                   ? gt`Create a pairing code on ${{ environment: linked.label }}, in its Settings → Sharing & access or with \`pavra-next auth pairing create\`, and enter it here.`
-                  : gt`For machines on your local network or tailnet. The machine keeps its own provider credentials.`)}
+                  : gt`Use the Pavra encrypted relay or a local address. Model credentials stay on the machine.`)}
             </Text>
           </View>
 

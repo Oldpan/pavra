@@ -64,6 +64,12 @@ const CLOUD_ONLY_LINK_PATH =
  */
 export const FILE_PATH_LINK_PARAM = ":path(.+)";
 
+// The desktop pairing scheme also opens the scanner on Android. Only a scan
+// or paste in the form should supply credentials, never a system intent.
+export function pathForAppNavigation(path: string): string {
+  return /^\/*pair\/*(?:[?#]|$)/i.test(path) ? "connections/new?mode=direct" : path;
+}
+
 /** Keep the published draft URLs while using the root thread screen. */
 export function restoreDraftLinkState(
   state: PartialState<NavigationState> | undefined,

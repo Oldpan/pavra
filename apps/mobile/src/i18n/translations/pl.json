@@ -15288,5 +15288,35 @@
   "01e7c00ec3e2c1ae": "Pusta pamięć",
   "0b7e489f907bdf1a": "Wczytaj najnowszą wersję",
   "e871a2740cf53513": "Zachowaj mój szkic",
-  "c68e17105384190e": "Wysłano przez Pavra"
+  "c68e17105384190e": "Wysłano przez Pavra",
+  "d3acf50609bc5c48": "Szyfrowany przekaźnik Pavra",
+  "b6f246a4b6091c37": "Użyj szyfrowanego przekaźnika Pavra lub adresu lokalnego. Dane uwierzytelniające modelu pozostają na komputerze.",
+  "3a3ae2f4f40d974f": "Nie udało się wczytać pamięci",
+  "024f47045b95a2d7": "Nie udało się otworzyć nadzorcy maszyny",
+  "544eb92f21eb8e7b": "Nadzorca maszyny",
+  "f14108a30adb313d": "Nadzorcy maszyn",
+  "673bd82dc1f6be42": [["machine"], " offline"],
+  "b476a742b0ed7afc": "Koordynator offline",
+  "7de5e681d2cb7dc4": [
+    [
+      "count",
+      "plural",
+      {
+        "few": [["count"], " maszyny"],
+        "many": [["count"], " maszyn"],
+        "one": [["count"], " maszyna"],
+        "other": [["count"], " maszyny"]
+      }
+    ]
+  ],
+  "8a048b7f834d12ff": "Otwórz ponownie tego nadzorcę maszyny, aby edytować pamięć.",
+  "6bb4b89cc052df4a": "Pamięć nadzorcy",
+  "fc258432e945534d": [
+    "Zapisano na ",
+    ["computer"],
+    ". Przy następnej wiadomości Pavra udostępni te notatki nadzorcy tej maszyny."
+  ],
+  "8fe407a9ab6c24a1": "Co powinien zapamiętać nadzorca tej maszyny?",
+  "523859b379d8118b": "Nie ma jeszcze wątków projektu",
+  "3104cd40c6f2e901": "Wybierz „Nowy wątek”, aby rozpocząć pracę nad projektem."
 }

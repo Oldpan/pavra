@@ -1,3 +1,4 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { act, useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
@@ -18,6 +19,7 @@ const harness = vi.hoisted(() => ({
   alert: vi.fn(),
   share: vi.fn<typeof downloadAndShareAttachment>(),
   download: vi.fn<typeof downloadAttachmentForPreview>(),
+  acquirePavraCachedFile: vi.fn(),
   previews: [] as unknown[],
   mounts: 0,
   presentationFinished: false,
@@ -29,6 +31,14 @@ vi.mock("../../state/assets", () => ({
     harness.refreshAssetUrl(environmentId, resource),
 }));
 vi.mock("../../lib/localAttachmentPreview", () => ({ loadLocalAttachmentPreview: vi.fn() }));
+vi.mock("../../lib/pavraMedia", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/pavraMedia")>();
+  return {
+    ...actual,
+    acquirePavraCachedFile: (...args: ReadonlyArray<unknown>) =>
+      harness.acquirePavraCachedFile(...args),
+  };
+});
 vi.mock("../../lib/attachmentDownload", () => ({
   downloadAndShareAttachment: harness.share,
   downloadAttachmentForPreview: harness.download,
@@ -291,4 +301,41 @@ it("loads a workspace PDF when retried after reconnecting through a new address"
   )!;
   await act(async () => retry.click());
   expect(preview.container.textContent).toBe("Project manual");
+});
+
+it("materializes *.pavra.invalid preview images to local files before handing them to ImageViewing and disposes on close", async () => {
+  const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(8));
+  const pavraUrl = `${pavraOrigin}/api/assets/tok/photo.png`;
+  const dispose = vi.fn();
+  harness.refreshAssetUrl.mockResolvedValue(pavraUrl);
+  harness.acquirePavraCachedFile.mockReset().mockResolvedValue({
+    uri: "file:///private-cache/pavra-media-cache/preview.png",
+    dispose,
+  });
+
+  const remoteItem = image("https://github.com/pavra.png");
+  const directUriItem: FilePreviewItem = {
+    kind: "image",
+    name: "direct.png",
+    uri: `${pavraOrigin}/api/assets/tok/direct.png`,
+  };
+  {
+    await using preview = await openGallery(remoteItem, [remoteItem, directUriItem], false);
+    expect(preview.onRequestClose).not.toHaveBeenCalled();
+    expect(harness.previews.at(-1)).toEqual({
+      kind: "image",
+      selectedIndex: 0,
+      images: [
+        expect.objectContaining({ uri: "file:///private-cache/pavra-media-cache/preview.png" }),
+        expect.objectContaining({ uri: "file:///private-cache/pavra-media-cache/preview.png" }),
+      ],
+    });
+    const renderedUris = harness.previews.flatMap((entry) =>
+      entry && typeof entry === "object" && "images" in entry
+        ? (entry as { images: Array<{ uri?: string }> }).images.map((item) => item.uri ?? "")
+        : [],
+    );
+    expect(renderedUris.every((uri) => !uri.includes("pavra.invalid"))).toBe(true);
+  }
+  expect(dispose).toHaveBeenCalledTimes(2);
 });

@@ -1,73 +1,94 @@
 # Pavra
 
-This checkout follows [pingdotgg/t3code](https://github.com/pingdotgg/t3code), remote `upstream`, branch `main`. The Pavra branch is `pavra/personal-assistant`.
+Use the `pavra/main` branch for Pavra. The fork's `main` branch tracks [pingdotgg/t3code](https://github.com/pingdotgg/t3code) without product changes. The upstream baseline for this build is [8e055e050](https://github.com/pingdotgg/t3code/commit/8e055e0507494e70c037387f438346031e7343be), checked on 2026-12-13 UTC.
 
-| UTC | Upstream main | Event |
-| --- | --- | --- |
-| 2026-12-12 20:15 | `609fcc4b0da5846b0496b925dd946c22bb7c7b8a` | Fresh clone from GitHub |
-| 2026-12-12 21:38 | `dbe4c98ee7bedb7cf13edc7ecdf05677957b6305` | Rechecked the remote HEAD and advanced by ten commits, keeping the Android thread groups |
-| 2026-12-12 22:36 | `a8121c16bfa28ba99aa91fd17ce2fdfe754b3843` | Verified the remote default branch again and integrated twenty commits, including the mobile group conflict fix and history paging |
+## Open the Mac app
 
-## Run the Mac client from source
-
-Install dependencies on a fresh clone with Node 26.14.0, pnpm 12.26.0 and `pnpm install --frozen-lockfile --ignore-scripts`. The source launcher also works with Node 24.18.0 once dependencies are in place. The preparation step builds the local server, renderer and desktop shell. It uses the pinned Electron runtime and writes the app inside `apps/desktop/.electron-runtime`. It never installs an app or background service.
+Use Node 26.14.0 and pnpm 12.26.0. On a fresh clone, run `pnpm install --frozen-lockfile --ignore-scripts`. From the repository root, prepare once and repeat after source changes.
 
 ```sh
 node scripts/pavra-mac.mjs --prepare
 node scripts/pavra-mac.mjs
 ```
 
-Repeat preparation after source changes. Quit with Command-Q. Launch again with the second command to reopen the same profile. Keep `.pavra-next/mac` when cleaning the checkout. It contains the local server state under `userdata` and the private desktop home under `home`. Do not copy another app's state, keys, connections or session files here. Use Pavra's own provider settings to configure a model.
+The second command reopens the same profile. Quit with Command-Q. The launcher builds the backend and both parts of the desktop app inside the checkout. Keep `.pavra-next/mac` when cleaning it. This directory contains the server state under `userdata` and the private desktop home under `home`. The app picks a free loopback port starting at 24873. The source launcher skips OS protocol registration.
 
-## Personal assistant
+**Keep installations separate.** Start with a fresh, marked Pavra profile. Never import another app's database, credentials, provider sessions or pairings. The standalone backend uses `PAVRA_HOME` or `~/.pavra-next`. Keep upstream installers, service management, SSH bootstrap, database seeding and automatic updates disabled. Leave occupied ports and existing services alone.
 
-Choose **Open assistant** on the welcome screen or **Personal assistant** in the sidebar. On Android, choose the assistant above the thread list on a paired Pavra server. A computer owns one assistant. Choose the same computer on both devices to share the conversation. Each server stores its own identity and memory.
+## Pair a device
 
-The assistant is a native thread with the normal composer, model selector, approvals, tools and side panels. Open **Assistant memory** to edit the short notes. The next ordinary message sends the current notes to the chosen model. Keep passwords and keys out. Clearing the notes changes future prompts. Earlier provider context and messages can still contain information already shared.
+Pavra currently serves one person. You can connect without a cloud account. Pair each client separately with the coordinator and with any member whose supervisor, projects or files you want to open directly. A member can receive work from the coordinator even when the phone has no direct pairing with that member.
 
-The model receives the memory as a prompt prefix. Forks and side chats use visible conversation history instead of cloning the private provider session. A reply that quotes a note remains visible in that history. Threads with file access to the same working directory can still read its files. When the provider can resume an interrupted run, it keeps its native continuation. A replacement session reads the current notes again.
-
-Inside the server's state directory, `pavra/assistant.json` binds the assistant to its project and thread. Its working folder is `pavra/assistants/<id>`. `MEMORY.md` holds the short index, up to 200 lines and 16,000 characters. Longer notes go in `notes/` and workflows in `playbooks/`. An editor with an old revision must compare changes before saving. Reopening an archived assistant unarchives it. Deleting its thread starts a new conversation on the next open and keeps the assistant's files.
-
-## Isolation and Android
-
-The shared identities live in [pavraIdentity.ts](../../packages/shared/src/pavraIdentity.ts). The standalone server uses `PAVRA_HOME` or `~/.pavra-next`. The desktop reserves its own profile, session storage, single-instance lock, control socket and deep link. Desktop selects a free backend port starting at 24873. The Web and Metro development defaults are 24874 and 24875. Leave occupied ports and other processes alone.
-
-| Target | Identity | Scheme |
-| --- | --- | --- |
-| Mac local app | Pavra (Beta), `com.oldpan.pavranext.desktop` | `pavra-next` |
-| Android production | Pavra, `com.oldpan.pavranext` | `pavra-next` |
-| Android development | Pavra Dev, `com.oldpan.pavranext.dev` | `pavra-next-dev` |
-
-Use `apps/mobile` for the Expo client. Export the production JavaScript bundle without installing anything on a device.
+1. On the machine you want to connect to, open **Settings → Sharing & access**. Create a pairing link, review the permissions and choose **Pavra encrypted relay**. A headless host can issue the same kind of link in a private terminal with the command below. Use its own installation, profile and runtime.
+2. On Android, open **Add environment**. Scan the QR code in Pavra or paste the full pairing URL into the address field. On Mac, open **Add server** and paste that URL. Check the target before you connect. An Android system link opens the form without supplying credentials.
+3. Issue a new link for the next device. Each code is single-use and the CLI default lifetime is five minutes. Revoke an unused link or remove a connected client in **Sharing & access**. If a device is lost, revoke it on every server it used.
 
 ```sh
-cd apps/mobile
-EXPO_NO_TELEMETRY=1 EXPO_NO_DOTENV=1 EXPO_OFFLINE=1 APP_VARIANT=production node_modules/.bin/expo export --platform android --output-dir ../../.pavra-next/android-export --max-workers 2
+node apps/server/dist/bin.mjs pair --base-dir "$PAVRA_HOME" --pavra-relay
 ```
 
-Keep upstream automatic updates, system services, SSH bootstrap, database seeding and upstream mobile installers disabled. Reserve `com.oldpan.pavranext.server` for a future service. Use a new pairing from the Pavra server. Never import pairings from another installation. The source launcher skips OS protocol registration.
+Set `PAVRA_HOME` to the running host's absolute profile path. The QR code and URL carry a credential. Keep them out of chat, logs and public QR services. A `.pavra.invalid` address contains the pinned host public key and relay address. Use it in Pavra. A normal browser cannot resolve it. The public tunnel hostname alone cannot identify the host.
 
-Do not link Expo Observe or App Metrics in local builds. Expo initializes native modules before the application can switch off reporting. Observe requires an EAS project ID during initialization and prevents Android from registering the UI when none is present. Keep the upstream project ID out of this checkout.
+Device proofs (DPoP) bind the session to the client. The app refuses unsigned pairing through the encrypted relay. Noise NK protects the inner requests, including credentials and files, through the TLS endpoint. The relay can observe host identifiers, timing, traffic sizes and connection status. It can disrupt service. Use the original pairing address from a trusted source.
 
-## Local verification
+## Personal assistant and machine supervisors
 
-On 2026-12-13 (Shanghai), the macOS client and the Expo Android 16 ARM64 emulator paired through a private loopback tunnel. A local ACP test provider recorded model inputs and returned deterministic replies. The test used fresh app profiles, a private ADB server and a separate Electron keychain. No installed client, model credentials, public relay or physical device participated.
+The reference setup uses Spark as coordinator and Mac as a member. Both machines run a supervisor. Only the coordinator owns the personal assistant. Changing projects or selecting a different machine leaves the personal conversation on Spark. When the coordinator is offline, reconnect it to continue. A standalone, unbound development profile can still use the local assistant.
 
-| Check | Observed result |
-| --- | --- |
-| Occupied desktop port | With 24873 reserved, the new backend bound 24874. The reserved listener and the simulated inherited endpoint received zero connections. |
-| Two editors | Android showed the newer Mac memory alongside its own draft. Keeping the draft and saving worked with the keyboard open. |
-| Restart | Mac sent a message, Android edited memory and replied, then the desktop, backend and phone app restarted. All three turns used one assistant, application thread and provider session. |
-| Lost provider session | In a separate run the provider rejected session loading. The same assistant used a fresh provider session with the current memory. |
-| Other threads | A development thread and a fork received no private prefix. The chat message projection and event table also contained no injected prefix. |
-| Recovery | Reopening an archive reused the thread. Deletion during an interrupted launch and a moved project root kept the assistant identity and notes. |
+- Open **Personal assistant** for preferences and cross-machine requests. Its `pavra_task` tool can list bound machines and notify an existing supervisor. Only the requested task text is forwarded.
+- Open **Machine supervisors** to speak to a particular machine. Its supervisor can assign a received task to an authorized local project. Work starts in a native project thread with approval required. Model selection and approvals belong to the machine running that thread.
+- Ask about progress or request cancellation from the assistant or the responsible supervisor. A request may wait while the machine is offline. A cancellation has to reach the worker and cannot undo work already performed. Expand a folded message to read a report. Review pending approvals on the machine doing the work.
 
-Local QA outputs are ignored by Git. The ARM64 APK under `.pavra-next/artifacts` uses the Android debug signature. The screenshots under `.pavra-next/verification` contain test conversations. The Mac runtime is a source build. Neither artifact is a release build for distribution.
+Configure model access independently in each new Pavra profile. A model needs working tool support for dispatch. Pairing never imports provider credentials. As with any provider, prompts and selected files can go to the model you choose.
 
-## Sync the fork
+### Memory
 
-Start from a clean Pavra branch with local work saved. Check the default branch before merging and record the incoming revision above.
+Each role has a private working directory under `userdata/pavra/assistants/` or `userdata/pavra/supervisors/`. Project work uses the project directory. Open the book icon beside a role to edit its `MEMORY.md` index, up to 200 lines and 16,000 characters. A stale editor must compare revisions before saving. Keep credentials out of notes.
+
+An ordinary turn receives the latest index. The private prefix stays out of the chat projection and project prompts. Quoted notes can remain in visible history and the provider may retain what it has seen. Roles separate context and files. Filesystem access still depends on the provider sandbox and the OS account. Reopening an archived assistant restores its thread. Deleting the thread keeps its files for a new conversation.
+
+The [assistant design proposal](pavra-assistant-design.md) covers memory review, forgetting, version history and future background consolidation. No automatic memory consolidation runs in this build.
+
+## Bind machines
+
+Stop only the Pavra host whose binding you are changing. For a new network, use the same reserved relay endpoint on both machines. Run each command from its own checkout with `PAVRA_HOME` set explicitly. Use the absolute path to `.pavra-next/mac` for the source launcher.
+
+```sh
+# On the coordinator
+node apps/server/dist/pavra-machine.mjs init --home "$PAVRA_HOME" --role coordinator --name Coordinator --relay wss://relay.example
+
+# On a member
+node apps/server/dist/pavra-machine.mjs init --home "$PAVRA_HOME" --role member --name Laptop --relay wss://relay.example
+node apps/server/dist/pavra-machine.mjs invite --home "$PAVRA_HOME" --grant "$PRIVATE_DIR/member.json"
+
+# On the coordinator, after transferring the private invitation over an authenticated channel
+node apps/server/dist/pavra-machine.mjs link --home "$PAVRA_HOME" --grant "$PRIVATE_DIR/member.json"
+```
+
+Create `PRIVATE_DIR` with mode 0700. The invitation authorizes delivery of tasks. Keep the file owner-only, remove both copies after linking, and never put it in the repository. Generating a new invitation replaces the previous member authorization.
+
+- Use `show --home "$PAVRA_HOME"` on each host to check its role, project grants and machine links. Put only each public `id` and `registrationPublicKey` in the [relay host table](../../infra/pavra-relay/README.md). Keep the private binding in `userdata/secrets/pavra-network.json` on its original machine. A copied identity cannot register twice.
+- Grant project access separately on each machine. Run `projects --home "$PAVRA_HOME" --project "$PROJECT_ID"` with the local project ID, repeating `--project` for every permitted project. Each call replaces the list. Omitting all projects clears it. The explicit wildcard `--project '*'` includes current and future active projects added to that server. Assistant homes, deleted projects and archived projects stay excluded.
+- To disconnect a member, run `revoke --home "$PAVRA_HOME"` on the member and `revoke --home "$PAVRA_HOME" --machine "$MEMBER_ID"` on the coordinator. Remove the public entry from the relay and reload it to block the host itself. Revoke individual device sessions separately.
+- Start a standalone host with `node apps/server/dist/bin.mjs serve --host 127.0.0.1 --no-browser --base-dir "$PAVRA_HOME"` in a dedicated working directory. The desktop launcher already runs its own backend. Supervisor provisioning happens at startup. Restart the affected Pavra host after changing its binding.
+
+The relay uses one loopback listener and an outbound tunnel. The optional [cpolar launcher](../../infra/pavra-relay/cpolar.mjs) takes the absolute relay configuration path, cpolar executable, private cpolar configuration path, region and reserved subdomain in that order. Give it a dedicated tunnel and owner-only configuration. It forwards the port the relay actually acquired. Do not forward a guessed port or modify an existing tunnel. Tailscale can carry administrative traffic independently of client connections.
+
+## Android and current limits
+
+Use `apps/mobile` with a private Android SDK and separate build home. The production package is `com.oldpan.pavranext`, scheme `pavra-next`. The development package adds `.dev` and uses `pavra-next-dev`. The Mac bundle is `com.oldpan.pavranext.desktop`. Keep Expo Observe and App Metrics out of this build. The native modules initialize before JavaScript can switch off reporting and the upstream EAS project belongs to a different app.
+
+- The encrypted transport buffers individual HTTP bodies up to 32 MiB. Original file, media and permission limits still apply. Large video streaming and unbounded responses are outside this mode.
+- Mac and Android use local previews for signed media. The Mac HTML preview is static and strips scripts and remote subresources. Interactive MCP frames and Android multi-resource EPUB previews require a direct connection. Verify voice, live device streams, iOS and Nitro separately before relying on them over the relay.
+- Each host stores task state and task text under `userdata/secrets/pavra-tasks.json`. Keep this file private. Each queue admits up to 32 unfinished tasks. A task can have four workers, with eight active workers per host. The ledger has a 16 MiB limit and no automatic history pruning. Back it up with the stopped profile. Deleting it loses delivery receipts.
+
+## Verification and upstream sync
+
+On 2026-12-13, a separate macOS Electron profile and an Android 16 ARM64 emulator paired with independent test hosts over the public encrypted relay. A second clean emulator scanned a single-use QR code through a virtual rear camera. The scanned host and code matched the issued link. A new turn read the same assistant memory. An ACP fixture exercised the real MCP tools. Duplicate notifications and assignments started one worker. After a coordinator restart, pending work reached a returning member once. Cancellation stopped a waiting worker. The personal assistant and supervisor used separate notes. A project thread received neither. A phone upload matched the source bytes on the coordinator, and both clients displayed it after reopening. Revoking the phone on the member disabled its supervisor there while chat on the coordinator continued.
+
+The local artifacts under `.pavra-next/artifacts` and `.pavra-next/verification` are ignored by Git. The ARM64 APK carries a debug signature. These checks used neither a physical phone nor a commercial model login.
+
+Start with a clean product branch. Check the upstream default branch and inspect changes before merging.
 
 ```sh
 git ls-remote --symref upstream HEAD
@@ -75,6 +96,7 @@ git fetch upstream main
 git log --oneline HEAD..upstream/main
 git diff --stat HEAD...upstream/main
 git merge upstream/main
+vp run check:changed upstream/main
 ```
 
-Keep upstream package names and protocol types where possible. Review changes to launchers, update and migration paths, native identifiers, environment defaults, and provider turn startup before launching a merged build. Recheck the Mac bundle identity and both Expo variants. Use a fresh temporary home and a free loopback port for smoke tests. Verify the server process belongs to the client you launched before any request. Open the assistant twice, save memory, restart both processes and compare the binding. Send a normal development message and check that its provider input contains no assistant notes.
+Review changes to startup, migration and update paths, native identifiers, profile defaults, pairing and provider turn startup. Verify the Mac bundle identity and Android variants. Use a fresh profile and a free loopback port for smoke tests. Verify the server belongs to the client you launched. Publish only a fast-forward of upstream to the fork's `main`. Keep product changes on `pavra/main`.

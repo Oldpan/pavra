@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { installPavraGlobalTransport } from "@t3tools/client-runtime/pavra";
 
 import "@fontsource-variable/inter";
 import "./index.css";
@@ -11,6 +12,9 @@ import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
 import { whenLocaleReady } from "./i18n/runtime";
 import { chunkLoadState } from "./lib/chunkReloadGuard";
+
+const uninstallPavraTransport = installPavraGlobalTransport();
+import.meta.hot?.dispose(uninstallPavraTransport);
 
 const stopTrackingKeyboardLayout = trackKeyboardLayout();
 import.meta.hot?.dispose(stopTrackingKeyboardLayout);

@@ -470,6 +470,7 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
+  pavra_task: tool(["Manage", "Managing", "Managed", "a Pavra task"], "delegate"),
 };
 
 export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
@@ -576,6 +577,18 @@ const ACTION_SUMMARIES: Readonly<
     modelSelection === undefined ? "thread-configuration" : "thread-configure",
   schedule_task: ({ scheduledTaskId }) =>
     scheduledTaskId === undefined ? "schedule-create" : "schedule-update",
+  pavra_task: ({ action }) =>
+    action === "status"
+      ? "task-status"
+      : action === "cancel"
+        ? "task-cancel"
+        : action === "machines"
+          ? "environment-links"
+          : action === "projects"
+            ? "project-list"
+            : action === "notify" || action === "report"
+              ? "thread-send"
+              : "delegate",
 };
 
 export function resolveT3McpSummaryAction(

@@ -5,6 +5,7 @@ import {
   type DpopFailureReason,
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -24,6 +25,7 @@ import {
   BearerConnectionRegistration,
   type ConnectionCatalogEntry,
   type ConnectionRegistration,
+  DpopConnectionCredential,
   PrimaryConnectionRegistration,
 } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
@@ -69,6 +71,7 @@ function layerPairingHttp(
     readonly grantScopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly exchangeGate?: { readonly reached: () => void; readonly release: Promise<void> };
     readonly accessTokenRenewal?: boolean;
+    readonly forceBearerTokenType?: boolean;
   },
 ) {
   const grantScopes = options?.grantScopes ?? AuthStandardClientScopes;
@@ -137,10 +140,12 @@ function layerPairingHttp(
         );
       }
       const dpop = new Headers(init.headers).has("dpop");
+      const tokenType =
+        options?.forceBearerTokenType === true ? "Bearer" : dpop ? "DPoP" : "Bearer";
       const granted = Response.json({
         access_token: dpop ? "dpop-token" : "bearer-token",
         issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-        token_type: dpop ? "DPoP" : "Bearer",
+        token_type: tokenType,
         expires_in: 3600,
         scope: sessionScopes.join(" "),
       });
@@ -674,6 +679,261 @@ describe("connection onboarding", () => {
       });
     }),
   );
+
+  describe("Pavra synthetic *.pavra.invalid relay onboarding", () => {
+    const PAVRA_ORIGIN = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(9));
+
+    const workingSignerLayer = Layer.succeed(
+      ManagedRelay.ManagedRelayDpopSigner,
+      ManagedRelay.ManagedRelayDpopSigner.of({
+        thumbprint: Effect.succeed("device-key"),
+        createProof: (proof) => Effect.succeed(`proof:${proof.url}`),
+      }),
+    );
+
+    const failingSignerLayer = Layer.succeed(
+      ManagedRelay.ManagedRelayDpopSigner,
+      ManagedRelay.ManagedRelayDpopSigner.of({
+        thumbprint: Effect.succeed("device-key"),
+        createProof: (proof) =>
+          Effect.fail(
+            new ManagedRelay.ManagedRelayDpopProofCreationError({
+              method: proof.method,
+              url: proof.url,
+              cause: new Error("keychain locked"),
+            }),
+          ),
+      }),
+    );
+
+    it.effect("requires DPoP for *.pavra.invalid and succeeds when signing is available", () =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const registration = yield* preparePairingRegistration({
+          pairingUrl: `${PAVRA_ORIGIN}/pair#token=pairing-token`,
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              layerPairingOnboarding({ accessTokenRenewal: false }, calls),
+              workingSignerLayer,
+            ),
+          ),
+        );
+
+        expect(registration.credential).toMatchObject({
+          _tag: "DpopConnectionCredential",
+          accessToken: "dpop-token",
+        });
+        expect(calls.map((call) => call.url)).toEqual([
+          `${PAVRA_ORIGIN}/.well-known/t3/environment`,
+          `${PAVRA_ORIGIN}/oauth/token`,
+        ]);
+        expect(new Headers(calls[1]?.init.headers).get("dpop")).toBe(
+          `proof:${PAVRA_ORIGIN}/oauth/token`,
+        );
+      }),
+    );
+
+    it.effect("fails closed without Bearer fallback when no DPoP signer is available", () =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const error = yield* preparePairingRegistration({
+          pairingUrl: `${PAVRA_ORIGIN}/pair#token=pairing-token`,
+        }).pipe(
+          Effect.provide(layerPairingOnboarding({ accessTokenRenewal: true }, calls)),
+          Effect.flip,
+        );
+
+        expect(error).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "device",
+        });
+        expect(error.message).toBe("This device could not sign the pairing request.");
+        expect(calls).toEqual([]);
+      }),
+    );
+
+    it.effect("fails closed without Bearer fallback when DPoP proof signing fails", () =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const error = yield* preparePairingRegistration({
+          host: PAVRA_ORIGIN,
+          pairingCode: "pairing-token",
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              layerPairingOnboarding({ accessTokenRenewal: true }, calls),
+              failingSignerLayer,
+            ),
+          ),
+          Effect.flip,
+        );
+
+        expect(error).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "device",
+        });
+        expect(error.message).toBe("This device could not sign the pairing request.");
+        expect(calls.map((call) => call.url)).toEqual([
+          `${PAVRA_ORIGIN}/.well-known/t3/environment`,
+        ]);
+      }),
+    );
+
+    it.effect("keeps Bearer fallback for ordinary hosts when DPoP proof signing fails", () =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const registration = yield* preparePairingRegistration({
+          host: "remote.example.test",
+          pairingCode: "pairing-token",
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              layerPairingOnboarding({ accessTokenRenewal: true }, calls),
+              failingSignerLayer,
+            ),
+          ),
+        );
+
+        expect(registration.credential).toMatchObject({
+          _tag: "BearerConnectionCredential",
+          token: "bearer-token",
+        });
+        expect(calls.map((call) => call.url)).toEqual([
+          "https://remote.example.test/.well-known/t3/environment",
+          "https://remote.example.test/oauth/token",
+        ]);
+      }),
+    );
+
+    it.effect("rejects a *.pavra.invalid token exchange that returns a Bearer token type", () =>
+      Effect.gen(function* () {
+        const error = yield* preparePairingRegistration({
+          pairingUrl: `${PAVRA_ORIGIN}/pair#token=pairing-token`,
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              layerPairingOnboarding({ accessTokenRenewal: true, forceBearerTokenType: true }),
+              workingSignerLayer,
+            ),
+          ),
+          Effect.flip,
+        );
+
+        expect(error).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "server",
+        });
+      }),
+    );
+
+    it.effect.each([
+      {
+        name: "malformed *.pavra.invalid host",
+        input: { host: "https://not-valid.pavra.invalid", pairingCode: "pairing-token" },
+      },
+      {
+        name: "plain http *.pavra.invalid host",
+        input: {
+          host: PAVRA_ORIGIN.replace("https://", "http://"),
+          pairingCode: "pairing-token",
+        },
+      },
+      {
+        name: "*.pavra.invalid host with port",
+        input: { host: `${PAVRA_ORIGIN}:8443`, pairingCode: "pairing-token" },
+      },
+      {
+        name: "*.pavra.invalid pairing URL with third-party host query",
+        input: {
+          pairingUrl: `${PAVRA_ORIGIN}/pair?host=${encodeURIComponent("https://evil.example/")}#token=pairing-token`,
+        },
+      },
+      {
+        name: "third-party hosted pairing URL wrapping *.pavra.invalid",
+        input: {
+          pairingUrl: `https://app.t3.codes/pair?host=${encodeURIComponent(`${PAVRA_ORIGIN}/`)}#token=pairing-token`,
+        },
+      },
+    ])("fails closed before network requests for $name", ({ input }) =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const error = yield* preparePairingRegistration(input).pipe(
+          Effect.provide(
+            Layer.merge(
+              layerPairingOnboarding({ accessTokenRenewal: true }, calls),
+              workingSignerLayer,
+            ),
+          ),
+          Effect.flip,
+        );
+
+        expect(error).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "configuration",
+        });
+        expect(calls).toEqual([]);
+      }),
+    );
+
+    it.effect("refuses updating a bearer-only route to a *.pavra.invalid address", () =>
+      Effect.gen(function* () {
+        const environmentId = EnvironmentId.make("environment-paired");
+        const entry: ConnectionCatalogEntry = {
+          target: new BearerConnectionTarget({
+            environmentId,
+            label: "Old label",
+            connectionId: "bearer:environment-paired",
+          }),
+          profile: Option.some(
+            new BearerConnectionProfile({
+              connectionId: "bearer:environment-paired",
+              environmentId,
+              label: "Old label",
+              httpBaseUrl: "https://old.example.test/",
+              wsBaseUrl: "wss://old.example.test/",
+            }),
+          ),
+          enabled: true,
+        };
+
+        const bearerError = yield* prepareBearerConnectionUpdate({
+          input: { environmentId, httpBaseUrl: PAVRA_ORIGIN },
+          entry: Option.some(entry),
+          credential: Option.some(new BearerConnectionCredential({ token: "bearer-token" })),
+        }).pipe(Effect.flip);
+        expect(bearerError).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "device",
+        });
+
+        const malformedError = yield* prepareBearerConnectionUpdate({
+          input: { environmentId, httpBaseUrl: "https://bad.pavra.invalid" },
+          entry: Option.some(entry),
+          credential: Option.some(
+            new DpopConnectionCredential({ accessToken: "dpop-token", expiresAtEpochMs: 1_000 }),
+          ),
+        }).pipe(Effect.flip);
+        expect(malformedError).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "configuration",
+        });
+
+        const updated = yield* prepareBearerConnectionUpdate({
+          input: { environmentId, httpBaseUrl: PAVRA_ORIGIN },
+          entry: Option.some(entry),
+          credential: Option.some(
+            new DpopConnectionCredential({ accessToken: "dpop-token", expiresAtEpochMs: 1_000 }),
+          ),
+        });
+        expect(updated.profile.httpBaseUrl).toBe(`${PAVRA_ORIGIN}/`);
+      }),
+    );
+  });
 });
 
 describe("pairing directly over T3 Connect", () => {

@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { mediaReferenceFileName, mediaUrlReference } from "@t3tools/client-runtime/media-reference";
 import { makePullRequestMediaKindAtom } from "@t3tools/client-runtime/pull-request-markdown";
-import { fetch } from "expo/fetch";
+import { fetch as expoFetch } from "expo/fetch";
 import { useGT } from "gt-react-native";
 import { createContext, useContext, useState } from "react";
 import {
@@ -18,6 +18,8 @@ import { AppText } from "../../components/ui/AppText";
 import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
 import { assetImageCacheKey } from "../../lib/assetImageSource";
 import { tryOpenWebLink } from "../../lib/openExternalUrl";
+import { pavraFetchWithFallback } from "../../lib/pavraMedia";
+import { usePavraMediaUri } from "../../lib/usePavraMediaUri";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import { VideoAttachmentTile } from "../../components/VideoAttachmentTile";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
@@ -32,7 +34,9 @@ export const PullRequestMediaVisibleContext = createContext(true);
 
 export const PullRequestMediaContext = createContext<PullRequestMediaLocation | null>(null);
 
-const pullRequestMediaKind = makePullRequestMediaKindAtom(fetch);
+const pullRequestMediaKind = makePullRequestMediaKindAtom((url, init) =>
+  pavraFetchWithFallback(url, init, expoFetch),
+);
 
 export function usePullRequestMediaUrl(url: string) {
   const context = useContext(PullRequestMediaContext);
@@ -169,6 +173,7 @@ export function PullRequestImageAttachment(props: {
   readonly gallery: readonly FilePreviewItem[];
 }) {
   const media = usePullRequestMediaUrl(props.url);
+  const resolved = usePavraMediaUri(media.uri, { cacheKey: media.cacheKey });
   const gt = useGT();
   const [preview, setPreview] = useState<FilePreviewSource | null>(null);
   return (
@@ -182,10 +187,16 @@ export function PullRequestImageAttachment(props: {
       >
         <View className="overflow-hidden rounded-2xl border border-border-subtle bg-grouped-card">
           <Image
-            source={media.uri ? { uri: media.uri, cacheKey: media.cacheKey } : null}
+            source={
+              resolved.uri
+                ? resolved.isPavra
+                  ? { uri: resolved.uri }
+                  : { uri: resolved.uri, cacheKey: media.cacheKey }
+                : null
+            }
             style={{ width: 174, height: 112 }}
             contentFit="contain"
-            cachePolicy="memory-disk"
+            cachePolicy={resolved.isPavra ? "memory" : "memory-disk"}
           />
         </View>
         <AppText numberOfLines={1} className="text-xs text-foreground-muted">

@@ -1,7 +1,13 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as ExpoCrypto from "expo-crypto";
 
+import {
+  createChunkedRandomBytes,
+  createPavraFetch,
+  defaultPavraRandomBytes,
+} from "@t3tools/client-runtime/pavra";
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 
 import * as Dpop from "../features/cloud/dpop";
@@ -19,7 +25,17 @@ function configuredRelayUrl(): string {
   return resolveCloudPublicConfig().relay.url ?? "http://relay.invalid";
 }
 
-const layerHttpClient = layerRemoteHttpClient(fetch);
+const mobilePavraRandomBytes = createChunkedRandomBytes(
+  (size) =>
+    typeof ExpoCrypto.getRandomBytes === "function"
+      ? ExpoCrypto.getRandomBytes(size)
+      : defaultPavraRandomBytes(size),
+  1024,
+);
+
+const layerHttpClient = layerRemoteHttpClient(
+  createPavraFetch({ randomBytes: mobilePavraRandomBytes }),
+);
 
 type RuntimeLayerSource =
   | ReturnType<typeof ManagedRelayLayer.layer>

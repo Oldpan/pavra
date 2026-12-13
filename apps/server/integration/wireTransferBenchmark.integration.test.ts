@@ -1396,7 +1396,11 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         Layer.mock(SourceControlSignIn.SourceControlSignIn)({}),
         Layer.mock(StorageCleanup.StorageCleanup)({}),
         Layer.mock(DatabaseStorage.DatabaseStorage)({}),
-        Layer.mock(PavraAssistant)({}),
+        Layer.mock(PavraAssistant)({
+          network: null,
+          provision: Effect.void,
+          features: () => ({ pavraAssistant: true }),
+        }),
         Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
         Layer.mock(ThreadSearch.ThreadSearch)({}),
         Layer.mock(UsageService.UsageService)({}),

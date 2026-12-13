@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import {
   AssetSourceControlMediaUrlValidationError,
   AssetWorkspaceAssetNotFoundError,
@@ -7,8 +8,11 @@ import * as Schema from "effect/Schema";
 import { msg, useGT } from "gt-react-native";
 import * as Dialog from "./Dialog";
 import { useContext, useEffect, useEffectEvent, useState, type ComponentType } from "react";
+import { Platform } from "react-native";
 
+import { assetImageCacheKey } from "../../lib/assetImageSource";
 import { loadLocalAttachmentPreview } from "../../lib/localAttachmentPreview";
+import { acquirePavraCachedFile } from "../../lib/pavraMedia";
 import {
   downloadAndShareAttachment,
   nativeViewerErrorMessage,
@@ -66,11 +70,42 @@ interface ResolvedPreviewUri {
   readonly dispose?: () => void;
 }
 
+async function materializePavraPreviewUri(
+  uri: string,
+  item: FilePreviewItem,
+  signal: AbortSignal,
+): Promise<ResolvedPreviewUri | null> {
+  if (!isPavraVirtualUrl(uri)) return { uri };
+  // Android PDF and document viewers download via attachmentDownload (preserving #page= fragments).
+  if (item.kind !== "image" && Platform.OS === "android") {
+    return { uri };
+  }
+  try {
+    const file = await acquirePavraCachedFile({
+      url: uri,
+      signal,
+      cacheKey:
+        item.kind === "image" && "resource" in item
+          ? assetImageCacheKey(item.environmentId, item.resource)
+          : undefined,
+      mimeType: item.mimeType,
+      ephemeral: item.kind !== "image",
+    });
+    if (file === null) return null;
+    return { uri: file.uri, dispose: file.dispose };
+  } catch (error) {
+    throw new PreviewResolutionError({
+      cause: error,
+      fallbackMessage: remotePreviewFailureMessage(error),
+    });
+  }
+}
+
 async function resolvePreviewUri(
   item: FilePreviewItem,
   signal: AbortSignal,
 ): Promise<ResolvedPreviewUri | null> {
-  if ("uri" in item) return { uri: item.uri };
+  if ("uri" in item) return materializePavraPreviewUri(item.uri, item, signal);
   if ("attachment" in item) {
     return loadLocalAttachmentPreview(item.attachment, signal).catch((error: unknown) => {
       throw new PreviewResolutionError({
@@ -96,7 +131,7 @@ async function resolvePreviewUri(
         fallbackMessage: remotePreviewFailureMessage(error),
       });
     });
-  return { uri: url + (item.srcFragment ?? "") };
+  return materializePavraPreviewUri(url + (item.srcFragment ?? ""), item, signal);
 }
 
 // Shares from the unresolved item so remote URLs refresh and draft files take their own lease.
@@ -128,7 +163,7 @@ function ResolvedFilePreview(
   const selectedIndex = items.findIndex((item) => filePreviewKey(item) === selectedKey);
   // Undefined while resolving, null once it cannot be.
   const [uris, setUris] = useState<readonly (string | null | undefined)[]>(() =>
-    items.map((item) => ("uri" in item ? item.uri : undefined)),
+    items.map((item) => ("uri" in item && !isPavraVirtualUrl(item.uri) ? item.uri : undefined)),
   );
   const onResolutionError = useEffectEvent((error: PreviewResolutionError) => {
     if (props.onOpenError) props.onOpenError(error.cause);
@@ -143,7 +178,7 @@ function ResolvedFilePreview(
     const settle = (index: number, uri: string | null) =>
       setUris((current) => current.map((value, at) => (at === index ? uri : value)));
     items.forEach((item, index) => {
-      if ("uri" in item) return;
+      if ("uri" in item && !isPavraVirtualUrl(item.uri)) return;
       void resolvePreviewUri(item, controller.signal).then(
         (resolved) => {
           if (controller.signal.aborted) return resolved?.dispose?.();

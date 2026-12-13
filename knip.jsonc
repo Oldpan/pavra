@@ -67,7 +67,13 @@
         "graphql.config.ts",
       ],
       // The generated operations export every selection's class.
-      "ignoreIssues": { "**/*.graphql.ts": ["exports", "types", "namespaceMembers"] },
+      // Keep upstream command implementations for merges. Pavra intentionally omits their
+      // global installers, service management and self-update entry points from the CLI.
+      "ignore": ["src/cli/serviceLauncher.ts", "src/cli/servicePreflight.ts"],
+      "ignoreIssues": {
+        "**/*.graphql.ts": ["exports", "types", "namespaceMembers"],
+        "src/cli/{install,up,update}.ts": ["exports"],
+      },
       // Keep the transitive Effect runtime pinned for standalone npm installs.
       // The Vite+ web build prerequisite.
       // Native and disk-loaded provider packages stay external to the bundle; the
@@ -84,6 +90,8 @@
       ],
     },
     "apps/desktop": {
+      // The Pavra desktop must never import another application's Chromium profile.
+      "ignore": ["src/app/chromiumLocalStorage.ts"],
       // Electron loads these bundles by filename rather than importing them.
       "entry": [
         "gnome-extension/extension.js!",
@@ -153,6 +161,9 @@
     "apps/mobile/modules/t3-source-text": {
       // React Native codegen discovers component specifications by filename.
       "entry": ["src/*NativeComponent.ts!"],
+    },
+    "infra/pavra-relay": {
+      "entry": ["cli.mjs!", "cpolar.mjs!"],
     },
     "infra/task-cache": {
       "ignore": ["vendor/**"],

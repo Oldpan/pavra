@@ -1,3 +1,4 @@
+import { usePavraMediaSource } from "~/assets/pavraMedia";
 import { useAtomValue } from "@effect/atom-react";
 import { clientHostEnvironmentAtom } from "~/state/clientHostEnvironment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -279,6 +280,7 @@ export function AttachmentFilePreview(props: {
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Retry must reauthorize the remote file.
   }, [props.file, refresh, revision]);
   const url = props.file ? (localUrl?.file === props.file ? localUrl.url : null) : remoteUrl;
+  const videoSource = usePavraMediaSource(kind === "video" ? url : null);
   const streamsText =
     kind === "text" &&
     (props.sizeBytes > FILE_TEXT_PREVIEW_MAX_BYTES ||
@@ -474,7 +476,7 @@ export function AttachmentFilePreview(props: {
         ref={cancelDetachedVideo}
         controls
         playsInline
-        src={url}
+        src={videoSource}
         aria-label={props.name}
         className="max-h-full max-w-full"
         onError={() => setError(gt`Unable to load video.`)}

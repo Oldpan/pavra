@@ -4,15 +4,15 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   type ModelSelection,
   OrchestrationDispatchCommandError,
-  PAVRA_ASSISTANT_THREAD_PREFIX,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
   ProviderInstanceId,
-  ThreadId,
+  type ThreadId,
   isProviderAvailable,
   resolveProjectProviderInstanceEnabled,
   type ServerProvider,
   type ServerSettings,
+  type ServerConfig as ClientServerConfig,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -31,19 +31,33 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { isAssistantFileError, assistantHome, type Binding, newBinding } from "./assistantHome.ts";
+import {
+  isAssistantFileError,
+  assistantHome,
+  type AgentRole,
+  type Binding,
+  newBinding,
+} from "./assistantHome.ts";
+
+import { readNetwork, type PavraNetwork } from "./network.ts";
 
 export class PavraAssistant extends Context.Service<
   PavraAssistant,
   {
+    readonly network: PavraNetwork | null;
+    readonly provision: Effect.Effect<void, OrchestrationDispatchCommandError>;
+    readonly features: () => Pick<ClientServerConfig, "pavraMachine" | "pavraAssistant">;
+    readonly resolve: (
+      role: AgentRole,
+    ) => Effect.Effect<Binding, OrchestrationDispatchCommandError>;
     readonly request: (
       input: PavraAssistantRequest,
     ) => Effect.Effect<PavraAssistantSnapshot, OrchestrationDispatchCommandError>;
   }
 >()("t3/pavra/PavraAssistant") {}
 
-function initialSelection(
-  binding: Binding,
+export function initialSelection(
+  binding: Pick<Binding, "projectId">,
   settings: ServerSettings,
   providers: readonly ServerProvider[],
   now: number,
@@ -106,11 +120,16 @@ export const make = Effect.gen(function* () {
   const providers = yield* ProviderRegistry;
   const serverSettings = yield* ServerSettingsService;
   const random = yield* SecureRandom.SecureRandom;
-  const home = assistantHome(config.stateDir);
+  const network = yield* Effect.promise(() => readNetwork(config.stateDir));
+  let supervisor: Binding | null = null;
   // One permit for the server, shared by every socket and device.
   const serial = yield* Semaphore.make(1);
 
-  const open = Effect.fn("PavraAssistant.open")(function* (initialTitle: string | undefined) {
+  const open = Effect.fn("PavraAssistant.open")(function* (
+    role: AgentRole,
+    initialTitle: string | undefined,
+  ) {
+    const home = assistantHome(config.stateDir, role);
     let binding = yield* files(home.initialize);
     const oldProject = yield* projects.getById(binding.projectId, { includeDeleted: true });
     if (
@@ -118,14 +137,14 @@ export const make = Effect.gen(function* () {
       (oldProject.value.deletedAt !== null ||
         oldProject.value.workspaceRoot !== home.directory(binding))
     ) {
-      const next = newBinding(binding.id);
+      const next = newBinding(binding.id, role);
       binding = yield* files(() => home.storeBinding(next));
     }
     const workspaceRoot = home.directory(binding);
     const { project } = yield* projects.bootstrap({
       projectId: binding.projectId,
       commandId: CommandId.make("pavra-open-" + binding.projectId),
-      title: "Pavra",
+      title: role === "personal" ? "Pavra" : (network?.name ?? "Pavra"),
       workspaceRoot,
     });
     if (project.id !== binding.projectId || project.workspaceRoot !== workspaceRoot) {
@@ -155,7 +174,7 @@ export const make = Effect.gen(function* () {
       const next = {
         ...binding,
         launched: false,
-        threadId: ThreadId.make(PAVRA_ASSISTANT_THREAD_PREFIX + (yield* random.uuidV4())),
+        threadId: newBinding(binding.id, role).threadId,
       };
       binding = yield* files(() => home.storeBinding(next));
       thread = null;
@@ -170,7 +189,7 @@ export const make = Effect.gen(function* () {
         commandId: createCommandId(binding.threadId),
         projectId: project.id,
         threadId: binding.threadId,
-        title: initialTitle?.trim() || "Personal assistant",
+        title: initialTitle?.trim() || (role === "personal" ? "Personal assistant" : "Supervisor"),
         titleRenamed: true,
         modelSelection: initialSelection(
           binding,
@@ -196,11 +215,72 @@ export const make = Effect.gen(function* () {
       : yield* files(() => home.storeBinding({ ...binding, launched: true }));
   });
 
+  const toDispatchError = (error: unknown) =>
+    isDispatchFailure(error)
+      ? error
+      : failed(
+          "Pavra could not open this assistant. Check the project and model settings and try again.",
+        );
+
+  // Provisioning runs during binding/startup. An RPC or an agent can only address a supervisor
+  // that is already present on this machine.
+  const provision = Effect.gen(function* () {
+    if (!network) return;
+    supervisor = yield* open("supervisor", network.name + " · Supervisor");
+  }).pipe(serial.withPermits(1), Effect.mapError(toDispatchError));
+
+  const resolve = Effect.fn("PavraAssistant.resolve")(function* (role: AgentRole) {
+    if (role === "personal" && network?.role === "member") {
+      return yield* failed("Open the personal assistant on the coordinator.");
+    }
+    const home = assistantHome(config.stateDir, role);
+    const binding = yield* files(home.readBinding);
+    if (
+      !binding?.launched ||
+      (role === "supervisor" && supervisor?.threadId !== binding.threadId)
+    ) {
+      return yield* failed("This machine has no active binding for that role.");
+    }
+    const project = yield* projects.getById(binding.projectId);
+    const thread = yield* threads.getThreadShell(binding.threadId);
+    if (
+      Option.isNone(project) ||
+      project.value.workspaceRoot !== home.directory(binding) ||
+      project.value.deletedAt !== null ||
+      !thread ||
+      thread.projectId !== binding.projectId ||
+      thread.deletedAt !== null ||
+      thread.worktreePath !== null
+    ) {
+      return yield* failed(
+        "The bound project or thread is unavailable. Check the machine binding.",
+      );
+    }
+    return binding;
+  }, Effect.mapError(toDispatchError));
+
   const request = Effect.fn("PavraAssistant.request")(
     function* (input: PavraAssistantRequest) {
+      const role = input.role ?? "personal";
+      if (role === "personal" && network?.role === "member") {
+        return yield* failed("Open the personal assistant on the coordinator.");
+      }
+      const home = assistantHome(config.stateDir, role);
       const binding =
-        input.action === "open" ? yield* open(input.initialTitle) : yield* files(home.readBinding);
-      if (!binding || (input.action === "save" && input.id !== binding.id)) {
+        input.action === "open" && role === "personal"
+          ? yield* open(role, input.initialTitle)
+          : yield* resolve(role);
+      if (role === "supervisor" && input.action === "open") {
+        const shell = yield* threads.getThreadShell(binding.threadId);
+        if (shell?.archivedAt) {
+          yield* threads.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make(yield* random.uuidV4()),
+            threadId: binding.threadId,
+          });
+        }
+      }
+      if (input.action === "save" && input.id !== binding.id) {
         return yield* failed("Reopen your Pavra assistant before editing its memory.");
       }
       const memory = yield* files(() =>
@@ -210,22 +290,34 @@ export const make = Effect.gen(function* () {
       );
       return {
         id: binding.id,
-        name: "Pavra",
+        name: role === "supervisor" ? (network?.name ?? "Supervisor") : "Pavra",
         projectId: binding.projectId,
         threadId: binding.threadId,
         ...memory,
       };
     },
     serial.withPermits(1),
-    Effect.mapError((error) =>
-      isDispatchFailure(error)
-        ? error
-        : failed(
-            "Pavra could not open this assistant. Check the project and model settings and try again.",
-          ),
-    ),
+    Effect.mapError(toDispatchError),
   );
-  return PavraAssistant.of({ request });
+  return PavraAssistant.of({
+    request,
+    provision,
+    network,
+    resolve,
+    features: () => ({
+      ...(network?.role === "member" ? {} : { pavraAssistant: true as const }),
+      ...(network && supervisor
+        ? {
+            pavraMachine: {
+              role: network.role,
+              name: network.name,
+              supervisorThreadId: supervisor.threadId,
+              relayOrigin: network.origin,
+            },
+          }
+        : {}),
+    }),
+  });
 });
 
 export const layer = Layer.effect(PavraAssistant, make);

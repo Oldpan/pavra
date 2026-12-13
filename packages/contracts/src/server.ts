@@ -1145,6 +1145,14 @@ export const ServerConfig = Schema.Struct({
   /** A secret request card may be answered with a secret provider reference. */
   secretRequestReferences: Schema.optionalKey(Schema.Boolean),
   pavraAssistant: Schema.optionalKey(Schema.Literal(true)),
+  pavraMachine: Schema.optionalKey(
+    Schema.Struct({
+      role: Schema.Literals(["coordinator", "member"]),
+      name: TrimmedNonEmptyString,
+      supervisorThreadId: ThreadId,
+      relayOrigin: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+  ),
   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
   newProjectsRoot: Schema.optionalKey(TrimmedNonEmptyString),
   /**

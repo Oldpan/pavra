@@ -28,7 +28,12 @@ import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { captureLauncher, captureLauncherFor, runLauncher } from "./launcherTestHarness.ts";
+import {
+  captureLauncher,
+  captureLauncherFor,
+  launcherPolicy,
+  runLauncher,
+} from "./launcherTestHarness.ts";
 import * as SshAuth from "./auth.ts";
 import { remoteStateKey } from "./command.ts";
 import { SshCommandError, SshPasswordPromptError, SshReadinessError } from "./errors.ts";
@@ -216,7 +221,7 @@ describe("ssh tunnel scripts", () => {
     );
     const layerSpawner = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner);
     const layerProcess = Layer.merge(
-      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+      Layer.mergeAll(launcherPolicy, NodeServices.layer, NodeCrypto.layer),
       layerSpawner,
     );
 
@@ -335,7 +340,7 @@ describe("ssh tunnel scripts", () => {
             shell || "unset SHELL",
           );
         }
-      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+      }).pipe(Effect.provide(Layer.mergeAll(launcherPolicy, NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("waits for a tunnel whose ssh connection outlasts the readiness timeout", () =>
@@ -386,6 +391,7 @@ describe("ssh tunnel scripts", () => {
         hasListenerOnHost: (port) => forwardListening(port),
       });
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -468,6 +474,7 @@ describe("ssh tunnel scripts", () => {
         }),
       );
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -562,6 +569,7 @@ describe("ssh tunnel scripts", () => {
         }),
       );
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -616,6 +624,7 @@ describe("ssh tunnel scripts", () => {
           return Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n'));
         });
         const layer = Layer.mergeAll(
+          launcherPolicy,
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -668,6 +677,7 @@ describe("ssh tunnel scripts", () => {
           : Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n')),
       );
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -733,6 +743,7 @@ describe("ssh tunnel scripts", () => {
         ),
       );
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -838,6 +849,7 @@ describe("ssh tunnel scripts", () => {
           }),
         );
         const layer = Layer.mergeAll(
+          launcherPolicy,
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -922,6 +934,7 @@ describe("ssh tunnel scripts", () => {
           }),
         );
         const layer = Layer.mergeAll(
+          launcherPolicy,
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -1091,7 +1104,7 @@ server.listen(Number(flag("--port") ?? 0), host, () => {
       assert.equal(second.remoteServerKind, "managed");
       assert.notEqual(newPid, stuckPid);
       assert.isFalse(yield* isRunning(stuckPid), "the stuck server was left running");
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(Effect.provide(Layer.mergeAll(launcherPolicy, NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.live("adopts a running server bound to IPv6 loopback", () =>
@@ -1138,7 +1151,7 @@ server.listen(Number(flag("--port") ?? 0), host, () => {
       assert.equal(result.remoteServerKind, "external");
       assert.equal(result.remotePort, externalPort);
       assert.equal(result.remoteHost, "::1");
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(Effect.provide(Layer.mergeAll(launcherPolicy, NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.live(
@@ -1177,6 +1190,7 @@ server.listen(Number(flag("--port") ?? 0), host, () => {
         assert.equal(otherDesktop.remoteServerKind, "external");
 
         const layer = Layer.mergeAll(
+          launcherPolicy,
           NodeServices.layer,
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, sshAsLocalShell),
           Layer.succeed(HttpClient.HttpClient, testHttpClient),
@@ -1194,7 +1208,7 @@ server.listen(Number(flag("--port") ?? 0), host, () => {
           yield* isRunning(serverPid),
           "the second desktop's disconnect stopped the server the first desktop launched",
         );
-      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      }).pipe(Effect.provide(Layer.mergeAll(launcherPolicy, NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.live.each(staleIds)("disconnecting does not signal %s named by the managed pid file", (kind) =>
@@ -1204,6 +1218,7 @@ server.listen(Number(flag("--port") ?? 0), host, () => {
       yield* fs.writeFileString(`${stateDir}/pid`, `${staleId}\n`);
       yield* fs.writeFileString(`${stateDir}/managed`, "managed\n");
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, sshAsLocalShell),
         Layer.succeed(HttpClient.HttpClient, testHttpClient),
@@ -1216,7 +1231,7 @@ server.listen(Number(flag("--port") ?? 0), host, () => {
         manager.disconnectEnvironment(target),
       ).pipe(Effect.provide(layer));
       assert.isTrue(yield* isRunning(holder.pid), `disconnecting signalled ${kind}`);
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(Effect.provide(Layer.mergeAll(launcherPolicy, NodeServices.layer, NodeCrypto.layer))),
   );
 });
 
@@ -1616,6 +1631,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("remote stop sc
         );
       });
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, sshAsLocalShell),
         Layer.succeed(HttpClient.HttpClient, testHttpClient),
@@ -1628,6 +1644,6 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("remote stop sc
         manager.disconnectEnvironment(target),
       ).pipe(Effect.provide(layer));
       assert.isFalse(yield* fs.exists(`${stateDir}/pid`), "the stopped server is still on record");
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(Effect.provide(Layer.mergeAll(launcherPolicy, NodeServices.layer, NodeCrypto.layer))),
   );
 });

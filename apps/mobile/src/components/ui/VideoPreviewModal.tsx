@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import * as Dialog from "./Dialog";
 import { requireNativeModule } from "expo";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -8,6 +9,7 @@ import { useEffect, useEffectEvent, useId } from "react";
 
 import { m } from "../../i18n/messages";
 import { loadLocalAttachmentPreview } from "../../lib/localAttachmentPreview";
+import { acquirePavraCachedFile } from "../../lib/pavraMedia";
 import { usePreviewPresentation, videoPreviewKey } from "../../lib/previewPresentation";
 import { fullscreenVideoClosed, fullscreenVideoOpened } from "../../lib/videoAudioSession";
 import type { AttachPreviewFile } from "../../lib/mediaActionsSource";
@@ -49,6 +51,7 @@ function NativeVideoPreview(props: {
     source.type === "media" && "environmentId" in source ? source.environmentId : null;
   const preparedConnection = usePreparedConnection(environmentId);
   const name = source.type === "media" ? source.name : source.attachment.name;
+  const mediaMimeType = source.type === "media" ? source.mimeType : undefined;
   // Mints a fresh URL for each presentation: AVKit retains the URL and offers no retry,
   // so a cached link that expired while the app was suspended would fail to play.
   const resolvePlaybackUrl = useEffectEvent(async (): Promise<string> => {
@@ -98,12 +101,22 @@ function NativeVideoPreview(props: {
     let ready = false;
     fullscreenVideoOpened();
     void (async () => {
-      const file =
+      let file: { readonly uri: string; readonly dispose: () => void } | null =
         localAttachment !== null
           ? await loadLocalAttachmentPreview(localAttachment, controller.signal)
           : null;
       if (localAttachment !== null && !file) return;
-      const uri = file?.uri ?? (await resolvePlaybackUrl());
+      let uri = file?.uri ?? (await resolvePlaybackUrl());
+      if (file === null && isPavraVirtualUrl(uri)) {
+        file = await acquirePavraCachedFile({
+          url: uri,
+          signal: controller.signal,
+          ephemeral: true,
+          mimeType: mediaMimeType,
+        });
+        if (!file) return;
+        uri = file.uri;
+      }
       if (controller.signal.aborted) {
         file?.dispose();
         return;
@@ -154,7 +167,7 @@ function NativeVideoPreview(props: {
       release();
       void NativeControls.dismissVideo(identifier).catch(() => undefined);
     };
-  }, [localAttachment, name, source.sourceIdentifier, identifier]);
+  }, [localAttachment, mediaMimeType, name, source.sourceIdentifier, identifier]);
 
   return null;
 }

@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 
@@ -16,6 +17,7 @@ import {
   connectionStatusText,
   connectionStatusTitle,
   environmentMcpUrl,
+  localEnvironmentMcpUrl,
   presentConnectionState,
 } from "./presentation.ts";
 
@@ -92,6 +94,78 @@ describe("connection presentation", () => {
         relayHttpBaseUrl: "https://tunnel.example.test",
       }),
     ).toBe("https://tunnel.example.test/mcp");
+  });
+
+  it("never derives external /mcp URLs from synthetic *.pavra.invalid routes", () => {
+    const route = (connectionId: string, httpBaseUrl: string): ConnectionRoute => {
+      const target = new BearerConnectionTarget({ ...TARGET, connectionId });
+      return {
+        target,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId,
+            environmentId: TARGET.environmentId,
+            label: TARGET.label,
+            httpBaseUrl,
+            wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+          }),
+        ),
+      };
+    };
+    const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(9));
+    const pavra = route("pavra", `${pavraOrigin}/`);
+    const badPavra = route("pavra-bad", "https://bad.pavra.invalid/");
+    const lan = route("lan", "http://192.168.4.53:3773/");
+    const serve = route("serve", "https://machine.tailnet.ts.net/");
+    const loopback = route("lo", "http://127.0.0.1:24873/");
+
+    const pavraOnly: ConnectionCatalogEntry = {
+      ...ENTRY,
+      target: pavra.target,
+      profile: pavra.profile,
+    };
+    expect(environmentMcpUrl({ entry: pavraOnly, connectedTarget: pavra.target })).toBeNull();
+    expect(localEnvironmentMcpUrl({ entry: pavraOnly })).toBeNull();
+    expect(
+      environmentMcpUrl({
+        entry: { ...ENTRY, target: badPavra.target, profile: badPavra.profile },
+      }),
+    ).toBeNull();
+    expect(
+      environmentMcpUrl({
+        entry: pavraOnly,
+        relayHttpBaseUrl: pavraOrigin,
+      }),
+    ).toBeNull();
+
+    const pavraWithRealRoutes: ConnectionCatalogEntry = {
+      ...ENTRY,
+      target: pavra.target,
+      profile: pavra.profile,
+      alternateRoutes: [lan, serve],
+    };
+    expect(
+      environmentMcpUrl({
+        entry: pavraWithRealRoutes,
+        connectedTarget: pavra.target,
+        relayHttpBaseUrl: pavraOrigin,
+      }),
+    ).toBe("http://192.168.4.53:3773/mcp");
+    expect(
+      localEnvironmentMcpUrl({
+        entry: { ...ENTRY, target: pavra.target, profile: pavra.profile, alternateRoutes: [serve] },
+      }),
+    ).toBe("https://machine.tailnet.ts.net/mcp");
+    expect(
+      localEnvironmentMcpUrl({
+        entry: {
+          ...ENTRY,
+          target: pavra.target,
+          profile: pavra.profile,
+          alternateRoutes: [loopback],
+        },
+      }),
+    ).toBe("http://127.0.0.1:24873/mcp");
   });
 
   it("distinguishes initial connection, reconnect, and retry errors", () => {

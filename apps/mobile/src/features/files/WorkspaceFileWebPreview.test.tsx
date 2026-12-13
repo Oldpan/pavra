@@ -1,10 +1,19 @@
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vite-plus/test";
 
 type ShouldStartLoad = (request: { url: string; isTopFrame?: boolean }) => boolean;
 
-const webView = vi.hoisted(() => ({ shouldStartLoad: null as ShouldStartLoad | null }));
+const webView = vi.hoisted(() => ({
+  shouldStartLoad: null as ShouldStartLoad | null,
+  sources: [] as Array<{
+    readonly uri?: string;
+    readonly html?: string;
+    readonly baseUrl?: string;
+  }>,
+  readPavraTextPreview: vi.fn(),
+}));
 const openURL = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("react-native", () => {
@@ -17,7 +26,11 @@ vi.mock("react-native", () => {
   };
 });
 vi.mock("react-native-webview", () => ({
-  WebView: (props: { readonly onShouldStartLoadWithRequest: ShouldStartLoad }) => {
+  WebView: (props: {
+    readonly source?: { readonly uri?: string; readonly html?: string; readonly baseUrl?: string };
+    readonly onShouldStartLoadWithRequest: ShouldStartLoad;
+  }) => {
+    if (props.source) webView.sources.push(props.source);
     webView.shouldStartLoad = props.onShouldStartLoadWithRequest;
     return null;
   },
@@ -35,6 +48,9 @@ vi.mock("../../components/PdfPreview", () => ({ PdfPreview: () => null }));
 vi.mock("../../components/ui/useBarInset", () => ({ useContentTopInset: () => 0 }));
 vi.mock("../../lib/backHandler", () => ({ useHardwareBack: () => {} }));
 vi.mock("../../lib/attachmentDownload", () => ({ downloadAttachmentForPreview: vi.fn() }));
+vi.mock("../../lib/pavraMedia", () => ({
+  readPavraTextPreview: (...args: ReadonlyArray<unknown>) => webView.readPavraTextPreview(...args),
+}));
 vi.mock("./FilePreviewFeedback", () => ({ FilePreviewLoading: () => null }));
 
 import { WorkspaceFileWebPreview } from "./WorkspaceFileWebPreview";
@@ -58,5 +74,34 @@ it("hands top-frame links to other sites to the system browser", async () => {
   const sameServer = "http://192.168.1.20:3773/api/assets/abc/other.html?token=t";
   expect(shouldStartLoad({ url: sameServer, isTopFrame: true })).toBe(true);
   expect(shouldStartLoad({ url: `${documentUri}#bottom`, isTopFrame: true })).toBe(true);
+  expect(openURL).not.toHaveBeenCalled();
+});
+
+it("loads *.pavra.invalid HTML previews inline over Pavra relay without passing *.pavra.invalid to WebView", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  webView.sources.length = 0;
+  webView.shouldStartLoad = null;
+  openURL.mockClear();
+  const pavraOrigin = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(11));
+  const pavraHtmlUri = `${pavraOrigin}/api/assets/tok/report.html`;
+  webView.readPavraTextPreview.mockReset().mockResolvedValue({
+    text: "<h1>Relay report</h1>",
+    contentType: "text/html",
+  });
+
+  const root = createRoot(document.createElement("div"));
+  onTestFinished(() => {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  });
+
+  await act(async () => root.render(<WorkspaceFileWebPreview uri={pavraHtmlUri} />));
+
+  expect(webView.readPavraTextPreview).toHaveBeenCalledWith(pavraHtmlUri, expect.any(AbortSignal));
+  expect(webView.sources).toEqual([{ html: "<h1>Relay report</h1>", baseUrl: "about:blank" }]);
+  expect(webView.sources.every((source) => !source.uri?.includes("pavra.invalid"))).toBe(true);
+  expect(
+    webView.shouldStartLoad!({ url: `${pavraOrigin}/api/assets/tok/other.html`, isTopFrame: true }),
+  ).toBe(false);
   expect(openURL).not.toHaveBeenCalled();
 });

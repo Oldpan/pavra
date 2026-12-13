@@ -32,6 +32,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import { readNetwork } from "../pavra/network.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resolveBaseDir } from "../os-jank.ts";
@@ -513,6 +514,18 @@ const labelFlag = Flag.String("label").pipe(
   Flag.optional,
 );
 
+class PavraRelayPairingError extends Schema.TaggedError<PavraRelayPairingError>()(
+  "PavraRelayPairingError",
+  { message: Schema.String },
+) {}
+
+const pavraRelayFlag = Flag.Boolean("pavra-relay").pipe(
+  Flag.withDescription(
+    "Use this machine's pinned Pavra relay address. Scan in Pavra or paste in Add server.",
+  ),
+  Flag.withDefault(false),
+);
+
 const tailscaleFlag = Flag.Boolean("tailscale").pipe(
   Flag.withDescription(
     "Publish the server over Tailscale Serve HTTPS and pair through the tailnet URL.",
@@ -531,6 +544,7 @@ export const pairCommand = Command.make("pair", {
   scopes: authScopesFlag(AuthStandardClientScopes),
   ttl: ttlFlag,
   label: labelFlag,
+  pavraRelay: pavraRelayFlag,
   tailscale: tailscaleFlag,
   tailscaleServePort: tailscaleServePortFlag,
 }).pipe(
@@ -542,6 +556,11 @@ export const pairCommand = Command.make("pair", {
       const cliLogLevel = yield* GlobalFlag.LogLevel;
       const logLevel = Option.getOrElse(cliLogLevel, () => "Warn" as const);
 
+      if (flags.pavraRelay && flags.tailscale) {
+        return yield* new PavraRelayPairingError({
+          message: "Choose one pairing address. --pavra-relay cannot be combined with --tailscale.",
+        });
+      }
       const explicitBaseDir = Option.getOrUndefined(flags.baseDir);
       const target = yield* discoverPairTarget(explicitBaseDir);
       // Each protocol keeps auth in its own database, so a token minted here
@@ -562,8 +581,33 @@ export const pairCommand = Command.make("pair", {
       }
 
       const notes: Array<string> = [];
+      const config = yield* makePairServerConfig({ target, logLevel });
       let pairingBaseUrl: string;
-      if (flags.tailscale) {
+      if (flags.pavraRelay) {
+        const policy = yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer));
+        if (!ManagedLimits.allowsRemoteClients(policy)) {
+          return yield* ManagedLimits.refuseRemoteClients(
+            policy,
+            "so Pavra relay pairing is unavailable",
+          );
+        }
+        const network = yield* Effect.tryPromise({
+          try: () => readNetwork(config.stateDir),
+          catch: () =>
+            new PavraRelayPairingError({
+              message:
+                "Cannot read this private Pavra binding. Check its contents and permissions.",
+            }),
+        });
+        if (!network)
+          return yield* new PavraRelayPairingError({
+            message: "This option needs a bound Pavra machine. Check --base-dir.",
+          });
+        pairingBaseUrl = network.origin;
+        notes.push(
+          "Scan in Pavra or paste the pairing URL into Add server. Keep this single-use link private.",
+        );
+      } else if (flags.tailscale) {
         // Serve stays on after this command exits, so refuse before turning it on.
         const policy = yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer));
         if (!ManagedLimits.allowsRemoteClients(policy)) {
@@ -596,7 +640,6 @@ export const pairCommand = Command.make("pair", {
         }
       }
 
-      const config = yield* makePairServerConfig({ target, logLevel });
       const issued = yield* mintPairingLink({
         config,
         scopes: flags.scopes,

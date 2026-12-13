@@ -1,3 +1,4 @@
+import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import type {
   AssetCreateUrlResult,
   AssetResource,
@@ -126,7 +127,10 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
     AssetError | PreviewError | BrowserPreviewUnavailableError | BrowserSettingsReadError
   >
 > {
-  if (!isPreviewAvailableFor(input.threadRef.environmentId)) {
+  if (
+    isPavraVirtualUrl(input.httpBaseUrl) ||
+    !isPreviewAvailableFor(input.threadRef.environmentId)
+  ) {
     return AsyncResult.failure(
       Cause.fail(
         new BrowserPreviewUnavailableError({

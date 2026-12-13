@@ -1,3 +1,4 @@
+import { MediaImage } from "~/assets/pavraMedia";
 import { mediaFileReference, mediaUrlReference } from "@t3tools/client-runtime/media-reference";
 import type { AssetResource, EnvironmentId, SOURCE_CONTROL_MEDIA_ASSET } from "@t3tools/contracts";
 import { isWindowsAbsolutePath } from "@t3tools/shared/path";
@@ -247,7 +248,7 @@ export function ChatMarkdownImage(props: {
   // Cached images are complete before `onLoad` can fire.
   const markLoadedIfComplete = (image: HTMLImageElement | null) => {
     if (!image) return;
-    if (image.complete && image.naturalWidth > 0) setLoadedSrc(image.currentSrc || image.src);
+    if (image.complete && image.naturalWidth > 0) setLoadedSrc(src);
     markdownImageItems.set(image, {
       src,
       name: props.alt.trim() || "image",
@@ -270,7 +271,7 @@ export function ChatMarkdownImage(props: {
   if (settled) {
     return (
       <MediaActions source={props.actionsSource}>
-        <img
+        <MediaImage
           {...props.imageProps}
           ref={markLoadedIfComplete}
           src={src}
@@ -328,7 +329,7 @@ export function ChatMarkdownImage(props: {
             <ChatMarkdownMediaUnavailableLabel alt={props.alt} detail={props.unavailableDetail} />
           </span>
         ) : src !== null ? (
-          <img
+          <MediaImage
             ref={markLoadedIfComplete}
             src={src}
             alt={props.alt}

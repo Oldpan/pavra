@@ -14230,5 +14230,33 @@
   "01e7c00ec3e2c1ae": "Keine Erinnerungen",
   "0b7e489f907bdf1a": "Aktuelle Version laden",
   "e871a2740cf53513": "Meinen Entwurf behalten",
-  "c68e17105384190e": "Von Pavra gesendet"
+  "c68e17105384190e": "Von Pavra gesendet",
+  "d3acf50609bc5c48": "Verschlüsseltes Pavra-Relay",
+  "b6f246a4b6091c37": "Verwende das verschlüsselte Pavra-Relay oder eine lokale Adresse. Die Zugangsdaten für das Modell bleiben auf dem Rechner.",
+  "3a3ae2f4f40d974f": "Erinnerungen konnten nicht geladen werden",
+  "024f47045b95a2d7": "Maschinen-Supervisor konnte nicht geöffnet werden",
+  "544eb92f21eb8e7b": "Maschinen-Supervisor",
+  "f14108a30adb313d": "Maschinen-Supervisoren",
+  "673bd82dc1f6be42": [["machine"], " offline"],
+  "b476a742b0ed7afc": "Koordinator offline",
+  "7de5e681d2cb7dc4": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Maschine"],
+        "other": [["count"], " Maschinen"]
+      }
+    ]
+  ],
+  "8a048b7f834d12ff": "Öffne diesen Maschinen-Supervisor erneut, um Erinnerungen zu bearbeiten.",
+  "6bb4b89cc052df4a": "Supervisor-Erinnerungen",
+  "fc258432e945534d": [
+    "Gespeichert auf ",
+    ["computer"],
+    ". Pavra teilt diese Notizen bei deiner nächsten Nachricht mit dem Supervisor dieser Maschine."
+  ],
+  "8fe407a9ab6c24a1": "Was soll sich dieser Maschinen-Supervisor merken?",
+  "523859b379d8118b": "Noch keine Projekt-Threads",
+  "3104cd40c6f2e901": "Wähle „Neuer Thread“, um an einem Projekt zu arbeiten."
 }

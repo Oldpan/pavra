@@ -459,12 +459,13 @@ export function AssistantEditor({
         )}
         {!busy && conflict ? (
           <View className="flex-row items-center gap-2">
-            <Text accessibilityRole="alert" className="flex-1 text-sm text-foreground-secondary">
-              {conflict === "missing" ? copy.unavailable : copy.saveError}
-            </Text>
+            {/* With the keyboard open, a trailing Reload would replace Save under the user's finger. */}
             {conflict !== "missing" ? (
               <Button size="compact" label={copy.reload} onPress={reload} />
             ) : null}
+            <Text accessibilityRole="alert" className="flex-1 text-sm text-foreground-secondary">
+              {conflict === "missing" ? copy.unavailable : copy.saveError}
+            </Text>
           </View>
         ) : null}
         <View className="flex-row flex-wrap justify-end gap-2">

@@ -15,10 +15,14 @@ import type {
 } from "@t3tools/contracts";
 import {
   isManagedDriverAllowed,
+  isPavraAssistantProject,
   isPavraPersonalThread,
+  isPavraSideChat,
   isProviderDriverKind,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
+import { needsAssistantSetup, resolveAssistantModel } from "@t3tools/shared/pavra/assistantModel";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   buildExplicitProviderOptionSelectionsFromDescriptors,
   getProviderOptionDescriptors,
@@ -331,6 +335,29 @@ export function resolveNewTaskModelSelection(input: {
     input.modelOptions.find((option) => !option.isUnavailable)?.selection ??
     null
   );
+}
+
+export function needsMobileAssistantSetup(
+  thread: EnvironmentThreadShell,
+  config: T3ServerConfig | null | undefined,
+  platform: string,
+): boolean {
+  if (!config || !needsAssistantSetup(thread.id, config, thread.projectId)) return false;
+  // A 2.5 host cannot save a global choice. Resume only an established main chat
+  // with the account and model already on that thread. Never use an unstarted seed.
+  const canResume =
+    platform === "android" &&
+    config.pavraAssistant === true &&
+    config.pavraMachine?.role !== "member" &&
+    !config.pavraWorkspace &&
+    !config.pavraAssistantModelSettings &&
+    !config.settings.pavraAssistantModel &&
+    isPavraAssistantProject(thread.projectId) &&
+    !isPavraSideChat(thread.id) &&
+    thread.latestRun?.startedAt != null &&
+    thread.providerInstanceId === thread.modelSelection.instanceId &&
+    resolveAssistantModel(config, thread.modelSelection, thread.projectId) !== null;
+  return !canResume;
 }
 
 /** The thread's model, or the first usable one when its unstarted seed's agent can't run. */

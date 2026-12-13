@@ -100,7 +100,7 @@ import {
   isProviderNativeSubagentThread,
 } from "@t3tools/contracts";
 import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
-import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import { needsMobileAssistantSetup } from "../../lib/modelOptions";
 import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
 import { Button } from "../../components/ui/Button";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
@@ -586,10 +586,10 @@ function ThreadDetailBody(
     isPersonalAssistant || isMachineSupervisor
       ? pavraAssistantUiCopy(messages, assistantName)
       : null;
-  const setupRequired = needsAssistantSetup(
-    props.selectedThread.id,
+  const setupRequired = needsMobileAssistantSetup(
+    props.selectedThread,
     props.serverConfig,
-    props.selectedThread.projectId,
+    Platform.OS,
   );
   const childThreadInputs = useChildThreadInputs({
     environmentId: props.environmentId,

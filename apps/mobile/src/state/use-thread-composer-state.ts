@@ -1,6 +1,6 @@
 import { useComposerAttachmentActions } from "./use-composer-attachment-actions";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import { Platform } from "react-native";
 import * as Effect from "effect/Effect";
 import * as Dialog from "../components/ui/Dialog";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
@@ -70,6 +70,7 @@ import { makeQueuedMessageMetadata } from "../lib/commandMetadata";
 import {
   describeUnavailableModelSelection,
   isModelSelectionUnavailable,
+  needsMobileAssistantSetup,
   resolveThreadModelSelection,
 } from "../lib/modelOptions";
 
@@ -368,8 +369,7 @@ export function useThreadComposerState(input: {
   const selectedThread = selectedThreadShell;
   const serverConfig = selectedEnvironmentRuntime?.serverConfig;
   const setupRequired =
-    selectedThread &&
-    needsAssistantSetup(selectedThread.id, serverConfig, selectedThread.projectId);
+    selectedThread && needsMobileAssistantSetup(selectedThread, serverConfig, Platform.OS);
   const modelSelection = selectedThread
     ? resolveThreadModelSelection(serverConfig, selectedThread, selectedDraft.modelSelection)
     : (selectedDraft.modelSelection ?? null);

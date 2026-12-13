@@ -72,6 +72,7 @@ const state = vi.hoisted(() => ({
     environmentId: "secondary",
     lineage: { rootThreadId: "thread", parentThreadId: null, relationshipToParent: null },
     projectId: "project",
+    providerInstanceId: "codex",
     modelSelection: { instanceId: "codex", model: "gpt-5.4" },
     runtimeMode: "full-access",
     interactionMode: "default",
@@ -150,7 +151,7 @@ vi.mock("./preferences", async () => {
   const { Atom, AsyncResult } = await import("effect/reactivity");
   return { mobilePreferencesAtom: Atom.make(AsyncResult.success({})) };
 });
-vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
+vi.mock("react-native", () => ({ Alert: { alert: vi.fn() }, Platform: { OS: "android" } }));
 vi.mock("@effect/atom-react", async () => {
   const { appAtomRegistry } = await import("./atom-registry");
   return { useAtomValue: <A>(atom: Atom.Atom<A>) => appAtomRegistry.get(atom) };
@@ -280,6 +281,7 @@ beforeEach(() => {
   state.compactModel = null;
   state.compactDueAt = "";
   state.thread.id = "thread";
+  state.thread.projectId = "project";
   state.thread.latestRun = null;
   state.projection = null;
   state.serverConfig = {
@@ -530,6 +532,74 @@ describe("mobile task permissions", () => {
         environmentId: "secondary",
         threadId: "thread",
         text: "Keep my draft",
+      }),
+    );
+  });
+
+  it("resumes a 2.5 Android main chat only with its existing, available account and model", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.thread.id = "pavra-assistant-main";
+    state.thread.projectId = "pavra-home-legacy";
+    const other = { instanceId: ProviderInstanceId.make("other"), model: "gpt-5.4" };
+    state.draft.modelSelection = other;
+    const provider = {
+      ...state.serverConfig!.providers[0]!,
+      installed: true,
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+      models: [{ slug: other.model, name: "Test", isCustom: false, capabilities: null }],
+    };
+    const host: ServerConfig = {
+      ...state.serverConfig!,
+      pavraAssistant: true,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultModelSelection: other,
+        promptSuggestionsEnabled: false,
+      },
+      providers: [provider],
+    };
+    state.serverConfig = host;
+    const send = () => useThreadComposerState(NO_SIDE_CHATS).onSendMessage();
+    expect(await send()).toBeNull();
+    state.thread.latestRun = {
+      runId: RunId.make("previous"),
+      status: "completed",
+      startedAt: v2Now,
+    };
+    state.serverConfig = {
+      ...host,
+      pavraMachine: {
+        role: "member",
+        name: "Member",
+        supervisorThreadId: ThreadId.make("pavra-supervisor-member"),
+      },
+    };
+    expect(await send()).toBeNull();
+    state.serverConfig = { ...host, pavraWorkspace: true };
+    expect(await send()).toBeNull();
+    state.serverConfig = { ...host, pavraAssistantModelSettings: { projectId: null } };
+    expect(await send()).toBeNull();
+    state.serverConfig = { ...host, providers: [{ ...provider, instanceId: other.instanceId }] };
+    expect(await send()).toBeNull();
+    state.serverConfig = { ...host, providers: [{ ...provider, models: [] }] };
+    expect(await send()).toBeNull();
+    state.serverConfig = {
+      ...host,
+      providers: [{ ...provider, auth: { status: "unauthenticated" } }],
+    };
+    expect(await send()).toBeNull();
+    state.serverConfig = host;
+    state.thread.id = "pavra-assistant-side-archived";
+    expect(await send()).toBeNull();
+    expect(state.clearDraft).not.toHaveBeenCalled();
+    expect(state.enqueue).not.toHaveBeenCalled();
+    state.thread.id = "pavra-assistant-main";
+    expect(await send()).toBe("message");
+    expect(state.enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: state.thread.id,
+        modelSelection: state.thread.modelSelection,
       }),
     );
   });

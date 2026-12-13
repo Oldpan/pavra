@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { DesktopUpdateState } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 
 import {
   getDesktopUpdateButtonTooltip,
   getDesktopUpdateActionError,
+  getDesktopUpdateInstallConfirmationMessage,
+  getDesktopUpdateReleaseHistoryUrl,
+  getDesktopUpdateReleaseUrl,
   installDesktopUpdate,
   resolveDesktopUpdateButtonAction,
 } from "./desktopUpdate.logic";
@@ -88,5 +92,25 @@ describe("desktop update button state", () => {
       downloadedVersion: "1.1.0",
     };
     expect(resolveDesktopUpdateButtonAction(state)).toBe("download");
+  });
+
+  it("does not fall back to the upstream T3 release repository when unconfigured", () => {
+    expect(getDesktopUpdateReleaseUrl("1.2.0", "")).toBeNull();
+    expect(getDesktopUpdateReleaseHistoryUrl("")).toBeNull();
+    expect(getDesktopUpdateReleaseUrl("1.2.0", "example/pavra")).toBe(
+      "https://github.com/example/pavra/releases/tag/v1.2.0",
+    );
+    expect(getDesktopUpdateReleaseHistoryUrl("example/pavra")).toBe(
+      "https://github.com/example/pavra/releases",
+    );
+  });
+
+  it("names Pavra in the install confirmation message", () => {
+    const message = getDesktopUpdateInstallConfirmationMessage({
+      availableVersion: "1.2.0",
+      downloadedVersion: "1.2.0",
+    });
+    expect(message).toContain(`restart ${PAVRA.name}?`);
+    expect(message).not.toContain("T3 Code");
   });
 });

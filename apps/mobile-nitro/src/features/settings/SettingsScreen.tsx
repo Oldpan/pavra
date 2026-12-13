@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { msg, type Msg } from "gt-i18n";
 import { useState } from "react";
 import { Platform } from "nitro-ui-core";
@@ -6,6 +7,7 @@ import { useNavigation } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
+import { hasCloudConfig } from "../../cloud/config.ts";
 import { useMessages, type MessageResolver } from "../../i18n/messages.ts";
 import {
   NAVIGATION_TAB_SETTINGS_LABELS,
@@ -177,21 +179,25 @@ function settingsSections(input: {
     {
       title: m(msg("Connections")),
       rows: [
-        {
-          id: "account",
-          icon: "person.crop.circle",
-          title: m(msg("T3 Account")),
-          detail: input.accountLabel,
-          disabled: !input.accountLoaded,
-          terms: [
-            msg({ context: "settings search keyword" })`sign in`,
-            msg({ context: "settings search keyword" })`sign out`,
-            msg({ context: "settings search keyword" })`login`,
-            "clerk",
-            msg({ context: "settings search keyword" })`connect`,
-          ],
-          open: () => openAccount(),
-        },
+        ...(hasCloudConfig()
+          ? [
+              {
+                id: "account",
+                icon: "person.crop.circle",
+                title: m(msg("T3 Account")),
+                detail: input.accountLabel,
+                disabled: !input.accountLoaded,
+                terms: [
+                  msg({ context: "settings search keyword" })`sign in`,
+                  msg({ context: "settings search keyword" })`sign out`,
+                  msg({ context: "settings search keyword" })`login`,
+                  "clerk",
+                  msg({ context: "settings search keyword" })`connect`,
+                ],
+                open: () => openAccount(),
+              },
+            ]
+          : []),
         {
           id: "environments",
           icon: "desktopcomputer",
@@ -562,7 +568,7 @@ export function SettingsScreen() {
   return (
     <View layout={{ flex: 1 }}>
       <NavigationBar
-        title={showsBrandHeader ? { text: "T3 Code", brand: true } : { text: m(msg("Settings")) }}
+        title={showsBrandHeader ? { text: PAVRA.name, brand: true } : { text: m(msg("Settings")) }}
         railCompose
         search={{ placeholder: m(msg("Search settings")), onChange: setQuery }}
         {...(environmentMenu.filters === null ? {} : { filters: environmentMenu.filters })}

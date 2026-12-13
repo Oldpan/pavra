@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./pavraIdentity": "./src/pavraIdentity.ts",
+    "./pavraProfile": "./src/pavraProfile.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./formatBytes": {
       "types": "./src/formatBytes.ts",

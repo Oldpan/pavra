@@ -736,11 +736,11 @@ describe("workspace image previews", () => {
     localStorage.setItem("t3code.fileExplorerOpen", "true");
     state.assetUrl = {
       _tag: "Success",
-      url: "/favicon-16x16.png",
+      url: "/pavra-icon.png",
       expiresAt: Number.MAX_SAFE_INTEGER,
       fileRevision: "revision-1",
     };
-    const image = () => screen.container.querySelector("img[src^='/favicon-16x16.png']");
+    const image = () => screen.container.querySelector("img[src^='/pavra-icon.png']");
     await using screen = await render(filePreview("diagram.png", "mutation-1"));
     await vi.waitFor(() => expect(image()).not.toBeNull(), { timeout: 5_000 });
     const loaded = image();

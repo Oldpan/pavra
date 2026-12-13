@@ -14,11 +14,13 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { RelayClientEnvironmentRecord, RelayHostRequest } from "@t3tools/contracts/relay";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
 import { type ReactNode, useRef, useState } from "react";
 import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
 
+import { hasCloudConfig } from "../../cloud/config.ts";
 import { m as mNow, type MessageResolver, useMessages } from "../../i18n/messages.ts";
 import { copyText } from "../../platform/native.ts";
 import { relativeTime } from "../home/threadRowStatus.ts";
@@ -172,7 +174,7 @@ function HostRequestRows() {
               {muted(
                 "reported",
                 m(
-                  msg`Reported: ${{ platform }} ${{ arch }}, ${{ product: "T3 Code" }} ${{ version }}`,
+                  msg`Reported: ${{ platform }} ${{ arch }}, ${{ product: PAVRA.name }} ${{ version }}`,
                 ),
               )}
               {observed ? muted("observed", m(msg`Seen from ${{ observed }}`)) : null}
@@ -468,6 +470,7 @@ let connectPage: ViewController | undefined;
 
 /** Opens apps/mobile's T3 Account sheet. The T3 Connect page's React root is made once and reused. */
 export function openAccount(): void {
+  if (!hasCloudConfig()) return;
   if (connectPage === undefined) {
     connectPage = new ViewController();
     renderRoot(

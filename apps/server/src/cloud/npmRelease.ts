@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import {
   ServerNpmReleaseError,
   ServerNpmReleaseInput,
@@ -128,4 +129,9 @@ export const make = Effect.fn("NpmRelease.make")(function* () {
   });
 });
 
-export const layer = Layer.effect(NpmRelease, make()).pipe(Layer.provide(ProcessRunner.layer));
+export const layer = PAVRA.updates
+  ? Layer.effect(NpmRelease, make()).pipe(Layer.provide(ProcessRunner.layer))
+  : Layer.succeed(
+      NpmRelease,
+      NpmRelease.of({ get: Effect.fn("NpmRelease.get")(() => Effect.succeed(null)) }),
+    );

@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import {
   DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   ServerSelfUpdateError,
@@ -302,9 +303,15 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   });
 });
 
-export const layer = Layer.effect(ServerSelfUpdate, make()).pipe(
-  Layer.provide(ProcessRunner.layer),
-);
+const disabled = () =>
+  Effect.fail(new ServerSelfUpdateError({ reason: "Updates are disabled in Pavra." }));
+
+export const layer = PAVRA.updates
+  ? Layer.effect(ServerSelfUpdate, make()).pipe(Layer.provide(ProcessRunner.layer))
+  : Layer.succeed(
+      ServerSelfUpdate,
+      ServerSelfUpdate.of({ update: disabled, commitDesktopUpdate: disabled }),
+    );
 
 // The update outlives client sockets; progress offers to a closed queue are ignored.
 export const updateProgressStream = (

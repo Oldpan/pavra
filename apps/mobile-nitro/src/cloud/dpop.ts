@@ -1,4 +1,5 @@
 import { DpopProof } from "@t3tools/client-runtime/relay";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
@@ -31,7 +32,7 @@ const decodePrivateJwk = Schema.decodeUnknownEffect(DpopPrivateJwkJson);
 const encodePrivateJwk = Schema.encodeEffect(DpopPrivateJwkJson);
 
 /** Same key as the React Native app, so the format stays interchangeable. */
-export const DPOP_PROOF_KEY_STORAGE_KEY = "t3code.cloud.dpop-proof-key";
+export const DPOP_PROOF_KEY_STORAGE_KEY = `${PAVRA.slug}.cloud.dpop-proof-key`;
 
 /** The native surface this port needs; `T3Platform` implements it with CryptoKit / java.security. */
 export interface DpopNative {

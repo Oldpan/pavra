@@ -1,6 +1,10 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useAtomValue } from "@effect/atom-react";
-import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  PAVRA_ASSISTANT_THREAD_PREFIX,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 
@@ -10,6 +14,7 @@ import { shellEnvironment } from "../../state/shell";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 
+import { useAssistantMemory } from "../pavra/AssistantEntry";
 import { AppBar } from "../../components/ui/AppBar";
 import type { AppBarAction, AppBarMenu } from "../../components/ui/AppBar.types";
 import {
@@ -48,7 +53,23 @@ export function ThreadHeader(props: {
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
+  const memory = useAssistantMemory(
+    environmentId,
+    props.gitControls.threadId,
+    serverConfig?.environment.label ?? "",
+  );
   const actions: AppBarAction[] = [];
+  if (
+    serverConfig?.pavraAssistant &&
+    props.gitControls.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX)
+  ) {
+    actions.push({
+      accessibilityLabel: gt`Assistant memory`,
+      icon: "brain",
+      disabled: memory.busy,
+      onPress: memory.open,
+    });
+  }
   if (props.hasThreadCwd) {
     actions.push({
       accessibilityLabel: filesVisible ? gt`Close files` : gt`Open files`,
@@ -82,23 +103,26 @@ export function ThreadHeader(props: {
   const menus = [gitMenu, terminalMenu].filter((menu): menu is AppBarMenu => menu !== null);
 
   return (
-    <AppBar
-      title={props.title}
-      subtitle={props.subtitle}
-      subtitleAccent={props.subtitleAccent}
-      onBackToList={goBack}
-      backInSplitView={
-        props.onReturnToThread
-          ? {
-              accessibilityLabel: gt`Return to chat`,
-              icon: "chevron.left",
-              onPress: props.onReturnToThread,
-            }
-          : undefined
-      }
-      actions={actions}
-      menus={menus}
-      hideBottomBorder
-    />
+    <>
+      <AppBar
+        title={props.title}
+        subtitle={props.subtitle}
+        subtitleAccent={props.subtitleAccent}
+        onBackToList={goBack}
+        backInSplitView={
+          props.onReturnToThread
+            ? {
+                accessibilityLabel: gt`Return to chat`,
+                icon: "chevron.left",
+                onPress: props.onReturnToThread,
+              }
+            : undefined
+        }
+        actions={actions}
+        menus={menus}
+        hideBottomBorder
+      />
+      {memory.sheet}
+    </>
   );
 }

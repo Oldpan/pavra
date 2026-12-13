@@ -5,6 +5,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   CommandId,
+  PAVRA_ASSISTANT_THREAD_PREFIX,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   findProviderHandoffAtRewindBoundary,
   latestProviderTurnForAttempt,
@@ -41,6 +42,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
+import { assistantTurnContext } from "../pavra/turnContext.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -460,6 +462,7 @@ export const layer: Layer.Layer<
 > = Layer.effect(
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
+    const { stateDir } = yield* ServerConfig.ServerConfig;
     const eventSink = yield* EventSink.EventSinkV2;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
@@ -2226,7 +2229,9 @@ export const layer: Layer.Layer<
             (candidate) => candidate.ordinal > sourceRun.ordinal && isActiveRun(candidate),
           );
           let nativeForkFailure: string | undefined;
+          // Assistant notes only live in the native prompt. Fork the visible history without them.
           if (
+            !nativeForkTransfer.sourceThreadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
             (sourceRun.status === "completed" || sourceRun.status === "waiting") &&
             (!sourceBusy ||
               canForkBusySourceNatively(
@@ -2736,7 +2741,37 @@ export const layer: Layer.Layer<
         budget,
       } = handoffContext;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
+      // Native continuation and provider wakes need their original adapter flags and no new prompt.
+      const assistantTurn =
+        projection.thread.id.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
+        !slashCommand &&
+        !goalCommand &&
+        !isProviderCommand(providerMessage) &&
+        !(providerMessage.createdBy === "agent" && providerMessage.creationSource === "provider")
+          ? {
+              thread: projection.thread,
+              cwd: resolvedRuntimePolicy.cwd,
+              stateDir,
+              nativeRestart: run.restartContinuationOfRunId !== undefined && !noteContinuation,
+            }
+          : undefined;
+      let assistantContext = "";
+      if (assistantTurn) {
+        const personal = yield* assistantTurnContext(assistantTurn, {
+          replacement: resumeFellBack,
+        }).pipe(Effect.result);
+        if (personal._tag === "Failure") {
+          yield* settleStartFailure({
+            signal: "assistant-memory",
+            title: "Could not load Pavra memory",
+            error: personal.failure,
+          });
+          return;
+        }
+        assistantContext = personal.success;
+      }
       const carriesPendingContext =
+        assistantContext !== "" ||
         effectiveHandoffs.length > 0 ||
         retryHandoff.handoffs.length > 0 ||
         retryHandoff.attachments.length > 0 ||
@@ -3025,11 +3060,19 @@ export const layer: Layer.Layer<
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, restartNote]
+          const context = [
+            delivery.context,
+            sideChatContext,
+            restartNote,
+            compact ? "" : assistantContext,
+          ]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
-          const startInput = noteContinuation ? promptedInput : turnInput;
+          const startInput =
+            noteContinuation || (resumeFellBack && !compact && assistantContext !== "")
+              ? promptedInput
+              : turnInput;
           const { resume: _resume, ...contextInput } = startInput;
           const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
           const missedAttachments =
@@ -3224,6 +3267,10 @@ export const layer: Layer.Layer<
           });
           if (!recoveryWrite.committed) return undefined;
           resumeFellBack = true;
+          // ACP may discover the lost session only at startTurn. The replacement has no prior prompt.
+          if (assistantTurn?.nativeRestart) {
+            assistantContext = yield* assistantTurnContext(assistantTurn, { replacement: true });
+          }
           effectiveHandoffs = withRecoveryHandoff(handoff);
           deliveryTarget = {
             providerThread: recoveredThread,

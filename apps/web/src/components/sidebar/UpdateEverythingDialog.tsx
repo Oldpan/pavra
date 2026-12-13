@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { Atom } from "effect/reactivity";
 import { ChevronRightIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part, Var } from "gt-react";
@@ -166,7 +167,7 @@ function UpdateEverythingDialogContent({
               </T>
             ) : (
               <>
-                T3 Code <span className="font-mono text-xs">{version}</span>
+                {PAVRA.name} <span className="font-mono text-xs">{version}</span>
               </>
             )}
             {version !== null && providerCount > 0 ? " · " : null}
@@ -206,7 +207,7 @@ function UpdateEverythingDialogContent({
                   <span role="columnheader">
                     <T>Machine</T>
                   </span>
-                  <span role="columnheader">T3 Code</span>
+                  <span role="columnheader">{PAVRA.name}</span>
                   <span role="columnheader">
                     <T>Providers</T>
                   </span>

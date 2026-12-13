@@ -1,5 +1,6 @@
 {
   "name": "t3",
+  "private": true,
   "version": "0.1.16",
   "license": "MIT",
   "repository": {
@@ -8,7 +9,7 @@
     "directory": "apps/server"
   },
   "bin": {
-    "t3": "./dist/bin.mjs"
+    "pavra-next": "./dist/bin.mjs"
   },
   "files": [
     "dist"

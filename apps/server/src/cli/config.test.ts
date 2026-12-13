@@ -1,3 +1,4 @@
+import { checkPavraProfile } from "@t3tools/shared/pavraProfile";
 // oxlint-disable effecttsgo/node-builtin-import -- spawns a real live process and opens raw file descriptors for the cases
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
@@ -109,6 +110,29 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     );
   });
 
+  it.effect("refuses unknown databases and linked homes before opening a profile", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-foreign-" });
+      const folder = path.join(root, "unmarked", "userdata");
+      yield* fs.makeDirectory(folder, { recursive: true });
+      const database = path.join(folder, "statev2.sqlite");
+      yield* fs.writeFileString(database, "untouched");
+      assert.throws(() => checkPavraProfile(path.dirname(folder), true), /fresh profile/);
+      assert.equal(yield* fs.readFileString(database), "untouched");
+      assert.throws(() => checkPavraProfile(path.join(root, ".t3")), /own data directory/);
+      const target = path.join(root, "isolated");
+      checkPavraProfile(target, true);
+      checkPavraProfile(target);
+      if (NodePath.sep !== "\\") {
+        const link = path.join(root, "linked");
+        yield* fs.symlink(target, link);
+        assert.throws(() => checkPavraProfile(link), /linked/);
+      }
+    }),
+  );
+
   it.effect("keeps stale records and supervised startup out of the manual launch preflight", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -123,6 +147,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         ["serve", child.pid, "web", false],
       ] as const) {
         const baseDir = path.join(root, name);
+        checkPavraProfile(baseDir, true);
         const stateDir = path.join(baseDir, "userdata");
         yield* fs.makeDirectory(stateDir, { recursive: true });
         yield* fs.writeFileString(
@@ -186,6 +211,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-preflight-live-" });
       const child = yield* liveProcess;
       assert(child.pid !== undefined);
+      checkPavraProfile(baseDir, true);
       const owner = yield* acquireOwnership(baseDir);
       yield* owner.publish({
         version: 1,
@@ -197,7 +223,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       const cwd = path.join(baseDir, "project");
       const result = yield* resolveManualWebLaunch(baseDir, cwd);
       assert(Result.isFailure(result));
-      expect(result.failure).toContain("A T3 Code server is already running");
+      expect(result.failure).toContain("A Pavra server is already running");
       expect(result.failure).toContain(`pid ${child.pid}`);
       expect(yield* fs.exists(cwd)).toBe(false);
     }),
@@ -213,6 +239,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         const child = yield* liveProcess;
         assert(child.pid !== undefined);
         // The killed server's lock file stays behind, released.
+        checkPavraProfile(baseDir, true);
         yield* Effect.scoped(acquireOwnership(baseDir));
         yield* fs.writeFileString(
           path.join(baseDir, "userdata", "server-runtime.json"),
@@ -321,7 +348,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
                 env: {
                   T3CODE_MODE: "web",
                   T3CODE_BOOTSTRAP_FD: String(fd),
-                  T3CODE_HOME: baseDir,
+                  PAVRA_HOME: baseDir,
                   T3CODE_NO_BROWSER: "true",
                   T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "true",
                   T3CODE_LOG_WS_EVENTS: "true",
@@ -496,13 +523,13 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         50_123,
       );
       expect(selected).toEqual([
-        [3773, undefined],
-        [3773, "100.64.0.7"],
+        [24873, undefined],
+        [24873, "100.64.0.7"],
       ]);
       expect(yield* resolvePort({ port: Option.some(8788) })).toBe(8788);
       expect(
         yield* resolvePort({ mode: Option.some("desktop" as const), port: Option.none() }),
-      ).toBe(3773);
+      ).toBe(24873);
       expect(selected).toHaveLength(2);
     }),
   );
@@ -517,6 +544,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           prefix: "t3-cli-config-otel-precedence-",
         });
         const derivedPaths = yield* deriveExplicitServerPaths(baseDir, undefined);
+        checkPavraProfile(baseDir, true);
         yield* fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true });
         yield* fs.writeFileString(
           derivedPaths.settingsPath,

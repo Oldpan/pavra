@@ -30,17 +30,33 @@ const updateState = (patch: Partial<DesktopUpdateState>): DesktopUpdateState => 
 });
 
 describe("resolveStartupRecoveryOffer", () => {
-  it("offers a newer version before going back", () => {
+  it("disables update and upstream release offers by default for Pavra", () => {
     expect(
       resolveStartupRecoveryOffer(
         updateState({ status: "available", availableVersion: "0.1.4" }),
         "0.1.2",
       ),
+    ).toEqual({ _tag: "Disabled" });
+    expect(
+      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2", true),
+    ).toEqual({ _tag: "ManagedPolicy" });
+  });
+
+  it("offers a newer version before going back when updates are enabled", () => {
+    expect(
+      resolveStartupRecoveryOffer(
+        updateState({ status: "available", availableVersion: "0.1.4" }),
+        "0.1.2",
+        false,
+        true,
+      ),
     ).toEqual({ _tag: "Update", version: "0.1.4" });
   });
 
-  it("offers the last version that started when no update exists", () => {
-    expect(resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2")).toEqual({
+  it("offers the last version that started when no update exists and updates are enabled", () => {
+    expect(
+      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2", false, true),
+    ).toEqual({
       _tag: "Reinstall",
       version: "0.1.2",
     });
@@ -135,7 +151,11 @@ it.effect.each([
       yield* Deferred.await(checked);
       expect(loaded.length).toBe(shouldRecover ? 1 : 0);
       if (shouldRecover) {
-        expect(decodeURIComponent(loaded[0]!)).toContain("Failure details");
+        const html = decodeURIComponent(loaded[0]!);
+        expect(html).toContain("Failure details");
+        expect(html).toContain("Pavra could not start");
+        expect(html).not.toContain("pingdotgg/t3code");
+        expect(html).not.toContain("Open releases");
         if (closeMain) yield* Ref.set(mainRef, Option.none());
         yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
         yield* Deferred.await(remembered);
@@ -160,74 +180,92 @@ it.effect.each([
   ).pipe(Effect.provide(DesktopState.layer)),
 );
 
-it.effect("installs the build the update action downloaded, not the one it offered", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const installed = yield* Deferred.make<string>();
-      const shown = yield* Deferred.make<void>();
-      let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
-      const recovery = {
-        isDestroyed: () => false,
-        loadURL: () => Promise.resolve(),
-        once: () => {},
-        webContents: {
-          setWindowOpenHandler: () => {},
-          on: (_event: string, listener: typeof navigate) => {
-            navigate = listener;
-            Deferred.doneUnsafe(shown, Effect.void);
+it.effect(
+  "ignores update and release actions when Pavra updates are disabled and copies Pavra details",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const copied = yield* Deferred.make<string>();
+        const shown = yield* Deferred.make<void>();
+        let installCalls = 0;
+        let openExternalCalls = 0;
+        let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
+        const recovery = {
+          isDestroyed: () => false,
+          loadURL: () => Promise.resolve(),
+          once: () => {},
+          webContents: {
+            setWindowOpenHandler: () => {},
+            on: (_event: string, listener: typeof navigate) => {
+              navigate = listener;
+              Deferred.doneUnsafe(shown, Effect.void);
+            },
           },
-        },
-      } as unknown as Electron.BrowserWindow;
-      const offered = updateState({ status: "available", availableVersion: "0.1.4" });
-      const state = yield* DesktopState.DesktopState;
-      yield* listen.pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            FileSystem.layerNoop({ readFileString: () => Effect.succeed("0.1.3") }),
-            Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
-              appVersion: "0.1.3",
-              stateDir: "/task/state",
-              logDir: "/task/logs",
-              path: { join: (...parts: string[]) => parts.join("/") },
-            } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
-            Layer.succeed(ElectronApp.ElectronApp, {
-              on: () => Effect.void,
-            } as unknown as ElectronApp.ElectronApp["Service"]),
-            Layer.succeed(
-              ElectronShell.ElectronShell,
-              {} as ElectronShell.ElectronShell["Service"],
+        } as unknown as Electron.BrowserWindow;
+        const offered = updateState({ status: "available", availableVersion: "0.1.4" });
+        const state = yield* DesktopState.DesktopState;
+        yield* listen.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({ readFileString: () => Effect.succeed("0.1.2") }),
+              Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+                appVersion: "0.1.3",
+                platform: "darwin",
+                processArch: "arm64",
+                stateDir: "/task/state",
+                logDir: "/task/logs",
+                path: { join: (...parts: string[]) => parts.join("/") },
+              } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+              Layer.succeed(ElectronApp.ElectronApp, {
+                on: () => Effect.void,
+              } as unknown as ElectronApp.ElectronApp["Service"]),
+              Layer.succeed(ElectronShell.ElectronShell, {
+                openExternal: () =>
+                  Effect.sync(() => {
+                    openExternalCalls += 1;
+                  }),
+                copyText: (text: string) => Deferred.succeed(copied, text).pipe(Effect.asVoid),
+              } as unknown as ElectronShell.ElectronShell["Service"]),
+              Layer.succeed(ElectronTheme.ElectronTheme, {
+                shouldUseDarkColors: Effect.succeed(false),
+              } as ElectronTheme.ElectronTheme["Service"]),
+              Layer.succeed(ElectronWindow.ElectronWindow, {
+                main: Effect.succeedNone,
+                create: () => Effect.succeed(recovery),
+              } as unknown as ElectronWindow.ElectronWindow["Service"]),
+              Layer.succeed(DesktopUpdates.DesktopUpdates, {
+                subscribe: Effect.succeed({ latest: offered, changes: Stream.empty }),
+                check: () => Effect.void,
+                getState: Effect.succeed(offered),
+                download: Effect.succeed({
+                  accepted: true,
+                  completed: true,
+                  state: updateState({ status: "downloaded", downloadedVersion: "0.1.5" }),
+                }),
+                installPrepared: () =>
+                  Effect.sync(() => {
+                    installCalls += 1;
+                  }),
+              } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
             ),
-            Layer.succeed(ElectronTheme.ElectronTheme, {
-              shouldUseDarkColors: Effect.succeed(false),
-            } as ElectronTheme.ElectronTheme["Service"]),
-            Layer.succeed(ElectronWindow.ElectronWindow, {
-              main: Effect.succeedNone,
-              create: () => Effect.succeed(recovery),
-            } as unknown as ElectronWindow.ElectronWindow["Service"]),
-            Layer.succeed(DesktopUpdates.DesktopUpdates, {
-              subscribe: Effect.succeed({ latest: offered, changes: Stream.empty }),
-              check: () => Effect.void,
-              getState: Effect.succeed(offered),
-              // A release published since the offer: the download fetches it instead.
-              download: Effect.succeed({
-                accepted: true,
-                completed: true,
-                state: updateState({ status: "downloaded", downloadedVersion: "0.1.5" }),
-              }),
-              installPrepared: (version: string) => Deferred.succeed(installed, version),
-            } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
           ),
-        ),
-      );
-      yield* SubscriptionRef.set(state.primaryBackendStartup, {
-        _tag: "Failing",
-        reason: "Server failed before readiness",
-        managedPolicy: false,
-        output: "Failure details",
-      });
-      yield* Deferred.await(shown);
-      navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/update");
-      expect(yield* Deferred.await(installed)).toBe("0.1.5");
-    }),
-  ).pipe(Effect.provide(DesktopState.layer)),
+        );
+        yield* SubscriptionRef.set(state.primaryBackendStartup, {
+          _tag: "Failing",
+          reason: "Server failed before readiness",
+          managedPolicy: false,
+          output: "Failure details",
+        });
+        yield* Deferred.await(shown);
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/update");
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/reinstall");
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/releases");
+        navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/copy");
+        expect(yield* Deferred.await(copied)).toContain(
+          "Pavra 0.1.3 (darwin arm64) could not start.",
+        );
+        expect(installCalls).toBe(0);
+        expect(openExternalCalls).toBe(0);
+      }),
+    ).pipe(Effect.provide(DesktopState.layer)),
 );

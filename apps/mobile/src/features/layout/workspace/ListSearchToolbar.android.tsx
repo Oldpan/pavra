@@ -1,4 +1,5 @@
 import { useNavigation } from "@react-navigation/native";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useGT } from "gt-react-native";
 import { useEffect } from "react";
 import { BackHandler, Keyboard } from "react-native";
@@ -61,7 +62,7 @@ export function ListSearchToolbar(props: {
   }, [searching, closeSearch, navigation, isTabActive, section]);
   return (
     <AppBar
-      title="T3 Code"
+      title={PAVRA.name}
       titleContent={
         <WorkspaceConnectionTitle
           grow

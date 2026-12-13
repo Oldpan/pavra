@@ -1,4 +1,5 @@
 import { ReadAloudSettings } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -38,8 +39,8 @@ import * as MobileDatabase from "./mobile-database";
 import * as MobileSecureStorage from "./mobile-secure-storage";
 import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
 
-const PREFERENCES_KEY = "t3code.preferences";
-const PREFERENCES_FALLBACK_KEY = "t3code.preferences.fallback";
+const PREFERENCES_KEY = `${PAVRA.slug}.preferences`;
+const PREFERENCES_FALLBACK_KEY = `${PAVRA.slug}.preferences.fallback`;
 const encodeJson = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 export { PullRequestListControls, PullRequestSavedView };

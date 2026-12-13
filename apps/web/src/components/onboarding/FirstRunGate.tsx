@@ -1,5 +1,6 @@
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react";
@@ -199,7 +200,7 @@ function FirstRunRecovery({
         <p className="mt-2 text-sm text-muted-foreground">
           {settingsReadFailed
             ? gt`Your saved settings could not be loaded.`
-            : gt`T3 Code could not confirm this workspace.`}
+            : gt`${{ app: PAVRA.name }} could not confirm this workspace.`}
         </p>
         <Button
           className="mt-5"

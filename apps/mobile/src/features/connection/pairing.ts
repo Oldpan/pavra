@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react-native";
@@ -5,6 +6,11 @@ import { msg } from "gt-react-native";
 import { m } from "../../i18n/messages";
 
 const MOBILE_PAIRING_URL_PARAM = "pairingUrl";
+const PAIRING_APP_PROTOCOLS = new Set([
+  `${PAVRA.scheme}:`,
+  `${PAVRA.scheme}-dev:`,
+  `${PAVRA.scheme}-preview:`,
+]);
 
 function isIpLiteral(host: string): boolean {
   try {
@@ -83,7 +89,7 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
 
   try {
     const url = new URL(trimmed);
-    if (url.protocol === "t3code:") {
+    if (PAIRING_APP_PROTOCOLS.has(url.protocol)) {
       const pairingUrl = url.searchParams.get(MOBILE_PAIRING_URL_PARAM)?.trim() ?? "";
       if (pairingUrl.length > 0) {
         return pairingUrl;

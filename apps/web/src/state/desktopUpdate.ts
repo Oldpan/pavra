@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -29,6 +30,7 @@ export class DesktopUpdateStateReadError extends Schema.TaggedError<DesktopUpdat
 }
 
 function getDesktopUpdateBridge(): DesktopUpdateBridge | undefined {
+  if (!PAVRA.updates) return undefined;
   return typeof window === "undefined" ? undefined : window.desktopBridge;
 }
 

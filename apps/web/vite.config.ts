@@ -1,3 +1,4 @@
+import { PAVRA, pavraEnvironment } from "@t3tools/shared/pavraIdentity";
 import * as NodeZlib from "node:zlib";
 
 import { vite as gtCompiler } from "@generaltranslation/compiler";
@@ -23,39 +24,36 @@ import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
 
-const repoEnv = loadRepoEnv();
+const repoEnv = pavraEnvironment(loadRepoEnv());
 Object.assign(process.env, repoEnv);
 
 // Signal single-origin dev explicitly; loadRepoEnv can restore deleted URL keys from .env.
-const isSingleOriginDev = process.env.T3CODE_SINGLE_ORIGIN_DEV === "1";
+const isSingleOriginDev = process.env.PAVRA_SINGLE_ORIGIN_DEV === "1";
 
-const port = Number(process.env.PORT ?? 5733);
+const port = Number(process.env.PAVRA_WEB_PORT ?? PAVRA.webPort);
 // The dev runner names the address its announced URL uses; a HOST from .env must not move the
 // bind elsewhere, where another account could serve that URL.
-const runnerHost = process.env.T3CODE_DEV_WEB_HOST?.trim();
-const inheritedHost = process.env.HOST?.trim();
+const runnerHost = process.env.PAVRA_DEV_WEB_HOST?.trim();
+const inheritedHost = process.env.PAVRA_RENDERER_URL ? runnerHost : undefined;
 // Desktop dev pins HMR with HOST equal to the runner's host; any other HOST is ignored then.
 const explicitHost = runnerHost && inheritedHost !== runnerHost ? undefined : inheritedHost;
 // Numeric, so the dev server and the URL the runner announces name the same socket.
 const host = runnerHost || explicitHost || "127.0.0.1";
-const configuredWsUrl = isSingleOriginDev ? undefined : process.env.VITE_WS_URL?.trim();
-const configuredHttpUrl = isSingleOriginDev ? undefined : process.env.VITE_HTTP_URL?.trim();
-const configuredRelayUrl = repoEnv.VITE_T3CODE_RELAY_URL?.trim() || "";
-const configuredClerkPublishableKey = repoEnv.VITE_CLERK_PUBLISHABLE_KEY?.trim() || "";
-const configuredClerkJwtTemplate = repoEnv.VITE_CLERK_JWT_TEMPLATE?.trim() || "";
-const configuredClerkCliOAuthClientId = repoEnv.VITE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || "";
-const configuredRelayTracingUrl = repoEnv.VITE_RELAY_OTLP_TRACES_URL?.trim() || "";
-const configuredRelayTracingDataset = repoEnv.VITE_RELAY_OTLP_TRACES_DATASET?.trim() || "";
-const configuredRelayTracingToken = repoEnv.VITE_RELAY_OTLP_TRACES_TOKEN?.trim() || "";
-const configuredHostedAppChannel = process.env.VITE_HOSTED_APP_CHANNEL?.trim() || "";
+const configuredWsUrl = isSingleOriginDev ? undefined : process.env.PAVRA_WS_URL?.trim();
+const configuredHttpUrl = isSingleOriginDev ? undefined : process.env.PAVRA_HTTP_URL?.trim();
+const configuredRelayUrl = repoEnv.PAVRA_RELAY_URL?.trim() || "";
+const configuredClerkPublishableKey = repoEnv.PAVRA_CLERK_PUBLISHABLE_KEY?.trim() || "";
+const configuredClerkJwtTemplate = repoEnv.PAVRA_CLERK_JWT_TEMPLATE?.trim() || "";
+const configuredClerkCliOAuthClientId = repoEnv.PAVRA_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || "";
+const configuredRelayTracingUrl = repoEnv.PAVRA_RELAY_OTLP_TRACES_URL?.trim() || "";
+const configuredRelayTracingDataset = repoEnv.PAVRA_RELAY_OTLP_TRACES_DATASET?.trim() || "";
+const configuredRelayTracingToken = repoEnv.PAVRA_RELAY_OTLP_TRACES_TOKEN?.trim() || "";
+const configuredHostedAppChannel = process.env.PAVRA_HOSTED_APP_CHANNEL?.trim() || "";
 const configuredReleaseChannel =
-  process.env.T3CODE_BUILT_DEV === "1" ? "dev" : process.env.VITE_RELEASE_CHANNEL?.trim() || "";
-const configuredDesktopUpdateRepository =
-  process.env.T3CODE_DESKTOP_UPDATE_REPOSITORY?.trim() ||
-  process.env.GITHUB_REPOSITORY?.trim() ||
-  "";
+  process.env.PAVRA_BUILT_DEV === "1" ? "dev" : process.env.PAVRA_RELEASE_CHANNEL?.trim() || "";
+const configuredDesktopUpdateRepository = "";
 const configuredHostedAppUrl = (() => {
-  const explicitHostedAppUrl = process.env.VITE_HOSTED_APP_URL?.trim();
+  const explicitHostedAppUrl = process.env.PAVRA_HOSTED_APP_URL?.trim();
   if (explicitHostedAppUrl) {
     return explicitHostedAppUrl;
   }
@@ -67,13 +65,13 @@ const configuredHostedAppUrl = (() => {
   }
   return undefined;
 })();
-const sourcemapEnv = process.env.T3CODE_WEB_SOURCEMAP?.trim().toLowerCase();
+const sourcemapEnv = process.env.PAVRA_WEB_SOURCEMAP?.trim().toLowerCase();
 
 // `vp run dev --share --built` rebuilds on every change. The license manifest
 // is about 2 s of each build, and nothing in that mode reads it.
-const builtDev = process.env.T3CODE_BUILT_DEV === "1";
+const builtDev = process.env.PAVRA_BUILT_DEV === "1";
 
-const bundledDevEnv = process.env.T3CODE_BUNDLED_DEV?.trim().toLowerCase();
+const bundledDevEnv = process.env.PAVRA_BUNDLED_DEV?.trim().toLowerCase();
 const bundledDev = bundledDevEnv === "1" || bundledDevEnv === "true";
 
 // Bundled dev and `build --watch` pass Rolldown `exclude` but not Vite's default `ignored`, so
@@ -216,8 +214,8 @@ function resolveDevProxyTarget(
 }
 
 const devProxyTarget = resolveDevProxyTarget(
-  process.env.T3CODE_PORT,
-  process.env.T3CODE_HOST,
+  process.env.PAVRA_PORT,
+  process.env.PAVRA_HOST,
   configuredWsUrl,
 );
 
@@ -381,14 +379,14 @@ function bootstrapTitlePlugin(): Plugin {
         hostedAppChannel: configuredHostedAppChannel,
         development,
       });
-      const title = formatAppDisplayName({ baseName: "T3 Code", stageLabel });
+      const title = formatAppDisplayName({ baseName: PAVRA.name, stageLabel });
       return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
     },
   };
 }
 
 // Allow Tailnet hosts for sharing; Tailscale-controlled DNS prevents attacker rebinding.
-const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
+const configuredAllowedHosts = (process.env.PAVRA_DEV_ALLOWED_HOSTS ?? "")
   .split(",")
   .map((entry) => entry.trim())
   .filter((entry) => entry.length > 0);

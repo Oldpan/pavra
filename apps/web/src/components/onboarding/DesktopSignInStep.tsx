@@ -2,8 +2,9 @@ import type { Clerk } from "@clerk/clerk-js";
 import { passkeys } from "@clerk/electron/passkeys";
 import { useAuth, useClerk } from "@clerk/react";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Schema from "effect/Schema";
-import { T, useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { FingerprintPatternIcon, MailIcon } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
@@ -269,7 +270,9 @@ function SignInPage({
         <div className="flex min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both px-5 pt-3 pb-10 [@media(max-height:30rem)]:pt-1 [@media(max-height:30rem)]:pb-3">
           <div className="m-auto w-full max-w-98">
             <h1 className="text-3xl font-semibold tracking-tight text-foreground">
-              <T>Welcome to T3 Code</T>
+              <T>
+                Welcome to <Var>{PAVRA.name}</Var>
+              </T>
             </h1>
             <p className="mt-2.5 text-sm text-muted-foreground [@media(max-height:30rem)]:mt-1.5">
               <T>Sign in below for the best experience</T>

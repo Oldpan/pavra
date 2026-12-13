@@ -1,4 +1,5 @@
 import { useFocusEffect } from "@react-navigation/native";
+import { isPavraAssistantProject } from "@t3tools/contracts";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -15,6 +16,7 @@ export function useRememberThreadProject(project: EnvironmentProject | null) {
   const projectId = project?.id;
   const remember =
     project !== null &&
+    !isPavraAssistantProject(project.id) &&
     serverConfig !== null &&
     !isScratchProject(project, serverConfig.scratchWorkspaceRoot);
 

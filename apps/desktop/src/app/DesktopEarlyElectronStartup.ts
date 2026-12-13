@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -31,7 +32,7 @@ export interface EarlyLinuxElectronOptions {
 }
 
 export const resolveLinuxDesktopEntryName = (isDevelopment: boolean): string =>
-  isDevelopment ? "com.t3tools.T3Code.Development.desktop" : "com.t3tools.T3Code.desktop";
+  isDevelopment ? `${PAVRA.desktopId}.dev.desktop` : `${PAVRA.desktopId}.desktop`;
 
 const trimNonEmpty = (value: string | undefined): string | null => {
   const trimmed = value?.trim();
@@ -46,14 +47,14 @@ const EarlyDesktopSettingsJson = fromLenientJson(
 const decodeEarlyDesktopSettingsJson = Schema.decodeSync(EarlyDesktopSettingsJson);
 
 const isDevelopmentEnvironment = (env: NodeJS.ProcessEnv): boolean =>
-  trimNonEmpty(env.VITE_DEV_SERVER_URL) !== null;
+  trimNonEmpty(env.PAVRA_RENDERER_URL) !== null;
 
 function resolveEarlyDesktopSettingsPath(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
 }): string {
-  const t3Home = Option.fromUndefinedOr(input.env.T3CODE_HOME);
+  const t3Home = Option.fromUndefinedOr(input.env.PAVRA_HOME);
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     joinPath: input.joinPath,

@@ -1,4 +1,5 @@
 import type { RelayAgentActivityAggregateState } from "@t3tools/contracts/relay";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { msg, part, plural } from "gt-i18n";
 
 import { m, type MessageResolver } from "../i18n/messages.ts";
@@ -135,7 +136,7 @@ export function buildAgentActivityWidgetPayload(
     return {
       props: {
         text: agentActivityText(0, resolve),
-        title: "T3 Code",
+        title: PAVRA.name,
         subtitle:
           source.kind === "signed-out"
             ? resolve(msg`Sign in to ${{ product: "T3 Connect" }} to see agents`)

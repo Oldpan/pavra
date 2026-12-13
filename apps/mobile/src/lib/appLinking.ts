@@ -1,4 +1,8 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
+
+const ESCAPED_SCHEME = PAVRA.scheme.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const SCHEME_ONLY_URL = new RegExp(`^${ESCAPED_SCHEME}(?:-dev|-preview)?:\\/*$`);
 
 /**
  * The Expo dev client launches the app via
@@ -12,7 +16,7 @@ export function shouldHandleAppLink(url: string, cloudConfigured: boolean): bool
   return (
     !route.includes("://expo-development-client") &&
     !route.includes("://expo-sharing") &&
-    !/^t3code(-dev|-preview)?:\/*$/.test(url) &&
+    !SCHEME_ONLY_URL.test(url) &&
     (cloudConfigured || !CLOUD_ONLY_LINK_PATH.test(route))
   );
 }

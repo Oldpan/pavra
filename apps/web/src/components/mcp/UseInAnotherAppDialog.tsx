@@ -15,6 +15,7 @@ import {
   mcpClientScopes,
   sessionGrantsScope,
 } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import * as Option from "effect/Option";
@@ -67,7 +68,7 @@ import { closeUseInAnotherApp } from "./useInAnotherAppDialogStore";
 export function UseInAnotherAppDialog({ requested }: { readonly requested: EnvironmentId | null }) {
   const { environment, label } = useAccessEnvironment(requested);
   const gt = useGT();
-  const title = `${gt`Use T3 Code in another app (MCP)`} · ${label ?? "T3 Code"}`;
+  const title = `${gt`Use ${{ app: PAVRA.name }} in another app (MCP)`} · ${label ?? PAVRA.name}`;
   return (
     <Dialog open onOpenChange={(open) => (open ? undefined : closeUseInAnotherApp())}>
       <WizardPopup>
@@ -605,9 +606,10 @@ function ConnectStep({
           <CopyRow label={gt({ context: "message to send" })`Message`} value={message} />
         ) : null}
         <ol className="list-decimal space-y-1 ps-5 text-sm">
-          {(app?.steps ?? OTHER_MCP_APP_STEPS).map((step) => (
-            <li key={step}>{m(step)}</li>
-          ))}
+          {(app?.steps ?? OTHER_MCP_APP_STEPS).map((step) => {
+            const text = m(step);
+            return <li key={text}>{text}</li>;
+          })}
         </ol>
         {app === null ? (
           <p className="text-xs text-muted-foreground">

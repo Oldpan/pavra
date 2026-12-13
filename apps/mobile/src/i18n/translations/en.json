@@ -7111,7 +7111,13 @@
     ["host"],
     ", open Settings > Sharing & access and approve this device."
   ],
-  "f3e316ff9ac84c8f": ["Or run `t3 auth connect-device approve ", ["code"], "` on ", ["host"], "."],
+  "afefc28fc204fcd0": [
+    "Or run `pavra-next auth connect-device approve ",
+    ["code"],
+    "` on ",
+    ["host"],
+    "."
+  ],
   "2cdb53a074eaf3e2": ["Update T3 Code on ", ["host"], "."],
   "1bac9f2b328d0f1a": [
     "Turn on automatic date and time on this device and on ",
@@ -10209,7 +10215,6 @@
   "359a378d204fef31": "Dev",
   "5d4dcc8a1fbee6bf": "Preview",
   "72204cfcf2944f48": "Mobile control surface for your live coding environments",
-  "4dff75c6cde64b6e": "T3 Code, Threads",
   "fef8fba3d31d6e90": ["Retry uploading ", ["name"]],
   "c487d01b5d9e8bf4": ["Uploading ", ["name"], ", ", ["percent"], "%"],
   "b7fc3c8b11777d62": ["Open ", ["name"]],
@@ -10932,10 +10937,10 @@
   "ce40c21be0818962": "Copies the trace ID",
   "c084c4ddc415080e": ["Copy trace ID ", ["traceId"]],
   "5cfe84c84ebab779": ["Connect to ", ["environment"]],
-  "063bcb497a48e505": [
+  "04d4d0b96bc882ef": [
     "Create a pairing code on ",
     ["environment"],
-    ", in its Settings → Sharing & access or with `t3 auth pairing create`, and enter it here."
+    ", in its Settings → Sharing & access or with `pavra-next auth pairing create`, and enter it here."
   ],
   "7faad0b047fe4aa9": "Scan QR code",
   "5aecefdf7630f733": "Tap to scan",
@@ -13367,7 +13372,14 @@
   "3399ff8d8652ca56": "Threads stay in their current lists.",
   "4ae50f4e814f3569": "Keep a machine's related threads together in the thread list, with threads from other projects and machines. Its agents can read and change groups. Turn it on for each machine. Long press a thread to add it to a group, or a group's heading to rename or ungroup it.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " thread"], "other": [["shown"], " threads"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " thread"],
+        "other": [["shown"], " threads"]
+      }
+    ]
   ],
   "079c938b15263152": [
     [
@@ -13939,5 +13951,26 @@
   ],
   "c868b348e6b2f4b0": "Remove from queue",
   "a8edc9a3b31cf829": "Remove from queue?",
-  "eaf3beb8101eccd9": "None selected"
+  "eaf3beb8101eccd9": "None selected",
+  "bb14880f6000d5a4": "Could not save memory",
+  "4836a9acaa4d8978": "Could not open your assistant",
+  "f75670800e21a71f": "Personal assistant",
+  "e544353b2d8a5979": "Opening…",
+  "bc6d7c6f8a892c2c": "Computer",
+  "15aae15950dc7b30": "Reopen your personal assistant to edit memory.",
+  "ac677a8f09bdf3b2": "Assistant memory",
+  "5b60a5794e7d70d3": "Save memory",
+  "63d630928ba15d83": [
+    "Saved on ",
+    ["computer"],
+    ". Pavra shares these notes with the selected model on your next message."
+  ],
+  "94eb440b78bbc9ca": "What should Pavra remember about you?",
+  "e60d911c63a52a7f": "Leave out passwords and keys.",
+  "0a4f629cc7c22eff": "Keep memory within 200 lines.",
+  "7244eb2f6182d7b9": "Memory changed elsewhere. Compare the latest version before saving.",
+  "01e7c00ec3e2c1ae": "Empty memory",
+  "0b7e489f907bdf1a": "Load latest",
+  "e871a2740cf53513": "Keep my draft",
+  "c68e17105384190e": "Sent by Pavra"
 }

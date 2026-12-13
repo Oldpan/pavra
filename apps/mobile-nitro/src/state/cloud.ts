@@ -29,7 +29,11 @@ import {
   setPushRegistrationSession,
   unregisterPushDevice,
 } from "../features/notifications/pushRegistration.ts";
-import { CLERK_PUBLISHABLE_KEY, CLERK_RELAY_JWT_TEMPLATE } from "../cloud/config.ts";
+import {
+  CLERK_PUBLISHABLE_KEY,
+  CLERK_RELAY_JWT_TEMPLATE,
+  hasCloudConfig,
+} from "../cloud/config.ts";
 import { connectionAtomRuntime, relayAtomRuntime } from "../connection/runtime.ts";
 import { onAppStateChange } from "../platform/deviceSignals.ts";
 import { markStartupPhase } from "../platform/startupTrace.ts";
@@ -65,7 +69,7 @@ export const availableRelayEnvironmentsAtom = Atom.make((get) => {
 }).pipe(Atom.withLabel("nitro:available-relay-environments"));
 
 /** False until Clerk has loaded the stored client, like Clerk's `isLoaded`. */
-export const cloudAccountLoadedAtom = Atom.make(false).pipe(
+export const cloudAccountLoadedAtom = Atom.make(!hasCloudConfig()).pipe(
   Atom.keepAlive,
   Atom.withLabel("nitro:cloud-account-loaded"),
 );
@@ -129,6 +133,7 @@ function ensureRetryOnActive(): void {
 }
 
 const readRelayClerkToken = async () => {
+  if (CLERK_RELAY_JWT_TEMPLATE === null) return null;
   markStartupPhase("Clerk relay token started");
   try {
     return (await nativeClerk().getToken(CLERK_RELAY_JWT_TEMPLATE)) ?? null;
@@ -167,6 +172,7 @@ function deactivate(): void {
 }
 
 function restoreClerkSession(): Promise<void> {
+  if (CLERK_PUBLISHABLE_KEY === null) return Promise.resolve();
   markStartupPhase("Clerk restore started");
   return nativeClerk()
     .configure(CLERK_PUBLISHABLE_KEY)
@@ -175,6 +181,10 @@ function restoreClerkSession(): Promise<void> {
 
 /** Configures Clerk and restores a stored session. Call once at app start; later calls share it. */
 export function startCloudAccount(): Promise<void> {
+  if (!hasCloudConfig()) {
+    appAtomRegistry.set(cloudAccountLoadedAtom, true);
+    return Promise.resolve();
+  }
   ensureRetryOnActive();
   started ??= restoreClerkSession()
     .then(() => {
@@ -198,6 +208,10 @@ export async function presentCloudAccount(
   onAccountSignedIn?: (accountId: string) => void,
   onDismiss?: () => void,
 ): Promise<void> {
+  if (!hasCloudConfig()) {
+    onDismiss?.();
+    return;
+  }
   await startCloudAccount();
   const before = appAtomRegistry.get(cloudAccountAtom)?.userId ?? null;
   nativeClerk().presentAccount(
@@ -220,6 +234,10 @@ const resetRelayTokenCache = createRuntimeCommand(connectionAtomRuntime, {
 
 /** Drops relay environments and relay tokens locally, then ends the Clerk session. */
 export async function signOutOfConnect(): Promise<void> {
+  if (!hasCloudConfig()) {
+    deactivate();
+    return;
+  }
   // Before the session ends, so the relay stops pushing to this device.
   await unregisterPushDevice(readRelayClerkToken).catch(() => undefined);
   deactivate();

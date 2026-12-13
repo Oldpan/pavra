@@ -13,10 +13,18 @@ import * as Tracing from "./tracing";
 vi.mock("expo-constants", () => ({
   default: {
     expoConfig: {
-      extra: {},
+      extra: { relay: { url: "https://relay.example" } },
     },
   },
 }));
+
+it("does not load native crash reporting when a relay is set without an Expo project ID", async () => {
+  const reporting = await import("./observe");
+  expect(reporting.crashReportingAvailable).toBe(false);
+  reporting.reportRenderError(new Error("Render failed"));
+  await reporting.setCrashReportsEnabled(true);
+  await reporting.setCrashReportsEnabled(false);
+});
 
 const layerTracingTo = (fetchFn: typeof fetch) =>
   Tracing.layerFromConfig(

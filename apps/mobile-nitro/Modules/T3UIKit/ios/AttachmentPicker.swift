@@ -336,11 +336,11 @@ private enum AttachmentPicker {
     (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
   }
 
-  /// Caches/t3code, the root T3Platform's cache file APIs resolve paths against.
+  /// Caches/pavra-next, the root T3Platform's cache file APIs resolve paths against.
   private static func cacheRoot() throws -> URL {
     try FileManager.default
       .url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-      .appendingPathComponent("t3code", isDirectory: true)
+      .appendingPathComponent("pavra-next", isDirectory: true)
   }
 
   private static func attachmentDirectory() throws -> URL {

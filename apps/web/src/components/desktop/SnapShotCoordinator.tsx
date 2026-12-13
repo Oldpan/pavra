@@ -1,5 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
+  isPavraAssistantProject,
   type DesktopBridge,
   type DesktopPendingSnapShot,
   type DesktopSnapShotEvent,
@@ -254,12 +255,13 @@ export function SnapShotCoordinator() {
     lastUsedProjectKeySchema,
   );
   const currentProject = activeThread ?? activeDraftThread;
-  const currentProjectKey = currentProject
-    ? scopedProjectKey({
-        environmentId: currentProject.environmentId,
-        projectId: currentProject.projectId,
-      })
-    : null;
+  const currentProjectKey =
+    currentProject && !isPavraAssistantProject(currentProject.projectId)
+      ? scopedProjectKey({
+          environmentId: currentProject.environmentId,
+          projectId: currentProject.projectId,
+        })
+      : null;
   const rememberProject = useEffectEvent((projectKey: string) => {
     if (projectKey !== lastUsedProjectKey) setLastUsedProjectKey(projectKey);
   });

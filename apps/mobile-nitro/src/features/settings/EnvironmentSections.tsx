@@ -27,6 +27,7 @@ import {
   type EnvironmentId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Option from "effect/Option";
 import { msg } from "gt-i18n";
 import { useRef, useState } from "react";
@@ -199,10 +200,13 @@ export function RoutesSection(props: { readonly environmentId: EnvironmentId }) 
   );
 }
 
+const OFFICIAL_UPDATES_ENABLED: boolean = PAVRA.updates;
+
 function supportsEnvironmentUpdate(capabilities: {
   readonly serverSelfUpdate?: string | undefined;
   readonly desktopAppUpdate?: boolean | undefined;
 }) {
+  if (!OFFICIAL_UPDATES_ENABLED) return false;
   return (
     capabilities.serverSelfUpdate !== undefined &&
     (capabilities.serverSelfUpdate !== "desktop-managed" || capabilities.desktopAppUpdate === true)
@@ -234,12 +238,14 @@ export function ServerUpdateSection(props: {
   const updatesDenial = managedUpdatesDenial(managedPolicy, m);
   const running = state.status === "running";
   const release = check !== null && check.fromVersion === version ? check : null;
-  const canUpdate = props.outdated
-    ? true
-    : props.connected &&
-      canMaintain &&
-      capabilities !== undefined &&
-      supportsEnvironmentUpdate(capabilities);
+  const canUpdate =
+    OFFICIAL_UPDATES_ENABLED &&
+    (props.outdated
+      ? true
+      : props.connected &&
+        canMaintain &&
+        capabilities !== undefined &&
+        supportsEnvironmentUpdate(capabilities));
 
   const runCheck = async () => {
     if (busy !== null || running) return;
@@ -292,7 +298,7 @@ export function ServerUpdateSection(props: {
         ? m(msg("Installing update…"))
         : m(msg("Downloading update…"))
     : props.outdated && release === null
-      ? m(msg`This app needs a newer version of ${{ product: "T3 Code" }} on this machine.`)
+      ? m(msg`This app needs a newer version of ${{ product: PAVRA.name }} on this machine.`)
       : release === null
         ? null
         : release.targetVersion === null
@@ -300,7 +306,7 @@ export function ServerUpdateSection(props: {
           : m(msg`Version ${{ version: release.targetVersion }} is available.`);
 
   return (
-    <GroupedSection title="T3 Code">
+    <GroupedSection title={PAVRA.name}>
       <TextBlock
         title={version === null ? m(msg("Update required")) : m(msg`Version ${{ version }}`)}
         lines={[
@@ -328,7 +334,7 @@ export function ServerUpdateSection(props: {
           tone="danger"
         />
       ) : null}
-      {updatesDenial !== undefined ? null : (
+      {!OFFICIAL_UPDATES_ENABLED || updatesDenial !== undefined ? null : (
         <ActionRow
           icon="arrow.clockwise"
           title={m(msg("Check for updates"))}

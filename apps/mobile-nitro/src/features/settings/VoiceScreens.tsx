@@ -28,6 +28,7 @@ import {
   type SpeechBenchmarkTier,
 } from "@t3tools/contracts";
 import { formatBytes } from "@t3tools/shared/formatBytes";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { chooseSetupSpeechModel, speechModelDownloadPercent } from "@t3tools/shared/speech";
 import { cloudSpeechDisclosure } from "@t3tools/shared/speechCopy";
 import { AsyncResult } from "effect/reactivity";
@@ -256,7 +257,7 @@ function LocalModelMethodRow(props: {
       : canManage
         ? m(msg("No model installed · Choose one to download"))
         : m(
-            msg`No model installed · Add one using ${{ product: "T3 Code" }} on ${{ environment: props.label }}`,
+            msg`No model installed · Add one using ${{ product: PAVRA.name }} on ${{ environment: props.label }}`,
           );
 
   return (
@@ -474,7 +475,7 @@ function EnvironmentVoiceStatus(props: {
         icon="waveform"
         title={m(msg("Local model"))}
         subtitle={m(
-          msg`No model installed · Add one using ${{ product: "T3 Code" }} on ${{ environment: props.label }}`,
+          msg`No model installed · Add one using ${{ product: PAVRA.name }} on ${{ environment: props.label }}`,
         )}
       />
     );
@@ -764,7 +765,7 @@ export function VoiceScreen() {
             permission === "undetermined"
               ? m(msg("Allow microphone access to record and to see your microphones."))
               : m(
-                  msg`Turn on microphone access for ${{ product: "T3 Code" }} in Settings to use voice input.`,
+                  msg`Turn on microphone access for ${{ product: PAVRA.name }} in Settings to use voice input.`,
                 )
           }
         >

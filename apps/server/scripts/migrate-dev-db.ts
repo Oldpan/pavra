@@ -837,7 +837,7 @@ export const migrateDevDbCommand = Command.make(
 );
 
 if (import.meta.main) {
-  Command.run(migrateDevDbCommand, { version: "0.0.0" }).pipe(
+  Effect.die(new Error("Importing upstream data is disabled in Pavra.")).pipe(
     Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest)),
     NodeRuntime.runMain,
   );

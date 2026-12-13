@@ -34,8 +34,8 @@ const testState = vi.hoisted(() => {
       location: { href: "/" },
       matches: [{ params: {} }],
     },
-    navigate: vi.fn(async (request: { readonly params: { readonly draftId: string } }) => {
-      router.state.location.href = `/draft/${request.params.draftId}`;
+    navigate: vi.fn(async (request: { readonly params?: { readonly draftId: string } }) => {
+      router.state.location.href = request.params ? `/draft/${request.params.draftId}` : "/";
     }),
     buildLocation: (request: { readonly params: { readonly draftId: string } }) => ({
       href: `/draft/${request.params.draftId}`,
@@ -181,10 +181,7 @@ vi.mock("@t3tools/client-runtime/environment", () => ({
   scopeProjectRef: (environmentId: string, projectId: string) => ({ environmentId, projectId }),
   scopeThreadRef: (environmentId: string, threadId: string) => ({ environmentId, threadId }),
 }));
-vi.mock("@t3tools/contracts", () => ({
-  DEFAULT_RUNTIME_MODE: "default",
-  DEFAULT_SERVER_SETTINGS: {},
-}));
+
 vi.mock("@t3tools/shared/projectSettings", () => ({
   resolveProjectSettings: (
     settings: Record<string, unknown>,
@@ -329,6 +326,17 @@ describe.each([
 });
 
 describe("useNewThreadHandler", () => {
+  it("returns home instead of creating a development draft in an archived assistant's folder", async () => {
+    testState.reset(null);
+    const opened = await useNewThreadHandler()({
+      environmentId: "environment-ssh" as EnvironmentId,
+      projectId: "pavra-home-test" as ProjectId,
+    });
+    expect(opened).toBeNull();
+    expect(testState.router.navigate).toHaveBeenCalledWith({ to: "/", replace: true });
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).not.toHaveBeenCalled();
+  });
+
   it("seeds the prompt into the empty draft that is already open", async () => {
     testState.reset(null);
     testState.openEmptyDraft("draft-open");
@@ -392,6 +400,12 @@ describe("default project selection", () => {
       createdAt: "2026-11-09T00:00:00.000Z",
       updatedAt: "2026-11-09T00:00:00.000Z",
     }));
+    const assistant = { ...projects[0]!, id: "pavra-home-test" as ProjectId };
+    expect(resolveDefaultProjectRef([assistant], [], "first:pavra-home-test")).toBeNull();
+    expect(resolveDefaultProjectRef([assistant, ...projects], [], null)).toEqual({
+      environmentId: "first",
+      projectId: "project",
+    });
     expect(resolveDefaultProjectRef(projects, [], "last-used:project")).toEqual({
       environmentId: "last-used",
       projectId: "project",

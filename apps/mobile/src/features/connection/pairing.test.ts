@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -35,9 +36,20 @@ describe("extractPairingUrlFromQrPayload", () => {
   it("unwraps mobile deep links that carry an encoded pairing url", () => {
     expect(
       extractPairingUrlFromQrPayload(
-        "t3code://pair?pairingUrl=https%3A%2F%2Fremote.example.com%2Fpair%23token%3Dpairing-token",
+        `${PAVRA.scheme}://pair?pairingUrl=https%3A%2F%2Fremote.example.com%2Fpair%23token%3Dpairing-token`,
       ),
     ).toBe("https://remote.example.com/pair#token=pairing-token");
+    expect(
+      extractPairingUrlFromQrPayload(
+        `${PAVRA.scheme}-dev://pair?pairingUrl=https%3A%2F%2Fremote.example.com%2Fpair%23token%3Dpairing-token`,
+      ),
+    ).toBe("https://remote.example.com/pair#token=pairing-token");
+  });
+
+  it("does not unwrap legacy t3code deep links", () => {
+    const legacy =
+      "t3code://pair?pairingUrl=https%3A%2F%2Fremote.example.com%2Fpair%23token%3Dpairing-token";
+    expect(extractPairingUrlFromQrPayload(legacy)).toBe(legacy);
   });
 });
 

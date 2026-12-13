@@ -1,6 +1,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
 
+import { pavraEnvironment } from "@t3tools/shared/pavraIdentity";
 import { desktopDir, resolveElectronLaunchCommand } from "./electron-launcher.mjs";
 
 NodeChildProcess.execFileSync(
@@ -14,7 +15,11 @@ NodeChildProcess.execFileSync(
   { stdio: "inherit" },
 );
 
-const childEnv = { ...process.env };
+const childEnv = {
+  ...pavraEnvironment(process.env),
+  T3CODE_TELEMETRY_ENABLED: "false",
+  T3CODE_DISABLE_AUTO_UPDATE: "1",
+};
 delete childEnv.ELECTRON_RUN_AS_NODE;
 
 const electronCommand = resolveElectronLaunchCommand(["dist-electron/main.cjs"]);

@@ -1,11 +1,23 @@
 import Constants from "expo-constants";
-import { Observe } from "expo-observe";
 
-// Importing expo-observe installs its global JS error handler; reports leave only through the relay.
+// Android requires an EAS project ID when the module loads, before configure() can disable it.
 const relayUrl: unknown = Constants.expoConfig?.extra?.relay?.url;
+const projectId: unknown = Constants.expoConfig?.extra?.eas?.projectId;
 const appVariant: unknown = Constants.expoConfig?.extra?.appVariant;
 
-export const crashReportingAvailable = typeof relayUrl === "string" && relayUrl.trim() !== "";
+const observe =
+  typeof relayUrl === "string" &&
+  relayUrl.trim() !== "" &&
+  typeof projectId === "string" &&
+  projectId.trim() !== ""
+    ? (require("expo-observe") as typeof import("expo-observe")).Observe
+    : null;
+
+export const crashReportingAvailable = observe !== null;
+
+export function reportRenderError(error: unknown) {
+  observe?.reportError(error);
+}
 
 interface PromiseRejectionTracker {
   readonly enablePromiseRejectionTracker?: (options: {
@@ -15,11 +27,11 @@ interface PromiseRejectionTracker {
 }
 
 // React Native tracks unhandled rejections only in development, for LogBox; Observe has no hook.
-if (!__DEV__) {
+if (observe && !__DEV__) {
   const hermes: PromiseRejectionTracker | undefined = Reflect.get(globalThis, "HermesInternal");
   hermes?.enablePromiseRejectionTracker?.({
     allRejections: true,
-    onUnhandled: (_id, rejection) => Observe.reportError(rejection),
+    onUnhandled: (_id, rejection) => observe.reportError(rejection),
   });
 }
 
@@ -28,21 +40,19 @@ let latestConfiguration = 0;
 // While sending is off, a dispatch pass drops what it finds, so one runs before turning it back on.
 // Best effort: Observe skips the pass while it is backing off from a failed send.
 export async function setCrashReportsEnabled(enabled: boolean) {
+  if (!observe) return;
   const configuration = ++latestConfiguration;
-  const dispatchingEnabled = crashReportingAvailable && enabled;
-  if (dispatchingEnabled) {
-    await Observe.dispatchEvents();
+  if (enabled) {
+    await observe.dispatchEvents();
     if (configuration !== latestConfiguration) return;
   }
-  Observe.configure({
-    dispatchingEnabled,
+  observe.configure({
+    dispatchingEnabled: enabled,
     ...(typeof appVariant === "string" ? { environment: appVariant } : {}),
   });
 }
 
-if (!crashReportingAvailable) {
-  void setCrashReportsEnabled(false);
-} else {
+if (crashReportingAvailable) {
   // Observe keeps its last configuration across launches; configuring it off while the setting
   // loads would drop the last session's native crash. Imported lazily so the persistence graph
   // never runs ahead of the imports `index.ts` orders first.

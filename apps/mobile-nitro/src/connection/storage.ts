@@ -20,6 +20,7 @@ import {
   setConnectionPinnedInCatalog,
   setRoutesInCatalog,
 } from "@t3tools/client-runtime/platform";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -33,7 +34,7 @@ import { m as mNow } from "../i18n/messages.ts";
 import { t3Platform } from "../platform/native.ts";
 import { markStartupPhase } from "../platform/startupTrace.ts";
 
-const CONNECTION_CATALOG_KEY = "t3code.connection-catalog.v1";
+const CONNECTION_CATALOG_KEY = `${PAVRA.slug}.connection-catalog.v1`;
 
 const CatalogJson = Schema.fromJsonString(ConnectionCatalogDocument);
 const decodeCatalog = Schema.decodeEffect(CatalogJson);

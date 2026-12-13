@@ -16,6 +16,7 @@ import {
   TurnItemId,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthFilesystemWriteScope,
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
@@ -102,6 +103,38 @@ it("requires operate permission for tool updates even alongside a read-only chec
   );
   expect(requiredScopeForDeviceList({ updateTool: "hub" })).toBe(AuthOrchestrationOperateScope);
 });
+
+it.effect.each([AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFilesystemWriteScope])(
+  "blocks assistant access without %s before touching the assistant home",
+  (missing) =>
+    Effect.gen(function* () {
+      const method = WS_METHODS.pavraAssistant;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+        ),
+      );
+      const scopes = [
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ].filter((scope) => scope !== missing);
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            group.toLayerHandler(method, () => Effect.die("The assistant handler must not run")),
+            RpcAuthorization.layer(scopes),
+          ),
+        ),
+      );
+      for (const action of ["open", "read"] as const) {
+        expect(yield* client[method]({ action }).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: missing,
+        });
+      }
+    }),
+);
 
 describe("RPC scope middleware", () => {
   const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;

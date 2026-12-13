@@ -176,6 +176,28 @@ describe("newTaskDestination", () => {
     });
   }
 
+  it("keeps ordinary drafts outside the assistant when it is current, filtered or remembered", () => {
+    const assistant = makeProject("pavra-home-test");
+    const project = makeProject("code");
+    expect(
+      destination({
+        useLastProject: true,
+        projects: [assistant],
+        current: assistant,
+        last: { environmentId: "environment", projectId: assistant.id },
+      }),
+    ).toEqual(picker);
+    expect(
+      destination({
+        useLastProject: true,
+        projects: [assistant, project],
+        current: assistant,
+        filtered: assistant,
+        last: { environmentId: "environment", projectId: project.id },
+      }),
+    ).toEqual({ draft: { requestId: "request", environmentId: "environment", projectId: "code" } });
+  });
+
   it("starts in the current thread's project ahead of the filtered and remembered ones", () => {
     const projects = [makeProject("remembered"), makeProject("current", "other-environment")];
     expect(

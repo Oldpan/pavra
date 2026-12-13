@@ -12,7 +12,7 @@ dependencyResolutionManagement {
   repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
   repositories { google(); mavenCentral() }
 }
-rootProject.name = "T3Nitro"
+rootProject.name = "PavraNitro"
 
 val nitro = java.util.Properties()
 val paths = file("../.nitro/android/paths.properties")

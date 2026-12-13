@@ -4,6 +4,7 @@ import {
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
 } from "@t3tools/client-runtime/platform";
 import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 import { msg } from "gt-react-native";
 import * as Option from "effect/Option";
@@ -15,8 +16,8 @@ import { m } from "../i18n/messages";
 import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
 import { migrateLegacyConnectionCatalog } from "./migration";
 
-export const CONNECTION_CATALOG_KEY = "t3code.connection-catalog.v1";
-export const LEGACY_CONNECTIONS_KEY = "t3code.connections";
+export const CONNECTION_CATALOG_KEY = `${PAVRA.slug}.connection-catalog.v1`;
+export const LEGACY_CONNECTIONS_KEY = `${PAVRA.slug}.connections`;
 
 const CATALOG_ERROR_MESSAGES = {
   decode: ({ cause }: { cause: string }) =>

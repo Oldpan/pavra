@@ -1,4 +1,7 @@
 #!/bin/sh
+echo 'This installer targets upstream. Build Pavra from this checkout.' >&2
+exit 1
+
 # Installs the T3 Code CLI from a GitHub Release archive. Needs only sh, tar,
 # sha256sum or shasum, and curl or wget; no Node, npm, or compiler.
 #

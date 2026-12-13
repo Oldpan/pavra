@@ -4,28 +4,29 @@ import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { ensureElectronRuntime } from "./ensure-electron-runtime.mjs";
 
-const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
+const isDevelopment = Boolean(process.env.PAVRA_RENDERER_URL);
 const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 export const desktopDir = NodePath.resolve(__dirname, "..");
 const repoRoot = NodePath.resolve(desktopDir, "..", "..");
 const devBundleIdSuffix = NodePath.basename(repoRoot)
   .toLowerCase()
   .replaceAll(/[^a-z0-9]+/g, "");
-const APP_DISPLAY_NAME = isDevelopment ? "T3 Code (Dev)" : "T3 Code (Beta)";
+const APP_DISPLAY_NAME = isDevelopment ? `${PAVRA.name} (Dev)` : `${PAVRA.name} (Beta)`;
 const APP_BUNDLE_ID = isDevelopment
-  ? `com.t3tools.t3code.dev.${devBundleIdSuffix || "local"}`
-  : "com.t3tools.t3code";
-const APP_PROTOCOL_SCHEMES = isDevelopment ? ["t3code-dev"] : ["t3code"];
-const LAUNCHER_VERSION = 20;
-const developmentMacIconPngPath = NodePath.join(
-  repoRoot,
-  "assets",
-  "dev",
-  "blueprint-macos-1024.png",
-);
-const productionMacIconPngPath = NodePath.join(repoRoot, "assets", "prod", "black-macos-1024.png");
+  ? `${PAVRA.desktopId}.dev.${devBundleIdSuffix || "local"}`
+  : PAVRA.desktopId;
+const APP_PROTOCOL_SCHEMES = isDevelopment ? [`${PAVRA.scheme}-dev`] : [PAVRA.scheme];
+const LAUNCHER_VERSION = 21;
+const pavraMacIconPngPath = NodePath.join(repoRoot, "assets", "pavra", "icon.png");
+const developmentMacIconPngPath = NodeFS.existsSync(pavraMacIconPngPath)
+  ? pavraMacIconPngPath
+  : NodePath.join(repoRoot, "assets", "dev", "blueprint-macos-1024.png");
+const productionMacIconPngPath = NodeFS.existsSync(pavraMacIconPngPath)
+  ? pavraMacIconPngPath
+  : NodePath.join(repoRoot, "assets", "prod", "black-macos-1024.png");
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
 
@@ -108,17 +109,18 @@ function shellSingleQuote(value) {
 
 function makeDevelopmentEnvironmentScript(environment) {
   const envEntries = [
-    ["VITE_DEV_SERVER_URL", environment.VITE_DEV_SERVER_URL],
-    ["T3CODE_PORT", environment.T3CODE_PORT],
-    ["T3CODE_HOME", environment.T3CODE_HOME],
-    ["T3CODE_COMMIT_HASH", environment.T3CODE_COMMIT_HASH],
-    ["T3CODE_OTLP_TRACES_URL", environment.T3CODE_OTLP_TRACES_URL],
-    ["T3CODE_OTLP_EXPORT_INTERVAL_MS", environment.T3CODE_OTLP_EXPORT_INTERVAL_MS],
-    ["T3CODE_OTLP_HEADERS", environment.T3CODE_OTLP_HEADERS],
-    ["T3CODE_OTLP_PROTOCOL", environment.T3CODE_OTLP_PROTOCOL],
-    ["T3CODE_DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
+    ["PAVRA_RENDERER_URL", environment.PAVRA_RENDERER_URL],
+    ["PAVRA_PORT", environment.PAVRA_PORT],
+    ["PAVRA_HOME", environment.PAVRA_HOME],
+    ["PAVRA_COMMIT_HASH", environment.PAVRA_COMMIT_HASH],
+    ["PAVRA_OTLP_TRACES_URL", environment.PAVRA_OTLP_TRACES_URL],
+    ["PAVRA_OTLP_EXPORT_INTERVAL_MS", environment.PAVRA_OTLP_EXPORT_INTERVAL_MS],
+    ["PAVRA_OTLP_HEADERS", environment.PAVRA_OTLP_HEADERS],
+    ["PAVRA_OTLP_PROTOCOL", environment.PAVRA_OTLP_PROTOCOL],
+    ["PAVRA_DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
   ].filter((entry) => typeof entry[1] === "string" && entry[1].trim().length > 0);
   return [
+    "unset T3CODE_HOME T3CODE_PORT T3CODE_HOST T3CODE_MODE T3CODE_LAN",
     ...envEntries.map(
       ([name, value]) =>
         `if [ -z "\${${name}:-}" ]; then export ${name}=${shellSingleQuote(value)}; fi`,
@@ -136,7 +138,7 @@ function makeDevelopmentLauncherScript({
   return [
     "#!/bin/sh",
     `if [ -f ${shellSingleQuote(environmentFilePath)} ]; then . ${shellSingleQuote(environmentFilePath)}; fi`,
-    `exec ${shellSingleQuote(electronBinaryPath)} --t3code-dev-root=${shellSingleQuote(desktopRoot)} ${shellSingleQuote(mainEntryPath)} "$@"`,
+    `exec ${shellSingleQuote(electronBinaryPath)} --${PAVRA.slug}-dev-root=${shellSingleQuote(desktopRoot)} ${shellSingleQuote(mainEntryPath)} "$@"`,
     "",
   ].join("\n");
 }
@@ -175,6 +177,7 @@ function writeDevelopmentLauncherScript(targetBinaryPath, electronBinaryPath) {
 }
 
 function registerMacLauncherBundle(appBundlePath) {
+  if (process.env.PAVRA_SKIP_PROTOCOL_REGISTRATION === "1") return;
   runChecked(
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
     ["-f", appBundlePath],
@@ -267,9 +270,8 @@ function resolveMacBundleInfoPlistStrings(executableName) {
     CFBundleIdentifier: APP_BUNDLE_ID,
     CFBundleExecutable: executableName,
     CFBundleIconFile: "icon.icns",
-    NSScreenCaptureUsageDescription:
-      "T3 Code captures the active window when you use the snapshot shortcut.",
-    NSDocumentsFolderUsageDescription: "T3 Code reads project files you open in the desktop app.",
+    NSScreenCaptureUsageDescription: `${PAVRA.name} captures the active window when you use the snapshot shortcut.`,
+    NSDocumentsFolderUsageDescription: `${PAVRA.name} reads project files you open in the desktop app.`,
   };
 }
 

@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   restoreEarlyLinuxDeviceScaleFactor,
   resolveEarlyLinuxPasswordStorePreference,
+  resolveLinuxDesktopEntryName,
   resolveLinuxDisableFeaturesSwitch,
 } from "./DesktopEarlyElectronStartup.ts";
 
@@ -13,16 +14,36 @@ describe("DesktopEarlyElectronStartup", () => {
 
   it("reads the persisted linux password-store preference before Electron is ready", () => {
     const preference = resolveEarlyLinuxPasswordStorePreference({
-      env: { T3CODE_HOME: "/home/user/.t3-test" },
+      env: {
+        T3CODE_HOME: "/home/user/.t3",
+        PAVRA_HOME: "/home/user/.pavra-next-test",
+      },
       homeDirectory: "/home/user",
       joinPath,
       readFileString: (path) => {
-        assert.equal(path, "/home/user/.t3-test/userdata/desktop-settings.json");
+        assert.equal(path, "/home/user/.pavra-next-test/userdata/desktop-settings.json");
         return JSON.stringify({ linuxPasswordStore: "kwallet6" });
       },
     });
 
     assert.equal(preference, "kwallet6");
+  });
+
+  it("ignores inherited T3CODE_HOME and uses isolated Linux desktop entry names", () => {
+    const seenPaths: string[] = [];
+    resolveEarlyLinuxPasswordStorePreference({
+      env: { T3CODE_HOME: "/home/user/.t3" },
+      homeDirectory: "/home/user",
+      joinPath,
+      readFileString: (path) => {
+        seenPaths.push(path);
+        throw new Error("missing");
+      },
+    });
+
+    assert.deepEqual(seenPaths, ["/home/user/.pavra-next/userdata/desktop-settings.json"]);
+    assert.equal(resolveLinuxDesktopEntryName(false), "com.oldpan.pavranext.desktop.desktop");
+    assert.equal(resolveLinuxDesktopEntryName(true), "com.oldpan.pavranext.desktop.dev.desktop");
   });
 
   it("falls back to auto when the early settings document is missing or invalid", () => {
@@ -91,7 +112,7 @@ describe("DesktopEarlyElectronStartup", () => {
 
 describe("Linux device scale persistence failures", () => {
   const input = {
-    env: { T3CODE_HOME: "/isolated" },
+    env: { PAVRA_HOME: "/isolated" },
     homeDirectory: "/home/user",
     joinPath: NodePath.posix.join,
   };

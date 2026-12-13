@@ -8,8 +8,10 @@ import {
   useLayoutEffect,
   useSyncExternalStore,
 } from "react";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { registerApp, ScrollView, ScrollViewContent, Text } from "nitro-ui-renderer";
 
+import { hasCloudConfig } from "./cloud/config.ts";
 import { markPerf, markStartupPhase, onLiveThreadShellDrawn } from "./platform/startupTrace.ts";
 
 // Pool simulators do not stream app logs back, so startup failures render on screen.
@@ -24,7 +26,7 @@ function FailureScreen(props: { readonly error: unknown }) {
       <ScrollViewContent layout={{ padding: 20, paddingTop: 80, gap: 12 }}>
         <Text fontWeight="bold" color={0xd70015ff}>
           {/* oxlint-disable-next-line t3code/no-untranslated-copy -- renders before the app and its catalogs load */}
-          T3 Nitro failed to start
+          {`${PAVRA.name} Nitro failed to start`}
         </Text>
         <Text fontSize={12} color={0x1c1c1eff}>
           {text}
@@ -77,8 +79,9 @@ const appLoad = Promise.all([
       let cloudFallbackTimer: ReturnType<typeof setTimeout> | undefined;
       let stopLiveListener: (() => void) | undefined;
 
+      const cloudEnabled = hasCloudConfig();
       const triggerCloudStart = () => {
-        if (cloudStarted) return;
+        if (!cloudEnabled || cloudStarted) return;
         cloudStarted = true;
         if (cloudFallbackTimer !== undefined) {
           clearTimeout(cloudFallbackTimer);
@@ -108,7 +111,9 @@ const appLoad = Promise.all([
           (catalog) => {
             const entries = [...catalog.entries.values()];
             // Before Clerk loads, so a saved relay token connects without waiting for it.
-            restoreRelaySession(entries);
+            if (cloudEnabled) {
+              restoreRelaySession(entries);
+            }
             const enabled = entries.filter((entry) => entry.enabled);
             for (const entry of enabled) {
               const id = entry.target.environmentId;
@@ -117,7 +122,7 @@ const appLoad = Promise.all([
                 prewarmStops.push(appAtomRegistry.mount(environmentShell.stateAtom(id)));
               }
             }
-            if (!cloudStarted && entries.length > 0) {
+            if (cloudEnabled && !cloudStarted && entries.length > 0) {
               const hasEnabledRelay = enabled.some(
                 (entry) => entry.target._tag === "RelayConnectionTarget",
               );
@@ -155,7 +160,7 @@ const appLoad = Promise.all([
         const { ensureGTInitialized } = await import("./i18n/messages.ts");
         await ensureGTInitialized();
         markStartupPhase("App import started");
-        if (!cloudStarted && stopLiveListener === undefined) {
+        if (cloudEnabled && !cloudStarted && stopLiveListener === undefined) {
           // Empty or still-loading catalog: ensure cloud account starts promptly if no direct target claims priority.
           cloudFallbackTimer = setTimeout(triggerCloudStart, 250);
         }

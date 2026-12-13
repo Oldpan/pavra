@@ -2,8 +2,9 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 
-const RECOVERY_DIRECTORY_NAME = "t3code-backend-recovery";
+const RECOVERY_DIRECTORY_NAME = `${PAVRA.slug}-backend-recovery`;
 
 export function ownsPrivateFile(info: { readonly uid: number; readonly mode: number }): boolean {
   return info.uid === NodeProcess.getuid?.() && (info.mode & 0o077) === 0;

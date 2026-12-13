@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createAppUpdateDeferral,
   installAppUpdateChecks,
+  isAppUpdateCheckAvailable,
   runAppUpdateCheck,
   type AppUpdateCheckState,
   type AppUpdateClient,
@@ -76,6 +77,19 @@ function makeAvailableUpdateClient(overrides: Partial<AppUpdateClient> = {}): Ap
 }
 
 describe("runAppUpdateCheck", () => {
+  it("disables official OTA update checks by default when PAVRA.updates is false", async () => {
+    const client = makeAvailableUpdateClient();
+    expect(isAppUpdateCheckAvailable(client)).toBe(false);
+
+    await runAppUpdateCheck({ client, deferral: createAppUpdateDeferral() });
+    const dispose = installAppUpdateChecks(client, createAppUpdateDeferral());
+    dispose();
+
+    expect(client.checkForUpdateAsync).not.toHaveBeenCalled();
+    expect(client.fetchUpdateAsync).not.toHaveBeenCalled();
+    expect(client.reloadAsync).not.toHaveBeenCalled();
+  });
+
   it("flushes pending writes before restarting", async () => {
     const client = makeAvailableUpdateClient();
     const { environment } = makeUpdateEnvironment();
@@ -85,6 +99,7 @@ describe("runAppUpdateCheck", () => {
       client,
       deferral: createAppUpdateDeferral(),
       environment,
+      updatesEnabled: true,
     });
 
     const flushOrder = vi.mocked(environment.flushPendingWrites).mock.invocationCallOrder[0]!;
@@ -98,7 +113,13 @@ describe("runAppUpdateCheck", () => {
     const deferral = createAppUpdateDeferral();
     deferral.pendingInstall = true;
 
-    await runAppUpdateCheck({ applyMode: "immediate", client, deferral, environment });
+    await runAppUpdateCheck({
+      applyMode: "immediate",
+      client,
+      deferral,
+      environment,
+      updatesEnabled: true,
+    });
 
     expect(client.checkForUpdateAsync).not.toHaveBeenCalled();
     expect(client.reloadAsync).toHaveBeenCalledOnce();
@@ -117,7 +138,12 @@ describe("runAppUpdateCheck", () => {
     });
     const { environment } = makeUpdateEnvironment();
 
-    await runAppUpdateCheck({ client, deferral: createAppUpdateDeferral(), environment });
+    await runAppUpdateCheck({
+      client,
+      deferral: createAppUpdateDeferral(),
+      environment,
+      updatesEnabled: true,
+    });
 
     expect(client.fetchUpdateAsync).toHaveBeenCalledOnce();
     expect(environment.confirmInstallNow).not.toHaveBeenCalled();
@@ -140,10 +166,11 @@ describe("runAppUpdateCheck", () => {
     });
     const manualStates: AppUpdateCheckState[] = [];
 
-    const launchCheck = runAppUpdateCheck({ client });
+    const launchCheck = runAppUpdateCheck({ client, updatesEnabled: true });
     const manualCheck = runAppUpdateCheck({
       client,
       onStateChange: (state) => manualStates.push(state),
+      updatesEnabled: true,
     });
 
     expect(client.checkForUpdateAsync).toHaveBeenCalledOnce();
@@ -157,7 +184,7 @@ describe("runAppUpdateCheck", () => {
 
     expect(manualStates).toEqual(["checking", "current"]);
 
-    await runAppUpdateCheck({ client });
+    await runAppUpdateCheck({ client, updatesEnabled: true });
     expect(client.checkForUpdateAsync).toHaveBeenCalledTimes(2);
   });
 });
@@ -168,7 +195,7 @@ describe("installAppUpdateChecks", () => {
     vi.mocked(AppState.addEventListener).mockReturnValueOnce({ remove });
     const client = makeUpdateClient();
 
-    const dispose = installAppUpdateChecks(client);
+    const dispose = installAppUpdateChecks(client, createAppUpdateDeferral(), true);
     expect(client.checkForUpdateAsync).toHaveBeenCalledOnce();
     dispose();
 

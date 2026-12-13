@@ -1,9 +1,12 @@
 import * as MacPermissions from "./permissions/MacPermissions.ts";
+import { sanitizeDesktopProcessEnv } from "./app/DesktopConfig.ts";
 import { handleStdioError } from "./app/stdioErrors.ts";
 
 for (const stream of [process.stdout, process.stderr]) {
   stream.on("error", handleStdioError);
 }
+
+sanitizeDesktopProcessEnv(process.env);
 
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";

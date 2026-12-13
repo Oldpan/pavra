@@ -5,7 +5,12 @@ import {
   isRepositoryRootProject,
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { repositoryGroupingKeyOf, type EnvironmentId, type ServerConfig } from "@t3tools/contracts";
+import {
+  isPavraAssistantProject,
+  repositoryGroupingKeyOf,
+  type EnvironmentId,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import { fileBasename, foldLatinDiacritics } from "@t3tools/shared/path";
 
 import { scopedProjectKey } from "../../lib/scopedEntities";
@@ -25,7 +30,9 @@ function selectOpenProjectScopeMember(
   connectedEnvironmentIds: ReadonlySet<EnvironmentId>,
   lastProject?: ProjectRef,
 ): EnvironmentProject | undefined {
-  const open = scope.projects.filter(isPickableProjectMember);
+  const open = scope.projects.filter(
+    (project) => isPickableProjectMember(project) && !isPavraAssistantProject(project.id),
+  );
   const remembered =
     lastProject &&
     open.find(
@@ -202,13 +209,16 @@ export function resolveDraftProjectSelection(
           (project) =>
             project.environmentId === draft.lastProject?.environmentId &&
             project.id === draft.lastProject.projectId &&
+            !isPavraAssistantProject(project.id) &&
             project.archivedAt == null,
         );
   if (last) {
     return { kind: "select", project: last };
   }
   const onlyScope = projectScopes.length === 1 ? projectScopes[0] : null;
-  return onlyScope ? { kind: "select", project: onlyScope.representative } : { kind: "pick" };
+  return onlyScope && !isPavraAssistantProject(onlyScope.representative.id)
+    ? { kind: "select", project: onlyScope.representative }
+    : { kind: "pick" };
 }
 
 /** The live copy of the thread list's filtered project a new thread starts in: the remembered one if it is a copy. */
@@ -250,10 +260,11 @@ export function newTaskDestination(options: {
   readonly lastProject: ProjectRef | undefined;
 }) {
   const find = (ref: ProjectRef | undefined) =>
-    ref &&
-    options.projects.find(
-      (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
-    );
+    ref && !isPavraAssistantProject(ref.projectId)
+      ? options.projects.find(
+          (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
+        )
+      : undefined;
   // A remembered project that was archived since opens the picker; the current one still wins.
   const last = find(options.lastProject);
   const project =

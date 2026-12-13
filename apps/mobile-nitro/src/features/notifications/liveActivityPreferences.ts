@@ -188,6 +188,11 @@ const linkEnvironmentToCloudWithPreference = Effect.fn(
       ? target.wsBaseUrl
       : httpBaseUrl.replace(/^http/, "ws");
   const relayUrl = RELAY_URL;
+  if (relayUrl === null) {
+    return yield* new CloudEnvironmentLinkError({
+      message: m(msg("Could not configure environment relay access.")),
+    });
+  }
 
   yield* executeConnectedEnvironmentHttpRequest({
     group: "connect",

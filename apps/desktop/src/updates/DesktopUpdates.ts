@@ -9,6 +9,7 @@ import {
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
 } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -356,6 +357,7 @@ function shouldBroadcastDownloadProgress(
 }
 
 function getAutoUpdateDisabledReason(args: {
+  updatesEnabled: boolean;
   policy: DesktopUpdatePolicy.UpdatePolicy;
   isDevelopment: boolean;
   isPackaged: boolean;
@@ -365,6 +367,9 @@ function getAutoUpdateDisabledReason(args: {
   disabledByEnv: boolean;
   hasUpdateFeedConfig: boolean;
 }): string | null {
+  if (!args.updatesEnabled) {
+    return `Automatic updates are disabled in this ${PAVRA.name} build.`;
+  }
   if (args.policy.mode === "off") {
     return args.policy.message ?? "Updates are turned off on this machine.";
   }
@@ -375,7 +380,7 @@ function getAutoUpdateDisabledReason(args: {
     return "Automatic updates are only available in packaged production builds.";
   }
   if (args.disabledByEnv) {
-    return "Automatic updates are disabled by the T3CODE_DISABLE_AUTO_UPDATE setting.";
+    return "Automatic updates are disabled by the PAVRA_DISABLE_AUTO_UPDATE setting.";
   }
   if (args.platform === "linux" && !args.appImage && !args.isDebPackage) {
     return "Automatic updates on Linux require the AppImage or the .deb package.";
@@ -394,8 +399,13 @@ function isArm64HostRunningIntelBuild(runtimeInfo: DesktopRuntimeInfo): boolean 
   return runtimeInfo.hostArch === "arm64" && runtimeInfo.appArch === "x64";
 }
 
+const UpdatesEnabled = Context.Reference<boolean>("@t3tools/desktop/updates/UpdatesEnabled", {
+  defaultValue: () => PAVRA.updates,
+});
+
 /** @public */
 export const make = Effect.gen(function* () {
+  const updatesEnabled = yield* UpdatesEnabled;
   const config = yield* DesktopConfig.DesktopConfig;
   const pool = yield* DesktopBackendPool.DesktopBackendPool;
   const sshEnvironment = yield* DesktopSshEnvironment.DesktopSshEnvironment;
@@ -500,6 +510,7 @@ export const make = Effect.gen(function* () {
     const hasFeedConfig = yield* hasUpdateFeedConfig;
     return Option.fromNullishOr(
       getAutoUpdateDisabledReason({
+        updatesEnabled,
         policy,
         isDevelopment: environment.isDevelopment,
         isPackaged: environment.isPackaged,
@@ -835,7 +846,9 @@ export const make = Effect.gen(function* () {
       fileSystem.remove(updateInProgressTempPath, { force: true }).pipe(Effect.ignore),
     ),
     Effect.catch((error) =>
-      logUpdaterWarning("Could not write the update-in-progress marker.", { errorTag: error._tag }),
+      logUpdaterWarning("Could not write the update-in-progress marker.", {
+        errorTag: error._tag,
+      }),
     ),
   );
   const removeUpdateInProgressMarker = fileSystem
@@ -1434,6 +1447,14 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      const settings = yield* desktopSettings.get;
+      if (!updatesEnabled) {
+        const disabledReason = yield* resolveDisabledReason;
+        yield* Ref.set(desktopState.canInstallUpdates, false);
+        yield* setState(yield* baseUpdateState(settings.updateChannel, disabledReason));
+        return;
+      }
+
       if (mockUpdates) {
         yield* electronUpdater.setFeedURL({
           provider: "generic",
@@ -1447,7 +1468,6 @@ export const make = Effect.gen(function* () {
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
       }
 
-      const settings = yield* desktopSettings.get;
       const disabledReason = yield* resolveDisabledReason;
       // A blocked nightly channel still lets the user switch back to stable, so it stays updatable.
       yield* Ref.set(desktopState.canInstallUpdates, Option.isNone(disabledReason));
@@ -1508,7 +1528,7 @@ export const make = Effect.gen(function* () {
       if (Option.isSome(channelBlockedReason(nextChannel))) {
         return yield* new DesktopUpdateChannelManagedError({
           channel: nextChannel,
-          policyMessage: policy.message ?? "Your administrator manages T3 Code updates.",
+          policyMessage: policy.message ?? `Your administrator manages ${PAVRA.name} updates.`,
         });
       }
       // A background check holds the updater only briefly, so wait it out instead of refusing.
@@ -1602,3 +1622,9 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(DesktopUpdates, make);
+
+/** @internal Used by updater state-machine tests while production builds keep PAVRA.updates disabled. */
+export const layerWithUpdatesEnabled = Layer.effect(
+  DesktopUpdates,
+  make.pipe(Effect.provideService(UpdatesEnabled, true)),
+);

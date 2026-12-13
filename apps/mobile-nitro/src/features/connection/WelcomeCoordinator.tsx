@@ -9,6 +9,7 @@ import {
   useNavigation,
 } from "nitro-ui-navigation";
 
+import { hasCloudConfig } from "../../cloud/config.ts";
 import { useMessages } from "../../i18n/messages.ts";
 import { PresentedGroup } from "../../navigation/createSheetStackNavigator.tsx";
 import { activeNavigationRouteAtom } from "../../navigation/rootNavigation.ts";
@@ -23,6 +24,7 @@ type WelcomeRoutes = { Welcome: undefined; AddEnvironment: SettingsRoutes["AddEn
 const Stack = createStackNavigator<WelcomeRoutes>();
 
 const welcomeDecisionAtom = Atom.make((get) => {
+  if (!hasCloudConfig()) return false;
   // Keep the presenter alive until the native sign-in sheet finishes dismissing.
   if (get(accountSheetOpenAtom)) return undefined;
   const route = get(activeNavigationRouteAtom).name;

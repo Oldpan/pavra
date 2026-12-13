@@ -1,3 +1,9 @@
+# Pavra
+
+Open [Pavra setup and upstream sync](docs/operations/pavra.md) for the isolated macOS client, Android build and personal assistant. The upstream guide below describes a different app. Its installers, pairing links and migration commands target that app.
+
+---
+
 <p align="center">
   <a href="https://t3.codes">
     <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />

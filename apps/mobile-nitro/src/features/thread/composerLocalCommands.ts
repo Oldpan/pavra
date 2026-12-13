@@ -27,6 +27,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { stripAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import { hasProviderUsageLimits } from "@t3tools/shared/usageLimits";
 import { Atom } from "effect/reactivity";
@@ -79,7 +80,7 @@ export function useComposerLocalCommands(threadRef: ScopedThreadRef, hasThread: 
         : shell === null || config === null
           ? m(msg("Side chats are not ready yet. Try again in a moment."))
           : config.environment.capabilities.sideChats !== true
-            ? m(msg`Update this environment's ${{ product: "T3 Code" }} server to use side chats.`)
+            ? m(msg`Update this environment's ${{ product: PAVRA.name }} server to use side chats.`)
             : worktreePending
               ? m(msg("Available once the thread's worktree is set up."))
               : null;

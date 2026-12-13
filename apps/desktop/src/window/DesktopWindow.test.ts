@@ -218,7 +218,7 @@ const layerDesktopEnvironmentFor = (platform: NodeJS.Platform) =>
         NodeServices.layer,
         DesktopConfig.layerTest({
           T3CODE_PORT: "3773",
-          VITE_DEV_SERVER_URL: "http://127.0.0.1:5733",
+          PAVRA_RENDERER_URL: "http://127.0.0.1:5733",
         }),
       ),
     ),

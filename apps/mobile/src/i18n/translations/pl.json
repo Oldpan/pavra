@@ -7935,8 +7935,8 @@
     ["host"],
     " otwórz Ustawienia > Udostępnianie i dostęp i zatwierdź to urządzenie."
   ],
-  "f3e316ff9ac84c8f": [
-    "Albo uruchom `t3 auth connect-device approve ",
+  "afefc28fc204fcd0": [
+    "Albo uruchom `pavra-next auth connect-device approve ",
     ["code"],
     "` na ",
     ["host"],
@@ -11165,7 +11165,6 @@
   "359a378d204fef31": "Dev",
   "5d4dcc8a1fbee6bf": "Podgląd",
   "72204cfcf2944f48": "Mobilna powierzchnia sterowania dla Twoich środowisk kodowania na żywo",
-  "4dff75c6cde64b6e": "T3 Code, Wątki",
   "fef8fba3d31d6e90": ["Ponów wysyłanie ", ["name"]],
   "c487d01b5d9e8bf4": ["Wysyłanie ", ["name"], ", ", ["percent"], "%"],
   "b7fc3c8b11777d62": ["Otwórz ", ["name"]],
@@ -12101,10 +12100,10 @@
   "ce40c21be0818962": "Kopiuje identyfikator trace'a",
   "c084c4ddc415080e": ["Skopiuj identyfikator trace'a ", ["traceId"]],
   "5cfe84c84ebab779": ["Połącz z ", ["environment"]],
-  "063bcb497a48e505": [
+  "04d4d0b96bc882ef": [
     "Utwórz kod parowania na ",
     ["environment"],
-    ", w jego Ustawieniach → Udostępnianie i dostęp albo poleceniem `t3 auth pairing create`, i wpisz go tutaj."
+    ", w jego Ustawieniach → Udostępnianie i dostęp albo poleceniem `pavra-next auth pairing create`, i wpisz go tutaj."
   ],
   "7faad0b047fe4aa9": "Zeskanuj kod QR",
   "5aecefdf7630f733": "Dotknij, aby zeskanować",
@@ -15268,5 +15267,26 @@
   ],
   "c868b348e6b2f4b0": "Usuń z kolejki",
   "a8edc9a3b31cf829": "Usuń z kolejki?",
-  "eaf3beb8101eccd9": "Nic nie wybrano"
+  "eaf3beb8101eccd9": "Nic nie wybrano",
+  "bb14880f6000d5a4": "Nie udało się zapisać pamięci",
+  "4836a9acaa4d8978": "Nie udało się otworzyć asystenta",
+  "f75670800e21a71f": "Osobisty asystent",
+  "e544353b2d8a5979": "Otwieranie…",
+  "bc6d7c6f8a892c2c": "Komputer",
+  "15aae15950dc7b30": "Otwórz ponownie osobistego asystenta, aby edytować pamięć.",
+  "ac677a8f09bdf3b2": "Pamięć asystenta",
+  "5b60a5794e7d70d3": "Zapisz pamięć",
+  "63d630928ba15d83": [
+    "Zapisano na urządzeniu ",
+    ["computer"],
+    ". Przy następnej wiadomości Pavra udostępni te notatki wybranemu modelowi."
+  ],
+  "94eb440b78bbc9ca": "Co Pavra ma o Tobie pamiętać?",
+  "e60d911c63a52a7f": "Pomiń hasła i klucze.",
+  "0a4f629cc7c22eff": "Ogranicz pamięć do 200 wierszy.",
+  "7244eb2f6182d7b9": "Pamięć zmieniono w innym miejscu. Przed zapisaniem porównaj najnowszą wersję.",
+  "01e7c00ec3e2c1ae": "Pusta pamięć",
+  "0b7e489f907bdf1a": "Wczytaj najnowszą wersję",
+  "e871a2740cf53513": "Zachowaj mój szkic",
+  "c68e17105384190e": "Wysłano przez Pavra"
 }

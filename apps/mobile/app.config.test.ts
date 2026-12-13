@@ -1,15 +1,32 @@
-import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import mobilePackage from "./package.json" with { type: "json" };
 
-import appleAppSiteAssociation from "../web/public/.well-known/apple-app-site-association.json";
-import assetLinks from "../web/public/.well-known/assetlinks.json";
+it("keeps native Expo metrics out of builds without an EAS project", () => {
+  // The native module proxy initializes Observe before the first application import.
+  expect(mobilePackage.expo.autolinking.exclude).toEqual(
+    expect.arrayContaining(["expo-observe", "expo-app-metrics"]),
+  );
+});
+
+const { loadRepoEnvMock } = vi.hoisted(() => ({
+  loadRepoEnvMock: vi.fn(
+    ({
+      baseEnv = process.env,
+    }: { readonly baseEnv?: Readonly<Record<string, string | undefined>> } = {}) => ({
+      ...baseEnv,
+      APP_VARIANT: process.env.APP_VARIANT,
+    }),
+  ),
+}));
 
 // Keep config parsing independent of local env files and build credentials.
 vi.mock("../../scripts/lib/public-config.ts", () => ({
-  loadRepoEnv: () => ({ APP_VARIANT: process.env.APP_VARIANT }),
+  loadRepoEnv: loadRepoEnvMock,
 }));
 
 afterEach(() => {
+  loadRepoEnvMock.mockClear();
   vi.unstubAllEnvs();
 });
 
@@ -26,20 +43,69 @@ it.each(["prod"])("rejects APP_VARIANT=%j before selecting production IDs", asyn
 });
 
 it.each([
-  [undefined, "com.t3tools.t3code"],
-  ["production", "com.t3tools.t3code"],
-])("keeps the iOS and Android identifiers for APP_VARIANT=%j", async (value, identifier) => {
-  const config = await loadConfig(value);
-  expect(config.ios?.bundleIdentifier).toBe(identifier);
-  expect(config.android?.package).toBe(identifier);
-  // Copied thread links open this app only while app.t3.codes lists it.
-  const host = new URL(DEFAULT_HOSTED_APP_URL).host;
-  expect(config.ios?.associatedDomains).toContain(`applinks:${host}`);
-  expect(appleAppSiteAssociation.applinks.details[0]?.appIDs).toContain(
-    `${config.ios?.appleTeamId}.${identifier}`,
-  );
-  expect(config.android?.intentFilters?.[0]?.data).toEqual([
-    { scheme: "https", host, pathPrefix: "/threads/" },
-  ]);
-  expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
+  [undefined, PAVRA.name, PAVRA.scheme, PAVRA.mobileId],
+  ["production", PAVRA.name, PAVRA.scheme, PAVRA.mobileId],
+  ["development", `${PAVRA.name} Dev`, `${PAVRA.scheme}-dev`, `${PAVRA.mobileId}.dev`],
+  ["preview", `${PAVRA.name} Preview`, `${PAVRA.scheme}-preview`, `${PAVRA.mobileId}.preview`],
+])(
+  "resolves isolated Pavra identifiers for APP_VARIANT=%j",
+  async (value, expectedName, expectedScheme, expectedId) => {
+    const config = await loadConfig(value);
+    expect(config.name).toBe(expectedName);
+    expect(config.slug).toBe(PAVRA.slug);
+    expect(config.scheme).toBe(expectedScheme);
+    expect(config.ios?.bundleIdentifier).toBe(expectedId);
+    expect(config.android?.package).toBe(expectedId);
+    expect(config.icon).toBe("../../assets/pavra/icon.png");
+    expect(config.android?.icon).toBe("../../assets/pavra/icon.png");
+    expect(config.android?.adaptiveIcon?.foregroundImage).toBe("../../assets/pavra/icon.png");
+    expect(config.ios?.icon).toBe("../../assets/pavra/icon.png");
+    expect(config.web?.favicon).toBe("../../assets/pavra/icon.png");
+    expect(config.owner).toBeUndefined();
+    expect(config.ios?.appleTeamId).toBeUndefined();
+    expect(config.ios?.associatedDomains).toBeUndefined();
+    expect(config.android?.intentFilters).toBeUndefined();
+    expect(config.updates?.enabled).toBe(false);
+    expect(config.updates?.url).toBeUndefined();
+    expect(config.updates?.checkAutomatically).toBe("NEVER");
+    expect(config.extra?.eas?.projectId).toBeUndefined();
+    expect(config.extra?.eas?.observe?.endpointUrl).toBe("https://observe.invalid");
+    expect(config.extra?.relay?.url).toBeNull();
+    expect(config.extra?.clerk?.publishableKey).toBeNull();
+    expect(config.extra?.clerk?.jwtTemplate).toBeNull();
+    expect(config.extra?.observability).toEqual({
+      tracesUrl: null,
+      tracesDataset: null,
+      tracesToken: null,
+    });
+  },
+);
+
+it("ignores external T3CODE_* environment variables when building Pavra config", async () => {
+  vi.stubEnv("T3CODE_RELAY_URL", "https://relay.t3.codes");
+  vi.stubEnv("T3CODE_CLERK_PUBLISHABLE_KEY", "pk_live_upstream");
+  vi.stubEnv("T3CODE_CLERK_JWT_TEMPLATE", "t3-relay");
+  vi.stubEnv("T3CODE_MOBILE_UPDATES_ENABLED", "1");
+  vi.stubEnv("T3CODE_MOBILE_VERSION", "9.9.9");
+  vi.stubEnv("T3CODE_ANDROID_GOOGLE_SERVICES_FILE", "/tmp/upstream-google-services.json");
+  vi.stubEnv("T3CODE_IOS_PERSONAL_TEAM", "1");
+  vi.stubEnv("T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID", "com.t3tools.t3code.dev");
+  vi.stubEnv("T3CODE_MOBILE_OTLP_TRACES_URL", "https://api.axiom.co/v1/traces");
+  vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", "pk_live_leaked");
+  vi.stubEnv("EXPO_PUBLIC_OTLP_TRACES_URL", "https://api.axiom.co/v1/traces");
+
+  const config = await loadConfig("development");
+
+  const passedBaseEnv = loadRepoEnvMock.mock.calls[0]?.[0]?.baseEnv ?? {};
+  expect(Object.keys(passedBaseEnv).filter((key) => key.startsWith("T3CODE_"))).toEqual([]);
+  expect(config.android?.package).toBe(`${PAVRA.mobileId}.dev`);
+  expect(config.ios?.bundleIdentifier).toBe(`${PAVRA.mobileId}.dev`);
+  expect(config.android?.googleServicesFile).toBeUndefined();
+  expect(config.version).toBe("2.5.0");
+  expect(config.updates?.enabled).toBe(false);
+  expect(config.extra?.relay?.url).toBeNull();
+  expect(config.extra?.clerk?.publishableKey).toBeNull();
+  expect(config.extra?.clerk?.jwtTemplate).toBeNull();
+  expect(config.extra?.observability?.tracesUrl).toBeNull();
+  expect(config.extra?.eas?.observe?.endpointUrl).toBe("https://observe.invalid");
 });

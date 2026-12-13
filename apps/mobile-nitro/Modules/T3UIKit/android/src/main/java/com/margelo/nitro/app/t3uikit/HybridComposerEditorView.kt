@@ -665,7 +665,7 @@ class ComposerEditText(context: Context) : EditText(context) {
   private fun copyImageUriToTempFile(uri: Uri, mime: String): String? {
     return try {
       val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "png"
-      val dir = File(context.cacheDir, "t3code/pasted-images").apply { mkdirs() }
+      val dir = File(context.cacheDir, "pavra-next/pasted-images").apply { mkdirs() }
       val dest = File(dir, "paste-${UUID.randomUUID()}.$ext")
       context.contentResolver.openInputStream(uri)?.use { input ->
         dest.outputStream().use { output -> input.copyTo(output) }

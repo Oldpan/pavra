@@ -1,11 +1,12 @@
 import { type ConnectionCatalogEntry, hasRelayRoute } from "@t3tools/client-runtime/connection";
 import { setManagedRelaySession } from "@t3tools/client-runtime/relay";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 
 import { t3Platform } from "../platform/native.ts";
 import { markPerf } from "../platform/startupTrace.ts";
 import { appAtomRegistry } from "./registry.ts";
 
-const RELAY_ACCOUNT_KEY = "t3code.cloud.relay-account";
+const RELAY_ACCOUNT_KEY = `${PAVRA.slug}.cloud.relay-account`;
 
 type ClerkTokenReader = () => Promise<string | null>;
 

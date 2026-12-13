@@ -43,7 +43,7 @@ const withTempHome = <A, E>(
           runningUnderArm64Translation: false,
         }).pipe(
           Layer.provide(
-            Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_HOME: home })),
+            Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ PAVRA_HOME: home })),
           ),
         ),
       ),
@@ -99,6 +99,29 @@ const spawnSshLaunchedOwner = (userdata: string) =>
   );
 
 describe("DesktopHomeOwner.reclaimHomeFromSshServer", () => {
+  it.effect("refuses to reclaim a foreign T3 Code or legacy Pavra profile directory", () =>
+    Effect.forEach(["/tmp/.t3", "/tmp/.pavra", "/tmp/.paseo"], (foreignBaseDir) =>
+      Effect.gen(function* () {
+        const reclaimed = yield* DesktopHomeOwner.reclaimHomeFromSshServer().pipe(
+          Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
+            baseDir: foreignBaseDir,
+            stateDir: `${foreignBaseDir}/userdata`,
+            appVersion: "0.0.0",
+            platform: "darwin",
+            path: yield* Path.Path,
+          } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+          Effect.provide(
+            FileSystem.layerNoop({
+              exists: () => Effect.die("must not inspect foreign profile directory"),
+              readDirectory: () => Effect.die("must not inspect foreign profile directory"),
+            }),
+          ),
+        );
+        assert.isFalse(reclaimed);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.live("stops only a same-or-older server launched over SSH and holds the launch lock", () =>
     withTempHome((userdata) =>
       Effect.gen(function* () {

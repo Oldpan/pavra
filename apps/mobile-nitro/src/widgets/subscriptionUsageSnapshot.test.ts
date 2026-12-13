@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   buildSubscriptionUsageSnapshot,
@@ -62,7 +63,7 @@ describe("subscriptionUsageSnapshot", () => {
           }),
         ],
       ]) as never,
-      "t3nitro://settings/usage?tab=limits",
+      `${PAVRA.scheme}-nitro://settings/usage?tab=limits`,
     );
 
     expect(snapshot.providers).toHaveLength(1);

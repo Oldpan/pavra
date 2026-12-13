@@ -4,6 +4,7 @@ import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 
+import { buildThreadRouteParams } from "../threadRoutes";
 import { NoProjectsHero } from "../components/NoProjectsHero";
 import { DesktopSignInStep } from "../components/onboarding/DesktopSignInStep";
 import { WelcomePage } from "../components/onboarding/WelcomePage";
@@ -66,8 +67,16 @@ function WelcomeRouteView() {
         environmentId={environmentId}
         reviewProjects={reviewProjects}
         setupInstanceId={setupForEnvironment}
-        onDone={async (projectRef) => {
+        onDone={async (projectRef, assistant) => {
           setDismissed(true);
+          if (assistant) {
+            await navigate({
+              to: "/$environmentId/$threadId",
+              params: buildThreadRouteParams(assistant),
+              replace: true,
+            });
+            return;
+          }
           if (projectRef !== undefined) {
             await openNewThread(projectRef, { replace: true }).catch(() =>
               navigate({ to: "/", replace: true }),

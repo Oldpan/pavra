@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -1606,7 +1607,7 @@ function ChatsContent() {
     <View layout={{ flex: 1 }} style={{ background: inSidebar ? theme.drawer : theme.screen }}>
       <NavigationBar
         title={{
-          text: "T3 Code",
+          text: PAVRA.name,
           brand: true,
           ...(connectionStatus === null
             ? {}

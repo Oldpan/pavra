@@ -1,11 +1,12 @@
 import { BackgroundActivity } from "@t3tools/client-runtime/rpc";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 
 import { currentAppState, onAppStateChange } from "../platform/deviceSignals.ts";
 import { randomUUID, t3Platform } from "../platform/native.ts";
 
 // Same key as apps/mobile's agent-awareness device id; the keychain is per app, so it never shares.
-const DEVICE_ID_KEY = "t3code.agent-awareness.device-id";
+const DEVICE_ID_KEY = `${PAVRA.slug}.agent-awareness.device-id`;
 
 /** This install's id, as used for relay push registration and background-work leases. */
 export function loadDeviceId(): string | null {

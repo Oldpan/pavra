@@ -1,3 +1,4 @@
+import { isPavraAssistantProject } from "@t3tools/contracts";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
@@ -1064,7 +1065,10 @@ export function resolveScopedNewThreadProjectRef<
   if (input.shiftKey || !group || otherGroups.length > 0) return null;
   const memberAt = (environmentId: string, projectId: string) =>
     group.memberProjectRefs.find(
-      (ref) => ref.environmentId === environmentId && ref.projectId === projectId,
+      (ref) =>
+        !isPavraAssistantProject(ref.projectId) &&
+        ref.environmentId === environmentId &&
+        ref.projectId === projectId,
     );
   return (
     (input.viewed && memberAt(input.viewed.environmentId, input.viewed.projectId)) ??

@@ -1,5 +1,4 @@
 {
-  "eb8939d7f18bd058": "T3 Code の起動に失敗しました",
   "eb7a98801da6a8d7": "この T3 ホームは利用できません",
   "a296e790f9a214aa": [["requestedApp"], " に切り替えますか？"],
   "0ce4afa127b42905": [
@@ -17,7 +16,6 @@
     ["requestedApp"],
     " を手動で開いてください。"
   ],
-  "64e0499bb84f2dbc": "このデバイス、LAN、または Tailnet で実行中の T3 Code 開発サーバーのルート URL を入力してください。",
   "be9c862bf6362cf6": "index.html を含むビルドフォルダーのフルパスを入力してください。",
   "2fcf62b16083c240": "フロントエンドの設定を保存できませんでした",
   "e65bbe9fcd576a10": "OK",
@@ -28,16 +26,6 @@
     " を利用できます。修正が含まれている可能性があります。"
   ],
   "72dea87608e4858d": [["version"], " に更新"],
-  "f5d6ce2d99bfd656": [
-    ["version"],
-    " をダウンロードしています。ダウンロードが完了すると T3 Code が再起動します。"
-  ],
-  "0bd4046617777107": [
-    ["version"],
-    " をダウンロードしています (",
-    ["percent"],
-    "%)。ダウンロードが完了すると T3 Code が再起動します。"
-  ],
   "bf2b26aeee1552f1": [
     "バージョン ",
     ["version"],
@@ -46,54 +34,11 @@
   "518893f91e445430": [["version"], " をダウンロード"],
   "60372d4553a730fd": "リリースページから別のバージョンを入手してください。",
   "c53bda742e62e95f": "リリースを開く",
-  "d9798df2bfdb7606": "組織の管理ポリシーにより T3 Code の起動が停止されました。以下の詳細を IT 管理者に送ってください。",
-  "c92718b6fe31d19d": "T3 Code を起動できませんでした",
   "2a1bb6d6e945a5e9": "詳細をコピー",
   "36376190a4b2e0fa": "終了",
   "8ac85f6f6b935f15": "サーバーは何も出力しませんでした。",
-  "c7854618856ecd2f": [
-    "バージョン ",
-    ["version"],
-    "。T3 Code はバックグラウンドで再試行します。ログ: ",
-    ["logDir"]
-  ],
   "4f12f349194f1c68": "WSL バックエンドはまだ利用できません",
-  "1f0546c43b56fda7": "今回の起動では Windows バックエンドを使用し、次回アプリの起動時に WSL を再試行します。",
   "1d2cdba7f33a334f": "WSL バックエンドを起動できませんでした",
-  "c3833e8fb4e7d79b": "T3 Code を開けるように Windows バックエンドに切り替えます。WSL ディストリビューションを修正したら、設定 > 共有とアクセスで WSL バックエンドを再度有効にしてください。",
-  "f2fcf18e12c0e62e": "バックグラウンドサービスなどの別の T3 Code サーバーがこのデータディレクトリを使用しているか、古いバックグラウンドサービスがこのディレクトリ用に設定されています。そのサーバーを停止するか、`t3 update` を試してください。古いランチャーが更新できない場合は、`t3 service uninstall` を実行し、必要に応じて最新の CLI から `t3 service install` で再インストールしてください。`t3` がない、または古い場合は `npx t3@latest` を使い、各コマンドにサービスの T3 ホームを指定した `--base-dir` を渡してください。その後、T3 Code を開き直してください。別の T3CODE_HOME を設定して、実行中のサーバーとペアリングすることもできます。",
-  "f8a451b31416092a": [
-    "T3 Code のバックグラウンドサービスがこの T3 ホームを使用しています (PID ",
-    ["pid"],
-    "、ポート ",
-    ["port"],
-    "、バージョン ",
-    ["version"],
-    ")。この T3 ホームを指定した `--base-dir` を付けて `t3 service uninstall` で停止し、T3 Code を開き直してください。別の T3CODE_HOME を設定して、実行中のサーバーとペアリングすることもできます。"
-  ],
-  "d330689bf4d09b3c": [
-    "T3 Code のバックグラウンドサービスがこの T3 ホームを使用しています (PID ",
-    ["pid"],
-    "、ポート ",
-    ["port"],
-    ")。この T3 ホームを指定した `--base-dir` を付けて `t3 service uninstall` で停止し、T3 Code を開き直してください。別の T3CODE_HOME を設定して、実行中のサーバーとペアリングすることもできます。"
-  ],
-  "57a607f86f2e172e": [
-    "別の T3 Code サーバー (`t3 serve` や SSH 経由で起動したものなど) がこの T3 ホームを使用しています (PID ",
-    ["pid"],
-    "、ポート ",
-    ["port"],
-    "、バージョン ",
-    ["version"],
-    ")。別のマシンの T3 Code アプリが SSH 経由で起動した場合、そのアプリが再起動します。そのアプリで SSH 環境を削除するか切断するか、アプリを終了してください。その後サーバーを停止し、T3 Code を開き直してください。別の T3CODE_HOME を設定して、実行中のサーバーとペアリングすることもできます。"
-  ],
-  "ced465c680b76749": [
-    "別の T3 Code サーバー (`t3 serve` や SSH 経由で起動したものなど) がこの T3 ホームを使用しています (PID ",
-    ["pid"],
-    "、ポート ",
-    ["port"],
-    ")。別のマシンの T3 Code アプリが SSH 経由で起動した場合、そのアプリが再起動します。そのアプリで SSH 環境を削除するか切断するか、アプリを終了してください。その後サーバーを停止し、T3 Code を開き直してください。別の T3CODE_HOME を設定して、実行中のサーバーとペアリングすることもできます。"
-  ],
   "8d0e24a49eef1cd1": "開発サーバーを確認してから、もう一度お試しください。",
   "84da4a267b180590": "このフォルダーに Web アプリをビルドしてください。index.html が現れるとウィンドウが再読み込みされます。",
   "248cca9d2ff58753": "カスタムフロントエンドを利用できません",
@@ -103,17 +48,12 @@
   "bec9cd92b8557fb9": "アクセシビリティを設定",
   "b4083a48aa3b4572": "フルディスクアクセスを設定",
   "399c67c8d01fcfa7": "権限ヘルパーを閉じる",
-  "66f4021184b218f3": "↑ T3 Code を上のリストにドラッグしてください",
-  "0ba0dfc92fae4ea6": "T3 Code をシステム設定にドラッグするか、クリックして Finder で表示",
   "8930286b4c6e67d8": "この証明書は信頼された認証局によって発行されていません。",
   "fafa28a9a0c86ad8": "この証明書はこのアドレス用ではありません。",
   "534feb3050ddeb82": "この証明書は期限切れか、まだ有効になっていません。",
   "b5c3a0e2519a5be0": [["origin"], " がカメラとマイクの使用を求めています"],
   "b1ae3d5ae4066f18": [["origin"], " がマイクの使用を求めています"],
   "fae6dfa023d0a4a4": [["origin"], " がカメラの使用を求めています"],
-  "30a8ef3bc97aaaae": "macOS により T3 Code のカメラとマイクの使用がブロックされました",
-  "124158efd50f261b": "macOS により T3 Code のマイクの使用がブロックされました",
-  "f000bce73720651f": "macOS により T3 Code のカメラの使用がブロックされました",
   "c345d00924a92be1": "開く",
   "744985ab3a0d1e4e": "キャンセル",
   "7fbe6d61df6b59b8": ["この ", ["protocol"], " リンクを開きますか？"],
@@ -129,7 +69,6 @@
   "b6885e2f5a4dda1a": ["フィンガープリント: ", ["fingerprint"]],
   "adb80c5e0028772a": "この証明書がサイトのものであると確信できる場合にのみ信頼してください。このブラウザープロファイルの Cookie を消去すると、この設定は失われます。",
   "08b5d738539b7463": [["host"], " の証明書を信頼できませんでした"],
-  "ee00a5e4bf95c9bf": "T3 Code はこの承認を保存できなかったため、ページはブロックされたままです。ディスクがいっぱいでないこと、データフォルダーに書き込めることを確認してから、もう一度お試しください。",
   "68efd8afc5acda41": "許可",
   "b99b41c2bbd45a69": "ブロック",
   "50f30c68d9047924": [["origin"], " が位置情報へのアクセスを求めています"],
@@ -137,7 +76,6 @@
     ["origin"],
     " がクリップボードにコピーされたテキストと画像の表示を求めています"
   ],
-  "3e5d36d1fd7f2bf4": "システム設定 › プライバシーとセキュリティで T3 Code を許可してから、T3 Code を再起動してください。",
   "3dc72d36f773ee32": "離れる",
   "21da1557b49dac2b": "とどまる",
   "91e43e48467582a4": "このページを離れますか？",
@@ -149,20 +87,11 @@
   "936b24e87270b744": "Nightly",
   "e0b83984bb26f730": "安定版",
   "401d077e95c45668": "最新の状態です",
-  "8fad8b3d58041567": ["T3 Code ", ["version"], " が現在利用できる最新バージョンです。"],
   "bc180ba81f137d59": "更新があります",
-  "a26766a65f6111e3": "T3 Code の新しいバージョンを利用できます。",
-  "e63b9fa18a099b0c": ["T3 Code ", ["version"], " を利用できます。"],
-  "ea99dc48faea2f7d": ["T3 Code ", ["version"], " を実行しています。"],
   "716c7a6c7bba40ad": "ダウンロード",
   "e821adbeb7085e2f": "後で",
   "6b1b0f96f8c91702": "更新をダウンロード中",
-  "c9d7dc5db1cde9e3": "T3 Code の新しいバージョンはすでにダウンロード中です。",
-  "5145d26d268fab9c": ["T3 Code ", ["version"], " はすでにダウンロード中です。"],
   "e53efea34895f488": "更新の準備ができました",
-  "5565c71b971fc3dd": "T3 Code の新しいバージョンをインストールする準備ができました。",
-  "302750b9666e25e9": ["T3 Code ", ["version"], " をインストールする準備ができました。"],
-  "20e91b9d22c2f46f": "インストールするために T3 Code が再起動します。実行中のタスクは中断されます。",
   "2a756fa33474e953": "再起動",
   "ff98238d55935e08": "更新の確認に失敗しました",
   "fd5639b545281ae6": "更新を確認できませんでした。",
@@ -223,7 +152,6 @@
   "212f81a832f97856": "すべてを手前に移動",
   "b6cdad5a66a21f36": "ヘルプ",
   "cfbdf75fdb0c8102": "カスタムフロントエンド",
-  "a2177e063575e325": "起動時にこのフロントエンドを読み込みます。「表示」からいつでも元に戻せます。",
   "8186594f19285dea": "開発サーバーの URL またはビルドフォルダー",
   "d0e24bc088b596e9": "参照…",
   "823f1de841139edb": "信頼できるコードのみを使用してください。",
@@ -241,5 +169,79 @@
   "699e785bd8e7ccee": "メールアドレスをコピー",
   "7b82ecc522028dbb": "画像をコピー",
   "a99041bf11de0677": "デスクトップの構成",
-  "4188ef53a7b02ef1": "画像"
+  "4188ef53a7b02ef1": "画像",
+  "31bdc097dc7fce6a": "Pavra の起動に失敗しました",
+  "1a663e71503e3fee": "This Pavra home is unavailable",
+  "fc4ee4549950c06f": "このデバイス、LAN、または Tailnet で実行中の Pavra 開発サーバーのルート URL を入力してください。",
+  "15c7b381983132f6": [
+    ["version"],
+    " をダウンロードしています。ダウンロードが完了すると Pavra が再起動します。"
+  ],
+  "46edd1311263f0ef": [
+    ["version"],
+    " をダウンロードしています (",
+    ["percent"],
+    "%)。ダウンロードが完了すると Pavra が再起動します。"
+  ],
+  "95f13ae8c17aad0e": "Automatic updates are disabled in this Pavra build. Copy the details below or inspect the log directory to diagnose the startup error.",
+  "14ea9ecd6458975a": "組織の管理ポリシーにより Pavra の起動が停止されました。以下の詳細を IT 管理者に送ってください。",
+  "0fe3bb26e9342a91": "Pavra を起動できませんでした",
+  "48a5914b53f1875d": [
+    "バージョン ",
+    ["version"],
+    "。Pavra はバックグラウンドで再試行します。ログ: ",
+    ["logDir"]
+  ],
+  "b72d2ecbbdf469e0": "Pavra will use the Windows backend for this launch and retry WSL the next time the app starts.",
+  "fed92c9b7a8d1d9d": "Pavra を開けるように Windows バックエンドに切り替えます。WSL ディストリビューションを修正したら、設定 > 共有とアクセスで WSL バックエンドを再度有効にしてください。",
+  "4fb57e72764f6cca": "Another Pavra server is using this data directory. Stop that server and reopen Pavra. You can also set a separate PAVRA_HOME and pair with the running server.",
+  "9b3148516b485dac": [
+    "A Pavra background service is using this Pavra home (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    ", version ",
+    ["version"],
+    "). Stop it and reopen Pavra. You can also set a separate PAVRA_HOME and pair with the running server."
+  ],
+  "7c2c3d7dd393fcc4": [
+    "A Pavra background service is using this Pavra home (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    "). Stop it and reopen Pavra. You can also set a separate PAVRA_HOME and pair with the running server."
+  ],
+  "2678dac154ee6837": [
+    "Another Pavra server (for example `pavra-next serve`, or one started over SSH) is using this Pavra home (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    ", version ",
+    ["version"],
+    "). If a Pavra app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server, and reopen Pavra. You can also set a separate PAVRA_HOME and pair with the running server."
+  ],
+  "3c127bdb0dda7b85": [
+    "Another Pavra server (for example `pavra-next serve`, or one started over SSH) is using this Pavra home (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    "). If a Pavra app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server, and reopen Pavra. You can also set a separate PAVRA_HOME and pair with the running server."
+  ],
+  "39f5db19ff7df585": "↑ Pavra を上のリストにドラッグしてください",
+  "7cc6de1987e5d0df": "Pavra をシステム設定にドラッグするか、クリックして Finder で表示",
+  "0f93e93f34736a49": "macOS により Pavra のカメラとマイクの使用がブロックされました",
+  "b15433dc31ddd6f7": "macOS により Pavra のマイクの使用がブロックされました",
+  "9fa1cd99409576a1": "macOS により Pavra のカメラの使用がブロックされました",
+  "1525dab5e58bbf9b": "Pavra はこの承認を保存できなかったため、ページはブロックされたままです。ディスクがいっぱいでないこと、データフォルダーに書き込めることを確認してから、もう一度お試しください。",
+  "9afda6a3bf2f34ff": "システム設定 › プライバシーとセキュリティで Pavra を許可してから、Pavra を再起動してください。",
+  "6b2b7389d09c6157": ["Pavra ", ["version"], " が現在利用できる最新バージョンです。"],
+  "1ae1caa6cc8095c3": "Pavra の新しいバージョンを利用できます。",
+  "4555197bf21c075a": ["Pavra ", ["version"], " を利用できます。"],
+  "85babbbf9486807b": ["Pavra ", ["version"], " を実行しています。"],
+  "d2f276cf4f6c3efa": "Pavra の新しいバージョンはすでにダウンロード中です。",
+  "0122edd39ed0978d": ["Pavra ", ["version"], " はすでにダウンロード中です。"],
+  "3a7f885966f72d33": "Pavra の新しいバージョンをインストールする準備ができました。",
+  "7f9160a24d67cd9f": ["Pavra ", ["version"], " をインストールする準備ができました。"],
+  "23be58b0d1933815": "インストールするために Pavra が再起動します。実行中のタスクは中断されます。",
+  "5bbc3b453a0abf9f": "Pavra will load this frontend at startup. Switch back anytime from View."
 }

@@ -11,6 +11,7 @@ import {
   cliReleaseIndexPageUrl,
   newestCliReleaseVersion,
 } from "@t3tools/shared/cliRelease";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import { msg } from "gt-react-native";
 import * as Schema from "effect/Schema";
@@ -27,8 +28,10 @@ export function canMaintainEnvironment(session: AuthSessionState | null, connect
 
 export function supportsEnvironmentUpdate(
   capabilities: Pick<ExecutionEnvironmentCapabilities, "serverSelfUpdate" | "desktopAppUpdate">,
+  updatesEnabled: boolean = PAVRA.updates,
 ) {
   return (
+    updatesEnabled &&
     capabilities.serverSelfUpdate !== undefined &&
     (capabilities.serverSelfUpdate !== "desktop-managed" || capabilities.desktopAppUpdate === true)
   );
@@ -64,7 +67,12 @@ async function fetchReleases(url: string, accept: string, signal: AbortSignal) {
   return response;
 }
 
-export async function findEnvironmentUpdate(currentVersion: string, signal: AbortSignal) {
+export async function findEnvironmentUpdate(
+  currentVersion: string,
+  signal: AbortSignal,
+  options?: { readonly updatesEnabled?: boolean },
+) {
+  if (!(options?.updatesEnabled ?? PAVRA.updates)) return null;
   const channel = cliReleaseChannelOf(currentVersion);
   // Public release pages avoid the anonymous API quota shared by devices on the same network.
   const response = await fetchReleases(

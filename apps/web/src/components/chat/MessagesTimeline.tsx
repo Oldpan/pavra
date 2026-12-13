@@ -28,6 +28,7 @@ import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import type { WorktreeSetupSnapshot } from "@t3tools/contracts";
 import { deriveTimelineMinimapItems } from "./timelineMinimapItems";
 import {
+  PAVRA_ASSISTANT_THREAD_PREFIX,
   type AssistantCitation,
   type EnvironmentId,
   type MessageId,
@@ -1707,14 +1708,25 @@ const ConversationTimeline = memo(function ConversationTimeline({
               <EmptyMedia variant="icon">
                 <MessageSquareIcon />
               </EmptyMedia>
-              <EmptyHeader>
-                <EmptyTitle>
-                  <T>No messages yet</T>
-                </EmptyTitle>
-                <EmptyDescription>
-                  <T>Send a message to start the conversation.</T>
-                </EmptyDescription>
-              </EmptyHeader>
+              {citationThreadRef?.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) ? (
+                <EmptyHeader>
+                  <EmptyTitle>
+                    <T>How can I help?</T>
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    <T>Ask Pavra to plan your day or remember a preference.</T>
+                  </EmptyDescription>
+                </EmptyHeader>
+              ) : (
+                <EmptyHeader>
+                  <EmptyTitle>
+                    <T>No messages yet</T>
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    <T>Send a message to start the conversation.</T>
+                  </EmptyDescription>
+                </EmptyHeader>
+              )}
             </Empty>
           )}
         </div>

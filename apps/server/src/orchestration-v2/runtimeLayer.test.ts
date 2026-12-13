@@ -75,6 +75,8 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as PavraAssistant from "../pavra/PavraAssistant.ts";
+import { assistantHome } from "../pavra/assistantHome.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
@@ -4142,6 +4144,81 @@ const layerWorkflowAgentThreads = WorkflowAgentThreads.layer.pipe(
     ),
   ),
 );
+
+it.layer(layerSharedApplicationDataPlaneTest)("Pavra assistant", (it) => {
+  it.effect("shares a private thread, preserves edits and recovers a removed or moved home", () =>
+    Effect.gen(function* () {
+      const { request } = yield* PavraAssistant.PavraAssistant;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const projects = yield* ProjectService.ProjectService;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const files = assistantHome(stateDir);
+      const [mac, phone] = yield* Effect.all(
+        [
+          request({ action: "open", initialTitle: "个人助理" }),
+          request({ action: "open", initialTitle: "个人助理" }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      assert.deepEqual(mac, phone);
+      yield* request({ action: "open", initialTitle: "Personal assistant" });
+      const thread = yield* threads.getThreadShell(mac.threadId);
+      assert.equal(thread?.title, "个人助理");
+      assert.equal(thread?.runtimeMode, "approval-required");
+      const edit = { action: "save", id: mac.id, revision: mac.revision } as const;
+      const saved = yield* request({ ...edit, content: "Reply in Chinese." });
+      const stale = yield* request({ ...edit, content: "Older copy" });
+      assert.deepEqual(stale, { ...saved, conflict: true });
+
+      yield* threads.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("archive-assistant"),
+        threadId: mac.threadId,
+      });
+      assert.deepEqual(yield* request({ action: "open" }), saved);
+      assert.equal((yield* threads.getThreadShell(mac.threadId))?.archivedAt, null);
+      yield* threads.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("delete-assistant"),
+        threadId: mac.threadId,
+      });
+      // Simulate a restart after creation was accepted but before the binding was marked launched.
+      const binding = Option.getOrThrow(
+        Option.fromNullishOr(yield* Effect.promise(files.readBinding)),
+      );
+      yield* Effect.promise(() => files.storeBinding({ ...binding, launched: false }));
+      const renewed = yield* request({ action: "open" });
+      assert.notEqual(renewed.threadId, mac.threadId);
+      assert.deepEqual(renewed, { ...saved, threadId: renewed.threadId });
+
+      const fs = yield* FileSystem.FileSystem;
+      const other = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-moved-" });
+      yield* projects.update({
+        commandId: CommandId.make("move-assistant-project"),
+        projectId: mac.projectId,
+        workspaceRoot: other,
+      });
+      const moved = yield* request({ action: "open" });
+      assert.notEqual(moved.projectId, mac.projectId);
+      assert.notEqual(moved.threadId, renewed.threadId);
+      assert.deepEqual(moved, { ...saved, threadId: moved.threadId, projectId: moved.projectId });
+      const root = yield* projects.getById(moved.projectId);
+      assert.equal(Option.getOrThrow(root).workspaceRoot, files.directory(binding));
+    }).pipe(
+      Effect.provide(
+        PavraAssistant.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              layerWorkflowAgentThreadsDependencies,
+              layerServerConfig,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+});
 
 it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => {
   it.effect("collects a step's reply without reading the rest of its thread", () =>

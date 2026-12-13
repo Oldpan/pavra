@@ -1086,6 +1086,19 @@ describe("resolveScopedNewThreadProjectRef", () => {
   const api = { environmentId: "env-local", id: "api", memberProjectRefs: [local, remote] };
   const viewedWeb = { environmentId: "env-local", projectId: "web" };
 
+  it("does not use the assistant home as the default for a new development thread", () => {
+    const home = { environmentId: "env-local", projectId: "pavra-home-assistant" };
+    expect(
+      resolveScopedNewThreadProjectRef({
+        shiftKey: false,
+        scopedProjectGroups: [
+          { environmentId: home.environmentId, id: home.projectId, memberProjectRefs: [home] },
+        ],
+        viewed: home,
+      }),
+    ).toBeNull();
+  });
+
   it("starts in the one scoped project even while another project's thread is open", () => {
     expect(
       resolveScopedNewThreadProjectRef({

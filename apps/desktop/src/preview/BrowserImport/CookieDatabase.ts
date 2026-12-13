@@ -3,6 +3,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 export interface ImportedCookie {
@@ -46,7 +47,7 @@ export const bareHost = (host: string): string => (host.startsWith(".") ? host.s
 /** Copy before reading to avoid live WAL writes and never open the source browser database for writing. */
 export const snapshotCookieDatabase = Effect.fn("CookieDatabase.snapshotCookieDatabase")(function* (
   cookiePath: string,
-  tempPrefix = "t3code-cookie-import-",
+  tempPrefix = `${PAVRA.slug}-cookie-import-`,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;

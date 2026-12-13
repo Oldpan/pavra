@@ -66,8 +66,8 @@ class T3WidgetExpiryReceiver : BroadcastReceiver() {
 
   companion object {
     private const val EXPIRY_PREFS = "t3-widget-expiry"
-    private const val ACTION_PREFIX = "com.t3tools.nitrotrial.WIDGET_EXPIRE."
-    private const val EXTRA_KIND = "com.t3tools.nitrotrial.WIDGET_KIND"
-    private const val EXTRA_DEADLINES = "com.t3tools.nitrotrial.WIDGET_DEADLINES"
+    private const val ACTION_PREFIX = "com.oldpan.pavranext.nitro.WIDGET_EXPIRE."
+    private const val EXTRA_KIND = "com.oldpan.pavranext.nitro.WIDGET_KIND"
+    private const val EXTRA_DEADLINES = "com.oldpan.pavranext.nitro.WIDGET_DEADLINES"
   }
 }

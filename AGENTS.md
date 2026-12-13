@@ -1,3 +1,9 @@
+# Pavra checkout
+
+Read [Pavra operations](docs/operations/pavra.md) first. Keep every launch, test and build independent of installed T3 Code and earlier Pavra or Paseo versions. Use a fresh Pavra profile and the checkout's own client and server. Never copy existing databases or credentials, run upstream seed or install scripts, attach to another server, or manage another app's processes. The upstream instructions below apply only when they respect this boundary.
+
+---
+
 # T3 Code
 
 T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity, Kiro, Pi, Muse Code, fx) and serves web, desktop, and mobile clients.

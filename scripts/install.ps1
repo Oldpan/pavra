@@ -1,3 +1,5 @@
+throw "This installer targets upstream. Build Pavra from this checkout."
+
 # Installs the T3 Code CLI from a GitHub Release archive on Windows. Needs
 # only PowerShell 5.1+; no Node, npm, or compiler.
 #

@@ -38,7 +38,7 @@ private final class CacheFilePreview: NSObject, QLPreviewControllerDataSource,
     guard
       let root = try? FileManager.default
         .url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-        .appendingPathComponent("t3code", isDirectory: true),
+        .appendingPathComponent("pavra-next", isDirectory: true),
       let presenter = topViewController()
     else { return }
     let items = paths.enumerated().map { offset, path in

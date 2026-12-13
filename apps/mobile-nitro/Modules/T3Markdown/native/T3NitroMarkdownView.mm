@@ -47,7 +47,7 @@ static os_log_t T3MarkdownPerformanceLog()
   static os_log_t log;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    log = os_log_create("com.t3tools.nitrotrial", "markdown");
+    log = os_log_create("com.oldpan.pavranext.nitro", "markdown");
   });
   return log;
 }

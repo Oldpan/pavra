@@ -1,4 +1,5 @@
 import type { DesktopUpdateState } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -21,6 +22,7 @@ import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopState from "./DesktopState.ts";
 
 const RELEASES_URL = "https://github.com/pingdotgg/t3code/releases";
+const PAVRA_UPDATES_ENABLED: boolean = PAVRA.updates;
 const LAST_STARTED_VERSION_FILE = "desktop-last-started-version";
 // Buttons are plain links to this host; will-navigate cancels them and runs the action.
 const ACTION_ORIGIN = "https://startup-recovery.invalid";
@@ -35,6 +37,7 @@ export type StartupRecoveryOffer =
   | { readonly _tag: "Downloading"; readonly version: string; readonly percent: number | null }
   | { readonly _tag: "Reinstall"; readonly version: string }
   | { readonly _tag: "Releases" }
+  | { readonly _tag: "Disabled" }
   | { readonly _tag: "ManagedPolicy" };
 
 const STARTUP_RECOVERY_ACTIONS = ["update", "reinstall", "releases", "copy", "quit"] as const;
@@ -45,7 +48,11 @@ export function resolveStartupRecoveryOffer(
   update: DesktopUpdateState,
   lastStartedVersion: string | null,
   managedPolicy = false,
+  updatesEnabled: boolean = PAVRA.updates,
 ): StartupRecoveryOffer {
+  if (!updatesEnabled) {
+    return managedPolicy ? { _tag: "ManagedPolicy" } : { _tag: "Disabled" };
+  }
   if (update.status === "downloading" && update.availableVersion !== null) {
     return {
       _tag: "Downloading",
@@ -94,10 +101,10 @@ function describeOffer(offer: StartupRecoveryOffer): { text: string; action: str
         text:
           offer.percent === null
             ? m(
-                msg`Downloading ${{ version: offer.version }}. T3 Code restarts when the download is done.`,
+                msg`Downloading ${{ version: offer.version }}. Pavra restarts when the download is done.`,
               )
             : m(
-                msg`Downloading ${{ version: offer.version }} (${{ percent: String(Math.floor(offer.percent / 10) * 10) }}%). T3 Code restarts when the download is done.`,
+                msg`Downloading ${{ version: offer.version }} (${{ percent: String(Math.floor(offer.percent / 10) * 10) }}%). Pavra restarts when the download is done.`,
               ),
         action: "",
       };
@@ -113,11 +120,20 @@ function describeOffer(offer: StartupRecoveryOffer): { text: string; action: str
         text: m(msg("Get a different version from the releases page.")),
         action: actionLink("releases", m(msg("Open releases")), true),
       };
+    case "Disabled":
+      return {
+        text: m(
+          msg(
+            "Automatic updates are disabled in this Pavra build. Copy the details below or inspect the log directory to diagnose the startup error.",
+          ),
+        ),
+        action: "",
+      };
     case "ManagedPolicy":
       return {
         text: m(
           msg(
-            "Your organization's managed policy stopped T3 Code from starting. Send the details below to your IT administrator.",
+            "Your organization's managed policy stopped Pavra from starting. Send the details below to your IT administrator.",
           ),
         ),
         action: "",
@@ -133,7 +149,7 @@ function buildStartupRecoveryHtml(input: {
 }): string {
   const offer = describeOffer(input.offer);
   const output = input.failure.output.trim();
-  const title = escapeHtml(m(msg("T3 Code could not start")));
+  const title = escapeHtml(m(msg("Pavra could not start")));
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${title}</title><style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#111;--muted:#666;--line:#ddd;--code:#f4f4f4}
 @media (prefers-color-scheme:dark){:root{--bg:#000;--fg:#fff;--muted:#999;--line:#333;--code:#111}}
@@ -150,7 +166,7 @@ pre{flex:1;min-height:60px;margin:0;overflow:auto;background:var(--code);border:
 <p>${escapeHtml(offer.text)}</p>
 <div class="actions">${offer.action}${actionLink("copy", m(msg("Copy details")))}${actionLink("quit", m(msg({ context: "button, quits the app" })`Quit`))}</div>
 <pre>${escapeHtml(output.length > 0 ? output : m(msg("The server wrote no output.")))}</pre>
-<p class="muted">${escapeHtml(m(msg`Version ${{ version: input.appVersion }}. T3 Code tries again in the background. Logs: ${{ logDir: input.logDir }}`))}</p>
+<p class="muted">${escapeHtml(m(msg`Version ${{ version: input.appVersion }}. Pavra tries again in the background. Logs: ${{ logDir: input.logDir }}`))}</p>
 </body></html>`;
 }
 
@@ -227,7 +243,7 @@ export const listen: Effect.Effect<
     const current = yield* offer;
     switch (action) {
       case "update": {
-        if (current._tag !== "Update") return;
+        if (!PAVRA_UPDATES_ENABLED || current._tag !== "Update") return;
         let { downloadedVersion } = yield* updates.getState;
         if (downloadedVersion === null) {
           // The download re-checks first, so it can fetch a newer build than the one offered.
@@ -240,18 +256,20 @@ export const listen: Effect.Effect<
         return;
       }
       case "reinstall":
-        if (current._tag === "Reinstall") {
+        if (PAVRA_UPDATES_ENABLED && current._tag === "Reinstall") {
           yield* electronShell.openExternal(`${RELEASES_URL}/tag/v${current.version}`);
         }
         return;
       case "releases":
-        yield* electronShell.openExternal(RELEASES_URL);
+        if (PAVRA_UPDATES_ENABLED) {
+          yield* electronShell.openExternal(RELEASES_URL);
+        }
         return;
       case "copy": {
         const failure = yield* Ref.get(failureRef);
         if (Option.isNone(failure)) return;
         yield* electronShell.copyText(
-          `T3 Code ${environment.appVersion} (${environment.platform} ${environment.processArch}) could not start.\n${failure.value.reason}\n\n${failure.value.output}`,
+          `${PAVRA.name} ${environment.appVersion} (${environment.platform} ${environment.processArch}) could not start.\n${failure.value.reason}\n\n${failure.value.output}`,
         );
         return;
       }
@@ -286,7 +304,7 @@ export const listen: Effect.Effect<
           minWidth: 420,
           minHeight: 320,
           show: false,
-          title: m(msg("T3 Code could not start")),
+          title: m(msg("Pavra could not start")),
           autoHideMenuBar: true,
           backgroundColor: shouldUseDarkColors ? "#000000" : "#ffffff",
           webPreferences: {

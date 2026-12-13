@@ -62,8 +62,8 @@ const layerEnvironmentFor = (
       Layer.mergeAll(
         NodeServices.layer,
         DesktopConfig.layerTest({
-          T3CODE_HOME: baseDir,
-          VITE_DEV_SERVER_URL: isDevelopment ? "http://127.0.0.1:5733" : undefined,
+          PAVRA_HOME: baseDir,
+          PAVRA_RENDERER_URL: isDevelopment ? "http://127.0.0.1:24874" : undefined,
           ...env,
         }),
       ),

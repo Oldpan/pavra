@@ -1,3 +1,4 @@
+import { checkPavraDirectory, checkPavraProfile } from "@t3tools/shared/pavraProfile";
 import { createClerkBridge } from "@clerk/electron";
 import * as NodeURL from "node:url";
 import { storage } from "@clerk/electron/storage";
@@ -10,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { msg } from "gt-i18n";
 
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { codexAuthDeliveryUrl, readCodexAuthHandoff } from "@t3tools/shared/codexAuthHandoff";
 import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
@@ -117,7 +119,7 @@ function createDesktopClerkBridge(tokenDirectory: string, isDevelopment: boolean
 }
 
 // Matches devSupervisedLaunchFlag in apps/desktop/scripts/dev-electron.mjs.
-const DEV_SUPERVISED_LAUNCH_FLAG = "--t3code-dev-supervised";
+const DEV_SUPERVISED_LAUNCH_FLAG = `--${PAVRA.slug}-dev-supervised`;
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -128,7 +130,12 @@ export const make = Effect.gen(function* () {
 
   // Must not yield: the bridge registers a scheme Electron rejects once ready.
   const userDataPath = yield* DesktopUserData.resolveUserDataPath(environment);
+  const sessionDataPath = yield* DesktopUserData.resolveSessionDataPath(userDataPath);
+  checkPavraProfile(environment.baseDir, true);
+  checkPavraDirectory(userDataPath);
+  checkPavraDirectory(sessionDataPath);
   yield* electronApp.setPath("userData", userDataPath);
+  yield* electronApp.setPath("sessionData", sessionDataPath);
 
   const env = yield* HostProcess.Environment;
   const execPath =

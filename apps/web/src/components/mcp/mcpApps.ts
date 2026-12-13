@@ -7,7 +7,8 @@ import instinctLogo from "./logos/instinct.png";
 import museLogo from "./logos/muse.png";
 import openClawLogo from "./logos/openclaw.png";
 import pokeLogo from "./logos/poke.png";
-import { msg } from "gt-react";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
+import { msg, type Msg } from "gt-react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
 
@@ -37,7 +38,7 @@ export interface McpApp {
   readonly logo: string;
   readonly handoff: McpAppHandoff;
   /** "Set up another way", next to the URL. `msg()` strings. */
-  readonly steps: readonly string[];
+  readonly steps: readonly (string | Msg)[];
   /** One line under the primary action. A `msg()` string. */
   readonly note?: string;
   readonly docs?: string;
@@ -54,7 +55,8 @@ export const MCP_APPS: readonly McpApp[] = [
     logo: pokeLogo,
     handoff: {
       kind: "open",
-      link: (url) => `https://poke.com/integrations/new?name=T3%20Code&url=${encoded(url)}`,
+      link: (url) =>
+        `https://poke.com/integrations/new?name=${encoded(PAVRA.name)}&url=${encoded(url)}`,
     },
     steps: [msg("Open poke.com/integrations/new."), msg("Paste the URL and add the integration.")],
     docs: "https://poke.com/docs/mcp-servers",
@@ -66,7 +68,7 @@ export const MCP_APPS: readonly McpApp[] = [
     handoff: {
       kind: "open",
       link: (url) =>
-        `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=T3%20Code&connectorUrl=${encoded(url)}`,
+        `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=${encoded(PAVRA.name)}&connectorUrl=${encoded(url)}`,
     },
     steps: [
       msg("In Claude, open Customize, then Connectors."),
@@ -147,8 +149,8 @@ export const MCP_APPS: readonly McpApp[] = [
       commands: (url) => [
         // Its MCP commands refuse to write while the Gateway runs.
         "openclaw gateway stop",
-        `openclaw mcp add t3code --url ${url} --transport streamable-http --auth oauth`,
-        "openclaw mcp login t3code",
+        `openclaw mcp add ${PAVRA.slug} --url ${url} --transport streamable-http --auth oauth`,
+        `openclaw mcp login ${PAVRA.slug}`,
         "openclaw gateway start",
       ],
     },
@@ -168,12 +170,12 @@ export const MCP_APPS: readonly McpApp[] = [
       commands: (url) => [
         // `add` signs in on its first connection (30 s by default, too short to get a code);
         // `login` would clear that sign-in and need a second code.
-        `hermes mcp add t3code --url ${url} --auth oauth --connect-timeout 315`,
+        `hermes mcp add ${PAVRA.slug} --url ${url} --auth oauth --connect-timeout 315`,
       ],
     },
     steps: [
-      msg("Add t3code under mcp_servers in ~/.hermes/config.yaml, with the URL and auth: oauth."),
-      msg("Run hermes mcp login t3code."),
+      msg`Add ${{ slug: PAVRA.slug }} under mcp_servers in ~/.hermes/config.yaml, with the URL and auth: oauth.`,
+      msg`Run hermes mcp login ${{ slug: PAVRA.slug }}.`,
     ],
     note: msg("On a remote host, paste the final URL back when asked."),
     docs: "https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp",

@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -8,10 +9,10 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as MobileSecureStorage from "./mobile-secure-storage";
 
-const AGENT_AWARENESS_DEVICE_ID_KEY = "t3code.agent-awareness.device-id";
-const ANALYTICS_DEVICE_ID_KEY = "t3code.analytics.device-id";
-const AGENT_AWARENESS_REGISTRATION_KEY = "t3code.agent-awareness.registration";
-const RECENT_THREAD_SHORTCUTS_KEY = "t3code.recent-thread-shortcuts";
+const AGENT_AWARENESS_DEVICE_ID_KEY = `${PAVRA.slug}.agent-awareness.device-id`;
+const ANALYTICS_DEVICE_ID_KEY = `${PAVRA.slug}.analytics.device-id`;
+const AGENT_AWARENESS_REGISTRATION_KEY = `${PAVRA.slug}.agent-awareness.registration`;
+const RECENT_THREAD_SHORTCUTS_KEY = `${PAVRA.slug}.recent-thread-shortcuts`;
 const encodeJson = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 export class MobileStorageDecodeError extends Schema.TaggedError<MobileStorageDecodeError>()(

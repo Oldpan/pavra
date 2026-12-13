@@ -1,4 +1,6 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
+import { AssistantEntry } from "../pavra/AssistantEntry";
 import { useGT, useMessages } from "gt-react-native";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
@@ -751,7 +753,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   };
   const header = (
     <WorkspaceListHeader
-      accessibilityLabel={gt`${{ appName: "T3 Code" }}, Threads`}
+      accessibilityLabel={gt`${{ appName: PAVRA.name }}, Threads`}
       onOpenEnvironments={props.onOpenEnvironmentSettings}
       onOpenSettings={props.onOpenSettings}
       search={{
@@ -896,6 +898,12 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           overflow: "hidden",
         }}
       >
+        {!selectionMode && !props.searchQuery.trim() ? (
+          <AssistantEntry
+            environmentId={options.selectedEnvironmentId}
+            onOpenThread={props.onOpenThread}
+          />
+        ) : null}
         {listItems.length === 0 ? (
           <View className="flex-1 items-center justify-center">{listEmpty}</View>
         ) : (

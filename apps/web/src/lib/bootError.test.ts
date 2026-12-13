@@ -14,12 +14,20 @@ const notOnPath = (launcherPath: string | null): DesktopCliCommandState => ({
 });
 
 describe("resolveTriageCommand", () => {
-  it("prefers t3 on PATH, then the desktop launcher", async () => {
-    const onPath = { ...notOnPath("/home/me/.t3/bin/t3"), onPath: true };
-    await expect(resolveTriageCommand(desktopWith(async () => onPath))).resolves.toBe("t3 triage");
+  it("never falls back to downloading an upstream CLI", async () => {
+    await expect(resolveTriageCommand(undefined)).resolves.toBe("pavra-next triage");
+  });
+
+  it("prefers pavra-next on PATH, then the desktop launcher", async () => {
+    const onPath = { ...notOnPath("/home/me/.pavra-next/bin/pavra-next"), onPath: true };
+    await expect(resolveTriageCommand(desktopWith(async () => onPath))).resolves.toBe(
+      "pavra-next triage",
+    );
     await expect(
-      resolveTriageCommand(desktopWith(async () => notOnPath("/home/me/.t3/bin/t3"))),
-    ).resolves.toBe("/home/me/.t3/bin/t3 triage");
+      resolveTriageCommand(
+        desktopWith(async () => notOnPath("/home/me/.pavra-next/bin/pavra-next")),
+      ),
+    ).resolves.toBe("/home/me/.pavra-next/bin/pavra-next triage");
   });
 });
 

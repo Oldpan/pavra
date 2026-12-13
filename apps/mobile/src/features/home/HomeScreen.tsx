@@ -1,4 +1,5 @@
 import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
+import { AssistantEntry } from "../pavra/AssistantEntry";
 import { useGT, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
@@ -904,10 +905,18 @@ export function HomeScreen(props: HomeScreenProps) {
     />
   );
 
+  const assistant =
+    Platform.OS === "android" && !selectionMode && !hasSearchQuery ? (
+      <AssistantEntry
+        environmentId={props.selectedEnvironmentId}
+        onOpenThread={props.onOpenThread}
+      />
+    ) : null;
   if (!hasAnyThreads) {
     return (
       <View className={containerClassName}>
         <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
+          {assistant}
           <View
             className={cn(
               "flex-1 items-center justify-center px-8",
@@ -1031,6 +1040,7 @@ export function HomeScreen(props: HomeScreenProps) {
     return (
       <View className={containerClassName}>
         <ScreenContent surface="screen">
+          {assistant}
           <View
             className="flex-1 items-center justify-center px-4"
             style={{ paddingBottom: insets.bottom }}
@@ -1046,6 +1056,7 @@ export function HomeScreen(props: HomeScreenProps) {
   return (
     <View className={containerClassName}>
       <ScreenContent surface="screen">
+        {assistant}
         <View
           ref={bindContainer}
           className={cn("flex-1", Platform.OS !== "android" && contentBackground)}

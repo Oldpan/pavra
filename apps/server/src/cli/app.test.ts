@@ -11,6 +11,7 @@ import type { DesktopAppActivationRequest } from "@t3tools/contracts";
 import { resolveDesktopAppControlAddress } from "@t3tools/shared/desktopAppControl";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -176,7 +177,7 @@ describe("t3 app", () => {
                 Effect.sync(() => setProcessEnv("TMPDIR", root)),
                 (restore) => Effect.sync(restore),
               );
-              const baseDir = NodePath.join(root, ".t3");
+              const baseDir = NodePath.join(root, PAVRA.home);
               const userId = yield* HostProcess.UserId;
               assert(userId !== undefined);
               const expectedUserId =
@@ -209,24 +210,34 @@ describe("t3 app", () => {
       }),
   );
 
-  it.effect("uses T3CODE_HOME or --base-dir and sends the default or explicit path", () =>
-    withTempDirectory("t3-app-command-test-", (root) =>
-      Effect.gen(function* () {
-        const baseDir = NodePath.join(root, "t3-home");
-        const explicitPath = NodePath.join(root, "project");
-        const platform = yield* HostProcess.Platform;
-        const workingDirectory = yield* HostProcess.WorkingDirectory;
-        const desktop = yield* fakeDesktop({ baseDir });
+  it.effect(
+    "uses PAVRA_HOME or --base-dir, ignores T3CODE_HOME, and sends the default or explicit path",
+    () =>
+      withTempDirectory("pavra-app-command-test-", (root) =>
+        Effect.gen(function* () {
+          const baseDir = NodePath.join(root, "pavra-home");
+          const defaultBaseDir = NodePath.join(root, PAVRA.home);
+          const explicitPath = NodePath.join(root, "project");
+          const platform = yield* HostProcess.Platform;
+          const workingDirectory = yield* HostProcess.WorkingDirectory;
+          const desktop = yield* fakeDesktop({ baseDir });
+          const defaultDesktop = yield* fakeDesktop({ baseDir: defaultBaseDir });
 
-        yield* runCli(["app"], { T3CODE_HOME: baseDir });
-        yield* runCli(["app", explicitPath, "--base-dir", baseDir]);
+          yield* runCli(["app"], { PAVRA_HOME: baseDir });
+          yield* runCli(["app", explicitPath, "--base-dir", baseDir]);
+          yield* runCli(["app"], { T3CODE_HOME: baseDir }).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, root),
+          );
 
-        expect(desktop.received.map((request) => request.workspaceRoot)).toEqual([
-          workingDirectory,
-          explicitPath,
-        ]);
-        expect(desktop.received.every((request) => request.platform === platform)).toBe(true);
-      }).pipe(Effect.scoped),
-    ),
+          expect(desktop.received.map((request) => request.workspaceRoot)).toEqual([
+            workingDirectory,
+            explicitPath,
+          ]);
+          expect(defaultDesktop.received.map((request) => request.workspaceRoot)).toEqual([
+            workingDirectory,
+          ]);
+          expect(desktop.received.every((request) => request.platform === platform)).toBe(true);
+        }).pipe(Effect.scoped),
+      ),
   );
 });

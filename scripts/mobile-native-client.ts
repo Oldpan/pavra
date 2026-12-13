@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -152,7 +153,7 @@ const clientApps = {
     name: "expo",
     directory: "apps/mobile",
     packageName: "@t3tools/mobile",
-    bundleId: { ios: "com.t3tools.t3code.dev", android: "com.t3tools.t3code.dev" },
+    bundleId: { ios: `${PAVRA.mobileId}.dev`, android: `${PAVRA.mobileId}.dev` },
     artifactNames: { ios: "T3CodeDev.app", android: "app-debug.apk" },
     variant: "development",
     install: "vp run mobile:install",
@@ -162,7 +163,7 @@ const clientApps = {
     name: "nitro",
     directory: "apps/mobile-nitro",
     packageName: "@t3tools/mobile-nitro",
-    bundleId: { ios: "com.t3tools.nitrotrial.dev", android: "com.t3tools.nitrotrial" },
+    bundleId: { ios: `${PAVRA.mobileId}.nitro.dev`, android: `${PAVRA.mobileId}.nitro` },
     artifactNames: { ios: "ReactNitro.app", android: "app-debug.apk" },
     variant: "nitro-development",
     install: "vp run mobile:install --app nitro",
@@ -963,7 +964,7 @@ export const nativeBuildMode = Effect.fn("nativeClient.buildMode")(function* (ho
     };
   const requested = (yield* HostProcess.Environment).T3_NATIVE_CLIENT_BUILD;
   if (requested === "local" || requested === "remote")
-    return { mode: requested, reason: `T3_NATIVE_CLIENT_BUILD=${requested}` };
+    return { mode: requested, reason: `T3_NATIVE_CLIENT_BUILD=${requested}` } as const;
   return { mode: "default" as const, reason: "" };
 });
 
@@ -1152,7 +1153,7 @@ export const resolveArtifact = Effect.fn("nativeClient.resolveArtifact")(functio
   const path = yield* Path.Path;
   const app = yield* ClientApp;
   const key = clientKey(app, platform, abi, fingerprint);
-  const directory = path.join(home, ".cache/t3code/native-clients/artifacts", key);
+  const directory = path.join(home, ".cache", PAVRA.slug, "native-clients/artifacts", key);
   const artifact = { directory, file: path.join(directory, app.artifactNames[platform]) };
   if (yield* fs.exists(artifact.file)) {
     yield* Console.error(`Using cached client ${key}.`);
@@ -1397,7 +1398,7 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
         ...(app.name === "nitro"
           ? ["--relaunch", ...server.flatMap((argument) => ["--launch-args", argument])]
           : [
-              `t3code-dev://expo-development-client/?url=${url}&disableOnboarding=1&disableFab=1&disableAutoLaunch=1`,
+              `${PAVRA.scheme}-dev://expo-development-client/?url=${url}&disableOnboarding=1&disableFab=1&disableAutoLaunch=1`,
             ]),
         ...target,
       ],
@@ -1539,7 +1540,7 @@ const main = Command.make(
       return yield* new NativeClientError({
         message: "HOME or USERPROFILE must be set to store native client records.",
       });
-    const cache = path.join(home, ".cache/t3code/native-clients");
+    const cache = path.join(home, ".cache", PAVRA.slug, "native-clients");
     const app = yield* ClientApp;
     const records = app.name === "expo" ? platform : `${app.name}-${platform}`;
     const recordPath = path.join(cache, records, `${yield* digest(device)}.json`);
@@ -1624,7 +1625,15 @@ const main = Command.make(
 ).pipe(Command.provideSync(ClientApp, ({ app }) => clientApps[app]));
 
 if (import.meta.main) {
-  Command.run(main, { version: "0.0.0" }).pipe(
+  const run = PAVRA.updates
+    ? Command.run(main, { version: "0.0.0" })
+    : Effect.fail(
+        new NativeClientError({
+          message:
+            "Upstream native clients are disabled. Build Pavra locally with the Android instructions in docs/operations/pavra.md.",
+        }),
+      );
+  run.pipe(
     // Expected failures carry their next step; a stack trace only buries it.
     Effect.catchTags({
       NativeClientError: (error) =>

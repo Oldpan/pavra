@@ -1,3 +1,4 @@
+import { PAVRA, isForeignProfile } from "@t3tools/shared/pavraIdentity";
 import * as Option from "effect/Option";
 
 export type JoinPath = (first: string, ...segments: string[]) => string;
@@ -15,9 +16,16 @@ export function resolveDesktopBaseDir(input: {
   readonly joinPath: JoinPath;
   readonly t3Home: Option.Option<string>;
 }): string {
-  return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () =>
-    input.joinPath(input.homeDirectory, ".t3"),
-  );
+  const configured = normalizeConfiguredBaseDir(input.t3Home);
+  if (Option.isSome(configured)) {
+    if (isForeignProfile(configured.value)) {
+      throw new Error(
+        `Refusing to use foreign profile directory "${configured.value}" for ${PAVRA.name}.`,
+      );
+    }
+    return configured.value;
+  }
+  return input.joinPath(input.homeDirectory, PAVRA.home);
 }
 
 export function resolveDesktopStateDir(input: {

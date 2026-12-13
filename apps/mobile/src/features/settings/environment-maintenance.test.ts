@@ -1,7 +1,11 @@
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { canMaintainEnvironment, findEnvironmentUpdate } from "./environment-maintenance";
+import {
+  canMaintainEnvironment,
+  findEnvironmentUpdate,
+  supportsEnvironmentUpdate,
+} from "./environment-maintenance";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -62,6 +66,15 @@ describe("environment release checks", () => {
         .join("")}</feed>`,
     );
 
+  it("disables official upstream release checks and server self-updates by default", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(supportsEnvironmentUpdate({ serverSelfUpdate: "boot-service" })).toBe(false);
+    expect(await findEnvironmentUpdate("1.0.0", signal)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("keeps nightly and preview hosts on their channel without using the anonymous API quota", async () => {
     vi.stubGlobal(
       "fetch",
@@ -77,13 +90,14 @@ describe("environment release checks", () => {
           : new Response(null, { status: 403 }),
       ),
     );
-    expect(await findEnvironmentUpdate("1.0.0-nightly.20260923.1", signal)).toBe(
+    const enabled = { updatesEnabled: true } as const;
+    expect(await findEnvironmentUpdate("1.0.0-nightly.20260923.1", signal, enabled)).toBe(
       "1.0.0-nightly.20260924.2",
     );
-    expect(await findEnvironmentUpdate("1.0.0-nightly.20260924.2", signal)).toBeNull();
-    expect(await findEnvironmentUpdate("1.0.0-preview.20260923.1", signal)).toBe(
+    expect(await findEnvironmentUpdate("1.0.0-nightly.20260924.2", signal, enabled)).toBeNull();
+    expect(await findEnvironmentUpdate("1.0.0-preview.20260923.1", signal, enabled)).toBe(
       "1.0.0-preview.20260924.3",
     );
-    expect(await findEnvironmentUpdate("1.0.0-preview.20260925.1", signal)).toBeNull();
+    expect(await findEnvironmentUpdate("1.0.0-preview.20260925.1", signal, enabled)).toBeNull();
   });
 });

@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Updates from "expo-updates";
 // Metro namespace imports evaluate unrelated React Native getters, including unavailable native modules.
 import { AppState } from "react-native";
@@ -63,6 +64,7 @@ interface AppUpdateCheckOptions {
   readonly environment?: AppUpdateEnvironment;
   readonly onFailure?: (message: string) => void;
   readonly onStateChange?: (state: AppUpdateCheckState) => void;
+  readonly updatesEnabled?: boolean;
 }
 
 interface AppUpdateCheckProgress {
@@ -91,8 +93,11 @@ const UPDATE_CHECK_UNAVAILABLE_ERROR_CODES = new Set([
 let appUpdateCheckInFlight: AppUpdateCheckInFlight | undefined;
 
 /** Expo's development launcher reports updates as enabled even though its OTA APIs reject. */
-export function isAppUpdateCheckAvailable(client: Pick<AppUpdateClient, "isEnabled"> = Updates) {
-  return client.isEnabled && !(typeof __DEV__ !== "undefined" && __DEV__);
+export function isAppUpdateCheckAvailable(
+  client: Pick<AppUpdateClient, "isEnabled"> = Updates,
+  updatesEnabled: boolean = PAVRA.updates,
+) {
+  return updatesEnabled && client.isEnabled && !(typeof __DEV__ !== "undefined" && __DEV__);
 }
 
 export function registerHiddenUpdateTap(count: number): {
@@ -114,7 +119,7 @@ export function registerHiddenUpdateTap(count: number): {
 
 export async function runAppUpdateCheck(options: AppUpdateCheckOptions = {}): Promise<void> {
   const client = options.client ?? Updates;
-  if (!isAppUpdateCheckAvailable(client)) return;
+  if (!isAppUpdateCheckAvailable(client, options.updatesEnabled)) return;
 
   if (appUpdateCheckInFlight) {
     await observeAppUpdateCheck(appUpdateCheckInFlight, options);
@@ -499,9 +504,10 @@ function shouldRecheckAppUpdateOnForeground(
 export function installAppUpdateChecks(
   client: AppUpdateClient = Updates,
   deferral: AppUpdateDeferral = appUpdateDeferral,
+  updatesEnabled: boolean = PAVRA.updates,
 ): () => void {
-  if (!isAppUpdateCheckAvailable(client)) return () => undefined;
-  void runAppUpdateCheck({ client, deferral });
+  if (!isAppUpdateCheckAvailable(client, updatesEnabled)) return () => undefined;
+  void runAppUpdateCheck({ client, deferral, updatesEnabled });
   let backgroundedAtMs: number | null = null;
   const subscription = AppState.addEventListener("change", (state) => {
     if (state === "background") {
@@ -515,7 +521,7 @@ export function installAppUpdateChecks(
       deferral.pendingInstall,
     );
     backgroundedAtMs = null;
-    if (shouldCheck) void runAppUpdateCheck({ client, deferral });
+    if (shouldCheck) void runAppUpdateCheck({ client, deferral, updatesEnabled });
   });
   return () => subscription.remove();
 }

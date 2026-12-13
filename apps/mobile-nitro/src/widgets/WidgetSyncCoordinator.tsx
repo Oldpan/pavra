@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { useEffect, useRef } from "react";
@@ -37,11 +38,22 @@ const WIDGET_PUBLISH_DEBOUNCE_MS = 300;
 
 const snapshotAtoms = new Map<string, ReturnType<typeof makeSnapshotAtom>>();
 
+function usageWidgetUrl(): string {
+  try {
+    const scheme = t3Platform().getAppBuild().bundleId.endsWith(".dev")
+      ? `${PAVRA.scheme}-nitro-dev`
+      : `${PAVRA.scheme}-nitro`;
+    return `${scheme}://settings/usage?tab=limits`;
+  } catch {
+    return `${PAVRA.scheme}-nitro://settings/usage?tab=limits`;
+  }
+}
+
 function makeSnapshotAtom(resolve: MessageResolver) {
   return Atom.make((get) =>
     buildSubscriptionUsageSnapshot(
       get(environmentPresentations.presentationsWithProvidersAtom),
-      "t3nitro://settings/usage?tab=limits",
+      usageWidgetUrl(),
       Platform.OS === "android" ? Infinity : 6,
       resolve,
     ),

@@ -4,6 +4,7 @@ import {
   cliReleaseChannelOf,
   cliReleaseIndexPageUrl,
 } from "@t3tools/shared/cliRelease";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Schema from "effect/Schema";
@@ -33,7 +34,11 @@ const get = (url: string, accept: string) =>
  */
 const findEnvironmentUpdate = Effect.fn("NitroSettings.findEnvironmentUpdate")(function* (
   currentVersion: string,
+  updatesEnabled: boolean = PAVRA.updates,
 ) {
+  if (!updatesEnabled) {
+    return null;
+  }
   const stable = cliReleaseChannelOf(currentVersion) === "stable";
   const first = stable
     ? [

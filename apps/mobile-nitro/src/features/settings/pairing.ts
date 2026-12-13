@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import { msg } from "gt-i18n";
 
@@ -6,6 +7,13 @@ import { m } from "../../i18n/messages.ts";
 // apps/mobile's features/connection/pairing.ts.
 
 const MOBILE_PAIRING_URL_PARAM = "pairingUrl";
+const MOBILE_PAIRING_PROTOCOLS = new Set([
+  `${PAVRA.scheme}:`,
+  `${PAVRA.scheme}-dev:`,
+  `${PAVRA.scheme}-preview:`,
+  `${PAVRA.scheme}-nitro:`,
+  `${PAVRA.scheme}-nitro-dev:`,
+]);
 
 function isIpLiteral(host: string): boolean {
   try {
@@ -56,13 +64,13 @@ export function parsePairingUrl(url: string): { host: string; code: string } {
   }
 }
 
-/** The pairing link in a scanned QR code: a `t3code:` deep link's `pairingUrl`, or the text. */
+/** The pairing link in a scanned QR code: a Pavra deep link's `pairingUrl`, or the text. */
 export function extractPairingUrlFromQrPayload(payload: string): string {
   const trimmed = payload.trim();
   if (!trimmed) throw new Error(m(msg("Scanned QR code did not contain a pairing URL.")));
   try {
     const url = new URL(trimmed);
-    if (url.protocol === "t3code:") {
+    if (MOBILE_PAIRING_PROTOCOLS.has(url.protocol)) {
       const pairingUrl = url.searchParams.get(MOBILE_PAIRING_URL_PARAM)?.trim() ?? "";
       if (pairingUrl.length > 0) return pairingUrl;
     }

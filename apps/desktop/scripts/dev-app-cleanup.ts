@@ -1,3 +1,4 @@
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
@@ -10,7 +11,7 @@ const killWait = Duration.seconds(1);
 const pollInterval = Duration.millis(100);
 
 export const devAppPattern = (desktopDir: string) =>
-  `(^| )--t3code-dev-root=${desktopDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}( |$)`;
+  `(^| )--${PAVRA.slug}-dev-root=${desktopDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}( |$)`;
 
 // Every Electron main process for this checkout, including copies no child handle points at,
 // such as one left running by an earlier supervisor.
@@ -53,7 +54,7 @@ export const terminateDevApps = Effect.fn("DevAppCleanup.terminateDevApps")(func
   const survivors = yield* waitForDevAppsGone(desktopDir, killWait);
   if (survivors.length > 0) {
     yield* Console.error(
-      `[dev-electron] could not stop T3 Code (Dev) pid ${survivors.join(", ")}; the next launch may lose the single-instance lock`,
+      `[dev-electron] could not stop ${PAVRA.name} (Dev) pid ${survivors.join(", ")}; the next launch may lose the single-instance lock`,
     );
   }
 });

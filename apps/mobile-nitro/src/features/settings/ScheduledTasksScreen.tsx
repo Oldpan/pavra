@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import {
   DEFAULT_WEBHOOK_PROMPT,
@@ -610,7 +611,7 @@ function ScheduledTaskEditor(props: {
       void showAlert(
         m(msg("Once is not available here")),
         m(
-          msg`This environment runs an older ${{ product: "T3 Code" }}. Update it to schedule a one-time task, or pick another schedule.`,
+          msg`This environment runs an older ${{ product: PAVRA.name }}. Update it to schedule a one-time task, or pick another schedule.`,
         ),
       );
       return;

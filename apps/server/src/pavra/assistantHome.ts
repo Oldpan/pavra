@@ -8,6 +8,7 @@ import {
   PAVRA_ASSISTANT_PROJECT_PREFIX,
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
+  PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_LINES,
   ProjectId,
@@ -30,7 +31,9 @@ export class AssistantFileError extends Schema.TaggedError<AssistantFileError>()
 ) {}
 export const isAssistantFileError = Schema.is(AssistantFileError);
 
-function missing(cause: unknown): boolean {
+const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
+
+export function isMissingFileError(cause: unknown): boolean {
   return cause instanceof Error && "code" in cause && cause.code === "ENOENT";
 }
 
@@ -47,7 +50,7 @@ function validateMemory(content: string): string {
   return content;
 }
 
-async function directoryAt(path: string, create = false): Promise<void> {
+export async function ensureLocalDirectory(path: string, create = false): Promise<void> {
   if (create) await NodeFSP.mkdir(path, { recursive: true, mode: 0o700 });
   const stat = await NodeFSP.lstat(path);
   if (!stat.isDirectory())
@@ -56,14 +59,25 @@ async function directoryAt(path: string, create = false): Promise<void> {
     });
 }
 
-async function readPrivateFile(path: string): Promise<string> {
+export async function readPrivateFile(
+  path: string,
+  options?: { readonly maxBytes?: number; readonly privateMode?: boolean },
+): Promise<string> {
+  const maxBytes = options?.maxBytes ?? PAVRA_MEMORY_CHARS * 4;
   const file = await NodeFSP.open(
     path,
     NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
   );
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.nlink !== 1 || info.size > PAVRA_MEMORY_CHARS * 4) {
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.size > maxBytes ||
+      (options?.privateMode === true &&
+        process.getuid !== undefined &&
+        (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))
+    ) {
       throw new AssistantFileError({
         message: "The assistant file must be a small, private file within its home.",
       });
@@ -75,14 +89,67 @@ async function readPrivateFile(path: string): Promise<string> {
 }
 
 // Same-directory rename replaces a link rather than writing through its target.
-async function replace(path: string, contents: string): Promise<void> {
+export async function replacePrivateFile(
+  path: string,
+  contents: string,
+  options?: { readonly syncDir?: boolean },
+): Promise<void> {
   const temporary = path + "." + NodeCrypto.randomUUID() + ".tmp";
   try {
     await NodeFSP.writeFile(temporary, contents, { mode: 0o600, flag: "wx", flush: true });
     await NodeFSP.rename(temporary, path);
+    if (options?.syncDir && process.getuid !== undefined) {
+      const dir = await NodeFSP.open(
+        NodePath.dirname(path),
+        NodeFS.constants.O_RDONLY | NodeFS.constants.O_DIRECTORY,
+      );
+      try {
+        await dir.sync();
+      } finally {
+        await dir.close();
+      }
+    }
   } finally {
     await NodeFSP.rm(temporary, { force: true });
   }
+}
+
+export function workspacePaths(stateDir: string, bindingId: string) {
+  if (!isUuid(bindingId)) {
+    throw new AssistantFileError({ message: "Invalid assistant binding identifier." });
+  }
+  const root = NodePath.join(stateDir, "pavra");
+  const directory = NodePath.join(root, "workspaces");
+  const file = NodePath.join(directory, `${bindingId}.json`);
+  return { root, directory, file };
+}
+
+export function sideChatProjectId(binding: Pick<Binding, "id">, threadId: ThreadId) {
+  return ProjectId.make(
+    PAVRA_ASSISTANT_PROJECT_PREFIX +
+      "side-" +
+      binding.id +
+      "-" +
+      threadId.slice(PAVRA_SIDE_CHAT_PREFIX.length),
+  );
+}
+
+export async function sideChatHome(
+  stateDir: string,
+  binding: Pick<Binding, "id">,
+  threadId: ThreadId,
+  create = false,
+) {
+  const id = threadId.slice(PAVRA_SIDE_CHAT_PREFIX.length);
+  if (!threadId.startsWith(PAVRA_SIDE_CHAT_PREFIX) || !isUuid(id) || !isUuid(binding.id)) {
+    throw new AssistantFileError({ message: "Invalid side chat identifier." });
+  }
+  const root = NodePath.join(stateDir, "pavra");
+  const chats = NodePath.join(root, "side-chats");
+  const owner = NodePath.join(chats, binding.id);
+  const directory = NodePath.join(owner, id);
+  for (const path of [root, chats, owner, directory]) await ensureLocalDirectory(path, create);
+  return directory;
 }
 
 function memorySnapshot(content: string) {
@@ -120,28 +187,28 @@ export function assistantHome(stateDir: string, role: AgentRole = "personal") {
 
   async function readBinding(): Promise<Binding | null> {
     try {
-      await directoryAt(root);
+      await ensureLocalDirectory(root);
       return parseBinding(await readPrivateFile(metadata));
     } catch (cause) {
-      if (missing(cause)) return null;
+      if (isMissingFileError(cause)) return null;
       throw cause;
     }
   }
   async function storeBinding(binding: Binding) {
-    await directoryAt(root, true);
-    await replace(metadata, JSON.stringify(binding) + "\n");
+    await ensureLocalDirectory(root, true);
+    await replacePrivateFile(metadata, JSON.stringify(binding) + "\n");
     return binding;
   }
   async function checkDirectories(binding: Binding, create = false) {
-    await directoryAt(root, create);
-    await directoryAt(assistants, create);
-    await directoryAt(directory(binding), create);
+    await ensureLocalDirectory(root, create);
+    await ensureLocalDirectory(assistants, create);
+    await ensureLocalDirectory(directory(binding), create);
   }
   async function initialize() {
     const binding = (await readBinding()) ?? (await storeBinding(newBinding(undefined, role)));
     await checkDirectories(binding, true);
     for (const name of ["notes", "playbooks"]) {
-      await directoryAt(NodePath.join(directory(binding), name), true);
+      await ensureLocalDirectory(NodePath.join(directory(binding), name), true);
     }
     try {
       await NodeFSP.writeFile(memoryPath(binding), "", { flag: "wx", mode: 0o600 });
@@ -157,7 +224,8 @@ export function assistantHome(stateDir: string, role: AgentRole = "personal") {
   async function saveMemory(binding: Binding, revision: string, content: string) {
     const before = await readMemory(binding);
     if (revision !== before.revision) return { ...before, conflict: true };
-    if (content !== before.content) await replace(memoryPath(binding), validateMemory(content));
+    if (content !== before.content)
+      await replacePrivateFile(memoryPath(binding), validateMemory(content));
     return memorySnapshot(content);
   }
   return { readBinding, storeBinding, initialize, directory, readMemory, saveMemory };

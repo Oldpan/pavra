@@ -45,7 +45,11 @@ import {
   MOBILE_DEFAULT_STORED_LAYOUT,
   type SidebarRowLayout,
 } from "@t3tools/client-runtime/thread-row-layout";
-import { type EnvironmentId, type EnvironmentMachineKind } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type EnvironmentMachineKind,
+  isPavraPersonalThread,
+} from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { findSearchTokenRanges, splitSearchText } from "@t3tools/shared/paletteSearch";
 import { msg, type Msg } from "gt-i18n";
@@ -673,6 +677,7 @@ interface ThreadCardProps {
 }
 
 function threadCardProvider(thread: EnvironmentThreadShell, context: CardContext) {
+  if (isPavraPersonalThread(thread.id)) return null;
   const instance = context.providerInstance;
   if (instance === null) return null;
   const iconUrl = context.providers?.find(

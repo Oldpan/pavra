@@ -1,5 +1,7 @@
 import {
   CommandId,
+  isPavraAgentThread,
+  isPavraAssistantProject,
   type OrchestrationV2ThreadShell,
   ProjectId,
   type ThreadId,
@@ -24,7 +26,9 @@ import {
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { ServerConfig } from "../config.ts";
 import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
+import { resolvePavraProtectedRoots, isPathInPavraProtectedRoots } from "../pavra/privatePaths.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 export class ThreadWorkspaceError extends Schema.TaggedError<ThreadWorkspaceError>()(
@@ -81,8 +85,30 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
+  const { stateDir } = yield* ServerConfig;
   const realPath = (folder: string) =>
     fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => folder));
+
+  // Untraced: shares the enclosing moveWorkspace span.
+  const isInsidePavraAssistantProject = Effect.fnUntraced(function* (candidatePath: string) {
+    const shells = yield* projects
+      .listShells({ enrich: false })
+      .pipe(Effect.mapError(fail("Could not check the destination folder.")));
+    const protectedRoots = yield* resolvePavraProtectedRoots({
+      fileSystem,
+      path,
+      stateDir,
+      pavraWorkspaceRoots: shells
+        .filter((shell) => isPavraAssistantProject(shell.id))
+        .map((shell) => shell.workspaceRoot),
+    });
+    return yield* isPathInPavraProtectedRoots({
+      fileSystem,
+      path,
+      protectedRoots,
+      candidatePath,
+    });
+  });
 
   const fail = (reason: string) => (cause: unknown) => new ThreadWorkspaceError({ reason, cause });
 
@@ -96,6 +122,11 @@ const make = Effect.gen(function* () {
         () => new ThreadWorkspaceError({ reason: "Thread not found." }),
       ),
     );
+    if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+      return yield* new ThreadWorkspaceError({
+        reason: "Pavra assistant threads cannot become a project.",
+      });
+    }
     const project = yield* projects
       .getById(thread.projectId)
       .pipe(Effect.mapError(fail("Could not read the thread's project.")));
@@ -122,6 +153,9 @@ const make = Effect.gen(function* () {
     const moveSet = new Map<ThreadId, OrchestrationV2ThreadShell>();
     if (isScratch) moveSet.set(thread.id, thread);
     for (const candidate of [...snapshot.threads, ...snapshot.archivedThreads]) {
+      if (isPavraAgentThread(candidate.id) || isPavraAssistantProject(candidate.projectId)) {
+        continue;
+      }
       if (yield* managedFolders.isScratchProject(candidate.projectId)) {
         moveSet.set(candidate.id, candidate);
       }
@@ -196,6 +230,11 @@ const make = Effect.gen(function* () {
       if (thread === null || thread.deletedAt !== null || thread.archivedAt !== null) {
         return yield* new ThreadWorkspaceError({ reason: "Thread is unavailable." });
       }
+      if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+        return yield* new ThreadWorkspaceError({
+          reason: "Pavra assistant threads cannot change workspace.",
+        });
+      }
       if (
         thread.lineage.relationshipToParent === "subagent" ||
         thread.handoff?.state === "pending" ||
@@ -230,6 +269,11 @@ const make = Effect.gen(function* () {
           : target.type === "project"
             ? target.projectId
             : thread.projectId;
+      if (isPavraAssistantProject(projectId)) {
+        return yield* new ThreadWorkspaceError({
+          reason: "Threads cannot be moved into a Pavra assistant project.",
+        });
+      }
       const project = Option.getOrUndefined(
         yield* projects
           .getById(projectId)
@@ -251,6 +295,11 @@ const make = Effect.gen(function* () {
       if (directoryTarget !== null && !path.isAbsolute(directoryTarget.path)) {
         return yield* new ThreadWorkspaceError({
           reason: "Enter an absolute path on the thread's machine.",
+        });
+      }
+      if (yield* isInsidePavraAssistantProject(directoryTarget?.path ?? project.workspaceRoot)) {
+        return yield* new ThreadWorkspaceError({
+          reason: "Threads cannot be moved into a Pavra assistant project folder.",
         });
       }
       if (directoryTarget?.type === "project-directory") {

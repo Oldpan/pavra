@@ -1,4 +1,5 @@
 import {
+  isPavraAssistantProject,
   OrchestratorMcpFailure,
   type OrchestratorMcpThreadImportInput,
   type ProjectId,
@@ -54,6 +55,12 @@ const make = Effect.gen(function* () {
   const applyBundle: HandoffImport["Service"]["applyBundle"] = Effect.fn(
     "HandoffImport.applyBundle",
   )(function* (input) {
+    if (isPavraAssistantProject(input.projectId)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "Threads cannot be imported into a Pavra assistant project.",
+      });
+    }
     if (parseThreadSegmentFromAttachmentId(input.bundle.attachmentId) !== "pending") {
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",

@@ -1,6 +1,10 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   type AgentSessionSource,
+  type OrchestrationProjectShell,
+  type Project,
   type ServerSettingsError,
   EventId,
   ProjectId,
@@ -22,12 +26,14 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -195,6 +201,16 @@ const makeImporter = Effect.fn(function* (
     readonly workspaceRoot: string;
     readonly scanner: AgentSessionScanner.AgentSessionScanner["Service"];
   },
+  extra?: {
+    readonly projectsById?: ReadonlyMap<ProjectId, Project>;
+    readonly shells?: ReadonlyArray<OrchestrationProjectShell>;
+    readonly baseDir?: string;
+    readonly onRecentThreads?: (workspaceRoot: string) => void;
+    readonly onListShells?: (options?: {
+      readonly projectIds?: ReadonlyArray<ProjectId>;
+      readonly enrich?: boolean;
+    }) => void;
+  },
 ) {
   const sql = yield* SqlClient.SqlClient;
   const events = yield* EventStore.EventStoreV2;
@@ -225,12 +241,17 @@ const makeImporter = Effect.fn(function* (
       ),
     ),
   );
+  const serverConfigLayer = ServerConfig.layerTest(
+    process.cwd(),
+    extra?.baseDir ?? { prefix: "agent-session-importer-test-" },
+  ).pipe(Layer.provideMerge(NodeServices.layer));
   const context = yield* Layer.build(
     AgentSessionImporter.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
           sinkLayer,
           settings,
+          serverConfigLayer,
           Layer.succeed(IdAllocator.IdAllocatorV2, yield* IdAllocator.IdAllocatorV2),
           Layer.succeed(
             ProjectionMaintenance.ProjectionMaintenanceV2,
@@ -242,20 +263,30 @@ const makeImporter = Effect.fn(function* (
           ),
           realScan === undefined
             ? Layer.mock(AgentSessionScanner.AgentSessionScanner)({
-                recentThreads: () => Stream.fromIterable(candidates),
+                recentThreads: (workspaceRoot) => {
+                  extra?.onRecentThreads?.(workspaceRoot);
+                  return Stream.fromIterable(candidates);
+                },
               })
             : Layer.succeed(AgentSessionScanner.AgentSessionScanner, realScan.scanner),
           Layer.mock(ProjectService.ProjectService)({
-            getById: () =>
-              Effect.succeedSome({
-                id: projectId,
-                title: "Project",
-                workspaceRoot: realScan?.workspaceRoot ?? "/workspace/project",
-                defaultModelSelection: null,
-                scripts: [],
-                createdAt: timestamp,
-                updatedAt: timestamp,
-                deletedAt: null,
+            getById: (requestedId) =>
+              extra?.projectsById !== undefined
+                ? Effect.succeed(Option.fromUndefinedOr(extra.projectsById.get(requestedId)))
+                : Effect.succeedSome({
+                    id: projectId,
+                    title: "Project",
+                    workspaceRoot: realScan?.workspaceRoot ?? "/workspace/project",
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: timestamp,
+                    updatedAt: timestamp,
+                    deletedAt: null,
+                  }),
+            listShells: (options) =>
+              Effect.sync(() => {
+                extra?.onListShells?.(options);
+                return extra?.shells ?? [];
               }),
           }),
           Layer.mock(Orchestrator.OrchestratorV2)({
@@ -282,6 +313,7 @@ const makeImporter = Effect.fn(function* (
   const importer = Context.get(context, AgentSessionImporter.AgentSessionImporter);
   return {
     run: importer.importRecentAgentThreads({ projectId }),
+    importRecentAgentThreads: importer.importRecentAgentThreads,
     importNativeHistory: importer.importNativeHistory,
     published,
   };
@@ -963,4 +995,286 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
       "auto-accept-edits",
     );
   }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "refuses to import recent threads into Pavra projects or their private directories while keeping normal projects working",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+      const workRoot = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "agent-importer-pavra-" }),
+      );
+      const baseDir = path.join(workRoot, ".pavra-dev");
+      const stateDir = path.join(baseDir, "userdata");
+      const assistantDir = path.join(
+        stateDir,
+        "pavra",
+        "assistants",
+        "11111111-1111-4111-8111-111111111111",
+      );
+      const sideChatDir = path.join(
+        stateDir,
+        "pavra",
+        "side-chats",
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+      );
+      const customPavraDir = path.join(workRoot, "custom-pavra-home");
+      const symlinkToSideChat = path.join(workRoot, "link-to-side-chat");
+      yield* fileSystem.makeDirectory(path.join(assistantDir, "notes"), { recursive: true });
+      yield* fileSystem.makeDirectory(sideChatDir, { recursive: true });
+      yield* fileSystem.makeDirectory(customPavraDir, { recursive: true });
+      yield* fileSystem.symlink(sideChatDir, symlinkToSideChat);
+
+      const makeProject = (id: ProjectId, workspaceRoot: string): Project => ({
+        id,
+        title: id,
+        workspaceRoot,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        deletedAt: null,
+      });
+      const makeShell = (id: ProjectId, workspaceRoot: string): OrchestrationProjectShell => ({
+        id,
+        title: id,
+        hasCustomTitle: false,
+        workspaceRoot,
+        repositoryIdentity: null,
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
+
+      const assistantProjectId = ProjectId.make("pavra-home-11111111-1111-4111-8111-111111111111");
+      const sideChatProjectId = ProjectId.make(
+        "pavra-home-side-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-222222222222",
+      );
+      const customPavraProjectId = ProjectId.make("pavra-home-custom");
+      const normalProjectInCheckout = ProjectId.make("normal-checkout");
+      const aliasedProjects = [
+        [ProjectId.make("alias:assistant"), assistantDir],
+        [ProjectId.make("alias:assistant-subdir"), path.join(assistantDir, "notes")],
+        [ProjectId.make("alias:side-chat"), sideChatDir],
+        [ProjectId.make("alias:symlink-side-chat"), symlinkToSideChat],
+        [ProjectId.make("alias:custom-pavra"), customPavraDir],
+      ] as const;
+
+      const projectsById = new Map<ProjectId, Project>([
+        [assistantProjectId, makeProject(assistantProjectId, assistantDir)],
+        [sideChatProjectId, makeProject(sideChatProjectId, sideChatDir)],
+        [customPavraProjectId, makeProject(customPavraProjectId, customPavraDir)],
+        [normalProjectInCheckout, makeProject(normalProjectInCheckout, workRoot)],
+        ...aliasedProjects.map(([id, root]) => [id, makeProject(id, root)] as const),
+      ]);
+      const shells = [
+        makeShell(assistantProjectId, assistantDir),
+        makeShell(sideChatProjectId, sideChatDir),
+        makeShell(customPavraProjectId, customPavraDir),
+        makeShell(normalProjectInCheckout, workRoot),
+      ];
+
+      const scannedRoots: string[] = [];
+      const listShellCalls: Array<{ readonly enrich?: boolean | undefined }> = [];
+      const normalCandidate = candidate(CODEX_MODEL_SELECTION, "normal-ok");
+      const pavraWorktreeCandidate = candidate(CODEX_MODEL_SELECTION, "pavra-worktree");
+      pavraWorktreeCandidate.worktree = { path: symlinkToSideChat, branch: "side" };
+
+      const importer = yield* makeImporter(
+        [normalCandidate, pavraWorktreeCandidate],
+        Effect.void,
+        undefined,
+        undefined,
+        ServerSettings.layerTest(),
+        undefined,
+        {
+          baseDir,
+          projectsById,
+          shells,
+          onRecentThreads: (root) => scannedRoots.push(root),
+          onListShells: (options) => listShellCalls.push({ enrich: options?.enrich }),
+        },
+      );
+
+      for (const blockedProjectId of [
+        assistantProjectId,
+        sideChatProjectId,
+        ...aliasedProjects.map(([id]) => id),
+      ]) {
+        const failure = yield* importer
+          .importRecentAgentThreads({ projectId: blockedProjectId })
+          .pipe(Effect.flip);
+        expect(failure._tag).toBe("AgentSessionImportProjectNotFoundError");
+      }
+      expect(scannedRoots).toEqual([]);
+      expect(importer.published).toEqual([]);
+      expect(yield* runtimes.list()).toEqual([]);
+
+      // Normal project containing the dev profile still imports normal threads, skipping Pavra worktrees.
+      expect(
+        yield* importer.importRecentAgentThreads({ projectId: normalProjectInCheckout }),
+      ).toEqual({
+        importedCount: 1,
+        skippedCount: 1,
+      });
+      expect(scannedRoots).toEqual([workRoot]);
+      expect(listShellCalls.every((call) => call.enrich === false)).toBe(true);
+      expect((yield* projections.getThread(importId(normalCandidate))).projectId).toBe(
+        normalProjectInCheckout,
+      );
+      expect(yield* Effect.option(projections.getThread(importId(pavraWorktreeCandidate)))).toEqual(
+        Option.none(),
+      );
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(persistence, NodeServices.layer))),
+);
+
+it.effect(
+  "refuses importNativeHistory for Pavra role threads, Pavra projects, and Pavra private workspaces",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sink = yield* EventSink.EventSinkV2;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const workRoot = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "agent-native-history-pavra-" }),
+      );
+      const baseDir = path.join(workRoot, ".pavra-dev");
+      const sideChatDir = path.join(
+        baseDir,
+        "userdata",
+        "pavra",
+        "side-chats",
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+      );
+      const symlinkToSideChat = path.join(workRoot, "link-side");
+      yield* fileSystem.makeDirectory(sideChatDir, { recursive: true });
+      yield* fileSystem.symlink(sideChatDir, symlinkToSideChat);
+
+      const seedThread = Effect.fn(function* (
+        threadId: ThreadId,
+        targetProjectId: ProjectId,
+        worktreePath: string | null = null,
+      ) {
+        const driver = ProviderDriverKind.make("codex");
+        const providerThread: OrchestrationV2ProviderThread = {
+          id: ids.derive.providerThread({ driver, nativeThreadId: threadId }),
+          driver,
+          providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: { driver, nativeId: threadId, strength: "strong" },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const thread: OrchestrationV2AppThread = {
+          createdBy: "user",
+          creationSource: "server",
+          id: threadId,
+          projectId: targetProjectId,
+          title: "Seeded",
+          providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+          modelSelection: CODEX_MODEL_SELECTION,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:created`),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: thread,
+            },
+            {
+              id: EventId.make(`${threadId}:provider`),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+        });
+      });
+
+      const pavraProjectThread = ThreadId.make("thread:in-pavra-project");
+      const normalThread = ThreadId.make("thread:normal-with-pavra-cwd");
+      const pavraWorktreeThread = ThreadId.make("thread:normal-with-pavra-worktree");
+      yield* seedThread(pavraProjectThread, ProjectId.make("pavra-home-test"));
+      yield* seedThread(normalThread, projectId);
+      yield* seedThread(pavraWorktreeThread, projectId, symlinkToSideChat);
+
+      let adapterCalls = 0;
+      const importer = yield* makeImporter(
+        [],
+        Effect.void,
+        () =>
+          Effect.sync(() => {
+            adapterCalls += 1;
+            return {} as ProviderAdapter.ProviderAdapterV2["Service"];
+          }),
+        undefined,
+        ServerSettings.layerTest(),
+        undefined,
+        { baseDir },
+      );
+
+      for (const target of [
+        {
+          threadId: ThreadId.make("pavra-assistant-11111111-1111-4111-8111-111111111111"),
+          workspaceRoot: workRoot,
+        },
+        {
+          threadId: ThreadId.make("pavra-assistant-side-22222222-2222-4222-8222-222222222222"),
+          workspaceRoot: workRoot,
+        },
+        {
+          threadId: ThreadId.make("pavra-supervisor-11111111-1111-4111-8111-111111111111"),
+          workspaceRoot: workRoot,
+        },
+        { threadId: pavraProjectThread, workspaceRoot: workRoot },
+        { threadId: normalThread, workspaceRoot: sideChatDir },
+        { threadId: normalThread, workspaceRoot: symlinkToSideChat },
+        { threadId: pavraWorktreeThread, workspaceRoot: workRoot },
+      ]) {
+        const failure = yield* importer.importNativeHistory(target).pipe(Effect.flip);
+        expect(failure._tag).toBe("AgentSessionImportReservedTargetError");
+      }
+      expect(adapterCalls).toBe(0);
+      expect(importer.published).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(persistence, NodeServices.layer))),
 );

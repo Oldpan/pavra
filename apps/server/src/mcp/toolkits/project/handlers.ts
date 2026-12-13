@@ -2,6 +2,7 @@ import {
   CommandId,
   type EnvironmentId,
   linkOriginIsFenced,
+  isPavraAssistantProject,
   MessageId,
   type ModelSelection,
   ThreadId,
@@ -218,6 +219,22 @@ const access = Effect.gen(function* () {
   return yield* Project.ProjectService;
 });
 
+const readToolProject = Effect.fn("mcp.readToolProject")(function* (
+  projects: Project.ProjectService["Service"],
+  projectId: ProjectId,
+) {
+  const result = isPavraAssistantProject(projectId)
+    ? Option.none()
+    : yield* projects.getById(projectId).pipe(Effect.mapError(unavailable));
+  if (Option.isNone(result)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "The project was not found.",
+    });
+  }
+  return result.value;
+});
+
 /** Settings, not the project record, hold the default model and actions that new threads use. */
 const withSavedProjectSettings = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService.pipe(
@@ -409,22 +426,7 @@ const launchesThread = McpToolAccess.startsThreads(
       const project =
         replaying && input.workspaceStrategy?.type !== "existing_worktree"
           ? undefined
-          : yield* Project.ProjectService.pipe(
-              Effect.flatMap((projects) => projects.getById(projectId)),
-              Effect.mapError(unavailable),
-              Effect.flatMap(
-                Option.match({
-                  onNone: () =>
-                    Effect.fail(
-                      new OrchestratorMcpFailure({
-                        code: "invalid_request",
-                        message: "The project was not found.",
-                      }),
-                    ),
-                  onSome: Effect.succeed,
-                }),
-              ),
-            );
+          : yield* readToolProject(yield* Project.ProjectService, projectId);
       const workspaceStrategy =
         project !== undefined && input.workspaceStrategy?.type === "existing_worktree"
           ? {
@@ -732,14 +734,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message: "Every message needs a createdAt that is a date.",
           });
         const projects = yield* access;
-        const project = yield* projects
-          .getById(input.projectId)
-          .pipe(Effect.mapError(unavailable), Effect.map(Option.getOrUndefined));
-        if (project === undefined)
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "The project was not found.",
-          });
+        const project = yield* readToolProject(projects, input.projectId);
         if (input.subagentBranches?.length && input.bundle === undefined)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
@@ -812,6 +807,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ? error
                 : new OrchestratorMcpFailure({
                     code:
+                      error._tag === "ThreadImportReservedBoundaryError" ||
                       error._tag === "ThreadImportProjectMismatchError" ||
                       error._tag === "ThreadImportOtherLinkError"
                         ? "invalid_request"
@@ -831,19 +827,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       const page = yield* projects
         .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
         .pipe(Effect.mapError(unavailable));
-      return { ...page, projects: page.projects.map(yield* withSavedProjectSettings) };
+      return {
+        ...page,
+        projects: page.projects.map(yield* withSavedProjectSettings),
+      };
     }),
   ),
   t3_project_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const projects = yield* access;
-      const result = yield* projects.getById(input.projectId).pipe(Effect.mapError(unavailable));
-      if (Option.isNone(result))
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "The project was not found.",
-        });
-      return (yield* withSavedProjectSettings)(result.value);
+      const project = yield* readToolProject(yield* access, input.projectId);
+      return (yield* withSavedProjectSettings)(project);
     }),
   ),
   t3_project_create: McpToolAccess.writesEnvironment(

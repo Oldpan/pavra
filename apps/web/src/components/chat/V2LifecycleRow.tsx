@@ -31,6 +31,7 @@ import {
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   ProviderDriverKind,
+  isPavraPersonalThread,
   type ModelSelection,
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Notification,
@@ -121,6 +122,7 @@ export function V2LifecycleRow(props: {
     );
   }
   if (item.type === "handoff") {
+    if (isPavraPersonalThread(item.threadId)) return null;
     return (
       <EnvironmentHandoffRow
         environmentId={props.environmentId}

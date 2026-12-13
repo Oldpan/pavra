@@ -6,7 +6,10 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { View } from "react-native";
+import { Platform, View } from "react-native";
+import { supportsAssistantWorkspace } from "@t3tools/client-runtime/pavra/workspace";
+import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import { AssistantWorkspace } from "../pavra/AssistantWorkspace";
 
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetailScreen";
@@ -117,6 +120,23 @@ function ThreadScreenOutlet() {
   if (content === null) return null;
   const screenProps = "props" in content ? content.props : null;
   const fallback = "fallback" in content ? content.fallback : null;
+  if (
+    screenProps?.serverConfig?.pavraWorkspace === true &&
+    Platform.OS === "android" &&
+    !screenProps.draftMode &&
+    supportsAssistantWorkspace(screenProps.selectedThread.id, screenProps.serverConfig) &&
+    !needsAssistantSetup(
+      screenProps.selectedThread.id,
+      screenProps.serverConfig,
+      screenProps.selectedThread.projectId,
+    )
+  ) {
+    return (
+      <AssistantWorkspace key={threadKey(screenProps)} screen={screenProps} header={content.header}>
+        <ThreadDetailScreen {...screenProps} />
+      </AssistantWorkspace>
+    );
+  }
   return (
     <>
       {content.header}

@@ -157,6 +157,7 @@ import {
   threadNotFound,
   validateThreadWaitTimeoutMs,
 } from "./threadAccess.ts";
+import { canAccessPavraThread, pavraThreadAccessDenied } from "./pavraPolicy.ts";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -1649,6 +1650,7 @@ const make = Effect.gen(function* () {
     scope: McpInvocationScope,
     threadId: ThreadId,
   ) {
+    if (!canAccessPavraThread(scope, threadId)) return yield* pavraThreadAccessDenied();
     const shell = yield* threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(threadManagementFailure));
@@ -1751,6 +1753,7 @@ const make = Effect.gen(function* () {
     runLimit: number,
   ) {
     const { parent } = yield* loadCaller(scope, []);
+    if (!canAccessPavraThread(scope, threadId)) return yield* pavraThreadAccessDenied();
     const exactShell = yield* threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(threadManagementFailure));
@@ -3890,6 +3893,7 @@ const make = Effect.gen(function* () {
             )
           : null;
       const candidates = projectThreads
+        .filter((thread) => canAccessPavraThread(scope, thread.id))
         .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
         .filter(
           (thread) =>

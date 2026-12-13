@@ -120,6 +120,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         const fs = yield* FileSystem.FileSystem;
         const provider = ProviderInstanceId.make("codex_work");
         const patch = {
+          pavraAssistantModel: createModelSelection(provider, "sol", [
+            { id: "reasoningEffort", value: "high" },
+          ]),
           favorites: [{ provider, model: "sol" }],
           providerModelPreferences: {
             [provider]: { hiddenModels: ["astra"], modelOrder: ["sol"] },
@@ -128,12 +131,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         const changes = yield* service.subscribeChanges;
         yield* service.updateSettings(patch);
         const received = Option.getOrThrow(yield* Stream.runHead(changes));
+        assert.deepEqual(received.pavraAssistantModel, patch.pavraAssistantModel);
         assert.deepEqual(received.favorites, patch.favorites);
         assert.deepEqual(received.providerModelPreferences, patch.providerModelPreferences);
         const saved = yield* decodeServerSettingsJson(
           yield* fs.readFileString(config.settingsPath),
         );
         assert.deepEqual(saved.favorites, patch.favorites);
+        assert.deepEqual(saved.pavraAssistantModel, patch.pavraAssistantModel);
+        const replacement = createModelSelection(ProviderInstanceId.make("cursor"), "grok");
+        const switched = yield* service.updateSettings({ pavraAssistantModel: replacement });
+        assert.deepEqual(switched.pavraAssistantModel, replacement);
+        assert.deepEqual(switched.defaultModelSelection, saved.defaultModelSelection);
         assert.deepEqual(saved.providerModelPreferences, patch.providerModelPreferences);
         const hidden = yield* service.updateSettings({
           setModelsHidden: [{ provider, model: "sol", hidden: true }],

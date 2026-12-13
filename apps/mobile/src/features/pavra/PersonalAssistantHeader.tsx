@@ -1,0 +1,337 @@
+import type { MenuAction } from "@react-native-menu/menu";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
+import { Image } from "expo-image";
+import { useGT, useMessages } from "gt-react-native";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { use, type ReactNode } from "react";
+import { Pressable, View, useWindowDimensions } from "react-native";
+import { useKeyboardState } from "react-native-keyboard-controller";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { PAVRA_ASSISTANT_SOURCE } from "../../components/brandAssets";
+import type { AppBarMenu } from "../../components/ui/AppBar.types";
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Menu } from "../../components/ui/Menu";
+import {
+  findAppBarMenuItem,
+  menuActionsFromAppBarItems,
+} from "../../components/ui/menuActionItems";
+import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
+import { useToolbarLayout } from "../../components/ui/useToolbarLayout";
+import { NativeStackScreenOptions } from "../../native/StackHeader";
+import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
+import { InspectorCloseContext } from "../layout/inspector-bar-store";
+import { useSidebarToggle } from "../layout/useSidebarToggle";
+
+import { useAssistantActions } from "./AssistantActions";
+import type { MobilePavraThreadMemoryTarget } from "./assistantTargets.logic";
+import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+export interface PersonalHeaderDevinAction {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly disabled: boolean;
+  readonly onPress: () => Promise<void>;
+}
+
+export function PersonalAssistantHeader(props: {
+  readonly fallbackTitle: string;
+  readonly memoryTarget: MobilePavraThreadMemoryTarget | null;
+  readonly memoryBusy: boolean;
+  readonly onOpenMemory: () => Promise<void>;
+  readonly hasThreadCwd: boolean;
+  readonly canOpenFiles: boolean;
+  readonly filesVisible: boolean;
+  readonly onToggleFiles: () => void;
+  readonly onBackToList: () => void;
+  readonly onReturnToThread?: () => void;
+  readonly gitMenu: AppBarMenu | null;
+  readonly terminalMenu: AppBarMenu | null;
+  readonly openInDevin: PersonalHeaderDevinAction | null;
+  readonly fallback: ReactNode;
+}) {
+  const actions = useAssistantActions();
+  const closeInspector = use(InspectorCloseContext);
+  const gt = useGT();
+  const copy = pavraWorkspaceCopy(useMessages());
+  const insets = useSafeAreaInsets();
+  const keyboard = useKeyboardState((state) => state.isVisible);
+  const { height } = useWindowDimensions();
+  const toolbar = useToolbarLayout();
+  const personalTheme = usePersonalChatTheme();
+  const { layout } = useAdaptiveWorkspaceLayout();
+  const sidebarToggle = useSidebarToggle();
+  const { scale } = useAndroidControlSizing();
+
+  if (actions === null || closeInspector !== null) {
+    return props.fallback;
+  }
+
+  const displayName = actions.displayName.trim() || props.fallbackTitle.trim() || PAVRA.name;
+  const circleSize = Math.round(40 * scale);
+  const slotSize = Math.max(44, circleSize + 4);
+  const iconSize = Math.round(19 * scale);
+  const compact = keyboard || height < 560;
+  const brandSize = compact ? 34 : Math.round(58 * scale);
+
+  const developerSubactions: MenuAction[] = [];
+  if (props.gitMenu && props.gitMenu.items.length > 0) {
+    developerSubactions.push({
+      id: "pavra-header-dev-git",
+      title: props.gitMenu.title,
+      image: typeof props.gitMenu.icon === "string" ? props.gitMenu.icon : undefined,
+      subactions: menuActionsFromAppBarItems(props.gitMenu.items),
+    });
+  }
+  if (props.terminalMenu && props.terminalMenu.items.length > 0) {
+    developerSubactions.push({
+      id: "pavra-header-dev-terminal",
+      title: props.terminalMenu.title,
+      image: typeof props.terminalMenu.icon === "string" ? props.terminalMenu.icon : undefined,
+      subactions: menuActionsFromAppBarItems(props.terminalMenu.items),
+    });
+  }
+  if (props.openInDevin) {
+    developerSubactions.push({
+      id: "pavra-header-dev-devin",
+      title: props.openInDevin.title,
+      subtitle: props.openInDevin.subtitle,
+      image: "desktopcomputer",
+      attributes: props.openInDevin.disabled ? { disabled: true } : undefined,
+    });
+  }
+
+  const menuActions: MenuAction[] = [];
+  if (props.memoryTarget) {
+    menuActions.push({
+      id: "pavra-header-memory",
+      title: gt`Assistant memory`,
+      image: "brain",
+      attributes: props.memoryBusy ? { disabled: true } : undefined,
+    });
+  }
+  menuActions.push({
+    id: "pavra-header-library",
+    title: gt`Library`,
+    image: "square.grid.2x2",
+  });
+  if (props.hasThreadCwd) {
+    menuActions.push({
+      id: "pavra-header-files",
+      title: props.filesVisible ? gt`Close files` : gt`Open files`,
+      image: "folder",
+      state: props.filesVisible ? "on" : undefined,
+      attributes: !props.canOpenFiles ? { disabled: true } : undefined,
+    });
+  }
+  if (props.onReturnToThread) {
+    menuActions.push({
+      id: "pavra-header-return",
+      title: gt`Return to chat`,
+      image: "chevron.left",
+    });
+  }
+  if (sidebarToggle) {
+    menuActions.push({
+      id: "pavra-header-sidebar",
+      title: sidebarToggle.accessibilityLabel,
+      image: sidebarToggle.icon,
+    });
+  }
+  if (!layout.usesSplitView) {
+    menuActions.push({
+      id: "pavra-header-back",
+      title: gt`Projects` + " · " + gt`Threads`,
+      image: "arrow.left",
+    });
+  }
+  if (developerSubactions.length > 0) {
+    menuActions.push({
+      id: "pavra-header-dev",
+      title: gt`Developer tools`,
+      image: "wrench.and.screwdriver",
+      subactions: developerSubactions,
+    });
+  }
+
+  const handleMenuAction = (eventId: string) => {
+    switch (eventId) {
+      case "pavra-header-memory":
+        if (!props.memoryBusy) void props.onOpenMemory();
+        return;
+      case "pavra-header-library":
+        actions.openLibrary();
+        return;
+      case "pavra-header-files":
+        if (props.canOpenFiles) props.onToggleFiles();
+        return;
+      case "pavra-header-return":
+        props.onReturnToThread?.();
+        return;
+      case "pavra-header-sidebar":
+        sidebarToggle?.onPress();
+        return;
+      case "pavra-header-back":
+        props.onBackToList();
+        return;
+      case "pavra-header-dev-devin":
+        if (props.openInDevin && !props.openInDevin.disabled) void props.openInDevin.onPress();
+        return;
+    }
+    const gitAction = props.gitMenu ? findAppBarMenuItem(props.gitMenu.items, eventId) : undefined;
+    if (gitAction && !gitAction.disabled) {
+      gitAction.onPress();
+      return;
+    }
+    const terminalAction = props.terminalMenu
+      ? findAppBarMenuItem(props.terminalMenu.items, eventId)
+      : undefined;
+    if (terminalAction && !terminalAction.disabled) {
+      terminalAction.onPress();
+    }
+  };
+
+  return (
+    <>
+      <NativeStackScreenOptions
+        options={{
+          headerShown: false,
+          title: displayName,
+        }}
+      />
+      <View
+        style={{
+          backgroundColor: personalTheme.header,
+          paddingTop: toolbar.paddingTop,
+          paddingBottom: toolbar.paddingBottom,
+          paddingLeft: Math.max(14, insets.left),
+          paddingRight: Math.max(14, insets.right),
+        }}
+      >
+        <View
+          className="flex-row items-center justify-between"
+          style={{ minHeight: toolbar.height }}
+        >
+          <View
+            className="items-start justify-center"
+            style={{ width: slotSize, height: slotSize }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Open menu`}
+              hitSlop={4}
+              onPress={actions.openDrawer}
+              className="items-center justify-center active:opacity-70"
+              style={{ width: slotSize, height: slotSize }}
+            >
+              <View
+                className="items-center justify-center rounded-full"
+                style={{
+                  width: circleSize,
+                  height: circleSize,
+                  backgroundColor: personalTheme.controlFill,
+                  borderWidth: 1,
+                  borderColor: personalTheme.controlBorder,
+                }}
+              >
+                <SymbolView
+                  name="line.3.horizontal"
+                  size={iconSize}
+                  tintColorClassName="accent-foreground"
+                  type="monochrome"
+                />
+              </View>
+            </Pressable>
+          </View>
+
+          <View className="min-w-0 flex-1 items-center justify-center px-2">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                actions.chatTitle ? displayName + " · " + actions.chatTitle : displayName
+              }
+              accessibilityHint={actions.chatTitle ? copy.editChat : copy.rename}
+              hitSlop={4}
+              onPress={actions.editIdentity}
+              className="max-w-full items-center justify-center active:opacity-75"
+              style={{
+                minHeight: slotSize,
+                flexDirection: compact ? "row" : "column",
+              }}
+            >
+              <Image
+                source={PAVRA_ASSISTANT_SOURCE}
+                accessible={false}
+                accessibilityIgnoresInvertColors
+                style={{
+                  width: brandSize,
+                  height: brandSize,
+                  zIndex: 1,
+                }}
+              />
+              <View
+                className="max-w-full shrink flex-row items-center justify-center rounded-full px-3"
+                style={{
+                  backgroundColor: personalTheme.controlFill,
+                  marginTop: compact ? 0 : -8,
+                  paddingTop: compact ? 4 : 6,
+                  paddingBottom: 4,
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  textRole="footnote"
+                  className="shrink font-t3-semibold text-foreground"
+                >
+                  {displayName}
+                </Text>
+                {actions.chatTitle && !compact ? (
+                  <Text
+                    numberOfLines={1}
+                    textRole="footnote"
+                    className="max-w-[60%] shrink text-foreground-secondary"
+                  >
+                    {" · " + actions.chatTitle}
+                  </Text>
+                ) : null}
+              </View>
+            </Pressable>
+          </View>
+
+          <View className="items-end justify-center" style={{ width: slotSize, height: slotSize }}>
+            <Menu
+              accessibilityLabel={gt`More actions`}
+              actions={menuActions}
+              className="active:opacity-70"
+              onPressAction={({ nativeEvent }) => handleMenuAction(nativeEvent.event)}
+            >
+              <View
+                className="items-center justify-center"
+                style={{ width: slotSize, height: slotSize }}
+              >
+                <View
+                  className="items-center justify-center rounded-full"
+                  style={{
+                    width: circleSize,
+                    height: circleSize,
+                    backgroundColor: personalTheme.controlFill,
+                    borderWidth: 1,
+                    borderColor: personalTheme.controlBorder,
+                  }}
+                >
+                  <SymbolView
+                    name="ellipsis"
+                    size={iconSize}
+                    tintColorClassName="accent-foreground"
+                    type="monochrome"
+                  />
+                </View>
+              </View>
+            </Menu>
+          </View>
+        </View>
+      </View>
+    </>
+  );
+}

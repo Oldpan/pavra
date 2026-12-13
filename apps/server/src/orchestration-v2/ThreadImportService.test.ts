@@ -165,3 +165,35 @@ it.effect("a continuation failure still confirms the imported thread", () =>
     }).pipe(Effect.provide(layerFor(dispatched, true)));
   }),
 );
+
+it.effect("refuses importing into a Pavra assistant project or from a Pavra role thread", () =>
+  Effect.gen(function* () {
+    const dispatched = yield* Ref.make<ReadonlyArray<CommandId>>([]);
+    let preparedWorkspace = false;
+    const workspace = Effect.sync(() => {
+      preparedWorkspace = true;
+      return { worktreePath: "/tmp/unused", branch: null, undo: Effect.void };
+    });
+    yield* Effect.gen(function* () {
+      const imports = yield* ThreadImportService.ThreadImportService;
+      const intoPavra = yield* imports
+        .importThread({
+          ...request,
+          projectId: ProjectId.make("pavra-home-private"),
+          workspace,
+        })
+        .pipe(Effect.flip);
+      assert.equal(intoPavra._tag, "ThreadImportReservedBoundaryError");
+
+      const fromPavra = yield* imports
+        .importThread({
+          ...request,
+          source: { ...source, threadId: ThreadId.make("pavra-assistant-private") },
+          workspace,
+        })
+        .pipe(Effect.flip);
+      assert.equal(fromPavra._tag, "ThreadImportReservedBoundaryError");
+      assert.isFalse(preparedWorkspace);
+    }).pipe(Effect.provide(layerFor(dispatched)));
+  }),
+);

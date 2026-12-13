@@ -172,6 +172,11 @@ const SETTINGS_SEARCH_TERMS = {
     msg({ context: "settings search keyword" })`restore`,
     msg({ context: "settings search keyword" })`unarchive`,
   ],
+  SettingsPersonalAssistant: [
+    "pavra",
+    msg({ context: "settings search keyword" })`model`,
+    msg({ context: "settings search keyword" })`effort`,
+  ],
   SettingsProviderAccounts: [
     msg({ context: "settings search keyword" })`provider accounts`,
     "codex",

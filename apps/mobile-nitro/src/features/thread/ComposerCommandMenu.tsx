@@ -34,6 +34,7 @@ import {
   type PullRequestContextMetadata,
   type PullRequestListResult,
   resolveEnvironmentMachineKind,
+  isPavraPersonalThread,
   type ScopedThreadRef,
   type ServerProvider,
   type ServerProviderSkill,
@@ -761,6 +762,7 @@ function MenuPopover(props: {
       link.label,
     ]),
   );
+  const personal = isPavraPersonalThread(props.threadRef.threadId);
   const items: CommandItem[] =
     trigger.kind === "slash-command"
       ? slashItems({
@@ -771,7 +773,7 @@ function MenuPopover(props: {
           hasThread: props.hasThread,
           local: props.local,
           resolve: m,
-        })
+        }).filter((item) => !personal || (item.label !== "/model" && item.label !== "/usage"))
       : trigger.kind === "skill"
         ? skillItems(trigger, props.provider, props.cwd)
         : trigger.kind === "pull-request"
@@ -815,7 +817,7 @@ function MenuPopover(props: {
                 },
                 m,
               ),
-              ...modelItems(props.options, props.providers, trigger.query),
+              ...(personal ? [] : modelItems(props.options, props.providers, trigger.query)),
               ...matchComposerProjectItems({
                 projects,
                 environmentId,

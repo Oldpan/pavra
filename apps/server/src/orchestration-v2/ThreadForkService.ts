@@ -1,5 +1,7 @@
 import {
   ContextTransferId,
+  isPavraAgentThread,
+  isPavraAssistantProject,
   OrchestrationV2Actor,
   OrchestrationV2AppThread,
   OrchestrationV2ContextSourcePoint,
@@ -78,6 +80,23 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
   ThreadForkServiceV2,
   ThreadForkServiceV2.of({
     plan: Effect.fn("ThreadForkService.plan")(function* (input) {
+      if (
+        isPavraAgentThread(input.sourceProjection.thread.id) ||
+        isPavraAssistantProject(input.sourceProjection.thread.projectId)
+      ) {
+        return yield* new ThreadForkPlanError({
+          sourceThreadId: input.sourceProjection.thread.id,
+          targetThreadId: input.targetThreadId,
+          cause: "Pavra assistant threads cannot be forked.",
+        });
+      }
+      if (isPavraAgentThread(input.targetThreadId)) {
+        return yield* new ThreadForkPlanError({
+          sourceThreadId: input.sourceProjection.thread.id,
+          targetThreadId: input.targetThreadId,
+          cause: "Target thread ID is reserved for Pavra.",
+        });
+      }
       const { sourceRun } = input;
       const sourceLineage = input.sourceProjection.thread.lineage;
       // A task a linked environment delegated here is a subagent of a remote thread.

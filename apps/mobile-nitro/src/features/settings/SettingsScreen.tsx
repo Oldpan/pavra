@@ -106,6 +106,8 @@ function selectedSettingsRowId(detail: SelectedSplitDetail | null): string | nul
       return "voice";
     case "Providers":
       return "providers";
+    case "PersonalAssistant":
+      return "personal-assistant";
     case "ServerSettings":
       return typeof detail.params.page === "string" ? detail.params.page : null;
     case "ScheduledTasks":
@@ -244,6 +246,13 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`new threads`,
           ],
           open: openPage("General"),
+        },
+        {
+          id: "personal-assistant",
+          icon: "person.crop.circle",
+          title: m(msg("Personal assistant")),
+          terms: ["Pavra", m(msg("Model"))],
+          open: openPage("PersonalAssistant"),
         },
         {
           id: "appearance",

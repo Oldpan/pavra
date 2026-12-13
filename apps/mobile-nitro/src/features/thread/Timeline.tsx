@@ -45,6 +45,7 @@ import {
   type AssistantCitation,
   type EnvironmentId,
   isThreadMoveMessage,
+  isPavraPersonalThread,
   MessageId,
   type OrchestrationMessageContext,
   type OrchestrationV2ProjectedTurnItem,
@@ -476,7 +477,7 @@ const UserMessage = memo(function UserMessage(props: {
   const bubbleImages = bubbleAttachments.filter(isImageAttachment);
   return (
     <View>
-      {modelSwitch ? (
+      {modelSwitch && !isPavraPersonalThread(threadRef.threadId) ? (
         <ThreadModelSwitchDivider
           environmentId={threadRef.environmentId}
           modelSwitch={modelSwitch}
@@ -864,7 +865,11 @@ function ShimmerWorkContent(props: {
 
 function ThinkingRow(props: { readonly entry: Extract<ThreadFeedEntry, { type: "thinking" }> }) {
   const m = useMessages();
-  const label = props.entry.providerStartingLabel ?? props.entry.label ?? m(msg("Thinking"));
+  const { threadRef } = useActions();
+  const starting = isPavraPersonalThread(threadRef.threadId)
+    ? null
+    : props.entry.providerStartingLabel;
+  const label = starting ?? props.entry.label ?? m(msg("Thinking"));
   return (
     <View
       layout={{
@@ -1576,6 +1581,7 @@ const ActivityGroup = memo(function ActivityGroup(props: {
   const expanded = new Set(props.row.expandedRowIds);
   const item = first.projectedItem.item;
   if (isContextHandoffActivityGroup(entry)) {
+    if (isPavraPersonalThread(threadRef.threadId)) return null;
     return (
       <ThreadHandoffRow
         environmentId={threadRef.environmentId}

@@ -33,6 +33,9 @@ export type GetByCommandIdInput = typeof GetByCommandIdInput.Type;
 export class OrchestrationCommandReceiptRepository extends Context.Service<
   OrchestrationCommandReceiptRepository,
   {
+    readonly hasExplicitModelSelection: (
+      threadId: ThreadId,
+    ) => Effect.Effect<boolean, OrchestrationCommandReceiptRepositoryError>;
     readonly insertIfAbsent: (
       receipt: OrchestrationCommandReceipt,
     ) => Effect.Effect<boolean, OrchestrationCommandReceiptRepositoryError>;
@@ -157,6 +160,24 @@ const makeOrchestrationCommandReceiptRepository = Effect.gen(function* () {
     );
 
   return {
+    hasExplicitModelSelection: Effect.fn(
+      "OrchestrationCommandReceiptRepository.hasExplicitModelSelection",
+    )(function* (threadId) {
+      const rows = yield* sql`
+        SELECT 1 FROM orchestration_command_receipts
+        WHERE aggregate_kind = 'thread' AND aggregate_id = ${threadId}
+          AND status = 'accepted' AND command_type IN ('thread.model-selection.set', 'provider.switch')
+        LIMIT 1
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          toPersistenceSqlError(
+            "OrchestrationCommandReceiptRepository.hasExplicitModelSelection:query",
+          ),
+        ),
+      );
+      return rows.length > 0;
+    }),
     insertIfAbsent,
     upsert,
     getByCommandId,

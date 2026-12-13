@@ -92,13 +92,25 @@ import {
   type ProviderSubagentStatus,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
-import { AuthOrchestrationOperateScope, isProviderNativeSubagentThread } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  isPavraAgentThread,
+  isPavraPersonalThread,
+  isPavraSideChat,
+  isProviderNativeSubagentThread,
+} from "@t3tools/contracts";
+import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
+import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
+import { Button } from "../../components/ui/Button";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
 import * as Haptics from "expo-haptics";
 import {
   useCallback,
+  useContext,
+  useImperativeHandle,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -150,6 +162,7 @@ import type { StatusTone } from "../../components/StatusPill";
 import {
   captureComposerDraftInsertion,
   getComposerDraftSnapshot,
+  rememberComposerDraftSelection,
   setFreshSessionPending,
   insertComposerDraftText,
 } from "../../state/use-composer-drafts";
@@ -239,6 +252,9 @@ import { ComposerQueuedEditBanner } from "./ComposerQueuedEdit";
 import { useThreadQueuedCount } from "./ThreadQueueControl";
 import { ThreadGuestShareBar } from "./ThreadGuestShareBar";
 import { ThreadSideChatsRow } from "./ThreadSideChatsRow";
+import { AssistantDraftContext, AssistantNameContext } from "../pavra/AssistantActions";
+import { AssistantWelcome } from "../pavra/AssistantWelcome";
+import { PavraTaskProgressCard } from "../pavra/PavraTaskProgressCard";
 import { ReadAloudBar } from "../read-aloud/ReadAloudBar";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
@@ -559,6 +575,22 @@ function ThreadDetailBody(
   const nativeMetrics = usesNativeWorkspaceColumns ? columnMetrics : screenMetrics;
   const controlInsets = deriveBottomControlInsets(nativeMetrics);
   const selectedThreadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
+  const isPersonalAssistant = !props.draftMode && isPavraPersonalThread(props.selectedThread.id);
+  const isMachineSupervisor =
+    !props.draftMode &&
+    !isPersonalAssistant &&
+    (props.serverConfig?.pavraMachine?.supervisorThreadId === props.selectedThread.id ||
+      isPavraAgentThread(props.selectedThread.id));
+  const assistantName = useContext(AssistantNameContext);
+  const assistantCopy =
+    isPersonalAssistant || isMachineSupervisor
+      ? pavraAssistantUiCopy(messages, assistantName)
+      : null;
+  const setupRequired = needsAssistantSetup(
+    props.selectedThread.id,
+    props.serverConfig,
+    props.selectedThread.projectId,
+  );
   const childThreadInputs = useChildThreadInputs({
     environmentId: props.environmentId,
     threadId: props.selectedThread.id,
@@ -631,7 +663,9 @@ function ThreadDetailBody(
   const [sendingWithKeyboard, setSendingWithKeyboard] = useState(false);
   if (sendingWithKeyboard && !isKeyboardVisible) setSendingWithKeyboard(false);
   const hasSidebarTabBar = useSidebarWorkspaceTabs() === "picker";
-  const composerBottomInset = useComposerBottomInset();
+  const assistantDraft = useContext(AssistantDraftContext);
+  const defaultComposerBottomInset = useComposerBottomInset();
+  const composerBottomInset = assistantDraft && !isKeyboardVisible ? 0 : defaultComposerBottomInset;
   const composerKeyboardOffset = composerBottomInset;
   const contentPresentationKind = props.contentPresentation.kind;
   const interruptThreadTurn = useAtomCommand(threadEnvironment.interruptTurn, {
@@ -1528,16 +1562,130 @@ function ThreadDetailBody(
     composerEditorRef.current?.blur();
   };
 
+  const clearFeedLongPress = () => {
+    if (feedLongPressTimerRef.current !== null) clearTimeout(feedLongPressTimerRef.current);
+    feedLongPressTimerRef.current = null;
+  };
+
+  const voiceBlocksComposer =
+    props.composerDraftKey !== null &&
+    voiceInputSession.ownerKey === props.composerDraftKey &&
+    voiceInputBlocksSubmission(voiceInputSession.controller.currentState);
   const canCiteAssistantText =
     props.composerDraftKey !== null &&
     !isProviderSubagent &&
     !composerSlotHidden &&
     !props.isSavingQueuedEdit &&
     !props.draftMode?.interactionLocked &&
-    !(
-      voiceInputSession.ownerKey === props.composerDraftKey &&
-      voiceInputBlocksSubmission(voiceInputSession.controller.currentState)
-    );
+    !voiceBlocksComposer;
+  const canPrefillAssistantStarter = canCiteAssistantText && !setupRequired;
+  const handleSelectAssistantStarter = (prompt: string) => {
+    if (
+      !canPrefillAssistantStarter ||
+      props.composerDraftKey === null ||
+      props.activePendingApproval !== null ||
+      props.activePendingUserInput !== null
+    )
+      return false;
+    const scope = threadScope.current.signal;
+    feedTouchStartRef.current = null;
+    clearFeedLongPress();
+    const draft = getComposerDraftSnapshot(props.composerDraftKey);
+    const hasExistingDraft =
+      draft.text.length > 0 ||
+      draft.attachments.length > 0 ||
+      (draft.context?.records.length ?? 0) > 0 ||
+      props.queuedRunEdit !== null;
+    if (!hasExistingDraft) {
+      rememberComposerDraftSelection(props.composerDraftKey, prompt, {
+        start: prompt.length,
+        end: prompt.length,
+      });
+      props.onChangeDraftMessage(prompt);
+    }
+    requestAnimationFrame(() => {
+      if (scope.aborted) return;
+      composerEditorRef.current?.focus();
+      if (!hasExistingDraft) {
+        composerEditorRef.current?.setSelection({ start: prompt.length, end: prompt.length });
+      }
+    });
+    return !hasExistingDraft;
+  };
+  useImperativeHandle(assistantDraft, () => handleSelectAssistantStarter);
+  const hasBlockingEmptyFeedChrome =
+    props.historyControls?.hasMoreHistory === true ||
+    props.historyControls?.loading === true ||
+    props.historyControls?.error != null ||
+    props.pendingHandoff != null ||
+    statusLines.length > 0 ||
+    props.missingWorkspace != null ||
+    props.creationState !== null;
+  const showPersonalWelcome =
+    isPersonalAssistant &&
+    !isPavraSideChat(props.selectedThread.id) &&
+    props.serverConfig !== null &&
+    !setupRequired &&
+    !hasBlockingEmptyFeedChrome &&
+    !props.activeThreadBusy &&
+    !props.runlessWorkActive &&
+    props.activePendingApproval === null &&
+    props.activePendingUserInput === null &&
+    props.queuedMessages.length === 0 &&
+    props.selectedThreadQueueCount === 0 &&
+    props.queuedRunEdit === null &&
+    !composerSlotHidden &&
+    props.composerDraftKey !== null;
+  const showSupervisorWelcome =
+    isMachineSupervisor &&
+    !hasBlockingEmptyFeedChrome &&
+    !props.activeThreadBusy &&
+    !props.runlessWorkActive;
+  const showMachinesStarter =
+    showPersonalWelcome &&
+    isPavraTaskProgressSupported({
+      threadId: props.selectedThread.id,
+      serverConfig: props.serverConfig,
+    });
+  const supervisorMachineName =
+    props.serverConfig?.pavraMachine?.name ?? props.environmentLabel ?? null;
+  const welcomeKeyboardInset = Math.max(
+    0,
+    (keyboardStickyEnabled && isKeyboardVisible ? liveKeyboardHeight : 0) - composerKeyboardOffset,
+  );
+  const threadEmptyState =
+    isPersonalAssistant || isMachineSupervisor
+      ? showPersonalWelcome
+        ? (insets: {
+            readonly topInset: number;
+            readonly bottomInset: number;
+            readonly horizontalPadding: number;
+          }) => (
+            <AssistantWelcome
+              role="personal"
+              showMachines={showMachinesStarter}
+              onSelectStarter={handleSelectAssistantStarter}
+              topInset={insets.topInset}
+              bottomInset={insets.bottomInset + welcomeKeyboardInset}
+              horizontalPadding={insets.horizontalPadding}
+            />
+          )
+        : showSupervisorWelcome
+          ? (insets: {
+              readonly topInset: number;
+              readonly bottomInset: number;
+              readonly horizontalPadding: number;
+            }) => (
+              <AssistantWelcome
+                role="supervisor"
+                machineName={supervisorMachineName}
+                topInset={insets.topInset}
+                bottomInset={insets.bottomInset + welcomeKeyboardInset}
+                horizontalPadding={insets.horizontalPadding}
+              />
+            )
+          : null
+      : undefined;
   const handleCiteAssistantText = (citation: AssistantCitation) => {
     if (!canCiteAssistantText || props.composerDraftKey === null) return;
     const target = captureComposerDraftInsertion(props.composerDraftKey);
@@ -1576,11 +1724,6 @@ function ThreadDetailBody(
   const showScrollToEndButton = !props.draftMode && contentPresentationKind === "ready" && !isAtEnd;
   const { themeAppearance } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
-
-  const clearFeedLongPress = () => {
-    if (feedLongPressTimerRef.current !== null) clearTimeout(feedLongPressTimerRef.current);
-    feedLongPressTimerRef.current = null;
-  };
 
   // Android drops a text selection once its row scrolls away and is recycled, so a long press
   // releases end following as a scroll would. cancelScroll alone re-arms following after a pause
@@ -1716,6 +1859,7 @@ function ThreadDetailBody(
                         />
                       ) : null
                     }
+                    emptyState={threadEmptyState}
                     worktreeSetup={props.worktreeSetup}
                     preparingWorktree={
                       props.creationState?.kind === "preparing" &&
@@ -1933,6 +2077,13 @@ function ThreadDetailBody(
                         threadId={props.selectedThread.id}
                       />
                     )}
+                    {props.draftMode || props.selectedThreadDetailRef === null ? null : (
+                      <PavraTaskProgressCard
+                        environmentId={props.environmentId}
+                        threadId={props.selectedThread.id}
+                        serverConfig={props.serverConfig}
+                      />
+                    )}
                     {props.feedbackSubmissions.map((submission) => (
                       <ComposerFeedback
                         key={submission.id}
@@ -1957,7 +2108,7 @@ function ThreadDetailBody(
                         policy={props.serverConfig?.managedPolicy}
                       />
                     ) : null}
-                    {composerError !== null ? (
+                    {!setupRequired && composerError !== null ? (
                       <Animated.View
                         className="shrink-0"
                         entering={FadeInDown.duration(180)}
@@ -2067,7 +2218,23 @@ function ThreadDetailBody(
                 </View>
 
                 <View style={composerSlotHidden ? { display: "none" } : undefined}>
-                  {isProviderSubagent ? (
+                  {setupRequired &&
+                  !props.activePendingApproval &&
+                  !props.activePendingUserInput ? (
+                    <View
+                      className="flex-row items-center justify-center gap-3 px-4 pt-2"
+                      style={{ paddingBottom: composerBottomInset + 8 }}
+                    >
+                      <Button
+                        label={gt`Complete setup`}
+                        tone="primary"
+                        onPress={() => navigation.navigate("SettingsPersonalAssistant")}
+                      />
+                      {props.canStopThread && props.activeThreadBusy ? (
+                        <Button label={gt`Stop`} onPress={props.onStopThread} />
+                      ) : null}
+                    </View>
+                  ) : isProviderSubagent ? (
                     <View
                       className="self-center px-3 pt-1.5"
                       style={{
@@ -2127,7 +2294,11 @@ function ThreadDetailBody(
                             ? props.activePendingApproval.supportsFeedback
                               ? gt`Send feedback to decline this request`
                               : gt`Send a message to decline and redirect the agent`
-                            : gt`Ask anything`
+                            : isPersonalAssistant && assistantCopy
+                              ? assistantCopy.placeholder
+                              : isMachineSupervisor && assistantCopy
+                                ? assistantCopy.supervisorPlaceholder
+                                : gt`Ask anything`
                         }
                         contentMaxWidth={contentMaxWidth}
                         draftControls={props.draftMode?.controls(draftViewportHeight)}

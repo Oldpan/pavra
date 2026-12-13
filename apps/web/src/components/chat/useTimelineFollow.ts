@@ -303,6 +303,27 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     pageScrollControllerRef.current?.releaseActiveKey();
   };
   const onComposerPageScrollReleaseStable = useStableCallback(onComposerPageScrollRelease);
+  const revealMessage = useStableCallback((messageId: string) => {
+    const list = legendListRef.current;
+    if (!list) return false;
+    const rows = list.getState().data as readonly MessagesTimelineRow[];
+    if (!rows.some((row) => row.kind === "message" && row.message.id === messageId)) return false;
+    viewportRef.current?.navigate({ releasesFollow: true });
+    requestAnimationFrame(() => {
+      if (readCurrentVisit() !== visit || list !== legendListRef.current) return;
+      const current = list.getState().data as readonly MessagesTimelineRow[];
+      const index = current.findIndex(
+        (row) => row.kind === "message" && row.message.id === messageId,
+      );
+      if (index >= 0)
+        void list.scrollToIndex({
+          index,
+          animated: false,
+          viewOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
+        });
+    });
+    return true;
+  });
   const scrollToEnd = (animated: boolean = false) => {
     // Stops a running position restore; follow itself is re-armed below.
     viewportRef.current?.navigate({ releasesFollow: false });
@@ -540,6 +561,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     onComposerPageScrollKeyUpStable,
     onComposerPageScrollReleaseStable,
     scrollToEnd: scrollToEndStable,
+    revealMessage,
     onTimelineAnchorReadyStable,
     onTimelineAnchorSizeChangedStable,
     onTimelineFooterGrowStable,

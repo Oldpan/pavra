@@ -1079,7 +1079,7 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
   }),
 );
 
-it.effect("a project read reports the automatic pull that Settings applies", () =>
+it.effect("a project read applies Settings to ordinary projects and skips private homes", () =>
   Effect.gen(function* () {
     const harness = clientLaunchHarness({
       runtimeModeCeiling: "full-access",
@@ -1090,11 +1090,13 @@ it.effect("a project read reports the automatic pull that Settings applies", () 
       harness.dependencies,
       Layer.mock(Project.ProjectService)({
         // The record keeps its legacy `autoPull: false`; Settings decides whether pulls run.
-        getById: (id) =>
-          Effect.succeedSome({
+        getById: (id) => {
+          expect(id).toBe(harness.projectId);
+          return Effect.succeedSome({
             ...deletedProject(id),
             deletedAt: null,
-          } as unknown as ProjectRecord),
+          } as unknown as ProjectRecord);
+        },
       }),
     );
     const toolkit = yield* ProjectToolkit.pipe(
@@ -1108,5 +1110,9 @@ it.effect("a project read reports the automatic pull that Settings applies", () 
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
 
     expect(result.at(-1)?.result).toMatchObject({ id: harness.projectId, autoPull: true });
+    const reserved = yield* toolkit
+      .handle("t3_project_read", { projectId: ProjectId.make("pavra-home-side-private") })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(reserved.at(-1)?.result).toMatchObject({ code: "invalid_request" });
   }),
 );

@@ -12,6 +12,7 @@ import {
   type RuntimeModeOption,
 } from "./ComposerFooterControls";
 import {
+  isPavraPersonalThread,
   type EnvironmentId,
   type ModelSelection,
   type ProviderDriverKind,
@@ -268,7 +269,7 @@ export function ComposerControlsBar(props: {
     </ComposerControl>
   ) : (
     <>
-      {composerModelPicker}
+      {!isPavraPersonalThread(routeThreadRef.threadId) ? composerModelPicker : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

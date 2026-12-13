@@ -15,6 +15,7 @@ import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { canAccessPavraThread } from "../../pavraPolicy.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   dispatchFailure,
@@ -237,10 +238,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         .pipe(Effect.mapError(unavailable));
       return {
         currentThreadId: scope.thread?.threadId ?? null,
-        matches: matches.map((match) => ({
-          ...match,
-          link: McpInvocationContext.threadLinkFor(scope, match.threadId, match.title),
-        })),
+        matches: matches
+          .filter((match) => canAccessPavraThread(scope, match.threadId))
+          .map((match) => ({
+            ...match,
+            link: McpInvocationContext.threadLinkFor(scope, match.threadId, match.title),
+          })),
       };
     }),
   ),

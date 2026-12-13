@@ -110,9 +110,18 @@ import {
   type ScopedThreadRef,
   type ThreadId,
   ProviderInteractionMode,
+  isPavraAgentThread,
+  isPavraPersonalThread,
+  isPavraSideChat,
   resolveIdleCompaction,
   RuntimeMode,
 } from "@t3tools/contracts";
+import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
+import { supportsAssistantWorkspace } from "@t3tools/client-runtime/pavra/workspace";
+import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import { PavraTaskProgress } from "~/pavra/PavraTaskProgress";
+import { AssistantWorkspace, AssistantChatBody } from "~/pavra/AssistantWorkspace";
+import { Button } from "./ui/button";
 import {
   canResumeThread,
   deriveProviderSubagentStatus,
@@ -764,6 +773,8 @@ export default function ChatView(props: ChatViewProps) {
     return ids;
   })();
   const settings = useEnvironmentSettings(environmentId);
+  const personal = isPavraPersonalThread(routeThreadRef.threadId);
+  const pavraAgent = isPavraAgentThread(routeThreadRef.threadId);
   const clientSettingsHydrated = useClientSettingsHydrated();
   const timestampFormat = settings.timestampFormat;
   const navigate = useNavigate();
@@ -946,7 +957,9 @@ export default function ChatView(props: ChatViewProps) {
   const [scrollToEndClearance, setScrollToEndClearance] = useState(0);
   const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
   const { sendInFlight: sendInFlightRef } = draftSendState(routeThreadKey);
-  const multipleModelSelections = useAtomValue(fanoutSelectionsAtom);
+  const multipleModelSelections = useAtomValue(fanoutSelectionsAtom, (selections) =>
+    personal ? null : selections,
+  );
   const setMultipleModelSelections = (
     selections: SetStateAction<ReadonlyArray<ModelSelection> | null>,
   ) => {
@@ -1026,13 +1039,15 @@ export default function ChatView(props: ChatViewProps) {
     ? (providersByEnvironment.get(serverThread.environmentId) ?? [])
     : [];
   const serverThreadModelSelection = serverThread
-    ? resolveUnstartedThreadModelSelection(serverThread, serverThreadProviders, () =>
-        resolveProjectDefaultProviderModelSelection(
-          serverThreadProviders.filter((provider) => provider.installed),
-          settings,
-          serverThread.projectId,
-        ),
-      )
+    ? personal
+      ? (settings.pavraAssistantModel ?? serverThread.modelSelection)
+      : resolveUnstartedThreadModelSelection(serverThread, serverThreadProviders, () =>
+          resolveProjectDefaultProviderModelSelection(
+            serverThreadProviders.filter((provider) => provider.installed),
+            settings,
+            serverThread.projectId,
+          ),
+        )
     : null;
   const activeThread =
     serverThread && serverThreadModelSelection
@@ -1551,6 +1566,13 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const setupRequired =
+    personal &&
+    needsAssistantSetup(
+      routeThreadRef.threadId,
+      serverConfig ? { ...serverConfig, providers: serverThreadProviders } : null,
+      activeThread?.projectId ?? null,
+    );
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -1565,21 +1587,29 @@ export default function ChatView(props: ChatViewProps) {
       : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS,
     gitCwd,
   );
-  const composerModelSelectionApplies = draftModelSelectionApplies(
-    { modelSelectionExplicit: composerModelSelectionExplicit },
-    threadHasStarted(activeThread),
-  );
-  const selectedProviderByThreadId = composerModelSelectionApplies ? composerActiveProvider : null;
+  const composerModelSelectionApplies =
+    !personal &&
+    draftModelSelectionApplies(
+      { modelSelectionExplicit: composerModelSelectionExplicit },
+      threadHasStarted(activeThread),
+    );
+  const selectedProviderByThreadId = personal
+    ? (settings.pavraAssistantModel?.instanceId ?? null)
+    : composerModelSelectionApplies
+      ? composerActiveProvider
+      : null;
   const threadProvider =
     activeThread?.modelSelection.instanceId ??
     activeProjectDefaultModelSelection?.instanceId ??
     null;
-  const lockedProvider = deriveLockedProvider({
-    thread: activeThread,
-    selectedProvider: selectedProviderByThreadId,
-    threadProvider,
-    providers: providerStatuses,
-  });
+  const lockedProvider = personal
+    ? null
+    : deriveLockedProvider({
+        thread: activeThread,
+        selectedProvider: selectedProviderByThreadId,
+        threadProvider,
+        providers: providerStatuses,
+      });
   const modelPickerLockedProvider = supportsProviderSwitchingViaHandoff ? null : lockedProvider;
   const pullRequestsCapabilityKnown = serverConfig !== null;
   const supportsPullRequests = serverConfig !== null;
@@ -1643,14 +1673,18 @@ export default function ChatView(props: ChatViewProps) {
   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
-    candidateInstanceIds: [
-      selectedProviderByThreadId,
-      activeRuntime?.providerInstanceId,
-      activeThreadModelInstanceId,
-      activeProjectDefaultModelSelection?.instanceId,
-    ],
+    candidateInstanceIds: personal
+      ? [selectedProviderByThreadId]
+      : [
+          selectedProviderByThreadId,
+          activeRuntime?.providerInstanceId,
+          activeThreadModelInstanceId,
+          activeProjectDefaultModelSelection?.instanceId,
+        ],
     lockedProvider,
-    lockedInstanceId: activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId,
+    lockedInstanceId: personal
+      ? selectedProviderByThreadId
+      : (activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId),
   });
   const selectedProvider = selectedProviderEntry?.driverKind ?? requestedDriverKind;
   const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
@@ -1738,7 +1772,7 @@ export default function ChatView(props: ChatViewProps) {
     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
   });
   // Updating a queued message saves `/usage-limits` as its text.
-  const usageLimitsOffered = providerOffersUsageLimits && !queuedRunEdit.isEditing;
+  const usageLimitsOffered = !personal && providerOffersUsageLimits && !queuedRunEdit.isEditing;
   const {
     beginLocalDispatch,
     resetLocalDispatch,
@@ -1823,8 +1857,9 @@ export default function ChatView(props: ChatViewProps) {
     dispatchedProviderEntry === undefined
       ? null
       : pendingProviderStartup(serverProjection, dispatchedProviderEntry.instanceId);
-  const providerStartingRun =
-    activeActivityRun?.providerStartingLabelMsg !== undefined
+  const providerStartingRun = personal
+    ? null
+    : activeActivityRun?.providerStartingLabelMsg !== undefined
       ? activeActivityRun
       : isSendBusy &&
           dispatchedProviderEntry !== undefined &&
@@ -2097,12 +2132,10 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderStatus,
   );
   const providerStatusDismissed = useProviderStatusBannerDismissed(providerStatusDismissalKey);
-  const visibleProviderStatus = shouldShowProviderStatusBanner(
-    activeProviderStatus,
-    providerStatusDismissed,
-  )
-    ? activeProviderStatus
-    : null;
+  const visibleProviderStatus =
+    !personal && shouldShowProviderStatusBanner(activeProviderStatus, providerStatusDismissed)
+      ? activeProviderStatus
+      : null;
   const hasTimelineTopBanner = Boolean(timelineThreadError) || visibleProviderStatus !== null;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
@@ -2258,6 +2291,39 @@ export default function ChatView(props: ChatViewProps) {
     scheduleComposerFocusStable();
   };
   const insertArtifactTemplateStable = useStableCallback(insertArtifactTemplate);
+  const insertPersonalAssistantStarter = (prompt: string) => {
+    if (
+      setupRequired ||
+      !canOperateThread ||
+      activePendingApproval !== null ||
+      pendingUserInputs.length > 0 ||
+      queuedRunEdit.isEditing
+    ) {
+      return false;
+    }
+    const composer = composerRef.current;
+    if (!composer) return false;
+    const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+    const hasExistingText =
+      promptRef.current.trim().length > 0 ||
+      composer.readSnapshot().value.trim().length > 0 ||
+      (draft?.prompt.trim().length ?? 0) > 0;
+    const hasExistingAttachmentsOrWork =
+      composerHasNonPromptContent ||
+      composerDraftHasUserContent(draft) ||
+      composer.hasPendingAttachments() ||
+      composer.isVoiceInputActive();
+    if (hasExistingText || hasExistingAttachmentsOrWork) {
+      composer.focusAtEnd({ expandMobile: true });
+      return false;
+    }
+    if (!composer.insertTextAtEnd(prompt)) {
+      composer.focusAtEnd({ expandMobile: true });
+      return false;
+    }
+    return true;
+  };
+  const insertPersonalAssistantStarterStable = useStableCallback(insertPersonalAssistantStarter);
   const sendAppMessage = async (text: string) => {
     if (!isServerThread || activeThreadId === null) {
       throw new Error(gt`Messages from apps need a started thread.`);
@@ -2556,6 +2622,7 @@ export default function ChatView(props: ChatViewProps) {
     onComposerPageScrollKeyUpStable,
     onComposerPageScrollReleaseStable,
     scrollToEnd,
+    revealMessage,
     onTimelineAnchorReadyStable,
     onTimelineAnchorSizeChangedStable,
     onTimelineFooterGrowStable,
@@ -2944,12 +3011,14 @@ export default function ChatView(props: ChatViewProps) {
       entry.enabled &&
       entry.isAvailable,
   );
-  const pendingHandoff = resolvePendingHandoff(
-    serverProjection,
-    pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
-    providerStatuses,
-    freshSessionPending,
-  );
+  const pendingHandoff = personal
+    ? null
+    : resolvePendingHandoff(
+        serverProjection,
+        pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
+        providerStatuses,
+        freshSessionPending,
+      );
   const compactThreadUnavailable =
     !canOperateThread ||
     !activeThread ||
@@ -3353,6 +3422,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThread?.lineage.relationshipToParent === "subagent" || delegatedFrom !== null;
   // Side chats do not nest or start from subagents, and older servers would fork a listed thread.
   const sideChatsOffered =
+    !pavraAgent &&
     !embedded &&
     // A pop-out shows one conversation.
     !poppedOut &&
@@ -3379,26 +3449,29 @@ export default function ChatView(props: ChatViewProps) {
     runShellCommandStable(command);
   });
   // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
-  const sideChatDisabledReason =
-    activeThread?.lineage.sideChat === true
-      ? gt`Side chats cannot start side chats.`
-      : isSubagentThread
-        ? gt`Subagent threads cannot start side chats.`
-        : serverConfig === null
-          ? gt`Side chats are not ready yet. Try again in a moment.`
-          : serverConfig.environment.capabilities.sideChats !== true
-            ? gt`Update this environment's T3 Code server to use side chats.`
-            : poppedOut
-              ? gt`Return to the main window to start a side chat.`
-              : sideChatsOffered && !isServerThread
-                ? gt`Side chats start after the first message.`
-                : sideChat.available &&
-                    orchestrationV2WorktreePending(
-                      activeThread?.worktreePath ?? null,
-                      serverProjection?.runs ?? [],
-                    )
-                  ? gt`Available once the thread's worktree is set up.`
-                  : null;
+  const sideChatDisabledReason = personal
+    ? gt`Start a new side chat from the assistant menu.`
+    : pavraAgent
+      ? gt`Machine supervisors cannot start side chats.`
+      : activeThread?.lineage.sideChat === true
+        ? gt`Side chats cannot start side chats.`
+        : isSubagentThread
+          ? gt`Subagent threads cannot start side chats.`
+          : serverConfig === null
+            ? gt`Side chats are not ready yet. Try again in a moment.`
+            : serverConfig.environment.capabilities.sideChats !== true
+              ? gt`Update this environment's T3 Code server to use side chats.`
+              : poppedOut
+                ? gt`Return to the main window to start a side chat.`
+                : sideChatsOffered && !isServerThread
+                  ? gt`Side chats start after the first message.`
+                  : sideChat.available &&
+                      orchestrationV2WorktreePending(
+                        activeThread?.worktreePath ?? null,
+                        serverProjection?.runs ?? [],
+                      )
+                    ? gt`Available once the thread's worktree is set up.`
+                    : null;
   const openSideChatStable = useStableCallback(() => void sideChat.open());
   // The citation goes to the side chat's own draft, unsent; this thread's draft stays as it is.
   const askInSideChatStable = useStableCallback((citation: AssistantCitation) =>
@@ -3981,6 +4054,55 @@ export default function ChatView(props: ChatViewProps) {
     worktreePath: detailsWorktreePath,
   } = activeThread;
   const detailsTaskList = embedded ? null : findLatestTaskList(serverProjection);
+  const isConfirmedPersonalAssistant =
+    isServerThread && personal && serverConfig?.pavraAssistant === true;
+  const composerSendDisabledReason = !canOperateThread
+    ? gt`This connection cannot change threads.`
+    : ((missingWorkspace && !queuedRunEdit.isEditing ? gt`Workspace folder missing` : null) ??
+      threadHandoffSendBlockReason(activeThreadShell, messages) ??
+      (isEnvironmentChanging
+        ? gt`Preparing machine`
+        : isRevertingCheckpoint
+          ? gt`Rewinding conversation`
+          : feedbackUploading
+            ? gt`Sending feedback`
+            : threadDetailLoading
+              ? gt`Messages loading`
+              : worktreeSetupBlocksSend
+                ? gt`Preparing worktree`
+                : projectCloneSendBlockReason));
+  const pavraTaskProgressSupported =
+    isServerThread &&
+    activeThreadRef !== null &&
+    isPavraTaskProgressSupported({
+      threadId: activeThreadRef.threadId,
+      serverConfig,
+    });
+  const personalAssistantWelcome =
+    isConfirmedPersonalAssistant &&
+    !isPavraSideChat(routeThreadRef.threadId) &&
+    !setupRequired &&
+    activeEnvironment?.connection.phase === "connected" &&
+    composerMounted &&
+    composerSendDisabledReason === null &&
+    activePendingApproval === null &&
+    activePendingUserInput === null &&
+    !queuedRunEdit.isEditing &&
+    threadStatus === "live" &&
+    serverProjection !== null &&
+    (activeThreadShell?.latestRun ?? null) === null &&
+    activeMessageCount === 0 &&
+    serverProjection.runs.length === 0 &&
+    serverVisibleTurnItems.length === 0 &&
+    !serverThreadHistory.hasMoreHistory &&
+    (serverThreadHistory.gaps?.length ?? 0) === 0 &&
+    serverThreadHistory.error === null &&
+    !hasDeferredTurnWork
+      ? {
+          showMachines: pavraTaskProgressSupported,
+          onPickPrompt: insertPersonalAssistantStarterStable,
+        }
+      : null;
 
   const content = (
     <div
@@ -4035,6 +4157,7 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               isServerThread={isServerThread}
+              isPersonalAssistant={isConfirmedPersonalAssistant}
               activeThreadTitle={activeThread.title}
               activeThreadLinkOrigin={
                 activeThreadShell?.linkOrigin == null
@@ -4055,7 +4178,7 @@ export default function ChatView(props: ChatViewProps) {
           </header>
         )}
 
-        <div className="relative flex min-h-0 min-w-0 flex-1">
+        <AssistantChatBody>
           <ThreadFindCanvas
             findOptions={{
               skills: timelineSkills,
@@ -4086,7 +4209,9 @@ export default function ChatView(props: ChatViewProps) {
               onOpenProviderSetup={openProviderSetupStable}
               threadId={activeThread.id}
               threadError={
-                workspaceError && threadErrorIsServerRuntimeError ? null : timelineThreadError
+                setupRequired || (workspaceError && threadErrorIsServerRuntimeError)
+                  ? null
+                  : timelineThreadError
               }
               threadErrorClass={
                 threadErrorIsServerRuntimeError ? (serverRuntime?.lastErrorClass ?? null) : null
@@ -4185,7 +4310,7 @@ export default function ChatView(props: ChatViewProps) {
                   announceTurnStatus={!isProviderSubagent}
                   onOpenToolDiff={parentPanel?.openToolDiff ?? onOpenToolDiffStable}
                   // A fork would promote the side chat.
-                  {...(embedded ? {} : { onForkFromRun: onForkFromRunStable })}
+                  {...(embedded || pavraAgent ? {} : { onForkFromRun: onForkFromRunStable })}
                   onOpenThread={onOpenRelatedThreadStable}
                   subagentRequests={subagentRequests}
                   parentThreadLink={parentThreadLink}
@@ -4213,7 +4338,13 @@ export default function ChatView(props: ChatViewProps) {
                   onIsAtEndChange={onIsAtEndChangeStable}
                   onViewportAttach={attachTimelineViewport}
                   onFooterGrow={onTimelineFooterGrowStable}
-                  hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
+                  hideEmptyPlaceholder={
+                    setupRequired ||
+                    isDraftHeroState ||
+                    threadDetailLoading ||
+                    (isConfirmedPersonalAssistant && personalAssistantWelcome === null)
+                  }
+                  personalAssistantWelcome={personalAssistantWelcome}
                   emptyPlaceholderInset={composerReservedHeight}
                   topFadeEnabled={!hasTimelineTopBanner}
                   {...(threadHistoryControls === undefined
@@ -4282,6 +4413,14 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
+                    {pavraTaskProgressSupported && activeThreadRef ? (
+                      <PavraTaskProgress
+                        key={activeThreadKey}
+                        threadRef={activeThreadRef}
+                        timestampFormat={timestampFormat}
+                        onOpenThread={onOpenRelatedThreadStable}
+                      />
+                    ) : null}
                     <ChildThreadApprovals threadRef={activeThreadRef} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
@@ -4314,7 +4453,25 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
-                            {!composerMounted ? null : (
+                            {!composerMounted ? null : setupRequired &&
+                              !activePendingApproval &&
+                              !activePendingUserInput ? (
+                              <div className="flex items-center justify-center gap-2 p-4">
+                                <Button
+                                  onClick={() => void navigate({ to: "/settings/assistant" })}
+                                >
+                                  {gt`Complete setup`}
+                                </Button>
+                                {canInterruptRunningThread ? (
+                                  <Button
+                                    variant="outline"
+                                    onClick={() => void onInterruptStable()}
+                                  >
+                                    {gt`Stop`}
+                                  </Button>
+                                ) : null}
+                              </div>
+                            ) : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
@@ -4356,25 +4513,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 canResume={canResume && missingWorkspace === null}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
-                                sendDisabledReason={
-                                  !canOperateThread
-                                    ? gt`This connection cannot change threads.`
-                                    : ((missingWorkspace && !queuedRunEdit.isEditing
-                                        ? gt`Workspace folder missing`
-                                        : null) ??
-                                      threadHandoffSendBlockReason(activeThreadShell, messages) ??
-                                      (isEnvironmentChanging
-                                        ? gt`Preparing machine`
-                                        : isRevertingCheckpoint
-                                          ? gt`Rewinding conversation`
-                                          : feedbackUploading
-                                            ? gt`Sending feedback`
-                                            : threadDetailLoading
-                                              ? gt`Messages loading`
-                                              : worktreeSetupBlocksSend
-                                                ? gt`Preparing worktree`
-                                                : projectCloneSendBlockReason))
-                                }
+                                sendDisabledReason={composerSendDisabledReason}
                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                 scrollToEndShown={showScrollToBottom && !isThreadFindActive}
                                 bannerItems={
@@ -4664,8 +4803,8 @@ export default function ChatView(props: ChatViewProps) {
                   onUpdateProjectScript={updateProjectScriptStable}
                   onDeleteProjectScript={deleteProjectScriptStable}
                   usage={{
-                    providerInstanceId: activeProviderInstanceId,
-                    model: activeUsageModel,
+                    providerInstanceId: personal ? null : activeProviderInstanceId,
+                    model: personal ? null : activeUsageModel,
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
@@ -4683,7 +4822,7 @@ export default function ChatView(props: ChatViewProps) {
               </>
             )}
           </ThreadFindCanvas>
-        </div>
+        </AssistantChatBody>
 
         {embedded ? null : (
           <ChatTerminalDrawers
@@ -4804,7 +4943,29 @@ export default function ChatView(props: ChatViewProps) {
       checkpoints={serverProjection?.checkpoints}
       checkpointScopes={serverProjection?.checkpointScopes}
     >
-      {content}
+      {isConfirmedPersonalAssistant &&
+      !setupRequired &&
+      !embedded &&
+      activeThreadRef &&
+      supportsAssistantWorkspace(activeThreadRef.threadId, serverConfig) ? (
+        <AssistantWorkspace
+          key={activeThreadKey}
+          threadRef={activeThreadRef}
+          tasksSupported={
+            serverConfig?.pavraMachine?.role === "coordinator" &&
+            serverConfig.pavraMachine.taskProgress === true
+          }
+          timestampFormat={timestampFormat}
+          onOpenThread={onOpenRelatedThreadStable}
+          onDraft={insertPersonalAssistantStarterStable}
+          onRevealMessage={revealMessage}
+          onSettings={() => void navigate({ to: "/settings/assistant" })}
+        >
+          {content}
+        </AssistantWorkspace>
+      ) : (
+        content
+      )}
     </FileMetadataThreadProvider>
   );
 }

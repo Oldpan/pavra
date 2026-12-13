@@ -1,4 +1,5 @@
 import { msg } from "gt-i18n";
+import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { createStackNavigator } from "nitro-ui-navigation";
 
 import { BrowserPreviewScreen } from "../features/browser/BrowserPreviewScreen.tsx";
@@ -44,6 +45,7 @@ import { LinkedThreadScreen } from "../features/thread/LinkedThreadScreen.tsx";
 import { McpAppScreen } from "../features/thread/McpApp.tsx";
 import { ThreadAgentsScreen } from "../features/thread/ThreadAgentsScreen.tsx";
 import { ThreadBackgroundWorkScreen } from "../features/thread/ThreadBackgroundWorkScreen.tsx";
+import { PavraTaskDetailScreen } from "../features/pavra/PavraTaskProgressCard.tsx";
 import { NativeChildWorkSheet } from "../features/thread/NativeChildWorkSheet.tsx";
 import { ThreadGuestShareScreen } from "../features/thread/ThreadGuestShareScreen.tsx";
 import { ThreadHandoffSheet } from "../features/thread/ThreadHandoffSheet.tsx";
@@ -265,6 +267,11 @@ export function detailScreens(m: MessageResolver) {
         name="ThreadBackgroundWork"
         component={ThreadBackgroundWorkScreen}
         options={{ title: m(msg("Background work")) }}
+      />
+      <DetailStack.Screen
+        name="PavraTaskDetail"
+        component={PavraTaskDetailScreen}
+        options={{ title: pavraTaskCopy(m).tasks }}
       />
       <DetailStack.Screen
         name="Workflows"

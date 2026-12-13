@@ -6,6 +6,8 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
+import "~/index.css";
+import { startMainAppLocationTracking } from "./sidebar/mainAppLocation";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import {
@@ -34,6 +36,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 }));
 
 async function openBootstrapThread(codex: Record<string, unknown>) {
+  await page.viewport(1360, 850);
   const thread = { ...threadWithHistory("thread-bootstrap", 0), title: "New thread" };
   const environment = installFakeEnvironment([thread], {
     providers: [codex, CLAUDE_PROVIDER],
@@ -102,3 +105,103 @@ it("keeps Codex while it is still being checked", async () => {
 
   await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
 });
+
+it.each(["first use", "signed out"])(
+  "keeps the personal assistant in its own conversation through setup (%s)",
+  async (scenario) => {
+    const expired = scenario === "signed out";
+    await page.viewport(expired ? 1380 : 414, expired ? 880 : 896);
+    const thread = threadWithHistory(
+      expired ? "pavra-assistant-expired" : "pavra-assistant-setup",
+      expired ? 2 : 0,
+    );
+    const grok = {
+      ...CODEX_PROVIDER,
+      driver: "cursor",
+      instanceId: "cursor",
+      displayName: "Grok Build",
+      models: [{ slug: "grok-test", name: "Grok Test", isCustom: false, capabilities: null }],
+    };
+    const expected = expired
+      ? { instanceId: "cursor", model: "grok-test" }
+      : { instanceId: "codex", model: "gpt-5.5" };
+    using _environment = installFakeEnvironment([thread], {
+      assistant: true,
+      acceptCommands: true,
+      ...(expired
+        ? {
+            settings: {
+              pavraAssistantModel: thread.modelSelection,
+              defaultModelSelection: expected,
+              providerInstances: { cursor: { driver: "cursor", enabled: true } },
+            },
+            providers: [{ ...CODEX_PROVIDER, auth: { status: "unauthenticated" } }, grok],
+          }
+        : { providers: [CODEX_PROVIDER, CLAUDE_PROVIDER] }),
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const history = createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] });
+    const router = getRouter(history);
+    await router.load();
+    using _tracking = { [Symbol.dispose]: startMainAppLocationTracking(router) };
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    const setup = page.getByRole("button", { name: "Complete setup" });
+    const editor = page.getByTestId("composer-editor");
+    await expect.element(setup).toBeVisible();
+    await expect.element(editor).not.toBeInTheDocument();
+    const starter = page.getByRole("button", { name: "Plan my day" });
+    await expect.element(starter).not.toBeInTheDocument();
+    if (expired) {
+      await expect
+        .element(page.getByText(`${thread.id}: question 1`, { exact: true }).first())
+        .toBeVisible();
+    }
+    const modelLabel = expired ? /Grok Test/ : /GPT-5\.5/;
+    await expect.element(page.getByText(/Grok Test|GPT-5\./)).not.toBeInTheDocument();
+    await setup.click();
+    if (expired) {
+      await expect.element(page.getByText(/The saved model is unavailable/)).toBeVisible();
+    }
+    await page
+      .getByRole("button", { name: expired ? "gpt-5.4" : "Choose a model", exact: true })
+      .click();
+    await page.getByRole("option", { name: modelLabel }).click();
+    await expect.element(page.getByRole("button", { name: modelLabel })).toBeVisible();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await expect.element(page.getByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+    if (!expired) {
+      await starter.click();
+      await vi.waitFor(() => {
+        expect(editor.element().textContent).toContain("Help me plan today.");
+        expect(editor.element().contains(document.activeElement)).toBe(true);
+      });
+      await page.getByRole("button", { name: "Get to know me" }).click();
+      expect(editor.element().textContent).toContain("Help me plan today.");
+      expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(
+        false,
+      );
+      await userEvent.keyboard("{Control>}a{/Control}{Backspace}");
+    }
+    const expand = page.getByRole("button", { name: "Expand composer" });
+    if (expand.query()) await expand.click();
+    await expect.element(editor).toBeVisible();
+    await expect.element(page.getByText(/Grok Test|GPT-5\./)).not.toBeInTheDocument();
+    await userEvent.click(editor);
+    await userEvent.keyboard("hello{Enter}");
+    await vi.waitFor(() =>
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({
+          type: "message.dispatch",
+          threadId: thread.id,
+          modelSelection: expect.objectContaining(expected),
+        }),
+      ),
+    );
+    expect(
+      dispatchedCommands().some((command) => command.type === "thread.model-selection.set"),
+    ).toBe(false);
+  },
+);

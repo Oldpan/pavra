@@ -9,6 +9,8 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
   AuthEnvironmentScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -22,6 +24,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  CommandId,
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
@@ -198,6 +201,8 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
+import { parseNetwork } from "./pavra/network.ts";
+import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
@@ -1695,6 +1700,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(StorageCleanup.StorageCleanup)({}),
   Layer.mock(DatabaseStorage.DatabaseStorage)({}),
   Layer.mock(TerminalManager.TerminalManager)({}),
+  Layer.mock(PavraTaskEngine.PavraTaskEngine)({}),
   Layer.mock(PavraAssistant)({
     network: null,
     provision: Effect.void,
@@ -2293,12 +2299,44 @@ it.effect(
     ),
 );
 
-it.effect("a scratch folder whose Git check recovers after the snapshot reaches the client", () =>
+const checkLateBindings = (authorized: boolean) =>
   Effect.gen(function* () {
     const gitAnswers = yield* Deferred.make<void>();
+    const commandReady = yield* Deferred.make<void>();
+    const machine = {
+      role: "coordinator",
+      name: "Spark",
+      supervisorThreadId: ThreadId.make("pavra-supervisor-test"),
+      taskProgress: true,
+    } as const;
+    const projectId = ProjectId.make("assistant-project");
+    let provisioned = false;
+    const network = parseNetwork(
+      JSON.stringify({
+        version: 1,
+        name: machine.name,
+        role: machine.role,
+        relayUrl: "ws://127.0.0.1:24931",
+        secretKey: "a".repeat(64),
+        registrationKey: "b".repeat(64),
+        members: [],
+        projects: [],
+      }),
+    );
     const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
     const configRpcServices = Layer.mergeAll(
       layerUnusedConfigRpcServices,
+      Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+        awaitCommandReady: Deferred.await(commandReady),
+      }),
+      Layer.mock(PavraAssistant)({
+        network,
+        features: () => ({
+          pavraAssistant: true,
+          pavraAssistantModelSettings: { projectId: provisioned ? projectId : null },
+          ...(provisioned ? { pavraMachine: machine } : {}),
+        }),
+      }),
       Layer.mock(ExternalLauncher.ExternalLauncher)({
         resolveAvailableEditors: () => Effect.succeed([]),
         resolveSettledAvailableEditors: () => Effect.succeed([]),
@@ -2358,7 +2396,9 @@ it.effect("a scratch folder whose Git check recovers after the snapshot reaches 
             sessionId: AuthSessionId.make("config-scratch-test"),
             subject: "config-scratch-test",
             method: "browser-session-cookie",
-            scopes: [],
+            scopes: authorized
+              ? [AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFilesystemWriteScope]
+              : [AuthOrchestrationOperateScope],
           },
           {},
           yield* ServerBrowser.ServerBrowser,
@@ -2372,19 +2412,32 @@ it.effect("a scratch folder whose Git check recovers after the snapshot reaches 
       _tag: "Request",
       id: requestId,
       tag: WS_METHODS.subscribeServerConfig,
-      payload: {},
+      payload: { discoveryDeltas: true },
       headers: Headers.empty,
     });
 
     const snapshot = yield* Queue.take(responses);
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
     assert.isUndefined(snapshot.config.scratchWorkspaceRoot);
+    assert.isUndefined(snapshot.config.pavraMachine);
+    assert.equal(snapshot.config.pavraAssistant, authorized ? true : undefined);
     yield* server.write(0, { _tag: "Ack", requestId });
 
+    provisioned = true;
+    yield* Deferred.succeed(commandReady, undefined);
+    if (authorized) {
+      const bound = yield* Queue.take(responses);
+      if (bound.type !== "snapshot") return yield* Effect.die("Expected the supervisor binding");
+      assert.deepEqual(bound.config.pavraMachine, machine);
+      assert.equal(bound.config.pavraAssistantModelSettings?.projectId, projectId);
+      yield* server.write(0, { _tag: "Ack", requestId });
+    }
     yield* Deferred.succeed(gitAnswers, undefined);
     const recovered = yield* Queue.take(responses);
     if (recovered.type !== "snapshot") return yield* Effect.die("Expected a config snapshot");
     assert.equal(recovered.config.scratchWorkspaceRoot, "/t3/scratch");
+    assert.deepEqual(recovered.config.pavraMachine, authorized ? machine : undefined);
+    assert.equal(recovered.config.pavraAssistant, authorized ? true : undefined);
 
     yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
   }).pipe(
@@ -2395,7 +2448,14 @@ it.effect("a scratch folder whose Git check recovers after the snapshot reaches 
         Layer.mock(ServerBrowser.ServerBrowser)({}),
       ),
     ),
-  ),
+  );
+
+it.effect("late Pavra and scratch bindings survive the initial config snapshot", () =>
+  checkLateBindings(true),
+);
+
+it.effect("late discovery keeps the Pavra binding private without filesystem access", () =>
+  checkLateBindings(false),
 );
 
 it.effect("access changes made while the snapshot loads reach the client after it", () =>
@@ -7039,4 +7099,230 @@ it.effect("vcs.refreshStatus omits the full status payload when omitResult is tr
       { cwd: "/repo", localOnly: true },
     ]);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+const pavraNativeThreadRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      | typeof ORCHESTRATION_V2_WS_METHODS.launchThread
+      | typeof ORCHESTRATION_V2_WS_METHODS.dispatchCommand
+    > =>
+      tag !== ORCHESTRATION_V2_WS_METHODS.launchThread &&
+      tag !== ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  ),
+);
+
+it.effect(
+  "ws launchThread and dispatchCommand clamp client creationSource and reject Pavra reserved targets",
+  () =>
+    Effect.gen(function* () {
+      const scopes = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+      const launched: Array<{
+        readonly creationSource: string;
+        readonly pavraAllowed: boolean;
+      }> = [];
+      const dispatched: Array<{
+        readonly type: string;
+        readonly creationSource?: string;
+      }> = [];
+      const now = DateTime.makeUnsafe("2026-10-23T00:00:00.000Z");
+      const defaultProviderId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: defaultProviderId, model: "gpt-5.4" };
+      const normalProjectId = ProjectId.make("project:ws-ordinary");
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(AnalyticsService.AnalyticsService)({ record: () => Effect.succeed(false) }),
+        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+          enqueueCommand: (effect) => effect,
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+          resolveClientWorkspaceStrategy: (input) => Effect.succeed(input.workspaceStrategy),
+          checkWorktreeBase: () => Effect.void,
+          launch: (input) =>
+            Effect.gen(function* () {
+              const pavraAllowed = yield* Orchestrator.AllowPavraThreadCreate;
+              launched.push({ creationSource: input.creationSource, pavraAllowed });
+              const threadId = input.threadId ?? ThreadId.make("thread:ws-launched");
+              return {
+                threadId,
+                resumed: false,
+                projection: {
+                  thread: {
+                    createdBy: input.createdBy,
+                    creationSource: input.creationSource,
+                    id: threadId,
+                    projectId: input.projectId,
+                    title: input.title,
+                    providerInstanceId: input.modelSelection.instanceId,
+                    modelSelection: input.modelSelection,
+                    runtimeMode: input.runtimeMode,
+                    interactionMode: input.interactionMode,
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                      rootThreadId: threadId,
+                    },
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                  runs: [],
+                  attempts: [],
+                  nodes: [],
+                  subagents: [],
+                  providerSessions: [],
+                  providerThreads: [],
+                  providerTurns: [],
+                  runtimeRequests: [],
+                  messages: [],
+                  plans: [],
+                  turnItems: [],
+                  checkpointScopes: [],
+                  checkpoints: [],
+                  contextHandoffs: [],
+                  contextTransfers: [],
+                  visibleTurnItems: [],
+                  updatedAt: now,
+                },
+              };
+            }),
+        }),
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push({
+                type: command.type,
+                ...("creationSource" in command && command.creationSource !== undefined
+                  ? { creationSource: command.creationSource }
+                  : {}),
+              });
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      );
+      const client = yield* RpcTest.makeClient(pavraNativeThreadRpcs).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("pavra-ws-boundary-test"),
+              subject: "pavra-ws-boundary-test",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+
+      // Launch targeting Pavra project or reserved thread ID fails even with forged creationSource="server".
+      const launchIntoPavra = yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+        commandId: CommandId.make("ws-launch-pavra-project"),
+        projectId: ProjectId.make("pavra-home-ws"),
+        threadId: ThreadId.make("pavra-assistant-ws"),
+        title: "Forged",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        creationSource: "server",
+      }).pipe(Effect.flip);
+      assert.equal(launchIntoPavra._tag, "OrchestrationV2ThreadLaunchError");
+      assert.include(launchIntoPavra.message, "Pavra");
+
+      const launchReservedId = yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+        commandId: CommandId.make("ws-launch-pavra-id"),
+        projectId: normalProjectId,
+        threadId: ThreadId.make("pavra-supervisor-ws"),
+        title: "Forged",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        creationSource: "server",
+      }).pipe(Effect.flip);
+      assert.equal(launchReservedId._tag, "OrchestrationV2ThreadLaunchError");
+
+      // Dispatch thread.create targeting Pavra fails before reaching ThreadManagementService.
+      const createIntoPavra = yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+        type: "thread.create",
+        commandId: CommandId.make("ws-create-pavra"),
+        projectId: ProjectId.make("pavra-home-ws"),
+        threadId: ThreadId.make("pavra-assistant-ws"),
+        title: "Forged",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "server",
+      }).pipe(Effect.flip);
+      assert.equal(createIntoPavra._tag, "OrchestrationV2DispatchCommandError");
+      assert.equal(launched.length, 0);
+      assert.equal(dispatched.length, 0);
+
+      // Even a forged origin must leave reserved role creation disabled.
+      yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+        commandId: CommandId.make("ws-launch-forged-normal"),
+        projectId: normalProjectId,
+        title: "Normal web",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        creationSource: "server",
+      });
+      yield* client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+        commandId: CommandId.make("ws-launch-mobile-normal"),
+        projectId: normalProjectId,
+        title: "Normal mobile",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        creationSource: "mobile",
+      });
+      yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+        type: "thread.create",
+        commandId: CommandId.make("ws-create-normal-forged"),
+        projectId: normalProjectId,
+        threadId: ThreadId.make("thread:ws-ordinary"),
+        title: "Normal",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "server",
+      });
+      assert.deepEqual(launched, [
+        { creationSource: "web", pavraAllowed: false },
+        { creationSource: "mobile", pavraAllowed: false },
+      ]);
+      assert.deepEqual(dispatched, [{ type: "thread.create", creationSource: "web" }]);
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

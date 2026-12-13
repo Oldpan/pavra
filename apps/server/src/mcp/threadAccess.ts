@@ -31,7 +31,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import { fencingLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { isPavraAgentScope } from "./pavraPolicy.ts";
+import { isPavraAgentScope, canAccessPavraThread, pavraThreadAccessDenied } from "./pavraPolicy.ts";
 
 const delegatedTaskPrefix = "thread:delegated-task:";
 
@@ -333,6 +333,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
 >(threadId?: ThreadId, fields: ReadonlyArray<K> = [], filter?: ProjectionRecordFilter) {
   const context = yield* readCaller();
   const targetId = yield* resolveThreadId(context, threadId);
+  if (!canAccessPavraThread(context.scope, targetId)) return yield* pavraThreadAccessDenied();
   const shell = yield* context.threads.getThreadShell(targetId).pipe(Effect.mapError(unavailable));
   if (shell === null || shell.deletedAt !== null) {
     return yield* threadNotFound(

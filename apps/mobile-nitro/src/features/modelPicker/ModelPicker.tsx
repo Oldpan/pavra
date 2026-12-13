@@ -1,9 +1,11 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
+import { selectableProviderOptionChoices } from "@t3tools/client-runtime/model-traits";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
 import {
   DEFAULT_SERVER_SETTINGS,
+  isPavraPersonalThread,
   managedRuntimeModeDenial,
   type EnvironmentId,
   type ModelSelection,
@@ -13,6 +15,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue } from "@t3tools/shared/model";
+import { assistantPickerConfig, resolveAssistantModel } from "@t3tools/shared/pavra/assistantModel";
 import { themeColorWithAlpha } from "@t3tools/shared/mobileTheme";
 import {
   modelFavoriteChanges,
@@ -88,11 +91,16 @@ export type DraftModelPickerTarget = {
   readonly onSelectModel: (selection: ModelSelection) => void;
   readonly onUpdateRuntimeMode: (runtimeMode: RuntimeMode) => void;
 };
-type PickerTarget = ThreadRef | DraftModelPickerTarget;
+type AssistantPickerTarget = Pick<DraftModelPickerTarget, "environmentId" | "onSelectModel"> & {
+  readonly kind: "assistant";
+};
+type PickerTarget = ThreadRef | DraftModelPickerTarget | AssistantPickerTarget;
 type Rail = "favorites" | string;
 
-function isDraftTarget(target: PickerTarget | null): target is DraftModelPickerTarget {
-  return target !== null && "kind" in target && target.kind === "draft";
+function isDraftTarget(
+  target: PickerTarget | null,
+): target is DraftModelPickerTarget | AssistantPickerTarget {
+  return target !== null && "kind" in target;
 }
 
 // apps/mobile's RUNTIME_MODE_CHOICES labels.
@@ -144,13 +152,15 @@ export function useThreadPicks(ref: ThreadRef | null) {
       : NO_PROJECT,
   );
   const selection: ModelSelection | null =
-    settings.modelSelection ??
-    (shell
-      ? resolveUnstartedThreadModelSelection(shell, config?.providers ?? [], () =>
-          defaultNewThreadModel(config, project),
-        )
-      : null) ??
-    (draftProjectId ? defaultNewThreadModel(config, project) : null);
+    ref && isPavraPersonalThread(ref.threadId)
+      ? (config?.settings.pavraAssistantModel ?? null)
+      : (settings.modelSelection ??
+        (shell
+          ? resolveUnstartedThreadModelSelection(shell, config?.providers ?? [], () =>
+              defaultNewThreadModel(config, project),
+            )
+          : null) ??
+        (draftProjectId ? defaultNewThreadModel(config, project) : null));
   const options = buildModelOptions(config, selection, projectId);
   const current = findModelOption(config, options, selection);
   return {
@@ -552,25 +562,27 @@ function OptionsCardView(props: { readonly state: OptionsState; readonly bottomI
       });
     }
   }
-  rows.push({
-    key: "runtime",
-    node: (
-      <OptionMenuRow
-        label={runtimeTitle}
-        value={runtimeLabel === undefined ? state.runtimeMode : m(runtimeLabel)}
-        items={state.runtimeModes.map((choice) => ({
-          id: choice.mode,
-          title: m(choice.label),
-          on: choice.mode === state.runtimeMode,
-        }))}
-        onSelect={(id) => {
-          const choice = state.runtimeModes.find((candidate) => candidate.mode === id);
-          if (choice) actions?.current.setRuntimeMode(choice.mode);
-        }}
-      />
-    ),
-  });
+  if (state.runtimeModes.length > 0)
+    rows.push({
+      key: "runtime",
+      node: (
+        <OptionMenuRow
+          label={runtimeTitle}
+          value={runtimeLabel === undefined ? state.runtimeMode : m(runtimeLabel)}
+          items={state.runtimeModes.map((choice) => ({
+            id: choice.mode,
+            title: m(choice.label),
+            on: choice.mode === state.runtimeMode,
+          }))}
+          onSelect={(id) => {
+            const choice = state.runtimeModes.find((candidate) => candidate.mode === id);
+            if (choice) actions?.current.setRuntimeMode(choice.mode);
+          }}
+        />
+      ),
+    });
 
+  if (rows.length === 0) return null;
   return (
     <View
       layout={{
@@ -656,15 +668,25 @@ function ModelPickerContent() {
   const draftConfig = useAtomValue(
     serverEnvironment.configValueAtom(draftTarget?.environmentId ?? null),
   );
+  const assistant = draftTarget?.kind === "assistant";
+  const draftSelection = assistant
+    ? ((draftConfig && resolveAssistantModel(draftConfig)?.selection) ?? null)
+    : (draftTarget?.selection ?? null);
   const draftOptions = draftTarget
-    ? buildModelOptions(draftConfig, draftTarget.selection, draftTarget.projectId)
+    ? buildModelOptions(
+        assistant && draftConfig ? assistantPickerConfig(draftConfig) : draftConfig,
+        draftSelection,
+        assistant
+          ? (draftConfig?.pavraAssistantModelSettings?.projectId ?? null)
+          : draftTarget.projectId,
+      )
     : [];
   const draftCurrent = draftTarget
-    ? findModelOption(draftConfig, draftOptions, draftTarget.selection)
+    ? findModelOption(draftConfig, draftOptions, draftSelection)
     : null;
   const config = draftTarget ? draftConfig : threadPicks.config;
   const options = draftTarget ? draftOptions : threadPicks.options;
-  const appliedSelection = draftTarget ? draftTarget.selection : threadPicks.selection;
+  const appliedSelection = draftTarget ? draftSelection : threadPicks.selection;
   const applied = draftTarget ? draftCurrent : threadPicks.current;
   const staged = useAtomValue(pendingAtom);
   const picked =
@@ -675,7 +697,8 @@ function ModelPickerContent() {
   // The sheet shows the picked model and its options until they are applied or discarded.
   const selection = pending && staged ? staged.selection : appliedSelection;
   const current = pending ?? applied;
-  const runtimeMode = draftTarget ? draftTarget.runtimeMode : threadPicks.runtimeMode;
+  const runtimeMode =
+    draftTarget?.kind === "draft" ? draftTarget.runtimeMode : threadPicks.runtimeMode;
 
   const favorites = resolveModelPreferences(config?.settings ?? DEFAULT_SERVER_SETTINGS).favorites;
   const providers = config?.providers ?? [];
@@ -724,18 +747,24 @@ function ModelPickerContent() {
       }))
     : filtered;
 
-  const descriptors = optionDescriptors(current, selection);
+  const descriptors = optionDescriptors(current, selection).map((descriptor) =>
+    assistant && descriptor.type === "select"
+      ? { ...descriptor, options: selectableProviderOptionChoices(descriptor) }
+      : descriptor,
+  );
   // Runtime applies at once, to the applied model, so a pick narrows the choices rather than
   // offering a mode the applied model lacks.
   const supportsRuntimeMode = (option: ModelOption | null, mode: RuntimeMode) =>
     option?.supportedRuntimeModes === undefined || option.supportedRuntimeModes.includes(mode);
-  const runtimeModes = RUNTIME_MODE_CHOICES.filter(
-    (choice) =>
-      supportsRuntimeMode(current, choice.mode) &&
-      supportsRuntimeMode(applied, choice.mode) &&
-      (managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined ||
-        choice.mode === runtimeMode),
-  );
+  const runtimeModes = assistant
+    ? []
+    : RUNTIME_MODE_CHOICES.filter(
+        (choice) =>
+          supportsRuntimeMode(current, choice.mode) &&
+          supportsRuntimeMode(applied, choice.mode) &&
+          (managedRuntimeModeDenial(config?.managedPolicy, choice.mode) === undefined ||
+            choice.mode === runtimeMode),
+      );
 
   const actionsRef = useRef<PickerActions>({
     selectRail: () => {},
@@ -763,7 +792,7 @@ function ModelPickerContent() {
       confirm: () => {
         if (target === null || pending === null || selection === null) return;
         if (isDraftTarget(target)) {
-          appAtomRegistry.set(targetAtom, { ...target, selection });
+          if (target.kind === "draft") appAtomRegistry.set(targetAtom, { ...target, selection });
           target.onSelectModel(selection);
           return;
         }
@@ -804,7 +833,8 @@ function ModelPickerContent() {
           return;
         }
         if (isDraftTarget(target)) {
-          appAtomRegistry.set(targetAtom, { ...target, selection: nextSelection });
+          if (target.kind === "draft")
+            appAtomRegistry.set(targetAtom, { ...target, selection: nextSelection });
           target.onSelectModel(nextSelection);
           return;
         }
@@ -813,6 +843,7 @@ function ModelPickerContent() {
       setRuntimeMode: (mode) => {
         if (target === null) return;
         if (isDraftTarget(target)) {
+          if (target.kind === "assistant") return;
           appAtomRegistry.set(targetAtom, { ...target, runtimeMode: mode });
           target.onUpdateRuntimeMode(mode);
           return;
@@ -1127,7 +1158,12 @@ function presentModelSheet(target: PickerTarget): void {
 
 /** Opens the native model sheet for `ref`. Its React root is created once and reused. */
 export function openModelPicker(ref: ThreadRef): void {
+  if (isPavraPersonalThread(ref.threadId)) return;
   presentModelSheet(ref);
+}
+
+export function openAssistantModelPicker(target: Omit<AssistantPickerTarget, "kind">): void {
+  presentModelSheet({ ...target, kind: "assistant" });
 }
 
 /** Opens the native model sheet for an external draft (e.g. a scheduled task). */

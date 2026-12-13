@@ -1,3 +1,4 @@
+import type { StaticScreenProps } from "@react-navigation/native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
@@ -10,6 +11,7 @@ import {
   AuthProvidersManageScope,
   isManagedDriverAllowed,
   PROVIDER_DISPLAY_NAMES,
+  type EnvironmentId,
   type ProviderAuthResponse,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -41,15 +43,21 @@ import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
-export function SettingsProviderAccountsRouteScreen() {
+export function SettingsProviderAccountsRouteScreen({
+  route,
+}: StaticScreenProps<{ readonly environmentId: EnvironmentId } | undefined>) {
   const gt = useGT();
   const environmentMenu = useSettingsEnvironmentMenu();
-  const { selectedTargets } = useSettingsEnvironmentFilter();
+  const { availableTargets, selectedTargets: filteredTargets } = useSettingsEnvironmentFilter();
+  const host = route.params?.environmentId;
+  const selectedTargets = host
+    ? availableTargets.filter((entry) => entry.environmentId === host)
+    : filteredTargets;
   const permittedEnvironments = useEnvironmentsWithScope(selectedTargets, AuthProvidersManageScope);
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const insets = useSafeAreaInsets();
   return (
-    <SettingsScreen title={gt`Providers`} menus={[environmentMenu]}>
+    <SettingsScreen title={gt`Providers`} menus={host ? [] : [environmentMenu]}>
       <ScreenScrollView
         className="flex-1"
         contentInsetAdjustmentBehavior="automatic"
@@ -58,7 +66,11 @@ export function SettingsProviderAccountsRouteScreen() {
       >
         {selectedTargets.length === 0 ? (
           <Text className="text-foreground-muted">
-            <T>Select a connected environment.</T>
+            {host ? (
+              gt`Connect to the host of your personal assistant.`
+            ) : (
+              <T>Select a connected environment.</T>
+            )}
           </Text>
         ) : (
           selectedTargets.map((environment) => (

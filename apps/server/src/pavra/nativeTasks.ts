@@ -20,6 +20,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { initialSelection, PavraAssistant } from "./PavraAssistant.ts";
 import type { AgentRole } from "./assistantHome.ts";
 import type { Worker } from "./taskLedger.ts";
+import { summarizeTaskTitle } from "./taskProgress.ts";
 
 export const denied = (message: string) =>
   new OrchestratorMcpFailure({ code: "capability_denied", message });
@@ -190,12 +191,43 @@ export const makeNativeTasks = Effect.gen(function* () {
     return false;
   });
 
-  const notificationRun = Effect.fn("Pavra.notificationRun")(function* (
+  const notificationRuns = Effect.fn("Pavra.notificationRuns")(function* (
     threadId: ThreadId,
-    key: string,
+    keys: readonly string[],
   ) {
     const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
-    return currentRun(runs, message(key));
+    return keys.flatMap((key) => {
+      const run = currentRun(runs, message(key));
+      return run ? [run] : [];
+    });
   });
-  return { list, requireProject, tell, start, inspect, interrupt, notificationRun };
+
+  const workerLinks = Effect.fn("Pavra.workerLinks")(function* (workers: readonly Worker[]) {
+    const links: Array<{ readonly threadId: ThreadId; readonly title: string }> = [];
+    for (const worker of workers) {
+      if (!worker.started || !allowed(worker.projectId)) continue;
+      const project = yield* projects.getById(worker.projectId);
+      if (
+        Option.isNone(project) ||
+        project.value.deletedAt !== null ||
+        project.value.archivedAt !== null
+      )
+        continue;
+      const shell = yield* threads.getThreadShell(worker.threadId);
+      if (
+        !shell ||
+        shell.deletedAt !== null ||
+        shell.projectId !== worker.projectId ||
+        shell.worktreePath !== null
+      )
+        continue;
+      links.push({
+        threadId: worker.threadId,
+        title: summarizeTaskTitle(shell.title.trim() ? shell.title : worker.text),
+      });
+    }
+    return links;
+  });
+
+  return { list, requireProject, tell, start, inspect, interrupt, notificationRuns, workerLinks };
 });

@@ -4,6 +4,8 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  isPavraAgentThread,
+  isPavraAssistantProject,
   type ChatAttachment,
   type MessageId,
   type ModelSelection,
@@ -72,6 +74,24 @@ import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+
+function isInternalPavraHomeLaunch(input: ThreadLaunchInput): boolean {
+  return (
+    input.createdBy === "user" &&
+    input.creationSource === "server" &&
+    input.initialMessage === undefined &&
+    input.reuseExistingThread !== true &&
+    input.importedNativeThread === undefined &&
+    input.linkOrigin === undefined &&
+    input.delegatedFrom === undefined &&
+    input.workflowRun === undefined &&
+    input.workspaceStrategy.type === "root" &&
+    input.threadId !== undefined &&
+    isPavraAgentThread(input.threadId) &&
+    isPavraAssistantProject(input.projectId)
+  );
+}
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -467,6 +487,7 @@ const make = Effect.gen(function* () {
   const checkWorktreeBase: ThreadLaunchService["Service"]["checkWorktreeBase"] = Effect.fn(
     "ThreadLaunchService.checkWorktreeBase",
   )(function* (input) {
+    if (isPavraAssistantProject(input.projectId)) return;
     const strategy = input.workspaceStrategy;
     if (strategy.type !== "worktree") return;
     const commandId = input.commandId;
@@ -1515,6 +1536,21 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      const allowPavraHomeLaunch =
+        isInternalPavraHomeLaunch(request) &&
+        (yield* Orchestrator.AllowPavraThreadCreate) &&
+        Option.isNone(yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext));
+      if (
+        !allowPavraHomeLaunch &&
+        (isPavraAssistantProject(request.projectId) ||
+          (request.threadId !== undefined && isPavraAgentThread(request.threadId)))
+      ) {
+        return yield* mapError(
+          request,
+          "create-thread",
+          request.threadId,
+        )("Pavra assistant projects and reserved role threads can only be created through Pavra.");
+      }
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1543,11 +1579,14 @@ const make = Effect.gen(function* () {
       }
 
       const launchReceipt = yield* readReceipt(input, input.commandId);
-      yield* threads.assertProviderInstanceEnabled({
-        projectId: input.projectId,
-        commandId: input.commandId,
-        instanceId: input.modelSelection.instanceId,
-      });
+      // Opening an empty assistant home must work before any provider has been enabled.
+      if (!allowPavraHomeLaunch) {
+        yield* threads.assertProviderInstanceEnabled({
+          projectId: input.projectId,
+          commandId: input.commandId,
+          instanceId: input.modelSelection.instanceId,
+        });
+      }
       // Recover ids from accepted launch receipts before allocating; retries have no client id and new ids collide with receipts.
       const reusableLaunchReceipt =
         input.threadId === undefined &&
@@ -1562,6 +1601,14 @@ const make = Effect.gen(function* () {
         (yield* ids.allocate
           .thread({ projectId: input.projectId })
           .pipe(Effect.mapError(mapError(input, "create-thread"))));
+
+      if (!allowPavraHomeLaunch && isPavraAgentThread(candidateThreadId)) {
+        return yield* mapError(
+          input,
+          "create-thread",
+          candidateThreadId,
+        )("Pavra assistant projects and reserved role threads can only be created through Pavra.");
+      }
 
       if (reusableLaunchReceipt !== undefined) {
         const shell = yield* threads
@@ -1584,7 +1631,9 @@ const make = Effect.gen(function* () {
       }
 
       const workspaceStrategy: ThreadLaunchWorkspaceStrategy =
-        input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
+        !allowPavraHomeLaunch &&
+        input.workspaceStrategy.type === "root" &&
+        Option.isNone(launchReceipt)
           ? Option.match(
               yield* managedFolders
                 .folderForThread({

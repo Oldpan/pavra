@@ -1,4 +1,8 @@
-import { isPavraAssistantProject } from "@t3tools/contracts";
+import {
+  isPavraAgentThread,
+  isPavraAssistantProject,
+  isPavraPersonalThread,
+} from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
@@ -1725,7 +1729,10 @@ function OpenCommandPaletteDialog(props: {
       icon: <LinkIcon className={ITEM_ICON_CLASS} />,
       run: () => copyPromptLink(plainPromptLink),
     });
-    if (promptLinkRepositoryOf(promptLinkInput.project) !== null) {
+    if (
+      !(activeThread && isPavraPersonalThread(activeThread.id)) &&
+      promptLinkRepositoryOf(promptLinkInput.project) !== null
+    ) {
       const contextLink = composerPromptLink({ ...promptLinkInput, withContext: true });
       if (contextLink !== null) {
         actionItems.push({
@@ -1806,7 +1813,11 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread !== null && canShareActiveThreadWithGuest) {
+  if (
+    activeThread !== null &&
+    !isPavraAgentThread(activeThread.id) &&
+    canShareActiveThreadWithGuest
+  ) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     actionItems.push({
       kind: "action",

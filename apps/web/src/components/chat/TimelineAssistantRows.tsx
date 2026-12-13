@@ -7,7 +7,7 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@t3tools/contracts";
+import { isPavraPersonalThread, MessageId, type TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
@@ -32,10 +32,21 @@ import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { useAssistantActions } from "~/pavra/AssistantActions";
+import {
+  canReactToPersonalAssistantMessage,
+  PERSONAL_ASSISTANT_BUBBLE_CLASS_NAME,
+  PersonalMessageReactionMenu,
+} from "~/pavra/PersonalMessageReactions";
 
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
+  const assistantActions = useAssistantActions();
+  const personalAssistant =
+    assistantActions !== null &&
+    ctx.threadRef !== null &&
+    isPavraPersonalThread(ctx.threadRef.threadId);
   // The timeline holds a streaming message's row while only its text grows.
   const liveText = useAssistantMessageText(
     row.message.streaming ? ctx.threadRef : null,
@@ -47,14 +58,35 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     !row.message.streaming && !row.suppressEmptyResponse && text.trim().length === 0
       ? gt`(empty response)`
       : text;
+  const authorName = personalAssistant
+    ? assistantActions.displayName.trim() || PAVRA.name
+    : PAVRA.name;
+  const showInlineReactionOnly =
+    personalAssistant &&
+    !row.showAssistantMeta &&
+    !row.assistantMetaBelow &&
+    !row.assistantCopyStreaming &&
+    canReactToPersonalAssistantMessage({
+      threadId: ctx.threadRef?.threadId,
+      projectedItem: row.projectedItem,
+      message: row.message,
+      text,
+    });
 
   return (
     <>
-      <div className="relative min-w-0 px-1 py-0.5">
-        <MessageAuthorHeading>{PAVRA.name}</MessageAuthorHeading>
+      <div
+        className={cn(
+          "relative min-w-0 py-0.5",
+          personalAssistant ? "flex flex-col items-start px-0.5 sm:px-1" : "px-1",
+        )}
+      >
+        <MessageAuthorHeading>{authorName}</MessageAuthorHeading>
         <div
+          data-pavra-assistant-bubble={personalAssistant ? "true" : undefined}
           data-thread-find-text="true"
           ref={readAloudHighlightRoot(readAloudId)}
+          className={personalAssistant ? PERSONAL_ASSISTANT_BUBBLE_CLASS_NAME : undefined}
           onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
           onMouseLeave={() => clearReadAloudHover(readAloudId)}
           onClick={(event) => {
@@ -99,9 +131,18 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             <AssistantStatusBadge status="interrupted" />
           </div>
         ) : null}
+        {showInlineReactionOnly ? (
+          <div className="mt-1.5 ps-1">
+            <PersonalMessageReactionMenu
+              actions={assistantActions}
+              messageId={row.message.id}
+              text={text}
+            />
+          </div>
+        ) : null}
         {row.showAssistantMeta ? (
           <AssistantMessageMeta
-            className="mt-1.5"
+            className={cn("mt-1.5", personalAssistant && "ps-1")}
             projectedItem={row.projectedItem}
             message={row.message}
             showCopyButton={row.showAssistantCopyButton}
@@ -120,31 +161,46 @@ export function SentMessageTimelineRow({
   row: Extract<TimelineRow, { kind: "sent-message" }>;
 }) {
   const ctx = use(TimelineRowCtx);
+  const assistantActions = useAssistantActions();
+  const personalAssistant =
+    assistantActions !== null &&
+    ctx.threadRef !== null &&
+    isPavraPersonalThread(ctx.threadRef.threadId);
+  const authorName = personalAssistant
+    ? assistantActions.displayName.trim() || PAVRA.name
+    : PAVRA.name;
 
   return (
-    <div className="min-w-0 px-1 py-0.5">
-      <MessageAuthorHeading>{PAVRA.name}</MessageAuthorHeading>
+    <div
+      className={cn(
+        "min-w-0 py-0.5",
+        personalAssistant ? "flex flex-col items-start px-0.5 sm:px-1" : "px-1",
+      )}
+    >
+      <MessageAuthorHeading>{authorName}</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
-      <AssistantCitationSource
-        messageId={MessageId.make(row.id)}
-        {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-        itemKey={row.id}
-        request={ctx.citationRequest}
-        listRef={ctx.listRef}
-      >
-        <ChatMarkdown
-          text={row.text}
-          previewMarkdownFences
-          cwd={ctx.markdownCwd}
-          threadRef={ctx.threadRef ?? undefined}
-          lineBreaks={shouldPreserveAssistantLineBreaks(row.text)}
-          skills={ctx.skills}
-          headingLevelOffset={MESSAGE_HEADING_LEVEL}
-          onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-          onRunShellCommand={ctx.onRunShellCommand}
-          onImageExpand={ctx.onImageExpand}
-        />
-      </AssistantCitationSource>
+      <div className={personalAssistant ? PERSONAL_ASSISTANT_BUBBLE_CLASS_NAME : undefined}>
+        <AssistantCitationSource
+          messageId={MessageId.make(row.id)}
+          {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+          itemKey={row.id}
+          request={ctx.citationRequest}
+          listRef={ctx.listRef}
+        >
+          <ChatMarkdown
+            text={row.text}
+            previewMarkdownFences
+            cwd={ctx.markdownCwd}
+            threadRef={ctx.threadRef ?? undefined}
+            lineBreaks={shouldPreserveAssistantLineBreaks(row.text)}
+            skills={ctx.skills}
+            headingLevelOffset={MESSAGE_HEADING_LEVEL}
+            onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+            onRunShellCommand={ctx.onRunShellCommand}
+            onImageExpand={ctx.onImageExpand}
+          />
+        </AssistantCitationSource>
+      </div>
     </div>
   );
 }
@@ -235,17 +291,19 @@ function AssistantMessageMeta({
 }) {
   const ctx = use(TimelineRowCtx);
   const m = useMessages();
+  const assistantActions = useAssistantActions();
+  const showReaction =
+    assistantActions !== null &&
+    !copyStreaming &&
+    canReactToPersonalAssistantMessage({
+      threadId: ctx.threadRef?.threadId,
+      projectedItem,
+      message,
+      text: message.text,
+    });
 
-  return (
-    <div
-      className={cn(
-        "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
-        alwaysVisible
-          ? "opacity-100"
-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
-        className,
-      )}
-    >
+  const metaItems = (
+    <>
       {projectedItem && projectedItem.item.status !== "completed" ? (
         <AssistantStatusBadge status={projectedItem.item.status} />
       ) : null}
@@ -271,6 +329,42 @@ function AssistantMessageMeta({
           {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
         </SharedTooltipTrigger>
       )}
+    </>
+  );
+
+  if (showReaction) {
+    return (
+      <div className={cn("flex flex-wrap items-center gap-1.5 text-xs tabular-nums", className)}>
+        <PersonalMessageReactionMenu
+          actions={assistantActions}
+          messageId={message.id}
+          text={message.text}
+        />
+        <div
+          className={cn(
+            "flex items-center gap-2 transition-opacity duration-200",
+            alwaysVisible
+              ? "opacity-100"
+              : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+          )}
+        >
+          {metaItems}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
+        alwaysVisible
+          ? "opacity-100"
+          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+        className,
+      )}
+    >
+      {metaItems}
     </div>
   );
 }

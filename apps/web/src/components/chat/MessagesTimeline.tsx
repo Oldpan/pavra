@@ -169,6 +169,9 @@ import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from 
 import { useClientSettings } from "../../hooks/useSettings";
 import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server";
+import { AssistantWelcome, type AssistantWelcomeProps } from "~/pavra/AssistantWelcome";
+import { computePersonalTimestampRowIds } from "@t3tools/client-runtime/pavra/personalFeedTimestamps";
+import { useAssistantActions } from "~/pavra/AssistantActions";
 
 function timelineListStateFor(identity: string): {
   readonly identity: string;
@@ -366,6 +369,7 @@ interface MessagesTimelineProps {
   onFooterGrow?: () => void;
   findOpen?: boolean;
   hideEmptyPlaceholder?: boolean;
+  personalAssistantWelcome?: AssistantWelcomeProps | null;
   /** Composer space to center the empty state against; held steady through collapse. */
   emptyPlaceholderInset: number;
   topFadeEnabled?: boolean;
@@ -478,6 +482,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onViewportAttach,
   onFooterGrow,
   hideEmptyPlaceholder = false,
+  personalAssistantWelcome = null,
   emptyPlaceholderInset,
   topFadeEnabled = false,
   historyControls,
@@ -824,7 +829,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
   );
   // Run status/timestamps change per stream event; keep them out of shared row context.
   const runs = useStableHandoffRuns(runsProp);
-  const minimapItems = deriveTimelineMinimapItems(rows);
+  const personal = useAssistantActions() !== null;
+  const personalTimes = personal
+    ? computePersonalTimestampRowIds(
+        rows.map((row) => ({
+          id: row.id,
+          createdAt: row.kind === "message" ? row.message.createdAt : "",
+          isVisibleMessage: row.kind === "message",
+        })),
+      )
+    : null;
+  const minimapItems = personal ? [] : deriveTimelineMinimapItems(rows);
   const minimapRowIndices = minimapItems.map((item) => item.rowIndex);
   const restoreRowIndex =
     restoringThreadPosition && rememberedPosition?.atEnd === false
@@ -1649,8 +1664,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
           className={cn("chat-content-lane", item.kind !== "html-render" && "overflow-x-clip")}
           data-timeline-root="true"
         >
+          {item.kind === "message" && personalTimes?.has(item.id) && (
+            <div className="flex justify-center py-3">
+              <TimelineRowTimestamp
+                createdAt={item.message.createdAt}
+                timestampFormat={timestampFormat}
+                alwaysVisible
+              />
+            </div>
+          )}
           <AudioPreviewUnmountContext value={onAudioUnmount}>
-            <TimelineRowContent row={item} />
+            <TimelineRowContent row={item} personal={personal} />
           </AudioPreviewUnmountContext>
         </div>
       </div>
@@ -1659,6 +1683,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const listExtraData = {
     identity: listIdentityKey,
     rowCount: rows.length,
+    personalTimes,
     sharedState,
     gapRowsKey,
     gapLoading: gapSeamsByRow.size > 0 && historyLoading,
@@ -1707,7 +1732,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
               {footerStatus}
             </div>
           )}
-          {hideEmptyPlaceholder ? null : (
+          {hideEmptyPlaceholder ? null : personalAssistantWelcome ? (
+            <AssistantWelcome
+              showMachines={personalAssistantWelcome.showMachines}
+              onPickPrompt={personalAssistantWelcome.onPickPrompt}
+            />
+          ) : (
             <Empty size="compact">
               <EmptyMedia variant="icon">
                 <MessageSquareIcon />
@@ -2000,7 +2030,13 @@ function getItemType(item: MessagesTimelineRow) {
     : `message:${item.message.id}`;
 }
 
-const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
+const TimelineRowContent = memo(function TimelineRowContent({
+  row,
+  personal,
+}: {
+  row: TimelineRow;
+  personal: boolean;
+}) {
   const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
   const isWorkLogEvent =
     row.kind === "event" &&
@@ -2022,7 +2058,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
           ? undefined
           : row.kind === "turn-fold" || row.kind === "working"
             ? "pb-1.5"
-            : row.kind === "message" && row.groupedWithNext
+            : row.kind === "message" && (row.groupedWithNext || personal)
               ? "pb-1"
               : (row.kind === "message" &&
                     row.message.role === "assistant" &&

@@ -1,6 +1,8 @@
 import {
   CommandId,
   EventId,
+  isPavraAgentThread,
+  isPavraAssistantProject,
   threadMoveMessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -59,10 +61,21 @@ export class ThreadImportOtherLinkError extends Schema.TaggedError<ThreadImportO
   }
 }
 
+/** An import targeted a reserved Pavra assistant project or source thread. */
+class ThreadImportReservedBoundaryError extends Schema.TaggedError<ThreadImportReservedBoundaryError>()(
+  "ThreadImportReservedBoundaryError",
+  { projectId: ProjectId, sourceThreadId: ThreadId },
+) {
+  override get message(): string {
+    return "Pavra assistant projects and role threads cannot be imported or handed off.";
+  }
+}
+
 export type ThreadImportError =
   | ThreadImportWriteError
   | ThreadImportOtherLinkError
-  | ThreadImportProjectMismatchError;
+  | ThreadImportProjectMismatchError
+  | ThreadImportReservedBoundaryError;
 
 /** A checkout an import prepared for its thread. */
 export interface ImportedWorkspace {
@@ -127,6 +140,12 @@ const make = Effect.gen(function* () {
   const importThread: ThreadImportService["Service"]["importThread"] = Effect.fn(
     "ThreadImportService.importThread",
   )(function* (input) {
+    if (isPavraAssistantProject(input.projectId) || isPavraAgentThread(input.source.threadId)) {
+      return yield* new ThreadImportReservedBoundaryError({
+        projectId: input.projectId,
+        sourceThreadId: input.source.threadId,
+      });
+    }
     const threadId = yield* importedThreadId(input.source);
     const created = yield* imports.withLock(
       threadId,

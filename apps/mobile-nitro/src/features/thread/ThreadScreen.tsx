@@ -45,14 +45,20 @@ import {
   type WorkRowCopyCoordinator,
   threadFeedRunIsUnsettled,
 } from "@t3tools/client-runtime/work-log/thread-feed";
+import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
 import {
   AuthOrchestrationOperateScope,
+  isPavraAgentThread,
+  isPavraPersonalThread,
   isProviderNativeSubagentThread,
   type RunId,
   type ScopedThreadRef,
   type ThreadGuestMessage,
 } from "@t3tools/contracts";
 import { formatModelSlugName } from "@t3tools/shared/model";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
+import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
@@ -108,8 +114,10 @@ import {
 import { environmentPresentations } from "../../state/environments.ts";
 import { vcsEnvironment } from "../../state/vcs.ts";
 import { notifyClipboardWriteStart, subscribeClipboardWriteStart } from "../../platform/native.ts";
+import { Icon } from "../../ui/Icon.tsx";
 import { KeyboardInset } from "../../ui/KeyboardInset.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
 import {
@@ -133,7 +141,7 @@ import { settingsTargetsAtom } from "../settings/EnvironmentPicker.tsx";
 import { ThreadTerminalScreen } from "../terminal/ThreadTerminalScreen.tsx";
 import { useThreadTerminalMenu } from "../terminal/useThreadTerminalMenu.ts";
 import { ChildThreadApprovals } from "./ChildThreadApprovals.tsx";
-import { Composer, insertComposerCitation } from "./Composer.tsx";
+import { Composer, insertComposerCitation, prefillComposerStarter } from "./Composer.tsx";
 import { useThreadContentInsets, useTimelineEmbedWidth } from "./embedWidth.ts";
 import { GitOverviewScreen } from "./git/GitOverviewScreen.tsx";
 import { useThreadGitMenu } from "./git/useThreadGitMenu.ts";
@@ -154,6 +162,7 @@ import { BackgroundWorkLine } from "./ThreadBackgroundWorkScreen.tsx";
 import { ThreadGuestShareBar, useThreadGuestShare } from "./ThreadGuestShareBar.tsx";
 import { useCanShareWithGuest } from "./ThreadGuestShareScreen.tsx";
 import { ThreadHandoffCard } from "./ThreadHandoffCard.tsx";
+import { PavraTaskProgressCard } from "../pavra/PavraTaskProgressCard.tsx";
 import {
   showThreadHostPressureNote,
   useThreadHostPressureNote,
@@ -408,9 +417,8 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   const syncingMessages = useSyncingMessages(threadRef, thread !== null);
   const shell = useAtomValue(environmentThreadShells.threadShellAtom(threadRef));
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  const windowsHost =
-    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.platform.os ===
-    "windows";
+  const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const windowsHost = serverConfig?.environment.platform.os === "windows";
   const {
     hasMoreHistory,
     loading: historyLoading,
@@ -1501,6 +1509,28 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
         ) ?? null)
       : null;
 
+  const isPersonalAssistant = isPavraPersonalThread(threadId);
+  const isMachineSupervisor =
+    !isPersonalAssistant &&
+    (serverConfig?.pavraMachine?.supervisorThreadId === threadId || isPavraAgentThread(threadId));
+  const setupRequired = needsAssistantSetup(threadId, serverConfig, projectId);
+  const showPersonalWelcome =
+    isPersonalAssistant &&
+    serverConfig !== null &&
+    !setupRequired &&
+    !runControls.busy &&
+    runControls.queuedCount === 0 &&
+    approval === null &&
+    userInput === null &&
+    !handoffClosesComposer &&
+    !isProviderSubagent &&
+    missingWorkspace === null;
+  const showSupervisorWelcome =
+    isMachineSupervisor && !runControls.busy && missingWorkspace === null;
+  const showMachinesStarter =
+    showPersonalWelcome && isPavraTaskProgressSupported({ threadId, serverConfig });
+  const supervisorMachineName = serverConfig?.pavraMachine?.name ?? environmentLabel ?? null;
+
   return (
     <ThreadInspectorPreviewContext.Provider
       value={canUseInspectorColumn ? openInspectorPreview : null}
@@ -1586,7 +1616,26 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           pendingEntry === null &&
           !historyLoading &&
           !hasMoreHistory ? (
-            <EmptyThreadPlaceholder left={contentSides.left} right={contentSides.right} />
+            isPersonalAssistant || isMachineSupervisor ? (
+              showPersonalWelcome ? (
+                <AssistantEmptyPlaceholder
+                  role="personal"
+                  left={contentSides.left}
+                  right={contentSides.right}
+                  showMachines={showMachinesStarter}
+                  onSelectStarter={(prompt) => prefillComposerStarter(threadRef, prompt)}
+                />
+              ) : showSupervisorWelcome ? (
+                <AssistantEmptyPlaceholder
+                  role="supervisor"
+                  left={contentSides.left}
+                  right={contentSides.right}
+                  machineName={supervisorMachineName}
+                />
+              ) : null
+            ) : (
+              <EmptyThreadPlaceholder left={contentSides.left} right={contentSides.right} />
+            )
           ) : null}
           {inspectorPreview === undefined ? (
             <ThreadBrowserFloat
@@ -1677,6 +1726,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
                   <ChildThreadApprovals threadRef={threadRef} />
                   <ThreadGuestShareBar threadRef={threadRef} canOperateThread={canOperate} />
                   <ThreadSideChatsRow environmentId={environmentId} threadId={threadId} />
+                  <PavraTaskProgressCard environmentId={environmentId} threadId={threadId} />
                   <BackgroundWorkLine threadRef={threadRef} canOperate={canOperate} />
                   <ThreadInlineWorkflowCards threadRef={threadRef} />
                   <QueuedPill target={threadRef} count={runControls.queuedCount} />
@@ -1742,6 +1792,173 @@ function EmptyThreadPlaceholder(props: { readonly left: number; readonly right: 
       >
         {m(msg("Ask the agent to inspect the repo, run a command, or continue the active thread."))}
       </Text>
+    </View>
+  );
+}
+
+function AssistantEmptyPlaceholder(
+  props:
+    | {
+        readonly role: "personal";
+        readonly left: number;
+        readonly right: number;
+        readonly showMachines: boolean;
+        readonly onSelectStarter: (prompt: string) => void;
+      }
+    | {
+        readonly role: "supervisor";
+        readonly left: number;
+        readonly right: number;
+        readonly machineName: string | null;
+      },
+) {
+  const theme = useTheme();
+  const m = useMessages();
+  const copy = pavraAssistantUiCopy(m);
+  const vertical = useSafeArea("top", "bottom");
+
+  if (props.role === "supervisor") {
+    const machine = props.machineName?.trim() || null;
+    const hasDistinctMachine = machine !== null && machine !== copy.supervisor;
+    return (
+      <View
+        layout={{
+          position: "absolute",
+          top: vertical.top,
+          left: props.left + 20,
+          right: props.right + 20,
+          bottom: vertical.bottom + 92,
+          justifyContent: "center",
+          alignItems: "center",
+          gap: 10,
+        }}
+      >
+        <View
+          layout={{
+            width: 44,
+            height: 44,
+            justifyContent: "center",
+            alignItems: "center",
+            borderWidth: 1,
+          }}
+          style={{ background: theme.card, borderColor: theme.borderSubtle, cornerRadius: 14 }}
+        >
+          <Icon name="server.rack" size={20} color={theme.iconMuted} />
+        </View>
+        <View layout={{ alignItems: "center", gap: 6, maxWidth: 320 }}>
+          {hasDistinctMachine ? (
+            <Text fontSize={13} fontWeight="medium" color={theme.muted} textAlign="center">
+              {copy.supervisor}
+            </Text>
+          ) : null}
+          <Text
+            fontSize={18}
+            fontWeight="semibold"
+            color={theme.foreground}
+            textAlign="center"
+            numberOfLines={0}
+          >
+            {hasDistinctMachine ? machine : copy.supervisor}
+          </Text>
+          <Text
+            fontSize={14}
+            lineHeight={20}
+            color={theme.secondary}
+            textAlign="center"
+            numberOfLines={0}
+          >
+            {copy.supervisorDescription}
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
+  const starters = [
+    { id: "plan", icon: "calendar.badge.clock", label: copy.plan, prompt: copy.planPrompt },
+    {
+      id: "preferences",
+      icon: "person.crop.circle",
+      label: copy.preferences,
+      prompt: copy.preferencesPrompt,
+    },
+    ...(props.showMachines
+      ? [{ id: "machines", icon: "server.rack", label: copy.machines, prompt: copy.machinesPrompt }]
+      : []),
+  ];
+
+  return (
+    <View
+      layout={{
+        position: "absolute",
+        top: vertical.top,
+        left: props.left + 20,
+        right: props.right + 20,
+        bottom: vertical.bottom + 92,
+        justifyContent: "center",
+        alignItems: "center",
+        gap: 16,
+      }}
+    >
+      <View layout={{ alignItems: "center", gap: 8, maxWidth: 320 }}>
+        <View
+          layout={{
+            width: 44,
+            height: 44,
+            justifyContent: "center",
+            alignItems: "center",
+            borderWidth: 1,
+          }}
+          style={{ background: theme.card, borderColor: theme.borderSubtle, cornerRadius: 14 }}
+        >
+          <Icon name="brain" size={20} color={theme.iconMuted} />
+        </View>
+        <Text fontSize={13} fontWeight="medium" color={theme.muted} textAlign="center">
+          {PAVRA.name}
+        </Text>
+        <Text
+          fontSize={20}
+          fontWeight="semibold"
+          color={theme.foreground}
+          textAlign="center"
+          numberOfLines={0}
+        >
+          {copy.welcome}
+        </Text>
+      </View>
+      <View
+        layout={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          justifyContent: "center",
+          gap: 8,
+          maxWidth: 328,
+        }}
+      >
+        {starters.map((item) => (
+          <Pressable
+            key={item.id}
+            onPress={() => props.onSelectStarter(item.prompt)}
+            layout={{
+              minHeight: 40,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingLeft: 14,
+              paddingRight: 14,
+              paddingTop: 8,
+              paddingBottom: 8,
+              borderWidth: 1,
+            }}
+            style={{ background: theme.card, borderColor: theme.borderSubtle, cornerRadius: 999 }}
+          >
+            <Icon name={item.icon} size={14} color={theme.iconMuted} />
+            <Text fontSize={14} fontWeight="medium" color={theme.foreground} numberOfLines={1}>
+              {item.label}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
     </View>
   );
 }

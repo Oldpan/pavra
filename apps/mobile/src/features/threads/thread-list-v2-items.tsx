@@ -34,6 +34,9 @@ import {
   workingDurationShownMs,
 } from "@t3tools/client-runtime/state/models";
 import {
+  isPavraAgentThread,
+  isPavraPersonalThread,
+  isPavraSideChat,
   type EnvironmentId,
   type EnvironmentMachineKind,
   type ThreadGroup,
@@ -1442,7 +1445,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     };
   }, [thread, props.providers]);
 
-  const providerInstance = props.providerInstance;
+  const providerInstance = isPavraPersonalThread(thread.id) ? null : props.providerInstance;
   const providerNameLabel = providerInstance
     ? providerInstanceNameLabel({
         provider: providerInstance.driverKind,
@@ -1572,10 +1575,14 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
 
   const handleDelete = useCallback(() => onDeleteThread(thread), [onDeleteThread, thread]);
   const handleRename = useCallback(() => onRenameThread(thread), [onRenameThread, thread]);
-  const { canOperateThread, triageOnly, canShareWithGuest } = props;
-  const canContinueElsewhere = props.canMoveThreads && threadCanStartHandoff(thread.handoff);
+  const { canOperateThread, triageOnly } = props;
+  const privateRole = isPavraAgentThread(thread.id);
+  const canShareWithGuest = props.canShareWithGuest && !privateRole;
+  const canContinueElsewhere =
+    props.canMoveThreads && !privateRole && threadCanStartHandoff(thread.handoff);
   const canMoveWorkspace =
     useCanMoveThreadWorkspace(thread.environmentId) &&
+    !privateRole &&
     thread.lineage.relationshipToParent !== "subagent" &&
     threadCanStartHandoff(thread.handoff) &&
     thread.archivedAt === null;
@@ -2608,7 +2615,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       </RowPressable>
     );
 
-  if (props.preview || selectionMode || !canSwipe)
+  if (props.preview || selectionMode || !canSwipe || isPavraSideChat(thread.id))
     return <View style={swipeContainerStyle}>{rowContent(() => {})}</View>;
 
   return (

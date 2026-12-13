@@ -45,15 +45,41 @@ The reference setup uses Spark as coordinator and Mac as a member. Both machines
 
 - Open **Personal assistant** for preferences and cross-machine requests. Its `pavra_task` tool can list bound machines and notify an existing supervisor. Only the requested task text is forwarded.
 - Open **Machine supervisors** to speak to a particular machine. Its supervisor can assign a received task to an authorized local project. Work starts in a native project thread with approval required. Model selection and approvals belong to the machine running that thread.
-- Ask about progress or request cancellation from the assistant or the responsible supervisor. A request may wait while the machine is offline. A cancellation has to reach the worker and cannot undo work already performed. Expand a folded message to read a report. Review pending approvals on the machine doing the work.
+- Ask about progress or request cancellation from the assistant or the responsible supervisor. Review pending approvals on the machine doing the work.
 
-Configure model access independently in each new Pavra profile. A model needs working tool support for dispatch. Pairing never imports provider credentials. As with any provider, prompts and selected files can go to the model you choose.
+### Work with one assistant across conversations
+
+On Android (React Native), web and desktop, open the main chat and select the avatar to rename the assistant or edit **Shared preferences**. Save only what you want the assistant to use in every chat. Clear the field and save to stop including those preferences in future turns. The main chat's private memory stays in the main chat.
+
+Open the assistant menu to create a space or a side chat. Each side chat starts with its own history and working directory. Use its title to change its name, move it between spaces or archive it. Restore archived chats from the menu. A space can hold a reference to a project on the coordinator. Linking a project does not grant access to files, conversations or machine tasks. Removing a space keeps its chats, goals and linked project.
+
+**Activity feed** uses replies loaded in this chat and excerpts you explicitly saved across chats. The main chat also shows machine updates, including a short preview of recent reports. **Ideas** highlights pending tasks, the latest unanswered question and saved updates. Both retain links to their sources. **Library** groups the attachments currently loaded in the conversation by file or media type. There is no automatic discovery in this version.
+
+Reactions stay in the current chat. Saving an excerpt makes a copy visible across chats without sending it to a model. Removing it clears that copy. **Discuss** puts a quote in an editable draft for you to send. **Goals** are shared records. Choose **Quote this update** to copy an excerpt into a goal. Removing the original bookmark does not erase a sent message or a separate goal. Starting or completing a goal does not dispatch or cancel work.
+
+### Follow a machine task
+
+On a bound host that supports task progress, the conversation shows the most recently updated active task above the composer. Expand the list for all active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
+
+Choose **View task** to read the request and any supervisor report. From the supervisor conversation you can also open accessible local project threads. **Waiting** can mean that a worker needs input or that the supervisor still owes a report. **Report received** means the supervisor responded. Check the report to see whether the work succeeded.
+
+Choose **Request cancellation** and confirm. A task that was never sent can stop immediately. Otherwise the request stays pending until the machine responds, even if it disconnects. A result that arrived before the machine could stop the work is preserved. Cancellation cannot undo actions already taken.
+
+### Choose the personal assistant's model
+
+On first use, tap **Complete setup** in the assistant. In **Settings → Personal assistant**, choose a model from the account you want to use on the coordinator. On Android, tap **Save**. If no models are available, open **Providers** for that host, sign in and return to the assistant settings. Refresh the provider list if needed. Pairing never imports credentials. A model needs tool support to dispatch work.
+
+All devices use the selection saved on the coordinator. To switch, return to the same settings page. An active turn finishes with its original account. The next message, including one waiting in the queue, uses the new choice in the same conversation with the same private notes. The selected provider can receive conversation context, notes and attached files.
+
+If an account disconnects or the model disappears, the assistant shows **Complete setup**. Reconnect the account or choose another model there, then resume any paused queue. Ordinary thread defaults, fallback models and supervisor choices are independent.
+
+Configure each provider in Pavra's own profile. Use **Settings → Providers** on web or desktop to enable a provider or specify its binary path if the headless host cannot find it. For [Codex](../user/providers-codex.md), use a dedicated Codex home and sign in separately. For Gemini, enable [Antigravity](../user/providers-antigravity.md) and sign in with Google. For [Grok Build](../user/providers-grok.md), enable the bundled SDK (driver ID `cursor`) and sign in. The old `grok` driver is retired. Pointing Pavra at an installed executable does not require sharing another app's profile.
 
 ### Memory
 
 Each role has a private working directory under `userdata/pavra/assistants/` or `userdata/pavra/supervisors/`. Project work uses the project directory. Open the book icon beside a role to edit its `MEMORY.md` index, up to 200 lines and 16,000 characters. A stale editor must compare revisions before saving. Keep credentials out of notes.
 
-An ordinary turn receives the latest index. The private prefix stays out of the chat projection and project prompts. Quoted notes can remain in visible history and the provider may retain what it has seen. Roles separate context and files. Filesystem access still depends on the provider sandbox and the OS account. Reopening an archived assistant restores its thread. Deleting the thread keeps its files for a new conversation.
+An ordinary main chat or supervisor turn receives its own latest index. Side chats have separate working directories under `userdata/pavra/side-chats/` and receive only the shared profile from the assistant. The private prefix stays out of the chat projection and project prompts. Quoted notes can remain in visible history and the provider may retain what it has seen. Roles separate context and files. Filesystem access still depends on the provider sandbox and the OS account. Reopening an archived assistant restores its thread. Deleting the thread keeps its files for a new conversation.
 
 The [assistant design proposal](pavra-assistant-design.md) covers memory review, forgetting, version history and future background consolidation. No automatic memory consolidation runs in this build.
 

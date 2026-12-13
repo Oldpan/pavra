@@ -286,3 +286,80 @@ it.effect("marks only requested forks as side chats and inherits parent permissi
     assert.equal(fromDelegated.cause, "A subagent cannot start a side chat.");
   }),
 );
+
+it.effect(
+  "rejects Pavra reserved source threads, Pavra private projects, and reserved target IDs",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ThreadForkService.ThreadForkServiceV2;
+      const sourceRun = makeSourceRun("completed");
+      const baseProjection = makeSourceProjection(sourceRun);
+
+      for (const reservedSourceId of [
+        ThreadId.make("pavra-assistant-source"),
+        ThreadId.make("pavra-assistant-side-source"),
+        ThreadId.make("pavra-supervisor-source"),
+      ]) {
+        const error = yield* service
+          .plan({
+            sourceProjection: {
+              thread: { ...baseProjection.thread, id: reservedSourceId },
+            },
+            sourceRun,
+            sourceProviderThread: undefined,
+            canonicalSourcePoint: { threadId: reservedSourceId, runId: sourceRunId },
+            transferId: ContextTransferId.make("context-transfer:pavra-source"),
+            targetThreadId,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: forkCreatedAt,
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "ThreadForkPlanError");
+        assert.equal(error.cause, "Pavra assistant threads cannot be forked.");
+      }
+
+      const privateProjectError = yield* service
+        .plan({
+          sourceProjection: {
+            thread: {
+              ...baseProjection.thread,
+              projectId: ProjectId.make("pavra-home-private"),
+            },
+          },
+          sourceRun,
+          sourceProviderThread: undefined,
+          canonicalSourcePoint: { threadId: sourceThreadId, runId: sourceRunId },
+          transferId: ContextTransferId.make("context-transfer:pavra-project"),
+          targetThreadId,
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: forkCreatedAt,
+        })
+        .pipe(Effect.flip);
+      assert.equal(privateProjectError._tag, "ThreadForkPlanError");
+      assert.equal(privateProjectError.cause, "Pavra assistant threads cannot be forked.");
+
+      for (const reservedTargetId of [
+        ThreadId.make("pavra-assistant-target"),
+        ThreadId.make("pavra-assistant-side-target"),
+        ThreadId.make("pavra-supervisor-target"),
+      ]) {
+        const error = yield* service
+          .plan({
+            sourceProjection: baseProjection,
+            sourceRun,
+            sourceProviderThread: undefined,
+            canonicalSourcePoint: { threadId: sourceThreadId, runId: sourceRunId },
+            transferId: ContextTransferId.make("context-transfer:pavra-target"),
+            targetThreadId: reservedTargetId,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: forkCreatedAt,
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "ThreadForkPlanError");
+        assert.equal(error.cause, "Target thread ID is reserved for Pavra.");
+      }
+    }).pipe(Effect.provide(ThreadForkService.layer)),
+);

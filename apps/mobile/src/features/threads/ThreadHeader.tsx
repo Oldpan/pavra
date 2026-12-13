@@ -1,8 +1,13 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useAtomValue } from "@effect/atom-react";
-import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  isPavraPersonalThread,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
+import { Platform } from "react-native";
 
 import * as Dialog from "../../components/ui/Dialog";
 import { serverEnvironment } from "../../state/server";
@@ -11,6 +16,10 @@ import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 import { resolveMobileThreadMemoryTarget, useAssistantMemory } from "../pavra/AssistantEntry";
+import {
+  PersonalAssistantHeader,
+  type PersonalHeaderDevinAction,
+} from "../pavra/PersonalAssistantHeader";
 import { AppBar } from "../../components/ui/AppBar";
 import type { AppBarAction, AppBarMenu } from "../../components/ui/AppBar.types";
 import {
@@ -75,48 +84,84 @@ export function ThreadHeader(props: {
       onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
     });
   }
-  if (props.cwd && serverConfig?.availableEditors.includes("devin")) {
-    actions.push({
-      accessibilityLabel: gt`Open in ${{ editor: "Devin" }}`,
-      icon: "desktopcomputer",
-      subtitle: serverConfig.environment.label,
-      overflowOnly: true,
-      disabled: !canOperate,
-      onPress: async () => {
-        if (!props.cwd || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
-          return;
-        const result = await openInEditor({
-          environmentId,
-          input: { cwd: props.cwd, editor: "devin" },
-        });
-        if (AsyncResult.isFailure(result)) {
-          Dialog.alert(gt`Open in ${{ editor: "Devin" }}`, String(Cause.squash(result.cause)));
+  const openInDevin: PersonalHeaderDevinAction | null =
+    props.cwd && serverConfig?.availableEditors.includes("devin")
+      ? {
+          title: gt`Open in ${{ editor: "Devin" }}`,
+          subtitle: serverConfig.environment.label,
+          disabled: !canOperate,
+          onPress: async () => {
+            if (!props.cwd || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
+              return;
+            const result = await openInEditor({
+              environmentId,
+              input: { cwd: props.cwd, editor: "devin" },
+            });
+            if (AsyncResult.isFailure(result)) {
+              Dialog.alert(gt`Open in ${{ editor: "Devin" }}`, String(Cause.squash(result.cause)));
+            }
+          },
         }
-      },
+      : null;
+  if (openInDevin) {
+    actions.push({
+      accessibilityLabel: openInDevin.title,
+      icon: "desktopcomputer",
+      subtitle: openInDevin.subtitle,
+      overflowOnly: true,
+      disabled: openInDevin.disabled,
+      onPress: openInDevin.onPress,
     });
   }
   const menus = [gitMenu, terminalMenu].filter((menu): menu is AppBarMenu => menu !== null);
+  const toggleFiles = filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector;
+  const standardBar = (
+    <AppBar
+      title={props.title}
+      subtitle={props.subtitle}
+      subtitleAccent={props.subtitleAccent}
+      onBackToList={goBack}
+      backInSplitView={
+        props.onReturnToThread
+          ? {
+              accessibilityLabel: gt`Return to chat`,
+              icon: "chevron.left",
+              onPress: props.onReturnToThread,
+            }
+          : undefined
+      }
+      actions={actions}
+      menus={menus}
+      hideBottomBorder
+    />
+  );
+  const isPersonalAndroid =
+    Platform.OS === "android" &&
+    !props.draft &&
+    isPavraPersonalThread(String(props.gitControls.threadId));
 
   return (
     <>
-      <AppBar
-        title={props.title}
-        subtitle={props.subtitle}
-        subtitleAccent={props.subtitleAccent}
-        onBackToList={goBack}
-        backInSplitView={
-          props.onReturnToThread
-            ? {
-                accessibilityLabel: gt`Return to chat`,
-                icon: "chevron.left",
-                onPress: props.onReturnToThread,
-              }
-            : undefined
-        }
-        actions={actions}
-        menus={menus}
-        hideBottomBorder
-      />
+      {isPersonalAndroid ? (
+        <PersonalAssistantHeader
+          fallbackTitle={props.title}
+          memoryTarget={memoryTarget}
+          memoryBusy={memory.busy}
+          onOpenMemory={memory.open}
+          hasThreadCwd={props.hasThreadCwd}
+          canOpenFiles={props.gitControls.canOpenFiles}
+          filesVisible={filesVisible}
+          onToggleFiles={toggleFiles}
+          onBackToList={goBack}
+          onReturnToThread={props.onReturnToThread}
+          gitMenu={gitMenu}
+          terminalMenu={terminalMenu}
+          openInDevin={openInDevin}
+          fallback={standardBar}
+        />
+      ) : (
+        standardBar
+      )}
       {memory.sheet}
     </>
   );

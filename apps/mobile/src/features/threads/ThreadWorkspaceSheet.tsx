@@ -4,7 +4,13 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  isPavraAgentThread,
+  isPavraAssistantProject,
+  type EnvironmentId,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Platform, Pressable, ScrollView, View } from "react-native";
@@ -38,6 +44,7 @@ export function MissingWorkspaceCard({
   const permitted = useCanMoveThreadWorkspace(thread.environmentId);
   const canMove =
     permitted &&
+    !isPavraAgentThread(thread.id) &&
     thread.archivedAt === null &&
     thread.lineage.relationshipToParent !== "subagent" &&
     threadCanStartHandoff(thread.handoff);
@@ -93,6 +100,7 @@ export function ThreadWorkspaceSheet({ route }: StaticScreenProps<WorkspaceTarge
     (project) =>
       project.environmentId === environmentId &&
       project.archivedAt == null &&
+      !isPavraAssistantProject(project.id) &&
       !project.isScratch &&
       (project.id !== thread?.projectId || thread.worktreePath !== null),
   );

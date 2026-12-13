@@ -22,6 +22,9 @@ import { WS_METHODS } from "./rpc.ts";
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraAssistant]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraUpdateWorkspace]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraTaskDetails]: AuthOrchestrationReadScope,
+  [WS_METHODS.pavraCancelTask]: AuthOrchestrationOperateScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
@@ -122,13 +125,25 @@ export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
+const assistantScopes = [
+  AuthOrchestrationOperateScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+] as const;
 
 export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
-  if (method === WS_METHODS.pavraAssistant) {
-    return [AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
+  if (method === WS_METHODS.pavraAssistant) return assistantScopes;
+  if (
+    method === WS_METHODS.pavraSubscribeWorkspace ||
+    method === WS_METHODS.pavraUpdateWorkspace ||
+    method === WS_METHODS.pavraSubscribeTasks ||
+    method === WS_METHODS.pavraTaskDetails ||
+    method === WS_METHODS.pavraCancelTask
+  ) {
+    return [AuthOrchestrationReadScope, ...assistantScopes];
   }
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);

@@ -124,6 +124,12 @@ it.effect("refuses the old personal memory after binding its host as a member", 
       );
     });
     expect(yield* Effect.isFailure(assistantTurnContext(turn))).toBe(true);
+    expect(yield* Effect.isFailure(assistantTurnContext({ ...turn, nativeRestart: true }))).toBe(
+      true,
+    );
+    expect(yield* Effect.isFailure(assistantTurnContext({ ...turn, validateOnly: true }))).toBe(
+      true,
+    );
   }),
 );
 
@@ -145,6 +151,7 @@ it.effect(
       const first = yield* context();
       expect(first).toContain("You are Pavra");
       expect(first).toContain("Orchid");
+      expect(yield* context({ validateOnly: true })).toBe("");
       expect(first).not.toContain("/clear");
       expect(first).toContain("/\u2060clear");
       expect(yield* context({ cwd: null })).toBe("");

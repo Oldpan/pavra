@@ -3,23 +3,19 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  IsoDateTime,
+  PavraTaskId,
+  PavraTaskStatus,
+  ProjectId,
+  ThreadId,
+  isPavraTaskSettled,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
-const id = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const taskText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8000));
-const Status = Schema.Literals([
-  "pending",
-  "received",
-  "working",
-  "waiting",
-  "cancelling",
-  "cancelled",
-  "completed",
-  "failed",
-]);
 const Worker = Schema.Struct({
-  request: id,
+  request: PavraTaskId,
   threadId: ThreadId,
   projectId: ProjectId,
   text: taskText,
@@ -28,48 +24,49 @@ const Worker = Schema.Struct({
 });
 export type Worker = typeof Worker.Type;
 const Inbox = Schema.Struct({
-  id,
+  id: PavraTaskId,
   text: taskText,
-  status: Status,
+  status: PavraTaskStatus,
   supervisor: ThreadId,
   notified: Schema.Boolean,
   result: Schema.optionalKey(taskText),
+  updatedAt: Schema.optionalKey(IsoDateTime),
   workers: Schema.Array(Worker),
 });
 export type Inbox = typeof Inbox.Type;
 const Outbox = Schema.Struct({
-  id,
+  id: PavraTaskId,
   text: taskText,
-  machineId: id,
-  status: Status,
+  machineId: PavraTaskId,
+  status: PavraTaskStatus,
   assistant: ThreadId,
   attempted: Schema.Boolean,
   returned: Schema.Boolean,
   result: Schema.optionalKey(taskText),
+  updatedAt: Schema.optionalKey(IsoDateTime),
 });
 export type Outbox = typeof Outbox.Type;
 const Ledger = Schema.Struct({
   version: Schema.Literal(1),
-  machineId: id,
+  machineId: PavraTaskId,
   inbox: Schema.Array(Inbox),
   outbox: Schema.Array(Outbox),
 });
 export type Ledger = typeof Ledger.Type;
 export const requestSchema = Schema.Struct({
-  id,
+  id: PavraTaskId,
   action: Schema.Literals(["notify", "status", "cancel"]),
   text: Schema.optionalKey(taskText),
 });
 export type Request = typeof requestSchema.Type;
 export const replySchema = Schema.Struct({
-  id,
-  status: Status,
+  id: PavraTaskId,
+  status: PavraTaskStatus,
   result: Schema.optionalKey(taskText),
 });
 export type Reply = typeof replySchema.Type;
 
-export const terminal = (status: Reply["status"]) =>
-  status === "completed" || status === "failed" || status === "cancelled";
+export const terminal = isPavraTaskSettled;
 export function taskKey(...parts: readonly string[]) {
   return NodeCrypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }

@@ -63,6 +63,8 @@ import { useRenderedSettingsPathname } from "./useRenderedSettingsPathname";
 
 export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
   "/settings/general",
+  // The personal assistant belongs to its coordinator even when a different host is selected.
+  "/settings/assistant",
   "/settings/appearance",
   "/settings/chat",
   "/settings/diffs",

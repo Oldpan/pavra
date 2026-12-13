@@ -1,4 +1,9 @@
-import { isPavraAgentThread, OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  isPavraAgentThread,
+  isPavraSideChat,
+  OrchestratorMcpFailure,
+  type ThreadId,
+} from "@t3tools/contracts";
 
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 
@@ -9,6 +14,23 @@ export const PAVRA_TASK_TOOL_NAME = "pavra_task";
  * supervisor threads must not invoke directly so hierarchy and approvals stay inside `pavra_task`.
  */
 export const PAVRA_BLOCKED_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
+  // Generic history and project tools can return other chats' text or project settings.
+  "t3_thread_search",
+  "t3_thread_read",
+  "t3_thread_list",
+  "t3_thread_wait",
+  "t3_thread_configure",
+  "t3_pending_request",
+  "t3_queue",
+  "t3_project_list",
+  "t3_project_read",
+  "t3_project_create",
+  "t3_project_update",
+  "t3_project_delete",
+  "t3_project_clone",
+  "t3_worktree_list",
+  "t3_worktree_status",
+  "list_scheduled_tasks",
   "delegate_task",
   "task_status",
   "task_cancel",
@@ -38,22 +60,26 @@ export const isPavraAgentScope = (scope: McpInvocationScope | undefined): boolea
 export const isPavraBlockedOrchestrationTool = (toolName: string): boolean =>
   PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(toolName);
 
-export const pavraOrchestrationDenied = (toolName: string) =>
+export function canAccessPavraThread(scope: McpInvocationScope, target: ThreadId) {
+  return (
+    scope.thread?.threadId === target || (!isPavraAgentThread(target) && !isPavraAgentScope(scope))
+  );
+}
+
+export const pavraOrchestrationDenied = (toolName: string, scope: McpInvocationScope) =>
   new OrchestratorMcpFailure({
     code: "capability_denied",
-    message: `Pavra assistant and supervisor threads cannot call \`${toolName}\` directly. Use \`${PAVRA_TASK_TOOL_NAME}\` instead.`,
+    message:
+      scope.thread && isPavraSideChat(scope.thread.threadId)
+        ? `This side chat cannot use \`${toolName}\`. Stay in the current conversation.`
+        : `This Pavra role cannot use \`${toolName}\`. For machine tasks use \`${PAVRA_TASK_TOOL_NAME}\`.`,
   });
 
-export const pavraCrossMachineDenied = (toolName: string) =>
+export const pavraThreadAccessDenied = () =>
   new OrchestratorMcpFailure({
     code: "capability_denied",
-    message: `Pavra assistant and supervisor threads cannot target another environment with \`${toolName}\`. Use \`${PAVRA_TASK_TOOL_NAME}\` instead.`,
-  });
-
-export const pavraOtherThreadWriteDenied = () =>
-  new OrchestratorMcpFailure({
-    code: "capability_denied",
-    message: `Pavra assistant and supervisor threads cannot modify other threads directly. Use \`${PAVRA_TASK_TOOL_NAME}\` instead.`,
+    message:
+      "Pavra keeps this conversation separate. Only the active conversation is available here.",
   });
 
 export const pavraTaskAccessDenied = (message: string) =>

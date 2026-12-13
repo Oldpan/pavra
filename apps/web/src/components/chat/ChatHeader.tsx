@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationOperateScope,
+  isPavraPersonalThread,
   type EnvironmentId,
   type ScopedThreadRef,
   type ThreadId,
@@ -40,6 +41,7 @@ import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useAtomValue } from "@effect/atom-react";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { PavraMark } from "../PavraMark";
 import { ProjectFavicon } from "../ProjectFavicon";
 import {
   WorkspaceBreadcrumb,
@@ -53,6 +55,8 @@ import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { useAssistantActions } from "~/pavra/AssistantActions";
+import { PersonalChatHeader } from "~/pavra/PersonalChatHeader";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -60,6 +64,7 @@ interface ChatHeaderProps {
   activeThreadTitle: string;
   activeThreadLinkOrigin?: string | null | undefined;
   isServerThread: boolean;
+  isPersonalAssistant?: boolean;
   activeProject: EnvironmentProject | null;
   parentThreadLink: { threadId: ThreadId; title: string } | null;
   onOpenThread: (threadId: ThreadId) => void;
@@ -86,6 +91,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadTitle,
   activeThreadLinkOrigin,
   isServerThread,
+  isPersonalAssistant = false,
   activeProject,
   parentThreadLink,
   onOpenThread,
@@ -95,6 +101,12 @@ export const ChatHeader = memo(function ChatHeader({
   onFindInThread,
 }: ChatHeaderProps) {
   const gt = useGT();
+  const assistantActions = useAssistantActions();
+  const personalAssistantChrome =
+    assistantActions !== null &&
+    isPersonalAssistant &&
+    isServerThread &&
+    isPavraPersonalThread(activeThreadId);
   const projects = useProjects();
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const activeProjectName = activeProject
@@ -139,7 +151,7 @@ export const ChatHeader = memo(function ChatHeader({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the breadcrumb list DOM via ResizeObserver, a frame and font loads to collapse the parent title
   useEffect(() => {
     const list = breadcrumbContainerRef.current?.querySelector("ol");
-    if (!list || !parentThreadLink) return;
+    if (personalAssistantChrome || !list || !parentThreadLink) return;
     const measure = () => {
       const gap = Number.parseFloat(getComputedStyle(list).columnGap) || 0;
       const width = Array.from(list.children).reduce(
@@ -175,10 +187,15 @@ export const ChatHeader = memo(function ChatHeader({
     parentThreadLink,
     interfaceFont,
     isRenamingTitle,
+    personalAssistantChrome,
   ]);
   const renameCommittedRef = useRef(false);
   const titleButtonRef = useRef<HTMLButtonElement>(null);
   const startRename = () => {
+    if (personalAssistantChrome) {
+      assistantActions.editIdentity();
+      return;
+    }
     if (
       !isServerThread ||
       !readEnvironmentScope(activeThreadEnvironmentId, AuthOrchestrationOperateScope)
@@ -274,7 +291,22 @@ export const ChatHeader = memo(function ChatHeader({
       closeRename();
     }
   };
-  const projectLabel = activeProject ? (
+  if (personalAssistantChrome) {
+    return (
+      <PersonalChatHeader
+        actions={assistantActions}
+        activeThreadRef={activeThreadRef}
+        activeThreadTitle={activeThreadTitle}
+        rightPanelOpen={rightPanelOpen}
+        actionMenuButtonRef={titleButtonRef}
+        onOpenActionMenu={openMenuFromTitle}
+        onHeaderContextMenu={handleHeaderContextMenu}
+        onFindInThread={onFindInThread}
+      />
+    );
+  }
+  const showProjectBreadcrumb = activeProject !== null && !isPersonalAssistant;
+  const projectLabel = showProjectBreadcrumb ? (
     <>
       <ProjectFavicon project={activeProject} className="size-3.5" />
       <MiddleTruncate
@@ -298,7 +330,7 @@ export const ChatHeader = memo(function ChatHeader({
         ariaLabel={gt`Thread breadcrumb`}
         className="flex-1 overflow-clip [overflow-clip-margin:2px]"
       >
-        {activeProject ? (
+        {showProjectBreadcrumb ? (
           <>
             <WorkspaceBreadcrumbItem className="shrink">
               {onNewThreadInProject === undefined ? (
@@ -369,7 +401,13 @@ export const ChatHeader = memo(function ChatHeader({
             </WorkspaceBreadcrumbSeparator>
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1">
+        <WorkspaceBreadcrumbItem
+          current
+          className={cn("min-w-10 flex-1", isPersonalAssistant && "gap-1.5")}
+        >
+          {isPersonalAssistant ? (
+            <PavraMark aria-hidden className="size-4 shrink-0 text-foreground/85" />
+          ) : null}
           {renamingTitle !== null ? (
             <input
               autoFocus

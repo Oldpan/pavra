@@ -1,6 +1,8 @@
 import {
   CommandId,
+  isPavraAssistantProject,
   type OrchestrationProjectShell,
+  PAVRA_ASSISTANT_PROJECT_PREFIX,
   PROJECT_TRACKED_FOLDERS_MAX,
   ProjectId,
   type Project,
@@ -10,10 +12,15 @@ import {
   type ProjectSnapshot,
   type ThreadId,
 } from "@t3tools/contracts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
-import { isWslSharePath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import {
+  isSameOrInsideProjectPath,
+  isWslSharePath,
+  normalizeProjectPathForComparison,
+} from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,6 +33,12 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import * as ServerConfig from "../config.ts";
+import {
+  resolveRealLocation,
+  resolvePavraProtectedRoots,
+  isPathInPavraProtectedRoots,
+} from "../pavra/privatePaths.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -62,6 +75,8 @@ export interface ProjectCreateInput extends ProjectCreatePayload {
 
 export interface ProjectUpdateInput extends ProjectUpdatePayload {
   readonly expectedMissingWorkspaceRoot?: string;
+  /** Server-only: permits PavraAssistant to unarchive a reserved Pavra role project. */
+  readonly allowReservedPavraUnarchive?: boolean | undefined;
   readonly commandId: CommandId;
   readonly projectId: ProjectId;
   /** Added to, and removed by path from, the list the project has when the update commits. */
@@ -197,6 +212,7 @@ export class ProjectService extends Context.Service<
     ) => Effect.Effect<Option.Option<OrchestrationProjectShell>, ProjectOperationError>;
     readonly listShells: (options?: {
       readonly projectIds?: ReadonlyArray<ProjectId>;
+      readonly enrich?: boolean;
     }) => Effect.Effect<ReadonlyArray<OrchestrationProjectShell>, ProjectOperationError>;
     /** Monotonic counter bumped whenever projects or their workspace/tracked folders change. */
     readonly topologyRevision: Effect.Effect<number>;
@@ -204,6 +220,51 @@ export class ProjectService extends Context.Service<
 >()("t3/project/ProjectService") {}
 
 const FOLDER_SYNC_INTERVAL_MS = 30_000;
+const PAVRA_SIDE_CHAT_PROJECT_PREFIX = `${PAVRA_ASSISTANT_PROJECT_PREFIX}side-`;
+
+const isStrictlyInsideProjectPath = (root: string, target: string) =>
+  normalizeProjectPathForComparison(root) !== normalizeProjectPathForComparison(target) &&
+  isSameOrInsideProjectPath(root, target);
+
+const isReservedPavraHomeRoot = (
+  path: Path.Path,
+  projectId: ProjectId,
+  candidate: string,
+  stateDir: string,
+): boolean => {
+  const pavraRoot = path.resolve(stateDir, "pavra");
+  const matches = (container: string, expectedSegments: number) => {
+    const root = path.join(pavraRoot, container);
+    if (!isStrictlyInsideProjectPath(root, candidate)) return false;
+    const relative = path.relative(root, candidate);
+    const segments = relative.split(path.sep);
+    return (
+      !path.isAbsolute(relative) &&
+      segments.length === expectedSegments &&
+      segments.every((segment) => segment !== "" && segment !== "." && segment !== "..")
+    );
+  };
+  return projectId.startsWith(PAVRA_SIDE_CHAT_PROJECT_PREFIX)
+    ? matches("side-chats", 2)
+    : matches("assistants", 1) || matches("supervisors", 1);
+};
+
+const isAllowedPavraUnarchive = (input: ProjectUpdateInput) =>
+  input.allowReservedPavraUnarchive === true &&
+  input.archived === false &&
+  input.title === undefined &&
+  input.workspaceRoot === undefined &&
+  input.expectedMissingWorkspaceRoot === undefined &&
+  input.defaultModelSelection === undefined &&
+  input.defaultThreadEnvMode === undefined &&
+  input.autoPull === undefined &&
+  input.projectIcon === undefined &&
+  input.faviconPath === undefined &&
+  input.scripts === undefined &&
+  input.trackedFolders === undefined &&
+  input.trackFolders === undefined &&
+  input.untrackFolders === undefined &&
+  input.pinned === undefined;
 
 export const make = Effect.gen(function* () {
   const projects = yield* ProjectStore.ProjectStoreV2;
@@ -214,6 +275,7 @@ export const make = Effect.gen(function* () {
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+  const serverConfig = yield* ServerConfig.ServerConfig;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -290,7 +352,7 @@ export const make = Effect.gen(function* () {
   });
 
   const hydrate = Effect.fn("ProjectService.hydrate")(function* (row: ProjectStore.ProjectRow) {
-    if (row.deletedAt === null) {
+    if (row.deletedAt === null && !isPavraAssistantProject(row.projectId)) {
       yield* syncFolders(row).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
     }
     const enrichment =
@@ -298,6 +360,69 @@ export const make = Effect.gen(function* () {
         ? yield* projectEnrichment.getAvailable(row.workspaceRoot)
         : yield* projectEnrichment.peek(row.workspaceRoot);
     return toProject(row, enrichment);
+  });
+
+  const listRows = projects
+    .list()
+    .pipe(
+      Effect.mapError((cause) => new ProjectOperationError({ operation: "list-projects", cause })),
+    );
+
+  // Untraced: reads active Pavra rows from SQLite without scanning normal project directories.
+  const loadPavraProtectedRoots = Effect.fnUntraced(function* () {
+    const rows = yield* listRows;
+    return yield* resolvePavraProtectedRoots({
+      fileSystem,
+      path,
+      stateDir: serverConfig.stateDir,
+      pavraWorkspaceRoots: rows
+        .filter((row) => isPavraAssistantProject(row.projectId))
+        .map((row) => row.workspaceRoot),
+    });
+  });
+
+  // Untraced: shares the enclosing create, bootstrap, or update span.
+  const expandWorkspaceInput = Effect.fnUntraced(function* (workspaceRoot: string) {
+    return path.resolve(expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory));
+  });
+
+  // Untraced: shares the enclosing create, bootstrap, or update span.
+  const rejectPavraWorkspacePath = Effect.fnUntraced(function* (
+    projectId: ProjectId,
+    candidatePath: string,
+  ) {
+    const protectedRoots = yield* loadPavraProtectedRoots();
+    if (
+      yield* isPathInPavraProtectedRoots({
+        fileSystem,
+        path,
+        candidatePath,
+        protectedRoots,
+      })
+    ) {
+      return yield* new ProjectInvalidError({
+        projectId,
+        detail: "Pavra assistant project folders are reserved and cannot be used as a project.",
+      });
+    }
+  });
+
+  // Untraced: shares the enclosing bootstrap span.
+  const requireReservedPavraHomeRoot = Effect.fnUntraced(function* (
+    projectId: ProjectId,
+    candidatePath: string,
+  ) {
+    const resolved = path.resolve(candidatePath);
+    const [realCandidate, realStateDir] = yield* Effect.all([
+      resolveRealLocation(fileSystem, path, resolved),
+      resolveRealLocation(fileSystem, path, serverConfig.stateDir),
+    ]);
+    if (!isReservedPavraHomeRoot(path, projectId, realCandidate, realStateDir)) {
+      return yield* new ProjectInvalidError({
+        projectId,
+        detail: "Pavra assistant projects must use their reserved Pavra home directory.",
+      });
+    }
   });
 
   const readRow = (projectId: ProjectId, options?: { readonly includeDeleted?: boolean }) =>
@@ -385,6 +510,23 @@ export const make = Effect.gen(function* () {
       return yield* invalid(
         `A project tracks at most ${PROJECT_TRACKED_FOLDERS_MAX} added folders; ${normalized.length} were given.`,
       );
+    }
+    if (normalized.length > 0) {
+      const protectedRoots = yield* loadPavraProtectedRoots();
+      for (const folder of normalized) {
+        if (
+          yield* isPathInPavraProtectedRoots({
+            fileSystem,
+            path,
+            candidatePath: folder.path,
+            protectedRoots,
+          })
+        ) {
+          return yield* invalid(
+            `Tracked folder '${folder.path}' is inside a reserved Pavra assistant directory.`,
+          );
+        }
+      }
     }
     // Only a folder being added has to be there: one already tracked may have gone missing since.
     return yield* Effect.forEach(
@@ -637,46 +779,84 @@ export const make = Effect.gen(function* () {
           ),
         );
 
+  // Untraced: shares the enclosing create or bootstrap span.
+  const createProject = Effect.fnUntraced(function* (
+    input: ProjectCreateInput,
+    options: { readonly allowReservedPavraProject: boolean },
+  ) {
+    const reserved = isPavraAssistantProject(input.projectId);
+    if (reserved && !options.allowReservedPavraProject) {
+      return yield* new ProjectInvalidError({
+        projectId: input.projectId,
+        detail: "Pavra assistant projects are reserved and managed by Pavra.",
+      });
+    }
+    if (reserved && (input.trackedFolders?.length ?? 0) > 0) {
+      return yield* new ProjectInvalidError({
+        projectId: input.projectId,
+        detail: "Pavra assistant projects cannot track additional folders.",
+      });
+    }
+    yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
+    const expanded = yield* expandWorkspaceInput(input.workspaceRoot);
+    if (reserved) {
+      yield* requireReservedPavraHomeRoot(input.projectId, expanded);
+    } else {
+      yield* rejectPavraWorkspacePath(input.projectId, expanded);
+    }
+    const workspaceRoot = yield* normalizeWorkspaceRoot({
+      projectId: input.projectId,
+      workspaceRoot: input.workspaceRoot,
+      createIfMissing: input.createWorkspaceRootIfMissing ?? false,
+    });
+    if (workspaceRoot !== expanded) {
+      if (reserved) {
+        yield* requireReservedPavraHomeRoot(input.projectId, workspaceRoot);
+      } else {
+        yield* rejectPavraWorkspacePath(input.projectId, workspaceRoot);
+      }
+    }
+    yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
+    const trackedFolders = reserved
+      ? []
+      : yield* normalizeTrackedFolders(input.projectId, workspaceRoot, input.trackedFolders ?? []);
+    yield* commit(
+      {
+        type: "project.create",
+        commandId: input.commandId,
+        projectId: input.projectId,
+        title: input.title,
+        workspaceRoot,
+        ...(input.defaultModelSelection === undefined
+          ? {}
+          : { defaultModelSelection: input.defaultModelSelection }),
+        ...(input.scripts === undefined ? {} : { scripts: input.scripts }),
+        trackedFolders,
+      },
+      undefined,
+      saveProjectSettings(input.projectId, {
+        scripts: input.scripts,
+        defaultModelSelection: input.defaultModelSelection,
+      }),
+    );
+    yield* projectEnrichment.invalidate([workspaceRoot]);
+    return yield* readCommitted(input.projectId);
+  });
+
   const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
     function* (input) {
-      yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
-      const workspaceRoot = yield* normalizeWorkspaceRoot({
-        projectId: input.projectId,
-        workspaceRoot: input.workspaceRoot,
-        createIfMissing: input.createWorkspaceRootIfMissing ?? false,
-      });
-      yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
-      const trackedFolders = yield* normalizeTrackedFolders(
-        input.projectId,
-        workspaceRoot,
-        input.trackedFolders ?? [],
-      );
-      yield* commit(
-        {
-          type: "project.create",
-          commandId: input.commandId,
-          projectId: input.projectId,
-          title: input.title,
-          workspaceRoot,
-          ...(input.defaultModelSelection === undefined
-            ? {}
-            : { defaultModelSelection: input.defaultModelSelection }),
-          ...(input.scripts === undefined ? {} : { scripts: input.scripts }),
-          trackedFolders,
-        },
-        undefined,
-        saveProjectSettings(input.projectId, {
-          scripts: input.scripts,
-          defaultModelSelection: input.defaultModelSelection,
-        }),
-      );
-      yield* projectEnrichment.invalidate([workspaceRoot]);
-      return yield* readCommitted(input.projectId);
+      return yield* createProject(input, { allowReservedPavraProject: false });
     },
   );
 
   const update: ProjectService["Service"]["update"] = Effect.fn("ProjectService.update")(
     function* (input) {
+      if (isPavraAssistantProject(input.projectId) && !isAllowedPavraUnarchive(input)) {
+        return yield* new ProjectInvalidError({
+          projectId: input.projectId,
+          detail: "Pavra assistant projects are reserved and cannot be modified.",
+        });
+      }
       const existing = yield* readRow(input.projectId);
       if (Option.isNone(existing)) {
         return yield* new ProjectNotFoundError({ projectId: input.projectId });
@@ -685,6 +865,13 @@ export const make = Effect.gen(function* () {
       if (input.workspaceRoot !== undefined && input.workspaceRoot !== previousRoot) {
         yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
       }
+      const expandedInputRoot =
+        input.workspaceRoot === undefined
+          ? undefined
+          : yield* expandWorkspaceInput(input.workspaceRoot);
+      if (expandedInputRoot !== undefined) {
+        yield* rejectPavraWorkspacePath(input.projectId, expandedInputRoot);
+      }
       const workspaceRoot =
         input.workspaceRoot === undefined
           ? previousRoot
@@ -692,6 +879,13 @@ export const make = Effect.gen(function* () {
               projectId: input.projectId,
               workspaceRoot: input.workspaceRoot,
             });
+      if (
+        input.workspaceRoot !== undefined &&
+        expandedInputRoot !== undefined &&
+        workspaceRoot !== expandedInputRoot
+      ) {
+        yield* rejectPavraWorkspacePath(input.projectId, workspaceRoot);
+      }
       if (workspaceRoot !== previousRoot) {
         yield* rejectWorktreeContainer(input.projectId, workspaceRoot);
       }
@@ -787,6 +981,12 @@ export const make = Effect.gen(function* () {
   const finishClone: ProjectService["Service"]["finishClone"] = Effect.fn(
     "ProjectService.finishClone",
   )(function* (input) {
+    if (isPavraAssistantProject(input.projectId)) {
+      return yield* new ProjectInvalidError({
+        projectId: input.projectId,
+        detail: "Pavra assistant projects are reserved and cannot be modified.",
+      });
+    }
     const nested =
       input.subdirectory === null ? null : path.join(input.workspaceRoot, input.subdirectory);
     const inside =
@@ -812,9 +1012,43 @@ export const make = Effect.gen(function* () {
 
   const bootstrap: ProjectService["Service"]["bootstrap"] = Effect.fn("ProjectService.bootstrap")(
     function* (input) {
+      if (isPavraAssistantProject(input.projectId)) {
+        if ((input.trackedFolders?.length ?? 0) > 0) {
+          return yield* new ProjectInvalidError({
+            projectId: input.projectId,
+            detail: "Pavra assistant projects cannot track additional folders.",
+          });
+        }
+        yield* requireReservedPavraHomeRoot(
+          input.projectId,
+          yield* expandWorkspaceInput(input.workspaceRoot),
+        );
+        const existing = yield* getByWorkspaceRoot(input.workspaceRoot);
+        if (Option.isSome(existing)) return { project: existing.value, created: false };
+        return {
+          project: yield* createProject(input, { allowReservedPavraProject: true }),
+          created: true,
+        };
+      }
+      const expanded = yield* expandWorkspaceInput(input.workspaceRoot);
+      yield* rejectPavraWorkspacePath(input.projectId, expanded);
       const existing = yield* getByWorkspaceRoot(input.workspaceRoot);
-      if (Option.isSome(existing)) return { project: existing.value, created: false };
-      return { project: yield* create(input), created: true };
+      if (Option.isSome(existing)) {
+        if (isPavraAssistantProject(existing.value.id)) {
+          return yield* new ProjectInvalidError({
+            projectId: input.projectId,
+            detail: "Pavra assistant project folders are reserved and cannot be used as a project.",
+          });
+        }
+        if (existing.value.workspaceRoot !== expanded) {
+          yield* rejectPavraWorkspacePath(input.projectId, existing.value.workspaceRoot);
+        }
+        return { project: existing.value, created: false };
+      }
+      return {
+        project: yield* createProject(input, { allowReservedPavraProject: false }),
+        created: true,
+      };
     },
   );
 
@@ -922,6 +1156,12 @@ export const make = Effect.gen(function* () {
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
+      if (isPavraAssistantProject(projectId)) {
+        return yield* new ProjectInvalidError({
+          projectId,
+          detail: "Pavra assistant projects are reserved and cannot be deleted.",
+        });
+      }
       // Read deleted rows so retries replay receipts and other command ids fail as not found.
       const existing = yield* readRow(projectId, { includeDeleted: true });
       if (Option.isNone(existing)) {
@@ -966,20 +1206,17 @@ export const make = Effect.gen(function* () {
     "ProjectService.listShells",
   )(function* (options) {
     const shells = yield* projects
-      .listShells(options)
+      .listShells(
+        options?.projectIds === undefined ? undefined : { projectIds: options.projectIds },
+      )
       .pipe(
         Effect.mapError(
           (cause) => new ProjectOperationError({ operation: "list-projects", cause }),
         ),
       );
+    if (options?.enrich === false) return shells;
     return yield* Effect.forEach(shells, enrichShell, { concurrency: 16 });
   });
-
-  const listRows = projects
-    .list()
-    .pipe(
-      Effect.mapError((cause) => new ProjectOperationError({ operation: "list-projects", cause })),
-    );
 
   const snapshot = Effect.gen(function* () {
     const rows = yield* listRows;
@@ -992,7 +1229,9 @@ export const make = Effect.gen(function* () {
 
   const listPage: ProjectService["Service"]["listPage"] = Effect.fn("ProjectService.listPage")(
     function* ({ cursor, limit }) {
-      const rows = (yield* listRows).filter((project) => project.deletedAt === null);
+      const rows = (yield* listRows).filter(
+        (project) => project.deletedAt === null && !isPavraAssistantProject(project.projectId),
+      );
       const projects = yield* Effect.forEach(
         rows.slice(cursor, cursor + limit),
         (row) =>

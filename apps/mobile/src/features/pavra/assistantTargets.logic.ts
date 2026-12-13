@@ -2,6 +2,7 @@ import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connect
 import { canCreateProjectInEnvironment } from "@t3tools/client-runtime/operations/projects";
 import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
+  isPavraSideChat,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   ThreadId,
   type EnvironmentId,
@@ -147,7 +148,11 @@ export function resolveMobileThreadMemoryTarget(input: {
       label: serverConfig.pavraMachine.name,
     };
   }
-  if (serverConfig.pavraAssistant && threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX)) {
+  if (
+    serverConfig.pavraAssistant &&
+    threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
+    !isPavraSideChat(threadId)
+  ) {
     return {
       role: "personal",
       environmentId,

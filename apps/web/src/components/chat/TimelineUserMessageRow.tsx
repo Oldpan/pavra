@@ -12,6 +12,7 @@ import {
   type ServerProviderSkill,
   ThreadId,
 } from "@t3tools/contracts";
+import { isPavraPersonalThread } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   resolveUserMessagePresentation,
@@ -104,6 +105,7 @@ import {
   userMessageFileLabel,
 } from "./TimelineUserMessageRow.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { useAssistantActions } from "~/pavra/AssistantActions";
 
 // Drawn inside the media so dark screenshots keep an edge on the dark background.
 const MEDIA_EDGE_CLASS_NAME =
@@ -327,7 +329,10 @@ function UserVideoAttachment({
 export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const item = row.projectedItem?.item;
-  const modelSwitch = item?.type === "user_message" ? item.modelSwitch : undefined;
+  const modelSwitch =
+    item?.type === "user_message" && !isPavraPersonalThread(item.threadId)
+      ? item.modelSwitch
+      : undefined;
   return (
     <>
       {item?.type === "user_message" && item.freshContext ? <FreshSessionRow /> : null}
@@ -569,6 +574,11 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
   const m = useMessages();
+  const assistantActions = useAssistantActions();
+  const personalAssistant =
+    assistantActions !== null &&
+    ctx.threadRef !== null &&
+    isPavraPersonalThread(ctx.threadRef.threadId);
   const { onImageExpand, onFileOpen } = ctx;
   const coarsePointer = useMediaQuery({ pointer: "coarse" });
   // A linked environment's agent sent it from a thread there.
@@ -604,6 +614,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const userMessage = resolveUserMessagePresentation(row.message);
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
+  const personalUserBubble = personalAssistant && !folded && userMessage.attribution !== "guest";
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const senderShell = useQuietThreadShell(folded ? senderRef : null);
@@ -1060,7 +1071,12 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         />
       ) : null}
       {mediaAboveText ? (
-        <div className="flex max-w-[80%] justify-end">
+        <div
+          className={cn(
+            "flex justify-end",
+            personalUserBubble ? "max-w-[88%] sm:max-w-[78%]" : "max-w-[80%]",
+          )}
+        >
           {/* The heading leads the media so screen readers reach it before the images. */}
           <MessageAuthorHeading>
             {gt({ context: "author of the user's own message" })`You`}
@@ -1070,7 +1086,10 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       ) : null}
       {filesAboveText ? (
         <div
-          className="flex max-w-[80%] flex-col items-end gap-1"
+          className={cn(
+            "flex flex-col items-end gap-1",
+            personalUserBubble ? "max-w-[88%] sm:max-w-[78%]" : "max-w-[80%]",
+          )}
           onCopyCapture={onBodyCopyCapture}
         >
           {mediaAboveText ? null : (
@@ -1087,17 +1106,28 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       ) : null}
       <div
         className={cn(
-          "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
+          "relative min-w-0 text-message-foreground",
+          personalUserBubble
+            ? "max-w-[88%] rounded-3xl rounded-br-md sm:max-w-[78%]"
+            : "max-w-[80%] rounded-2xl",
           (mediaAboveText || filesAboveText || row.groupedWithPrevious) && "rounded-tr-md",
           row.groupedWithNext && "rounded-br-md",
           BUBBLE_CHIP_CLASS_NAME,
           userMessage.attribution === "guest"
             ? guestBubbleClassName(false)
-            : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
-          !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
+            : !mediaOnly &&
+                !fileCardsOnly &&
+                !audioOnly &&
+                (personalUserBubble ? "bg-message dark:bg-foreground/18" : "bg-message"),
+          !folded &&
+            !mediaOnly &&
+            !fileCardsOnly &&
+            !audioOnly &&
+            (personalUserBubble ? "px-3.5 py-2.5 sm:px-4 sm:py-2.5" : "p-3"),
           folded && expanded && "w-full",
         )}
         data-user-message-bubble=""
+        data-pavra-user-bubble={personalUserBubble ? "true" : undefined}
       >
         {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
         {mediaAboveText || filesAboveText ? null : (
@@ -1265,7 +1295,8 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       {!folded || expanded ? (
         <div
           className={cn(
-            "flex w-full max-w-[80%] justify-end pe-1",
+            "flex w-full justify-end pe-1",
+            personalUserBubble ? "max-w-[88%] sm:max-w-[78%]" : "max-w-[80%]",
             floatActions && "@min-[37rem]:hidden",
             ACTIONS_REVEAL_CLASS_NAME,
           )}

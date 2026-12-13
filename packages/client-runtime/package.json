@@ -4,6 +4,9 @@
   "type": "module",
   "exports": {
     "./pavra": "./src/pavra/index.ts",
+    "./pavra/taskProgress": "./src/pavra/taskProgress.ts",
+    "./pavra/personalFeedTimestamps": "./src/pavra/personalFeedTimestamps.ts",
+    "./pavra/workspace": "./src/pavra/workspace.ts",
     "./mobile-terminal-input": "./src/mobileTerminalInput.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./welcome-motion": "./src/welcomeMotion.ts",

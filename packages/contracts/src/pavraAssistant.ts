@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { ProjectId, ThreadId } from "./baseSchemas.ts";
+import { IsoDateTime, ProjectId, ThreadId } from "./baseSchemas.ts";
 
 // MEMORY.md is the short index. Longer notes stay in the assistant's private home.
 export const PAVRA_MEMORY_LINES = 200;
@@ -11,10 +11,11 @@ export function isPavraAssistantProject(id: string): boolean {
 }
 export const PAVRA_ASSISTANT_THREAD_PREFIX = "pavra-assistant-";
 export const PAVRA_SUPERVISOR_THREAD_PREFIX = "pavra-supervisor-";
+export function isPavraPersonalThread(id: string): boolean {
+  return id.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX);
+}
 export function isPavraAgentThread(id: string): boolean {
-  return (
-    id.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) || id.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX)
-  );
+  return isPavraPersonalThread(id) || id.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX);
 }
 const role = Schema.optionalKey(Schema.Literals(["personal", "supervisor"]));
 
@@ -47,3 +48,44 @@ export const PavraAssistantSnapshot = Schema.Struct({
   conflict: Schema.Boolean,
 });
 export type PavraAssistantSnapshot = typeof PavraAssistantSnapshot.Type;
+
+export const PavraTaskId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+export const PavraTaskStatus = Schema.Literals([
+  "pending",
+  "received",
+  "working",
+  "waiting",
+  "cancelling",
+  "cancelled",
+  "completed",
+  "failed",
+]);
+export type PavraTaskStatus = typeof PavraTaskStatus.Type;
+
+export function isPavraTaskSettled(status: PavraTaskStatus) {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+const taskTitle = Schema.String.check(Schema.isMaxLength(120));
+const taskText = Schema.String.check(Schema.isMaxLength(8_000));
+export const PavraTaskSummary = Schema.Struct({
+  id: PavraTaskId,
+  machineId: PavraTaskId,
+  machineName: Schema.NullOr(Schema.String),
+  title: taskTitle,
+  reportPreview: Schema.optionalKey(taskTitle),
+  status: PavraTaskStatus,
+  updatedAt: Schema.NullOr(IsoDateTime),
+  unreachable: Schema.Boolean,
+});
+export type PavraTaskSummary = typeof PavraTaskSummary.Type;
+
+// Keep the full request and report out of the live list. Only the owning supervisor
+// can link to its local project threads.
+export const PavraTaskDetails = Schema.Struct({
+  id: PavraTaskId,
+  text: taskText,
+  result: Schema.NullOr(taskText),
+  workers: Schema.Array(Schema.Struct({ threadId: ThreadId, title: taskTitle })),
+});
+export type PavraTaskDetails = typeof PavraTaskDetails.Type;

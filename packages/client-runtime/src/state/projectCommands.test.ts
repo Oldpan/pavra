@@ -1,10 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   AuthFilesystemWriteScope,
+  AuthStandardClientScopes,
   EnvironmentId,
   ProjectId,
   ProjectReadFileError,
   ProjectReadFileResult,
+  ThreadId,
   type AuthSessionState,
   type ScopedProjectRef,
   WS_METHODS,
@@ -23,6 +25,7 @@ import { AVAILABLE_CONNECTION_STATE, BearerConnectionTarget } from "../connectio
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { canConfirmPavraTaskCancellation } from "../pavra/taskProgress.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentProject } from "./models.ts";
 import { createProjectEnvironmentAtoms } from "./projectCommands.ts";
@@ -41,8 +44,19 @@ const PROJECT = {
   workspaceRoot: "/scratch",
 } as EnvironmentProject;
 
+const workingTask = {
+  id: "a".repeat(64),
+  machineId: "b".repeat(64),
+  machineName: "Mac",
+  title: "Verify the build",
+  status: "working",
+  updatedAt: null,
+  unreachable: false,
+} as const;
+
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  const reports = new Map<ThreadId, { id: string; text: string; result: string | null }>();
   const file = { byteLength: 5 };
   const readResponse = {
     wait: Effect.void as Effect.Effect<void, ProjectReadFileError>,
@@ -58,6 +72,10 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     session: yield* SubscriptionRef.make(
       Option.some({
         client: {
+          [WS_METHODS.pavraSubscribeTasks]: () =>
+            Stream.concat(Stream.make([workingTask]), Stream.never),
+          [WS_METHODS.pavraTaskDetails]: ({ threadId }: { threadId: ThreadId }) =>
+            Effect.sync(() => ({ ...reports.get(threadId), workers: [] })),
           [WS_METHODS.projectsEnsureScratch]: () => Effect.succeed({ projectId: PROJECT_ID }),
           [WS_METHODS.projectsReadFile]: () =>
             Effect.gen(function* () {
@@ -144,8 +162,78 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const openScratch = Effect.exit(
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    readResponse,
+    reports,
+  };
 });
+
+it.effect(
+  "isolates the two sides of a Pavra task and reads a fresh report after a remote update",
+  () =>
+    Effect.gen(function* () {
+      const { registry, commands, reports } = yield* makeHarness();
+      const assistant = {
+        environmentId: ENVIRONMENT_ID,
+        threadId: ThreadId.make("pavra-assistant-owner"),
+      };
+      const supervisor = { ...assistant, threadId: ThreadId.make("pavra-supervisor-local") };
+      const task = workingTask;
+      reports.set(assistant.threadId, { id: task.id, text: "Original request", result: null });
+      reports.set(supervisor.threadId, {
+        id: task.id,
+        text: "Local request",
+        result: "Local report",
+      });
+      const read = (thread: typeof assistant, status: "working" | "completed") => {
+        const atom = commands.pavraTaskDetailsAtom(thread, { ...task, status });
+        registry.mount(atom);
+        return AtomRegistry.getResult(registry, atom, { suspendOnWaiting: true });
+      };
+      const session = yield* AtomRegistry.getResult(registry, sessions(ENVIRONMENT_ID));
+      expect(registry.get(commands.pavraTaskDetails.permissionAtom(ENVIRONMENT_ID))).toBe(false);
+      expect(registry.get(commands.pavraCancelTask.permissionAtom(ENVIRONMENT_ID))).toBe(false);
+      registry.set(
+        sessions(ENVIRONMENT_ID),
+        AsyncResult.success({
+          ...session,
+          scopes: AuthStandardClientScopes,
+          permissions: AuthStandardClientScopes,
+        }),
+      );
+      const tasks = commands.pavraTasksAtom(assistant);
+      registry.mount(tasks);
+      expect(canConfirmPavraTaskCancellation(registry.get(tasks), task.id)).toBe(false);
+      yield* AtomRegistry.getResult(registry, tasks, { suspendOnWaiting: false });
+      expect(canConfirmPavraTaskCancellation(registry.get(tasks), task.id)).toBe(true);
+      expect(canConfirmPavraTaskCancellation(registry.get(tasks), "b".repeat(64))).toBe(false);
+      expect(
+        canConfirmPavraTaskCancellation(
+          AsyncResult.success([{ ...task, status: "cancelling" }], { waiting: true }),
+          task.id,
+        ),
+      ).toBe(false);
+      expect((yield* read(assistant, "working"))?.result).toBeNull();
+      expect((yield* read(supervisor, "working"))?.result).toBe("Local report");
+      reports.set(assistant.threadId, {
+        id: task.id,
+        text: "Original request",
+        result: "Remote report",
+      });
+      expect((yield* read(assistant, "completed"))?.result).toBe("Remote report");
+      reports.set(supervisor.threadId, {
+        id: "b".repeat(64),
+        text: "Other task",
+        result: "Unrelated report",
+      });
+      expect(yield* read(supervisor, "completed")).toBeNull();
+    }),
+);
 
 describe("readFile", () => {
   it.effect("reads the file afresh when it is reopened after another client changed it", () =>

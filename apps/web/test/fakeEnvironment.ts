@@ -19,6 +19,7 @@ import {
   WsRpcGroup,
   type VcsStatusStreamEvent,
   type ModelSelection,
+  type ServerSettingsPatch,
   type OrchestrationProjectShell,
   type OrchestrationV2Command,
   type OrchestrationV2ProjectedTurnItem,
@@ -32,6 +33,7 @@ import {
   type TerminalMetadataStreamEvent,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import type {
   ConnectionAttemptError,
   ConnectionCatalogEntry,
@@ -456,6 +458,16 @@ const subscribe = <A>(first: ReadonlyArray<A>, register?: (queue: Queue.Queue<A>
   );
 
 const handlers: Record<string, (input: never) => unknown> = {
+  [WS_METHODS.serverUpdateSettings]: ({ patch }: { patch: ServerSettingsPatch }) =>
+    !baseServerConfig.pavraAssistantModelSettings || patch.pavraAssistantModel === undefined
+      ? Effect.never
+      : Effect.sync(() => {
+          const settings = applyServerSettingsPatch(baseServerConfig.settings, patch);
+          baseServerConfig = { ...baseServerConfig, settings };
+          for (const subscriber of configSubscribers)
+            Queue.offerUnsafe(subscriber, configSnapshot());
+          return settings;
+        }),
   // Recorded, and accepted only when the scenario asks, since a pending command holds every
   // later command on its thread. Accepted commands' events never arrive.
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -609,6 +621,7 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    readonly assistant?: boolean;
     readonly settings?: Record<string, unknown>;
     readonly scratchWorkspaceRoot?: string;
   },
@@ -622,6 +635,9 @@ export function installFakeEnvironment(
       options?.scratchWorkspaceRoot,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
+    ...(options?.assistant
+      ? { pavraAssistant: true, pavraAssistantModelSettings: { projectId: null } }
+      : {}),
   };
   dispatched = [];
   acceptCommands = options?.acceptCommands === true;

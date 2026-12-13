@@ -20,7 +20,7 @@ const EMPTY_THREAD_SHELLS: ReadonlyArray<EnvironmentThreadShell> = [];
 const EMPTY_ENVIRONMENTS: ReadonlyArray<ComposerEnvironmentCandidate> = [];
 const EMPTY_PROJECTS: ReadonlyArray<ComposerProjectCandidate> = [];
 const NO_LINKED_ENVIRONMENTS: ReadonlyMap<EnvironmentId, string> = new Map();
-import { COMPOSER_CONTEXT_MAX_RECORDS } from "@t3tools/contracts";
+import { COMPOSER_CONTEXT_MAX_RECORDS, isPavraPersonalThread } from "@t3tools/contracts";
 import {
   formatComposerContextReference,
   isInsideMarkdownCode,
@@ -123,6 +123,7 @@ export function buildComposerSlashCommandItems(
     readonly query: string;
     readonly atMessageStart: boolean;
     readonly hasThread: boolean;
+    readonly hideModelPicker?: boolean;
     readonly hasCompactableConversation?: boolean;
     readonly offersUsageLimits?: boolean;
     /** T3's `/clear` replaces the provider's, which would clear a session T3 still treats as live. */
@@ -133,17 +134,18 @@ export function buildComposerSlashCommandItems(
   resolve: MessageResolver = m,
 ): ComposerCommandItem[] {
   const query = input.query.toLowerCase();
-  const items: ComposerCommandItem[] = "model".includes(query)
-    ? [
-        {
-          id: "cmd:model",
-          type: "slash-command",
-          command: "model",
-          label: "/model",
-          description: resolve(msg("Switch model")),
-        },
-      ]
-    : [];
+  const items: ComposerCommandItem[] =
+    !input.hideModelPicker && "model".includes(query)
+      ? [
+          {
+            id: "cmd:model",
+            type: "slash-command",
+            command: "model",
+            label: "/model",
+            description: resolve(msg("Switch model")),
+          },
+        ]
+      : [];
 
   // Providers expand commands only at the start of a message. T3 commands
   // change local state and do not have this restriction, except `/clear`.
@@ -173,6 +175,7 @@ export function buildComposerSlashCommandItems(
     });
   }
   for (const command of input.selectedProviderStatus?.slashCommands ?? []) {
+    if (input.hideModelPicker && command.name.toLowerCase() === "model") continue;
     if (!command.name.toLowerCase().includes(query)) continue;
     if (command.name === "clear" && input.offersFreshSession) continue;
     if (command.name === "compact" && !input.hasCompactableConversation) continue;
@@ -418,6 +421,7 @@ export function useComposerCommandMenu({
       const commandItems = buildComposerSlashCommandItems(
         {
           query: q,
+          hideModelPicker: currentThreadId !== null && isPavraPersonalThread(currentThreadId),
           atMessageStart: isTriggerAtPromptStart(draftMessage, trigger),
           hasThread,
           hasCompactableConversation,
@@ -695,6 +699,7 @@ export function useComposerCommandMenu({
       action();
     };
     if (item.type === "slash-command" && item.command === "model") {
+      if (currentThreadId && isPavraPersonalThread(currentThreadId)) return;
       clearTriggerThen(onOpenModelPicker);
       return;
     }

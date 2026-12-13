@@ -17,6 +17,9 @@ import {
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
   AuthOrchestrationOperateScope,
+  isPavraAgentThread,
+  isPavraAssistantProject,
+  isPavraSideChat,
   type ScopedThreadRef,
   type ThreadId,
   type ContextMenuSource,
@@ -141,6 +144,9 @@ export function useThreadActionMenu(input: {
     if (threadRef === null) return null;
     const thread = readThreadShell(threadRef);
     if (!thread) return null;
+    const agent =
+      isPavraAgentThread(threadRef.threadId) || isPavraAssistantProject(thread.projectId);
+    const sideChat = isPavraSideChat(threadRef.threadId);
     const now = new Date();
     const configLoaded = readEnvironmentServerConfigLoaded(threadRef.environmentId);
     const supports = {
@@ -164,7 +170,7 @@ export function useThreadActionMenu(input: {
       isPoppedOut: wasPoppedOut,
       canRename: onStartRename !== undefined,
       ...(groups ? { grouped: !!thread.group, groups } : {}),
-      branch: thread.branch ?? null,
+      branch: agent ? null : (thread.branch ?? null),
       isPinned: thread.pinnedAt != null,
       isSettled: supports.settlement && thread.settledOverride === "settled",
       autoSettleEnabled: thread.autoSettleDisabledAt == null,
@@ -175,15 +181,22 @@ export function useThreadActionMenu(input: {
       hasCompletedRun: canMarkLatestRunUnread(thread.latestRun),
       supports,
       snoozePresets,
-      canShareWithGuest,
+      canShareWithGuest: !agent && canShareWithGuest,
       canMoveWorkspace:
+        !agent &&
         thread.lineage.relationshipToParent !== "subagent" &&
         threadCanStartHandoff(thread.handoff) &&
         readCanMoveThreadWorkspace(threadRef.environmentId),
       canContinueElsewhere:
-        threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
-      canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+        !agent &&
+        threadCanStartHandoff(thread.handoff) &&
+        readCanMoveThreads(threadRef.environmentId),
+      canTurnIntoProject: !agent && canTurnThreadIntoProject(threadRef),
       ...(shortcutLabel ? { shortcutLabel } : {}),
+    }).filter(({ id }) => {
+      if (!agent) return true;
+      if (sideChat) return id === "find" || id === "popout" || id === "rename" || id === "copy";
+      return id !== "project-settings" && id !== "regenerate-title";
     });
     const run = async (action: ThreadActionMenuId) => {
       const api = readLocalApi();

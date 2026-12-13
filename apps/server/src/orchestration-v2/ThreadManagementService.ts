@@ -15,6 +15,7 @@ import {
   isDelegatedAppThread,
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
+  isPavraPersonalThread,
   MessageId,
   OrchestrationV2StopWorkflowError,
   type OrchestrationV2StopWorkflowInput,
@@ -816,6 +817,8 @@ const make = Effect.gen(function* () {
               ),
             );
       case "message.dispatch":
+        // The orchestrator checks the assistant's saved selection, including project overrides.
+        if (isPavraPersonalThread(command.threadId)) return Effect.void;
         return orchestrator.getThreadRecords(command.threadId, []).pipe(
           Effect.flatMap((projection) =>
             assertProviderInstanceEnabled({

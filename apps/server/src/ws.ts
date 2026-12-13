@@ -1,6 +1,11 @@
 import {
   AgentToolsListError,
   GitCommandError,
+  isPavraAgentThread,
+  isPavraAssistantProject,
+  type PavraWorkspace,
+  type PavraWorkspaceFrame,
+  type OrchestrationV2CreationSource,
   OrchestrationDispatchCommandError,
 } from "@t3tools/contracts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- A synchronous digest inside the pure provider mapping.
@@ -8,6 +13,7 @@ import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as HttpObservability from "@t3tools/shared/httpObservability";
+import { workspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
 import {
   KEYBINDINGS_DEFAULTS_DIGEST,
   extractKeybindingOverrides,
@@ -118,6 +124,7 @@ import {
   type ServerLifecycleStreamEvent,
   type ServerProvider,
   type ServerSettings as ContractServerSettings,
+  ServerSettingsError,
   compactProviderModelCapabilities,
   diffServerSettingsWire,
   encodeSparseServerSettings,
@@ -284,6 +291,7 @@ import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
+import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
 import { mutateProjectWithClone } from "./project/ProjectMutation.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
@@ -405,9 +413,14 @@ const withLateConfigDiscovery = <E, R>(
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
   environmentLabel: Effect.Effect<string>,
   scratchRoot: Effect.Effect<Option.Option<string>>,
-  options?: { readonly discoveryDeltas?: boolean },
+  options: {
+    readonly discoveryDeltas: boolean;
+    readonly boundPavra:
+      | Effect.Effect<ReturnType<PavraAssistant["Service"]["features"]>>
+      | undefined;
+  },
 ) => {
-  const discoveryDeltas = options?.discoveryDeltas === true;
+  const { discoveryDeltas, boundPavra } = options;
   // A settings change can rename the environment; its label rides along to the accumulator.
   const labelledUpdates = liveUpdates.pipe(
     Stream.mapEffect(
@@ -471,8 +484,23 @@ const withLateConfigDiscovery = <E, R>(
         )
       : Stream.empty;
 
+  // A reconnect can beat supervisor provisioning, which runs after the socket starts listening.
+  const latePavra =
+    boundPavra && (!config.pavraMachine || config.pavraAssistantModelSettings?.projectId === null)
+      ? Stream.fromEffect(boundPavra).pipe(
+          Stream.filter(
+            (features) =>
+              features.pavraMachine !== undefined &&
+              (!config.pavraMachine ||
+                features.pavraAssistantModelSettings?.projectId !==
+                  config.pavraAssistantModelSettings?.projectId),
+          ),
+          Stream.map((features) => ({ type: "pavraBound" as const, features })),
+        )
+      : undefined;
+
   return Stream.merge(
-    labelledUpdates,
+    latePavra ? Stream.merge(labelledUpdates, latePavra) : labelledUpdates,
     Stream.merge(
       lateEditorConfig,
       Stream.merge(lateRemoteOpenTargets, Stream.merge(lateDirectEndpoints, lateScratchRoot)),
@@ -531,6 +559,10 @@ const withLateConfigDiscovery = <E, R>(
                   : { version: 1, type: "snapshot", config: next },
               ],
             ];
+          }
+          case "pavraBound": {
+            const next = { ...current, ...event.features };
+            return [next, [{ version: 1, type: "snapshot", config: next }]];
           }
           case "scratchRootResolved": {
             const next = { ...current, scratchWorkspaceRoot: event.root };
@@ -2039,6 +2071,9 @@ export const layerWsRpc = (
       const projectService = yield* ProjectService.ProjectService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const pavraAssistant = yield* PavraAssistant;
+      const pavraTasks = yield* PavraTaskEngine.PavraTaskEngine;
+      const taskDispatchError = ({ message }: { readonly message: string }) =>
+        new OrchestrationDispatchCommandError({ message });
       const threadWorkspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
       const threadSearch = yield* ThreadSearch.ThreadSearch;
@@ -2451,6 +2486,14 @@ export const layerWsRpc = (
           ),
         );
 
+      const canUsePavra = clientRpcRequiredScopes(WS_METHODS.pavraAssistant, undefined).every(
+        (scope) => currentSession.scopes.includes(scope),
+      );
+      const waitForPavra =
+        canUsePavra && pavraAssistant.network
+          ? startup.awaitCommandReady.pipe(Effect.ignore)
+          : undefined;
+
       const loadServerConfig = Effect.fn("ws.loadServerConfig")(function* (options: {
         readonly usageLimitsCommand: boolean;
         readonly workspaceSnapshotsOnDemand: boolean;
@@ -2460,6 +2503,7 @@ export const layerWsRpc = (
         readonly catalogDigests?: boolean;
         readonly directEndpoints?: Effect.Effect<ReadonlyArray<ServerDirectEndpoint>>;
       }) {
+        if (!options.deferOpenDiscovery && waitForPavra) yield* waitForPavra;
         const {
           keybindingsConfig,
           currentProviders,
@@ -2593,11 +2637,7 @@ export const layerWsRpc = (
             secretProviders: featureFlags.secretProviders,
             tanstackSource: featureFlags.tanstackSource,
           },
-          ...(clientRpcRequiredScopes(WS_METHODS.pavraAssistant, undefined).every((scope) =>
-            currentSession.scopes.includes(scope),
-          )
-            ? pavraAssistant.features()
-            : {}),
+          ...(canUsePavra ? pavraAssistant.features() : {}),
           ...Option.match(scratchWorkspaceRoot, {
             onNone: () => ({}),
             onSome: (root) => ({ scratchWorkspaceRoot: root }),
@@ -2704,6 +2744,12 @@ export const layerWsRpc = (
         },
       );
 
+      const pavraReservedThreadCreateMessage =
+        "Pavra assistant projects and reserved role threads can only be created through Pavra.";
+      const clientCreationSource = (
+        creationSource: OrchestrationV2CreationSource | undefined,
+      ): "web" | "mobile" => (creationSource === "mobile" ? "mobile" : "web");
+
       const handlers = ServerWsRpcGroup.of({
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
@@ -2739,41 +2785,51 @@ export const layerWsRpc = (
               : {}),
           }).pipe(
             Effect.andThen(
-              startup
-                .enqueueCommand(
-                  (command.type === "prepared-run.retry"
-                    ? threadLaunch.retryPreparation(command)
-                    : ThreadMessageIntake.dispatchCommand(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            ("creationSource" in command ? command.creationSource : undefined) ??
-                            "web",
-                        }),
-                        {
-                          managesProviders:
-                            currentSession.scopes.includes(AuthProvidersManageScope),
-                        },
-                      )
-                  ).pipe(Effect.provide(intakeContext)),
-                )
-                .pipe(
-                  Effect.tap((result) =>
-                    result.replayed ? Effect.void : recordClientCommandAnalytics(command),
-                  ),
-                  Effect.map((result) => ({ sequence: result.sequence })),
-                  Effect.mapError((cause) => {
-                    if (cause._tag === "EnvironmentAuthorizationError") return cause;
-                    const detail = userFacingDispatchErrorMessage(cause);
-                    return new OrchestrationV2DispatchCommandError({
+              command.type === "thread.create" &&
+                (isPavraAssistantProject(command.projectId) || isPavraAgentThread(command.threadId))
+                ? Effect.fail(
+                    new OrchestrationV2DispatchCommandError({
                       commandId: command.commandId,
                       commandType: command.type,
-                      message: detail ?? "Failed to dispatch orchestration V2 command",
-                      ...(detail === undefined ? {} : { detail }),
-                      cause,
-                    });
-                  }),
-                ),
+                      message: pavraReservedThreadCreateMessage,
+                      detail: pavraReservedThreadCreateMessage,
+                    }),
+                  )
+                : startup
+                    .enqueueCommand(
+                      (command.type === "prepared-run.retry"
+                        ? threadLaunch.retryPreparation(command)
+                        : ThreadMessageIntake.dispatchCommand(
+                            ThreadManagementService.withCreationProvenance(command, {
+                              createdBy: "user",
+                              creationSource: clientCreationSource(
+                                "creationSource" in command ? command.creationSource : undefined,
+                              ),
+                            }),
+                            {
+                              managesProviders:
+                                currentSession.scopes.includes(AuthProvidersManageScope),
+                            },
+                          )
+                      ).pipe(Effect.provide(intakeContext)),
+                    )
+                    .pipe(
+                      Effect.tap((result) =>
+                        result.replayed ? Effect.void : recordClientCommandAnalytics(command),
+                      ),
+                      Effect.map((result) => ({ sequence: result.sequence })),
+                      Effect.mapError((cause) => {
+                        if (cause._tag === "EnvironmentAuthorizationError") return cause;
+                        const detail = userFacingDispatchErrorMessage(cause);
+                        return new OrchestrationV2DispatchCommandError({
+                          commandId: command.commandId,
+                          commandType: command.type,
+                          message: detail ?? "Failed to dispatch orchestration V2 command",
+                          ...(detail === undefined ? {} : { detail }),
+                          cause,
+                        });
+                      }),
+                    ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
@@ -3024,153 +3080,162 @@ export const layerWsRpc = (
             "orchestration_v2.project_id": input.projectId,
           }).pipe(
             Effect.andThen(
-              startup
-                .enqueueCommand(
-                  threadLaunch.resolveClientWorkspaceStrategy(input).pipe(
-                    Effect.tap((workspaceStrategy) =>
-                      threadLaunch.checkWorktreeBase({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        workspaceStrategy,
+              isPavraAssistantProject(input.projectId) ||
+                (input.threadId !== undefined && isPavraAgentThread(input.threadId))
+                ? Effect.fail(
+                    new OrchestrationV2ThreadLaunchError({
+                      commandId: input.commandId,
+                      projectId: input.projectId,
+                      message: pavraReservedThreadCreateMessage,
+                    }),
+                  )
+                : startup
+                    .enqueueCommand(
+                      threadLaunch.resolveClientWorkspaceStrategy(input).pipe(
+                        Effect.tap((workspaceStrategy) =>
+                          threadLaunch.checkWorktreeBase({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            workspaceStrategy,
+                          }),
+                        ),
+                        Effect.flatMap((workspaceStrategy) =>
+                          ThreadMessageIntake.launchThread({
+                            commandId: input.commandId,
+                            ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+                            ...(input.reuseExistingThread === undefined
+                              ? {}
+                              : { reuseExistingThread: input.reuseExistingThread }),
+                            projectId: input.projectId,
+                            title: input.title,
+                            ...(input.generateTitle === undefined
+                              ? {}
+                              : { generateTitle: input.generateTitle }),
+                            modelSelection: input.modelSelection,
+                            runtimeMode: input.runtimeMode,
+                            interactionMode: input.interactionMode,
+                            workspaceStrategy,
+                            ...(input.group === undefined ? {} : { group: input.group }),
+                            ...(input.initialMessage === undefined
+                              ? {}
+                              : {
+                                  initialMessage: {
+                                    ...(input.initialMessage.messageId === undefined
+                                      ? {}
+                                      : { messageId: input.initialMessage.messageId }),
+                                    text: input.initialMessage.text,
+                                    attachments: input.initialMessage.attachments,
+                                    ...(input.initialMessage.context === undefined
+                                      ? {}
+                                      : { context: input.initialMessage.context }),
+                                  },
+                                }),
+                            createdBy: "user",
+                            creationSource: clientCreationSource(input.creationSource),
+                          }),
+                        ),
+                        Effect.provide(intakeContext),
+                      ),
+                    )
+                    .pipe(
+                      // A resumed launch is a retry of one already counted.
+                      Effect.tap((result) =>
+                        result.resumed
+                          ? Effect.void
+                          : analytics
+                              .record("client.thread.started", {
+                                ...originProps,
+                                workspaceStrategy: input.workspaceStrategy.type,
+                              })
+                              .pipe(
+                                Effect.andThen(
+                                  input.initialMessage === undefined
+                                    ? Effect.void
+                                    : analytics.record("client.turn.requested", originProps),
+                                ),
+                                Effect.ignore,
+                              ),
+                      ),
+                      Effect.map((result) => ({
+                        ...result,
+                        projection: projectThreadProjectionForWire(result.projection),
+                      })),
+                      Effect.catchTags({
+                        AttachmentClaimError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: "Failed to launch thread",
+                            cause,
+                            ...(isOrchestratorThreadAlreadyExistsError(cause.cause)
+                              ? { threadIdTaken: true as const }
+                              : {}),
+                          }),
+                        ServerRuntimeStartupError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: "Failed to launch thread",
+                            cause,
+                          }),
+                        ThreadManagementProviderInstanceDisabledError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchBaseRefError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchBranchExistsError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchBranchConflictError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchNotRepositoryError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        ThreadLaunchRepositoryUnusableError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
+                        TaskFolderError: (cause) =>
+                          new OrchestrationV2ThreadLaunchError({
+                            commandId: input.commandId,
+                            projectId: input.projectId,
+                            message: cause.message,
+                            cause,
+                          }),
                       }),
                     ),
-                    Effect.flatMap((workspaceStrategy) =>
-                      ThreadMessageIntake.launchThread({
-                        commandId: input.commandId,
-                        ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
-                        ...(input.reuseExistingThread === undefined
-                          ? {}
-                          : { reuseExistingThread: input.reuseExistingThread }),
-                        projectId: input.projectId,
-                        title: input.title,
-                        ...(input.generateTitle === undefined
-                          ? {}
-                          : { generateTitle: input.generateTitle }),
-                        modelSelection: input.modelSelection,
-                        runtimeMode: input.runtimeMode,
-                        interactionMode: input.interactionMode,
-                        workspaceStrategy,
-                        ...(input.group === undefined ? {} : { group: input.group }),
-                        ...(input.initialMessage === undefined
-                          ? {}
-                          : {
-                              initialMessage: {
-                                ...(input.initialMessage.messageId === undefined
-                                  ? {}
-                                  : { messageId: input.initialMessage.messageId }),
-                                text: input.initialMessage.text,
-                                attachments: input.initialMessage.attachments,
-                                ...(input.initialMessage.context === undefined
-                                  ? {}
-                                  : { context: input.initialMessage.context }),
-                              },
-                            }),
-                        createdBy: "user",
-                        creationSource: input.creationSource ?? "web",
-                      }),
-                    ),
-                    Effect.provide(intakeContext),
-                  ),
-                )
-                .pipe(
-                  // A resumed launch is a retry of one already counted.
-                  Effect.tap((result) =>
-                    result.resumed
-                      ? Effect.void
-                      : analytics
-                          .record("client.thread.started", {
-                            ...originProps,
-                            workspaceStrategy: input.workspaceStrategy.type,
-                          })
-                          .pipe(
-                            Effect.andThen(
-                              input.initialMessage === undefined
-                                ? Effect.void
-                                : analytics.record("client.turn.requested", originProps),
-                            ),
-                            Effect.ignore,
-                          ),
-                  ),
-                  Effect.map((result) => ({
-                    ...result,
-                    projection: projectThreadProjectionForWire(result.projection),
-                  })),
-                  Effect.catchTags({
-                    AttachmentClaimError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: "Failed to launch thread",
-                        cause,
-                        ...(isOrchestratorThreadAlreadyExistsError(cause.cause)
-                          ? { threadIdTaken: true as const }
-                          : {}),
-                      }),
-                    ServerRuntimeStartupError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: "Failed to launch thread",
-                        cause,
-                      }),
-                    ThreadManagementProviderInstanceDisabledError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchBaseRefError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchBranchExistsError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchBranchConflictError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchNotRepositoryError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    ThreadLaunchRepositoryUnusableError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                    TaskFolderError: (cause) =>
-                      new OrchestrationV2ThreadLaunchError({
-                        commandId: input.commandId,
-                        projectId: input.projectId,
-                        message: cause.message,
-                        cause,
-                      }),
-                  }),
-                ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
@@ -3736,6 +3801,17 @@ export const layerWsRpc = (
             sparseResult,
             settingsDefaultsDigest,
           }) {
+            if (
+              pavraAssistant.network?.role === "member" &&
+              patch.pavraAssistantModel !== undefined
+            ) {
+              return yield* new ServerSettingsError({
+                operation: "write-managed-setting",
+                settingsPath: config.settingsPath,
+                managedSetting: "pavraAssistantModel",
+                managedBy: "the Pavra coordinator",
+              });
+            }
             const deviceHosts = patch.deviceHosts
               ? yield* remoteSshDeviceHosts(patch.deviceHosts).pipe(
                   Effect.provide(deviceHostContext),
@@ -3952,6 +4028,37 @@ export const layerWsRpc = (
                 ),
             }),
           ),
+        [WS_METHODS.pavraSubscribeWorkspace]: ({ threadId, incremental }) => {
+          const snapshots = Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(pavraAssistant.subscribeWorkspace(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError));
+          if (!incremental) return snapshots;
+          return snapshots.pipe(
+            Stream.mapAccum(
+              (): PavraWorkspace | null => null,
+              (previous, next): readonly [PavraWorkspace, readonly PavraWorkspaceFrame[]] => [
+                next,
+                [workspaceFrame(previous, next)],
+              ],
+            ),
+          );
+        },
+        [WS_METHODS.pavraUpdateWorkspace]: (input) =>
+          startup
+            .enqueueCommand(pavraAssistant.updateWorkspace(input))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeTasks]: ({ threadId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(pavraTasks.subscribe(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraTaskDetails]: ({ threadId, taskId }) =>
+          startup
+            .enqueueCommand(pavraTasks.details(threadId, taskId))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraCancelTask]: ({ threadId, taskId }) =>
+          startup
+            .enqueueCommand(pavraTasks.run(threadId, { action: "cancel", taskId }))
+            .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
         [WS_METHODS.projectsEnsureScratch]: () =>
           managedFolders.ensureScratchProject.pipe(
             Effect.mapError(
@@ -4649,7 +4756,10 @@ export const layerWsRpc = (
                 { resolve: () => directDiscovery.settled },
                 serverEnvironment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
                 managedFolders.settledScratchRoot,
-                { discoveryDeltas: input.discoveryDeltas === true },
+                {
+                  discoveryDeltas: input.discoveryDeltas === true,
+                  boundPavra: waitForPavra?.pipe(Effect.map(pavraAssistant.features)),
+                },
               );
               const events = Stream.concat(
                 rpcInitialItems([

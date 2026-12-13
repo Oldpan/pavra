@@ -79,11 +79,14 @@ import {
   splitUserMessageFileQuotes,
 } from "@t3tools/client-runtime/user-message";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
+import { isLocalWorkspaceMessage } from "@t3tools/client-runtime/pavra/workspace";
 import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   AuthFilesystemReadScope,
   idleCompactionOf,
   isOrchestrationV2WorkActive,
+  isPavraAgentThread,
+  isPavraPersonalThread,
   type OrchestrationMessageContext,
   type ReviewCommentContextRecord,
   ThreadId,
@@ -407,6 +410,10 @@ import {
   THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD,
 } from "./threadFeedEndFollow";
 import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
+import { PersonalAssistantActiveGate } from "../pavra/PersonalAssistantGate";
+import { usePersonalChatTheme } from "../pavra/PersonalChatTheme";
+import { computePersonalTimestampRowIds } from "@t3tools/client-runtime/pavra/personalFeedTimestamps";
+import { PersonalMessageReactionControl } from "../pavra/PersonalMessageReaction";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
 
 // iOS interactive dismissal starts only once the finger reaches the keyboard, below the floating
@@ -430,6 +437,10 @@ const REFLOW_ANCHOR_TTL_MS = 1_000;
 const FEED_PADDING_TOP = 12;
 const VIEWED_IMAGE_GAP = 8;
 const USER_BUBBLE_HORIZONTAL_PADDING = 3.5 * 3.5;
+const PERSONAL_BUBBLE_HORIZONTAL_PADDING = 14;
+const PERSONAL_BUBBLE_MAX_WIDTH_RATIO = 0.88;
+const PERSONAL_FEED_HORIZONTAL_PADDING = 15;
+const PERSONAL_REPLY_ACTION_SIZE = { button: 32, icon: 15 } as const;
 const ASSISTANT_ROW_HORIZONTAL_PADDING = 3.5;
 // Virtualization remounts old rows; only newly created content should replay an entrance.
 const FRESH_ENTRY_WINDOW_MS = 3_000;
@@ -478,6 +489,14 @@ export interface ThreadFeedProps {
   /** Thread states that close the feed: background work, then snooze or settle. */
   readonly statusLines?: ReadonlyArray<ThreadStatusLineModel>;
   readonly footer?: ReactNode;
+  /** Replaces the generic empty-thread placeholder; `null` suppresses it. */
+  readonly emptyState?:
+    | ((layout: {
+        readonly topInset: number;
+        readonly bottomInset: number;
+        readonly horizontalPadding: number;
+      }) => ReactNode)
+    | null;
   readonly contentPresentation: ThreadContentPresentation;
   readonly latestRun: ThreadFeedLatestRun | null;
   readonly activeWorkStartedAt: string | null;
@@ -517,6 +536,8 @@ function UserMessageCopyButton(props: {
   readonly onBeforeCopy: () => void;
   readonly onCopy: (() => Promise<void>) | undefined;
   readonly tintColor: ColorValue;
+  readonly buttonSize?: number;
+  readonly iconSize?: number;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -527,8 +548,8 @@ function UserMessageCopyButton(props: {
       onBeforeCopy={props.onBeforeCopy}
       onCopy={props.onCopy}
       tintColor={props.tintColor}
-      buttonSize={28}
-      iconSize={13}
+      buttonSize={props.buttonSize ?? 28}
+      iconSize={props.iconSize ?? 13}
     />
   );
   const linkText = replaceComposerContextReferences(props.text, (reference) => reference.label);
@@ -1724,10 +1745,11 @@ function MarkdownDetailsFold(props: {
   );
 }
 
-function useMarkdownStyles(): MarkdownStyleSets {
+function useMarkdownStyles(personalUi: boolean): MarkdownStyleSets {
   const { appearance, fontFamilies, monoFontFamily } = useAppearancePreferences();
   const nativeMarkdownTypography = resolveNativeMarkdownTypography(appearance.baseFontSize);
   const theme = useUniwindTheme();
+  const personalTheme = usePersonalChatTheme();
   const markdownBodyColor = theme["--color-md-body"];
   const markdownStrongColor = theme["--color-md-strong"];
   const markdownLinkColor = theme["--color-md-link"];
@@ -1736,10 +1758,15 @@ function useMarkdownStyles(): MarkdownStyleSets {
   const markdownCodeText = theme["--color-md-code-text"];
   const markdownInlineCodeText = theme["--color-foreground-secondary"];
   const markdownHrColor = theme["--color-md-hr"];
+  const userBubbleSurface = personalUi ? personalTheme.userBubble : theme["--color-user-bubble"];
+  const assistantSurface = personalUi
+    ? personalTheme.assistantBubble
+    : theme["--color-user-bubble"];
   // Native chip drawing parses opaque hex only, and this role is translucent.
-  const contextChipBorderColor = flattenThemeColor(
+  const userContextChipBorderColor = flattenThemeColor(theme["--color-border"], userBubbleSurface);
+  const assistantContextChipBorderColor = flattenThemeColor(
     theme["--color-border"],
-    theme["--color-user-bubble"],
+    assistantSurface,
   );
   const markdownUserBodyColor = theme["--color-user-bubble-foreground"];
   const markdownUserCodeBg = theme["--color-md-user-code-bg"];
@@ -1748,6 +1775,9 @@ function useMarkdownStyles(): MarkdownStyleSets {
   const markdownUserFenceBg = theme["--color-md-user-fence-bg"];
   const regularFontFamily = fontFamilies.regular;
   const boldFontFamily = fontFamilies.bold;
+  const lineHeight = personalUi
+    ? Math.round(nativeMarkdownTypography.lineHeight * 1.06)
+    : nativeMarkdownTypography.lineHeight;
 
   return {
     user: {
@@ -1755,7 +1785,9 @@ function useMarkdownStyles(): MarkdownStyleSets {
         color: markdownUserBodyColor,
         strongColor: markdownUserBodyColor,
         mutedColor: markdownUserBodyColor,
-        linkColor: themeColorWithContrast(markdownLinkColor, theme["--color-user-bubble"]),
+        linkColor: personalUi
+          ? personalTheme.userLinkColor
+          : themeColorWithContrast(markdownLinkColor, theme["--color-user-bubble"]),
         inlineCodeColor: markdownUserInlineCodeText,
         codeColor: markdownUserCodeText,
         codeBackgroundColor: markdownUserCodeBg,
@@ -1763,9 +1795,9 @@ function useMarkdownStyles(): MarkdownStyleSets {
         fileTextColor: markdownUserBodyColor,
         quoteMarkerColor: markdownUserBodyColor,
         dividerColor: markdownUserBodyColor,
-        contextChipBorderColor,
+        contextChipBorderColor: userContextChipBorderColor,
         fontSize: nativeMarkdownTypography.fontSize,
-        lineHeight: nativeMarkdownTypography.lineHeight,
+        lineHeight,
         headingFontSizes: nativeMarkdownTypography.headingFontSizes,
         fontFamily: regularFontFamily,
         headingFontFamily: boldFontFamily,
@@ -1778,7 +1810,7 @@ function useMarkdownStyles(): MarkdownStyleSets {
         color: markdownBodyColor,
         strongColor: markdownStrongColor,
         mutedColor: markdownBodyColor,
-        linkColor: markdownLinkColor,
+        linkColor: personalUi ? personalTheme.assistantLinkColor : markdownLinkColor,
         inlineCodeColor: markdownInlineCodeText,
         codeColor: markdownCodeText,
         codeBackgroundColor: markdownCodeBg,
@@ -1786,9 +1818,9 @@ function useMarkdownStyles(): MarkdownStyleSets {
         fileTextColor: markdownCodeText,
         quoteMarkerColor: markdownBlockquoteBorder,
         dividerColor: markdownHrColor,
-        contextChipBorderColor,
+        contextChipBorderColor: assistantContextChipBorderColor,
         fontSize: nativeMarkdownTypography.fontSize,
-        lineHeight: nativeMarkdownTypography.lineHeight,
+        lineHeight,
         headingFontSizes: nativeMarkdownTypography.headingFontSizes,
         fontFamily: regularFontFamily,
         headingFontFamily: boldFontFamily,
@@ -2200,7 +2232,12 @@ function renderFeedEntry(
     readonly reviewCommentBubbleWidth: number;
     readonly themeAppearance: "light" | "dark";
     readonly duoColumns: boolean;
+    readonly personalUi: boolean;
+    readonly personalAssistantBubbleColor: string;
+    readonly personalAssistantBubbleBorderColor: string;
     readonly userBubbleMaxWidth: number;
+    readonly assistantBubbleMaxWidth: number;
+    readonly assistantBubbleContentWidth: number;
     readonly markdownContentWidth: number;
     readonly contentWidth: number;
     readonly threadTitle: string;
@@ -2313,13 +2350,14 @@ function renderFeedEntry(
   }
 
   if (entry.type === "thinking") {
+    const personal = isPavraPersonalThread(props.threadId);
     return (
       <ThreadThinkingRow
         rowSizing={props.workRowSizing}
         iconSubtleColor={iconSubtleColor}
         label={entry.label}
-        providerStartingLabel={entry.providerStartingLabel}
-        providerStartingDriver={entry.providerStartingDriver}
+        providerStartingLabel={personal ? undefined : entry.providerStartingLabel}
+        providerStartingDriver={personal ? undefined : entry.providerStartingDriver}
       />
     );
   }
@@ -2417,6 +2455,7 @@ function renderFeedEntry(
   }
 
   if (entry.type === "activity-group" && isContextHandoffActivityGroup(entry)) {
+    if (isPavraPersonalThread(props.threadId)) return null;
     return (
       <ThreadHandoffRow
         environmentId={props.environmentId}
@@ -2499,6 +2538,8 @@ function renderFeedEntry(
   if (entry.type === "message") {
     const { message } = entry;
     const isUser = message.role === "user";
+    const canReact =
+      props.personalUi && isLocalWorkspaceMessage(message.projectedItem, props.threadId);
     const presentation = resolveUserMessagePresentation(message);
     const renderedText = presentation.text;
     const styles = isUser ? markdownStyles.user : markdownStyles.assistant;
@@ -2649,7 +2690,13 @@ function renderFeedEntry(
           {mediaAttachments.length + pendingMedia.length > 0 ? (
             <View
               className={hasBubble ? "mb-2" : undefined}
-              style={{ width: props.duoColumns ? "85%" : props.userBubbleMaxWidth }}
+              style={{
+                width: props.duoColumns
+                  ? props.personalUi
+                    ? "88%"
+                    : "85%"
+                  : props.userBubbleMaxWidth,
+              }}
             >
               <UserMessageMedia
                 messageId={message.id}
@@ -2665,7 +2712,13 @@ function renderFeedEntry(
           {fileCards ? (
             <View
               className="items-end"
-              style={{ maxWidth: props.duoColumns ? "85%" : props.userBubbleMaxWidth }}
+              style={{
+                maxWidth: props.duoColumns
+                  ? props.personalUi
+                    ? "88%"
+                    : "85%"
+                  : props.userBubbleMaxWidth,
+              }}
             >
               {fileCards.map((file) => {
                 const pendingFile = pendingAttachments.find(
@@ -2693,16 +2746,26 @@ function renderFeedEntry(
           ) : null}
           {hasBubble ? (
             <View
-              className="min-w-0 rounded-[20px]"
+              className={props.personalUi ? "min-w-0 rounded-[22px]" : "min-w-0 rounded-[20px]"}
               style={{
                 backgroundColor: userBubbleColor,
-                maxWidth: props.duoColumns ? "85%" : props.userBubbleMaxWidth,
+                maxWidth: props.duoColumns
+                  ? props.personalUi
+                    ? "88%"
+                    : "85%"
+                  : props.userBubbleMaxWidth,
                 ...(!bubbleBodyVisible
                   ? null
                   : hasReviewCommentContext
                     ? { width: props.reviewCommentBubbleWidth }
                     : hasWideBlock || foldExpanded
-                      ? { width: props.duoColumns ? "85%" : props.userBubbleMaxWidth }
+                      ? {
+                          width: props.duoColumns
+                            ? props.personalUi
+                              ? "88%"
+                              : "85%"
+                            : props.userBubbleMaxWidth,
+                        }
                       : null),
               }}
             >
@@ -2728,7 +2791,22 @@ function renderFeedEntry(
                 />
               ) : null}
               {bubbleBodyVisible ? (
-                <View className={cn("gap-2 px-3.5 pb-2.5", foldRowId === null && "pt-2.5")}>
+                <View
+                  className={
+                    props.personalUi
+                      ? "gap-2"
+                      : cn("gap-2 px-3.5 pb-2.5", foldRowId === null && "pt-2.5")
+                  }
+                  style={
+                    props.personalUi
+                      ? {
+                          paddingHorizontal: PERSONAL_BUBBLE_HORIZONTAL_PADDING,
+                          paddingTop: foldRowId === null ? 10.5 : 0,
+                          paddingBottom: 10.5,
+                        }
+                      : undefined
+                  }
+                >
                   {pendingBubbleAttachments.map((attachment) =>
                     attachment.type === "image" && attachment.uploadedAttachmentId ? (
                       <MessageAttachmentImage
@@ -2802,7 +2880,13 @@ function renderFeedEntry(
                   ) : null}
                   {presentation.text.trim().length > 0 ? (
                     <MarkdownImageAvailableWidthContext
-                      value={props.userBubbleMaxWidth - USER_BUBBLE_HORIZONTAL_PADDING * 2}
+                      value={
+                        props.userBubbleMaxWidth -
+                        (props.personalUi
+                          ? PERSONAL_BUBBLE_HORIZONTAL_PADDING
+                          : USER_BUBBLE_HORIZONTAL_PADDING) *
+                          2
+                      }
                     >
                       <CollapsibleUserMessageBody
                         collapsible={foldRowId === null}
@@ -2831,7 +2915,12 @@ function renderFeedEntry(
             </View>
           ) : null}
           {bubbleBodyVisible ? (
-            <View className="mt-1 flex-row items-center justify-end gap-1 pr-0.5">
+            <View
+              className={cn(
+                "mt-1 flex-row items-center justify-end pr-0.5",
+                props.personalUi ? "gap-0.5" : "gap-1",
+              )}
+            >
               {foldRowId !== null && senderRef ? (
                 <OpenSenderThreadButton
                   environmentId={senderRef.environmentId}
@@ -2851,7 +2940,7 @@ function renderFeedEntry(
                   </Text>
                 </View>
               ) : null}
-              {intentBadge ? (
+              {intentBadge && !props.personalUi ? (
                 <Text
                   accessible={false}
                   accessibilityElementsHidden
@@ -2861,13 +2950,18 @@ function renderFeedEntry(
                   ·
                 </Text>
               ) : null}
-              <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
-                {entry.pendingMessage &&
+              {!props.personalUi ||
+              (entry.pendingMessage &&
                 !entry.acknowledged &&
-                entry.id !== props.pendingFoldMessageId
-                  ? m(msg({ context: "message not yet sent" })`Pending`)
-                  : props.formatMessageTime(message.createdAt)}
-              </Text>
+                entry.id !== props.pendingFoldMessageId) ? (
+                <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+                  {entry.pendingMessage &&
+                  !entry.acknowledged &&
+                  entry.id !== props.pendingFoldMessageId
+                    ? m(msg({ context: "message not yet sent" })`Pending`)
+                    : props.formatMessageTime(message.createdAt)}
+                </Text>
+              ) : null}
               {props.onEditPendingMessage !== null &&
               entry.pendingMessage &&
               !entry.acknowledged &&
@@ -2902,6 +2996,19 @@ function renderFeedEntry(
                       : undefined
                   }
                   tintColor={iconSubtleColor}
+                  buttonSize={props.personalUi ? PERSONAL_REPLY_ACTION_SIZE.button : undefined}
+                  iconSize={props.personalUi ? PERSONAL_REPLY_ACTION_SIZE.icon : undefined}
+                />
+              ) : null}
+              {canReact ? (
+                <PersonalMessageReactionControl
+                  messageId={message.id}
+                  text={presentation.text}
+                  align="right"
+                  showTrigger={!entry.pendingMessage || Boolean(entry.acknowledged)}
+                  buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                  iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+                  iconColor={iconSubtleColor}
                 />
               ) : null}
             </View>
@@ -2916,6 +3023,107 @@ function renderFeedEntry(
 
     const readAloudId = `${props.environmentId}:${props.threadId}:${message.id}`;
     const enterAnimated = isFreshTimestamp(message.createdAt);
+    if (props.personalUi) {
+      return (
+        <Animated.View
+          className={cn(
+            "items-start",
+            showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId))
+              ? "mb-3.5"
+              : "mb-1.5",
+          )}
+          {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
+        >
+          <View
+            className="min-w-0 rounded-[22px]"
+            style={{
+              backgroundColor: props.personalAssistantBubbleColor,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: props.personalAssistantBubbleBorderColor,
+              paddingHorizontal: PERSONAL_BUBBLE_HORIZONTAL_PADDING,
+              paddingVertical: 11,
+              maxWidth: props.duoColumns ? "88%" : props.assistantBubbleMaxWidth,
+              ...(hasWideBlock
+                ? { width: props.duoColumns ? "88%" : props.assistantBubbleMaxWidth }
+                : null),
+            }}
+          >
+            {renderedText.trim().length > 0 ? (
+              <MarkdownImageAvailableWidthContext value={props.assistantBubbleContentWidth}>
+                <AssistantMarkdownContent
+                  markdown={renderedText}
+                  environmentId={props.environmentId}
+                  citationSource={{ threadId: props.threadId, messageId: message.id }}
+                  onCiteAssistantText={props.onCiteAssistantText}
+                  markdownStyles={styles}
+                  linkHandlers={props.markdownLinkHandlers}
+                  reply={message.projectedItem}
+                  onUseArtifactTemplate={props.onUseArtifactTemplate}
+                  renderImage={props.renderMarkdownImage}
+                  skills={props.skills}
+                  readAloudId={readAloudId}
+                  readAloudReadable={showAssistantMeta}
+                />
+              </MarkdownImageAvailableWidthContext>
+            ) : null}
+            <MessageAttachmentList
+              attachments={attachments}
+              environmentId={props.environmentId}
+              onPressPreview={props.onPressPreview}
+              onPlaybackStart={props.onPlaybackStart}
+            />
+          </View>
+          {showAssistantMeta ? (
+            <View className="mt-1 flex-row items-center gap-0.5 pl-1">
+              {canReact ? (
+                <PersonalMessageReactionControl
+                  messageId={message.id}
+                  text={renderedText}
+                  align="left"
+                  showTrigger
+                  buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                  iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+                  iconColor={iconSubtleColor}
+                />
+              ) : null}
+              <CopyTextButton
+                accessibilityLabel={m(msg("Copy message"))}
+                text={renderedText}
+                onBeforeCopy={props.onCancelPendingWorkRowCopy}
+                tintColor={iconSubtleColor}
+                buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+              />
+              <AssistantShareButton
+                text={renderedText}
+                iconColor={iconSubtleColor}
+                buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+              />
+              <ReadAloudButton
+                id={readAloudId}
+                text={renderedText}
+                buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+              />
+            </View>
+          ) : canReact && !message.streaming ? (
+            <View className="pl-1">
+              <PersonalMessageReactionControl
+                messageId={message.id}
+                text={renderedText}
+                align="left"
+                showTrigger={false}
+                buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+                iconColor={iconSubtleColor}
+              />
+            </View>
+          ) : null}
+        </Animated.View>
+      );
+    }
+
     return (
       <Animated.View
         className={cn(
@@ -2966,7 +3174,7 @@ function renderFeedEntry(
               buttonSize={props.replyActionSize.button}
               iconSize={props.replyActionSize.icon}
             />
-            {message.projectedItem ? (
+            {message.projectedItem && !isPavraAgentThread(props.threadId) ? (
               <AssistantForkButton
                 environmentId={props.environmentId}
                 iconColor={iconSubtleColor}
@@ -3289,6 +3497,21 @@ function UserMessageMarkdownContent(props: UserMessageContentProps) {
   );
 }
 
+function PersonalFeedTimestampDivider(props: {
+  readonly label: string;
+  readonly first: boolean;
+  readonly color: ColorValue;
+}) {
+  if (props.label.length === 0) return null;
+  return (
+    <View className={props.first ? "mb-2.5 mt-1 items-center" : "mb-2.5 mt-3 items-center"}>
+      <Text className="font-t3-medium text-2xs tabular-nums" style={{ color: props.color }}>
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
 function ThreadFeedPlaceholder(props: {
   readonly bottomInset: number;
   readonly detail: string;
@@ -3461,6 +3684,21 @@ function PerfContentMark(props: { readonly probe: PerfProbe; readonly thread: st
 }
 
 export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
+  if (Platform.OS === "android" && isPavraPersonalThread(props.threadId)) {
+    return (
+      <PersonalAssistantActiveGate>
+        {(personalUi) => <ThreadFeedContent {...props} personalUi={personalUi} />}
+      </PersonalAssistantActiveGate>
+    );
+  }
+  return <ThreadFeedContent {...props} personalUi={false} />;
+});
+
+const ThreadFeedContent = memo(function ThreadFeedContent(
+  props: ThreadFeedProps & { readonly personalUi: boolean },
+) {
+  const personalUi = props.personalUi;
+  const personalTheme = usePersonalChatTheme();
   const gt = useGT();
   const locale = useLocale();
   const m = useMessages();
@@ -3631,7 +3869,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     fileShareSourceIdentifier,
     showSavedToPhotos,
   );
-  const horizontalPadding = splitLayout ? 20 : 16;
+  const horizontalPadding = personalUi ? PERSONAL_FEED_HORIZONTAL_PADDING : splitLayout ? 20 : 16;
   const contentLeftInset = props.contentSideInsets?.left ?? 0;
   const contentRightInset = props.contentSideInsets?.right ?? 0;
   const usableViewportWidth = Math.max(0, viewportWidth - contentLeftInset - contentRightInset);
@@ -3641,9 +3879,20 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     minimumPadding: horizontalPadding,
   });
   const contentWidth = Math.max(0, usableViewportWidth - contentHorizontalPadding * 2);
-  const userBubbleMaxWidth = contentWidth * 0.85;
+  const bubbleMaxWidthRatio = personalUi ? PERSONAL_BUBBLE_MAX_WIDTH_RATIO : 0.85;
+  const userBubbleMaxWidth = contentWidth * bubbleMaxWidthRatio;
+  const assistantBubbleMaxWidth = personalUi
+    ? contentWidth * PERSONAL_BUBBLE_MAX_WIDTH_RATIO
+    : contentWidth;
+  const assistantBubbleContentWidth = Math.max(
+    0,
+    assistantBubbleMaxWidth - PERSONAL_BUBBLE_HORIZONTAL_PADDING * 2,
+  );
   const markdownContentWidth = Math.max(0, contentWidth - ASSISTANT_ROW_HORIZONTAL_PADDING * 2);
-  const reviewCommentBubbleWidth = Math.min(Math.max(280, contentWidth * 0.85), contentWidth);
+  const reviewCommentBubbleWidth = Math.min(
+    Math.max(280, contentWidth * bubbleMaxWidthRatio),
+    contentWidth,
+  );
   const barInset = useBarInset();
   const columnTopInset = useContentTopInset();
   const bottomContentInset = props.contentBottomInset ?? 18;
@@ -3664,8 +3913,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         : { button: 28, icon: 13 },
     [androidButtonSize, androidIconSize],
   );
-  const screenColor = theme["--color-screen"];
-  const userBubbleColor = theme["--color-user-bubble"];
+  const screenColor = personalUi ? personalTheme.surface : theme["--color-screen"];
+  const userBubbleColor = personalUi ? personalTheme.userBubble : theme["--color-user-bubble"];
   const openSkillInstructions = (path: string) => {
     void Haptics.selectionAsync();
     navigation.navigate("ThreadFile", {
@@ -4170,7 +4419,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       />
     ) : null;
   };
-  const markdownStyles = useMarkdownStyles();
+  const markdownStyles = useMarkdownStyles(personalUi);
   const renderReasoning = (text: string, sourceId?: MessageId) => (
     <AssistantMarkdownContent
       markdown={text}
@@ -4221,6 +4470,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     markdownStyles,
     reviewCommentColors,
     themeAppearance,
+    personalUi,
+    personalAssistantBubbleColor: personalTheme.assistantBubble,
     userBubbleColor,
     viewportWidth,
     contentWidth,
@@ -4340,6 +4591,22 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     workflowOpeningMessageId: workflowOpening?.messageId,
     setupAnchorIndex: props.worktreeSetup || props.preparingWorktree ? setupAnchorIndex : undefined,
   });
+  const personalTimestampRowIds = personalUi
+    ? computePersonalTimestampRowIds(
+        groupedFeed.map((row) => ({
+          id: row.id,
+          createdAt: row.createdAt,
+          isVisibleMessage:
+            row.type === "message" &&
+            !isCompactionCommandFeedEntry(row) &&
+            !(row.message.role === "user" && workflowOpening?.messageId === row.message.id) &&
+            !(row.message.role === "user" && isThreadMoveMessage(row.message)) &&
+            (row.message.role === "user" ||
+              row.message.text.trim().length > 0 ||
+              (row.message.attachments?.length ?? 0) > 0),
+        })),
+      )
+    : null;
   // The list reads its initial scroll once, so later rows cannot move a feed that opened at its end.
   const [resumeScroll] = useState(() =>
     resolveThreadWorkGroupInitialScroll(groupedFeed, props.resumePosition),
@@ -4351,8 +4618,11 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   );
   const gapRowsKey = gapSeamsByRow.size === 0 ? "" : JSON.stringify([...gapSeamsByRow]);
   const historyLoading = props.historyControls?.loading ?? false;
+  const personalTimestampKey =
+    personalTimestampRowIds === null ? "" : [...personalTimestampRowIds].join(",");
   const listExtraData = {
     appearance: listAppearanceData,
+    personalTimestampKey,
     gapRowsKey,
     gapLoading: gapSeamsByRow.size > 0 && historyLoading,
   };
@@ -5037,12 +5307,22 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           ) : null}
           {info.item.type === "message" &&
           !isCompactionCommandFeedEntry(info.item) &&
+          !isPavraPersonalThread(props.threadId) &&
           info.item.message.projectedItem?.item.type === "user_message" &&
           info.item.message.projectedItem.item.modelSwitch ? (
             <ThreadModelSwitchDivider
               environmentId={props.environmentId}
               modelSwitch={info.item.message.projectedItem.item.modelSwitch}
               iconColor={iconSubtleColor}
+            />
+          ) : null}
+          {personalUi &&
+          info.item.type === "message" &&
+          personalTimestampRowIds?.has(info.item.id) ? (
+            <PersonalFeedTimestampDivider
+              label={formatMessageTime(info.item.createdAt)}
+              first={info.index === 0}
+              color={personalTheme.timestampColor}
             />
           ) : null}
           {renderFeedEntry(info, {
@@ -5091,7 +5371,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             reviewCommentBubbleWidth,
             themeAppearance,
             duoColumns,
+            personalUi,
+            personalAssistantBubbleColor: personalTheme.assistantBubble,
+            personalAssistantBubbleBorderColor: personalTheme.assistantBubbleBorder,
             userBubbleMaxWidth,
+            assistantBubbleMaxWidth,
+            assistantBubbleContentWidth,
             markdownContentWidth,
             contentWidth,
             threadTitle: props.threadTitle,
@@ -5117,7 +5402,14 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
 
   if (props.contentPresentation.kind === "unavailable" && props.queuedMessages.length === 0) {
     return (
-      <View style={{ flex: 1, marginLeft: contentLeftInset, marginRight: contentRightInset }}>
+      <View
+        style={{
+          flex: 1,
+          marginLeft: contentLeftInset,
+          marginRight: contentRightInset,
+          backgroundColor: personalUi ? personalTheme.surface : undefined,
+        }}
+      >
         <ThreadFeedPlaceholder
           title={props.contentPresentation.title}
           detail={props.contentPresentation.detail}
@@ -5131,7 +5423,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
 
   return (
     <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
-      <View ref={viewportRef} className="flex-1" onLayout={handleViewportLayout}>
+      <View
+        ref={viewportRef}
+        className="flex-1"
+        style={personalUi ? { backgroundColor: personalTheme.surface } : undefined}
+        onLayout={handleViewportLayout}
+      >
         {/* In a split, rows only re-wrap in the render that hands the list its new width. A native
             column resize would re-wrap them first, and the list would place the taller or shorter
             rows at their old offsets until their measurements came back. */}
@@ -5296,18 +5593,37 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         !props.worktreeSetup &&
         props.activeWorkStartedAt === null &&
         props.contentPresentation.kind === "ready" ? (
-          <View
-            pointerEvents="none"
-            style={[StyleSheet.absoluteFill, { left: contentLeftInset, right: contentRightInset }]}
-          >
-            <ThreadFeedPlaceholder
-              title={gt`No conversation yet`}
-              detail={gt`Ask the agent to inspect the repo, run a command, or continue the active thread.`}
-              topInset={topContentInset}
-              bottomInset={bottomContentInset}
-              horizontalPadding={horizontalPadding}
-            />
-          </View>
+          props.emptyState === undefined ? (
+            <View
+              pointerEvents="none"
+              style={[
+                StyleSheet.absoluteFill,
+                { left: contentLeftInset, right: contentRightInset },
+              ]}
+            >
+              <ThreadFeedPlaceholder
+                title={gt`No conversation yet`}
+                detail={gt`Ask the agent to inspect the repo, run a command, or continue the active thread.`}
+                topInset={topContentInset}
+                bottomInset={bottomContentInset}
+                horizontalPadding={horizontalPadding}
+              />
+            </View>
+          ) : props.emptyState !== null ? (
+            <View
+              pointerEvents="box-none"
+              style={[
+                StyleSheet.absoluteFill,
+                { left: contentLeftInset, right: contentRightInset },
+              ]}
+            >
+              {props.emptyState({
+                topInset: topContentInset,
+                bottomInset: bottomContentInset,
+                horizontalPadding,
+              })}
+            </View>
+          ) : null
         ) : null}
         <VideoPreviewModal
           source={expandedVideo}

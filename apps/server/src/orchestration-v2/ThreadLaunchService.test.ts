@@ -21,6 +21,7 @@ import {
   EnvironmentId,
   GitCommandError,
   MessageId,
+  type Project,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -63,6 +64,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -73,6 +75,7 @@ import {
   layerTaskFoldersWithGit,
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
+import { AllowPavraThreadCreate } from "./Orchestrator.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -156,6 +159,7 @@ interface HarnessOptions {
   readonly getLaunchSettings?: ServerSettings.ServerSettingsService["Service"]["getSettings"];
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly git?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
+  readonly extraProjects?: ReadonlyArray<Project>;
   readonly dispatch?: (
     command: Parameters<ThreadManagement.ThreadManagementService["Service"]["dispatch"]>[0],
     dispatch: ThreadManagement.ThreadManagementService["Service"]["dispatch"],
@@ -227,7 +231,7 @@ function makeHarness(options: HarnessOptions = {}) {
             ? Option.some(project)
             : id === otherProjectId
               ? Option.some(otherProject)
-              : Option.none(),
+              : Option.fromNullishOr(options.extraProjects?.find((entry) => entry.id === id)),
         ),
       getByWorkspaceRoot: () => Effect.succeedSome(project),
       workspaceScanDirectory: () => Effect.die("unused"),
@@ -3465,6 +3469,139 @@ it.effect.each([{ requested: "werkstatt/baseline", blocking: "werkstatt" }])(
           launchInput({ command: commandId, thread: "thread:branch-conflict", workspace }),
         );
         yield* check(testCase.requested);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "allows only trusted internal empty root launches into Pavra projects and refuses untrusted or MCP launches",
+  () =>
+    Effect.gen(function* () {
+      const pavraHomeProjectId = ProjectId.make("pavra-home-launch-main");
+      const pavraSideProjectId = ProjectId.make("pavra-home-launch-side");
+      const harness = makeHarness({
+        extraProjects: [
+          { ...project, id: pavraHomeProjectId, title: "Pavra", workspaceRoot: "/pavra/main" },
+          { ...project, id: pavraSideProjectId, title: "Side", workspaceRoot: "/pavra/side" },
+        ],
+        serverSettings: {
+          providerInstances: {
+            [modelSelection.instanceId]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: false,
+            },
+          },
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const basePavraLaunch = {
+          projectId: pavraHomeProjectId,
+          title: "Personal assistant",
+          titleRenamed: true,
+          modelSelection,
+          runtimeMode: "approval-required" as const,
+          interactionMode: "default" as const,
+          workspaceStrategy: { type: "root" as const },
+          createdBy: "user" as const,
+          creationSource: "server" as const,
+        };
+
+        // Untrusted client context is refused even with forged creationSource="server".
+        const untrustedError = yield* launches
+          .launch({
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-launch-untrusted"),
+            threadId: ThreadId.make("pavra-assistant-untrusted"),
+          })
+          .pipe(Effect.flip);
+        assert.equal(untrustedError._tag, "ThreadLaunchError");
+
+        // MCP invocation context is refused even if it targets a Pavra home.
+        const mcpError = yield* launches
+          .launch({
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-launch-mcp"),
+            threadId: ThreadId.make("pavra-assistant-mcp"),
+          })
+          .pipe(
+            Effect.provideService(AllowPavraThreadCreate, true),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: EnvironmentId.make("env:local"),
+              requestNamespace: "mcp:test",
+              thread: {
+                threadId: ThreadId.make("thread:ordinary-caller"),
+                providerSessionId: "session:ordinary",
+                providerInstanceId: modelSelection.instanceId,
+              },
+              client: undefined,
+              capabilities: new Set(["orchestration"] as const),
+              issuedAt: 0,
+            }),
+            Effect.flip,
+          );
+        assert.equal(mcpError._tag, "ThreadLaunchError");
+
+        // Non-internal shapes (worktree, initialMessage, web source, normal thread/project mismatch) fail.
+        for (const bad of [
+          {
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-launch-worktree"),
+            threadId: ThreadId.make("pavra-assistant-worktree"),
+            workspaceStrategy: { type: "worktree" as const, baseRef: "main" },
+          },
+          {
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-launch-initial-message"),
+            threadId: ThreadId.make("pavra-assistant-msg"),
+            initialMessage: { text: "hello", attachments: [] },
+          },
+          {
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-launch-web"),
+            threadId: ThreadId.make("pavra-assistant-web"),
+            creationSource: "web" as const,
+          },
+          {
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-launch-normal-thread-in-home"),
+            threadId: ThreadId.make("thread:ordinary-in-home"),
+          },
+          {
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-launch-reserved-in-normal-project"),
+            projectId,
+            threadId: ThreadId.make("pavra-assistant-in-normal"),
+          },
+        ]) {
+          const error = yield* launches
+            .launch(bad)
+            .pipe(Effect.provideService(AllowPavraThreadCreate, true), Effect.flip);
+          assert.equal(error._tag, "ThreadLaunchError");
+        }
+
+        // Trusted internal PavraAssistant.open and side chat in its own hidden project succeed even with provider disabled.
+        const openedMain = yield* launches
+          .launch({
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-open-main"),
+            threadId: ThreadId.make("pavra-assistant-valid-main"),
+          })
+          .pipe(Effect.provideService(AllowPavraThreadCreate, true));
+        assert.equal(openedMain.projection.thread.projectId, pavraHomeProjectId);
+        assert.isNull(openedMain.projection.thread.worktreePath);
+
+        const openedSide = yield* launches
+          .launch({
+            ...basePavraLaunch,
+            commandId: CommandId.make("pavra-open-side"),
+            projectId: pavraSideProjectId,
+            threadId: ThreadId.make("pavra-assistant-side-22222222-2222-4222-8222-222222222222"),
+            title: "Side chat",
+          })
+          .pipe(Effect.provideService(AllowPavraThreadCreate, true));
+        assert.equal(openedSide.projection.thread.projectId, pavraSideProjectId);
+        assert.isNull(openedSide.projection.thread.worktreePath);
       }).pipe(Effect.provide(harness.layer));
     }),
 );

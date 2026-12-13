@@ -279,6 +279,7 @@ beforeEach(() => {
   state.questionDrafts = {};
   state.compactModel = null;
   state.compactDueAt = "";
+  state.thread.id = "thread";
   state.thread.latestRun = null;
   state.projection = null;
   state.serverConfig = {
@@ -530,6 +531,49 @@ describe("mobile task permissions", () => {
         threadId: "thread",
         text: "Keep my draft",
       }),
+    );
+  });
+
+  it("keeps the assistant draft out of the outbox during setup without blocking an approval reply", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.thread.id = "pavra-assistant-android";
+    const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
+    state.draft.modelSelection = { ...selection, model: "old-pick" };
+    const config = state.serverConfig!;
+    state.serverConfig = {
+      ...config,
+      pavraAssistantModelSettings: { projectId: ProjectId.make("project") },
+      settings: { ...DEFAULT_SERVER_SETTINGS, pavraAssistantModel: selection },
+      providers: [
+        {
+          ...config.providers[0]!,
+          status: "ready",
+          installed: true,
+          auth: { status: "unauthenticated" },
+          models: [{ slug: selection.model, name: "Test", isCustom: false, capabilities: null }],
+        },
+      ],
+    };
+    const expired = useThreadComposerState(NO_SIDE_CHATS);
+    expect(await expired.onSendMessage()).toBeNull();
+    expect(await expired.onSendCommand("/goal clear")).toBeNull();
+    expect(await expired.onSendMessage(undefined, async () => true)).toBeNull();
+    expect(state.clearDraft).not.toHaveBeenCalled();
+    const reply = vi.fn(async () => "responded" as const);
+    await expired.onSendMessage(undefined, reply);
+    expect(reply).toHaveBeenCalledOnce();
+    expect(state.clearDraft).toHaveBeenCalledOnce();
+    expect(state.enqueue).not.toHaveBeenCalled();
+
+    state.draft.text = "After setup";
+    state.serverConfig = {
+      ...state.serverConfig,
+      providers: [{ ...state.serverConfig.providers[0]!, auth: { status: "authenticated" } }],
+    };
+    const restored = useThreadComposerState(NO_SIDE_CHATS);
+    expect(await restored.onSendMessage()).toBe("message");
+    expect(state.enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ threadId: state.thread.id, modelSelection: selection }),
     );
   });
 

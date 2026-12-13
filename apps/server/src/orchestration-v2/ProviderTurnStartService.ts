@@ -2741,20 +2741,21 @@ export const layer: Layer.Layer<
         budget,
       } = handoffContext;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
-      // Native continuation and provider wakes need their original adapter flags and no new prompt.
-      const assistantTurn =
-        isPavraAgentThread(projection.thread.id) &&
-        !slashCommand &&
-        !goalCommand &&
-        !isProviderCommand(providerMessage) &&
-        !(providerMessage.createdBy === "agent" && providerMessage.creationSource === "provider")
-          ? {
-              thread: projection.thread,
-              cwd: resolvedRuntimePolicy.cwd,
-              stateDir,
-              nativeRestart: run.restartContinuationOfRunId !== undefined && !noteContinuation,
-            }
-          : undefined;
+      // Validate the binding on every turn, including commands and wakes that must keep their native payload.
+      const assistantTurn = isPavraAgentThread(projection.thread.id)
+        ? {
+            thread: projection.thread,
+            cwd: resolvedRuntimePolicy.cwd,
+            stateDir,
+            validateOnly:
+              slashCommand ||
+              goalCommand ||
+              isProviderCommand(providerMessage) ||
+              (providerMessage.createdBy === "agent" &&
+                providerMessage.creationSource === "provider"),
+            nativeRestart: run.restartContinuationOfRunId !== undefined && !noteContinuation,
+          }
+        : undefined;
       let assistantContext = "";
       if (assistantTurn) {
         const personal = yield* assistantTurnContext(assistantTurn, {

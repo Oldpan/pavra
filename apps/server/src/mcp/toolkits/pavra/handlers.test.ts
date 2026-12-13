@@ -6,6 +6,7 @@ import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   PAVRA_ASSISTANT_THREAD_PREFIX,
+  PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   ProviderInstanceId,
   ThreadId,
@@ -42,6 +43,7 @@ import { PavraToolkit } from "./tools.ts";
 const localEnv = EnvironmentId.make("environment:pavra-local");
 const remoteEnv = EnvironmentId.make("environment:pavra-remote");
 const assistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}personal-1`);
+const sideThreadId = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}bd1429ea-dd44-41dd-979d-9abb961cf49c`);
 const supervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}work-1`);
 const devThreadId = ThreadId.make("thread:dev-1");
 const targetThreadId = ThreadId.make("thread:target-1");
@@ -53,6 +55,7 @@ const linkedAssistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}l
 
 const baseShells = new Map([
   [assistantThreadId, liveThreadShell(assistantThreadId, { runtimeMode: "approval-required" })],
+  [sideThreadId, liveThreadShell(sideThreadId, { runtimeMode: "approval-required" })],
   [supervisorThreadId, liveThreadShell(supervisorThreadId, { runtimeMode: "approval-required" })],
   [devThreadId, liveThreadShell(devThreadId, { runtimeMode: "full-access" })],
   [targetThreadId, liveThreadShell(targetThreadId, { runtimeMode: "approval-required" })],
@@ -169,9 +172,9 @@ const blockedProbeTools = Array.from(PAVRA_BLOCKED_ORCHESTRATION_TOOLS, (name) =
   }),
 );
 
-const allowedReadTool = Tool.make("t3_project_list", {
+const allowedReadTool = Tool.make("local_read_probe", {
   ...probeConfig,
-  description: "List local projects.",
+  description: "Read local configuration.",
 });
 
 const allowedWriteThreadTool = Tool.make("t3_thread_organize", {
@@ -215,10 +218,10 @@ const makePeerForwardingStub = (forwarded: Array<string>) =>
 
 const makeProbeLayer = (executed: Array<string>, forwarded: Array<string>) => {
   const handlers: Record<string, unknown> = {
-    t3_project_list: McpToolAccess.reads(() =>
+    local_read_probe: McpToolAccess.reads(() =>
       Effect.sync(() => {
-        executed.push("t3_project_list");
-        return { ran: "t3_project_list" };
+        executed.push("local_read_probe");
+        return { ran: "local_read_probe" };
       }),
     ),
     t3_thread_organize: McpToolAccess.writesThreads(
@@ -271,6 +274,10 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       const registry = yield* McpSessionRegistry.McpSessionRegistry;
       const assistantCred = yield* registry.issue({
         threadId: assistantThreadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      const sideCred = yield* registry.issue({
+        threadId: sideThreadId,
         providerInstanceId: ProviderInstanceId.make("codex"),
       });
       const supervisorCred = yield* registry.issue({
@@ -401,6 +408,12 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         });
 
       const assistant = yield* openSession(assistantCred.config.authorizationHeader);
+      const side = yield* openSession(sideCred.config.authorizationHeader);
+      const sideTools = (yield* side.listTools).map((tool) => tool.name);
+      expect(sideTools).not.toContain(PAVRA_TASK_TOOL_NAME);
+      for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
+        expect(sideTools).not.toContain(blocked);
+      }
       const assistantDeferred = yield* openSession(
         assistantCred.config.authorizationHeader,
         "deferred",
@@ -418,7 +431,17 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       const assistantTools = yield* assistant.listTools;
       const assistantNames = assistantTools.map((tool) => tool.name);
       expect(assistantNames).toContain(PAVRA_TASK_TOOL_NAME);
-      expect(assistantNames).toContain("t3_project_list");
+      expect(assistantNames).toContain("local_read_probe");
+      for (const tool of [
+        "t3_thread_read",
+        "t3_thread_wait",
+        "t3_thread_search",
+        "t3_queue",
+        "t3_project_list",
+      ]) {
+        expect(assistantNames).not.toContain(tool);
+        expect(sideTools).not.toContain(tool);
+      }
       expect(assistantNames).toContain("send_to_user");
       for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
         expect(assistantNames).not.toContain(blocked);
@@ -615,6 +638,7 @@ it.effect(
         readonly [string, McpInvocationContext.McpInvocationScope, string]
       > = [
         ["outside client", clientScope(), "thread_credential_required"],
+        ["personal side chat", threadScope(sideThreadId), "capability_denied"],
         ["peer client", clientScope({ linked: true }), "thread_credential_required"],
         ["read-only client", clientScope({ access: "read-only" }), "thread_credential_required"],
         [
@@ -709,14 +733,20 @@ it.effect(
       );
 
     return Effect.gen(function* () {
-      for (const roleScope of [threadScope(assistantThreadId), threadScope(supervisorThreadId)]) {
+      for (const roleScope of [
+        threadScope(assistantThreadId),
+        threadScope(supervisorThreadId),
+        threadScope(sideThreadId),
+      ]) {
         for (const toolName of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
           const outcome = yield* callTool(toolName, roleScope, {});
+          if (roleScope.thread?.threadId === sideThreadId)
+            expect(JSON.stringify(outcome)).not.toContain("pavra_task");
           expect(outcome, `${roleScope.thread?.threadId}:${toolName}`).toMatchObject({
             code: "capability_denied",
           });
         }
-        const crossMachineRead = yield* callTool("t3_project_list", roleScope, {
+        const crossMachineRead = yield* callTool("local_read_probe", roleScope, {
           environmentId: remoteEnv,
         });
         expect(crossMachineRead).toMatchObject({ code: "capability_denied" });
@@ -729,14 +759,14 @@ it.effect(
       expect(executed).toEqual([]);
       expect(forwarded).toEqual([]);
 
-      expect(yield* callTool("t3_project_list", threadScope(assistantThreadId), {})).toEqual({
-        ran: "t3_project_list",
+      expect(yield* callTool("local_read_probe", threadScope(assistantThreadId), {})).toEqual({
+        ran: "local_read_probe",
       });
       expect(
-        yield* callTool("t3_project_list", threadScope(assistantThreadId), {
+        yield* callTool("local_read_probe", threadScope(assistantThreadId), {
           environmentId: localEnv,
         }),
-      ).toEqual({ ran: "t3_project_list" });
+      ).toEqual({ ran: "local_read_probe" });
       expect(yield* callTool("t3_thread_organize", threadScope(assistantThreadId), {})).toEqual({
         ran: "t3_thread_organize",
       });
@@ -750,6 +780,12 @@ it.effect(
       });
 
       const dev = threadScope(devThreadId);
+      expect(yield* callTool("t3_thread_organize", dev, { threadId: sideThreadId })).toMatchObject({
+        code: "capability_denied",
+      });
+      expect(yield* callTool("t3_thread_read", dev, { threadId: targetThreadId })).toEqual({
+        ran: "t3_thread_read",
+      });
       expect(yield* callTool("delegate_task", dev, {})).toEqual({ ran: "delegate_task" });
       expect(yield* callTool("t3_thread_launch", dev, {})).toEqual({ ran: "t3_thread_launch" });
       expect(yield* callTool("t3_thread_send", dev, {})).toEqual({ ran: "t3_thread_send" });

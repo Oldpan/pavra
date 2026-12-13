@@ -1,5 +1,6 @@
 import { useComposerAttachmentActions } from "./use-composer-attachment-actions";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
 import * as Effect from "effect/Effect";
 import * as Dialog from "../components/ui/Dialog";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
@@ -35,6 +36,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  isPavraAgentThread,
+  isPavraPersonalThread,
   MessageId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type EnvironmentId,
@@ -364,18 +367,27 @@ export function useThreadComposerState(input: {
   const selectedThreadQueueCount = selectedThreadQueuedMessages.length;
   const selectedThread = selectedThreadShell;
   const serverConfig = selectedEnvironmentRuntime?.serverConfig;
-  const threadModelSelection = selectedThread
-    ? resolveThreadModelSelection(serverConfig, selectedThread)
-    : null;
-  const modelSelection = selectedDraft.modelSelection ?? threadModelSelection;
-  const pendingHandoff = resolvePendingHandoff(
-    selectedThreadProjection?.projection,
-    isModelSelectionUnavailable(serverConfig, modelSelection, selectedThread?.projectId ?? null)
+  const setupRequired =
+    selectedThread &&
+    needsAssistantSetup(selectedThread.id, serverConfig, selectedThread.projectId);
+  const modelSelection = selectedThread
+    ? resolveThreadModelSelection(serverConfig, selectedThread, selectedDraft.modelSelection)
+    : (selectedDraft.modelSelection ?? null);
+  const pendingHandoff =
+    selectedThread && isPavraPersonalThread(selectedThread.id)
       ? null
-      : modelSelection,
-    serverConfig?.providers ?? [],
-    selectedDraft.freshContext === true,
-  );
+      : resolvePendingHandoff(
+          selectedThreadProjection?.projection,
+          isModelSelectionUnavailable(
+            serverConfig,
+            modelSelection,
+            selectedThread?.projectId ?? null,
+          )
+            ? null
+            : modelSelection,
+          serverConfig?.providers ?? [],
+          selectedDraft.freshContext === true,
+        );
   const runtimeMode = threadDraftSettings.runtimeMode ?? selectedThread?.runtimeMode ?? null;
   // Plan mode is not offered to users; every send runs in build mode.
   const interactionMode = selectedThread ? DEFAULT_PROVIDER_INTERACTION_MODE : null;
@@ -671,7 +683,7 @@ export function useThreadComposerState(input: {
       !readEnvironmentScope(selectedThreadShell.environmentId, AuthOrchestrationOperateScope)
     )
       return null;
-    if (!selectedThreadShell) {
+    if (!selectedThreadShell || (setupRequired && beforeDispatch === undefined)) {
       return null;
     }
     // Before thread creation succeeds, follow-ups could become orphaned and be dropped by the drain.
@@ -708,9 +720,9 @@ export function useThreadComposerState(input: {
       return null;
     }
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
-    const modelSelection =
-      draft.modelSelection ?? resolveThreadModelSelection(serverConfig, thread);
+    const modelSelection = resolveThreadModelSelection(serverConfig, thread, draft.modelSelection);
     const modelUnavailable =
+      !setupRequired &&
       selectedEnvironmentRuntime?.connectionState === "connected" &&
       isModelSelectionUnavailable(serverConfig, modelSelection, thread.projectId);
     const alertModelUnavailable = () => {
@@ -838,7 +850,7 @@ export function useThreadComposerState(input: {
       (entry) => entry.instanceId === modelSelection.instanceId,
     );
     const feedbackCommand =
-      attachments.length === 0 && provider?.driver === "codex"
+      !setupRequired && attachments.length === 0 && provider?.driver === "codex"
         ? parseCodexFeedbackCommand(text)
         : null;
     if (feedbackCommand) {
@@ -907,6 +919,8 @@ export function useThreadComposerState(input: {
         clearComposerDraftContent(threadKey);
         return null;
       }
+      // An approval reply is still allowed, but its follow-up needs a configured assistant.
+      if (setupRequired) return null;
     }
 
     // Resolve at send time because outbox delivery may be delayed.
@@ -987,6 +1001,12 @@ export function useThreadComposerState(input: {
   // Side chats do not nest or start from subagents, and need a server that forks them.
   const sideChatUnavailableReason = (() => {
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
+    if (selectedThreadShell && isPavraPersonalThread(selectedThreadShell.id)) {
+      return resolve(msg("Start a new side chat from the assistant menu."));
+    }
+    if (selectedThreadShell && isPavraAgentThread(selectedThreadShell.id)) {
+      return resolve(msg("Machine supervisors cannot start side chats."));
+    }
     if (selectedThreadShell?.lineage.sideChat === true)
       return resolve(msg("Side chats cannot start side chats."));
     if (selectedThreadShell?.lineage.relationshipToParent === "subagent") {
@@ -1018,6 +1038,7 @@ export function useThreadComposerState(input: {
   const onSendCommand = async (text: string) => {
     if (
       input.workspaceMissing ||
+      setupRequired ||
       !selectedThreadShell ||
       selectedThreadCreation !== null ||
       (selectedEnvironmentRuntime?.connectionState === "connected" &&

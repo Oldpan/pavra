@@ -8,6 +8,8 @@ import {
   type GuestShareCreateInput,
   type GuestShareCreateResult,
   GuestShareId,
+  isPavraAgentThread,
+  isPavraAssistantProject,
   type GuestRedeemRequest,
   type GuestStreamEvent,
   type GuestSubmitRequest,
@@ -342,6 +344,8 @@ const make = Effect.gen(function* () {
     const now = yield* DateTime.now;
     if (
       !(yield* sharingEnabled) ||
+      isPavraAgentThread(thread.id) ||
+      isPavraAssistantProject(thread.projectId) ||
       !share ||
       share.id !== claims.value.shareId ||
       thread.archivedAt !== null ||
@@ -358,6 +362,9 @@ const make = Effect.gen(function* () {
   const create = Effect.fn("GuestShareService.create")(function* (input: GuestShareCreateInput) {
     if (!(yield* sharingEnabled)) {
       return yield* new GuestShareCreateError({ reason: "disabled" });
+    }
+    if (isPavraAgentThread(input.threadId)) {
+      return yield* new GuestShareCreateError({ reason: "thread_unavailable" });
     }
     const host = yield* connectHostname;
     if (host === null) {

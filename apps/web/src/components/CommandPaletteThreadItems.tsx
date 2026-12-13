@@ -12,7 +12,7 @@ import {
   pickedQuery,
   rankMessageMatches,
 } from "@t3tools/shared/paletteSearch";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { isPavraPersonalThread, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { MessageSquareIcon } from "lucide-react";
@@ -168,7 +168,9 @@ function useThreadActionItems(input: {
             isCurrent={
               thread.id === activeThread?.id && thread.environmentId === activeThread.environmentId
             }
-            driverKind={providerEntry?.driverKind ?? null}
+            driverKind={
+              isPavraPersonalThread(thread.id) ? null : (providerEntry?.driverKind ?? null)
+            }
             providerDisplayName={
               thread.runtime?.providerName ?? providerEntry?.displayName ?? modelInstanceId
             }

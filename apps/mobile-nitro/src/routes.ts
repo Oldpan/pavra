@@ -238,6 +238,11 @@ export type DetailRoutes = AddProjectRoutes & {
   /** apps/mobile's thread sheets, pushed: this turn's agents, background work, linked PRs, guest link. */
   ThreadAgents: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   ThreadBackgroundWork: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+  PavraTaskDetail: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly taskId: string;
+  };
   ThreadPullRequests: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   ThreadGuestShare: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   ThreadHandoff: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
@@ -315,6 +320,7 @@ export type SettingsRoutes = {
   AddEnvironment: { readonly pairingUrl?: string; readonly mode?: "direct" } | undefined;
   Notifications: undefined;
   General: undefined;
+  PersonalAssistant: undefined;
   Language: undefined;
   Appearance: undefined;
   ThreadRows: undefined;
@@ -325,7 +331,7 @@ export type SettingsRoutes = {
   VoiceAdvanced: undefined;
   VoiceModels: { readonly environmentId: EnvironmentId };
   CloudVoice: { readonly environmentId: EnvironmentId };
-  Providers: undefined;
+  Providers: { readonly environmentId: EnvironmentId } | undefined;
   ServerSettings: { readonly page: ServerSettingsPage };
   SourceControlProvider: {
     readonly environmentId: EnvironmentId;

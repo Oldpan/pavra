@@ -10,7 +10,11 @@ import {
   type EnvironmentThreadSearchMatch,
   type ShownOrder,
 } from "@t3tools/client-runtime/state/thread-search";
-import { THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
+import {
+  isPavraAgentThread,
+  isPavraAssistantProject,
+  THREAD_JUMP_KEYBINDING_COMMANDS,
+} from "@t3tools/contracts";
 import {
   foldSearchQuery,
   PALETTE_MESSAGE_LIMIT,
@@ -415,7 +419,7 @@ export function CommandPalette(props: {
     const activeProject = activeThread
       ? projectByKey.get(scopedProjectKey(activeThread.environmentId, activeThread.projectId))
       : null;
-    if (activeProject) {
+    if (activeProject && !isPavraAssistantProject(activeProject.id)) {
       actions.unshift({
         key: "newThread",
         kind: "action",
@@ -452,7 +456,8 @@ export function CommandPalette(props: {
           run: () => runCommand(command),
         })),
       );
-      if (canShareWithGuest) {
+      const privateRole = isPavraAgentThread(activeThreadRef.threadId);
+      if (canShareWithGuest && !privateRole) {
         actions.push({
           key: "shareWithGuest",
           kind: "action",
@@ -463,6 +468,7 @@ export function CommandPalette(props: {
       }
       if (
         canMoveWorkspace &&
+        !privateRole &&
         activeThread != null &&
         activeThread.lineage.relationshipToParent !== "subagent" &&
         threadCanStartHandoff(activeThread.handoff) &&
@@ -479,6 +485,7 @@ export function CommandPalette(props: {
       }
       if (
         canMoveThreads &&
+        !privateRole &&
         activeThread != null &&
         threadCanStartHandoff(activeThread.handoff) &&
         threadRuntimeCanArchive(activeThread.runtime)
@@ -493,7 +500,7 @@ export function CommandPalette(props: {
       }
     }
     const projectItems: CommandPaletteItem[] = sidebarOrderedProjects
-      .filter((project) => project.archivedAt == null)
+      .filter((project) => project.archivedAt == null && !isPavraAssistantProject(project.id))
       .map((project) => {
         const pathTerm = projectSearchPathTerm(project.workspaceRoot);
         return {

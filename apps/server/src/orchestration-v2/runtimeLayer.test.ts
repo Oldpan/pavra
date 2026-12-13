@@ -33,11 +33,14 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  isPavraAgentThread,
   MessageId,
   NodeId,
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
+  type ServerProvider,
+  type OrchestrationV2Command,
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
@@ -117,6 +120,7 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as CommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
@@ -172,6 +176,7 @@ const modelSelection = {
   model: "gpt-5.4",
 } satisfies ModelSelection;
 const alternateInstanceId = ProviderInstanceId.make("codex_alternate");
+const removedInstanceId = ProviderInstanceId.make("codex_removed");
 
 const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
 
@@ -298,8 +303,29 @@ const antigravityProviderInstance = {
   },
 } satisfies ProviderInstance;
 
-const layerTestProviderInstanceRegistry = Layer.merge(
+const codexCatalog = {
+  instanceId: modelSelection.instanceId,
+  driver,
+  enabled: true,
+  installed: true,
+  version: null,
+  checkedAt: "2026-01-01T00:00:00.000Z",
+  status: "ready",
+  auth: { status: "authenticated" },
+  models: [{ slug: modelSelection.model, name: "Test", isCustom: false, capabilities: null }],
+  slashCommands: [],
+  skills: [],
+} satisfies ServerProvider;
+const geminiCatalog = {
+  ...codexCatalog,
+  driver: antigravityDriver,
+  instanceId: antigravityInstanceId,
+  models: [{ slug: "gemini-test", name: "Gemini", isCustom: false, capabilities: null }],
+} satisfies ServerProvider;
+
+const layerTestProviderInstanceRegistry = Layer.mergeAll(
   ModelManifest.layerTest,
+  ProviderRegistry.layerEmpty,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
     getInstance: (instanceId) =>
       Effect.succeed(
@@ -414,6 +440,19 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
   Layer.provideMerge(ServerSettings.layerTest()),
+  Layer.updateService(ProviderRegistry.ProviderRegistry, (registry) => ({
+    ...registry,
+    getProviders: Effect.succeed([
+      codexCatalog,
+      { ...codexCatalog, instanceId: removedInstanceId },
+      ProviderRegistry.mergeProviderSnapshot(geminiCatalog, {
+        ...geminiCatalog,
+        status: "warning",
+        auth: { status: "unknown" },
+        models: [],
+      }),
+    ]),
+  })),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerPlatformTest),
 );
@@ -1198,6 +1237,113 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
 );
 
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
+  it.effect("Pavra assistant accepts only its configured model, even with a stale device", () =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const threadId = ThreadId.make("pavra-assistant-model-test");
+      const projectId = ProjectId.make("pavra-home-model-test");
+      yield* seedProject({
+        projectId,
+        title: "Pavra",
+        workspaceRoot: "/tmp/pavra-home-model-test",
+        defaultModelSelection: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      const placeholder = { ...modelSelection, model: "placeholder" };
+      yield* threads
+        .dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "server",
+          commandId: CommandId.make("personal-create"),
+          threadId,
+          projectId,
+          title: "Personal assistant",
+          modelSelection: placeholder,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        })
+        .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
+      const send = (key: string) =>
+        threads.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(key),
+          threadId,
+          modelSelection: { instanceId: alternateInstanceId, model: "stale" },
+          messageId: MessageId.make(key),
+          text: "Hello",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+      assert.instanceOf(
+        yield* Effect.flip(send("personal-unset")),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      yield* settings.updateSettings({ pavraAssistantModel: placeholder });
+      assert.instanceOf(
+        yield* Effect.flip(send("personal-gone")),
+        Orchestrator.OrchestratorDispatchError,
+      );
+      yield* settings.updateSettings({ pavraAssistantModel: modelSelection });
+      assert.isTrue(
+        yield* Effect.isFailure(
+          threads.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("personal-override"),
+            threadId,
+            modelSelection: placeholder,
+          }),
+        ),
+      );
+      yield* send("personal-configured");
+      const projection = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        projection.runs.map((run) => run.modelSelection),
+        [modelSelection],
+      );
+      const run = projection.runs[0]!;
+      const eventSink = yield* EventSink.EventSinkV2;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("pavra-personal-first-completed"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: run.requestedAt,
+            payload: { ...run, status: "completed", completedAt: run.requestedAt },
+          },
+        ],
+      });
+      const gemini = { instanceId: antigravityInstanceId, model: "gemini-test" };
+      yield* settings.updateSettings({ pavraAssistantModel: gemini });
+      assert.isTrue(yield* Effect.isFailure(send("personal-disabled-provider")));
+      yield* settings.updateProviderInstance({
+        operation: "upsert",
+        instanceId: antigravityInstanceId,
+        instance: { driver: antigravityDriver, enabled: true },
+      });
+      yield* send("personal-after-switch");
+      const switched = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        switched.runs.map((item) => item.modelSelection),
+        [modelSelection, gemini],
+      );
+      assert.equal(switched.thread.projectId, projectId);
+      yield* settings.updateProviderInstance({
+        operation: "remove",
+        instanceId: antigravityInstanceId,
+      });
+      yield* settings.updateSettings({ pavraAssistantModel: null });
+      assert.isTrue((yield* send("personal-configured")).replayed);
+    }),
+  );
+
   const seedFailingRollbackThread = (name: string) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -4178,11 +4324,18 @@ const layerWorkflowAgentThreads = WorkflowAgentThreads.layer.pipe(
 it.layer(layerSharedApplicationDataPlaneTest)("Pavra assistant", (it) => {
   it.effect("shares a private thread, preserves edits and recovers a removed or moved home", () =>
     Effect.gen(function* () {
-      const { request } = yield* PavraAssistant.PavraAssistant;
+      const { request, provision } = yield* PavraAssistant.PavraAssistant;
       const threads = yield* ThreadManagementService.ThreadManagementService;
       const projects = yield* ProjectService.ProjectService;
       const { stateDir } = yield* ServerConfig.ServerConfig;
       const files = assistantHome(stateDir);
+      const settings = yield* ServerSettings.ServerSettingsService;
+      // A first launch with no usable providers must still reach setup and memory.
+      yield* settings.updateProviderInstance({
+        operation: "upsert",
+        instanceId: modelSelection.instanceId,
+        instance: { driver, enabled: false },
+      });
       const [mac, phone] = yield* Effect.all(
         [
           request({ action: "open", initialTitle: "个人助理" }),
@@ -4195,6 +4348,30 @@ it.layer(layerSharedApplicationDataPlaneTest)("Pavra assistant", (it) => {
       const thread = yield* threads.getThreadShell(mac.threadId);
       assert.equal(thread?.title, "个人助理");
       assert.equal(thread?.runtimeMode, "approval-required");
+      const receipts = yield* CommandReceipts.OrchestrationCommandReceiptRepository;
+      yield* provision;
+      assert.isNull((yield* settings.getSettings).pavraAssistantModel);
+      yield* settings.updateProviderInstance({
+        operation: "upsert",
+        instanceId: modelSelection.instanceId,
+        instance: { driver, enabled: true },
+      });
+      // Only older clients could commit a per-thread selection for the assistant.
+      yield* receipts.upsert({
+        aggregateKind: "thread",
+        aggregateId: mac.threadId,
+        commandId: CommandId.make("prior-personal-model"),
+        commandType: "thread.model-selection.set",
+        status: "accepted",
+        acceptedAt: "2026-12-01T00:00:00.000Z",
+        resultSequence: 1,
+        error: null,
+      });
+      yield* provision;
+      assert.deepEqual((yield* settings.getSettings).pavraAssistantModel, thread?.modelSelection);
+      yield* settings.updateSettings({ pavraAssistantModel: modelSelection });
+      yield* provision;
+      assert.deepEqual((yield* settings.getSettings).pavraAssistantModel, modelSelection);
       const edit = { action: "save", id: mac.id, revision: mac.revision } as const;
       const saved = yield* request({ ...edit, content: "Reply in Chinese." });
       const stale = yield* request({ ...edit, content: "Older copy" });
@@ -4219,15 +4396,26 @@ it.layer(layerSharedApplicationDataPlaneTest)("Pavra assistant", (it) => {
       yield* Effect.promise(() => files.storeBinding({ ...binding, launched: false }));
       const renewed = yield* request({ action: "open" });
       assert.notEqual(renewed.threadId, mac.threadId);
+      assert.deepEqual(
+        (yield* threads.getThreadShell(renewed.threadId))?.modelSelection,
+        modelSelection,
+      );
       assert.deepEqual(renewed, { ...saved, threadId: renewed.threadId });
 
       const fs = yield* FileSystem.FileSystem;
       const other = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-moved-" });
-      yield* projects.update({
-        commandId: CommandId.make("move-assistant-project"),
-        projectId: mac.projectId,
-        workspaceRoot: other,
-      });
+      const forbidden = yield* projects
+        .update({
+          commandId: CommandId.make("move-assistant-project"),
+          projectId: mac.projectId,
+          workspaceRoot: other,
+        })
+        .pipe(Effect.flip);
+      assert.equal(forbidden._tag, "ProjectInvalidError");
+      // Simulate a legacy installation whose home moved before project mutations were restricted.
+      yield* moveProject(mac.projectId, other, DateTime.formatIso(yield* DateTime.now)).pipe(
+        Effect.provide(ProjectStore.layer),
+      );
       const moved = yield* request({ action: "open" });
       assert.notEqual(moved.projectId, mac.projectId);
       assert.notEqual(moved.threadId, renewed.threadId);
@@ -4957,6 +5145,15 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
       });
       const { folder, createThread } = yield* setup("workspace-move");
       const threadId = yield* createThread("main", folder);
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const refused = yield* workspace
+        .moveWorkspace({
+          threadId,
+          target: { type: "directory", path: `${stateDir}/pavra/side-chats/new/chat` },
+        })
+        .pipe(Effect.flip);
+      assert.match(refused.message, /Pavra assistant project folder/);
+      assert.equal((yield* shellOf(threadId))?.worktreePath, folder);
       const { task } = yield* tasks.upsert({
         id: ScheduledTaskId.make("move-thread-bound"),
         title: "Bound",
@@ -5807,3 +6004,701 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
+
+it.layer(layerTest)("Pavra assistant queue", (it) => {
+  const gemini = { instanceId: antigravityInstanceId, model: "gemini-test" };
+  const startQueue = (id: string, pick: ModelSelection | null = modelSelection) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make(id);
+      const isPavra = isPavraAgentThread(id);
+      const projectId = ProjectId.make(isPavra ? `pavra-home-${id}` : `project:${id}`);
+      const commandId = (name: string) => CommandId.make(`${id}:${name}`);
+      const read = orchestrator.getThreadProjection(threadId);
+      const choose = (pavraAssistantModel: ModelSelection | null) =>
+        settings.updateSettings({ pavraAssistantModel });
+      yield* choose(pick);
+      yield* settings.updateProviderInstance({
+        operation: "upsert",
+        instanceId: antigravityInstanceId,
+        instance: { driver: antigravityDriver, enabled: true },
+      });
+      yield* seedProject({
+        projectId,
+        title: "Pavra",
+        workspaceRoot: `/tmp/${id}`,
+        defaultModelSelection: null,
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      });
+      yield* orchestrator
+        .dispatch({
+          type: "thread.create",
+          commandId: commandId("create"),
+          threadId,
+          projectId,
+          title: "Pavra",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "server",
+        })
+        .pipe(
+          isPavra
+            ? Effect.provideService(Orchestrator.AllowPavraThreadCreate, true)
+            : (effect) => effect,
+        );
+      const send = (
+        text: string,
+        dispatchMode: Extract<OrchestrationV2Command, { type: "message.dispatch" }>["dispatchMode"],
+      ) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: commandId(text),
+          messageId: MessageId.make(`${id}:${text}`),
+          threadId,
+          text,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode,
+        });
+      yield* send("first", { type: "start_immediately" });
+      yield* send("second", { type: "queue_after_active" });
+      const { runs } = yield* read;
+      const active = runs[0]!;
+      const queued = runs[1]!;
+      assert.equal(queued.status, "queued");
+      const finish = (expected: "held" | "starting") =>
+        Effect.gen(function* () {
+          const sequence = yield* eventSink.latestSequence();
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${id}:completed`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.streamDomainEventsFrom(sequence).pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.threadId === threadId &&
+                event.payload.id === queued.id &&
+                (expected === "held"
+                  ? event.payload.queueHeld === true
+                  : event.payload.status === "starting"),
+            ),
+            Stream.runHead,
+          );
+          return yield* read;
+        });
+      return {
+        threadId,
+        projectId,
+        commandId,
+        choose,
+        send,
+        read,
+        dispatch: orchestrator.dispatch,
+        active,
+        queued,
+        finish,
+      };
+    });
+
+  it.effect("uses the new account for edits and handoff without changing the active turn", () =>
+    Effect.gen(function* () {
+      const { threadId, projectId, commandId, choose, dispatch, queued, finish } =
+        yield* startQueue("pavra-assistant-account-switch");
+      yield* choose(gemini);
+      const edit = (text: string) =>
+        dispatch({
+          type: "queued-run.edit",
+          commandId: commandId(text),
+          threadId,
+          runId: queued.id,
+          modelSelection,
+          text,
+        });
+      // Codex accepts this control, Antigravity would interpret it as a new goal.
+      assert.isTrue(yield* Effect.isFailure(edit("/goal pause")));
+      yield* edit("updated question");
+      const after = yield* finish("starting");
+      assert.equal(after.thread.projectId, projectId);
+      assert.deepEqual(after.thread.modelSelection, gemini);
+      assert.deepEqual(
+        after.runs.map((run) => run.modelSelection),
+        [modelSelection, gemini],
+      );
+      assert.equal(
+        after.messages.find((message) => message.id === queued.userMessageId)?.text,
+        "updated question",
+      );
+      assert.isTrue(
+        after.contextTransfers.some(
+          (transfer) =>
+            transfer.type === "provider_handoff" &&
+            transfer.targetRunId === queued.id &&
+            transfer.sourceProviderInstanceId === modelSelection.instanceId &&
+            transfer.targetProviderInstanceId === gemini.instanceId,
+        ),
+      );
+      const attempt = after.attempts.find((entry) => entry.id === after.runs[1]?.activeAttemptId);
+      assert.equal(attempt?.providerInstanceId, gemini.instanceId);
+    }),
+  );
+
+  it.effect("keeps parked steers and restarts out of an old turn when the assistant changes", () =>
+    Effect.gen(function* () {
+      const { threadId, active, queued, choose, commandId, dispatch, send, read } =
+        yield* startQueue("pavra-assistant-steer");
+      const targetRunId = active.id;
+      const steer = { type: "steer_active", targetRunId } as const;
+      yield* send("compatible", steer);
+      const parked = (yield* read).runs[2]!;
+      assert.equal(parked.steerWhenReadyRunId, targetRunId);
+      const promote = (name: string, queuedRunId: RunId) =>
+        dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: commandId(name),
+          threadId,
+          queuedRunId,
+          targetRunId,
+        });
+      yield* choose({ ...modelSelection, options: [{ id: "reasoningEffort", value: "high" }] });
+      assert.isTrue(yield* Effect.isFailure(promote("delayed", parked.id)));
+      yield* send("new effort", steer);
+      yield* choose(gemini);
+      assert.isTrue(yield* Effect.isFailure(promote("manual", queued.id)));
+      yield* send("restart", { type: "restart_active", targetRunId });
+      yield* choose(null);
+      assert.isTrue(yield* Effect.isFailure(promote("unset", queued.id)));
+      assert.isTrue(yield* Effect.isFailure(send("blocked", steer)));
+      const { runs } = yield* read;
+      assert.deepEqual(
+        runs.map((run) => run.status),
+        ["starting", "queued", "queued", "queued", "queued"],
+      );
+      assert.deepEqual(
+        runs.slice(3).map((run) => run.steerWhenReadyRunId),
+        [undefined, undefined],
+      );
+    }),
+  );
+
+  it.effect.each(["queue.resume", "queued-run.start"] as const)(
+    "holds all messages until setup is repaired before %s",
+    (type) =>
+      Effect.gen(function* () {
+        const { threadId, commandId, choose, send, dispatch, read, queued, finish } =
+          yield* startQueue(`pavra-assistant-${type}`);
+        yield* send("third", { type: "queue_after_active" });
+        if (type === "queue.resume") {
+          yield* choose({ ...modelSelection, model: "expired" });
+        } else {
+          // The catalog snapshot may briefly outlive a removed adapter.
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* settings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: removedInstanceId,
+            instance: { driver, enabled: true },
+          });
+          yield* choose({ ...modelSelection, instanceId: removedInstanceId });
+        }
+        const held = yield* finish("held");
+        for (const run of held.runs.slice(1)) {
+          assert.equal(run.status, "queued");
+          assert.isTrue(run.queueHeld);
+        }
+        const resume = (name: string) =>
+          dispatch({
+            type,
+            commandId: commandId(name),
+            threadId,
+            runId: queued.id,
+          });
+        yield* choose(null);
+        assert.isTrue(yield* Effect.isFailure(resume("denied")));
+        assert.isTrue((yield* read).runs[1]?.queueHeld);
+        yield* choose(gemini);
+        yield* resume("resume");
+        const resumed = (yield* read).runs.find((run) => run.id === queued.id);
+        assert.equal(resumed?.status, "starting");
+        assert.deepEqual(resumed?.modelSelection, gemini);
+      }),
+  );
+
+  it.effect.each(["ordinary-agent", "pavra-supervisor-spark"])(
+    "leaves %s independent of assistant setup",
+    (id) =>
+      Effect.gen(function* () {
+        const { finish } = yield* startQueue(id, null);
+        const after = yield* finish("starting");
+        assert.deepEqual(after.runs[1]?.modelSelection, modelSelection);
+      }),
+  );
+});
+
+it.layer(layerScratchPromotionTest)("Pavra native thread isolation boundaries", (it) => {
+  it.effect(
+    "enforces creation authority, fork, move, side-chat lifecycle, and share/handoff boundaries",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projects = yield* ProjectService.ProjectService;
+        const workspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const now = DateTime.formatIso(yield* DateTime.now);
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "pavra-native-boundary-",
+        });
+        const normalRoot = `${baseDir}/normal-project`;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const pavraMainRoot = `${stateDir}/pavra/assistants/boundary`;
+        const pavraSideRoot = `${stateDir}/pavra/side-chats/boundary/side`;
+        const pavraSubDir = `${pavraMainRoot}/notes`;
+        for (const dir of [normalRoot, pavraMainRoot, pavraSideRoot, pavraSubDir]) {
+          yield* fileSystem.makeDirectory(dir, { recursive: true });
+        }
+
+        const normalProjectId = ProjectId.make("project:boundary-normal");
+        const pavraMainProjectId = ProjectId.make("pavra-home-boundary-main");
+        const pavraSideProjectId = ProjectId.make("pavra-home-side-boundary");
+        for (const [projectId, title, workspaceRoot] of [
+          [normalProjectId, "Normal", normalRoot],
+          [pavraMainProjectId, "Pavra Main", pavraMainRoot],
+          [pavraSideProjectId, "Pavra Side", pavraSideRoot],
+        ] as const) {
+          yield* projects.bootstrap({
+            commandId: CommandId.make(`create-${projectId}`),
+            projectId,
+            title,
+            workspaceRoot,
+          });
+        }
+
+        const mainThreadId = ThreadId.make("pavra-assistant-boundary-main");
+        const supervisorThreadId = ThreadId.make("pavra-supervisor-boundary-main");
+        const sideChatThreadId = ThreadId.make(
+          "pavra-assistant-side-11111111-1111-4111-8111-111111111111",
+        );
+        const normalThreadId = ThreadId.make("thread:boundary-normal");
+
+        const createThreadCommand = (input: {
+          readonly commandId: string;
+          readonly threadId: ThreadId;
+          readonly projectId: ProjectId;
+          readonly createdBy?: "user" | "agent";
+          readonly creationSource?: "web" | "server" | "mcp";
+          readonly worktreePath?: string | null;
+        }) => ({
+          type: "thread.create" as const,
+          commandId: CommandId.make(input.commandId),
+          threadId: input.threadId,
+          projectId: input.projectId,
+          title: "Boundary",
+          modelSelection,
+          runtimeMode: "approval-required" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: input.worktreePath ?? null,
+          createdBy: input.createdBy ?? ("user" as const),
+          creationSource: input.creationSource ?? ("server" as const),
+        });
+
+        // Forged creationSource="server" without internal authority must fail and leave no receipt.
+        const forgedCommandId = "pavra-open-boundary-main";
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch(
+              createThreadCommand({
+                commandId: forgedCommandId,
+                threadId: mainThreadId,
+                projectId: pavraMainProjectId,
+                creationSource: "server",
+              }),
+            ),
+          ),
+        );
+
+        // Trusted internal creation with the same commandId still succeeds cleanly.
+        yield* orchestrator
+          .dispatch(
+            createThreadCommand({
+              commandId: forgedCommandId,
+              threadId: mainThreadId,
+              projectId: pavraMainProjectId,
+            }),
+          )
+          .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
+        yield* orchestrator
+          .dispatch(
+            createThreadCommand({
+              commandId: "pavra-open-boundary-supervisor",
+              threadId: supervisorThreadId,
+              projectId: pavraMainProjectId,
+            }),
+          )
+          .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
+        // Side chat in its own hidden isPavraAssistantProject + root succeeds.
+        yield* orchestrator
+          .dispatch(
+            createThreadCommand({
+              commandId: "pavra-side-chat-boundary-own-home",
+              threadId: sideChatThreadId,
+              projectId: pavraSideProjectId,
+            }),
+          )
+          .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
+
+        // Even with AllowPavraThreadCreate, mismatched project/thread IDs, web/mcp source, or worktreePath fail.
+        for (const bad of [
+          createThreadCommand({
+            commandId: "normal-in-private-worktree",
+            threadId: ThreadId.make("thread:private-worktree"),
+            projectId: normalProjectId,
+            worktreePath: pavraSubDir,
+          }),
+          createThreadCommand({
+            commandId: "bad-normal-project-pavra-thread",
+            threadId: ThreadId.make("pavra-assistant-bad-1"),
+            projectId: normalProjectId,
+          }),
+          createThreadCommand({
+            commandId: "bad-pavra-project-normal-thread",
+            threadId: ThreadId.make("thread:bad-in-pavra"),
+            projectId: pavraMainProjectId,
+          }),
+          createThreadCommand({
+            commandId: "bad-pavra-web-source",
+            threadId: ThreadId.make("pavra-assistant-bad-2"),
+            projectId: pavraMainProjectId,
+            creationSource: "web",
+          }),
+          createThreadCommand({
+            commandId: "bad-pavra-worktree",
+            threadId: ThreadId.make("pavra-assistant-bad-3"),
+            projectId: pavraMainProjectId,
+            worktreePath: normalRoot,
+          }),
+        ]) {
+          assert.isTrue(
+            yield* Effect.isFailure(
+              orchestrator
+                .dispatch(bad)
+                .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true)),
+            ),
+          );
+        }
+
+        // Ordinary thread creation works normally without AllowPavraThreadCreate.
+        yield* orchestrator.dispatch(
+          createThreadCommand({
+            commandId: "normal-thread-create",
+            threadId: normalThreadId,
+            projectId: normalProjectId,
+            creationSource: "web",
+          }),
+        );
+        // Seed a completed run on the normal thread so fork assertions test the Pavra guard itself.
+        const eventSink = yield* EventSink.EventSinkV2;
+        const completedRunId = RunId.make("run:boundary-normal-completed");
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:boundary-normal-run"),
+              type: "run.created",
+              threadId: normalThreadId,
+              runId: completedRunId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: DateTime.makeUnsafe(now),
+              payload: {
+                id: completedRunId,
+                threadId: normalThreadId,
+                ordinal: 1,
+                providerInstanceId: modelSelection.instanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make("msg:boundary-normal-run"),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "completed",
+                queuePosition: null,
+                requestedAt: DateTime.makeUnsafe(now),
+                startedAt: DateTime.makeUnsafe(now),
+                completedAt: DateTime.makeUnsafe(now),
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+
+        // 1) Fork isolation: forbid Pavra source threads and reserved target IDs (normal & sideChat forks).
+        for (const [idx, fork] of [
+          {
+            sourceThreadId: mainThreadId,
+            targetThreadId: ThreadId.make("thread:fork-from-main"),
+            sideChat: false,
+          },
+          {
+            sourceThreadId: supervisorThreadId,
+            targetThreadId: ThreadId.make("thread:fork-from-supervisor"),
+            sideChat: true,
+          },
+          {
+            sourceThreadId: sideChatThreadId,
+            targetThreadId: ThreadId.make("thread:fork-from-side"),
+            sideChat: false,
+          },
+          {
+            sourceThreadId: normalThreadId,
+            targetThreadId: ThreadId.make("pavra-assistant-fork-target"),
+            sideChat: false,
+          },
+          {
+            sourceThreadId: normalThreadId,
+            targetThreadId: ThreadId.make("pavra-assistant-side-fork-target"),
+            sideChat: true,
+          },
+        ].entries()) {
+          assert.isTrue(
+            yield* Effect.isFailure(
+              orchestrator.dispatch({
+                type: "thread.fork",
+                commandId: CommandId.make(`fork-denied-${idx}`),
+                sourceThreadId: fork.sourceThreadId,
+                targetThreadId: fork.targetThreadId,
+                sourcePoint: { type: "latest_stable" },
+                ...(fork.sideChat ? { sideChat: true } : {}),
+                createdBy: "user",
+                creationSource: "web",
+              }),
+            ),
+          );
+        }
+
+        // 2) Workspace & project move isolation (direct commands and ThreadWorkspaceService).
+        const alias = `${baseDir}/linked-side-home`;
+        yield* fileSystem.symlink(pavraSideRoot, alias);
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make("normal-worktree-inside-private-alias"),
+              threadId: normalThreadId,
+              worktreePath: `${alias}/notes`,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.workspace.move",
+              commandId: CommandId.make("move-normal-into-private-subdir"),
+              threadId: normalThreadId,
+              projectId: normalProjectId,
+              worktreePath: pavraSubDir,
+              expectedProjectId: normalProjectId,
+              expectedWorktreePath: null,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.workspace.move",
+              commandId: CommandId.make("move-pavra-out"),
+              threadId: mainThreadId,
+              projectId: normalProjectId,
+              worktreePath: null,
+              expectedProjectId: pavraMainProjectId,
+              expectedWorktreePath: null,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.workspace.move",
+              commandId: CommandId.make("move-normal-into-pavra"),
+              threadId: normalThreadId,
+              projectId: pavraMainProjectId,
+              worktreePath: null,
+              expectedProjectId: normalProjectId,
+              expectedWorktreePath: null,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make("metadata-hijack-pavra-worktree"),
+              threadId: sideChatThreadId,
+              worktreePath: normalRoot,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.project.adopt-folder",
+              commandId: CommandId.make("adopt-pavra-folder"),
+              threadId: mainThreadId,
+              projectId: normalProjectId,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            workspace.moveWorkspace({
+              threadId: sideChatThreadId,
+              target: { type: "project", projectId: normalProjectId },
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            workspace.moveWorkspace({
+              threadId: normalThreadId,
+              target: { type: "project", projectId: pavraMainProjectId },
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            workspace.moveWorkspace({
+              threadId: normalThreadId,
+              target: { type: "directory", path: pavraSubDir },
+            }),
+          ),
+        );
+        assert.isTrue(yield* Effect.isFailure(workspace.promote({ threadId: mainThreadId })));
+
+        // 3) Guest share and machine handoff commands refused on Pavra threads.
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.guest-share.open",
+              commandId: CommandId.make("guest-open-pavra"),
+              threadId: sideChatThreadId,
+              shareId: "share-pavra" as never,
+              host: "env.t3.test",
+              expiresAt: "2027-01-01T00:00:00.000Z",
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.handoff.update",
+              commandId: CommandId.make("handoff-pavra"),
+              threadId: mainThreadId,
+              expected: null,
+              handoff: {
+                state: "departing",
+                handoffId: "handoff-pavra",
+                environmentId: EnvironmentId.make("env:other"),
+                label: "Other",
+                projectId: normalProjectId,
+              },
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.handoff.update",
+              commandId: CommandId.make("handoff-into-pavra-project"),
+              threadId: normalThreadId,
+              expected: null,
+              handoff: {
+                state: "departing",
+                handoffId: "handoff-into-pavra",
+                environmentId: EnvironmentId.make("env:other"),
+                label: "Other",
+                projectId: pavraMainProjectId,
+              },
+            }),
+          ),
+        );
+
+        // 4) Side chat forbids native archive/unarchive/delete (even onlyIfUnused), while main & supervisor keep them.
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.archive",
+              commandId: CommandId.make("archive-side-chat"),
+              threadId: sideChatThreadId,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.unarchive",
+              commandId: CommandId.make("unarchive-side-chat"),
+              threadId: sideChatThreadId,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make("delete-side-chat-unused"),
+              threadId: sideChatThreadId,
+              onlyIfUnused: true,
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            orchestrator.dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make("delete-side-chat"),
+              threadId: sideChatThreadId,
+            }),
+          ),
+        );
+        const sideShell = yield* orchestrator.getThreadShell(sideChatThreadId);
+        assert.isNotNull(sideShell);
+        assert.isNull(sideShell?.archivedAt);
+        assert.isNull(sideShell?.deletedAt);
+
+        // Main personal assistant and supervisor retain native archive, unarchive, and delete.
+        for (const roleThreadId of [mainThreadId, supervisorThreadId]) {
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make(`archive-${roleThreadId}`),
+            threadId: roleThreadId,
+          });
+          assert.isNotNull((yield* orchestrator.getThreadShell(roleThreadId))?.archivedAt);
+          yield* orchestrator.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make(`unarchive-${roleThreadId}`),
+            threadId: roleThreadId,
+          });
+          assert.isNull((yield* orchestrator.getThreadShell(roleThreadId))?.archivedAt);
+          yield* orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make(`delete-${roleThreadId}`),
+            threadId: roleThreadId,
+          });
+          assert.isNull(yield* orchestrator.getThreadShell(roleThreadId));
+        }
+      }).pipe(Effect.scoped),
+  );
+});

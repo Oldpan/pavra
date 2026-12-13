@@ -136,6 +136,77 @@ it.effect.each([AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFile
     }),
 );
 
+it.effect(
+  "protects personal workspace changes, task progress, details and cancellation with the full grant",
+  () =>
+    Effect.gen(function* () {
+      const methods = [
+        WS_METHODS.pavraSubscribeWorkspace,
+        WS_METHODS.pavraUpdateWorkspace,
+        WS_METHODS.pavraSubscribeTasks,
+        WS_METHODS.pavraTaskDetails,
+        WS_METHODS.pavraCancelTask,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+            !(methods as readonly string[]).includes(tag),
+        ),
+      );
+      const scopes = [
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ];
+      const threadId = ThreadId.make("pavra-assistant-owner");
+      const target = { threadId, taskId: "b".repeat(64) };
+      const handlers = group.toLayer({
+        [WS_METHODS.pavraSubscribeWorkspace]: () => Stream.die("Unexpected workspace read"),
+        [WS_METHODS.pavraUpdateWorkspace]: () => Effect.die("Unexpected workspace update"),
+        [WS_METHODS.pavraSubscribeTasks]: () => Stream.die("Unexpected subscription"),
+        [WS_METHODS.pavraTaskDetails]: () => Effect.die("Unexpected details read"),
+        [WS_METHODS.pavraCancelTask]: () => Effect.die("Unexpected cancellation"),
+      });
+      for (const missing of scopes) {
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              handlers,
+              RpcAuthorization.layer(scopes.filter((scope) => scope !== missing)),
+            ),
+          ),
+        );
+        const denied = { _tag: "EnvironmentAuthorizationError", requiredPermission: missing };
+        expect(
+          yield* client[WS_METHODS.pavraSubscribeWorkspace]({ threadId }).pipe(
+            Stream.runCollect,
+            Effect.flip,
+          ),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraUpdateWorkspace]({
+            threadId,
+            revision: 0,
+            change: { action: "rename", displayName: "Test" },
+          }).pipe(Effect.flip),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraSubscribeTasks]({ threadId }).pipe(
+            Stream.runCollect,
+            Effect.flip,
+          ),
+        ).toMatchObject(denied);
+        expect(yield* client[WS_METHODS.pavraTaskDetails](target).pipe(Effect.flip)).toMatchObject(
+          denied,
+        );
+        expect(yield* client[WS_METHODS.pavraCancelTask](target).pipe(Effect.flip)).toMatchObject(
+          denied,
+        );
+      }
+    }).pipe(Effect.scoped),
+);
+
 describe("RPC scope middleware", () => {
   const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
   const group = WsRpcGroup.omit(
@@ -450,6 +521,42 @@ describe("settings mutation authorization", () => {
     operation: "remove" as const,
     instanceId: ProviderInstanceId.make("codex_work"),
   };
+
+  it.effect.each([
+    AuthSettingsWriteScope,
+    AuthOrchestrationOperateScope,
+    AuthFilesystemReadScope,
+    AuthFilesystemWriteScope,
+  ])("does not let a device without %s change who receives the assistant's memory", (missing) =>
+    Effect.gen(function* () {
+      const scopes = [
+        AuthSettingsWriteScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ].filter((scope) => scope !== missing);
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+              Effect.die("Settings must not be saved"),
+            ),
+            RpcAuthorization.layer(scopes),
+          ),
+        ),
+      );
+      for (const pavraAssistantModel of [
+        { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+        null,
+      ]) {
+        expect(
+          yield* client[WS_METHODS.serverUpdateSettings]({ patch: { pavraAssistantModel } }).pipe(
+            Effect.flip,
+          ),
+        ).toMatchObject({ requiredPermission: missing });
+      }
+    }),
+  );
 
   it.effect("allows provider-only mutations while denying mixed settings without their grant", () =>
     Effect.gen(function* () {

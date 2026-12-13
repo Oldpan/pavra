@@ -41,6 +41,20 @@ describe("detectComposerMenuTrigger", () => {
 });
 
 describe("mobile slash commands", () => {
+  it("hides both the built-in and provider /model from a personal assistant", () => {
+    const items = buildComposerSlashCommandItems({
+      query: "",
+      atMessageStart: true,
+      hasThread: true,
+      hideModelPicker: true,
+      selectedProviderStatus: {
+        driver: ProviderDriverKind.make("codex"),
+        slashCommands: [{ name: "model" }, { name: "help" }],
+      },
+    });
+    expect(items.map((item) => item.label)).toEqual(["/help"]);
+  });
+
   it("keeps a provider's native /plan", () => {
     const items = buildComposerSlashCommandItems({
       query: "pl",

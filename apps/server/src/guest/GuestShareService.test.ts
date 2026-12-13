@@ -1375,3 +1375,84 @@ it.effect(
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
+
+it.effect(
+  "refuses guest sharing and guest access for Pavra role threads and private projects",
+  () =>
+    Effect.gen(function* () {
+      yield* Ref.set(hostname, "env.t3.test");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const guestShares = yield* GuestShareService.GuestShareService;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const pavraProjectId = ProjectId.make("pavra-home-guest-boundary");
+      const pavraThreadId = ThreadId.make("pavra-assistant-guest-boundary");
+      const pavraSideChatId = ThreadId.make("pavra-assistant-side-guest-boundary");
+
+      for (const id of [pavraThreadId, pavraSideChatId]) {
+        yield* orchestrator
+          .dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${id}`),
+            threadId: id,
+            projectId: pavraProjectId,
+            title: "Private assistant",
+            modelSelection: { instanceId, model: "gpt-5.1-codex" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "server",
+          })
+          .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
+        const denied = yield* guestShares.create({ threadId: id }).pipe(Effect.flip);
+        assert.equal(denied.reason, "thread_unavailable");
+      }
+
+      // Even an unprefixed thread inside a Pavra private project cannot open a guest share.
+      const hiddenThreadId = ThreadId.make("thread:unprefixed-in-pavra-home");
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:unprefixed-in-pavra-home"),
+            type: "thread.created",
+            threadId: hiddenThreadId,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "server",
+              id: hiddenThreadId,
+              projectId: pavraProjectId,
+              title: "Hidden",
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "gpt-5.1-codex" },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: hiddenThreadId,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+        ],
+      });
+      const hiddenDenied = yield* guestShares
+        .create({ threadId: hiddenThreadId })
+        .pipe(Effect.flip);
+      assert.equal(hiddenDenied.reason, "thread_unavailable");
+    }).pipe(Effect.provide(layerTest)),
+);

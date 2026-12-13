@@ -1,0 +1,514 @@
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import {
+  canCancelPavraTask,
+  canConfirmPavraTaskCancellation,
+  isPavraTaskProgressSupported,
+  pavraTaskStatusTone,
+  type PavraTaskTone,
+} from "@t3tools/client-runtime/pavra/taskProgress";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  isPavraAgentThread,
+  isPavraTaskSettled,
+  type ScopedThreadRef,
+  type PavraTaskSummary,
+} from "@t3tools/contracts";
+import { createMessageTimeFormatter } from "@t3tools/shared/messageTimestamp";
+import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
+import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
+
+import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
+import { useIsFocused } from "../../lib/screenState.ts";
+import type { DetailRoutes } from "../../routes.ts";
+import { projectEnvironment } from "../../state/projects.ts";
+import { appAtomRegistry } from "../../state/registry.ts";
+import { serverEnvironment } from "../../state/server.ts";
+import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
+import { Button } from "../../ui/Button.tsx";
+import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
+import { Icon } from "../../ui/Icon.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
+import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { type Theme, useTheme } from "../../ui/theme.ts";
+
+import { dismissKeyboard, showAlert } from "../../ui/uikit.ts";
+
+function statusToneColors(theme: Theme, tone: PavraTaskTone) {
+  switch (tone) {
+    case "working":
+      return { background: theme.workingHalo, dot: theme.working, text: theme.working };
+    case "pending":
+      return { background: theme.subtle, dot: theme.primary, text: theme.secondary };
+    case "warning":
+      return {
+        background: theme.warningBackground,
+        dot: theme.warningForeground,
+        text: theme.warningForeground,
+      };
+    case "completed":
+      return { background: theme.subtle, dot: theme.done, text: theme.done };
+    case "failed":
+      return {
+        background: theme.dangerBackground,
+        dot: theme.danger,
+        text: theme.danger,
+      };
+    case "cancelled":
+      return { background: theme.subtle, dot: theme.muted, text: theme.muted };
+  }
+}
+
+function PavraTaskStatusBadge(props: {
+  readonly status: PavraTaskSummary["status"];
+  readonly label: string;
+}) {
+  const theme = useTheme();
+  const colors = statusToneColors(theme, pavraTaskStatusTone(props.status));
+  return (
+    <View
+      layout={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        paddingLeft: 8,
+        paddingRight: 8,
+        paddingTop: 3,
+        paddingBottom: 3,
+        flexShrink: 0,
+      }}
+      style={{ background: colors.background, cornerRadius: 999 }}
+    >
+      <View
+        layout={{ width: 6, height: 6, flexShrink: 0 }}
+        style={{ background: colors.dot, cornerRadius: 3 }}
+      />
+      <Text fontSize={11} fontWeight="bold" color={colors.text} numberOfLines={1}>
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
+function usePavraTimeFormatter() {
+  const formattingLocale = useFormattingLocale();
+  return useMemo(() => createMessageTimeFormatter(undefined, formattingLocale), [formattingLocale]);
+}
+
+function useSupportsProgress(threadRef: ScopedThreadRef) {
+  const config = useAtomValue(serverEnvironment.configValueAtom(threadRef.environmentId));
+  const canRead = useAtomValue(
+    projectEnvironment.pavraTaskDetails.permissionAtom(threadRef.environmentId),
+  );
+  return (
+    canRead && isPavraTaskProgressSupported({ threadId: threadRef.threadId, serverConfig: config })
+  );
+}
+
+export function PavraTaskProgressCard(threadRef: ScopedThreadRef) {
+  if (!isPavraAgentThread(threadRef.threadId)) return null;
+  return <PermissionGate threadRef={threadRef} />;
+}
+
+function PermissionGate({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const allowed = useSupportsProgress(threadRef);
+  const focused = useIsFocused();
+  return allowed && focused ? (
+    <TaskList
+      key={JSON.stringify([threadRef.environmentId, threadRef.threadId])}
+      threadRef={threadRef}
+    />
+  ) : null;
+}
+
+function TaskMetadata({ task }: { readonly task: PavraTaskSummary }) {
+  const theme = useTheme();
+  const m = useMessages();
+  const formatTime = usePavraTimeFormatter();
+  return (
+    <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+      <Icon name="server.rack" size={12} color={theme.iconMuted} />
+      <Text
+        fontSize={12}
+        fontWeight="medium"
+        color={theme.secondary}
+        numberOfLines={1}
+        layout={{ flexShrink: 1 }}
+      >
+        {task.machineName ?? pavraTaskCopy(m).unknownMachine}
+      </Text>
+      <PavraTaskStatusBadge status={task.status} label={pavraTaskStatusLabel(task.status, m)} />
+      {task.updatedAt ? (
+        <Text fontSize={11} color={theme.muted} numberOfLines={1}>
+          {formatTime(task.updatedAt)}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function ProgressError({ retry }: { readonly retry: () => void }) {
+  const theme = useTheme();
+  const copy = pavraTaskCopy(useMessages());
+  return (
+    <View layout={{ flexDirection: "row", alignItems: "center", padding: 12, gap: 8 }}>
+      <Text fontSize={13} color={theme.danger} numberOfLines={0} layout={{ flex: 1, minWidth: 0 }}>
+        {copy.progressError}
+      </Text>
+      <Button label={copy.retry} tone="secondary" compact onPress={retry} />
+    </View>
+  );
+}
+
+function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const theme = useTheme();
+  const m = useMessages();
+  const copy = pavraTaskCopy(m);
+  const formatTime = usePavraTimeFormatter();
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const tasksAtom = projectEnvironment.pavraTasksAtom(threadRef);
+  const progress = useAtomValue(tasksAtom);
+  const retry = useAtomRefresh(tasksAtom);
+  const [expanded, setExpanded] = useState(false);
+  if (progress._tag === "Failure") return <ProgressError retry={retry} />;
+  if (progress._tag !== "Success" || progress.value.length === 0) return null;
+  const tasks = progress.value;
+  const allFinished = tasks.every((task) => isPavraTaskSettled(task.status));
+  const latest = tasks[0]!;
+  const openTask = (taskId: string) => {
+    dismissKeyboard();
+    navigation.push("PavraTaskDetail", {
+      environmentId: threadRef.environmentId,
+      threadId: threadRef.threadId,
+      taskId,
+    });
+  };
+
+  if (allFinished && !expanded) {
+    const colors = statusToneColors(theme, pavraTaskStatusTone(latest.status));
+    const latestTime = latest.updatedAt ? formatTime(latest.updatedAt) : null;
+    return (
+      <View
+        layout={{ flexDirection: "row", alignItems: "center", borderWidth: 1, overflow: "hidden" }}
+        style={{ background: theme.card, borderColor: theme.borderSubtle, cornerRadius: 16 }}
+      >
+        <Pressable
+          onPress={() => setExpanded(true)}
+          layout={{
+            flex: 1,
+            minWidth: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingLeft: 12,
+            paddingRight: 8,
+            paddingTop: 10,
+            paddingBottom: 10,
+          }}
+        >
+          <View
+            layout={{ width: 6, height: 6, flexShrink: 0 }}
+            style={{ background: colors.dot, cornerRadius: 3 }}
+          />
+          <Text
+            fontSize={12}
+            fontWeight="medium"
+            color={theme.secondary}
+            numberOfLines={1}
+            layout={{ flexShrink: 1 }}
+          >
+            {latest.machineName ?? copy.unknownMachine}
+          </Text>
+          <Text
+            fontSize={12}
+            fontWeight="medium"
+            color={colors.text}
+            numberOfLines={1}
+            layout={{ flexShrink: 1 }}
+          >
+            {pavraTaskStatusLabel(latest.status, m)}
+          </Text>
+          {latestTime ? (
+            <Text fontSize={11} color={theme.muted} numberOfLines={1} layout={{ flexShrink: 0 }}>
+              {latestTime}
+            </Text>
+          ) : null}
+          {tasks.length > 1 ? (
+            <Text fontSize={11} color={theme.muted} numberOfLines={1} layout={{ flexShrink: 0 }}>
+              · {String(tasks.length)}
+            </Text>
+          ) : null}
+          <Icon name="chevron.down" size={11} color={theme.iconMuted} />
+        </Pressable>
+        <View
+          layout={{ width: 1, alignSelf: "stretch" }}
+          style={{ background: theme.borderSubtle }}
+        />
+        <Pressable
+          onPress={() => openTask(latest.id)}
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingLeft: 10,
+            paddingRight: 12,
+            paddingTop: 10,
+            paddingBottom: 10,
+            flexShrink: 0,
+          }}
+        >
+          <Text fontSize={12} fontWeight="medium" color={theme.primaryText} numberOfLines={1}>
+            {copy.view}
+          </Text>
+          <Icon name="chevron.right" size={11} color={theme.primaryText} />
+        </Pressable>
+      </View>
+    );
+  }
+
+  const showHeader = tasks.length > 1 || (allFinished && expanded);
+  const rows = (expanded ? tasks : tasks.slice(0, 1)).map((task, index) => (
+    <View key={task.id}>
+      {index > 0 ? (
+        <View layout={{ height: 1 }} style={{ background: theme.borderSubtle }} />
+      ) : null}
+      <Pressable onPress={() => openTask(task.id)} layout={{ gap: 4, padding: 10 }}>
+        <TaskMetadata task={task} />
+        <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text
+            fontSize={14}
+            lineHeight={19}
+            color={theme.foreground}
+            numberOfLines={expanded ? 2 : 1}
+            layout={{ flex: 1, minWidth: 0 }}
+          >
+            {task.title}
+          </Text>
+          <Text fontSize={12} fontWeight="medium" color={theme.primaryText} numberOfLines={1}>
+            {copy.view}
+          </Text>
+          <Icon name="chevron.right" size={11} color={theme.primaryText} />
+        </View>
+        {task.unreachable ? (
+          <Text fontSize={12} lineHeight={16} color={theme.warningForeground} numberOfLines={0}>
+            {copy.unreachable}
+          </Text>
+        ) : null}
+      </Pressable>
+    </View>
+  ));
+  return (
+    <View
+      layout={{ borderWidth: 1, overflow: "hidden" }}
+      style={{ background: theme.card, borderColor: theme.borderSubtle, cornerRadius: 16 }}
+    >
+      {showHeader ? (
+        <Pressable
+          onPress={() => setExpanded((current) => !current)}
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 7,
+            paddingBottom: 7,
+          }}
+          style={{ background: theme.subtle }}
+        >
+          <Text
+            fontSize={12}
+            fontWeight="medium"
+            color={theme.secondary}
+            numberOfLines={1}
+            layout={{ flex: 1, minWidth: 0 }}
+          >
+            {tasks.length > 1 ? `${copy.tasks} · ${String(tasks.length)}` : copy.tasks}
+          </Text>
+          <Text fontSize={12} fontWeight="medium" color={theme.primaryText} numberOfLines={1}>
+            {expanded ? copy.less : copy.more}
+          </Text>
+          <Icon
+            name={expanded ? "chevron.up" : "chevron.down"}
+            size={11}
+            color={theme.primaryText}
+          />
+        </Pressable>
+      ) : null}
+      {expanded && tasks.length > 1 ? (
+        <ScrollView layout={{ flex: undefined, maxHeight: 196 }}>
+          <ScrollViewContent layout={{ flexDirection: "column" }}>{rows}</ScrollViewContent>
+        </ScrollView>
+      ) : (
+        rows
+      )}
+    </View>
+  );
+}
+
+export function PavraTaskDetailScreen() {
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const params = useRoute().params as DetailRoutes["PavraTaskDetail"];
+  const supported = useSupportsProgress(params);
+  const focused = useIsFocused();
+  useEffect(() => {
+    if (!supported && focused) navigation.goBack();
+  }, [supported, focused, navigation]);
+  if (!supported || !focused) return null;
+  return (
+    <PavraTaskDetailContent
+      key={JSON.stringify([params.environmentId, params.threadId, params.taskId])}
+      {...params}
+    />
+  );
+}
+
+function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
+  const theme = useTheme();
+  const copy = pavraTaskCopy(useMessages());
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const tasksAtom = projectEnvironment.pavraTasksAtom(props);
+  const progress = useAtomValue(tasksAtom);
+  const refreshTasks = useAtomRefresh(tasksAtom);
+  const task =
+    progress._tag === "Success"
+      ? (progress.value.find((item) => item.id === props.taskId) ?? null)
+      : null;
+  const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(props, task);
+  const result = useAtomValue(detailsAtom);
+  const retry = useAtomRefresh(detailsAtom);
+  const details = result._tag === "Success" ? result.value : null;
+  const canCancel = useAtomValue(
+    projectEnvironment.pavraCancelTask.permissionAtom(props.environmentId),
+  );
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (progress._tag === "Success" && !task) navigation.goBack();
+  }, [navigation, task, progress]);
+  if (progress._tag === "Failure") return <ProgressError retry={refreshTasks} />;
+  if (!task) return <ActivityIndicator layout={{ width: 20, height: 20 }} />;
+
+  const cancellable = canCancel && canCancelPavraTask(task.status);
+  const requestCancel = async () => {
+    if (busy || !cancellable) return;
+    setBusy(true);
+    setFailed(false);
+    const action = await showAlert(copy.confirmCancel, task.title + "\n\n" + copy.cancelWarning, [
+      { title: copy.keepRunning, style: "cancel" },
+      { title: copy.cancel, style: "destructive" },
+    ]);
+    if (!mounted.current) return;
+    if (action !== 1 || !canConfirmPavraTaskCancellation(appAtomRegistry.get(tasksAtom), task.id)) {
+      setBusy(false);
+      return;
+    }
+    const outcome = await runAtomCommand(
+      appAtomRegistry,
+      projectEnvironment.pavraCancelTask,
+      {
+        environmentId: props.environmentId,
+        input: { threadId: props.threadId, taskId: task.id },
+      },
+      { reportFailure: false },
+    );
+    if (outcome._tag === "Failure") {
+      setBusy(false);
+      setFailed(true);
+    }
+  };
+  return (
+    <View layout={{ flex: 1 }} style={{ background: theme.sheet }}>
+      <ScrollPage
+        gap={16}
+        paddingTop={16}
+        paddingBottom={28}
+        paddingHorizontal={20}
+        background={theme.sheet}
+      >
+        <TaskMetadata key="meta" task={task} />
+        {task.unreachable ? (
+          <Text
+            key="unreachable"
+            fontSize={13}
+            lineHeight={18}
+            color={theme.warningForeground}
+            numberOfLines={0}
+          >
+            {copy.unreachable}
+          </Text>
+        ) : null}
+        {details?.result ? (
+          <GroupedSection key="report" title={copy.report}>
+            <View layout={{ padding: 16 }}>
+              <Text fontSize={15} lineHeight={22} color={theme.foreground} numberOfLines={0}>
+                {details.result}
+              </Text>
+            </View>
+          </GroupedSection>
+        ) : null}
+        <GroupedSection key="request" title={copy.request}>
+          <View layout={{ padding: 16, gap: 10 }}>
+            <Text fontSize={15} lineHeight={22} color={theme.foreground} numberOfLines={0}>
+              {details?.text ?? task.title}
+            </Text>
+            {result._tag === "Initial" || result.waiting ? (
+              <ActivityIndicator layout={{ width: 20, height: 20 }} />
+            ) : !details ? (
+              <>
+                <Text fontSize={13} lineHeight={18} color={theme.danger} numberOfLines={0}>
+                  {copy.loadError}
+                </Text>
+                <Button label={copy.retry} tone="secondary" compact onPress={retry} />
+              </>
+            ) : null}
+          </View>
+        </GroupedSection>
+        {details && details.workers.length > 0 ? (
+          <GroupedSection key="workers" title={copy.workers}>
+            {details.workers.map((worker) => (
+              <GroupedRow
+                key={worker.threadId}
+                icon="bubble.left"
+                title={worker.title}
+                chevron
+                onPress={() =>
+                  navigation.replace("Thread", {
+                    environmentId: props.environmentId,
+                    threadId: worker.threadId,
+                    title: worker.title,
+                    subtitle: "",
+                  })
+                }
+              />
+            ))}
+          </GroupedSection>
+        ) : null}
+        {failed && cancellable ? (
+          <Text key="error" fontSize={13} color={theme.danger} numberOfLines={0}>
+            {copy.cancelError}
+          </Text>
+        ) : null}
+        {cancellable ? (
+          <Button
+            key="cancel"
+            label={copy.cancel}
+            tone="danger"
+            icon="xmark.circle"
+            fullWidth
+            disabled={busy}
+            onPress={() => void requestCancel()}
+          />
+        ) : null}
+      </ScrollPage>
+    </View>
+  );
+}

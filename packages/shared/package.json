@@ -5,6 +5,12 @@
   "exports": {
     "./pavra/noise": "./src/pavra/noise/index.ts",
     "./pavra/relay": "./src/pavra/relay.ts",
+    "./pavra/assistantModel": "./src/pavra/assistantModel.ts",
+    "./pavra/assistantModelCopy": "./src/pavra/assistantModelCopy.ts",
+    "./pavra/assistantUiCopy": "./src/pavra/assistantUiCopy.ts",
+    "./pavra/workspaceCopy": "./src/pavra/workspaceCopy.ts",
+    "./pavra/workspaceFrames": "./src/pavra/workspaceFrames.ts",
+    "./pavra/taskProgressCopy": "./src/pavra/taskProgressCopy.ts",
     "./pavraIdentity": "./src/pavraIdentity.ts",
     "./pavraProfile": "./src/pavraProfile.ts",
     "./read-aloud": "./src/readAloud.ts",

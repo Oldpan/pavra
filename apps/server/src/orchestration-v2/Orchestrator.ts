@@ -16,6 +16,7 @@ import {
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadIssueKeysEqual } from "@t3tools/contracts";
+import { resolveAssistantModel } from "@t3tools/shared/pavra/assistantModel";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -33,6 +34,10 @@ import {
   isDeliveredProviderTurn,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
+  isPavraAgentThread,
+  isPavraAssistantProject,
+  isPavraPersonalThread,
+  isPavraSideChat,
   isProviderNativeSubagentThread,
   MessageId,
   type NodeId,
@@ -137,6 +142,8 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { ServerConfig } from "../config.ts";
+import { isPathInPavraProtectedRoots, resolvePavraProtectedRoots } from "../pavra/privatePaths.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
@@ -220,6 +227,7 @@ import {
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
@@ -252,6 +260,15 @@ import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
+);
+
+/**
+ * Server-internal authority for creating reserved Pavra assistant, supervisor, and side-chat
+ * threads in private Pavra projects. Client and MCP transports never provide this.
+ */
+export const AllowPavraThreadCreate = Context.Reference<boolean>(
+  "t3/orchestration-v2/AllowPavraThreadCreate",
+  { defaultValue: () => false },
 );
 
 export class OrchestratorDispatchError extends Schema.TaggedError<OrchestratorDispatchError>()(
@@ -1858,7 +1875,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const { stateDir } = yield* ServerConfig;
   const providerAdapters = yield* ProviderAdapterRegistryV2;
+  const providerRegistry = yield* ProviderRegistry;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
@@ -1877,6 +1896,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           organization: managedPolicy.organization,
           maxRuntimeMode: managedPolicy.limits.maxRuntimeMode,
         };
+
+  const PAVRA_ASSISTANT_SETUP_MESSAGE = "Complete setup in Settings → Personal assistant.";
+
+  const resolvePersonalAssistantModel = Effect.fn("Orchestrator.resolvePersonalAssistantModel")(
+    function* (projectId: ProjectId, existingSettings?: ServerSettingsValue) {
+      const settings = existingSettings ?? (yield* serverSettings.getSettings.pipe(Effect.orDie));
+      if (settings.pavraAssistantModel === null) return null;
+      // Only the published catalog retains verified Antigravity accounts across restarts.
+      const providers = yield* providerRegistry.getProviders;
+      return (
+        resolveAssistantModel(
+          { settings, providers, ...(managedPolicy ? { managedPolicy } : {}) },
+          settings.pavraAssistantModel,
+          projectId,
+        )?.selection ?? null
+      );
+    },
+  );
+
+  const requirePersonalAssistantModel = Effect.fn("Orchestrator.requirePersonalAssistantModel")(
+    function* (command: Pick<OrchestrationV2Command, "commandId" | "type">, projectId: ProjectId) {
+      const selection = yield* resolvePersonalAssistantModel(projectId);
+      if (selection === null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: PAVRA_ASSISTANT_SETUP_MESSAGE,
+        });
+      }
+      return selection;
+    },
+  );
 
   /** The driver when this provider runs `/goal` natively, else undefined. */
   const goalDriverFor = Effect.fn("Orchestrator.goalDriverFor")(function* (
@@ -2739,6 +2790,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  const holdQueuedRuns = Effect.fn("Orchestrator.holdQueuedRuns")(function* (
+    projection: OrchestrationV2ThreadProjection,
+    except: ReadonlyArray<OrchestrationV2Run> = [],
+  ) {
+    const now = yield* DateTime.now;
+    yield* writeSystemEvents(
+      projection.runs
+        .filter((run) => run.status === "queued" && !except.some((wake) => wake.id === run.id))
+        .map((run) => ({
+          type: "run.updated" as const,
+          threadId: projection.thread.id,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: { ...run, queueHeld: true },
+        })),
+    );
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
       threadId: ThreadId,
@@ -2816,7 +2886,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const isPersonalAssistant = isPavraPersonalThread(threadId);
+      const personalSettings = isPersonalAssistant
+        ? yield* serverSettings.getSettings.pipe(Effect.orDie)
+        : undefined;
+      const modelSelection = isPersonalAssistant
+        ? yield* resolvePersonalAssistantModel(projection.thread.projectId, personalSettings)
+        : queuedRunModelSelection(projection, storedQueuedRun);
+      if (modelSelection === null) {
+        yield* holdQueuedRuns(projection);
+        return;
+      }
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -2853,7 +2933,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failedRun.startedAt === null &&
         failedRun.workspacePreparation?.type === "worktree" &&
         projection.thread.worktreePath === null;
-      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const settings = personalSettings ?? (yield* serverSettings.getSettings.pipe(Effect.orDie));
       const instanceDisabled = instanceDisabledForProject(
         settings,
         projection.thread.projectId,
@@ -2878,19 +2958,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   isBufferedProviderNotification(message)
                 );
               });
-        const now = yield* DateTime.now;
-        yield* writeSystemEvents(
-          projection.runs
-            .filter((run) => run.status === "queued" && !wakes.some((wake) => wake.id === run.id))
-            .map((run) => ({
-              type: "run.updated" as const,
-              threadId,
-              runId: run.id,
-              providerInstanceId: run.providerInstanceId,
-              occurredAt: now,
-              payload: { ...run, queueHeld: true },
-            })),
-        );
+        yield* holdQueuedRuns(projection, wakes);
         return wakes.length > 0;
       }
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
@@ -2946,6 +3014,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Queued run ${queuedRun.id} is missing projection state.`,
         });
       }
+      // Removing an account can detach its adapter before the published catalog updates.
+      const targetAdapter = yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
+        Effect.catchTags({
+          ProviderAdapterRegistryLookupError: (cause) =>
+            isPersonalAssistant ? Effect.succeed(null) : Effect.fail(cause),
+        }),
+        mapDispatchError({ commandId, type: "message.dispatch" }),
+      );
+      if (targetAdapter === null) {
+        yield* holdQueuedRuns(projection);
+        return;
+      }
       // A scheduled delivery starts on the thread's current pick, so /goal must suit that provider.
       yield* ensureGoalCommandSupported(
         { commandId, type: "message.dispatch" },
@@ -2954,17 +3034,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
 
       const now = yield* DateTime.now;
-      const targetAdapter = yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId,
-              commandType: "message.dispatch",
-              cause,
-            }),
-        ),
-      );
-      const followsCurrent = followsCurrentConversation(queuedMessage);
+      const followsCurrent = followsCurrentConversation(queuedMessage) || isPersonalAssistant;
       const freshContext = queuedRun.freshContext === true;
       // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
       const supersededForkTransfer =
@@ -3094,18 +3164,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           "Holding the queue: the replaced provider session still runs background work",
           { threadId, runId: queuedRun.id, providerSessionIds: Array.from(busySessionIds) },
         );
-        yield* writeSystemEvents(
-          projection.runs
-            .filter((run) => run.status === "queued")
-            .map((run) => ({
-              type: "run.updated" as const,
-              threadId,
-              runId: run.id,
-              providerInstanceId: run.providerInstanceId,
-              occurredAt: now,
-              payload: { ...run, queueHeld: true },
-            })),
-        );
+        yield* holdQueuedRuns(projection);
         return;
       }
       const sessionsToDetach = releasableSessions.filter(
@@ -4948,6 +5007,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       command.type === "thread.metadata.update" &&
+      command.worktreePath !== undefined &&
+      command.worktreePath !== thread.worktreePath &&
+      (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Pavra assistant threads cannot change workspace.",
+      });
+    }
+    if (
+      command.type === "thread.metadata.update" &&
       command.expectedWorktreePath !== undefined &&
       command.expectedWorktreePath !== thread.worktreePath
     ) {
@@ -5215,6 +5286,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause,
         });
       if (
+        isPavraAgentThread(thread.id) ||
+        isPavraAssistantProject(thread.projectId) ||
+        isPavraAssistantProject(command.projectId)
+      ) {
+        return yield* reject("Pavra assistant threads and projects cannot change workspace.");
+      }
+      if (
         thread.projectId !== command.expectedProjectId ||
         thread.worktreePath !== command.expectedWorktreePath
       ) {
@@ -5287,6 +5365,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : null;
     let providerSwitchPlan = null;
     if (command.type === "thread.model-selection.set" || command.type === "provider.switch") {
+      if (isPavraPersonalThread(command.threadId)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Change the personal assistant in Settings → Personal assistant.",
+        });
+      }
       yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
         Effect.mapError(
           (cause) =>
@@ -6620,6 +6705,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     const thread = projection.thread;
+    if (
+      isPavraAgentThread(thread.id) ||
+      isPavraAssistantProject(thread.projectId) ||
+      isPavraAssistantProject(command.projectId)
+    ) {
+      return yield* reject("belongs to a Pavra assistant boundary and cannot change project.");
+    }
     if (thread.deletedAt !== null) return yield* reject("is deleted.");
     if (threadHasUnfinishedWork(projection)) {
       return yield* reject("still has work in progress. Finish or stop it first.");
@@ -6753,6 +6845,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     // Read under the source's lock; validate the modes copied here, not an earlier read.
     yield* refuseAboveDispatchModeLimit(command, command.sourceThreadId, sourceProjection.thread);
+    if (
+      isPavraAgentThread(sourceProjection.thread.id) ||
+      isPavraAssistantProject(sourceProjection.thread.projectId)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Pavra assistant threads cannot be forked.",
+      });
+    }
+    if (isPavraAgentThread(command.targetThreadId)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Target thread ID is reserved for Pavra.",
+      });
+    }
     if (sourceProjection.thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -6918,6 +7027,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+    if (
+      isPavraAgentThread(sourceProjection.thread.id) ||
+      isPavraAssistantProject(sourceProjection.thread.projectId) ||
+      isPavraAgentThread(targetProjection.thread.id) ||
+      isPavraAssistantProject(targetProjection.thread.projectId)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Pavra assistant threads cannot be merged back.",
+      });
+    }
     if (
       sourceProjection.thread.lineage.relationshipToParent !== "fork" ||
       sourceProjection.thread.lineage.parentThreadId !== command.targetThreadId
@@ -8025,10 +8146,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    incoming: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
+    let command = incoming;
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
       command.manualContinuationOfRunId,
@@ -8094,6 +8216,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: projection.thread,
       });
       return;
+    }
+    const isPersonalAssistant = isPavraPersonalThread(command.threadId);
+    let personalAssistantHold = false;
+    // Older clients and background deliveries can carry a stale thread selection.
+    if (isPersonalAssistant) {
+      if (command.steerFollowUpOfRunId === undefined) {
+        const selection = yield* requirePersonalAssistantModel(
+          command,
+          projection.thread.projectId,
+        );
+        command = { ...incoming, modelSelection: selection };
+      } else {
+        const selection = yield* resolvePersonalAssistantModel(projection.thread.projectId);
+        if (selection !== null) {
+          command = { ...incoming, modelSelection: selection };
+        } else {
+          personalAssistantHold = true;
+        }
+      }
     }
     const activeProviderInstanceId = projection.providerThreads.find(
       (candidate) => candidate.id === projection.thread.activeProviderThreadId,
@@ -8598,6 +8739,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         taskIds: delivery.taskIds,
       };
     }
+    // A personal assistant switch applies from the next unsent message rather than altering an active turn.
+    if (
+      isPersonalAssistant &&
+      (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
+    ) {
+      const targetRunId = dispatchMode.targetRunId;
+      const target = projection.runs.find((run) => run.id === targetRunId);
+      if (
+        target !== undefined &&
+        isActiveRun(target) &&
+        !modelSelectionsEqual(target.modelSelection, modelSelection)
+      ) {
+        dispatchMode = { type: "queue_after_active" };
+      }
+    }
     // A steer that switches provider needs a new turn. A provider that cannot restart its
     // turn for new input takes it after the turn, like a provider that cannot steer at all.
     // An explicit steer that Stop reached still fails below.
@@ -8689,7 +8845,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         activeTurn !== undefined &&
         providerThread?.providerSessionId != null &&
         (!goalNotice || providerThread.goal?.status === "active") &&
-        (activeMessage === undefined || !isNativeMaintenanceCommand(activeMessage))
+        (activeMessage === undefined || !isNativeMaintenanceCommand(activeMessage)) &&
+        (!isPersonalAssistant || modelSelectionsEqual(active.modelSelection, modelSelection))
       ) {
         const session = yield* providerSessions
           .get(providerThread.providerSessionId)
@@ -9082,6 +9239,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
+        personalAssistantHold ||
         steerFollowUpSource?.status === "cancelled" ||
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
@@ -10903,6 +11061,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
           ),
         );
+      if (
+        isPavraAgentThread(parentProjection.thread.id) ||
+        isPavraAssistantProject(parentProjection.thread.projectId)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Pavra assistant threads cannot start delegated tasks directly.",
+        });
+      }
       const parentRun = parentProjection.runs.find(
         (candidate) => candidate.id === command.parentRunId,
       );
@@ -11454,6 +11622,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause,
         });
       if (thread.deletedAt !== null) return yield* reject(`Thread ${thread.id} is deleted.`);
+      if (
+        command.handoff !== null &&
+        command.handoff.state !== "failed" &&
+        (isPavraAgentThread(thread.id) ||
+          isPavraAssistantProject(thread.projectId) ||
+          ("projectId" in command.handoff &&
+            command.handoff.projectId !== undefined &&
+            isPavraAssistantProject(command.handoff.projectId)) ||
+          ("threadId" in command.handoff && isPavraAgentThread(command.handoff.threadId)))
+      ) {
+        return yield* reject(
+          "Pavra assistant threads and projects cannot be moved to another machine.",
+        );
+      }
       const current = thread.handoff?.state ?? null;
       if (current !== command.expected) {
         return yield* reject(
@@ -12478,6 +12660,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause,
         });
+      if (
+        command.handoffStatus === "pending" &&
+        (isPavraAgentThread(projection.thread.id) ||
+          isPavraAssistantProject(projection.thread.projectId) ||
+          (command.projectId !== undefined && isPavraAssistantProject(command.projectId)))
+      ) {
+        return yield* fail(
+          "Pavra assistant threads and projects cannot be moved to another machine.",
+        );
+      }
       const run = projection.runs.find((candidate) => candidate.id === command.runId);
       const existing = projection.turnItems.find((item) => item.id === command.turnItemId);
       if (
@@ -13415,15 +13607,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
+    const target = projection.runs.find((run) => run.id === command.targetRunId);
+    const personalAssistantSelection = isPavraPersonalThread(command.threadId)
+      ? yield* requirePersonalAssistantModel(command, projection.thread.projectId)
+      : undefined;
+    if (
+      personalAssistantSelection !== undefined &&
+      target !== undefined &&
+      !modelSelectionsEqual(target.modelSelection, personalAssistantSelection)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause:
+          "The personal assistant model changed. Wait for the current turn to finish so this queued message can run on the new selection.",
+      });
+    }
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
-    const modelSelection = queuedRunModelSelection(projection, queuedRun);
+    const modelSelection =
+      personalAssistantSelection ?? queuedRunModelSelection(projection, queuedRun);
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
     const goalCommand =
       parsedGoalCommand === null ||
       (yield* goalDriverFor(command, modelSelection.instanceId)) === undefined
         ? null
         : parsedGoalCommand;
-    const target = projection.runs.find((run) => run.id === command.targetRunId);
     const targetMessage = projection.messages.find(
       (message) => message.id === target?.userMessageId,
     );
@@ -13908,11 +14116,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "A guest's message cannot be edited. Cancel it instead.",
       });
     }
-    const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    // Assistant messages follow Settings when they start, including provider-specific goal controls.
+    const isPersonalAssistant = isPavraPersonalThread(command.threadId);
+    const replacement = isPersonalAssistant ? undefined : command.modelSelection;
+    const modelSelection = isPersonalAssistant
+      ? yield* resolvePersonalAssistantModel(projection.thread.projectId)
+      : replacement;
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },
-      modelSelection.instanceId,
+      (modelSelection ?? queuedRunModelSelection(projection, queuedRun)).instanceId,
     );
     const editProblem =
       queuedRun.outputSchema === undefined
@@ -13935,9 +14148,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     let updatedRun =
-      command.modelSelection === undefined
+      replacement === undefined
         ? queuedRun
-        : { ...queuedRun, modelSelection, providerInstanceId: modelSelection.instanceId };
+        : { ...queuedRun, modelSelection: replacement, providerInstanceId: replacement.instanceId };
     if (
       updatedRun.steerWhenReadyRunId !== undefined &&
       (isSlashCommand({
@@ -13971,7 +14184,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: queuedRun.providerInstanceId,
       occurredAt: now,
       payload: withoutGuestAttribution({
-        ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
+        ...(replacement === undefined ? queuedMessage : pinnedMessage),
         text: command.text,
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),
@@ -18218,10 +18431,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
+        const personalAssistantSelection =
+          isPavraPersonalThread(command.threadId) && queued.length > 0
+            ? yield* requirePersonalAssistantModel(command, projection.thread.projectId)
+            : undefined;
         const nextInstanceId =
-          nextRun === undefined
+          personalAssistantSelection?.instanceId ??
+          (nextRun === undefined
             ? projection.thread.providerInstanceId
-            : queuedRunModelSelection(projection, nextRun).instanceId;
+            : queuedRunModelSelection(projection, nextRun).instanceId);
         // A manual start only honors a usage limit on the latest executed run.
         const latest = latestExecutedRun(runs);
         if (latest?.status === "failed" && latest.providerInstanceId === nextInstanceId) {
@@ -18244,6 +18462,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         if (
           selectedRun !== undefined &&
+          personalAssistantSelection === undefined &&
           instanceDisabledForProject(
             yield* serverSettings.getSettings.pipe(Effect.orDie),
             projection.thread.projectId,
@@ -18454,6 +18673,140 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
+  // Untraced: shares the dispatchCommandWithReceipt span and runs before receipt lookup so
+  // untrusted calls cannot replay or poison reserved Pavra command receipts.
+  const refusePavraBoundaryCommand = Effect.fnUntraced(function* (command: DispatchCommand) {
+    const reject = (cause: string) =>
+      new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause,
+      });
+    if (
+      (command.type === "thread.create" ||
+        command.type === "thread.metadata.update" ||
+        command.type === "thread.workspace.move") &&
+      command.worktreePath != null
+    ) {
+      const protectedRoots = yield* resolvePavraProtectedRoots({
+        fileSystem,
+        path,
+        stateDir,
+        pavraWorkspaceRoots: [],
+      });
+      if (
+        yield* isPathInPavraProtectedRoots({
+          fileSystem,
+          path,
+          protectedRoots,
+          candidatePath: command.worktreePath,
+        })
+      ) {
+        return yield* reject("A Pavra private directory cannot be used as a worktree.");
+      }
+    }
+    switch (command.type) {
+      case "thread.create": {
+        const isPavraProject = isPavraAssistantProject(command.projectId);
+        const isPavraThread = isPavraAgentThread(command.threadId);
+        if (isPavraProject || isPavraThread) {
+          const allowed = yield* AllowPavraThreadCreate;
+          if (
+            !allowed ||
+            !isPavraProject ||
+            !isPavraThread ||
+            command.createdBy !== "user" ||
+            command.creationSource !== "server" ||
+            command.worktreePath !== null ||
+            command.initialMessage !== undefined ||
+            command.importedNativeThread !== undefined ||
+            command.linkOrigin !== undefined ||
+            command.delegatedFrom !== undefined ||
+            command.workflowRun !== undefined
+          ) {
+            return yield* reject(
+              "Pavra assistant projects and reserved role threads can only be created through Pavra.",
+            );
+          }
+        }
+        return;
+      }
+      case "thread.archive":
+      case "thread.unarchive":
+        if (isPavraSideChat(command.threadId)) {
+          return yield* reject(
+            "Pavra side chats can only be archived or restored from the Pavra workspace.",
+          );
+        }
+        return;
+      case "thread.delete":
+        if (isPavraSideChat(command.threadId)) {
+          return yield* reject("Pavra side chats cannot be deleted directly.");
+        }
+        return;
+      case "thread.fork":
+        if (isPavraAgentThread(command.sourceThreadId)) {
+          return yield* reject("Pavra assistant threads cannot be forked.");
+        }
+        if (isPavraAgentThread(command.targetThreadId)) {
+          return yield* reject("Target thread ID is reserved for Pavra.");
+        }
+        return;
+      case "thread.merge_back":
+        if (
+          isPavraAgentThread(command.sourceThreadId) ||
+          isPavraAgentThread(command.targetThreadId)
+        ) {
+          return yield* reject("Pavra assistant threads cannot be merged back.");
+        }
+        return;
+      case "thread.workspace.move":
+      case "thread.project.adopt-folder":
+        if (isPavraAgentThread(command.threadId) || isPavraAssistantProject(command.projectId)) {
+          return yield* reject("Pavra assistant threads and projects cannot change workspace.");
+        }
+        return;
+      case "thread.guest-share.open":
+        if (isPavraAgentThread(command.threadId)) {
+          return yield* reject("Pavra assistant threads cannot be shared with guests.");
+        }
+        return;
+      case "thread.handoff.update":
+        if (
+          command.handoff !== null &&
+          command.handoff.state !== "failed" &&
+          (isPavraAgentThread(command.threadId) ||
+            ("projectId" in command.handoff &&
+              command.handoff.projectId !== undefined &&
+              isPavraAssistantProject(command.handoff.projectId)) ||
+            ("threadId" in command.handoff && isPavraAgentThread(command.handoff.threadId)))
+        ) {
+          return yield* reject(
+            "Pavra assistant threads and projects cannot be moved to another machine.",
+          );
+        }
+        return;
+      case "handoff_request.record":
+        if (
+          command.handoffStatus === "pending" &&
+          (isPavraAgentThread(command.threadId) ||
+            (command.projectId !== undefined && isPavraAssistantProject(command.projectId)))
+        ) {
+          return yield* reject(
+            "Pavra assistant threads and projects cannot be moved to another machine.",
+          );
+        }
+        return;
+      case "delegated_task.request":
+        if (isPavraAgentThread(command.parentThreadId)) {
+          return yield* reject("Pavra assistant threads cannot start delegated tasks directly.");
+        }
+        return;
+      default:
+        return;
+    }
+  });
+
   /**
    * `cascadeIds` are the live threads a command cascades to, read under their locks: side chats and
    * subagents for a delete, side chats for an archive or unarchive.
@@ -18469,6 +18822,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "orchestration_v2.command_type": command.type,
       "orchestration_v2.thread_id": commandThreadId(command),
     });
+
+    yield* refusePavraBoundaryCommand(command);
 
     const existingReceipt = yield* commandReceipts.getByCommandId(command.commandId).pipe(
       Effect.mapError(
@@ -19813,10 +20168,12 @@ export const layer: Layer.Layer<
   | IdAllocator.IdAllocatorV2
   | ProjectStore.ProjectStoreV2
   | ProviderAdapterRegistryV2
+  | ProviderRegistry
   | ProviderSessionManagerV2
   | ProviderSwitchServiceV2
   | ProjectionStoreV2
   | RuntimePolicyV2
+  | ServerConfig
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
   | ThreadForkServiceV2

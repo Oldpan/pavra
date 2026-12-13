@@ -601,3 +601,70 @@ it.effect("force-deletes a project without reading its threads' finished-run his
     }).pipe(Effect.provide(layerServices));
   }).pipe(Effect.provide(layerDatabase)),
 );
+
+it.effect(
+  "refuses to delete Pavra assistant and side-chat projects without cascade-deleting their threads",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const assistantProjectId = ProjectId.make("pavra-home-11111111-1111-4111-8111-111111111111");
+      const assistantThreadId = ThreadId.make(
+        "pavra-assistant-11111111-1111-4111-8111-111111111111",
+      );
+      const sideChatProjectId = ProjectId.make(
+        "pavra-home-side-11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-222222222222",
+      );
+      const sideChatThreadId = ThreadId.make(
+        "pavra-assistant-side-22222222-2222-4222-8222-222222222222",
+      );
+      yield* seedProject(assistantProjectId);
+      yield* seedProject(sideChatProjectId);
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const service = yield* ProjectService.make;
+        yield* eventSink.write({
+          events: [
+            nativeThreadCreated(assistantProjectId, assistantThreadId),
+            nativeThreadCreated(sideChatProjectId, sideChatThreadId),
+          ],
+        });
+
+        for (const [label, targetProjectId, force] of [
+          ["side-chat-force", sideChatProjectId, true],
+          ["side-chat-non-force", sideChatProjectId, false],
+          ["assistant-force", assistantProjectId, true],
+          ["assistant-non-force", assistantProjectId, false],
+        ] as const) {
+          const failure = yield* service
+            .delete({
+              commandId: CommandId.make(`command:pavra-delete:${label}`),
+              projectId: targetProjectId,
+              force,
+            })
+            .pipe(Effect.flip);
+          assert.instanceOf(failure, ProjectService.ProjectInvalidError, label);
+        }
+
+        assert.isTrue(Option.isSome(yield* service.getById(assistantProjectId)));
+        assert.isTrue(Option.isSome(yield* service.getById(sideChatProjectId)));
+        assert.isNull((yield* projections.getThreadProjection(assistantThreadId)).thread.deletedAt);
+        assert.isNull((yield* projections.getThreadProjection(sideChatThreadId)).thread.deletedAt);
+
+        const deletedEvents = yield* sql`
+          SELECT event_type
+          FROM orchestration_events
+          WHERE event_type IN ('thread.deleted', 'project.deleted')
+            AND stream_id IN (${assistantProjectId}, ${sideChatProjectId}, ${assistantThreadId}, ${sideChatThreadId})
+        `;
+        const cleanupEffects = yield* sql`
+          SELECT effect_id
+          FROM orchestration_v2_effect_outbox
+          WHERE thread_id IN (${assistantThreadId}, ${sideChatThreadId})
+        `;
+        assert.deepEqual(deletedEvents, []);
+        assert.deepEqual(cleanupEffects, []);
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);

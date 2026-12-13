@@ -3,6 +3,8 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
+  isPavraAgentThread,
+  isPavraAssistantProject,
   isRuntimeModeAbove,
   AgentSessionImportProjectChangedError,
   AgentSessionImportProjectNotFoundError,
@@ -24,10 +26,14 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+
+import * as ServerConfig from "../config.ts";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ImportedHistory from "../orchestration-v2/importedHistory.ts";
@@ -40,6 +46,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
+import { resolvePavraProtectedRoots, isPathInPavraProtectedRoots } from "../pavra/privatePaths.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 const isProjectionStoreThreadNotFoundError = Schema.is(
@@ -81,6 +88,30 @@ class AgentSessionThreadModifiedError extends Schema.TaggedError<AgentSessionThr
 ) {
   override get message(): string {
     return `Imported thread '${this.threadId}' already contains non-imported activity.`;
+  }
+}
+
+class AgentSessionReservedWorkspaceError extends Schema.TaggedError<AgentSessionReservedWorkspaceError>()(
+  "AgentSessionReservedWorkspaceError",
+  {
+    projectId: ProjectId,
+    threadId: ThreadId,
+  },
+) {
+  override get message(): string {
+    return `Imported thread '${this.threadId}' targets a reserved Pavra workspace for project '${this.projectId}'.`;
+  }
+}
+
+class AgentSessionImportReservedTargetError extends Schema.TaggedError<AgentSessionImportReservedTargetError>()(
+  "AgentSessionImportReservedTargetError",
+  {
+    threadId: ThreadId,
+    projectId: Schema.optional(ProjectId),
+  },
+) {
+  override get message(): string {
+    return `Cannot import native history for reserved Pavra target '${this.threadId}'.`;
   }
 }
 
@@ -153,10 +184,36 @@ const make = Effect.gen(function* () {
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
   const settingsService = yield* ServerSettings.ServerSettingsService;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
+
+  // Untraced: reads active Pavra project roots from SQLite without scanning normal projects on disk.
+  const loadPavraProtectedRoots = Effect.fnUntraced(function* () {
+    const shells = yield* projects
+      .listShells({ enrich: false })
+      .pipe(
+        Effect.mapError(
+          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+        ),
+      );
+    return yield* resolvePavraProtectedRoots({
+      fileSystem,
+      path,
+      stateDir: serverConfig.stateDir,
+      pavraWorkspaceRoots: shells
+        .filter((shell) => isPavraAssistantProject(shell.id))
+        .map((shell) => shell.workspaceRoot),
+    });
+  });
+
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
   ) {
+    if (isPavraAssistantProject(input.projectId)) {
+      return yield* new AgentSessionImportProjectNotFoundError({ projectId: input.projectId });
+    }
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
       Effect.flatMap(
@@ -167,6 +224,20 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
+    if (isPavraAssistantProject(project.id)) {
+      return yield* new AgentSessionImportProjectNotFoundError({ projectId: input.projectId });
+    }
+    const protectedRoots = yield* loadPavraProtectedRoots();
+    if (
+      yield* isPathInPavraProtectedRoots({
+        fileSystem,
+        path,
+        candidatePath: project.workspaceRoot,
+        protectedRoots,
+      })
+    ) {
+      return yield* new AgentSessionImportProjectNotFoundError({ projectId: input.projectId });
+    }
     if (
       input.expectedWorkspaceRoot !== undefined &&
       normalizeProjectPathForComparison(project.workspaceRoot) !==
@@ -243,6 +314,20 @@ const make = Effect.gen(function* () {
         const imported = yield* Effect.gen(function* () {
           const thread = outcome.thread;
           if (
+            outcome.worktree !== null &&
+            (yield* isPathInPavraProtectedRoots({
+              fileSystem,
+              path,
+              candidatePath: outcome.worktree.path,
+              protectedRoots,
+            }))
+          ) {
+            return yield* new AgentSessionReservedWorkspaceError({
+              projectId: input.projectId,
+              threadId,
+            });
+          }
+          if (
             thread.source === "claudeAgent" &&
             !CLAUDE_SESSION_ID_PATTERN.test(thread.providerSessionId)
           ) {
@@ -274,6 +359,15 @@ const make = Effect.gen(function* () {
           );
           const existing = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
           if (Option.isSome(existing)) {
+            if (
+              isPavraAgentThread(existing.value.thread.id) ||
+              isPavraAssistantProject(existing.value.thread.projectId)
+            ) {
+              return yield* new AgentSessionReservedWorkspaceError({
+                projectId: input.projectId,
+                threadId,
+              });
+            }
             if (existing.value.thread.projectId !== input.projectId) {
               return yield* new AgentSessionThreadProjectConflictError({
                 threadId,
@@ -514,24 +608,63 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly workspaceRoot: string;
   }) {
-    const pendingThread = Effect.map(
-      orchestrator.getThreadRecords(input.threadId, ["providerThreads", "runs"]),
-      (records) =>
-        isNativeHistoryPending({
-          historyOrigin: records.thread.historyOrigin,
-          hasRun: records.runs.length > 0,
-        })
-          ? records
-          : null,
-    );
+    if (isPavraAgentThread(input.threadId)) {
+      return yield* new AgentSessionImportReservedTargetError({ threadId: input.threadId });
+    }
+    const readThread = orchestrator.getThreadRecords(input.threadId, ["providerThreads", "runs"]);
+    const records = yield* readThread;
+    if (isPavraAssistantProject(records.thread.projectId)) {
+      return yield* new AgentSessionImportReservedTargetError({
+        threadId: input.threadId,
+        projectId: records.thread.projectId,
+      });
+    }
+    const protectedRoots = yield* loadPavraProtectedRoots();
+    if (
+      (yield* isPathInPavraProtectedRoots({
+        fileSystem,
+        path,
+        candidatePath: input.workspaceRoot,
+        protectedRoots,
+      })) ||
+      (records.thread.worktreePath !== null &&
+        (yield* isPathInPavraProtectedRoots({
+          fileSystem,
+          path,
+          candidatePath: records.thread.worktreePath,
+          protectedRoots,
+        })))
+    ) {
+      return yield* new AgentSessionImportReservedTargetError({
+        threadId: input.threadId,
+        projectId: records.thread.projectId,
+      });
+    }
+    if (
+      !isNativeHistoryPending({
+        historyOrigin: records.thread.historyOrigin,
+        hasRun: records.runs.length > 0,
+      })
+    ) {
+      return 0;
+    }
     // Thread commands write whole thread rows, so hold their lock from the
     // re-read through the write to keep both this marker and their changes.
     const commit = (messages: ReadonlyArray<ImportedHistory.ImportedHistoryMessage>) =>
       threadCommands.withLock(
         input.threadId,
         Effect.gen(function* () {
-          const current = yield* pendingThread;
-          if (current === null) return 0;
+          const current = yield* readThread;
+          if (
+            isPavraAgentThread(current.thread.id) ||
+            isPavraAssistantProject(current.thread.projectId) ||
+            !isNativeHistoryPending({
+              historyOrigin: current.thread.historyOrigin,
+              hasRun: current.runs.length > 0,
+            })
+          ) {
+            return 0;
+          }
           yield* eventSink.write({
             events: [
               ...messages.flatMap((message, index) =>
@@ -550,8 +683,6 @@ const make = Effect.gen(function* () {
           return messages.length;
         }),
       );
-    const records = yield* pendingThread;
-    if (records === null) return 0;
     const { thread, providerThreads } = records;
     const providerThread = providerThreads.find(
       (candidate) => candidate.appThreadId === input.threadId && candidate.nativeThreadRef !== null,

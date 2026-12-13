@@ -2,6 +2,7 @@ import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connect
 import { canCreateProjectInEnvironment } from "@t3tools/client-runtime/operations/projects";
 import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
+  isPavraSideChat,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   type EnvironmentId,
   type PavraAssistantRequest,
@@ -55,9 +56,11 @@ export interface ResolvePavraTargetsInput {
 }
 
 export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPavraTargets {
-  const activePersonalRoute = input.route?.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX)
-    ? input.route
-    : null;
+  const activePersonalRoute =
+    input.route?.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
+    !isPavraSideChat(input.route.threadId)
+      ? input.route
+      : null;
 
   const boundEntries = input.environments.filter(
     (entry) => entry.serverConfig?.pavraMachine !== undefined,

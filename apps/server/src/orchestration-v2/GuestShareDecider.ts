@@ -2,6 +2,8 @@ import {
   GUEST_PENDING_ATTACHMENT_BYTES_LIMIT,
   GUEST_PENDING_MESSAGE_LIMIT,
   GUEST_RESOLVED_MESSAGE_LIMIT,
+  isPavraAgentThread,
+  isPavraAssistantProject,
   type GuestMessageAttribution,
   type GuestMessageId,
   type OrchestrationMessageContext,
@@ -35,6 +37,9 @@ export const GUEST_FAILURE = {
 
 const isExpired = (share: ThreadGuestShare, now: DateTime.Utc) =>
   DateTime.toEpochMillis(now) >= Date.parse(share.expiresAt);
+
+const isPavraReservedThread = (thread: Pick<OrchestrationV2AppThread, "id" | "projectId">) =>
+  isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId);
 
 const pendingAttachments = (share: ThreadGuestShare | null) =>
   share?.messages.flatMap((message) =>
@@ -112,6 +117,9 @@ export function decideGuestShareCommand(input: {
 
   switch (command.type) {
     case "thread.guest-share.open": {
+      if (isPavraReservedThread(thread)) {
+        return Result.fail("Pavra assistant threads cannot be shared with guests.");
+      }
       if (thread.archivedAt !== null) return Result.fail("Archived threads cannot be shared.");
       if (share?.messages.some((message) => message.status === "pending")) {
         return Result.fail("Answer or dismiss waiting guest messages before replacing this link.");
@@ -129,6 +137,7 @@ export function decideGuestShareCommand(input: {
       return share === null ? Result.succeed(thread) : withShare(null);
     case "thread.guest-share.redeem": {
       if (
+        isPavraReservedThread(thread) ||
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
         share === null ||
@@ -142,6 +151,7 @@ export function decideGuestShareCommand(input: {
     }
     case "thread.guest-message.submit": {
       if (
+        isPavraReservedThread(thread) ||
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
         share === null ||
@@ -219,6 +229,9 @@ export function decideGuestMessageSend(input: {
   string
 > {
   const share = input.thread.guestShare ?? null;
+  if (isPavraReservedThread(input.thread)) {
+    return Result.fail("Pavra assistant threads cannot send guest messages.");
+  }
   if (share === null) return Result.fail("This thread has no guest link.");
   const message = share.messages.find((candidate) => candidate.id === input.guestMessageId);
   const name = share.guestName ?? "Guest";

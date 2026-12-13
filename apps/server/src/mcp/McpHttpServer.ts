@@ -1812,7 +1812,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
           );
         }
         if (isPavraAgentScope(invocation) && isPavraBlockedOrchestrationTool(name)) {
-          const denied = pavraOrchestrationDenied(name);
+          const denied = pavraOrchestrationDenied(name, invocation);
           const encoded = { _tag: denied._tag, code: denied.code, message: denied.message };
           return Effect.succeed(
             new McpSchema.CallToolResult({

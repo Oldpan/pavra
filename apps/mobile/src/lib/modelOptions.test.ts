@@ -1,4 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
+import {
+  assistantPickerConfig,
+  assistantProviders,
+  needsAssistantSetup,
+  resolveAssistantModel,
+} from "@t3tools/shared/pavra/assistantModel";
 
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -18,6 +24,7 @@ import {
   resolveDefaultableModelSelection,
   resolveNewTaskModelSelection,
   resolveSelectableModelSelection,
+  resolveThreadModelSelection,
   type ModelOption,
 } from "./modelOptions";
 
@@ -294,6 +301,7 @@ describe("mobile model options", () => {
             displayName: "Codex Work",
             enabled: true,
             installed: true,
+            status: "ready",
             auth: { status: "authenticated" },
             models: [{ slug: "model-a", name: "Model A", isCustom: false, capabilities: null }],
           },
@@ -301,6 +309,74 @@ describe("mobile model options", () => {
         settings,
       } as unknown as ServerConfig;
     }
+
+    it("keeps the assistant on its chosen account across drafts and provider changes", () => {
+      const saved = { instanceId, model: "model-a" };
+      const draft = { instanceId: ProviderInstanceId.make("codex"), model: saved.model };
+      const config = {
+        ...configWith({
+          ...DEFAULT_SERVER_SETTINGS,
+          defaultModelSelection: draft,
+          providerInstances: {
+            [instanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+          },
+        }),
+        pavraAssistantModelSettings: { projectId },
+      };
+      const thread = {
+        id: "pavra-assistant-test",
+        projectId,
+        modelSelection: draft,
+        itemCount: 0,
+        latestRun: null,
+        runtime: null,
+      };
+      expect(needsAssistantSetup(thread.id, null, projectId)).toBe(false);
+      expect(needsAssistantSetup(thread.id, config, projectId)).toBe(true);
+      const configured = {
+        ...config,
+        settings: { ...config.settings, pavraAssistantModel: saved },
+      };
+      expect(needsAssistantSetup(thread.id, configured, projectId)).toBe(false);
+      expect(resolveThreadModelSelection(configured, thread, draft)).toEqual(saved);
+      const hidden = {
+        ...configured,
+        settings: {
+          ...configured.settings,
+          providerModelPreferences: {
+            [instanceId]: { hiddenModels: [saved.model], modelOrder: [] },
+          },
+        },
+      };
+      const picker = assistantPickerConfig(hidden);
+      expect(buildModelOptions(picker, saved, undefined, projectId)[0]?.selection.model).toBe(
+        saved.model,
+      );
+      expect(buildModelOptions(hidden, null, undefined, projectId)).toEqual([]);
+      const signedOut = {
+        ...configured,
+        providers: configured.providers.map((provider) => ({
+          ...provider,
+          auth: { status: "unauthenticated" as const },
+        })),
+      };
+      expect(assistantProviders(signedOut)).toEqual([]);
+      expect(needsAssistantSetup(thread.id, signedOut, projectId)).toBe(true);
+      const otherAccount = {
+        ...configured,
+        providers: configured.providers.map((provider) => ({
+          ...provider,
+          instanceId: draft.instanceId,
+        })),
+      };
+      expect(needsAssistantSetup(thread.id, otherAccount, projectId)).toBe(true);
+      for (const id of ["pavra-supervisor-test", "ordinary"]) {
+        expect(needsAssistantSetup(id, signedOut, projectId)).toBe(false);
+        expect(
+          resolveThreadModelSelection(configured, { ...thread, id, modelSelection: saved }, draft),
+        ).toEqual(draft);
+      }
+    });
 
     it("refuses to send a non-Antigravity model the project turned off", () => {
       const settings: ServerSettings = {
@@ -316,6 +392,12 @@ describe("mobile model options", () => {
 
       expect(isModelSelectionUnavailable(configWith(settings), selection, projectId)).toBe(true);
       expect(isModelSelectionUnavailable(configWith(settings), selection, null)).toBe(false);
+      const assistantConfig = {
+        ...configWith(settings),
+        pavraAssistantModelSettings: { projectId },
+      };
+      expect(assistantProviders(assistantConfig)).toEqual([]);
+      expect(resolveAssistantModel(assistantConfig, selection)).toBeNull();
     });
 
     it("hides an instance the project disables even though the machine enables it", () => {

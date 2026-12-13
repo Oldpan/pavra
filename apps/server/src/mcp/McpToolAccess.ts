@@ -36,9 +36,9 @@ import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes
 import {
   isPavraAgentScope,
   isPavraBlockedOrchestrationTool,
-  pavraCrossMachineDenied,
+  canAccessPavraThread,
   pavraOrchestrationDenied,
-  pavraOtherThreadWriteDenied,
+  pavraThreadAccessDenied,
 } from "./pavraPolicy.ts";
 import {
   assertBroadestAccess,
@@ -246,10 +246,10 @@ export const writesThreads = <P, A, E, R>(
       Effect.gen(function* () {
         const caller = yield* writingCaller;
         const callerThreadId = caller.scope.thread?.threadId;
-        const pavraCaller = isPavraAgentScope(caller.scope);
         for (const threadId of threads(params)) {
           if (threadId === undefined || threadId === callerThreadId) continue;
-          if (pavraCaller) return yield* pavraOtherThreadWriteDenied();
+          if (!canAccessPavraThread(caller.scope, threadId))
+            return yield* pavraThreadAccessDenied();
           const target = yield* caller.threads
             .getThreadShell(threadId)
             .pipe(Effect.mapError(unavailable));
@@ -500,7 +500,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);
-        if (isPavraAgentScope(scope)) return yield* pavraCrossMachineDenied(name);
+        if (isPavraAgentScope(scope)) return yield* pavraOrchestrationDenied(name, scope);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
@@ -522,7 +522,9 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         ? Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
             Effect.flatMap((scope) =>
               Option.isSome(scope) && isPavraAgentScope(scope.value)
-                ? Effect.fail(pavraOrchestrationDenied(name) as Tool.Failure<Tools[keyof Tools]>)
+                ? Effect.fail(
+                    pavraOrchestrationDenied(name, scope.value) as Tool.Failure<Tools[keyof Tools]>,
+                  )
                 : run(params),
             ),
           )

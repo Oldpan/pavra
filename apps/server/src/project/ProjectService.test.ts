@@ -157,6 +157,12 @@ it.effect("resolves only the requested active project page in creation order", (
         deleted_at: index === 1 ? "2026-10-02T00:00:00.000Z" : null,
         auto_pull: 0,
       }));
+      rows.push({
+        ...rows[0],
+        project_id: "pavra-home-side-hidden",
+        workspace_root: "/pavra/hidden",
+        created_at: "2026-09-30T00:00:00.000Z",
+      });
       yield* sql`INSERT INTO projection_projects ${sql.insert(rows)}`;
       const first = yield* service.listPage({ cursor: 0, limit: 2 });
       assert.deepEqual(
@@ -190,6 +196,7 @@ it.effect("resolves only the requested active project page in creation order", (
         ["page:5"],
       );
       assert.isNull(last.nextCursor);
+      assert.isFalse((yield* Ref.get(inspected)).has("/pavra/hidden"));
       assert.isFalse((yield* Ref.get(inspected)).has("/work/page-1"));
       assert.deepEqual(yield* service.listPage({ cursor: 99, limit: 2 }), {
         projects: [],
@@ -1076,4 +1083,374 @@ it.effect(
       });
       assert.equal(yield* service.topologyRevision, 3);
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect(
+  "protects reserved Pavra projects and homes while allowing Pavra bootstrap and unarchive",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ProjectService.make;
+      const config = yield* ServerConfig.ServerConfig;
+      const sql = yield* SqlClient.SqlClient;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const bindingId = "11111111-1111-4111-8111-111111111111";
+      const chatId = "22222222-2222-4222-8222-222222222222";
+      const assistantProjectId = ProjectId.make("pavra-home-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+      const supervisorProjectId = ProjectId.make("pavra-home-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+      const sideChatProjectId = ProjectId.make(`pavra-home-side-${bindingId}-${chatId}`);
+      const pavraRoot = path.join(config.stateDir, "pavra");
+      const assistantRoot = path.join(pavraRoot, "assistants", bindingId);
+      const supervisorRoot = path.join(pavraRoot, "supervisors", bindingId);
+      const sideChatRoot = path.join(pavraRoot, "side-chats", bindingId, chatId);
+      const notesDir = path.join(assistantRoot, "notes");
+      const workRoot = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-pavra-boundary-" }),
+      );
+      const normalRoot = path.join(workRoot, "normal-app");
+      const siblingPavraName = path.join(config.stateDir, "pavra-other");
+      const symlinkToAssistant = path.join(workRoot, "link-assistant");
+      const symlinkToSideChat = path.join(workRoot, "link-side-chat");
+      const symlinkEscape = path.join(pavraRoot, "assistants", "escape-link");
+      yield* fileSystem.makeDirectory(notesDir, { recursive: true });
+      yield* fileSystem.makeDirectory(supervisorRoot, { recursive: true });
+      yield* fileSystem.makeDirectory(sideChatRoot, { recursive: true });
+      yield* fileSystem.makeDirectory(normalRoot, { recursive: true });
+      yield* fileSystem.makeDirectory(siblingPavraName, { recursive: true });
+      yield* fileSystem.symlink(assistantRoot, symlinkToAssistant);
+      yield* fileSystem.symlink(sideChatRoot, symlinkToSideChat);
+      yield* fileSystem.symlink(normalRoot, symlinkEscape);
+
+      // 1) Generic create cannot claim reserved IDs or Pavra private directories (even with createIfMissing).
+      const missingInsidePavra = path.join(pavraRoot, "side-chats", bindingId, "never-created");
+      const missingViaSymlink = path.join(symlinkToSideChat, "never-created-via-link");
+      for (const [label, input] of [
+        [
+          "reserved-id",
+          {
+            projectId: assistantProjectId,
+            title: "Forged",
+            workspaceRoot: assistantRoot,
+          },
+        ],
+        [
+          "reserved-side-id",
+          {
+            projectId: sideChatProjectId,
+            title: "Forged side",
+            workspaceRoot: sideChatRoot,
+          },
+        ],
+        [
+          "pavra-root",
+          {
+            projectId: ProjectId.make("normal:pavra-root"),
+            title: "Pavra root",
+            workspaceRoot: pavraRoot,
+          },
+        ],
+        [
+          "assistant-home",
+          {
+            projectId: ProjectId.make("normal:assistant-home"),
+            title: "Assistant home",
+            workspaceRoot: assistantRoot,
+          },
+        ],
+        [
+          "assistant-subdir",
+          {
+            projectId: ProjectId.make("normal:assistant-subdir"),
+            title: "Assistant notes",
+            workspaceRoot: notesDir,
+          },
+        ],
+        [
+          "side-chat-home",
+          {
+            projectId: ProjectId.make("normal:side-chat-home"),
+            title: "Side chat home",
+            workspaceRoot: sideChatRoot,
+          },
+        ],
+        [
+          "symlink-to-assistant",
+          {
+            projectId: ProjectId.make("normal:symlink-assistant"),
+            title: "Symlink assistant",
+            workspaceRoot: symlinkToAssistant,
+          },
+        ],
+        [
+          "missing-inside-pavra",
+          {
+            projectId: ProjectId.make("normal:missing-pavra"),
+            title: "Missing inside Pavra",
+            workspaceRoot: missingInsidePavra,
+            createWorkspaceRootIfMissing: true,
+          },
+        ],
+        [
+          "missing-via-symlink",
+          {
+            projectId: ProjectId.make("normal:missing-symlink"),
+            title: "Missing via symlink",
+            workspaceRoot: missingViaSymlink,
+            createWorkspaceRootIfMissing: true,
+          },
+        ],
+        [
+          "tracked-folder-inside-pavra",
+          {
+            projectId: ProjectId.make("normal:tracked-pavra"),
+            title: "Tracked Pavra",
+            workspaceRoot: normalRoot,
+            trackedFolders: [{ path: symlinkToSideChat, name: "Side" }],
+          },
+        ],
+      ] as const) {
+        const failure = yield* service
+          .create({ commandId: CommandId.make(`cmd:create:${label}`), ...input })
+          .pipe(Effect.flip);
+        assert.equal(failure._tag, "ProjectInvalidError", label);
+      }
+      assert.isFalse(yield* fileSystem.exists(missingInsidePavra));
+      assert.isFalse(yield* fileSystem.exists(path.join(sideChatRoot, "never-created-via-link")));
+
+      // 2) Pavra bootstrap succeeds for personal, supervisor, and side-chat homes, and is idempotent.
+      const bootstrappedAssistant = yield* service.bootstrap({
+        commandId: CommandId.make(`pavra-open-${assistantProjectId}`),
+        projectId: assistantProjectId,
+        title: "Pavra",
+        workspaceRoot: assistantRoot,
+      });
+      assert.isTrue(bootstrappedAssistant.created);
+      assert.equal(bootstrappedAssistant.project.id, assistantProjectId);
+      const reopenedAssistant = yield* service.bootstrap({
+        commandId: CommandId.make(`pavra-open-again-${assistantProjectId}`),
+        projectId: assistantProjectId,
+        title: "Pavra",
+        workspaceRoot: assistantRoot,
+      });
+      assert.isFalse(reopenedAssistant.created);
+      assert.equal(reopenedAssistant.project.id, assistantProjectId);
+
+      const bootstrappedSupervisor = yield* service.bootstrap({
+        commandId: CommandId.make(`pavra-open-${supervisorProjectId}`),
+        projectId: supervisorProjectId,
+        title: "Spark",
+        workspaceRoot: supervisorRoot,
+      });
+      assert.isTrue(bootstrappedSupervisor.created);
+
+      const bootstrappedSideChat = yield* service.bootstrap({
+        commandId: CommandId.make(`pavra-open-${sideChatProjectId}`),
+        projectId: sideChatProjectId,
+        title: "Pavra",
+        workspaceRoot: sideChatRoot,
+      });
+      assert.isTrue(bootstrappedSideChat.created);
+
+      // 3) Bootstrap rejects reserved IDs on non-Pavra/invalid paths and normal IDs on Pavra paths.
+      for (const [label, input] of [
+        [
+          "reserved-outside-pavra",
+          {
+            projectId: ProjectId.make("pavra-home-cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+            workspaceRoot: normalRoot,
+          },
+        ],
+        [
+          "reserved-escape-symlink",
+          {
+            projectId: ProjectId.make("pavra-home-dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+            workspaceRoot: symlinkEscape,
+          },
+        ],
+        [
+          "reserved-nested-subdir",
+          {
+            projectId: ProjectId.make("pavra-home-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+            workspaceRoot: notesDir,
+          },
+        ],
+        [
+          "reserved-side-wrong-container",
+          {
+            projectId: ProjectId.make(
+              `pavra-home-side-${bindingId}-33333333-3333-4333-8333-333333333333`,
+            ),
+            workspaceRoot: path.join(pavraRoot, "assistants", "other"),
+          },
+        ],
+        [
+          "normal-bootstrap-existing-assistant",
+          {
+            projectId: ProjectId.make("normal:bootstrap-assistant"),
+            workspaceRoot: assistantRoot,
+          },
+        ],
+        [
+          "normal-bootstrap-existing-side-chat",
+          {
+            projectId: ProjectId.make("normal:bootstrap-side-chat"),
+            workspaceRoot: sideChatRoot,
+          },
+        ],
+      ] as const) {
+        const failure = yield* service
+          .bootstrap({
+            commandId: CommandId.make(`cmd:bootstrap:${label}`),
+            title: label,
+            ...input,
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure._tag, "ProjectInvalidError", label);
+      }
+
+      // 4) Normal projects work as usual (including sibling names and parent folders containing stateDir),
+      //    but cannot be updated to move into or track a Pavra folder.
+      const normalProjectId = ProjectId.make("normal:app");
+      const normalCreated = yield* service.create({
+        commandId: CommandId.make("cmd:normal:create"),
+        projectId: normalProjectId,
+        title: "Normal app",
+        workspaceRoot: normalRoot,
+      });
+      assert.equal(normalCreated.workspaceRoot, normalRoot);
+
+      const siblingProject = yield* service.create({
+        commandId: CommandId.make("cmd:sibling:create"),
+        projectId: ProjectId.make("normal:sibling"),
+        title: "Sibling",
+        workspaceRoot: siblingPavraName,
+      });
+      assert.equal(siblingProject.workspaceRoot, siblingPavraName);
+
+      // A legacy/custom Pavra project outside stateDir is also protected from normal projects.
+      const customPavraDir = path.join(workRoot, "custom-pavra-home");
+      yield* fileSystem.makeDirectory(customPavraDir, { recursive: true });
+      yield* sql`
+        INSERT INTO projection_projects (
+          project_id, title, workspace_root, default_model_selection_json,
+          scripts_json, created_at, updated_at, deleted_at
+        ) VALUES (
+          'pavra-home-legacy', 'Legacy Pavra', ${customPavraDir}, NULL,
+          '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', NULL
+        )
+      `;
+
+      for (const [label, patch] of [
+        ["move-to-assistant", { workspaceRoot: assistantRoot }],
+        ["move-to-side-chat", { workspaceRoot: sideChatRoot }],
+        ["move-via-symlink", { workspaceRoot: symlinkToAssistant }],
+        ["move-to-custom-pavra", { workspaceRoot: customPavraDir }],
+        ["track-assistant", { trackFolders: [{ path: assistantRoot, name: "Assistant" }] }],
+        ["set-tracked-side-chat", { trackedFolders: [{ path: sideChatRoot, name: "Side" }] }],
+      ] as const) {
+        const failure = yield* service
+          .update({
+            commandId: CommandId.make(`cmd:normal-update:${label}`),
+            projectId: normalProjectId,
+            ...patch,
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure._tag, "ProjectInvalidError", label);
+      }
+
+      // 5) Generic update/archive/unarchive/delete on existing Pavra system projects are refused.
+      for (const [label, patch] of [
+        ["rename", { projectId: assistantProjectId, title: "Hijacked" }],
+        ["move", { projectId: assistantProjectId, workspaceRoot: normalRoot }],
+        ["archive", { projectId: assistantProjectId, archived: true }],
+        ["unarchive-without-flag", { projectId: assistantProjectId, archived: false }],
+        ["pin", { projectId: sideChatProjectId, pinned: true }],
+        ["archive-side-chat", { projectId: sideChatProjectId, archived: true }],
+        [
+          "flag-with-extra-field",
+          {
+            projectId: assistantProjectId,
+            archived: false,
+            title: "Renamed while unarchiving",
+            allowReservedPavraUnarchive: true,
+          },
+        ],
+        [
+          "flag-with-archive-true",
+          {
+            projectId: assistantProjectId,
+            archived: true,
+            allowReservedPavraUnarchive: true,
+          },
+        ],
+      ] as const) {
+        const failure = yield* service
+          .update({
+            commandId: CommandId.make(`cmd:pavra-update:${label}`),
+            ...patch,
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure._tag, "ProjectInvalidError", label);
+      }
+
+      const deleteFailure = yield* service
+        .delete({
+          commandId: CommandId.make("cmd:pavra-delete:assistant"),
+          projectId: assistantProjectId,
+          force: true,
+        })
+        .pipe(Effect.flip);
+      assert.equal(deleteFailure._tag, "ProjectInvalidError");
+
+      // 6) Server-only allowReservedPavraUnarchive restores an archived Pavra role project.
+      yield* sql`
+        UPDATE projection_projects
+        SET archived_at = '2026-12-01T00:00:00.000Z'
+        WHERE project_id = ${assistantProjectId}
+      `;
+      assert.isNotNull(Option.getOrThrow(yield* service.getById(assistantProjectId)).archivedAt);
+      const restored = yield* service.update({
+        commandId: CommandId.make("cmd:pavra-restore:assistant"),
+        projectId: assistantProjectId,
+        archived: false,
+        allowReservedPavraUnarchive: true,
+      });
+      assert.isNull(restored.archivedAt);
+      assert.equal(restored.title, "Pavra");
+      assert.equal(restored.workspaceRoot, assistantRoot);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("listShells({ enrich: false }) skips repository and favicon disk inspection", () =>
+  Effect.gen(function* () {
+    const inspected = yield* Ref.make(0);
+    const trackingMetadata = Layer.merge(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: () => Ref.update(inspected, (count) => count + 1).pipe(Effect.as(null)),
+      }),
+      Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
+        invalidate: () => Effect.void,
+        resolvePath: () => Ref.update(inspected, (count) => count + 1).pipe(Effect.as(null)),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ProjectService.ProjectService;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO projection_projects (
+          project_id, title, workspace_root, default_model_selection_json,
+          scripts_json, created_at, updated_at, deleted_at
+        ) VALUES (
+          'project:unenriched-shell', 'Unenriched', '/work/unenriched-shell', NULL,
+          '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', NULL
+        )
+      `;
+      const shells = yield* service.listShells({ enrich: false });
+      assert.deepEqual(
+        shells.map((shell) => shell.id),
+        ["project:unenriched-shell"],
+      );
+      assert.equal(yield* Ref.get(inspected), 0);
+    }).pipe(Effect.scoped, Effect.provide(layerTestFor(trackingMetadata)));
+  }),
 );

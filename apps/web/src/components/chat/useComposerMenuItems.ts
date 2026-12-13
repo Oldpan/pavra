@@ -20,6 +20,7 @@ import type {
   ThreadId,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
+import { isPavraPersonalThread } from "@t3tools/contracts";
 import {
   composerPullRequestsFromLinks,
   filterComposerPullRequestMatches,
@@ -112,6 +113,7 @@ export function useComposerMenuItems({
   };
 }) {
   const gt = useGT();
+  const personal = activeThreadId !== null && isPavraPersonalThread(activeThreadId);
   const messages = useMessages();
   // Thread mentions rank by recency as of when the composer mounted.
   const [now] = useState(() => Date.now());
@@ -240,11 +242,13 @@ export function useComposerMenuItems({
               messages,
             )
           : []),
-        ...matchComposerModelItems({
-          instanceEntries: modelMentions.instanceEntries,
-          modelOptionsByInstance: modelMentions.modelOptionsByInstance,
-          query: composerTrigger.query,
-        }),
+        ...(personal
+          ? []
+          : matchComposerModelItems({
+              instanceEntries: modelMentions.instanceEntries,
+              modelOptionsByInstance: modelMentions.modelOptionsByInstance,
+              query: composerTrigger.query,
+            })),
         ...matchComposerProjectItems({
           projects,
           environmentId,
@@ -269,13 +273,17 @@ export function useComposerMenuItems({
     }
     if (composerTrigger.kind === "slash-command") {
       const builtInSlashCommandItems = [
-        {
-          id: "slash:model",
-          type: "slash-command",
-          command: "model",
-          label: "/model",
-          description: gt`Switch response model for this thread`,
-        },
+        ...(personal
+          ? []
+          : ([
+              {
+                id: "slash:model",
+                type: "slash-command",
+                command: "model",
+                label: "/model",
+                description: gt`Switch response model for this thread`,
+              },
+            ] as const)),
         ...(sideChatAvailable
           ? ([
               {
@@ -338,6 +346,7 @@ export function useComposerMenuItems({
       // T3's `/clear` replaces the provider's, which would clear a session T3 still treats as live.
       const visibleProviderSlashCommandItems = providerSlashCommandItems.filter(
         (item) =>
+          (!personal || item.command.name.toLowerCase() !== "model") &&
           (item.command.name !== "compact" || compactSlashCommandAvailable) &&
           (item.command.name !== "clear" || !freshSessionAvailable),
       );

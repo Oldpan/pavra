@@ -1713,3 +1713,116 @@ it.live("an agent's accepted move that then fails does not read as accepted", ()
     }),
   ).pipe(Effect.provide(layerTestHost)),
 );
+
+it.live(
+  "refuses handoff options, propose, start, and adopt for Pavra role threads and private projects",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-thread-handoff-pavra-",
+        });
+        const normalFolder = path.join(root, "normal");
+        const pavraFolder = path.join(root, "pavra");
+        yield* fileSystem.makeDirectory(normalFolder);
+        yield* fileSystem.makeDirectory(pavraFolder);
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const pavraProjectId = ProjectId.make("pavra-home-handoff");
+        const normalProjectId = ProjectId.make("project:laptop");
+        const a = yield* makeLaptop(normalFolder, turns, undefined, undefined, undefined, [
+          projectAt(normalProjectId, normalFolder),
+          projectAt(pavraProjectId, pavraFolder),
+        ]);
+
+        const pavraThreadId = ThreadId.make("pavra-assistant-handoff");
+        const normalThreadId = ThreadId.make("thread:normal-handoff");
+        yield* a.orchestrator
+          .dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-pavra-handoff"),
+            threadId: pavraThreadId,
+            projectId: pavraProjectId,
+            title: "Pavra",
+            modelSelection,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "server",
+          })
+          .pipe(Effect.provideService(Orchestrator.AllowPavraThreadCreate, true));
+        yield* a.orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-normal-handoff"),
+          threadId: normalThreadId,
+          projectId: normalProjectId,
+          title: "Normal",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        expect((yield* a.handoff.options(pavraThreadId).pipe(Effect.flip)).reason).toBe("refused");
+        expect(
+          (yield* a.handoff
+            .propose(
+              {
+                environmentId: laptop.environmentId,
+                requestNamespace: "test",
+                thread: {
+                  threadId: pavraThreadId,
+                  providerSessionId: "session",
+                  providerInstanceId: modelSelection.instanceId,
+                },
+                client: undefined,
+                capabilities: new Set(["orchestration"]),
+                issuedAt: 0,
+              },
+              { environmentId: box.environmentId },
+            )
+            .pipe(Effect.flip)).reason,
+        ).toBe("refused");
+        expect(
+          (yield* a.handoff
+            .propose(
+              {
+                environmentId: laptop.environmentId,
+                requestNamespace: "test",
+                thread: {
+                  threadId: normalThreadId,
+                  providerSessionId: "session",
+                  providerInstanceId: modelSelection.instanceId,
+                },
+                client: undefined,
+                capabilities: new Set(["orchestration"]),
+                issuedAt: 0,
+              },
+              { environmentId: box.environmentId, projectId: pavraProjectId },
+            )
+            .pipe(Effect.flip)).reason,
+        ).toBe("refused");
+        expect(
+          (yield* a.handoff
+            .start({ threadId: pavraThreadId, environmentId: box.environmentId })
+            .pipe(Effect.flip)).reason,
+        ).toBe("refused");
+        expect(
+          (yield* a.handoff
+            .start({
+              threadId: normalThreadId,
+              environmentId: box.environmentId,
+              projectId: pavraProjectId,
+            })
+            .pipe(Effect.flip)).reason,
+        ).toBe("refused");
+        expect((yield* a.handoff.adopt(pavraThreadId).pipe(Effect.flip)).reason).toBe("refused");
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);

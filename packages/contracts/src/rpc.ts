@@ -50,7 +50,14 @@ import {
 } from "./providerSetup.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
-import { PavraAssistantRequest, PavraAssistantSnapshot } from "./pavraAssistant.ts";
+import {
+  PavraAssistantRequest,
+  PavraAssistantSnapshot,
+  PavraTaskDetails,
+  PavraTaskId,
+  PavraTaskSummary,
+} from "./pavraAssistant.ts";
+import { PavraWorkspaceFrame, PavraWorkspaceUpdate } from "./pavraWorkspace.ts";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import {
@@ -529,6 +536,11 @@ export const WS_METHODS = {
   projectsWriteFile: "projects.writeFile",
   projectsMutate: "projects.mutate",
   pavraAssistant: "pavra.assistant",
+  pavraSubscribeWorkspace: "pavra.subscribeWorkspace",
+  pavraUpdateWorkspace: "pavra.updateWorkspace",
+  pavraSubscribeTasks: "pavra.subscribeTasks",
+  pavraTaskDetails: "pavra.taskDetails",
+  pavraCancelTask: "pavra.cancelTask",
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
   projectsCreateFromThread: "projects.createFromThread",
@@ -1823,6 +1835,36 @@ const WsPavraAssistantRpc = Rpc.make(WS_METHODS.pavraAssistant, {
   error: Schema.Union([OrchestrationDispatchCommandError, EnvironmentAuthorizationError]),
 });
 
+const PavraTaskTarget = Schema.Struct({ threadId: ThreadId, taskId: PavraTaskId });
+const PavraError = Schema.Union([OrchestrationDispatchCommandError, EnvironmentAuthorizationError]);
+const WsPavraSubscribeWorkspaceRpc = Rpc.make(WS_METHODS.pavraSubscribeWorkspace, {
+  payload: Schema.Struct({ threadId: ThreadId, incremental: Schema.optionalKey(Schema.Boolean) }),
+  success: PavraWorkspaceFrame,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraUpdateWorkspaceRpc = Rpc.make(WS_METHODS.pavraUpdateWorkspace, {
+  payload: PavraWorkspaceUpdate,
+  success: Schema.Void,
+  error: PavraError,
+});
+const WsPavraSubscribeTasksRpc = Rpc.make(WS_METHODS.pavraSubscribeTasks, {
+  payload: Schema.Struct({ threadId: ThreadId }),
+  success: Schema.Array(PavraTaskSummary),
+  error: PavraError,
+  stream: true,
+});
+const WsPavraTaskDetailsRpc = Rpc.make(WS_METHODS.pavraTaskDetails, {
+  payload: PavraTaskTarget,
+  success: PavraTaskDetails,
+  error: PavraError,
+});
+const WsPavraCancelTaskRpc = Rpc.make(WS_METHODS.pavraCancelTask, {
+  payload: PavraTaskTarget,
+  success: Schema.Void,
+  error: PavraError,
+});
+
 const WsProjectsEnsureScratchRpc = Rpc.make(WS_METHODS.projectsEnsureScratch, {
   payload: Schema.Struct({}),
   success: ProjectEnsureScratchResult,
@@ -2880,6 +2922,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsSearchContentsRpc,
   WsProjectsSearchEntriesRpc,
   WsPavraAssistantRpc,
+  WsPavraSubscribeWorkspaceRpc,
+  WsPavraUpdateWorkspaceRpc,
+  WsPavraSubscribeTasksRpc,
+  WsPavraTaskDetailsRpc,
+  WsPavraCancelTaskRpc,
   WsProjectsEnsureScratchRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,

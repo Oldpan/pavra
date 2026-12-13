@@ -15,6 +15,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   isManagedDriverAllowed,
+  isPavraPersonalThread,
   isProviderDriverKind,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
@@ -337,8 +338,14 @@ export function resolveThreadModelSelection(
   config: T3ServerConfig | null | undefined,
   thread: Parameters<typeof resolveUnstartedThreadModelSelection>[0] & {
     readonly projectId: ProjectId;
+    readonly id?: string;
   },
+  draft?: ModelSelection | null,
 ): ModelSelection {
+  if (thread.id && isPavraPersonalThread(thread.id)) {
+    return config?.settings.pavraAssistantModel ?? thread.modelSelection;
+  }
+  if (draft) return draft;
   return resolveUnstartedThreadModelSelection(thread, config?.providers ?? [], () =>
     resolveNewTaskModelSelection({
       draftSelection: null,

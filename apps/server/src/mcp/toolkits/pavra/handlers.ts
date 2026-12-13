@@ -1,4 +1,4 @@
-import { isPavraAgentThread, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { isPavraAgentThread, isPavraSideChat, OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
@@ -26,7 +26,7 @@ const handlers = {
       if (scope.thread.subagent === true) {
         return yield* pavraTaskAccessDenied("Subagent threads cannot invoke pavra_task.");
       }
-      if (!isPavraAgentThread(scope.thread.threadId)) {
+      if (!isPavraAgentThread(scope.thread.threadId) || isPavraSideChat(scope.thread.threadId)) {
         return yield* pavraTaskAccessDenied(
           "pavra_task is only available to Pavra personal assistant and supervisor threads.",
         );

@@ -22,6 +22,8 @@ import {
 import {
   type AssistantCitation,
   AuthOrchestrationOperateScope,
+  isPavraAgentThread,
+  isPavraPersonalThread,
   type ChatAttachment,
   type ComposerContextRecord,
   type OrchestrationMessageContext,
@@ -51,6 +53,9 @@ import {
   replaceTextRange,
 } from "@t3tools/shared/composerTrigger";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
+import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
+import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
+import { openTabDetail } from "../../navigation/rootNavigation.ts";
 import { trimMessageText } from "@t3tools/shared/model";
 import { msg } from "gt-i18n";
 import * as Cause from "effect/Cause";
@@ -516,8 +521,14 @@ function ModelChip(props: { readonly threadRef: ScopedThreadRef; readonly compac
 // Each mounted thread composer, so the queue sheet's Edit and quote actions can update its draft.
 const draftLoaders = new Map<string, (text: string) => void>();
 const citationInserters = new Map<string, (citation: AssistantCitation) => void>();
+const starterPrefillers = new Map<string, (prompt: string) => void>();
 
 const draftKeyOf = (ref: ScopedThreadRef) => `${ref.environmentId}:${ref.threadId}`;
+
+/** Prefills a starter prompt only when the mounted composer draft is empty, then focuses it. */
+export function prefillComposerStarter(ref: ScopedThreadRef, prompt: string): void {
+  starterPrefillers.get(draftKeyOf(ref))?.(prompt);
+}
 
 /** Puts `text` in the thread's composer, if it is on screen. */
 export function loadComposerDraft(ref: ScopedThreadRef, text: string): void {
@@ -633,6 +644,16 @@ export function Composer(props: {
   const savingEdit = useQueuedRunEditSaving(props.threadRef);
   const local = useComposerLocalCommands(props.threadRef, props.run !== undefined);
   const picks = useThreadPicks(props.threadRef);
+  const personal = isPavraPersonalThread(props.threadRef.threadId);
+  const supervisor =
+    !personal &&
+    (picks.config?.pavraMachine?.supervisorThreadId === props.threadRef.threadId ||
+      isPavraAgentThread(props.threadRef.threadId));
+  const setupRequired = needsAssistantSetup(
+    props.threadRef.threadId,
+    picks.config,
+    picks.projectId,
+  );
   const { cwd } = useComposerWorkspace(props.threadRef, props.run !== undefined);
   // What the draft's `$skill` and `model:` mentions chip as.
   const skillLabels = new Map(
@@ -815,7 +836,7 @@ export function Composer(props: {
     text: draft,
     holdsOnlyText: attachments.length === 0,
     sideChat: props.run !== undefined && props.onSend === undefined && !redirectsApproval,
-    usageLimits: local.offersUsageLimits,
+    usageLimits: !personal && local.offersUsageLimits,
     codexFeedback: local.codexFeedback && !redirectsApproval,
     freshSession: local.offersFreshSession && !redirectsApproval,
   });
@@ -869,7 +890,12 @@ export function Composer(props: {
       );
       return;
     }
-    if (local.offersUsageLimits && sending.length === 0 && isUsageLimitsCommand(text)) {
+    if (
+      !personal &&
+      local.offersUsageLimits &&
+      sending.length === 0 &&
+      isUsageLimitsCommand(text)
+    ) {
       clearDraft();
       setUsageOpenedAt(Date.now());
       return;
@@ -1074,11 +1100,18 @@ export function Composer(props: {
     setResuming(false);
   };
 
+  const assistantCopy = personal || supervisor ? pavraAssistantUiCopy(m) : null;
+  const defaultPlaceholder =
+    personal && assistantCopy
+      ? assistantCopy.placeholder
+      : supervisor && assistantCopy
+        ? assistantCopy.supervisorPlaceholder
+        : m(msg("Ask anything"));
   const placeholder = redirectsApproval
     ? props.run?.approvals[0]?.supportsFeedback
       ? m(msg("Send feedback to decline this request"))
       : m(msg("Send a message to decline and redirect the agent"))
-    : (props.placeholder ?? m(msg("Ask anything")));
+    : (props.placeholder ?? defaultPlaceholder);
   const message = error ?? attachmentBlock;
   const compatibility = local.provider?.compatibilityAdvisory;
   const advisory =
@@ -1164,6 +1197,22 @@ export function Composer(props: {
   const latestInsertCitation = useRef(insertCitation);
   useLayoutEffect(() => {
     latestInsertCitation.current = insertCitation;
+  });
+  const prefillStarter = (prompt: string) => {
+    if (setupRequired || !editable || dictating || queuedEdit !== null) return;
+    const hasExistingDraft =
+      draftRef.current.length > 0 ||
+      attachments.length > 0 ||
+      keptAttachments.length > 0 ||
+      readComposerDraft(composerKey).records.length > 0;
+    if (!hasExistingDraft) {
+      replaceDraft(prompt);
+    }
+    editor.current?.focus();
+  };
+  const latestPrefillStarter = useRef(prefillStarter);
+  useLayoutEffect(() => {
+    latestPrefillStarter.current = prefillStarter;
   });
 
   // A citation chip opens AssistantCitationSheet; file/thread chips open their target.
@@ -1259,7 +1308,7 @@ export function Composer(props: {
     <>
       {compactControl}
       {/* The expanded row spells out the model, as apps/mobile's expanded toolbar does. */}
-      <ModelChip threadRef={props.threadRef} compact={!expanded} />
+      {!personal ? <ModelChip threadRef={props.threadRef} compact={!expanded} /> : null}
       {expanded ? <View layout={{ flex: 1 }} /> : null}
       {/* apps/mobile hides dictation where no transcriber is available. */}
       {dictation.isAvailable || dictating ? (
@@ -1309,15 +1358,58 @@ export function Composer(props: {
       )}
     </>
   );
+  if (setupRequired && !props.run?.userInput && !redirectsApproval) {
+    return (
+      <View
+        layout={{
+          position: "absolute",
+          left: sides.left + 12,
+          right: sides.right + 12,
+          bottom: composerBottom,
+          gap: 6,
+        }}
+      >
+        {props.accessory}
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <Pressable
+            layout={{ flex: 1, height: minHeight, justifyContent: "center", alignItems: "center" }}
+            onPress={() => openTabDetail("SettingsTab", "PersonalAssistant")}
+          >
+            <Text fontSize={16} fontWeight="medium" color={theme.primaryText}>
+              {m(msg("Complete setup"))}
+            </Text>
+          </Pressable>
+          {onStop ? (
+            <RoundButton
+              icon="stop.fill"
+              onPress={onStop}
+              enabled={canOperate}
+              filled
+              tone="danger"
+              large={usesLargeControls}
+            />
+          ) : null}
+        </View>
+      </View>
+    );
+  }
   return (
     <View
       ref={(view) => {
         if (view === null) return;
         draftLoaders.set(composerKey, (text) => latestReplaceDraft.current(text));
         citationInserters.set(composerKey, (citation) => latestInsertCitation.current(citation));
+        starterPrefillers.set(composerKey, (prompt) => latestPrefillStarter.current(prompt));
         return () => {
           draftLoaders.delete(composerKey);
           citationInserters.delete(composerKey);
+          starterPrefillers.delete(composerKey);
         };
       }}
       layout={{
@@ -1387,7 +1479,7 @@ export function Composer(props: {
           </Pressable>
         </View>
       )}
-      {advisory ? (
+      {!personal && advisory ? (
         <Text
           fontSize={12}
           color={advisory.broken ? theme.danger : theme.foreground}
@@ -1396,7 +1488,7 @@ export function Composer(props: {
           {advisory.message}
         </Text>
       ) : null}
-      {modelUnavailable ? (
+      {!personal && modelUnavailable ? (
         <Pressable
           onPress={() => openModelPicker(props.threadRef)}
           layout={{ paddingLeft: 16, paddingRight: 16, paddingTop: 4, paddingBottom: 4 }}

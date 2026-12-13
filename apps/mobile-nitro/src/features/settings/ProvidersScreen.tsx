@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { useRoute } from "nitro-ui-navigation";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
@@ -31,13 +32,17 @@ import { useTheme } from "../../ui/theme.ts";
 import { showAlert } from "../../ui/uikit.ts";
 import { ProviderIcon } from "../modelPicker/ProviderIcon.tsx";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts.tsx";
+import type { SettingsRoutes } from "../../routes.ts";
 import { CLAUDE_DRIVER } from "./claudeAccounts.ts";
 import { ActionRow, FieldRow, Note, SettingsPage, TextBlock } from "./controls.tsx";
 import { type SettingsTarget, settingsTargetsAtom } from "./EnvironmentPicker.tsx";
 
 export function ProvidersScreen() {
   const m = useMessages();
-  const targets = useAtomValue(settingsTargetsAtom);
+  const environmentId = (useRoute().params as SettingsRoutes["Providers"])?.environmentId;
+  const targets = useAtomValue(settingsTargetsAtom).filter(
+    (target) => !environmentId || target.environmentId === environmentId,
+  );
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   return (
     <SettingsPage>

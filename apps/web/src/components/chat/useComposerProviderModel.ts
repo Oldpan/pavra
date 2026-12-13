@@ -5,6 +5,7 @@ import {
 } from "../../composerDraftStore";
 import { draftModelSelectionApplies } from "../../lib/chatThreadActions";
 import {
+  isPavraPersonalThread,
   type ModelSelection,
   type ProjectId,
   ProviderDriverKind,
@@ -53,6 +54,7 @@ export function useComposerProviderModel(
     threadStarted,
   } = input;
   const draftModelState = useComposerDraftModelState(threadRef);
+  const personal = typeof threadRef !== "string" && isPavraPersonalThread(threadRef.threadId);
   const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
     providerStatuses,
     settings,
@@ -60,22 +62,25 @@ export function useComposerProviderModel(
   );
   const selection = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
-    candidateInstanceIds: [
-      draftModelSelectionApplies(draftModelState, threadStarted)
-        ? draftModelState.activeProvider
-        : null,
-      ...candidateInstanceIds,
-    ],
-    lockedProvider,
-    lockedInstanceId,
+    candidateInstanceIds: personal
+      ? [threadModelSelection?.instanceId]
+      : [
+          draftModelSelectionApplies(draftModelState, threadStarted)
+            ? draftModelState.activeProvider
+            : null,
+          ...candidateInstanceIds,
+        ],
+    lockedProvider: personal ? null : lockedProvider,
+    lockedInstanceId: personal ? threadModelSelection?.instanceId : lockedInstanceId,
   });
   const selectedInstanceId =
     selection.selectedProviderEntry?.instanceId ?? NO_PROVIDER_MODEL_SELECTION.instanceId;
   const selectedProvider: ProviderDriverKind =
     selection.selectedProviderEntry?.driverKind ?? selection.requestedDriverKind;
   const modelState = deriveEffectiveComposerModelState({
-    draft: draftModelState,
-    threadStarted,
+    draft: personal ? null : draftModelState,
+    // The saved assistant selection is explicit even before the first turn.
+    threadStarted: personal || threadStarted,
     providers: providerStatuses,
     selectedProvider,
     selectedInstanceId,
@@ -89,7 +94,7 @@ export function useComposerProviderModel(
     provider: selectedProvider,
     model: modelState.selectedModel,
     models: selectedProviderModels,
-    promptInjectionState,
+    promptInjectionState: personal ? "none" : promptInjectionState,
     modelOptions: modelState.modelOptions?.[selectedInstanceId],
   });
   return {

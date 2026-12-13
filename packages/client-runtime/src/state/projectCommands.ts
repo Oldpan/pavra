@@ -2,9 +2,14 @@ import { msg } from "gt-i18n";
 import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
 import {
   type EnvironmentId,
+  OrchestrationDispatchCommandError,
+  type PavraTaskSummary,
+  type PavraWorkspace,
   ProjectId,
   type ProjectReadFileResult,
   type ScopedProjectRef,
+  type ScopedThreadRef,
+  type ThreadId,
   WS_METHODS,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -13,7 +18,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import {
   type EnvironmentRpcInput,
@@ -27,11 +32,13 @@ import {
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
+  createEnvironmentRpcSubscriptionAtomFamily,
 } from "./runtime.ts";
 import { createProject, deleteProject, updateProject } from "../operations/commands.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
 import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
+import { applyWorkspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
 
 export type {
   CreateProjectInput,
@@ -96,6 +103,51 @@ export function createProjectEnvironmentAtoms<R, E>(
 ) {
   const fileMetadata = createFileMetadataAtoms(runtime);
   const projectScheduler = createAtomCommandScheduler();
+  const pavraWorkspace = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:workspace",
+    tag: WS_METHODS.pavraSubscribeWorkspace,
+    idleTtlMs: 0,
+    transform: (stream) =>
+      stream.pipe(
+        Stream.mapAccumEffect(
+          (): PavraWorkspace | null => null,
+          (previous, frame) => {
+            const next = applyWorkspaceFrame(previous, frame);
+            return next
+              ? Effect.succeed([next, [next]] as const)
+              : Effect.fail(
+                  new OrchestrationDispatchCommandError({
+                    message: "Personal workspace updates are out of sync. Reopen the conversation.",
+                  }),
+                );
+          },
+        ),
+      ),
+  });
+  const pavraTasks = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:tasks",
+    tag: WS_METHODS.pavraSubscribeTasks,
+    idleTtlMs: 0,
+  });
+  const pavraTaskDetails = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:pavra:task-details",
+    tag: WS_METHODS.pavraTaskDetails,
+  });
+  const closedTask = Atom.make(AsyncResult.initial<never, never>());
+  const taskDetails = Atom.family((key: string) => {
+    const [environmentId, threadId, taskId] = JSON.parse(key) as [
+      EnvironmentId,
+      ThreadId,
+      string,
+      string,
+      string | null,
+    ];
+    return Atom.make((get) =>
+      pavraTaskDetails
+        .run(get.registry, { environmentId, input: { threadId, taskId } })
+        .pipe(Effect.map((value) => (value.id === taskId ? value : null))),
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel("environment-data:pavra:open-task"));
+  });
   const fileScheduler = createAtomCommandScheduler();
   const optimisticFileFamily = Atom.family((key: string) =>
     Atom.make<OptimisticProjectFile | null>(null).pipe(
@@ -228,6 +280,41 @@ export function createProjectEnvironmentAtoms<R, E>(
       tag: WS_METHODS.pavraAssistant,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    pavraWorkspaceAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
+      pavraWorkspace({ environmentId, input: { threadId, incremental: true } }),
+    pavraUpdateWorkspace: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:update-workspace",
+      tag: WS_METHODS.pavraUpdateWorkspace,
+      scheduler: projectScheduler,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    pavraTasksAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
+      pavraTasks({ environmentId, input: { threadId } }),
+    pavraTaskDetails,
+    // A new status must not reuse an earlier report, even during a slow read on another device.
+    pavraTaskDetailsAtom: (
+      { environmentId, threadId }: ScopedThreadRef,
+      task: Pick<PavraTaskSummary, "id" | "status" | "updatedAt"> | string | null,
+    ) =>
+      task === null
+        ? closedTask
+        : taskDetails(
+            JSON.stringify(
+              typeof task === "string"
+                ? [environmentId, threadId, task, "source", null]
+                : [environmentId, threadId, task.id, task.status, task.updatedAt],
+            ),
+          ),
+    pavraCancelTask: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:cancel-task",
+      tag: WS_METHODS.pavraCancelTask,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.threadId, input.taskId]),
+      },
     }),
     createNew: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:create-new",

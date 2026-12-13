@@ -110,6 +110,10 @@ import { SettingsAppearanceRouteScreen } from "./features/settings/SettingsAppea
 import { SettingsClientStorageRouteScreen } from "./features/settings/SettingsClientStorageRouteScreen";
 import { SettingsDiagnosticsRouteScreen } from "./features/diagnostics/SettingsDiagnosticsRouteScreen";
 import { SettingsProviderAccountsRouteScreen } from "./features/settings/SettingsProviderAccountsRouteScreen";
+import {
+  SettingsPersonalAssistantRouteScreen,
+  SettingsAssistantModelRouteScreen,
+} from "./features/settings/SettingsPersonalAssistantRouteScreen";
 import { SettingsAuthRouteScreen } from "./features/settings/SettingsAuthRouteScreen";
 import { SettingsEnvironmentDetailRouteScreen } from "./features/settings/SettingsEnvironmentDetailRouteScreen";
 import {
@@ -190,6 +194,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsWorktrees: msg("Worktrees"),
   SettingsLabs: msg("Labs"),
   SettingsProviderAccounts: msg("Providers"),
+  SettingsPersonalAssistant: msg("Personal assistant"),
   SettingsEnvironmentMaintenance: msg("Maintenance"),
   SettingsNotifications: msg("Notifications"),
   SettingsThreads: msg("Threads"),
@@ -297,6 +302,15 @@ const SETTINGS_SCREENS = {
     screen: SettingsLabsRouteScreen,
     linking: "settings/labs",
     options: settingsPage(),
+  }),
+  SettingsPersonalAssistant: createNativeStackScreen({
+    screen: SettingsPersonalAssistantRouteScreen,
+    linking: "settings/assistant",
+    options: settingsPage(),
+  }),
+  SettingsAssistantModel: createNativeStackScreen({
+    screen: SettingsAssistantModelRouteScreen,
+    options: THREAD_SETTINGS_ROUTE,
   }),
   SettingsProviderAccounts: createNativeStackScreen({
     screen: SettingsProviderAccountsRouteScreen,

@@ -33,6 +33,7 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
 import { secondTick, toServerClock } from "@t3tools/client-runtime/clock";
 import {
   AuthOrchestrationOperateScope,
+  isPavraPersonalThread,
   type ContextMenuSource,
   type EnvironmentId,
   type EnvironmentMachineKind,
@@ -413,7 +414,7 @@ function SidebarThreadTooltip({
             </div>
           </div>
         ) : null}
-        {driverKind ? (
+        {driverKind && !isPavraPersonalThread(thread.id) ? (
           <div className="flex min-w-0 items-center gap-2">
             <ProviderInstanceIcon
               driverKind={driverKind}
@@ -435,7 +436,7 @@ function SidebarThreadTooltip({
             </div>
           </div>
         ) : null}
-        {previousProviderNames.length > 0 ? (
+        {!isPavraPersonalThread(thread.id) && previousProviderNames.length > 0 ? (
           <div className="flex min-w-0 items-center gap-2">
             <ArrowRightLeftIcon className="size-3 shrink-0 stroke-muted-foreground" />
             <div className="min-w-0 truncate text-foreground/75">
@@ -1482,7 +1483,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const branchName = checkoutThread.branch ? (
     <MiddleTruncate value={checkoutThread.branch} showTitle={false} />
   ) : null;
-  const providerIcon = (
+  const providerIcon = isPavraPersonalThread(thread.id) ? null : (
     <SidebarProviderStack
       thread={thread}
       providerEntryByInstanceId={props.providerEntryByInstanceId}

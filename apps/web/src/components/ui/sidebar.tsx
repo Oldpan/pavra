@@ -122,6 +122,12 @@ function useMobileSidebarSheetMounted() {
   return context !== null && context.isMobile && context.mobileSheetMounted;
 }
 
+/** Pop-outs do not have a project sidebar. */
+function useMobileSidebarOpener() {
+  const context = React.use(SidebarMobileContext);
+  return context?.isMobile ? () => context.setOpenMobile(true) : null;
+}
+
 // The `max-md` breakpoint, also read when a shortcut fires.
 const SIDEBAR_MOBILE_QUERY = "(max-width: 767px)";
 
@@ -1035,6 +1041,7 @@ export {
   SidebarRail,
   SidebarTrigger,
   useMobileSidebarSheetMounted,
+  useMobileSidebarOpener,
   useSidebar,
   useSidebarMobile,
   useSidebarVisibility,

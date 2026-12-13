@@ -1,0 +1,39 @@
+[data-chat-column]:has(> [data-chat-header] [data-pavra-personal-header]) {
+  --workspace-topbar-height: 80px;
+}
+
+[data-pavra-personal-composer="pill"] .composer-tiptap {
+  min-height: calc(1lh + 0.5rem);
+}
+
+[data-pavra-reaction-emoji] {
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", emoji;
+}
+
+/* Keep the app's fixed window controls outside the assistant drawer. */
+[aria-hidden="true"]
+  [data-slot="sidebar-wrapper"]:has([data-pavra-personal-header])
+  [data-sidebar-control],
+[data-slot="sidebar-wrapper"]:has([data-pavra-personal-header])
+  [aria-hidden="true"]
+  [data-sidebar-control] {
+  visibility: hidden;
+}
+
+@media (width < 40rem) {
+  :is([data-pavra-assistant-bubble], [data-pavra-user-bubble]) .chat-markdown {
+    font-size: 1rem;
+    line-height: 1.5;
+  }
+  [data-slot="sidebar-wrapper"]:has([data-pavra-personal-header]) [data-sidebar-control],
+  [data-chat-header]:has([data-pavra-personal-header]) [data-workspace-titlebar-controls] {
+    display: none;
+  }
+  [data-chat-column]:has(> [data-chat-header] [data-pavra-personal-header]) {
+    --workspace-topbar-height: 88px;
+  }
+  [data-chat-column] [data-chat-header]:has([data-pavra-personal-header]) {
+    padding-inline-start: max(env(safe-area-inset-left), 1rem);
+    padding-inline-end: max(env(safe-area-inset-right), 1rem);
+  }
+}

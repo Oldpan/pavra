@@ -47,7 +47,7 @@ const hostFlag = Flag.String("host").pipe(
 );
 export const baseDirFlag = Flag.String("base-dir").pipe(
   Flag.withDescription(
-    "Explicit Pavra data directory. runtime state is stored under userdata (equivalent to PAVRA_HOME).",
+    "Pavra data directory (equivalent to PAVRA_HOME). Runtime state lives under userdata.",
   ),
   Flag.optional,
 );
@@ -73,7 +73,7 @@ const autoBootstrapProjectFromCwdFlag = Flag.Boolean("auto-bootstrap-project-fro
 );
 const logWebSocketEventsFlag = Flag.Boolean("log-websocket-events").pipe(
   Flag.withDescription(
-    "Emit server-side logs for outbound WebSocket push traffic (equivalent to T3CODE_LOG_WS_EVENTS).",
+    "Emit server-side logs for outbound WebSocket push traffic (equivalent to PAVRA_LOG_WS_EVENTS).",
   ),
   Flag.withAlias("log-ws-events"),
   Flag.optional,
@@ -90,9 +90,7 @@ const tailscaleServePortFlag = Flag.Int("tailscale-serve-port").pipe(
   Flag.optional,
 );
 const lanFlag = Flag.Boolean("lan").pipe(
-  Flag.withDescription(
-    "Accept connections from your local network and tailnet, not only this machine (equivalent to T3CODE_LAN).",
-  ),
+  Flag.withDescription("Accept connections from your local network and tailnet."),
   Flag.optional,
 );
 

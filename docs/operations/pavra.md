@@ -1,6 +1,6 @@
 # Pavra
 
-Use the `pavra/main` branch for Pavra. The fork's `main` branch tracks [pingdotgg/t3code](https://github.com/pingdotgg/t3code) without product changes. The upstream baseline for this build is [8e055e050](https://github.com/pingdotgg/t3code/commit/8e055e0507494e70c037387f438346031e7343be), checked on 2026-12-13 UTC.
+Use the `pavra/main` branch for Pavra. The fork's `main` branch tracks [pingdotgg/t3code](https://github.com/pingdotgg/t3code) without product changes. The upstream baseline for this build is [40b7b0846](https://github.com/pingdotgg/t3code/commit/40b7b084680e7f642cb561768cac3da4b569dac7), checked on 2026-12-13 UTC.
 
 ## Open the Mac app
 
@@ -74,9 +74,30 @@ Create `PRIVATE_DIR` with mode 0700. The invitation authorizes delivery of tasks
 
 The relay uses one loopback listener and an outbound tunnel. The optional [cpolar launcher](../../infra/pavra-relay/cpolar.mjs) takes the absolute relay configuration path, cpolar executable, private cpolar configuration path, region and reserved subdomain in that order. Give it a dedicated tunnel and owner-only configuration. It forwards the port the relay actually acquired. Do not forward a guessed port or modify an existing tunnel. Tailscale can carry administrative traffic independently of client connections.
 
-## Android and current limits
+## Build the Android client
 
-Use `apps/mobile` with a private Android SDK and separate build home. The production package is `com.oldpan.pavranext`, scheme `pavra-next`. The development package adds `.dev` and uses `pavra-next-dev`. The Mac bundle is `com.oldpan.pavranext.desktop`. Keep Expo Observe and App Metrics out of this build. The native modules initialize before JavaScript can switch off reporting and the upstream EAS project belongs to a different app.
+Use `apps/mobile` with a private Android SDK and a separate build home. The production package is `com.oldpan.pavranext`, scheme `pavra-next`. The development package adds `.dev` and uses `pavra-next-dev`. The Mac bundle is `com.oldpan.pavranext.desktop`. Keep Expo Observe and App Metrics out of this build. The native modules initialize before JavaScript can switch off reporting and the upstream EAS project belongs to a different app.
+
+For the ARM64 test build, install the repository dependencies first. Use JDK 17, SDK platform 37, Build Tools 37.0.0 and NDK 27.1.12297006. Set `JAVA_HOME` and `ANDROID_HOME` to those installations. Run these commands in a dedicated shell from a fresh checkout. Expo generates the ignored native Android project. Keep any local native edits backed up before regenerating it.
+
+```sh
+export HOME="$(mktemp -d)"
+export GRADLE_USER_HOME="$HOME/gradle" ANDROID_USER_HOME="$HOME/.android"
+export JAVA_TOOL_OPTIONS="-Duser.home=$HOME" PATH="$JAVA_HOME/bin:$PATH"
+export APP_VARIANT=production EXPO_NO_DOTENV=1 EXPO_NO_TELEMETRY=1
+cd apps/mobile
+pnpm exec expo prebuild --platform android --no-install
+cd android
+./gradlew --no-daemon --max-workers=2 --no-build-cache \
+  -PreactNativeArchitectures=arm64-v8a \
+  -Pandroid.enableMinifyInReleaseBuilds=false \
+  -Pandroid.enableShrinkResourcesInReleaseBuilds=false \
+  :app:createBundleReleaseJsAndAssets --rerun :app:assembleRelease
+```
+
+The output is `app/build/outputs/apk/release/app-release.apk` relative to the Android project. The release variant uses a debug signature for local testing. Use a private release signing key before distributing a build. Keep the package name and signing identity consistent for in-place updates.
+
+## Current limits
 
 - The encrypted transport buffers individual HTTP bodies up to 32 MiB. Original file, media and permission limits still apply. Large video streaming and unbounded responses are outside this mode.
 - Mac and Android use local previews for signed media. The Mac HTML preview is static and strips scripts and remote subresources. Interactive MCP frames and Android multi-resource EPUB previews require a direct connection. Verify voice, live device streams, iOS and Nitro separately before relying on them over the relay.
@@ -84,7 +105,9 @@ Use `apps/mobile` with a private Android SDK and separate build home. The produc
 
 ## Verification and upstream sync
 
-On 2026-12-13, a separate macOS Electron profile and an Android 16 ARM64 emulator paired with independent test hosts over the public encrypted relay. A second clean emulator scanned a single-use QR code through a virtual rear camera. The scanned host and code matched the issued link. A new turn read the same assistant memory. An ACP fixture exercised the real MCP tools. Duplicate notifications and assignments started one worker. After a coordinator restart, pending work reached a returning member once. Cancellation stopped a waiting worker. The personal assistant and supervisor used separate notes. A project thread received neither. A phone upload matched the source bytes on the coordinator, and both clients displayed it after reopening. Revoking the phone on the member disabled its supervisor there while chat on the coordinator continued.
+On 2026-12-13, a separate macOS Electron profile and an Android 16 ARM64 emulator paired with independent test hosts over the public encrypted relay. A clean emulator scanned a single-use QR code from the headless pairing command through a virtual rear camera. The scanned host and code matched the issued link. A new turn read the same assistant memory. An ACP fixture exercised the real MCP tools. Duplicate notifications and assignments started one worker. After a coordinator restart, pending work reached a returning member once. Cancellation stopped a waiting worker. The personal assistant and supervisor used separate notes. A project thread received neither. A phone upload matched the source bytes on the coordinator, and both clients displayed it after reopening. Revoking the phone on the member disabled its supervisor there while chat on the coordinator continued.
+
+A separate loopback relay verified the Mac sharing dialog. A fresh emulator scanned the QR code generated by the desktop app, registered as a new device and exchanged messages in the same assistant thread in both directions.
 
 The local artifacts under `.pavra-next/artifacts` and `.pavra-next/verification` are ignored by Git. The ARM64 APK carries a debug signature. These checks used neither a physical phone nor a commercial model login.
 

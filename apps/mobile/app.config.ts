@@ -244,7 +244,7 @@ const config: ExpoConfig = {
   slug: PAVRA.slug,
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.PAVRA_MOBILE_VERSION ?? "2.5.0",
+  version: repoEnv.PAVRA_MOBILE_VERSION ?? "2.6.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -298,7 +298,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
-    versionCode: 2,
+    versionCode: 3,
     ...(repoEnv.PAVRA_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.PAVRA_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),

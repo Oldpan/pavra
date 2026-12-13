@@ -1811,27 +1811,20 @@ function OpenCommandPaletteDialog(props: {
         useRightPanelStore.getState().open(threadRef, "subagents");
       },
     });
-  }
 
-  if (
-    activeThread !== null &&
-    !isPavraAgentThread(activeThread.id) &&
-    canShareActiveThreadWithGuest
-  ) {
-    const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
-    actionItems.push({
-      kind: "action",
-      value: "action:share-thread-with-guest",
-      searchTerms: ["share", "guest", "invite", "link", "teammate"],
-      title: gt`Share with guest`,
-      icon: <UserPlusIcon className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        openGuestShareDialog(threadRef);
-      },
-    });
-  }
+    if (canShareActiveThreadWithGuest && !isPavraAgentThread(activeThread.id)) {
+      actionItems.push({
+        kind: "action",
+        value: "action:share-thread-with-guest",
+        searchTerms: ["share", "guest", "invite", "link", "teammate"],
+        title: gt`Share with guest`,
+        icon: <UserPlusIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          openGuestShareDialog(threadRef);
+        },
+      });
+    }
 
-  if (activeThread !== null) {
     const thread = activeThread;
     actionItems.push({
       kind: "action",

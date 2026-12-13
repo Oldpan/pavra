@@ -4,6 +4,7 @@ import {
   findProviderHandoffAtRewindBoundary,
   applyOrchestrationV2ThreadVisit,
   pendingGuestMessageCount,
+  ProviderRequestKind,
 } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
@@ -475,7 +476,7 @@ export type ProjectionRuntimeRecoveryState = Pick<
   | "turnItems"
 >;
 
-export type ProjectionPendingUserInputs = Pick<
+export type ProjectionPendingNativeRequests = Pick<
   OrchestrationV2ThreadProjection,
   "runtimeRequests" | "nodes" | "turnItems"
 >;
@@ -560,6 +561,8 @@ export interface ProjectionRecordFilter {
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
+  /** Keep app-owned tasks, live nodes, attempts of queued or preparing runs and workspace preparation commands. */
+  readonly archiveWorkOnly?: true;
   readonly omitSettledLeafNodes?: boolean;
   /**
    * Skips ended subagents whose completion was acknowledged, delivered or disposed, unless their
@@ -926,10 +929,11 @@ export interface ProjectionStoreV2Shape {
   readonly getRuntimeRecoveryProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionRuntimeRecoveryState, ProjectionStoreV2Error>;
-  readonly getPendingNativeUserInputs: (
+  readonly getPendingNativeRequests: (
     threadId: ThreadId,
     providerTurnId: ProviderTurnId,
-  ) => Effect.Effect<ProjectionPendingUserInputs, ProjectionStoreV2Error>;
+    retained: ReadonlyArray<RuntimeRequestId>,
+  ) => Effect.Effect<ProjectionPendingNativeRequests, ProjectionStoreV2Error>;
   readonly getPlan: (
     threadId: ThreadId,
     planId: PlanId,
@@ -3049,6 +3053,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             case "node.updated": {
               const payloadJson = yield* encodeNodePayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
+              // Node readers use the provider IDs in payload_json. Clear older writers' copies on update.
               yield* sql`
               INSERT INTO orchestration_v2_projection_nodes (
                 node_id,
@@ -3058,8 +3063,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 root_node_id,
                 kind,
                 status,
-                provider_thread_id,
-                provider_turn_id,
                 started_at,
                 completed_at,
                 payload_json
@@ -3072,8 +3075,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ${event.payload.rootNodeId},
                 ${event.payload.kind},
                 ${event.payload.status},
-                ${event.payload.providerThreadId},
-                ${event.payload.providerTurnId},
                 ${nullableStringField(payload, "startedAt")},
                 ${nullableStringField(payload, "completedAt")},
                 ${payloadJson}
@@ -3086,8 +3087,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 root_node_id = excluded.root_node_id,
                 kind = excluded.kind,
                 status = excluded.status,
-                provider_thread_id = excluded.provider_thread_id,
-                provider_turn_id = excluded.provider_turn_id,
+                provider_thread_id = NULL,
+                provider_turn_id = NULL,
                 started_at = excluded.started_at,
                 completed_at = excluded.completed_at,
                 payload_json = excluded.payload_json
@@ -4415,6 +4416,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const turnItemPredicates = (threadId: ThreadId, filter: ProjectionRecordFilter | undefined) =>
       sql`
+        ${
+          filter?.archiveWorkOnly
+            ? sql`AND (type <> 'command_execution' OR run_id IN (
+                SELECT run_id FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${threadId} AND status = 'preparing'
+              ))`
+            : sql``
+        }
         ${filter?.turnItemRequestIds === undefined ? sql`` : sql`AND json_extract(payload_json, '$.requestId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRequestIds)}))`}
         ${filter?.turnItemTypes === undefined ? sql`` : sql`AND type IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemTypes)}))`}
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
@@ -5118,6 +5127,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             FROM orchestration_v2_projection_run_attempts
             WHERE ${threadColumn(filter?.attemptIds)} = ${threadId}
               ${filter?.attemptIds === undefined ? sql`` : sql`AND attempt_id IN (SELECT value FROM json_each(${encodeIdList(filter.attemptIds)}))`}
+              ${
+                filter?.archiveWorkOnly
+                  ? sql`AND run_id IN (
+                      SELECT run_id FROM orchestration_v2_projection_runs
+                      WHERE thread_id = ${threadId} AND status IN ('queued', 'preparing')
+                    ) AND status IN ('pending', 'running')`
+                  : sql``
+              }
               ${filter?.stopRunIds === undefined || selectedRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(selectedRunIds)}))`}
               ${inRecentRuns("run_id")}
             ORDER BY run_id ASC, attempt_ordinal ASC
@@ -5136,6 +5153,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ? sql<PayloadRow>`
             SELECT payload_json
             FROM orchestration_v2_projection_nodes AS node
+              ${filter?.archiveWorkOnly ? LIVE_NODES_INDEX : sql``}
             WHERE ${
               filter?.omitSettledLeafNodes === true
                 ? // Seeks the kept nodes. One filter over the thread reads every settled leaf to
@@ -5180,6 +5198,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     ${inRecentRuns("node.run_id")}`
             }
               ${filter?.nodeIds === undefined ? sql`` : sql`AND node.node_id IN (SELECT value FROM json_each(${encodeIdList(filter.nodeIds)}))`}
+              ${filter?.archiveWorkOnly ? sql`AND node.status IN ('pending', 'starting', 'running', 'waiting')` : sql``}
               ${filter?.nodeRunId === undefined || filter.omitSettledLeafNodes === true ? sql`` : sql`AND node.run_id = ${filter.nodeRunId}`}
             ORDER BY COALESCE(node.started_at, ''), node.node_id ASC
               `
@@ -5224,6 +5243,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     )`
                     : sql``
               }
+              ${filter?.archiveWorkOnly ? sql`AND origin = 'app_owned'` : sql``}
             ORDER BY COALESCE(started_at, ''), subagent_id ASC
           `
               : sql<PayloadRow>`
@@ -7340,41 +7360,56 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ? cause
         : new ProjectionStoreReadError({ threadId, cause });
 
-    const getPendingNativeUserInputs: ProjectionStoreV2Shape["getPendingNativeUserInputs"] = (
+    const getPendingNativeRequests: ProjectionStoreV2Shape["getPendingNativeRequests"] = (
       threadId,
       providerTurnId,
+      retained,
     ) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
             const rows = yield* sql<PayloadRow>`
-          SELECT payload_json FROM orchestration_v2_projection_runtime_requests
-          WHERE thread_id = ${threadId} AND provider_turn_id = ${providerTurnId}
-            AND kind = 'user_input' AND status = 'pending'
-        `;
+              SELECT request.payload_json FROM orchestration_v2_projection_runtime_requests request
+              WHERE request.thread_id = ${threadId} AND request.provider_turn_id = ${providerTurnId}
+                AND request.status = 'pending'
+                AND ${sql.in("kind", ["user_input", ...ProviderRequestKind.literals])}
+                -- A nested approval points to the top-level child even if that child has
+                -- finished. Only the provider knows whether the descendant is still waiting.
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_nodes node
+                  JOIN orchestration_v2_projection_subagents child ON child.subagent_id = node.parent_node_id
+                  WHERE node.node_id = request.node_id AND node.thread_id = request.thread_id
+                    AND node.kind = 'approval_request' AND child.thread_id = request.thread_id
+                )
+            `;
+            const kept = new Set(retained);
             const runtimeRequests = (yield* decodeRows(
               decodeRuntimeRequestPayload,
               threadId,
-            )(rows)).filter((request) => request.responseCapability.type !== "message");
+            )(rows)).filter(
+              (request) => request.responseCapability.type !== "message" && !kept.has(request.id),
+            );
             if (runtimeRequests.length === 0) return { runtimeRequests, nodes: [], turnItems: [] };
+            const nodeIds = runtimeRequests.map((request) => request.nodeId);
             const nodeRows = yield* sql<PayloadRow>`
-          SELECT payload_json FROM orchestration_v2_projection_nodes
-          WHERE thread_id = ${threadId} AND ${sql.in(
-            "node_id",
-            runtimeRequests.map((request) => request.nodeId),
-          )}
-        `;
+              SELECT payload_json FROM orchestration_v2_projection_nodes
+              WHERE thread_id = ${threadId} AND ${sql.in("node_id", nodeIds)}
+                AND kind IN ('approval_request', 'user_input_request')
+            `;
             const itemRows = yield* sql<PayloadRow>`
-          SELECT payload_json FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId} AND provider_turn_id = ${providerTurnId}
-            AND type = 'user_input_request'
-        `;
+              SELECT payload_json FROM orchestration_v2_projection_turn_items
+              WHERE thread_id = ${threadId} AND provider_turn_id = ${providerTurnId}
+                AND type IN ('approval_request', 'user_input_request')
+                AND status IN ('pending', 'running', 'waiting')
+            `;
             const requestIds = new Set(runtimeRequests.map((request) => request.id));
             return {
               runtimeRequests,
               nodes: yield* decodeRows(decodeNodePayload, threadId)(nodeRows),
               turnItems: (yield* decodeRows(decodeTurnItemPayload, threadId)(itemRows)).filter(
-                (item) => item.type === "user_input_request" && requestIds.has(item.requestId),
+                (item) =>
+                  (item.type === "user_input_request" || item.type === "approval_request") &&
+                  requestIds.has(item.requestId),
               ),
             };
           }),
@@ -12290,7 +12325,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
-      getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
+      getPendingNativeRequests: readOnReader(getPendingNativeRequests),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       hasRunInterruptRequest: readOnReader(hasRunInterruptRequest),
       getRunProviderRecords: readOnReader(getRunProviderRecords),

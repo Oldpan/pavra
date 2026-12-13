@@ -2,10 +2,9 @@ import type { DesktopUpdateState } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -34,65 +33,75 @@ describe("resolveStartupRecoveryOffer", () => {
     expect(
       resolveStartupRecoveryOffer(
         updateState({ status: "available", availableVersion: "0.1.4" }),
-        "0.1.2",
+        "generic",
       ),
     ).toEqual({ _tag: "Disabled" });
     expect(
-      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2", true),
+      resolveStartupRecoveryOffer(
+        updateState({ status: "downloaded", downloadedVersion: "0.1.4" }),
+        "incompatible-database",
+      ),
+    ).toEqual({ _tag: "Disabled" });
+    expect(
+      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "managed-policy"),
     ).toEqual({ _tag: "ManagedPolicy" });
   });
 
-  it("offers a newer version before going back when updates are enabled", () => {
+  it("does not offer a downgrade after a startup failure when updates are enabled", () => {
+    expect(
+      resolveStartupRecoveryOffer(
+        updateState({ status: "downloaded", downloadedVersion: "0.1.2" }),
+        "generic",
+        true,
+      ),
+    ).toEqual({ _tag: "Releases" });
+    expect(
+      resolveStartupRecoveryOffer(
+        updateState({ status: "downloading", availableVersion: "0.1.2", downloadPercent: 40 }),
+        "incompatible-database",
+        true,
+      ),
+    ).toEqual({ _tag: "Releases" });
+    expect(
+      resolveStartupRecoveryOffer(
+        updateState({
+          status: "available",
+          availableVersion: "0.1.4",
+          notAppliedVersion: "0.1.4",
+        }),
+        "generic",
+        true,
+      ),
+    ).toEqual({ _tag: "Releases" });
+  });
+
+  it("offers a newer version when updates are enabled", () => {
     expect(
       resolveStartupRecoveryOffer(
         updateState({ status: "available", availableVersion: "0.1.4" }),
-        "0.1.2",
-        false,
+        "incompatible-database",
         true,
       ),
     ).toEqual({ _tag: "Update", version: "0.1.4" });
   });
-
-  it("offers the last version that started when no update exists and updates are enabled", () => {
-    expect(
-      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2", false, true),
-    ).toEqual({
-      _tag: "Reinstall",
-      version: "0.1.2",
-    });
-  });
 });
 
-it.effect.each([
-  { visible: true, started: false, closeMain: false },
-  { visible: true, started: true, closeMain: false },
-])("closes recovery safely with closeMain=$closeMain", ({ visible, started, closeMain }) =>
+it.effect.each([false, true])("shows a refusal after a crash (started: %s)", (started) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const checked = yield* Deferred.make<void>();
-      const remembered = yield* Deferred.make<void>();
-      const shouldRecover = !visible || !started;
-      const closed = Promise.withResolvers<void>();
-      const loaded: string[] = [];
-      const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
-      const mainListeners = new Map<string, () => void>();
-      let closeCount = 0;
-      let mainVisible = visible;
+      const mainSeen = yield* Queue.unbounded<void>();
+      const closed = yield* Deferred.make<void>();
+      const loaded = yield* Queue.unbounded<string>();
+      let checkCalls = 0;
       const main = {
         isDestroyed: () => false,
-        isVisible: () => mainVisible,
-        on: (event: string, listener: () => void) => mainListeners.set(event, listener),
-        once: (event: string, listener: () => void) => mainListeners.set(event, listener),
+        isVisible: () => true,
       } as unknown as Electron.BrowserWindow;
-      const mainRef = yield* Ref.make(Option.some(main));
       const recovery = {
         isDestroyed: () => false,
-        close: () => {
-          closeCount++;
-          closed.resolve();
-        },
+        close: () => Deferred.doneUnsafe(closed, Effect.void),
         loadURL: (url: string) => {
-          loaded.push(url);
+          Queue.offerUnsafe(loaded, decodeURIComponent(url));
           return Promise.resolve();
         },
         once: () => {},
@@ -103,21 +112,12 @@ it.effect.each([
       yield* listen.pipe(
         Effect.provide(
           Layer.mergeAll(
-            FileSystem.layerNoop({
-              readFileString: () => Effect.succeed("0.1.2"),
-              writeFileString: () => Deferred.succeed(remembered, undefined).pipe(Effect.asVoid),
-            }),
             Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
               appVersion: "0.1.3",
-              stateDir: "/task/state",
               logDir: "/task/logs",
-              path: { join: (...parts: string[]) => parts.join("/") },
-            } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
+            } as DesktopEnvironment.DesktopEnvironment["Service"]),
             Layer.succeed(ElectronApp.ElectronApp, {
-              on: (event: string, listener: (...args: readonly unknown[]) => void) =>
-                Effect.sync(() => {
-                  appListeners.set(event, listener);
-                }),
+              on: () => Effect.void,
             } as unknown as ElectronApp.ElectronApp["Service"]),
             Layer.succeed(
               ElectronShell.ElectronShell,
@@ -127,55 +127,56 @@ it.effect.each([
               shouldUseDarkColors: Effect.succeed(false),
             } as ElectronTheme.ElectronTheme["Service"]),
             Layer.succeed(ElectronWindow.ElectronWindow, {
-              main: Ref.get(mainRef),
+              main: Queue.offer(mainSeen, undefined).pipe(Effect.as(Option.some(main))),
               create: () => Effect.succeed(recovery),
+              reveal: () => Effect.void,
             } as unknown as ElectronWindow.ElectronWindow["Service"]),
             Layer.succeed(DesktopUpdates.DesktopUpdates, {
               subscribe: Effect.succeed({
-                latest: updateState({ status: "disabled" }),
+                latest: updateState({ status: "up-to-date" }),
                 changes: Stream.empty,
               }),
-              check: () => Deferred.succeed(checked, undefined),
+              check: () =>
+                Effect.sync(() => {
+                  checkCalls += 1;
+                }),
             } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
           ),
         ),
       );
-      appListeners.get("browser-window-created")?.({}, main);
-      if (started) yield* Deferred.await(remembered);
+      if (started) yield* Queue.take(mainSeen);
       yield* SubscriptionRef.set(state.primaryBackendStartup, {
         _tag: "Failing",
         reason: "Server failed before readiness",
-        managedPolicy: false,
+        kind: "generic",
         output: "Failure details",
       });
-      yield* Deferred.await(checked);
-      expect(loaded.length).toBe(shouldRecover ? 1 : 0);
-      if (shouldRecover) {
-        const html = decodeURIComponent(loaded[0]!);
-        expect(html).toContain("Failure details");
-        expect(html).toContain("Pavra could not start");
-        expect(html).not.toContain("pingdotgg/t3code");
-        expect(html).not.toContain("Open releases");
-        if (closeMain) yield* Ref.set(mainRef, Option.none());
-        yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
-        yield* Deferred.await(remembered);
-        if (closeMain || !visible) {
-          expect(closeCount).toBe(0);
-          if (closeMain) {
-            yield* Ref.set(mainRef, Option.some(main));
-            mainVisible = false;
-            appListeners.get("browser-window-created")?.({}, main);
-          }
-          mainListeners.get("ready-to-show")?.();
-          expect(closeCount).toBe(0);
-          mainVisible = true;
-          const show = mainListeners.get("show");
-          expect(show).toBeDefined();
-          show!();
-        }
-        yield* Effect.promise(() => closed.promise);
-        expect(closeCount).toBe(1);
+      yield* Queue.take(mainSeen);
+      if (!started) {
+        const genericHtml = yield* Queue.take(loaded);
+        expect(genericHtml).toContain("Failure details");
+        expect(genericHtml).toContain("Pavra could not start");
+        expect(genericHtml).toContain("Pavra tries again in the background.");
+        expect(genericHtml).not.toContain("T3 Code");
+        expect(genericHtml).not.toContain("pingdotgg/t3code");
+        expect(genericHtml).not.toContain("Open releases");
       }
+      yield* SubscriptionRef.set(state.primaryBackendStartup, {
+        _tag: "Failing",
+        reason: "Server refused startup",
+        kind: "incompatible-database",
+        output: "Conflicting migration",
+      });
+      const html = yield* Queue.take(loaded);
+      expect(html).toContain("Conflicting migration");
+      expect(html).toContain("Pavra could not start");
+      expect(html).not.toContain("tries again");
+      expect(html).not.toContain("pingdotgg/t3code");
+      expect(html).not.toContain("Open releases");
+      expect(html).not.toContain("Update to");
+      yield* SubscriptionRef.set(state.primaryBackendStartup, { _tag: "Ready" });
+      yield* Deferred.await(closed);
+      expect(checkCalls).toBe(0);
     }),
   ).pipe(Effect.provide(DesktopState.layer)),
 );
@@ -187,6 +188,8 @@ it.effect(
       Effect.gen(function* () {
         const copied = yield* Deferred.make<string>();
         const shown = yield* Deferred.make<void>();
+        let checkCalls = 0;
+        let downloadCalls = 0;
         let installCalls = 0;
         let openExternalCalls = 0;
         let navigate: ((event: { preventDefault: () => void }, url: string) => void) | undefined;
@@ -207,14 +210,11 @@ it.effect(
         yield* listen.pipe(
           Effect.provide(
             Layer.mergeAll(
-              FileSystem.layerNoop({ readFileString: () => Effect.succeed("0.1.2") }),
               Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
                 appVersion: "0.1.3",
                 platform: "darwin",
                 processArch: "arm64",
-                stateDir: "/task/state",
                 logDir: "/task/logs",
-                path: { join: (...parts: string[]) => parts.join("/") },
               } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
               Layer.succeed(ElectronApp.ElectronApp, {
                 on: () => Effect.void,
@@ -235,12 +235,18 @@ it.effect(
               } as unknown as ElectronWindow.ElectronWindow["Service"]),
               Layer.succeed(DesktopUpdates.DesktopUpdates, {
                 subscribe: Effect.succeed({ latest: offered, changes: Stream.empty }),
-                check: () => Effect.void,
+                check: () =>
+                  Effect.sync(() => {
+                    checkCalls += 1;
+                  }),
                 getState: Effect.succeed(offered),
-                download: Effect.succeed({
-                  accepted: true,
-                  completed: true,
-                  state: updateState({ status: "downloaded", downloadedVersion: "0.1.5" }),
+                download: Effect.sync(() => {
+                  downloadCalls += 1;
+                  return {
+                    accepted: true,
+                    completed: true,
+                    state: updateState({ status: "downloaded", downloadedVersion: "0.1.5" }),
+                  };
                 }),
                 installPrepared: () =>
                   Effect.sync(() => {
@@ -253,17 +259,20 @@ it.effect(
         yield* SubscriptionRef.set(state.primaryBackendStartup, {
           _tag: "Failing",
           reason: "Server failed before readiness",
-          managedPolicy: false,
+          kind: "incompatible-database",
           output: "Failure details",
         });
         yield* Deferred.await(shown);
         navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/update");
         navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/reinstall");
         navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/releases");
+        navigate!({ preventDefault: () => {} }, "https://github.com/pingdotgg/t3code/releases");
         navigate!({ preventDefault: () => {} }, "https://startup-recovery.invalid/copy");
         expect(yield* Deferred.await(copied)).toContain(
           "Pavra 0.1.3 (darwin arm64) could not start.",
         );
+        expect(checkCalls).toBe(0);
+        expect(downloadCalls).toBe(0);
         expect(installCalls).toBe(0);
         expect(openExternalCalls).toBe(0);
       }),

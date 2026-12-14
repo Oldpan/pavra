@@ -5,17 +5,19 @@ import * as Application from "expo-application";
 import Constants from "expo-constants";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import { AsyncResult } from "effect/reactivity";
-import { useRef, useState } from "react";
+import { formatBytes } from "@t3tools/shared/formatBytes";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { ListActionRow } from "../../components/ui/ListActionRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
+import { Progress } from "../../components/ui/Progress";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
-import { findPavraApkUpdate } from "../updates/pavra-apk";
+import { pavraApkUpdater } from "../updates/pavra-apk-client";
 import {
   type AppUpdateCheckState,
   isAppUpdateCheckAvailable,
@@ -47,23 +49,54 @@ export function SettingsAboutRouteScreen() {
 
 function PavraApkUpdates(props: { readonly version: string; readonly versionCode: number }) {
   const gt = useGT();
-  const [state, setState] = useState<
-    "idle" | "checking" | "current" | "failed" | { readonly url: string; readonly version: string }
-  >("idle");
-  const inFlight = useRef(false);
+  const state = useSyncExternalStore(pavraApkUpdater.subscribe, pavraApkUpdater.snapshot);
 
-  async function check() {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setState("checking");
-    const result = await settlePromise(() => findPavraApkUpdate(props.version, props.versionCode));
-    setState(AsyncResult.isSuccess(result) ? (result.value ?? "current") : "failed");
-    inFlight.current = false;
-  }
-
-  async function open(url: string) {
+  async function openRelease() {
+    const url = `${PAVRA.androidReleases}/latest`;
     if (!(await tryOpenExternalUrl(url))) Dialog.alert(gt`Could not open link`, url);
   }
+
+  if (state.status === "downloading") {
+    const percent = Math.floor((100 * state.bytes) / state.apk.size);
+    return (
+      <>
+        <ListRowLayout
+          icon="arrow.down.circle"
+          label={gt`Downloading Pavra ${{ version: state.apk.version }}`}
+          description={`${percent}% · ${formatBytes(state.bytes)} / ${formatBytes(state.apk.size)}`}
+          meta={<Progress percent={percent} label={gt`Downloading…`} className="mt-1" />}
+        />
+        <ListActionRow
+          icon="xmark.circle"
+          label={gt`Cancel download`}
+          onPress={pavraApkUpdater.cancel}
+        />
+      </>
+    );
+  }
+
+  if (state.status === "installing" || state.status === "authorizing") {
+    return (
+      <ListRowLayout
+        icon="arrow.up.circle"
+        label={state.status === "installing" ? gt`Installing update…` : gt`Allow installation`}
+        description={gt`Confirm the update in Android.`}
+      />
+    );
+  }
+
+  const issue =
+    state.status === "invalid"
+      ? gt`Update verification failed. The file was deleted.`
+      : state.status === "storage"
+        ? gt`Free up space on your device and try again.`
+        : state.status === "saveFailed"
+          ? gt`Could not save pending state.`
+          : state.status === "downloadFailed"
+            ? gt`Download failed. Check your connection and try again.`
+            : state.status === "installFailed"
+              ? gt`Android could not install the update.`
+              : null;
 
   return (
     <>
@@ -71,28 +104,44 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
         icon="arrow.clockwise"
         label={gt`Check for updates`}
         description={
-          state === "failed"
+          state.status === "checkFailed"
             ? gt`Could not check for updates.`
-            : state === "current"
+            : state.status === "current"
               ? gt`Up to date`
               : gt`GitHub Releases`
         }
-        loading={state === "checking"}
-        onPress={() => void check()}
+        loading={state.status === "checking"}
+        onPress={() => void pavraApkUpdater.check(props.version, props.versionCode)}
       />
-      {typeof state === "object" ? (
-        <SettingsRow
-          icon="arrow.down.circle"
-          label={gt`Download ${{ name: `Pavra ${state.version}` }}`}
-          value={gt`Open in browser`}
-          onPress={() => void open(state.url)}
+      {"apk" in state ? (
+        <ListActionRow
+          icon={state.status === "permission" ? "gearshape" : "arrow.down.circle"}
+          label={
+            state.status === "permission"
+              ? gt`Allow installation`
+              : issue
+                ? gt`Retry update`
+                : state.status === "ready"
+                  ? gt`Install Now`
+                  : gt`Update to ${{ version: state.apk.version }}`
+          }
+          description={
+            state.status === "permission"
+              ? gt`Allow installs from Pavra in Android settings, then return here.`
+              : (issue ??
+                gt`${{ size: formatBytes(state.apk.size) }} · Confirm the update in Android.`)
+          }
+          onPress={() => void pavraApkUpdater.update()}
         />
-      ) : state === "failed" ? (
+      ) : null}
+      {state.status === "checkFailed" ||
+      state.status === "downloadFailed" ||
+      state.status === "installFailed" ? (
         <SettingsRow
           icon="safari"
           label={gt`Open in browser`}
           value={gt`GitHub Releases`}
-          onPress={() => void open(`${PAVRA.androidReleases}/latest`)}
+          onPress={() => void openRelease()}
         />
       ) : null}
     </>

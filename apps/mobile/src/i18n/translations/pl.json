@@ -15420,5 +15420,14 @@
   "c74470d26f3f9ce6": "Narzędzia deweloperskie",
   "a0494094dc384fdf": "Otwórz menu",
   "b72fabac88ade055": "Reakcje",
-  "29382ac14b5a289f": ["Usuń ", ["emoji"]]
+  "29382ac14b5a289f": ["Usuń ", ["emoji"]],
+  "fb154f92f82a50bf": ["Pobieranie Pavra ", ["version"]],
+  "74232e0e9c666ed1": "Zezwól na instalację",
+  "1b1f015c1f11657a": "Potwierdź aktualizację w Androidzie.",
+  "d500004dfcc4072e": "Nie udało się zweryfikować aktualizacji. Plik został usunięty.",
+  "abb6ab0f1ba4a3ba": "Zwolnij miejsce na urządzeniu i spróbuj ponownie.",
+  "c588f7ad84481d5f": "Pobieranie nie powiodło się. Sprawdź połączenie i spróbuj ponownie.",
+  "d9025f956a7d5313": "Android nie mógł zainstalować aktualizacji.",
+  "7d727b56bf62f40c": "Zezwól na instalowanie aplikacji z Pavra w ustawieniach Androida, a następnie wróć tutaj.",
+  "4a8a4c75b0700fcb": [["size"], " · Potwierdź aktualizację w Androidzie."]
 }

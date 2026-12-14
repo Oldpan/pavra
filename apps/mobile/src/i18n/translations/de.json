@@ -14360,5 +14360,14 @@
   "c74470d26f3f9ce6": "Entwicklertools",
   "a0494094dc384fdf": "Menü öffnen",
   "b72fabac88ade055": "Reaktionen",
-  "29382ac14b5a289f": [["emoji"], " entfernen"]
+  "29382ac14b5a289f": [["emoji"], " entfernen"],
+  "fb154f92f82a50bf": ["Download von Pavra ", ["version"]],
+  "74232e0e9c666ed1": "Installation erlauben",
+  "1b1f015c1f11657a": "Bestätige das Update in Android.",
+  "d500004dfcc4072e": "Die Update-Prüfung ist fehlgeschlagen. Die Datei wurde gelöscht.",
+  "abb6ab0f1ba4a3ba": "Gib Speicherplatz frei und versuche es erneut.",
+  "c588f7ad84481d5f": "Download fehlgeschlagen. Prüfe deine Verbindung und versuche es erneut.",
+  "d9025f956a7d5313": "Android konnte das Update nicht installieren.",
+  "7d727b56bf62f40c": "Erlaube in den Android-Einstellungen Installationen durch Pavra und kehre dann hierher zurück.",
+  "4a8a4c75b0700fcb": [["size"], " · Update in Android bestätigen"]
 }

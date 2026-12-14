@@ -14180,5 +14180,14 @@
   "c74470d26f3f9ce6": "Utvecklarverktyg",
   "a0494094dc384fdf": "Öppna menyn",
   "b72fabac88ade055": "Reaktioner",
-  "29382ac14b5a289f": ["Ta bort ", ["emoji"]]
+  "29382ac14b5a289f": ["Ta bort ", ["emoji"]],
+  "fb154f92f82a50bf": ["Hämtar Pavra ", ["version"]],
+  "74232e0e9c666ed1": "Tillåt installation",
+  "1b1f015c1f11657a": "Bekräfta uppdateringen i Android.",
+  "d500004dfcc4072e": "Uppdateringen kunde inte verifieras. Filen har tagits bort.",
+  "abb6ab0f1ba4a3ba": "Frigör utrymme på enheten och försök igen.",
+  "c588f7ad84481d5f": "Hämtningen misslyckades. Kontrollera anslutningen och försök igen.",
+  "d9025f956a7d5313": "Android kunde inte installera uppdateringen.",
+  "7d727b56bf62f40c": "Tillåt installationer från Pavra i Android-inställningarna och återvänd sedan hit.",
+  "4a8a4c75b0700fcb": [["size"], " · Bekräfta uppdateringen i Android."]
 }

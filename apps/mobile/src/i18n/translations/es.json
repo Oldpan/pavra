@@ -14323,5 +14323,14 @@
   "c74470d26f3f9ce6": "Herramientas de desarrollo",
   "a0494094dc384fdf": "Abrir menú",
   "b72fabac88ade055": "Reacciones",
-  "29382ac14b5a289f": ["Quitar ", ["emoji"]]
+  "29382ac14b5a289f": ["Quitar ", ["emoji"]],
+  "fb154f92f82a50bf": ["Descargando Pavra ", ["version"]],
+  "74232e0e9c666ed1": "Permitir instalación",
+  "1b1f015c1f11657a": "Confirma la actualización en Android.",
+  "d500004dfcc4072e": "No se pudo verificar la actualización. Se eliminó el archivo.",
+  "abb6ab0f1ba4a3ba": "Libera espacio en el dispositivo e inténtalo de nuevo.",
+  "c588f7ad84481d5f": "Error de descarga. Comprueba la conexión e inténtalo de nuevo.",
+  "d9025f956a7d5313": "Android no pudo instalar la actualización.",
+  "7d727b56bf62f40c": "Permite las instalaciones desde Pavra en los ajustes de Android y vuelve aquí.",
+  "4a8a4c75b0700fcb": [["size"], " · Confirma la actualización en Android."]
 }

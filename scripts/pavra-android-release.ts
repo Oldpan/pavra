@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import { Command, Flag } from "effect/cli";
 import * as Digest from "effect/crypto/Digest";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import JSZip from "jszip";
 
 // Android only accepts an in-place update from the same signer. This is the public certificate digest.
 const certificate = "e8983937884511959ee0e77e1230daaf831af84658986da66e55a0c7046638dd";
@@ -22,6 +23,88 @@ const encodeManifest = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown))
 class InvalidApk extends Schema.TaggedError<InvalidApk>()("InvalidApk", {
   message: Schema.String,
 }) {}
+
+export function hasPrivateGitIdentities(log: string): boolean {
+  const noreply = /^(?:\d+\+)?[\w-]+(?:\[bot\])?@users\.noreply\.github\.com$/i;
+  return log
+    .trimEnd()
+    .split("\n")
+    .some((line) => {
+      const emails = line.split("\0");
+      return emails.length !== 2 || emails.some((email) => !noreply.test(email));
+    });
+}
+
+// aapt prints a "spec resource" declaration followed by a resource per configuration.
+// Check each actual value, including localized overrides, without logging the address.
+export function hasLocalDevServer(resources: string): boolean {
+  const lines = resources.split(/\r?\n/);
+  let found = false;
+  for (const [index, line] of lines.entries()) {
+    if (!line.includes(":string/react_native_dev_server_ip:") || /^\s*spec resource /.test(line)) {
+      continue;
+    }
+    if (
+      !/^\s*resource 0x\w+ /.test(line) ||
+      !/^\(string(?:8|16)\) "localhost"$/.test(lines[index + 1]?.trim() ?? "")
+    ) {
+      return false;
+    }
+    found = true;
+  }
+  return found;
+}
+
+const privateFilename =
+  /(?:^|\/)(?:\.env(?:\.[^/]*)?|auth\.json|pavra-tasks\.json|id_(?:rsa|ed25519)|[^/]+\.(?:jks|p12|pfx|keystore|sqlite3?|key))$/i;
+const privateKey =
+  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-))[A-Za-z0-9_-]{24,}|\bsk-[A-Za-z0-9_-]{32,}|AKIA[A-Z0-9]{16}/;
+const privateData =
+  /(?:\/Users\/|\/home\/)[^/\s]{1,80}\/(?:\.pavra-next|\.codex|\.gradle|Documents)\/|\/pair[?#]token=[\w-]{12,}/i;
+const contactOrAddress = /[\w.+-]{1,64}@[\w.-]+\.\w+|\b(?:\d{1,3}\.){3}\d{1,3}\b/;
+
+// Only inspect the private copy that already passed signature verification.
+export const checkReleasePrivacy = Effect.fn("pavra.checkReleasePrivacy")(function* (
+  bytes: Uint8Array,
+  notes: string,
+) {
+  if (privateKey.test(notes) || privateData.test(notes) || contactOrAddress.test(notes)) {
+    return yield* new InvalidApk({
+      message: "Remove personal details or credentials from the release notes.",
+    });
+  }
+  const unreadable = () => new InvalidApk({ message: "Could not inspect APK contents." });
+  const archive = yield* Effect.tryPromise({
+    try: () => JSZip.loadAsync(bytes),
+    catch: unreadable,
+  });
+  const decoder = new TextDecoder("latin1");
+  for (const entry of Object.values(archive.files)) {
+    if (entry.dir) continue;
+    if (privateFilename.test(entry.name) || privateData.test(entry.name)) {
+      return yield* new InvalidApk({
+        message: "The APK contains a private configuration or key file.",
+      });
+    }
+    const data = yield* Effect.tryPromise({
+      try: () => entry.async("uint8array"),
+      catch: unreadable,
+    });
+    const content = decoder.decode(data);
+    // Dependency notices include public contact information and the app ships demo addresses.
+    // Restrict the broader contact and address check to our own Expo config and release notes.
+    if (
+      privateKey.test(content) ||
+      privateData.test(content) ||
+      (entry.name === "assets/app.config" &&
+        (contactOrAddress.test(content) || /"tracesToken"\s*:\s*"[^"]+"/.test(content)))
+    ) {
+      return yield* new InvalidApk({
+        message: "The APK contains a possible credential or personal detail.",
+      });
+    }
+  }
+});
 
 const inspect = Effect.fn("pavra.inspectApk")(function* (bin: string, args: string[]) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -75,8 +158,31 @@ export const preparePavraRelease = Effect.fn("pavra.prepareRelease")(function* (
       message: "Expected a production Pavra ARM64 APK with a stable version.",
     });
   }
+  const resources = yield* inspect("aapt", ["dump", "--values", "resources", apk]);
+  if (!hasLocalDevServer(resources)) {
+    return yield* new InvalidApk({
+      message:
+        "Expected localhost for every React Native developer server resource. Use scripts/pavra-apk.gradle.",
+    });
+  }
+  const shallow = yield* inspect("git", ["rev-parse", "--is-shallow-repository"]);
+  const identities = yield* inspect("git", [
+    "--no-replace-objects",
+    "log",
+    "--no-show-signature",
+    "--format=%ae%x00%ce",
+    "refs/remotes/origin/main..HEAD",
+    "--",
+  ]);
+  if (shallow.trim() !== "false" || hasPrivateGitIdentities(identities)) {
+    return yield* new InvalidApk({
+      message:
+        "Use a complete Pavra checkout and GitHub noreply addresses for all product authors and committers.",
+    });
+  }
   const { tag, page, url } = pavraAndroidRelease(version);
   const bytes = yield* fs.readFile(apk);
+  yield* checkReleasePrivacy(bytes, options.notes);
   const sha256 = yield* digest.digestHex(Digest.sha256, bytes);
   const manifest = yield* encodeManifest({
     schema: 1,

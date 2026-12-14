@@ -130,13 +130,15 @@ cd android
   :app:createBundleReleaseJsAndAssets --rerun :app:assembleRelease
 ```
 
-The [Gradle init script](../../scripts/pavra-apk.gradle) keeps local checkout and cache paths out of the generated C++ libraries. The output is `app/build/outputs/apk/release/app-release.apk` relative to the Android project. The generated Gradle project uses a debug signature even for this release variant. Keep that intermediate file private.
+The [Gradle init script](../../scripts/pavra-apk.gradle) keeps local checkout and cache paths out of the generated C++ libraries. It also sets the React Native developer server address to `localhost`. Without this setting React Native embeds a network address from the build machine even in production. The output is `app/build/outputs/apk/release/app-release.apk` relative to the Android project. The generated Gradle project uses a debug signature even for this release variant. Keep that intermediate file private.
 
 ### Publish an Android release
 
 Increase the production version and Android `versionCode` in [app.config.ts](../../apps/mobile/app.config.ts) together before the next release. Update the expected version in [the config test](../../apps/mobile/app.config.test.ts). Build from the exact product commit you will tag. Keep a secure backup of the Pavra signing key and its password outside the repository. Losing this identity prevents in-place updates.
 
-From the repository root, put Android Build Tools 37 on `PATH`. Set `SIGNING` to the private signing directory and `OUT` to a fresh private staging directory. Supply the public summary in `NOTES`. The preparation command verifies the release certificate, package, architecture and alignment before generating the assets.
+Use a full clone with the upstream mirror at `origin/main`. Before committing, set `git config --local user.email` to your GitHub noreply address on each development machine. The release command checks both author and committer addresses across `origin/main..HEAD`.
+
+From the repository root, put Android Build Tools 37 on `PATH`. Set `SIGNING` to the private signing directory and `OUT` to a fresh private staging directory. Supply the public summary in `NOTES`. The preparation command verifies the release certificate, package, architecture, alignment and compiled developer server address. It screens APK entries and release notes for common credential and personal data patterns. Review the public notes and artifacts before uploading.
 
 ```sh
 export PATH="$JAVA_HOME/bin:$ANDROID_HOME/build-tools/37.0.0:$PATH"

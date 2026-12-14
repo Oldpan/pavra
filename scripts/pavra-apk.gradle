@@ -2,6 +2,8 @@
 // release libraries independent of both the checkout and the Gradle cache.
 gradle.beforeProject { project ->
     if (project.path != ':app') return
+    // React Native records a builder interface address even in non-debuggable APKs.
+    project.ext.set('reactNativeDevServerIp', 'localhost')
     project.pluginManager.withPlugin('com.android.application') {
         def flags = project.android.defaultConfig.externalNativeBuild.cmake.cppFlags
         def checkout = project.rootDir.parentFile.parentFile.parentFile

@@ -86,6 +86,52 @@ beforeEach(() => {
 });
 
 describe("CursorTextGeneration", () => {
+  it.effect("keeps private digests on the selected model with no tools or unsandboxed retry", () =>
+    Effect.gen(function* () {
+      const generation = yield* makeCursorTextGeneration(cursorSettings, {
+        CURSOR_API_KEY: "test",
+      });
+      const input = {
+        cwd: "/private-folder",
+        prompt: "summarize this test fixture",
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "grok-build"),
+      };
+      const digest = {
+        entries: [
+          {
+            index: 0,
+            note: "Prefers trains",
+            headline: "Route",
+            update: "Shortlist",
+            idea: "Check times",
+            reason: "Confirm departure",
+          },
+        ],
+      };
+      cursorSdkMock.prompt.mockResolvedValueOnce({
+        id: "digest",
+        status: "finished",
+        result: JSON.stringify(digest),
+      });
+      expect(yield* generation.generateAssistantDigest!(input)).toEqual(digest);
+      expect(cursorSdkMock.create.mock.calls[0]?.[0]).toMatchObject({
+        model: { id: "grok-build" },
+        tools: [],
+        local: {
+          cwd: "/isolated-text-generation",
+          settingSources: [],
+          sandboxOptions: { enabled: true },
+          enableAgentRetries: false,
+          store: { persistRunEvents: false },
+        },
+      });
+      cursorSdkMock.create.mockRejectedValueOnce(new Error("sandboxing is not supported"));
+      expect(yield* Effect.isFailure(generation.generateAssistantDigest!(input))).toBe(true);
+      expect(cursorSdkMock.create).toHaveBeenCalledTimes(2);
+      expect(cursorSdkMock.prompt).toHaveBeenCalledOnce();
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("resolves the browser credential for every request after an account change", () =>
     Effect.gen(function* () {
       let apiKey = "first-browser-key";
@@ -327,6 +373,25 @@ describe("CursorTextGeneration", () => {
       });
       expect(result.title).toBe("Worker title");
       expect(textGenerate).toHaveBeenCalledOnce();
+      const digest = {
+        entries: [{ index: 0, note: "", headline: "", update: "", idea: "", reason: "" }],
+      };
+      textGenerate.mockReturnValueOnce(
+        Effect.succeed({ id: "digest", status: "finished", result: JSON.stringify(digest) }),
+      );
+      expect(
+        yield* generation.generateAssistantDigest!({
+          cwd: "/private",
+          prompt: "test",
+          modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "grok-build" },
+        }),
+      ).toEqual(digest);
+      expect(textGenerate).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          requireSandbox: true,
+          model: { id: "grok-build" },
+        }),
+      );
       expect(cursorSdkMock.create).not.toHaveBeenCalled();
       expect(cursorSdkMock.storeOpen).not.toHaveBeenCalled();
     }).pipe(Effect.provide(layerTest)),

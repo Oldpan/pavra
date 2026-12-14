@@ -32,6 +32,7 @@ import { liveThreadShell, threadsLayerFor } from "../../McpToolAccess.testkit.ts
 import { PAVRA_BLOCKED_ORCHESTRATION_TOOLS, PAVRA_TASK_TOOL_NAME } from "../../pavraPolicy.ts";
 import { threadNotFound } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "../attachment/tools.ts";
+import { EnvironmentToolkit } from "../environment/tools.ts";
 import { OrchestratorToolkit } from "../orchestrator/tools.ts";
 import { ProjectToolkit } from "../project/tools.ts";
 import { ThreadToolkit } from "../thread/tools.ts";
@@ -410,7 +411,7 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       const assistant = yield* openSession(assistantCred.config.authorizationHeader);
       const side = yield* openSession(sideCred.config.authorizationHeader);
       const sideTools = (yield* side.listTools).map((tool) => tool.name);
-      expect(sideTools).not.toContain(PAVRA_TASK_TOOL_NAME);
+      expect(sideTools).toContain(PAVRA_TASK_TOOL_NAME);
       for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
         expect(sideTools).not.toContain(blocked);
       }
@@ -567,6 +568,16 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         expect(res.error?.message).toContain("not found");
       }
       expect(dispatchCalls).toHaveLength(2);
+      const sideNotify = yield* side.call(PAVRA_TASK_TOOL_NAME, {
+        action: "notify",
+        machineId: "mac-studio",
+        requestId: "req-1",
+        text: "Run the space tests",
+      });
+      expect(sideNotify.result?.structuredContent).toEqual({
+        message: `ok:${sideThreadId}:notify`,
+      });
+      expect(dispatchCalls.at(-1)?.callerThreadId).toBe(sideThreadId);
 
       const proxyBlocked = yield* supervisorProxy.call("tool_call", {
         name: "delegate_task",
@@ -638,7 +649,6 @@ it.effect(
         readonly [string, McpInvocationContext.McpInvocationScope, string]
       > = [
         ["outside client", clientScope(), "thread_credential_required"],
-        ["personal side chat", threadScope(sideThreadId), "capability_denied"],
         ["peer client", clientScope({ linked: true }), "thread_credential_required"],
         ["read-only client", clientScope({ access: "read-only" }), "thread_credential_required"],
         [
@@ -663,6 +673,11 @@ it.effect(
         [
           "subagent caller",
           threadScope(assistantThreadId, { subagent: true }),
+          "capability_denied",
+        ],
+        [
+          "side chat subagent caller",
+          threadScope(sideThreadId, { subagent: true }),
           "capability_denied",
         ],
         ["ordinary dev thread", threadScope(devThreadId), "capability_denied"],
@@ -698,6 +713,14 @@ it.effect(
       });
       expect(okPersonal.result).toEqual({ message: `handled:${assistantThreadId}` });
 
+      const okSideChat = yield* invokeDirect(threadScope(sideThreadId), {
+        action: "notify",
+        machineId: "mac-studio",
+        requestId: "side-req-1",
+        text: "Check Mac disk space",
+      });
+      expect(okSideChat.result).toEqual({ message: `handled:${sideThreadId}` });
+
       const okSupervisor = yield* invokeDirect(threadScope(supervisorThreadId), {
         action: "projects",
       });
@@ -708,7 +731,12 @@ it.effect(
         taskId: "missing",
       });
       expect(propagated.result).toMatchObject({ code: "task_not_found", message: "Unknown task." });
-      expect(dispatchCalls).toEqual([assistantThreadId, supervisorThreadId, supervisorThreadId]);
+      expect(dispatchCalls).toEqual([
+        assistantThreadId,
+        sideThreadId,
+        supervisorThreadId,
+        supervisorThreadId,
+      ]);
     }),
 );
 
@@ -740,8 +768,7 @@ it.effect(
       ]) {
         for (const toolName of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
           const outcome = yield* callTool(toolName, roleScope, {});
-          if (roleScope.thread?.threadId === sideThreadId)
-            expect(JSON.stringify(outcome)).not.toContain("pavra_task");
+          expect(JSON.stringify(outcome)).toContain(PAVRA_TASK_TOOL_NAME);
           expect(outcome, `${roleScope.thread?.threadId}:${toolName}`).toMatchObject({
             code: "capability_denied",
           });
@@ -756,6 +783,11 @@ it.effect(
         });
         expect(otherThreadWrite).toMatchObject({ code: "capability_denied" });
       }
+      expect(
+        yield* callTool("t3_thread_organize", threadScope(sideThreadId), {
+          threadId: assistantThreadId,
+        }),
+      ).toMatchObject({ code: "capability_denied" });
       expect(executed).toEqual([]);
       expect(forwarded).toEqual([]);
 
@@ -818,6 +850,7 @@ it("matches real registered T3 orchestration tool names in PAVRA_BLOCKED_ORCHEST
     ...Object.keys(ThreadToolkit.tools),
     ...Object.keys(ProjectToolkit.tools),
     ...Object.keys(AttachmentToolkit.tools),
+    ...Object.keys(EnvironmentToolkit.tools),
     ...Object.keys(WorktreeToolkit.tools),
     ...Object.keys(WorkflowToolkit.tools),
   ]);

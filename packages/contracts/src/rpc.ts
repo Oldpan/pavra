@@ -58,6 +58,12 @@ import {
   PavraTaskSummary,
 } from "./pavraAssistant.ts";
 import { PavraWorkspaceFrame, PavraWorkspaceUpdate } from "./pavraWorkspace.ts";
+import {
+  PavraJournal,
+  PavraJournalUpdate,
+  PavraSpacePage,
+  PavraSpacePageUpdate,
+} from "./pavraJournal.ts";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import {
@@ -538,6 +544,10 @@ export const WS_METHODS = {
   pavraAssistant: "pavra.assistant",
   pavraSubscribeWorkspace: "pavra.subscribeWorkspace",
   pavraUpdateWorkspace: "pavra.updateWorkspace",
+  pavraSubscribeJournal: "pavra.subscribeJournal",
+  pavraUpdateJournal: "pavra.updateJournal",
+  pavraSubscribeSpacePage: "pavra.subscribeSpacePage",
+  pavraUpdateSpacePage: "pavra.updateSpacePage",
   pavraSubscribeTasks: "pavra.subscribeTasks",
   pavraTaskDetails: "pavra.taskDetails",
   pavraCancelTask: "pavra.cancelTask",
@@ -1848,6 +1858,28 @@ const WsPavraUpdateWorkspaceRpc = Rpc.make(WS_METHODS.pavraUpdateWorkspace, {
   success: Schema.Void,
   error: PavraError,
 });
+const WsPavraSubscribeJournalRpc = Rpc.make(WS_METHODS.pavraSubscribeJournal, {
+  payload: Schema.Struct({ threadId: ThreadId }),
+  success: PavraJournal,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraUpdateJournalRpc = Rpc.make(WS_METHODS.pavraUpdateJournal, {
+  payload: PavraJournalUpdate,
+  success: Schema.Void,
+  error: PavraError,
+});
+const WsPavraSubscribeSpacePageRpc = Rpc.make(WS_METHODS.pavraSubscribeSpacePage, {
+  payload: Schema.Struct({ threadId: ThreadId, spaceId: PavraSpacePage.fields.spaceId }),
+  success: PavraSpacePage,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraUpdateSpacePageRpc = Rpc.make(WS_METHODS.pavraUpdateSpacePage, {
+  payload: PavraSpacePageUpdate,
+  success: PavraSpacePage,
+  error: PavraError,
+});
 const WsPavraSubscribeTasksRpc = Rpc.make(WS_METHODS.pavraSubscribeTasks, {
   payload: Schema.Struct({ threadId: ThreadId }),
   success: Schema.Array(PavraTaskSummary),
@@ -2924,6 +2956,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraAssistantRpc,
   WsPavraSubscribeWorkspaceRpc,
   WsPavraUpdateWorkspaceRpc,
+  WsPavraSubscribeJournalRpc,
+  WsPavraUpdateJournalRpc,
+  WsPavraSubscribeSpacePageRpc,
+  WsPavraUpdateSpacePageRpc,
   WsPavraSubscribeTasksRpc,
   WsPavraTaskDetailsRpc,
   WsPavraCancelTaskRpc,

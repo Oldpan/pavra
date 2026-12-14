@@ -11,6 +11,7 @@ import {
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
 import { PAVRA_PREFERENCE_CHARS } from "@t3tools/contracts";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -27,6 +28,7 @@ import {
   SquarePenIcon,
 } from "lucide-react";
 import { useState } from "react";
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
   Dialog,
@@ -43,6 +45,7 @@ import { useMobileSidebarOpener } from "~/components/ui/sidebar";
 import { Textarea } from "~/components/ui/textarea";
 import { cn, randomUUID } from "~/lib/utils";
 import { useProjects } from "~/state/entities";
+import { AssistantSpacePageBoundary } from "./AssistantSpacePage";
 
 type CommonProps = { readonly session: AssistantSession; readonly onClose: () => void };
 
@@ -52,20 +55,137 @@ export function AssistantDrawer({
   onSettings,
   onClose,
 }: CommonProps & { readonly onSettings: () => void; readonly initialSpaceId: string | null }) {
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const jcopy = pavraJournalCopy(m);
   const { workspace, openChat, edit } = session;
   const gt = useGT();
   const openSidebar = useMobileSidebarOpener();
+  const projects = projectChoices(session.threadRef.environmentId, useProjects());
   const [search, setSearch] = useState("");
   const [spaceId, selectSpace] = useState(initialSpaceId);
   const [showArchived, setArchived] = useState(false);
+  const [pageOpen, setPageOpen] = useState(false);
   const { space, spaces, chats, goals, archived, hasArchive, emptySearch } = workspaceDrawerRows(
     workspace,
     spaceId,
     search,
     showArchived,
   );
+  const viewingPage = session.journalSupported === true && space !== undefined && pageOpen;
+  const linkedProject = space?.projectId
+    ? (projects.find((project) => project.id === space.projectId)?.title ?? copy.unavailable)
+    : null;
   const create = () => edit({ type: "chat", ...(space ? { spaceId: space.id } : {}) });
+  const spaceOverviewBeforeCard = (
+    <>
+      {space && (
+        <Button
+          variant="ghost"
+          onClick={() => {
+            setPageOpen(false);
+            selectSpace(null);
+          }}
+        >
+          <ArrowLeftIcon />
+          {copy.allSpaces}
+        </Button>
+      )}
+      {space && linkedProject && (
+        <button
+          type="button"
+          className="mt-1 flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-xl px-3 text-start text-xs text-muted-foreground hover:bg-accent"
+          onClick={() => edit({ type: "space", space })}
+        >
+          <FolderIcon aria-hidden className="size-3.5 shrink-0" />
+          <span className="shrink-0">{copy.project}:</span>
+          <span className="min-w-0 truncate font-medium text-foreground/85">{linkedProject}</span>
+        </button>
+      )}
+      <button
+        type="button"
+        className={cn(
+          "flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-left hover:bg-accent",
+          session.threadRef.threadId === workspace.mainThreadId && "bg-muted font-medium",
+        )}
+        onClick={() => openChat(workspace.mainThreadId)}
+      >
+        <MessageCircleIcon className="size-4" />
+        {copy.main}
+      </button>
+    </>
+  );
+  const spaceOverviewAfterCard = (
+    <>
+      {space && (
+        <>
+          <div className="mt-4 flex items-center justify-between px-3">
+            <h3 className="text-xs text-muted-foreground">{copy.goals}</h3>
+            <Button
+              variant="ghost-muted"
+              size="icon"
+              aria-label={copy.newGoal}
+              onClick={() => edit({ type: "goal", spaceId: space.id })}
+            >
+              <PlusIcon />
+            </Button>
+          </div>
+          {goals.map((goal) => (
+            <button
+              type="button"
+              className={cn(
+                "block min-h-10 w-full cursor-pointer truncate rounded-lg px-3 text-start hover:bg-accent",
+                goal.completed && "text-muted-foreground line-through",
+              )}
+              key={goal.id}
+              onClick={() => edit({ type: "goal", goal })}
+            >
+              {goal.title}
+            </button>
+          ))}
+        </>
+      )}
+      <div className="mt-4 flex items-center justify-between border-t border-border pt-4 ps-3">
+        <h3 className="text-xs font-medium text-muted-foreground">
+          {archived ? copy.archived : copy.sideChats}
+        </h3>
+        {hasArchive && (
+          <Button
+            size="icon"
+            variant={archived ? "secondary" : "ghost-muted"}
+            aria-label={archived ? copy.sideChats : copy.archived}
+            aria-pressed={archived}
+            onClick={() => setArchived(!archived)}
+          >
+            <ArchiveIcon />
+          </Button>
+        )}
+      </div>
+      {chats.map((chat) => (
+        <div key={chat.threadId} className="flex items-center gap-1">
+          <button
+            type="button"
+            className={cn(
+              "min-h-11 min-w-0 flex-1 cursor-pointer truncate rounded-xl px-3 text-start hover:bg-accent",
+              session.threadRef.threadId === chat.threadId && "bg-muted font-medium",
+            )}
+            onClick={() => (archived ? edit({ type: "chat", chat }) : openChat(chat.threadId))}
+          >
+            {chat.title}
+          </button>
+          <Button
+            size="icon"
+            variant="ghost-muted"
+            aria-label={copy.editChat + " · " + chat.title}
+            onClick={() => edit({ type: "chat", chat })}
+          >
+            <EllipsisIcon />
+          </Button>
+        </div>
+      ))}
+      {emptySearch ? <p className="p-4 text-sm text-muted-foreground">{copy.emptySearch}</p> : null}
+    </>
+  );
   return (
     <Sheet
       open
@@ -73,176 +193,121 @@ export function AssistantDrawer({
         if (!open) onClose();
       }}
     >
-      <SheetPopup side="left">
+      <SheetPopup
+        side="left"
+        className={cn(
+          viewingPage && "w-[calc(100%-(--spacing(6)))] sm:w-[min(92vw,38rem)] sm:max-w-[38rem]",
+        )}
+      >
         <SheetHeader>
           <SheetTitle>
-            <span className="flex min-w-0 items-center gap-2">
+            <span className="flex min-w-0 items-center gap-2 pe-8">
               <span className="truncate">{space?.title ?? workspace.displayName}</span>
-              <Button
-                size="icon-sm"
-                variant="ghost-muted"
-                aria-label={space ? copy.editSpace : copy.rename}
-                onClick={() => edit(space ? { type: "space", space } : { type: "rename" })}
-              >
-                <PencilIcon />
-              </Button>
+              {viewingPage ? (
+                <Badge size="sm" variant="secondary">
+                  {jcopy.privatePage}
+                </Badge>
+              ) : (
+                <Button
+                  size="icon-sm"
+                  variant="ghost-muted"
+                  aria-label={space ? copy.editSpace : copy.rename}
+                  onClick={() => edit(space ? { type: "space", space } : { type: "rename" })}
+                >
+                  <PencilIcon />
+                </Button>
+              )}
             </span>
           </SheetTitle>
         </SheetHeader>
         <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
-          {space && (
-            <Button variant="ghost" onClick={() => selectSpace(null)}>
-              <ArrowLeftIcon />
-              {copy.allSpaces}
-            </Button>
-          )}
-          <button
-            type="button"
-            className={cn(
-              "flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-left hover:bg-accent",
-              session.threadRef.threadId === workspace.mainThreadId && "bg-muted font-medium",
-            )}
-            onClick={() => openChat(workspace.mainThreadId)}
-          >
-            <MessageCircleIcon className="size-4" />
-            {copy.main}
-          </button>
-          {openSidebar && !space && (
-            <button
-              type="button"
-              className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-start hover:bg-accent"
-              onClick={() => {
-                onClose();
-                openSidebar();
-              }}
-            >
-              <PanelLeftIcon className="size-4" />
-              {gt`Projects`} · {gt`Threads`}
-            </button>
-          )}
-          {!space && (
+          {space && session.journalSupported === true ? (
+            <AssistantSpacePageBoundary
+              key={space.id}
+              session={session}
+              space={space}
+              viewingPage={viewingPage}
+              onOpenPage={() => setPageOpen(true)}
+              onClosePage={() => setPageOpen(false)}
+              overviewBeforeCard={spaceOverviewBeforeCard}
+              overviewAfterCard={spaceOverviewAfterCard}
+            />
+          ) : (
             <>
-              <div className="mt-5 flex items-center justify-between px-3">
-                <h3 className="text-xs font-medium text-muted-foreground">{copy.spaces}</h3>
-              </div>
-              {spaces.map((item) => (
-                <div key={item.id} className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    className="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-xl px-3 hover:bg-accent"
-                    onClick={() => {
-                      selectSpace(item.id);
-                      setSearch("");
-                      setArchived(false);
-                    }}
-                  >
-                    <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-                    <span className="truncate">{item.title}</span>
-                    <ChevronRightIcon className="ms-auto size-3.5 shrink-0 text-muted-foreground" />
-                  </button>
-                  <Button
-                    size="icon"
-                    variant="ghost-muted"
-                    aria-label={copy.editSpace + " · " + item.title}
-                    onClick={() => edit({ type: "space", space: item })}
-                  >
-                    <EllipsisIcon />
-                  </Button>
-                </div>
-              ))}
-              {!search && (
-                <Button variant="ghost-muted" onClick={() => edit({ type: "space" })}>
-                  <PlusIcon />
-                  {copy.newSpace}
-                </Button>
-              )}
-            </>
-          )}
-          {space && (
-            <>
-              <div className="mt-4 flex items-center justify-between px-3">
-                <h3 className="text-xs text-muted-foreground">{copy.goals}</h3>
-                <Button
-                  variant="ghost-muted"
-                  size="icon"
-                  aria-label={copy.newGoal}
-                  onClick={() => edit({ type: "goal", spaceId: space.id })}
-                >
-                  <PlusIcon />
-                </Button>
-              </div>
-              {goals.map((goal) => (
+              {spaceOverviewBeforeCard}
+              {openSidebar && !space && (
                 <button
                   type="button"
-                  className={cn(
-                    "block min-h-10 w-full cursor-pointer truncate rounded-lg px-3 text-start hover:bg-accent",
-                    goal.completed && "text-muted-foreground line-through",
-                  )}
-                  key={goal.id}
-                  onClick={() => edit({ type: "goal", goal })}
+                  className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-start hover:bg-accent"
+                  onClick={() => {
+                    onClose();
+                    openSidebar();
+                  }}
                 >
-                  {goal.title}
+                  <PanelLeftIcon className="size-4" />
+                  {gt`Projects`} · {gt`Threads`}
                 </button>
-              ))}
+              )}
+              {!space && (
+                <>
+                  <div className="mt-5 flex items-center justify-between px-3">
+                    <h3 className="text-xs font-medium text-muted-foreground">{copy.spaces}</h3>
+                  </div>
+                  {spaces.map((item) => (
+                    <div key={item.id} className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        className="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-xl px-3 hover:bg-accent"
+                        onClick={() => {
+                          selectSpace(item.id);
+                          setPageOpen(false);
+                          setSearch("");
+                          setArchived(false);
+                        }}
+                      >
+                        <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="truncate">{item.title}</span>
+                        <ChevronRightIcon className="ms-auto size-3.5 shrink-0 text-muted-foreground" />
+                      </button>
+                      <Button
+                        size="icon"
+                        variant="ghost-muted"
+                        aria-label={copy.editSpace + " · " + item.title}
+                        onClick={() => edit({ type: "space", space: item })}
+                      >
+                        <EllipsisIcon />
+                      </Button>
+                    </div>
+                  ))}
+                  {!search && (
+                    <Button variant="ghost-muted" onClick={() => edit({ type: "space" })}>
+                      <PlusIcon />
+                      {copy.newSpace}
+                    </Button>
+                  )}
+                </>
+              )}
+              {spaceOverviewAfterCard}
             </>
           )}
-          <div className="mt-4 flex items-center justify-between border-t border-border pt-4 ps-3">
-            <h3 className="text-xs font-medium text-muted-foreground">
-              {archived ? copy.archived : copy.sideChats}
-            </h3>
-            {hasArchive && (
-              <Button
-                size="icon"
-                variant={archived ? "secondary" : "ghost-muted"}
-                aria-label={archived ? copy.sideChats : copy.archived}
-                aria-pressed={archived}
-                onClick={() => setArchived(!archived)}
-              >
-                <ArchiveIcon />
-              </Button>
-            )}
+        </div>
+        {!viewingPage && (
+          <div className="flex items-center gap-2 border-t border-border px-3 py-3">
+            <Button variant="secondary" size="icon" aria-label={copy.settings} onClick={onSettings}>
+              <SettingsIcon />
+            </Button>
+            <Input
+              type="search"
+              placeholder={copy.search}
+              aria-label={copy.search}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <Button variant="secondary" size="icon" aria-label={copy.newChat} onClick={create}>
+              <SquarePenIcon />
+            </Button>
           </div>
-          {chats.map((chat) => (
-            <div key={chat.threadId} className="flex items-center gap-1">
-              <button
-                type="button"
-                className={cn(
-                  "min-h-11 min-w-0 flex-1 cursor-pointer truncate rounded-xl px-3 text-start hover:bg-accent",
-                  session.threadRef.threadId === chat.threadId && "bg-muted font-medium",
-                )}
-                onClick={() => (archived ? edit({ type: "chat", chat }) : openChat(chat.threadId))}
-              >
-                {chat.title}
-              </button>
-              <Button
-                size="icon"
-                variant="ghost-muted"
-                aria-label={copy.editChat + " · " + chat.title}
-                onClick={() => edit({ type: "chat", chat })}
-              >
-                <EllipsisIcon />
-              </Button>
-            </div>
-          ))}
-          {emptySearch ? (
-            <p className="p-4 text-sm text-muted-foreground">{copy.emptySearch}</p>
-          ) : null}
-        </div>
-        <div className="flex items-center gap-2 border-t border-border px-3 py-3">
-          <Button variant="secondary" size="icon" aria-label={copy.settings} onClick={onSettings}>
-            <SettingsIcon />
-          </Button>
-          <Input
-            type="search"
-            placeholder={copy.search}
-            aria-label={copy.search}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <Button variant="secondary" size="icon" aria-label={copy.newChat} onClick={create}>
-            <SquarePenIcon />
-          </Button>
-        </div>
+        )}
       </SheetPopup>
     </Sheet>
   );
@@ -253,7 +318,9 @@ export function AssistantEditor({
   editor,
   onClose,
 }: CommonProps & { readonly editor: WorkspaceEditor }) {
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const jcopy = pavraJournalCopy(m);
   const { workspace } = session;
   const [form, setForm] = useState(() => initialWorkspaceForm(workspace, editor));
   const [initialProfile, setInitialProfile] = useState({
@@ -315,7 +382,13 @@ export function AssistantEditor({
         </DialogHeader>
         <DialogPanel>
           {removing ? (
-            <p>{space ? copy.removeSpace : copy.removeGoal}</p>
+            <p>
+              {space
+                ? session.journalSupported === true
+                  ? jcopy.deleteSpace
+                  : copy.removeSpace
+                : copy.removeGoal}
+            </p>
           ) : (
             <div className="flex flex-col gap-4">
               <Input
@@ -359,7 +432,7 @@ export function AssistantEditor({
                   {copy.quote}
                 </Button>
               )}
-              {editor.type !== "rename" && (
+              {editor.type !== "rename" && !chat?.pageEditor && (
                 <div className="grid gap-1.5">
                   <div className="text-xs text-muted-foreground">
                     {editor.type === "space" ? copy.project : copy.spaces}

@@ -31,6 +31,11 @@ import { cn } from "../../lib/cn";
 import { projectEnvironment } from "../../state/projects";
 import { environmentThreadDetails } from "../../state/threads";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
+import {
+  AssistantJournalLibrarySections,
+  AssistantJournalPreferencesToggle,
+  AssistantJournalStream,
+} from "./AssistantJournal";
 import { PavraTaskSheet } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
@@ -43,23 +48,8 @@ interface Props {
 }
 const noTasks: readonly PavraTaskSummary[] = [];
 export function AssistantPages(props: Props) {
-  const { threadRef, workspace } = props.session;
-  if (props.tasksSupported && threadRef.threadId === workspace.mainThreadId)
-    return <WithTasks {...props} />;
-  return (
-    <>
-      <Pages {...props} tasks={noTasks} />
-      {props.taskId && props.tasksSupported ? (
-        <PavraTaskSheet
-          key={props.taskId}
-          threadRef={{ environmentId: threadRef.environmentId, threadId: workspace.mainThreadId }}
-          task={props.taskId}
-          time={null}
-          onClose={props.onCloseTask}
-        />
-      ) : null}
-    </>
-  );
+  if (props.tasksSupported) return <WithTasks {...props} />;
+  return <Pages {...props} tasks={noTasks} />;
 }
 
 function WithTasks(props: Props) {
@@ -73,7 +63,7 @@ function WithTasks(props: Props) {
       <Pages {...props} tasks={tasks} />
       {props.taskId ? (
         <PavraTaskSheet
-          key={props.taskId}
+          key={`${threadRef.environmentId}:${threadRef.threadId}:${props.taskId}`}
           threadRef={threadRef}
           task={task ?? props.taskId}
           time={task?.updatedAt ? format(task.updatedAt) : null}
@@ -91,6 +81,8 @@ interface PageProps {
 function Pages({ tab, session, tasks }: PageProps & Pick<Props, "tab">) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [saved, setSaved] = useState(false);
+  const format = useMessageTimeFormatter();
+  const [showPreferences, setShowPreferences] = useState(false);
   const foreground = usePersonalChatTheme().foreground;
   return (
     <ScrollView
@@ -105,15 +97,24 @@ function Pages({ tab, session, tasks }: PageProps & Pick<Props, "tab">) {
               {copy[tab]}
             </Text>
             {tab === "feed" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={copy.saved}
-                accessibilityState={{ selected: saved }}
-                className="h-12 w-12 items-center justify-center active:opacity-60"
-                onPress={() => setSaved(!saved)}
-              >
-                <IconHeart color={foreground} fill={saved ? foreground : "none"} size={24} />
-              </Pressable>
+              <View className="flex-row items-center">
+                {session.journalSupported === true ? (
+                  <AssistantJournalPreferencesToggle
+                    session={session}
+                    expanded={showPreferences}
+                    onToggle={() => setShowPreferences(!showPreferences)}
+                  />
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={copy.saved}
+                  accessibilityState={{ selected: saved }}
+                  className="h-12 w-12 items-center justify-center active:opacity-60"
+                  onPress={() => setSaved(!saved)}
+                >
+                  <IconHeart color={foreground} fill={saved ? foreground : "none"} size={24} />
+                </Pressable>
+              </View>
             ) : null}
             {tab === "goals" ? (
               <IconButton
@@ -126,6 +127,23 @@ function Pages({ tab, session, tasks }: PageProps & Pick<Props, "tab">) {
         ) : null}
         {tab === "goals" ? (
           <Goals session={session} tasks={tasks} />
+        ) : session.journalSupported && tab !== "library" ? (
+          <AssistantJournalStream
+            tab={tab}
+            session={session}
+            tasks={tasks}
+            saved={saved}
+            showPreferences={showPreferences}
+            renderSaved={(entry) => (
+              <Activity
+                key={sourceKey(entry.source)}
+                item={entry}
+                session={session}
+                ideas={false}
+                time={entry.updatedAt ? format(entry.updatedAt) : null}
+              />
+            )}
+          />
         ) : (
           <Content tab={tab} session={session} tasks={tasks} saved={saved} />
         )}
@@ -320,7 +338,10 @@ function Content({
   tasks,
   tab,
   saved,
-}: PageProps & { readonly tab: "feed" | "ideas" | "library"; readonly saved: boolean }) {
+}: PageProps & {
+  readonly tab: "feed" | "ideas" | "library";
+  readonly saved: boolean;
+}) {
   const copy = pavraWorkspaceCopy(useMessages());
   const rows = useAtomValue(environmentThreadDetails.visibleTurnItemsAtom(session.threadRef));
   const { files, feed, ideas } = workspaceContent(
@@ -331,7 +352,7 @@ function Content({
   );
   const [limit, setLimit] = useState(12);
   const format = useMessageTimeFormatter();
-  if (tab === "library") return <Library files={files} session={session} />;
+  if (tab === "library") return <Library files={files} session={session} tasks={tasks} />;
   const entries = tab === "ideas" ? ideas : saved ? feed.filter((item) => item.saved) : feed;
   return (
     <>
@@ -357,9 +378,11 @@ function Content({
 function Library({
   files,
   session,
+  tasks,
 }: {
   readonly files: readonly AssistantFile[];
   readonly session: AssistantSession;
+  readonly tasks: readonly PavraTaskSummary[];
 }) {
   const copy = pavraWorkspaceCopy(useMessages());
   const theme = usePersonalChatTheme();
@@ -392,6 +415,9 @@ function Library({
           </Pressable>
         ))}
       </View>
+      {!media && session.journalSupported === true ? (
+        <AssistantJournalLibrarySections session={session} tasks={tasks} />
+      ) : null}
       {!media
         ? session.workspace.spaces.map((space) => (
             <View key={space.id} className="flex-row items-center">

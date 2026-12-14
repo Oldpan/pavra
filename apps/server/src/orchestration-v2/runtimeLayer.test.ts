@@ -79,6 +79,8 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PavraAssistant from "../pavra/PavraAssistant.ts";
+import * as PavraJournalService from "../pavra/PavraJournalService.ts";
+import { JournalWriter, layer as layerJournalWriter } from "../pavra/JournalWriter.ts";
 import * as PavraTaskEngine from "../pavra/PavraTaskEngine.ts";
 import { taskKey } from "../pavra/taskLedger.ts";
 import { assistantHome } from "../pavra/assistantHome.ts";
@@ -1220,10 +1222,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
   );
 });
 
-const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
-  layerProjectionReplayTest,
-  layerBaseRuntime,
-).pipe(
+const layerApplicationDataPlane = Layer.mergeAll(layerProjectionReplayTest, layerBaseRuntime).pipe(
   Layer.provideMerge(layerProjectServiceTest),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(McpSessionRegistryTestkit.layer),
@@ -1231,6 +1230,8 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
+);
+const layerSharedApplicationDataPlaneTest = layerApplicationDataPlane.pipe(
   Layer.provide(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerPlatformTest),
@@ -4435,6 +4436,251 @@ it.layer(layerSharedApplicationDataPlaneTest)("Pavra assistant", (it) => {
         ),
       ),
     ),
+  );
+});
+
+it.effect(
+  "Pavra private writing only uses the explicit account and drops results after reconfiguration",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const projectId = ProjectId.make("pavra-home-digest");
+      let catalog: ServerProvider = codexCatalog;
+      const calls: string[] = [];
+      const record = {
+        index: 0,
+        note: "Train travel",
+        headline: "",
+        update: "",
+        idea: "",
+        reason: "",
+      };
+      const entered = yield* Deferred.make<void>();
+      const released = yield* Deferred.make<void>();
+      let instance: ProviderInstance = {
+        ...providerInstance,
+        textGeneration: {
+          ...providerInstance.textGeneration,
+          generateAssistantDigest: (input) =>
+            Effect.gen(function* () {
+              assert.deepEqual(input.modelSelection, modelSelection);
+              assert.isTrue(yield* fs.exists(input.cwd).pipe(Effect.orDie));
+              calls.push(input.cwd);
+              if (input.prompt === "switch while running") {
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(released);
+              }
+              return { entries: [record] };
+            }),
+        },
+      };
+      const writerLayer = layerJournalWriter.pipe(
+        Layer.updateService(ProviderRegistry.ProviderRegistry, (value) => ({
+          ...value,
+          getProviders: Effect.sync(() => [catalog, geminiCatalog]),
+        })),
+        Layer.updateService(ProviderInstanceRegistry.ProviderInstanceRegistry, (value) => ({
+          ...value,
+          getInstance: (id) =>
+            Effect.sync(() => {
+              assert.equal(id, modelSelection.instanceId);
+              return instance;
+            }),
+        })),
+        Layer.provide(layerTestProviderInstanceRegistry),
+      );
+      yield* Effect.gen(function* () {
+        const writer = yield* JournalWriter;
+        const write = (prompt = "current chat") => writer.write(projectId, prompt);
+        assert.isNull(yield* write());
+        yield* settings.updateSettings({ pavraAssistantModel: modelSelection });
+        catalog = { ...codexCatalog, auth: { status: "unauthenticated" } };
+        assert.isNull(yield* write());
+        catalog = {
+          ...codexCatalog,
+          usageLimits: {
+            checkedAt: "2026-01-01T00:00:00.000Z",
+            windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 100 }],
+          },
+        };
+        assert.isNull(yield* write());
+        catalog = codexCatalog;
+        instance = { ...instance, enabled: false };
+        assert.isNull(yield* write());
+        assert.isEmpty(calls);
+        instance = { ...instance, enabled: true };
+        assert.deepEqual(yield* write(), [record]);
+        assert.isFalse(yield* fs.exists(calls[0]!));
+        const job = yield* Effect.forkChild(write("switch while running"));
+        yield* Deferred.await(entered);
+        yield* settings.updateSettings({
+          pavraAssistantModel: { instanceId: antigravityInstanceId, model: "gemini-test" },
+        });
+        yield* Deferred.succeed(released, undefined);
+        assert.isNull(yield* Fiber.join(job));
+        assert.lengthOf(calls, 2);
+        assert.notEqual(calls[0], calls[1]);
+        assert.isFalse(yield* fs.exists(calls[1]!));
+      }).pipe(Effect.provide(writerLayer));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, ServerSettings.layerTest({ pavraAssistantModel: null })),
+      ),
+    ),
+);
+
+const layerJournalTest = layerApplicationDataPlane.pipe(
+  Layer.provide(ServerSettings.layerTest({ pavraAssistantModel: modelSelection })),
+  Layer.updateService(ProviderRegistry.ProviderRegistry, (registry) => ({
+    ...registry,
+    getProviders: Effect.succeed([codexCatalog]),
+  })),
+  Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provide(layerPlatformTest),
+);
+it.layer(layerJournalTest)("Pavra private journal", (it) => {
+  it.effect(
+    "organizes a completed mobile turn from the real side-chat projection, without launching a turn",
+    () =>
+      Effect.gen(function* () {
+        const assistant = yield* PavraAssistant.PavraAssistant;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({ pavraAssistantModel: modelSelection });
+        const main = yield* assistant.request({ action: "open" });
+        const id = "8a2600f1-9c4c-48b9-aac2-580947aa24af";
+        yield* assistant.updateWorkspace({
+          threadId: main.threadId,
+          revision: 0,
+          change: { action: "newChat", id, spaceId: null, title: "周末" },
+        });
+        const threadId = ThreadId.make("pavra-assistant-side-" + id);
+        const calls: ProjectId[] = [];
+        const journal = yield* PavraJournalService.make.pipe(
+          Effect.provideService(JournalWriter, {
+            write: (projectId) =>
+              Effect.sync(() => {
+                calls.push(projectId);
+                return [
+                  {
+                    index: 0,
+                    note: "偏好火车",
+                    headline: "行程选择",
+                    update: "考虑高铁",
+                    idea: "确认时间",
+                    reason: "车次待定",
+                  },
+                ];
+              }),
+          }),
+        );
+        yield* threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("private-turn"),
+          createdBy: "user",
+          creationSource: "mobile",
+          threadId,
+          messageId: MessageId.make("trip"),
+          text: "我希望周末坐高铁出行。",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        const projection = yield* threads.getThreadProjection(threadId);
+        const run = projection.runs[0]!;
+        const now = yield* DateTime.now;
+        const sink = yield* EventSink.EventSinkV2;
+        const answerId = MessageId.make("itinerary");
+        const text = "周六去程和周日返程都有车。";
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("itinerary:answer"),
+              type: "message.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                id: answerId,
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                role: "assistant",
+                text,
+                attachments: [],
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "provider",
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("itinerary:item"),
+              type: "turn-item.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make("itinerary:item"),
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                providerThreadId: run.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 2,
+                status: "completed",
+                title: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                type: "assistant_message",
+                messageId: answerId,
+                text,
+                streaming: false,
+              },
+            },
+            {
+              id: EventId.make("itinerary:done"),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* journal.tick;
+        assert.isEmpty(calls);
+        yield* TestClock.adjust("5 minutes");
+        yield* journal.tick;
+        assert.deepEqual(calls, [main.projectId]);
+        const view = (thread: ThreadId) =>
+          journal.subscribe(thread).pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        const side = yield* view(threadId);
+        assert.deepEqual(
+          side.notes.map((note) => note.summary),
+          ["偏好火车"],
+        );
+        assert.deepEqual(side.feed[0]?.source, { kind: "message", threadId, messageId: answerId });
+        assert.isEmpty((yield* view(main.threadId)).notes);
+        assert.lengthOf((yield* threads.getThreadProjection(threadId)).runs, 1);
+      }).pipe(
+        Effect.provide(
+          PavraTaskEngine.layer.pipe(
+            Layer.provideMerge(PavraAssistant.layer),
+            Layer.provideMerge(
+              Layer.mergeAll(
+                layerWorkflowAgentThreadsDependencies,
+                layerServerConfig,
+                NodeCrypto.layer,
+              ),
+            ),
+          ),
+        ),
+      ),
   );
 });
 

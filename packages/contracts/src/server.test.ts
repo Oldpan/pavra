@@ -943,5 +943,53 @@ describe("sparse ServerSettings wire encoding", () => {
     if (fullSettings.type === "compactSnapshot") {
       expect(expandCompactServerConfig(fullSettings.config).settings.defaultAutoPull).toBe(true);
     }
+
+    const pavraBase = {
+      ...baseCompactConfig,
+      sparseSettings: {},
+      pavraAssistant: true as const,
+      pavraMachine: {
+        role: "coordinator" as const,
+        name: "Spark",
+        supervisorThreadId: "pavra-supervisor-spark",
+        taskProgress: true as const,
+      },
+    };
+    const oldHost = decodeServerConfigStreamEvent({
+      version: 1,
+      type: "compactSnapshot",
+      config: pavraBase,
+    });
+    expect(oldHost.type).toBe("compactSnapshot");
+    if (oldHost.type === "compactSnapshot") {
+      expect(expandCompactServerConfig(oldHost.config).pavraMachine?.sideChatTasks).toBeUndefined();
+      expect(expandCompactServerConfig(oldHost.config).pavraJournal).toBeUndefined();
+    }
+
+    const newHost = decodeServerConfigStreamEvent({
+      version: 1,
+      type: "compactSnapshot",
+      config: {
+        ...pavraBase,
+        pavraJournal: true,
+        pavraMachine: { ...pavraBase.pavraMachine, sideChatTasks: true as const },
+      },
+    });
+    expect(newHost.type).toBe("compactSnapshot");
+    if (newHost.type === "compactSnapshot") {
+      expect(expandCompactServerConfig(newHost.config).pavraMachine?.sideChatTasks).toBe(true);
+      expect(expandCompactServerConfig(newHost.config).pavraJournal).toBe(true);
+    }
+
+    expect(() =>
+      decodeServerConfigStreamEvent({
+        version: 1,
+        type: "compactSnapshot",
+        config: {
+          ...pavraBase,
+          pavraMachine: { ...pavraBase.pavraMachine, sideChatTasks: false },
+        },
+      }),
+    ).toThrow();
   });
 });

@@ -121,7 +121,24 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+export interface AssistantDigest {
+  /** Index in the current request only. Never send a conversation or message ID. */
+  readonly index: number;
+  readonly note: string;
+  readonly headline: string;
+  readonly update: string;
+  readonly idea: string;
+  readonly reason: string;
+}
+
 export interface ProviderTextGeneration {
+  /** Only implemented by drivers with an isolated, non-interactive text-only path. */
+  readonly generateAssistantDigest?: (input: {
+    readonly cwd: string;
+    readonly modelSelection: ModelSelection;
+    readonly prompt: string;
+  }) => Effect.Effect<{ readonly entries: readonly AssistantDigest[] }, TextGenerationError>;
+
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
   ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;

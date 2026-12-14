@@ -77,6 +77,10 @@ it("the empty thread the server made on Codex uses the agent that is set up", as
     .not.toBeInTheDocument();
   await expect.element(page.getByText(/Codex is not set up/)).not.toBeInTheDocument();
 
+  await expect
+    .element(page.getByRole("button", { name: "Toggle thread details panel" }))
+    .toBeVisible();
+
   // The first message goes to the agent the composer shows.
   const editor = page.getByTestId("composer-editor");
   // The send needs the project, which arrives with the shell snapshot.
@@ -151,6 +155,10 @@ it.each(["first use", "signed out"])(
     const setup = page.getByRole("button", { name: "Complete setup" });
     const editor = page.getByTestId("composer-editor");
     await expect.element(setup).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Toggle thread details panel" }))
+      .not.toBeInTheDocument();
+    expect(document.querySelector("[data-thread-details-card]")).toBeNull();
     await expect.element(editor).not.toBeInTheDocument();
     const starter = page.getByRole("button", { name: "Plan my day" });
     await expect.element(starter).not.toBeInTheDocument();

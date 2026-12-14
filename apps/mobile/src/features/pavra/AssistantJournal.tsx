@@ -1,0 +1,1358 @@
+import { PAVRA_SUMMARY_CHARS, PAVRA_TOPIC_CHARS, PAVRA_TOPICS_MAX } from "@t3tools/contracts";
+import { pavraTopicQuery, pavraNewsUrl } from "@t3tools/shared/pavra/news";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import IconBulb from "@tabler/icons-react-native/IconBulb";
+import IconHeart from "@tabler/icons-react-native/IconHeart";
+import {
+  clockTime,
+  journalDraft,
+  journalItemToActivity,
+  journalGoal,
+  topicRefreshState,
+  journalEntries,
+} from "@t3tools/client-runtime/pavra/journal";
+import {
+  saveChange,
+  type AssistantActivity,
+  type AssistantSession,
+} from "@t3tools/client-runtime/pavra/workspace";
+import type {
+  PavraJournal,
+  PavraJournalChange,
+  PavraJournalItem,
+  PavraJournalNote,
+  PavraJournalPreferences,
+  PavraSource,
+  PavraTaskSummary,
+} from "@t3tools/contracts";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { Image } from "expo-image";
+import { useMessages } from "gt-react-native";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Pressable, View } from "react-native";
+
+import { PAVRA_ASSISTANT_SOURCE } from "../../components/brandAssets";
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
+import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import { Notice } from "../../components/ui/Notice";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
+import { cn } from "../../lib/cn";
+import { useNowMinuteMs } from "../../lib/clock";
+import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { projectEnvironment } from "../../state/projects";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
+import {
+  buildQuietHoursPreferences,
+  createQuietHoursDraft,
+  evaluateQuietHoursDraft,
+  evaluateShareNoteConflict,
+  matchingJournalForThread,
+  normalizeShareSummary,
+  reloadQuietHoursDraft,
+  reloadShareNoteDraft,
+  type QuietHoursDraft,
+  type ShareNoteDraft,
+} from "./AssistantJournal.logic";
+import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+function useJournalMutation(session: AssistantSession) {
+  const canUpdate = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
+  );
+  const update = useAtomCommand(projectEnvironment.pavraUpdateJournal, { reportFailure: false });
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const inFlight = useRef(false);
+  const mounted = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async RPC completions after switching chats or unmounting.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const run = async (
+    key: string,
+    revision: string,
+    change: PavraJournalChange,
+  ): Promise<"ok" | "failed" | "aborted"> => {
+    if (!canUpdate || inFlight.current) return "aborted";
+    inFlight.current = true;
+    setBusyKey(key);
+    let outcome: Awaited<ReturnType<typeof update>>;
+    try {
+      outcome = await update({
+        environmentId: session.threadRef.environmentId,
+        input: { threadId: session.threadRef.threadId, revision, change },
+      });
+    } catch {
+      inFlight.current = false;
+      if (!mounted.current) return "aborted";
+      setBusyKey(null);
+      return "failed";
+    }
+    inFlight.current = false;
+    if (!mounted.current) return "aborted";
+    setBusyKey(null);
+    return outcome._tag === "Success" ? "ok" : "failed";
+  };
+
+  return { canUpdate, busy: busyKey !== null, busyKey, run };
+}
+
+function sourceDisplayLabel(
+  source: PavraJournalItem["source"],
+  session: AssistantSession,
+  tasks: readonly PavraTaskSummary[],
+  messages: ReturnType<typeof useMessages>,
+) {
+  const copy = pavraWorkspaceCopy(messages);
+  const taskCopy = pavraTaskCopy(messages);
+  if (source.kind === "news") return source.publisher;
+  if (source.kind === "task") {
+    const task = tasks.find((item) => item.id === source.taskId);
+    return task
+      ? `${task.machineName ?? taskCopy.unknownMachine} · ${pavraTaskStatusLabel(task.status, messages)}`
+      : taskCopy.tasks;
+  }
+  return source.threadId === session.workspace.mainThreadId
+    ? session.workspace.displayName
+    : (session.workspace.chats.find((chat) => chat.threadId === source.threadId)?.title ??
+        copy.savedExcerpt);
+}
+
+function IconAction({
+  icon,
+  label,
+  disabled = false,
+  onPress,
+}: {
+  readonly icon: AppSymbolName;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      hitSlop={4}
+      className={cn(
+        "h-11 w-11 items-center justify-center active:opacity-60",
+        disabled && "opacity-40",
+      )}
+    >
+      <SymbolView name={icon} size={20} tintColorClassName="accent-foreground-secondary" />
+    </Pressable>
+  );
+}
+
+export function AssistantJournalPreferencesToggle({
+  session,
+  expanded,
+  onToggle,
+}: {
+  readonly session: AssistantSession;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}) {
+  const canUpdate = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
+  );
+  const jCopy = pavraJournalCopy(useMessages());
+  const theme = usePersonalChatTheme();
+  if (!canUpdate) return null;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={jCopy.settings}
+      accessibilityState={{ expanded }}
+      onPress={onToggle}
+      className="h-12 w-12 items-center justify-center rounded-full active:opacity-60"
+      style={{ backgroundColor: expanded ? theme.controlFill : "transparent" }}
+    >
+      <SymbolView
+        name="slider.horizontal.3"
+        size={21}
+        tintColorClassName={expanded ? "accent-foreground" : "accent-foreground-secondary"}
+      />
+    </Pressable>
+  );
+}
+
+interface FeedProps {
+  readonly session: AssistantSession;
+  readonly tab: "feed" | "ideas";
+  readonly tasks: readonly PavraTaskSummary[];
+  readonly saved: boolean;
+  readonly showPreferences: boolean;
+  readonly renderSaved: (entry: AssistantActivity) => ReactNode;
+}
+export function AssistantJournalStream(props: FeedProps) {
+  const canUpdate = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(props.session.threadRef.environmentId),
+  );
+  return canUpdate ? <JournalStreamInner key={props.tab} {...props} /> : null;
+}
+function JournalStreamInner({
+  session,
+  tasks,
+  tab,
+  saved,
+  showPreferences,
+  renderSaved,
+}: FeedProps) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
+  const taskCopy = pavraTaskCopy(messages);
+  const format = useMessageTimeFormatter();
+  const journalAtom = projectEnvironment.pavraJournalAtom(session.threadRef);
+  const state = useAtomValue(journalAtom);
+  const retryLoad = useAtomRefresh(journalAtom);
+  const mutation = useJournalMutation(session);
+  const [limit, setLimit] = useState(12);
+  const [failedDismiss, setFailedDismiss] = useState<{
+    readonly itemId: string;
+    readonly revision: string;
+  } | null>(null);
+
+  const journal =
+    state._tag === "Success"
+      ? matchingJournalForThread(state.value, session.threadRef.threadId)
+      : null;
+  const entries = journalEntries(journal, tab, saved, session.workspace.saved);
+  const dismissItem = async (itemId: string, revision: string) => {
+    setFailedDismiss(null);
+    const status = await mutation.run(`dismiss:${itemId}`, revision, {
+      action: "dismiss",
+      itemId,
+    });
+    if (status === "failed") setFailedDismiss({ itemId, revision });
+  };
+
+  const dismissConflict =
+    failedDismiss !== null && journal !== null && journal.revision !== failedDismiss.revision;
+
+  return (
+    <>
+      {state._tag === "Failure" ? (
+        <View className="mb-3 flex-row items-center gap-2 rounded-2xl border border-border-subtle px-3 py-2">
+          <Text accessibilityRole="alert" className="min-w-0 flex-1 text-sm text-danger-foreground">
+            {copy.loadError}
+          </Text>
+          <Button size="compact" label={copy.reload} onPress={retryLoad} />
+        </View>
+      ) : null}
+      {tab === "feed" && showPreferences && journal ? (
+        <JournalPreferencesPanel
+          key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
+          journal={journal}
+          mutation={mutation}
+          format={format}
+        />
+      ) : null}
+      {failedDismiss ? (
+        <View className="mb-3 gap-2">
+          <Notice
+            tone="danger"
+            icon="exclamationmark.triangle"
+            message={dismissConflict ? jCopy.conflict : copy.saveError}
+            onDismiss={() => setFailedDismiss(null)}
+          />
+          {!dismissConflict && journal ? (
+            <Button
+              size="compact"
+              label={taskCopy.retry}
+              loading={mutation.busyKey === `dismiss:${failedDismiss.itemId}`}
+              disabled={mutation.busy}
+              onPress={() => void dismissItem(failedDismiss.itemId, failedDismiss.revision)}
+            />
+          ) : null}
+        </View>
+      ) : null}
+      {state._tag === "Initial" ? (
+        <View className="items-center py-8">
+          <AppActivityIndicator />
+        </View>
+      ) : (
+        <>
+          {!entries.length ? (
+            <View className="my-5 gap-2">
+              <Text className="text-base leading-relaxed text-foreground-muted">
+                {tab === "ideas" || saved ? copy.emptyIdeas : copy.emptyFeed}
+              </Text>
+              {journal && !saved ? (
+                <Text className="text-sm leading-relaxed text-foreground-muted">
+                  {jCopy.quietHint}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+          {entries
+            .slice(0, limit)
+            .map((entry) =>
+              entry.kind === "journal" && journal ? (
+                <JournalItemCard
+                  key={entry.item.id}
+                  item={entry.item}
+                  saved={entry.saved}
+                  ideas={tab === "ideas"}
+                  session={session}
+                  tasks={tasks}
+                  busy={mutation.busy}
+                  onDismiss={() => void dismissItem(entry.item.id, journal.revision)}
+                  time={format(
+                    entry.item.source.kind === "news"
+                      ? entry.item.source.publishedAt
+                      : entry.item.updatedAt,
+                  )}
+                />
+              ) : entry.kind === "saved" ? (
+                renderSaved(entry.item)
+              ) : null,
+            )}
+          {entries.length > limit ? (
+            <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 12)} />
+          ) : null}
+        </>
+      )}
+    </>
+  );
+}
+
+function JournalItemCard({
+  item,
+  saved,
+  ideas,
+  session,
+  tasks,
+  busy,
+  onDismiss,
+  time,
+}: {
+  readonly item: PavraJournalItem;
+  readonly saved: boolean;
+  readonly ideas: boolean;
+  readonly session: AssistantSession;
+  readonly tasks: readonly PavraTaskSummary[];
+  readonly busy: boolean;
+  readonly onDismiss: () => void;
+  readonly time: string | null;
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
+  const theme = usePersonalChatTheme();
+  const source = item.source;
+  const isNews = source.kind === "news";
+  const trustedNews = isNews && pavraNewsUrl(source.url) !== null;
+  const label = sourceDisplayLabel(source, session, tasks, messages);
+  const reasonLabel = jCopy[item.reason];
+  const reasonTone =
+    item.reason === "failed"
+      ? "text-danger-foreground"
+      : item.reason === "waiting"
+        ? "text-warning-foreground"
+        : "text-foreground-secondary";
+
+  const openSource = () => {
+    if (source.kind === "news") {
+      if (!trustedNews) {
+        Dialog.alert(copy.unavailable);
+        return;
+      }
+      void tryOpenExternalUrl(source.url, "external-link").then((opened) => {
+        if (!opened) Dialog.alert(copy.unavailable);
+      });
+      return;
+    }
+    session.openSource(source, item.detail || item.title);
+  };
+
+  const toggleSave = () => {
+    if (source.kind === "news") return;
+    const activity = journalItemToActivity(item, saved);
+    if (activity) void session.save(saveChange(source, activity.text, saved));
+  };
+
+  const discuss = () => {
+    if (session.draft) {
+      session.draft(journalDraft(copy.discussPrompt, item));
+      return;
+    }
+    const activity = journalItemToActivity(item, saved);
+    if (activity) session.discuss(activity);
+  };
+
+  const createGoal = () => session.edit(journalGoal(item, saved));
+
+  return (
+    <View className="flex-row items-start gap-3 border-b border-border-subtle pt-4 pb-2">
+      <View className="h-10 w-10 items-center justify-center">
+        {isNews ? (
+          <SymbolView name="globe" size={24} tintColorClassName="accent-foreground-secondary" />
+        ) : source.kind === "task" ? (
+          <SymbolView
+            name="server.rack"
+            size={24}
+            tintColorClassName="accent-foreground-secondary"
+          />
+        ) : ideas ? (
+          <IconBulb color={theme.secondary} size={25} />
+        ) : (
+          <Image
+            source={PAVRA_ASSISTANT_SOURCE}
+            accessible={false}
+            style={{ width: 38, height: 38 }}
+          />
+        )}
+      </View>
+      <View className="min-w-0 flex-1">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityHint={copy.source}
+          disabled={isNews && !trustedNews}
+          onPress={openSource}
+          className="gap-1.5 active:opacity-60"
+        >
+          <Text
+            className={cn("font-t3-semibold", ideas ? "text-lg" : "text-base")}
+            numberOfLines={3}
+          >
+            {item.title}
+          </Text>
+          <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+            <Text
+              numberOfLines={1}
+              className="min-w-0 shrink text-xs font-t3-medium text-foreground-muted"
+            >
+              {label}
+            </Text>
+            <View
+              className="rounded-full px-2 py-0.5"
+              style={{ backgroundColor: theme.controlFill }}
+            >
+              <Text className={cn("text-xs", reasonTone)}>{reasonLabel}</Text>
+            </View>
+            {time ? (
+              <Text className="text-xs text-foreground-muted tabular-nums">{time}</Text>
+            ) : null}
+          </View>
+          {item.detail ? (
+            <Text
+              className="text-base leading-relaxed text-foreground-secondary"
+              numberOfLines={ideas ? 4 : 6}
+            >
+              {item.detail}
+            </Text>
+          ) : null}
+        </Pressable>
+        <View className="mt-1 flex-row flex-wrap items-center">
+          {!isNews ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ selected: saved }}
+              accessibilityLabel={saved ? copy.unlike : copy.like}
+              onPress={toggleSave}
+              hitSlop={4}
+              className="h-11 w-11 justify-center active:opacity-60"
+            >
+              <IconHeart
+                color={theme.foreground}
+                fill={saved ? theme.foreground : "none"}
+                size={21}
+              />
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={copy.discuss}
+            disabled={!session.draft && isNews}
+            onPress={discuss}
+            className={cn(
+              "min-h-11 min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-60",
+              !session.draft && isNews && "opacity-40",
+            )}
+          >
+            <SymbolView name="bubble.left" size={19} tintColorClassName="accent-foreground" />
+            <Text numberOfLines={1} className="shrink font-t3-medium text-sm">
+              {copy.discuss}
+            </Text>
+          </Pressable>
+          <IconAction icon="plus" label={copy.newGoal} onPress={createGoal} />
+          <IconAction
+            icon={isNews ? "safari" : "info.circle"}
+            label={copy.source}
+            disabled={isNews && !trustedNews}
+            onPress={openSource}
+          />
+          <IconAction icon="xmark" label={jCopy.dismiss} disabled={busy} onPress={onDismiss} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+type FailedJournalAction = {
+  readonly key: string;
+  readonly revision: string;
+  readonly change: PavraJournalChange;
+};
+
+function JournalPreferencesPanel({
+  journal,
+  mutation,
+  format,
+}: {
+  readonly journal: PavraJournal;
+  readonly mutation: ReturnType<typeof useJournalMutation>;
+  readonly format: (iso: string) => string;
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
+  const taskCopy = pavraTaskCopy(messages);
+  const theme = usePersonalChatTheme();
+  const [quietDraft, setQuietDraft] = useState<QuietHoursDraft | null>(null);
+  const [topicDraft, setTopicDraft] = useState<{
+    readonly query: string;
+    readonly baseRevision: string;
+  } | null>(null);
+  const [failedAction, setFailedAction] = useState<FailedJournalAction | null>(null);
+  const [quietSaveFailed, setQuietSaveFailed] = useState(false);
+  const [topicAddFailed, setTopicAddFailed] = useState(false);
+  const now = useNowMinuteMs(journal.topics.length > 0);
+
+  const quietEval = evaluateQuietHoursDraft(quietDraft, journal);
+  const fromText = quietDraft?.fromText ?? clockTime(journal.preferences.quietFrom);
+  const untilText = quietDraft?.untilText ?? clockTime(journal.preferences.quietUntil);
+  const topicText = topicDraft?.query ?? "";
+  const normalizedTopic = pavraTopicQuery(topicText);
+  const topicConflict = topicDraft !== null && journal.revision !== topicDraft.baseRevision;
+  const failedConflict = failedAction !== null && journal.revision !== failedAction.revision;
+
+  const submitAction = async (key: string, revision: string, change: PavraJournalChange) => {
+    setFailedAction(null);
+    const status = await mutation.run(key, revision, change);
+    if (status === "failed") setFailedAction({ key, revision, change });
+    return status;
+  };
+
+  const togglePreference = (
+    field: "autoNotes" | "autoBriefs" | "importantReminders",
+    value: boolean,
+  ) => {
+    const next: PavraJournalPreferences = { ...journal.preferences, [field]: value };
+    void submitAction(`pref:${field}`, journal.revision, {
+      action: "preferences",
+      preferences: next,
+    });
+  };
+
+  const updateQuietField = (field: "fromText" | "untilText", value: string) => {
+    setQuietSaveFailed(false);
+    setQuietDraft((current) => ({
+      ...(current ?? createQuietHoursDraft(journal)),
+      [field]: value,
+    }));
+  };
+
+  const saveQuietHours = async () => {
+    if (!quietDraft) return;
+    const nextPrefs = buildQuietHoursPreferences(journal.preferences, quietEval);
+    if (!nextPrefs) return;
+    setQuietSaveFailed(false);
+    const status = await mutation.run("quiet", quietDraft.baseRevision, {
+      action: "preferences",
+      preferences: nextPrefs,
+    });
+    if (status === "ok") setQuietDraft(null);
+    else if (status === "failed") setQuietSaveFailed(true);
+  };
+
+  const addTopic = async () => {
+    if (!topicDraft || !normalizedTopic || topicConflict) return;
+    setTopicAddFailed(false);
+    const status = await mutation.run("addTopic", topicDraft.baseRevision, {
+      action: "addTopic",
+      query: normalizedTopic,
+    });
+    if (status === "ok") setTopicDraft(null);
+    else if (status === "failed") setTopicAddFailed(true);
+  };
+
+  const canAddMoreTopics = journal.topics.length < PAVRA_TOPICS_MAX;
+
+  return (
+    <View
+      className="mb-4 gap-3 rounded-2xl border p-4"
+      style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+    >
+      <View className="gap-1">
+        <Text accessibilityRole="header" className="font-t3-semibold text-base">
+          {jCopy.settings}
+        </Text>
+        <Text className="text-xs leading-relaxed text-foreground-muted">{jCopy.quietHint}</Text>
+        <Text className="text-xs leading-relaxed text-foreground-muted">{jCopy.modelHint}</Text>
+      </View>
+
+      {failedAction ? (
+        <View className="gap-2">
+          <Notice
+            tone="danger"
+            icon="exclamationmark.triangle"
+            message={failedConflict ? jCopy.conflict : copy.saveError}
+            onDismiss={() => setFailedAction(null)}
+          />
+          {!failedConflict ? (
+            <Button
+              size="compact"
+              label={taskCopy.retry}
+              disabled={mutation.busy}
+              loading={mutation.busyKey === failedAction.key}
+              onPress={() =>
+                void submitAction(failedAction.key, failedAction.revision, failedAction.change)
+              }
+            />
+          ) : null}
+        </View>
+      ) : null}
+
+      <PreferenceSwitchRow
+        label={jCopy.autoNotes}
+        value={journal.preferences.autoNotes}
+        disabled={mutation.busy}
+        onChange={(value) => togglePreference("autoNotes", value)}
+      />
+      <PreferenceSwitchRow
+        label={jCopy.autoBriefs}
+        value={journal.preferences.autoBriefs}
+        disabled={mutation.busy}
+        onChange={(value) => togglePreference("autoBriefs", value)}
+      />
+      <PreferenceSwitchRow
+        label={jCopy.importantReminders}
+        value={journal.preferences.importantReminders}
+        disabled={mutation.busy}
+        onChange={(value) => togglePreference("importantReminders", value)}
+      />
+
+      <View className="gap-2 border-t border-border-subtle pt-3">
+        <View className="flex-row gap-3">
+          <View className="min-w-0 flex-1 gap-1">
+            <Text className="text-xs font-t3-medium text-foreground-secondary">
+              {jCopy.quietFrom}
+            </Text>
+            <AppTextInput
+              accessibilityLabel={jCopy.quietFrom}
+              value={fromText}
+              onChangeText={(value) => updateQuietField("fromText", value)}
+              maxLength={5}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!mutation.busy}
+              className="min-h-11 px-3 py-2 text-sm tabular-nums"
+            />
+          </View>
+          <View className="min-w-0 flex-1 gap-1">
+            <Text className="text-xs font-t3-medium text-foreground-secondary">
+              {jCopy.quietUntil}
+            </Text>
+            <AppTextInput
+              accessibilityLabel={jCopy.quietUntil}
+              value={untilText}
+              onChangeText={(value) => updateQuietField("untilText", value)}
+              maxLength={5}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!mutation.busy}
+              className="min-h-11 px-3 py-2 text-sm tabular-nums"
+            />
+          </View>
+        </View>
+        <Text
+          className={cn(
+            "text-xs leading-relaxed",
+            quietDraft && !quietEval.valid ? "text-danger-foreground" : "text-foreground-muted",
+          )}
+        >
+          {jCopy.quietHours}
+        </Text>
+        {quietEval.conflict ? (
+          <View className="flex-row items-center gap-2">
+            <Button
+              size="compact"
+              label={copy.reload}
+              onPress={() => {
+                setQuietDraft((current) =>
+                  current ? reloadQuietHoursDraft(current, journal) : null,
+                );
+                setQuietSaveFailed(false);
+              }}
+            />
+            <Text
+              accessibilityRole="alert"
+              className="min-w-0 flex-1 text-xs text-danger-foreground"
+            >
+              {jCopy.conflict}
+            </Text>
+          </View>
+        ) : quietSaveFailed ? (
+          <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+            {copy.saveError}
+          </Text>
+        ) : null}
+        {quietDraft && (quietEval.dirty || quietSaveFailed) ? (
+          <View className="flex-row flex-wrap justify-end gap-2">
+            <Button
+              size="compact"
+              label={copy.cancel}
+              disabled={mutation.busy}
+              onPress={() => {
+                setQuietDraft(null);
+                setQuietSaveFailed(false);
+              }}
+            />
+            <Button
+              size="compact"
+              tone="contrast"
+              label={copy.save}
+              loading={mutation.busyKey === "quiet"}
+              disabled={mutation.busy || !quietEval.valid || quietEval.conflict || !quietEval.dirty}
+              onPress={() => void saveQuietHours()}
+            />
+          </View>
+        ) : null}
+      </View>
+
+      <View className="gap-2 border-t border-border-subtle pt-3">
+        <Text accessibilityRole="header" className="font-t3-semibold text-sm">
+          {jCopy.topics}
+        </Text>
+        <Text className="text-xs leading-relaxed text-foreground-muted">{jCopy.topicHint}</Text>
+
+        {canAddMoreTopics ? (
+          <View className="gap-2">
+            <View className="flex-row items-center gap-2">
+              <AppTextInput
+                accessibilityLabel={jCopy.query}
+                placeholder={jCopy.query}
+                value={topicText}
+                maxLength={PAVRA_TOPIC_CHARS}
+                editable={!mutation.busy}
+                returnKeyType="done"
+                onChangeText={(value) => {
+                  setTopicAddFailed(false);
+                  setTopicDraft((current) =>
+                    value
+                      ? { query: value, baseRevision: current?.baseRevision ?? journal.revision }
+                      : null,
+                  );
+                }}
+                onSubmitEditing={() => void addTopic()}
+                className="min-h-11 min-w-0 flex-1 px-3 py-2 text-sm"
+              />
+              <Button
+                size="compact"
+                tone="contrast"
+                label={jCopy.addTopic}
+                loading={mutation.busyKey === "addTopic"}
+                disabled={mutation.busy || !normalizedTopic || topicConflict}
+                onPress={() => void addTopic()}
+              />
+            </View>
+            {topicConflict ? (
+              <View className="flex-row items-center gap-2">
+                <Button
+                  size="compact"
+                  label={copy.reload}
+                  onPress={() => {
+                    setTopicAddFailed(false);
+                    setTopicDraft((current) =>
+                      current ? { ...current, baseRevision: journal.revision } : null,
+                    );
+                  }}
+                />
+                <Text
+                  accessibilityRole="alert"
+                  className="min-w-0 flex-1 text-xs text-danger-foreground"
+                >
+                  {jCopy.conflict}
+                </Text>
+              </View>
+            ) : topicAddFailed ? (
+              <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+                {copy.saveError}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        {journal.topics.map((topic) => {
+          const state = topicRefreshState(topic, journal.preferences.autoBriefs, now);
+          return (
+            <View key={topic.id} className="gap-2 border-t border-border-subtle pt-3">
+              <View className="flex-row flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                <Text className="min-w-0 shrink font-t3-medium text-sm">{topic.query}</Text>
+                {topic.lastCheckedAt ? (
+                  <Text className="text-xs text-foreground-muted tabular-nums">
+                    {format(topic.lastCheckedAt)}
+                  </Text>
+                ) : null}
+              </View>
+              {topic.failed ? (
+                <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+                  {jCopy.failedTopic}
+                </Text>
+              ) : null}
+              <View className="flex-row flex-wrap items-center gap-2">
+                <Button
+                  size="compact"
+                  tone={topic.enabled ? "secondary" : "contrast"}
+                  icon="globe"
+                  label={topic.enabled ? jCopy.disableTopic : jCopy.enableTopic}
+                  loading={mutation.busyKey === `enable:${topic.id}`}
+                  disabled={mutation.busy}
+                  onPress={() =>
+                    void submitAction(`enable:${topic.id}`, journal.revision, {
+                      action: "enableTopic",
+                      id: topic.id,
+                      enabled: !topic.enabled,
+                    })
+                  }
+                />
+                {topic.enabled ? (
+                  <Button
+                    size="compact"
+                    tone="secondary"
+                    icon="arrow.clockwise"
+                    label={jCopy[state]}
+                    loading={mutation.busyKey === `refresh:${topic.id}`}
+                    disabled={mutation.busy || state !== "refresh"}
+                    onPress={() =>
+                      void submitAction(`refresh:${topic.id}`, journal.revision, {
+                        action: "refreshTopic",
+                        id: topic.id,
+                      })
+                    }
+                  />
+                ) : null}
+                <Button
+                  size="compact"
+                  tone="text"
+                  icon="trash"
+                  label={copy.remove}
+                  loading={mutation.busyKey === `remove:${topic.id}`}
+                  disabled={mutation.busy}
+                  onPress={() =>
+                    void submitAction(`remove:${topic.id}`, journal.revision, {
+                      action: "removeTopic",
+                      id: topic.id,
+                    })
+                  }
+                />
+              </View>
+            </View>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+function PreferenceSwitchRow({
+  label,
+  value,
+  disabled,
+  onChange,
+}: {
+  readonly label: string;
+  readonly value: boolean;
+  readonly disabled: boolean;
+  readonly onChange: (next: boolean) => void;
+}) {
+  return (
+    <View className="min-h-11 flex-row items-center justify-between gap-3">
+      <Text className="min-w-0 flex-1 text-sm leading-snug">{label}</Text>
+      <ThemedSwitch
+        accessibilityLabel={label}
+        value={value}
+        disabled={disabled}
+        onValueChange={onChange}
+      />
+    </View>
+  );
+}
+
+export function AssistantJournalLibrarySections({
+  session,
+  tasks,
+}: {
+  readonly session: AssistantSession;
+  readonly tasks: readonly PavraTaskSummary[];
+}) {
+  const canUpdate = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
+  );
+  if (!canUpdate) return null;
+  return (
+    <JournalLibraryInner
+      key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
+      session={session}
+      tasks={tasks}
+    />
+  );
+}
+
+type ConfirmLibraryAction =
+  | { readonly kind: "forget"; readonly noteId: string; readonly revision: string }
+  | { readonly kind: "unshare"; readonly id: string; readonly revision: string };
+
+function JournalLibraryInner({
+  session,
+  tasks,
+}: {
+  readonly session: AssistantSession;
+  readonly tasks: readonly PavraTaskSummary[];
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
+  const taskCopy = pavraTaskCopy(messages);
+  const format = useMessageTimeFormatter();
+  const journalAtom = projectEnvironment.pavraJournalAtom(session.threadRef);
+  const state = useAtomValue(journalAtom);
+  const retryLoad = useAtomRefresh(journalAtom);
+  const mutation = useJournalMutation(session);
+  const [notesExpanded, setNotesExpanded] = useState(false);
+  const [sharedExpanded, setSharedExpanded] = useState(false);
+  const [confirming, setConfirming] = useState<ConfirmLibraryAction | null>(null);
+  const [actionFailed, setActionFailed] = useState<ConfirmLibraryAction | null>(null);
+  const [shareDraft, setShareDraft] = useState<ShareNoteDraft | null>(null);
+  const [shareFailed, setShareFailed] = useState(false);
+
+  const journal =
+    state._tag === "Success"
+      ? matchingJournalForThread(state.value, session.threadRef.threadId)
+      : null;
+
+  if (state._tag === "Failure") {
+    return (
+      <View className="mb-3 flex-row items-center gap-2 rounded-2xl border border-border-subtle px-3 py-2">
+        <Text accessibilityRole="alert" className="min-w-0 flex-1 text-sm text-danger-foreground">
+          {copy.loadError}
+        </Text>
+        <Button size="compact" label={copy.reload} onPress={retryLoad} />
+      </View>
+    );
+  }
+  if (!journal) return null;
+
+  const openShare = (note: PavraJournalNote) => {
+    setShareFailed(false);
+    setShareDraft({
+      noteId: note.id,
+      baseRevision: journal.revision,
+      initialSummary: note.summary,
+      summary: note.summary,
+    });
+  };
+
+  const confirmAction = async (action: ConfirmLibraryAction) => {
+    setActionFailed(null);
+    const key = action.kind === "forget" ? `forget:${action.noteId}` : `unshare:${action.id}`;
+    const change: PavraJournalChange =
+      action.kind === "forget"
+        ? { action: "forget", noteId: action.noteId }
+        : { action: "unshare", id: action.id };
+    const status = await mutation.run(key, action.revision, change);
+    if (status === "ok") setConfirming(null);
+    else if (status === "failed") setActionFailed(action);
+  };
+
+  const submitShare = async () => {
+    if (!shareDraft) return;
+    if (evaluateShareNoteConflict(shareDraft, journal) !== "none") return;
+    const summary = normalizeShareSummary(shareDraft.summary);
+    if (!summary) return;
+    setShareFailed(false);
+    const status = await mutation.run(`share:${shareDraft.noteId}`, shareDraft.baseRevision, {
+      action: "share",
+      noteId: shareDraft.noteId,
+      summary,
+    });
+    if (status === "ok") setShareDraft(null);
+    else if (status === "failed") setShareFailed(true);
+  };
+
+  const confirmConflict = confirming !== null && journal.revision !== confirming.revision;
+  const failedConflict = actionFailed !== null && journal.revision !== actionFailed.revision;
+
+  return (
+    <View className="mb-2 border-b border-border-subtle pb-2">
+      {actionFailed ? (
+        <View className="mb-2 gap-2">
+          <Notice
+            tone="danger"
+            icon="exclamationmark.triangle"
+            message={failedConflict ? jCopy.conflict : copy.saveError}
+            onDismiss={() => setActionFailed(null)}
+          />
+          {!failedConflict ? (
+            <Button
+              size="compact"
+              label={taskCopy.retry}
+              disabled={mutation.busy}
+              onPress={() => void confirmAction(actionFailed)}
+            />
+          ) : null}
+        </View>
+      ) : null}
+
+      <CollapsibleHeader
+        icon="text.alignleft"
+        title={jCopy.notes}
+        count={journal.notes.length}
+        expanded={notesExpanded}
+        onPress={() => setNotesExpanded(!notesExpanded)}
+      />
+      {notesExpanded ? (
+        <View className="gap-2 pb-3 pl-2">
+          <Text className="text-xs leading-relaxed text-foreground-muted">{jCopy.privateHint}</Text>
+          {!journal.notes.length ? (
+            <Text className="py-2 text-sm leading-relaxed text-foreground-muted">
+              {jCopy.noNotes}
+            </Text>
+          ) : null}
+          {journal.notes.map((note) => {
+            const isConfirming = confirming?.kind === "forget" && confirming.noteId === note.id;
+            const noteSource: PavraSource = note.source;
+            return (
+              <View key={note.id} className="gap-1.5 border-t border-border-subtle pt-3">
+                <Text selectable className="text-base leading-relaxed">
+                  {note.summary}
+                </Text>
+                <Text className="text-xs text-foreground-muted tabular-nums">
+                  {sourceDisplayLabel(noteSource, session, tasks, messages)} ·{" "}
+                  {format(note.updatedAt)}
+                </Text>
+                {isConfirming ? (
+                  <View className="gap-2 pt-1">
+                    {confirmConflict ? (
+                      <View className="flex-row items-center gap-2">
+                        <Button
+                          size="compact"
+                          label={copy.reload}
+                          onPress={() =>
+                            setConfirming({ ...confirming, revision: journal.revision })
+                          }
+                        />
+                        <Text
+                          accessibilityRole="alert"
+                          className="min-w-0 flex-1 text-xs text-danger-foreground"
+                        >
+                          {jCopy.conflict}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <View className="flex-row flex-wrap items-center gap-2">
+                      <Button
+                        size="compact"
+                        label={copy.cancel}
+                        disabled={mutation.busy}
+                        onPress={() => setConfirming(null)}
+                      />
+                      <Button
+                        size="compact"
+                        tone="danger"
+                        label={jCopy.forget}
+                        loading={mutation.busyKey === `forget:${note.id}`}
+                        disabled={mutation.busy || confirmConflict}
+                        onPress={() => void confirmAction(confirming)}
+                      />
+                    </View>
+                  </View>
+                ) : (
+                  <View className="flex-row flex-wrap items-center gap-2 pt-1">
+                    <Button
+                      size="compact"
+                      tone="secondary"
+                      icon="square.and.arrow.up"
+                      label={jCopy.share}
+                      disabled={mutation.busy}
+                      onPress={() => openShare(note)}
+                    />
+                    <Button
+                      size="compact"
+                      tone="text"
+                      icon="info.circle"
+                      label={copy.source}
+                      disabled={mutation.busy}
+                      onPress={() => session.openSource(noteSource, note.summary)}
+                    />
+                    <Button
+                      size="compact"
+                      tone="text"
+                      icon="trash"
+                      label={jCopy.forget}
+                      disabled={mutation.busy}
+                      onPress={() =>
+                        setConfirming({
+                          kind: "forget",
+                          noteId: note.id,
+                          revision: journal.revision,
+                        })
+                      }
+                    />
+                  </View>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      <CollapsibleHeader
+        icon="brain"
+        title={jCopy.shared}
+        count={journal.shared.length}
+        expanded={sharedExpanded}
+        onPress={() => setSharedExpanded(!sharedExpanded)}
+      />
+      {sharedExpanded ? (
+        <View className="gap-2 pb-3 pl-2">
+          <Text className="text-xs leading-relaxed text-foreground-muted">{jCopy.shareHint}</Text>
+          {journal.shared.map((entry) => {
+            const isConfirming = confirming?.kind === "unshare" && confirming.id === entry.id;
+            return (
+              <View key={entry.id} className="gap-1.5 border-t border-border-subtle pt-3">
+                <Text selectable className="text-base leading-relaxed">
+                  {entry.summary}
+                </Text>
+                <Text className="text-xs text-foreground-muted tabular-nums">
+                  {format(entry.updatedAt)}
+                </Text>
+                {isConfirming ? (
+                  <View className="gap-2 pt-1">
+                    {confirmConflict ? (
+                      <View className="flex-row items-center gap-2">
+                        <Button
+                          size="compact"
+                          label={copy.reload}
+                          onPress={() =>
+                            setConfirming({ ...confirming, revision: journal.revision })
+                          }
+                        />
+                        <Text
+                          accessibilityRole="alert"
+                          className="min-w-0 flex-1 text-xs text-danger-foreground"
+                        >
+                          {jCopy.conflict}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <View className="flex-row flex-wrap items-center gap-2">
+                      <Button
+                        size="compact"
+                        label={copy.cancel}
+                        disabled={mutation.busy}
+                        onPress={() => setConfirming(null)}
+                      />
+                      <Button
+                        size="compact"
+                        tone="danger"
+                        label={jCopy.unshare}
+                        loading={mutation.busyKey === `unshare:${entry.id}`}
+                        disabled={mutation.busy || confirmConflict}
+                        onPress={() => void confirmAction(confirming)}
+                      />
+                    </View>
+                  </View>
+                ) : (
+                  <View className="flex-row flex-wrap items-center gap-2 pt-1">
+                    <Button
+                      size="compact"
+                      tone="text"
+                      icon="xmark.circle"
+                      label={jCopy.unshare}
+                      disabled={mutation.busy}
+                      onPress={() =>
+                        setConfirming({
+                          kind: "unshare",
+                          id: entry.id,
+                          revision: journal.revision,
+                        })
+                      }
+                    />
+                  </View>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {shareDraft ? (
+        <ShareNoteSheet
+          draft={shareDraft}
+          journal={journal}
+          busy={mutation.busy}
+          failed={shareFailed}
+          onChange={(summary) => {
+            setShareFailed(false);
+            setShareDraft({ ...shareDraft, summary });
+          }}
+          onReload={() => {
+            setShareFailed(false);
+            setShareDraft(reloadShareNoteDraft(shareDraft, journal));
+          }}
+          onConfirm={() => void submitShare()}
+          onClose={() => {
+            setShareFailed(false);
+            setShareDraft(null);
+          }}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function CollapsibleHeader({
+  icon,
+  title,
+  count,
+  expanded,
+  onPress,
+}: {
+  readonly icon: AppSymbolName;
+  readonly title: string;
+  readonly count: number;
+  readonly expanded: boolean;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={count > 0 ? `${title} (${count})` : title}
+      accessibilityState={{ expanded }}
+      onPress={onPress}
+      className="min-h-14 flex-row items-center gap-4 py-2 active:opacity-60"
+    >
+      <SymbolView name={icon} size={23} tintColorClassName="accent-foreground-secondary" />
+      <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-base">
+        {title}
+      </Text>
+      {count > 0 ? (
+        <Text className="text-sm text-foreground-muted tabular-nums">{count}</Text>
+      ) : null}
+      <SymbolView
+        name={expanded ? "chevron.up" : "chevron.down"}
+        size={14}
+        tintColorClassName="accent-foreground-muted"
+      />
+    </Pressable>
+  );
+}
+
+function ShareNoteSheet({
+  draft,
+  journal,
+  busy,
+  failed,
+  onChange,
+  onReload,
+  onConfirm,
+  onClose,
+}: {
+  readonly draft: ShareNoteDraft;
+  readonly journal: PavraJournal;
+  readonly busy: boolean;
+  readonly failed: boolean;
+  readonly onChange: (summary: string) => void;
+  readonly onReload: () => void;
+  readonly onConfirm: () => void;
+  readonly onClose: () => void;
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
+  const theme = usePersonalChatTheme();
+  const conflict = evaluateShareNoteConflict(draft, journal);
+  const normalized = normalizeShareSummary(draft.summary);
+  const count = draft.summary.trim().length;
+
+  return (
+    <Sheet title={jCopy.share} dismissDisabled={busy} onClose={onClose}>
+      <SheetScrollView
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
+        contentContainerStyle={{ paddingHorizontal: 18, paddingTop: 14, gap: 14 }}
+      >
+        <Text className="text-sm leading-relaxed text-foreground-secondary">{jCopy.shareHint}</Text>
+        <View className="gap-1.5">
+          <AppTextInput
+            accessibilityLabel={jCopy.share}
+            value={draft.summary}
+            multiline
+            maxLength={PAVRA_SUMMARY_CHARS}
+            textAlignVertical="top"
+            className="min-h-28"
+            editable={!busy}
+            onChangeText={onChange}
+          />
+          <Text className="text-right text-xs text-foreground-muted tabular-nums">
+            {count}/{PAVRA_SUMMARY_CHARS}
+          </Text>
+        </View>
+        {normalized ? (
+          <View
+            className="gap-1.5 rounded-2xl border p-3.5"
+            style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+          >
+            <Text className="text-xs font-t3-medium text-foreground-muted">{jCopy.preview}</Text>
+            <Text className="text-base leading-relaxed">{normalized}</Text>
+          </View>
+        ) : null}
+        {!busy && conflict !== "none" ? (
+          <View className="flex-row items-center gap-2">
+            {conflict === "changed" ? (
+              <Button size="compact" label={copy.reload} onPress={onReload} />
+            ) : null}
+            <Text
+              accessibilityRole="alert"
+              className="min-w-0 flex-1 text-sm text-danger-foreground"
+            >
+              {conflict === "missing" ? copy.unavailable : jCopy.conflict}
+            </Text>
+          </View>
+        ) : null}
+        {!busy && conflict === "none" && failed ? (
+          <Notice tone="danger" icon="exclamationmark.triangle" message={copy.saveError} />
+        ) : null}
+        <View className="flex-row flex-wrap justify-end gap-2">
+          <Button label={copy.cancel} disabled={busy} onPress={onClose} />
+          <Button
+            tone="contrast"
+            label={jCopy.confirmShare}
+            loading={busy}
+            disabled={conflict !== "none" || normalized === null}
+            onPress={onConfirm}
+          />
+        </View>
+      </SheetScrollView>
+    </Sheet>
+  );
+}

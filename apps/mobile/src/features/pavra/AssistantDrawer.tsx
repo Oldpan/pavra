@@ -11,6 +11,7 @@ import {
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
 import { PAVRA_PREFERENCE_CHARS } from "@t3tools/contracts";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useState } from "react";
@@ -26,6 +27,7 @@ import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { cn } from "../../lib/cn";
 import { uuidv4 } from "../../lib/uuid";
 import { useProjects } from "../../state/entities";
+import { AssistantSpacePageDrawerSection, AssistantSpacePageSheet } from "./AssistantSpacePage";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 type CommonProps = { readonly session: AssistantSession; readonly onClose: () => void };
@@ -75,6 +77,7 @@ export function AssistantDrawer({
   const theme = usePersonalChatTheme();
   const [search, setSearch] = useState("");
   const [spaceId, selectSpace] = useState(initialSpaceId);
+  const [pageOpen, setPageOpen] = useState(false);
   const [showArchived, showArchive] = useState(false);
   const [limit, setLimit] = useState(24);
   const { space, spaces, chats, goals, hasArchive, archived, emptySearch } = workspaceDrawerRows(
@@ -89,218 +92,243 @@ export function AssistantDrawer({
   };
   const changeSpace = (id: string | null) => {
     setSearch("");
+    setPageOpen(false);
     selectSpace(id);
     showArchive(false);
     setLimit(24);
   };
   const create = () => edit({ type: "chat", ...(space ? { spaceId: space.id } : {}) });
+  const showPage = visible && session.journalSupported === true && space !== undefined && pageOpen;
   return (
-    <Modal
-      visible={visible}
-      animationType="fade"
-      statusBarTranslucent
-      navigationBarTranslucent
-      transparent
-      onRequestClose={onClose}
-    >
-      <SafeAreaProvider>
-        <View className="flex-1 flex-row bg-black/50">
-          <View style={{ width: "84%", maxWidth: 400, backgroundColor: theme.surface }}>
-            <SafeAreaView edges={["top", "left", "bottom"]} style={{ flex: 1 }}>
-              <View className="flex-row items-center gap-2 px-4 pt-4 pb-2">
-                <Text
-                  accessibilityRole="header"
-                  numberOfLines={1}
-                  className="min-w-0 flex-1 font-t3-semibold text-2xl"
-                >
-                  {space?.title ?? workspace.displayName}
-                </Text>
-                <Action
-                  label={space ? copy.editSpace : copy.rename}
-                  icon="pencil"
-                  onPress={() => edit(space ? { type: "space", space } : { type: "rename" })}
-                />
-              </View>
-              <ScrollView
-                keyboardShouldPersistTaps="handled"
-                keyboardDismissMode="on-drag"
-                style={{ flex: 1 }}
-                contentContainerStyle={{ paddingHorizontal: 10, paddingBottom: 16 }}
-              >
-                {space ? (
-                  <Button
-                    tone="text"
-                    icon="arrow.left"
-                    label={copy.allSpaces}
-                    onPress={() => changeSpace(null)}
+    <>
+      <Modal
+        visible={visible && !showPage}
+        animationType="fade"
+        statusBarTranslucent
+        navigationBarTranslucent
+        transparent
+        onRequestClose={onClose}
+      >
+        <SafeAreaProvider>
+          <View className="flex-1 flex-row bg-black/50">
+            <View style={{ width: "84%", maxWidth: 400, backgroundColor: theme.surface }}>
+              <SafeAreaView edges={["top", "left", "bottom"]} style={{ flex: 1 }}>
+                <View className="flex-row items-center gap-2 px-4 pt-4 pb-2">
+                  <Text
+                    accessibilityRole="header"
+                    numberOfLines={1}
+                    className="min-w-0 flex-1 font-t3-semibold text-2xl"
+                  >
+                    {space?.title ?? workspace.displayName}
+                  </Text>
+                  <Action
+                    label={space ? copy.editSpace : copy.rename}
+                    icon="pencil"
+                    onPress={() => edit(space ? { type: "space", space } : { type: "rename" })}
                   />
-                ) : null}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: threadRef.threadId === workspace.mainThreadId }}
-                  className="min-h-12 flex-row items-center gap-3 rounded-full px-3 active:opacity-60"
-                  style={{
-                    backgroundColor:
-                      threadRef.threadId === workspace.mainThreadId
-                        ? theme.controlFill
-                        : "transparent",
-                  }}
-                  onPress={() => openChat(workspace.mainThreadId)}
+                </View>
+                <ScrollView
+                  keyboardShouldPersistTaps="handled"
+                  keyboardDismissMode="on-drag"
+                  style={{ flex: 1 }}
+                  contentContainerStyle={{ paddingHorizontal: 10, paddingBottom: 16 }}
                 >
-                  <SymbolView name="bubble.left" size={21} tintColorClassName="accent-foreground" />
-                  <Text numberOfLines={1} className="shrink font-t3-medium text-base">
-                    {copy.main}
-                  </Text>
-                </Pressable>
-                {space ? (
-                  <>
-                    <View className="mt-3 flex-row items-center justify-between pl-3">
-                      <Text className="font-t3-medium text-sm text-foreground-muted">
-                        {copy.goals}
-                      </Text>
-                      <Action
-                        icon="plus"
-                        label={copy.newGoal}
-                        onPress={() => edit({ type: "goal", spaceId: space.id })}
-                      />
-                    </View>
-                    {goals.slice(0, limit).map((goal) => (
-                      <Pressable
-                        key={goal.id}
-                        accessibilityRole="button"
-                        className="min-h-12 justify-center px-3 active:opacity-60"
-                        onPress={() => edit({ type: "goal", goal })}
-                      >
-                        <Text
-                          numberOfLines={2}
-                          className={cn(
-                            "text-base",
-                            goal.completed && "text-foreground-muted line-through",
-                          )}
-                        >
-                          {goal.title}
-                        </Text>
-                      </Pressable>
-                    ))}
-                  </>
-                ) : (
-                  <>
-                    <Text className="mt-6 mb-2 px-3 font-t3-medium text-sm text-foreground-muted">
-                      {copy.spaces}
-                    </Text>
-                    {spaces.map((item) => (
-                      <View className="flex-row items-center" key={item.id}>
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() => changeSpace(item.id)}
-                          className="min-h-12 min-w-0 flex-1 flex-row items-center gap-3 px-3 active:opacity-60"
-                        >
-                          <SymbolView
-                            name="folder"
-                            size={21}
-                            tintColorClassName="accent-foreground-secondary"
-                          />
-                          <Text numberOfLines={1} className="shrink font-t3-medium text-base">
-                            {item.title}
-                          </Text>
-                        </Pressable>
-                        <Action
-                          icon="ellipsis"
-                          label={copy.editSpace + " · " + item.title}
-                          onPress={() => edit({ type: "space", space: item })}
-                        />
-                      </View>
-                    ))}
-                    {!search ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        className="min-h-12 flex-row items-center gap-3 px-3 active:opacity-60"
-                        onPress={() => edit({ type: "space" })}
-                      >
-                        <SymbolView
-                          name="plus"
-                          size={22}
-                          tintColorClassName="accent-foreground-muted"
-                        />
-                        <Text className="shrink text-base text-foreground-muted">
-                          {copy.newSpace}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </>
-                )}
-                <View className="mt-3 min-h-14 flex-row items-center justify-between border-t border-border-subtle pl-3">
-                  <Text className="shrink font-t3-medium text-sm text-foreground-muted">
-                    {archived ? copy.archived : copy.sideChats}
-                  </Text>
-                  {hasArchive ? (
-                    <Action
-                      icon="archivebox"
-                      label={archived ? copy.sideChats : copy.archived}
-                      active={archived}
-                      onPress={() => showArchive(!archived)}
+                  {space ? (
+                    <Button
+                      tone="text"
+                      icon="arrow.left"
+                      label={copy.allSpaces}
+                      onPress={() => changeSpace(null)}
                     />
                   ) : null}
-                </View>
-                {chats.slice(0, limit).map((chat) => (
-                  <View
-                    key={chat.threadId}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: threadRef.threadId === workspace.mainThreadId }}
+                    className="min-h-12 flex-row items-center gap-3 rounded-full px-3 active:opacity-60"
                     style={{
                       backgroundColor:
-                        threadRef.threadId === chat.threadId ? theme.controlFill : "transparent",
+                        threadRef.threadId === workspace.mainThreadId
+                          ? theme.controlFill
+                          : "transparent",
                     }}
-                    className="flex-row items-center rounded-full"
+                    onPress={() => openChat(workspace.mainThreadId)}
                   >
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: threadRef.threadId === chat.threadId }}
-                      onPress={() =>
-                        archived ? edit({ type: "chat", chat }) : openChat(chat.threadId)
-                      }
-                      className="min-h-12 min-w-0 flex-1 justify-center px-3 active:opacity-60"
-                    >
-                      <Text numberOfLines={1} className="text-base">
-                        {chat.title}
-                      </Text>
-                    </Pressable>
-                    <Action
-                      icon="ellipsis"
-                      label={copy.editChat + " · " + chat.title}
-                      onPress={() => edit({ type: "chat", chat })}
+                    <SymbolView
+                      name="bubble.left"
+                      size={21}
+                      tintColorClassName="accent-foreground"
                     />
+                    <Text numberOfLines={1} className="shrink font-t3-medium text-base">
+                      {copy.main}
+                    </Text>
+                  </Pressable>
+                  {space ? (
+                    <>
+                      {session.journalSupported === true && !search ? (
+                        <AssistantSpacePageDrawerSection
+                          session={session}
+                          space={space}
+                          onOpenPage={() => {
+                            Keyboard.dismiss();
+                            setPageOpen(true);
+                          }}
+                        />
+                      ) : null}
+                      <View className="mt-3 flex-row items-center justify-between pl-3">
+                        <Text className="font-t3-medium text-sm text-foreground-muted">
+                          {copy.goals}
+                        </Text>
+                        <Action
+                          icon="plus"
+                          label={copy.newGoal}
+                          onPress={() => edit({ type: "goal", spaceId: space.id })}
+                        />
+                      </View>
+                      {goals.slice(0, limit).map((goal) => (
+                        <Pressable
+                          key={goal.id}
+                          accessibilityRole="button"
+                          className="min-h-12 justify-center px-3 active:opacity-60"
+                          onPress={() => edit({ type: "goal", goal })}
+                        >
+                          <Text
+                            numberOfLines={2}
+                            className={cn(
+                              "text-base",
+                              goal.completed && "text-foreground-muted line-through",
+                            )}
+                          >
+                            {goal.title}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      <Text className="mt-6 mb-2 px-3 font-t3-medium text-sm text-foreground-muted">
+                        {copy.spaces}
+                      </Text>
+                      {spaces.map((item) => (
+                        <View className="flex-row items-center" key={item.id}>
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => changeSpace(item.id)}
+                            className="min-h-12 min-w-0 flex-1 flex-row items-center gap-3 px-3 active:opacity-60"
+                          >
+                            <SymbolView
+                              name="folder"
+                              size={21}
+                              tintColorClassName="accent-foreground-secondary"
+                            />
+                            <Text numberOfLines={1} className="shrink font-t3-medium text-base">
+                              {item.title}
+                            </Text>
+                          </Pressable>
+                          <Action
+                            icon="ellipsis"
+                            label={copy.editSpace + " · " + item.title}
+                            onPress={() => edit({ type: "space", space: item })}
+                          />
+                        </View>
+                      ))}
+                      {!search ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          className="min-h-12 flex-row items-center gap-3 px-3 active:opacity-60"
+                          onPress={() => edit({ type: "space" })}
+                        >
+                          <SymbolView
+                            name="plus"
+                            size={22}
+                            tintColorClassName="accent-foreground-muted"
+                          />
+                          <Text className="shrink text-base text-foreground-muted">
+                            {copy.newSpace}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </>
+                  )}
+                  <View className="mt-3 min-h-14 flex-row items-center justify-between border-t border-border-subtle pl-3">
+                    <Text className="shrink font-t3-medium text-sm text-foreground-muted">
+                      {archived ? copy.archived : copy.sideChats}
+                    </Text>
+                    {hasArchive ? (
+                      <Action
+                        icon="archivebox"
+                        label={archived ? copy.sideChats : copy.archived}
+                        active={archived}
+                        onPress={() => showArchive(!archived)}
+                      />
+                    ) : null}
                   </View>
-                ))}
-                {emptySearch ? (
-                  <Text className="p-3 text-foreground-muted">{copy.emptySearch}</Text>
-                ) : null}
-                {chats.length > limit || goals.length > limit ? (
-                  <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 24)} />
-                ) : null}
-              </ScrollView>
-              <View className="flex-row items-center gap-2 px-3 py-3">
-                <Action active icon="gearshape" label={copy.settings} onPress={onSettings} />
-                <AppTextInput
-                  accessibilityLabel={copy.search}
-                  placeholder={copy.search}
-                  value={search}
-                  onChangeText={setSearch}
-                  className="min-h-12 min-w-0 flex-1 rounded-full border-0 px-4 py-2"
-                  style={{ backgroundColor: theme.controlFill }}
-                  returnKeyType="search"
-                />
-                <Action active icon="square.and.pencil" label={copy.newChat} onPress={create} />
-              </View>
-            </SafeAreaView>
+                  {chats.slice(0, limit).map((chat) => (
+                    <View
+                      key={chat.threadId}
+                      style={{
+                        backgroundColor:
+                          threadRef.threadId === chat.threadId ? theme.controlFill : "transparent",
+                      }}
+                      className="flex-row items-center rounded-full"
+                    >
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: threadRef.threadId === chat.threadId }}
+                        onPress={() =>
+                          archived ? edit({ type: "chat", chat }) : openChat(chat.threadId)
+                        }
+                        className="min-h-12 min-w-0 flex-1 justify-center px-3 active:opacity-60"
+                      >
+                        <Text numberOfLines={1} className="text-base">
+                          {chat.title}
+                        </Text>
+                      </Pressable>
+                      <Action
+                        icon="ellipsis"
+                        label={copy.editChat + " · " + chat.title}
+                        onPress={() => edit({ type: "chat", chat })}
+                      />
+                    </View>
+                  ))}
+                  {emptySearch ? (
+                    <Text className="p-3 text-foreground-muted">{copy.emptySearch}</Text>
+                  ) : null}
+                  {chats.length > limit || goals.length > limit ? (
+                    <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 24)} />
+                  ) : null}
+                </ScrollView>
+                <View className="flex-row items-center gap-2 px-3 py-3">
+                  <Action active icon="gearshape" label={copy.settings} onPress={onSettings} />
+                  <AppTextInput
+                    accessibilityLabel={copy.search}
+                    placeholder={copy.search}
+                    value={search}
+                    onChangeText={setSearch}
+                    className="min-h-12 min-w-0 flex-1 rounded-full border-0 px-4 py-2"
+                    style={{ backgroundColor: theme.controlFill }}
+                    returnKeyType="search"
+                  />
+                  <Action active icon="square.and.pencil" label={copy.newChat} onPress={create} />
+                </View>
+              </SafeAreaView>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copy.close}
+              onPress={onClose}
+              className="flex-1"
+            />
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={copy.close}
-            onPress={onClose}
-            className="flex-1"
-          />
-        </View>
-      </SafeAreaProvider>
-    </Modal>
+        </SafeAreaProvider>
+      </Modal>
+      {showPage ? (
+        <AssistantSpacePageSheet
+          session={session}
+          space={space}
+          onClose={() => setPageOpen(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -309,7 +337,9 @@ export function AssistantEditor({
   editor,
   onClose,
 }: CommonProps & { readonly editor: WorkspaceEditor }) {
-  const copy = pavraWorkspaceCopy(useMessages());
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
   const { workspace } = session;
   const [form, setForm] = useState(() => initialWorkspaceForm(workspace, editor));
   const [initialProfile, setInitialProfile] = useState({
@@ -362,7 +392,13 @@ export function AssistantEditor({
         contentContainerStyle={{ paddingHorizontal: 18, paddingTop: 16, gap: 14 }}
       >
         {removing ? (
-          <Text className="text-base">{isSpace ? copy.removeSpace : copy.removeGoal}</Text>
+          <Text className="text-base">
+            {isSpace
+              ? session.journalSupported === true
+                ? jCopy.deleteSpace
+                : copy.removeSpace
+              : copy.removeGoal}
+          </Text>
         ) : (
           <>
             <AppTextInput
@@ -409,7 +445,7 @@ export function AssistantEditor({
                 onPress={() => setForm({ ...form, detail: editor.activity?.text ?? "" })}
               />
             ) : null}
-            {editor.type !== "rename" ? (
+            {editor.type !== "rename" && !chat?.pageEditor ? (
               <View className="gap-2">
                 <Text className="text-sm text-foreground-secondary">{label}</Text>
                 <Menu

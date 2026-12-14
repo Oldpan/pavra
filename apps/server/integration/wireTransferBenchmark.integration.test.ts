@@ -137,6 +137,7 @@ import * as ProviderSessionManager from "../src/orchestration-v2/ProviderSession
 import * as PullRequestSyncReactor from "../src/orchestration-v2/PullRequestSyncReactor.ts";
 import * as ThreadIssueService from "../src/orchestration-v2/ThreadIssueService.ts";
 import { PavraAssistant } from "../src/pavra/PavraAssistant.ts";
+import { PavraJournalService } from "../src/pavra/PavraJournalService.ts";
 import * as PavraTaskEngine from "../src/pavra/PavraTaskEngine.ts";
 import * as ThreadLaunchService from "../src/orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
@@ -1398,6 +1399,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         Layer.mock(StorageCleanup.StorageCleanup)({}),
         Layer.mock(DatabaseStorage.DatabaseStorage)({}),
         Layer.mock(PavraTaskEngine.PavraTaskEngine)({}),
+        Layer.mock(PavraJournalService)({}),
         Layer.mock(PavraAssistant)({
           network: null,
           provision: Effect.void,

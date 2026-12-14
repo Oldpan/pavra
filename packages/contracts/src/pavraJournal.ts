@@ -1,0 +1,155 @@
+import * as Schema from "effect/Schema";
+import { IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { PavraSource } from "./pavraWorkspace.ts";
+
+// Separate from workspace v1. A journal projection belongs to exactly one conversation.
+// Shared memory deliberately has neither a source identifier nor the original text.
+export const PAVRA_TOPIC_REFRESH_MS = 15 * 60_000;
+export const PAVRA_TOPIC_CHARS = 80;
+export const PAVRA_TOPICS_MAX = 8;
+export const PAVRA_SUMMARY_CHARS = 280;
+export const PAVRA_TOPIC_PATTERN =
+  /^[^\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF]+$/u;
+const id = Schema.String.check(Schema.isUUID());
+const key = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const summary = TrimmedNonEmptyString.check(Schema.isMaxLength(PAVRA_SUMMARY_CHARS));
+const topic = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(PAVRA_TOPIC_CHARS),
+  Schema.isPattern(PAVRA_TOPIC_PATTERN),
+);
+const minute = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1439 }));
+export const PavraJournalPreferences = Schema.Struct({
+  autoNotes: Schema.Boolean,
+  autoBriefs: Schema.Boolean,
+  importantReminders: Schema.Boolean,
+  // Local wall time on the reading device. Equal values disable the quiet window.
+  quietFrom: minute,
+  quietUntil: minute,
+});
+export type PavraJournalPreferences = typeof PavraJournalPreferences.Type;
+
+export const PavraJournalItem = Schema.Struct({
+  id: key,
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+  detail: Schema.String.check(Schema.isMaxLength(500)),
+  updatedAt: IsoDateTime,
+  reason: Schema.Literals([
+    "conversation",
+    "saved",
+    "waiting",
+    "failed",
+    "report",
+    "topic",
+    "followUp",
+    "decision",
+  ]),
+  source: Schema.Union([
+    PavraSource,
+    Schema.Struct({
+      kind: Schema.Literal("news"),
+      topicId: id,
+      url: Schema.String.check(Schema.isPattern(/^https:\/\//u), Schema.isMaxLength(2048)),
+      publisher: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
+      publishedAt: IsoDateTime,
+    }),
+  ]),
+});
+export type PavraJournalItem = typeof PavraJournalItem.Type;
+export const PavraJournalNote = Schema.Struct({
+  id: key,
+  summary,
+  source: PavraSource,
+  updatedAt: IsoDateTime,
+});
+export type PavraJournalNote = typeof PavraJournalNote.Type;
+export const PavraJournal = Schema.Struct({
+  threadId: ThreadId,
+  revision: key,
+  preferences: PavraJournalPreferences,
+  notes: Schema.Array(PavraJournalNote).check(Schema.isMaxLength(40)),
+  shared: Schema.Array(Schema.Struct({ id, summary, updatedAt: IsoDateTime })).check(
+    Schema.isMaxLength(40),
+  ),
+  topics: Schema.Array(
+    Schema.Struct({
+      id,
+      query: topic,
+      enabled: Schema.Boolean,
+      refreshing: Schema.optionalKey(Schema.Literal(true)),
+      lastCheckedAt: Schema.NullOr(IsoDateTime),
+      failed: Schema.Boolean,
+    }),
+  ).check(Schema.isMaxLength(PAVRA_TOPICS_MAX)),
+  feed: Schema.Array(PavraJournalItem).check(Schema.isMaxLength(24)),
+  ideas: Schema.Array(PavraJournalItem).check(Schema.isMaxLength(12)),
+  // Only ids of still relevant, unacknowledged items in this conversation's feed.
+  reminders: Schema.Array(key).check(Schema.isMaxLength(24)),
+});
+export type PavraJournal = typeof PavraJournal.Type;
+export const PavraJournalChange = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("preferences"), preferences: PavraJournalPreferences }),
+  Schema.Struct({ action: Schema.Literal("share"), noteId: key, summary }),
+  Schema.Struct({ action: Schema.Literal("forget"), noteId: key }),
+  Schema.Struct({ action: Schema.Literal("unshare"), id }),
+  Schema.Struct({ action: Schema.Literal("dismiss"), itemId: key }),
+  Schema.Struct({ action: Schema.Literal("acknowledge"), itemId: key }),
+  Schema.Struct({ action: Schema.Literal("addTopic"), query: topic }),
+  Schema.Struct({ action: Schema.Literal("enableTopic"), id, enabled: Schema.Boolean }),
+  Schema.Struct({ action: Schema.Literal("removeTopic"), id }),
+  Schema.Struct({ action: Schema.Literal("refreshTopic"), id }),
+]);
+export type PavraJournalChange = typeof PavraJournalChange.Type;
+export const PavraJournalUpdate = Schema.Struct({
+  threadId: ThreadId,
+  revision: key,
+  change: PavraJournalChange,
+});
+export type PavraJournalUpdate = typeof PavraJournalUpdate.Type;
+
+// A bounded, declarative page. Clients interpret headings, checklists and choices as native
+// controls and render everything else as text. No remote resources or executable markup.
+export const PAVRA_PAGE_CHARS = 6_000;
+export const PAVRA_PAGE_HISTORY = 12;
+const content = TrimmedNonEmptyString.check(Schema.isMaxLength(PAVRA_PAGE_CHARS));
+const version = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+export const PavraSpacePage = Schema.Struct({
+  spaceId: id,
+  revision: key,
+  editorThreadId: Schema.NullOr(ThreadId),
+  editorArchived: Schema.Boolean,
+  proposal: Schema.NullOr(
+    Schema.Struct({
+      content,
+      messageId: TrimmedNonEmptyString.check(Schema.isMaxLength(300)),
+      updatedAt: IsoDateTime,
+    }),
+  ),
+  // Newest first. Restoring creates a fresh version without destroying later edits.
+  versions: Schema.Array(
+    Schema.Struct({
+      version,
+      content,
+      updatedAt: IsoDateTime,
+      restoredFrom: Schema.NullOr(version),
+    }),
+  ).check(Schema.isMaxLength(PAVRA_PAGE_HISTORY)),
+});
+export type PavraSpacePage = typeof PavraSpacePage.Type;
+export const PavraSpacePageChange = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("openEditor") }),
+  Schema.Struct({
+    action: Schema.Literal("toggle"),
+    row: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThan(PAVRA_PAGE_CHARS)),
+  }),
+  Schema.Struct({ action: Schema.Literal("publish"), content }),
+  Schema.Struct({ action: Schema.Literal("dismissProposal") }),
+  Schema.Struct({ action: Schema.Literal("restore"), version }),
+]);
+export type PavraSpacePageChange = typeof PavraSpacePageChange.Type;
+export const PavraSpacePageUpdate = Schema.Struct({
+  threadId: ThreadId,
+  spaceId: id,
+  revision: key,
+  change: PavraSpacePageChange,
+});
+export type PavraSpacePageUpdate = typeof PavraSpacePageUpdate.Type;

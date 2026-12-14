@@ -18,7 +18,7 @@ export function isPavraTaskProgressSupported(input: {
     (machine.role === "coordinator" &&
       input.serverConfig?.pavraAssistant === true &&
       isPavraPersonalThread(input.threadId) &&
-      !isPavraSideChat(input.threadId))
+      (!isPavraSideChat(input.threadId) || machine.sideChatTasks === true))
   );
 }
 

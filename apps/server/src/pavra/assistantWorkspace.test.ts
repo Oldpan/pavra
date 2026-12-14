@@ -7,6 +7,12 @@ import { afterEach, expect, it } from "@effect/vitest";
 import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
+  MessageId,
+  RunId,
+  TurnItemId,
+  type OrchestrationV2ProjectedTurnItem,
+  type PavraJournal,
+  type PavraJournalChange,
   OrchestrationDispatchCommandError,
   PAVRA_ASSISTANT_PROJECT_PREFIX,
   PAVRA_SIDE_CHAT_PREFIX,
@@ -44,6 +50,11 @@ import { layerEmpty as layerEmptyProviders } from "../provider/ProviderRegistry.
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as PavraAssistant from "./PavraAssistant.ts";
 import * as PavraTaskEngine from "./PavraTaskEngine.ts";
+import * as PavraJournalService from "./PavraJournalService.ts";
+import { JournalWriter } from "./JournalWriter.ts";
+import { TopicNewsFetch } from "./topicNews.ts";
+import { conversationFile, pageFile, sharedFile } from "./journalStore.ts";
+import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { taskLedger } from "./taskLedger.ts";
 import {
   assistantHome,
@@ -95,6 +106,7 @@ interface FakeThreadRecord {
   worktreePath: string | null;
   archivedAt: DateTime.Utc | null;
   deletedAt: DateTime.Utc | null;
+  timeline?: readonly OrchestrationV2ProjectedTurnItem[];
 }
 
 function toProject(record: FakeProjectRecord): Project {
@@ -131,7 +143,8 @@ function toThreadShell(record: FakeThreadRecord): OrchestrationV2ThreadShell {
     },
     forkedFrom: null,
     activeProviderThreadId: null,
-    latestRunId: null,
+    latestRunId: record.timeline?.at(-1)?.item.runId ?? null,
+    latestRunCompletedAt: record.timeline?.at(-1)?.item.completedAt ?? null,
     activeRunId: null,
     status: "idle",
     pendingRuntimeRequest: null,
@@ -228,6 +241,12 @@ function makeHarness(options: HarnessOptions) {
   } as unknown as ProjectService["Service"];
 
   const threadService = {
+    getTimelinePage: (id: ThreadId, options: { limit: number; view?: string }) =>
+      Effect.sync(() => {
+        expect(options.view).toBe("messages");
+        expect(options.limit).toBeLessThanOrEqual(32);
+        return { items: threadMap.get(id)?.timeline?.slice(-options.limit) ?? [] };
+      }),
     getShellSnapshot: ({ threadIds }: { readonly threadIds: readonly ThreadId[] }) =>
       Effect.sync(() => {
         const rows = threadIds.flatMap((id) => {
@@ -399,14 +418,18 @@ it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on 
     const coordinatorDir = yield* Effect.promise(makeTempStateDir);
     yield* Effect.promise(() => writeNetworkFile(coordinatorDir, "coordinator"));
     const coordinator = yield* makeHarness({ stateDir: coordinatorDir }).buildAssistant();
+    yield* coordinator.provision;
     expect(coordinator.features().pavraWorkspace).toBe(true);
+    expect(coordinator.features().pavraMachine?.sideChatTasks).toBe(true);
 
     const memberDir = yield* Effect.promise(makeTempStateDir);
     yield* Effect.promise(() => writeNetworkFile(memberDir, "member"));
     const memberHarness = makeHarness({ stateDir: memberDir });
     const member = yield* memberHarness.buildAssistant();
+    yield* member.provision;
     expect(member.features().pavraWorkspace).toBeUndefined();
     expect(member.features().pavraAssistant).toBeUndefined();
+    expect(member.features().pavraMachine?.sideChatTasks).toBeUndefined();
 
     // Even if a stale personal binding exists on disk, a member machine must refuse workspace access.
     const staleHome = assistantHome(memberDir, "personal");
@@ -927,7 +950,7 @@ it.effect(
       expect(launchCall.delegatedFrom).toBeUndefined();
       expect(launchCall.linkOrigin).toBeUndefined();
 
-      // Side chat gets NO main-session memory and NO supervisor/pavra_task authority.
+      // Side chat gets NO main-session memory, NO chat/space leaks, and gets bounded pavra_task guidance on a coordinator.
       const home = assistantHome(stateDir, "personal");
       const binding = yield* assistant.resolve("personal");
       const sideCwd = yield* Effect.promise(() => sideChatHome(stateDir, binding, sideChatId));
@@ -941,7 +964,8 @@ it.effect(
       const sideTurnContext = yield* assistantTurnContext(turn);
       expect(yield* assistantTurnContext({ ...turn, validateOnly: true })).toBe("");
       expect(sideTurnContext).not.toContain("TOP_SECRET_PERSONAL_NOTE");
-      expect(sideTurnContext).not.toContain("pavra_task");
+      expect(sideTurnContext).toContain("pavra_task");
+      expect(sideTurnContext).toContain("only the necessary task text");
       expect(sideTurnContext).not.toContain("Trip ideas");
       expect(
         yield* Effect.isFailure(assistantTurnContext({ ...turn, cwd: home.directory(binding) })),
@@ -965,12 +989,16 @@ it.effect(
         Effect.provide(harness.dependencies),
         Effect.provideService(PavraAssistant.PavraAssistant, assistant),
       );
-      expect(
-        Result.isFailure(yield* Effect.result(taskEngine.run(sideChatId, { action: "machines" }))),
-      ).toBe(true);
+      const sideMachines = yield* taskEngine.run(sideChatId, { action: "machines" });
+      expect(sideMachines.message).toContain(assistant.network!.id);
       expect(Result.isFailure(yield* Effect.result(taskEngine.details(sideChatId, TASK_ID)))).toBe(
         true,
       );
+      expect(
+        Result.isFailure(
+          yield* Effect.result(taskEngine.run(spoofedInProject, { action: "machines" })),
+        ),
+      ).toBe(true);
 
       // Idempotent duplicate newChat (both original revision and current revision) launches once.
       yield* assistant.updateWorkspace(newChatRequest);
@@ -1085,8 +1113,11 @@ it.effect(
         title: "Weekend trip",
         archived: true,
       });
-      // Soft archive does not archive the native thread.
+      // Soft archive does not archive the native thread, and archived side chat context instructs not to start new tasks.
       expect(harness.threadMap.get(sideChatId)?.archivedAt).toBeNull();
+      const archivedTurnContext = yield* assistantTurnContext(turn);
+      expect(archivedTurnContext).toContain("archived");
+      expect(archivedTurnContext).toContain("do not start new machine tasks");
 
       yield* assistant.updateWorkspace({
         threadId: sideChatId,
@@ -1205,6 +1236,9 @@ it.effect(
           thread: { id, projectId, worktreePath: null },
         });
       };
+      const sideStandaloneText = yield* profile(side);
+      expect(sideStandaloneText).toContain("Machine supervisors are unavailable");
+      expect(sideStandaloneText).not.toContain("pavra_task");
       for (const thread of [main, side]) {
         const text = yield* profile(thread);
         expect(text).toContain('"displayName":"Wisp"');
@@ -1335,5 +1369,915 @@ it.effect(
       yield* macStream.stop;
       yield* phoneStream.stop;
       yield* sideStream.stop;
+    }),
+);
+
+it.effect(
+  "resolves personal conversations across standalone and coordinator hosts without deadlocking and scopes task saves to the owning chat",
+  () =>
+    Effect.gen(function* () {
+      // 1. Standalone host supports resolvePersonalConversation without deadlocking while serial is held.
+      const standaloneDir = yield* Effect.promise(makeTempStateDir);
+      const launchEntered = yield* Deferred.make<void>();
+      const releaseLaunch = yield* Deferred.make<void>();
+      let blockLaunch = false;
+      const standaloneHarness = makeHarness({
+        stateDir: standaloneDir,
+        onLaunch: () =>
+          blockLaunch
+            ? Deferred.succeed(launchEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseLaunch)),
+              )
+            : Effect.void,
+      });
+      const standalone = yield* standaloneHarness.buildAssistant();
+      const mainStandalone = yield* standalone.request({ action: "open" });
+
+      const linkedProject = ProjectId.make("project-linked-space");
+      standaloneHarness.addProject(linkedProject, { workspaceRoot: "/nonexistent/linked" });
+      yield* standalone.updateWorkspace({
+        threadId: mainStandalone.threadId,
+        revision: 0,
+        change: { action: "space", id: UUID_1, title: "Product", projectId: linkedProject },
+      });
+      yield* standalone.updateWorkspace({
+        threadId: mainStandalone.threadId,
+        revision: 1,
+        change: { action: "newChat", id: UUID_2, title: "Space chat", spaceId: UUID_1 },
+      });
+      const spaceSideChat = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_2);
+      const standaloneBinding = yield* standalone.resolve("personal");
+
+      expect(yield* standalone.resolvePersonalConversation(mainStandalone.threadId)).toEqual({
+        binding: standaloneBinding,
+        projectId: standaloneBinding.projectId,
+        archived: false,
+      });
+      // Space-linked side chat returns its own side-chat projectId, never the space's linked project.
+      const resolvedSide = yield* standalone.resolvePersonalConversation(spaceSideChat);
+      expect(resolvedSide).toEqual({
+        binding: standaloneBinding,
+        projectId: sideChatProjectId(standaloneBinding, spaceSideChat),
+        archived: false,
+      });
+      expect(resolvedSide.projectId).not.toBe(linkedProject);
+
+      // Soft archive reflects archived=true and restores to archived=false.
+      yield* standalone.updateWorkspace({
+        threadId: spaceSideChat,
+        revision: 2,
+        change: {
+          action: "chat",
+          threadId: spaceSideChat,
+          title: "Space chat",
+          spaceId: UUID_1,
+          archived: true,
+        },
+      });
+      expect((yield* standalone.resolvePersonalConversation(spaceSideChat)).archived).toBe(true);
+      yield* standalone.updateWorkspace({
+        threadId: spaceSideChat,
+        revision: 3,
+        change: {
+          action: "chat",
+          threadId: spaceSideChat,
+          title: "Space chat",
+          spaceId: UUID_1,
+          archived: false,
+        },
+      });
+      expect((yield* standalone.resolvePersonalConversation(spaceSideChat)).archived).toBe(false);
+
+      // Calling resolvePersonalConversation while updateWorkspace holds PavraAssistant's serial lock must not deadlock.
+      blockLaunch = true;
+      const lockedWrite = yield* standalone
+        .updateWorkspace({
+          threadId: mainStandalone.threadId,
+          revision: 4,
+          change: { action: "newChat", id: UUID_3, title: "Concurrent", spaceId: null },
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(launchEntered);
+      expect(yield* standalone.resolvePersonalConversation(spaceSideChat)).toEqual(resolvedSide);
+      yield* Deferred.succeed(releaseLaunch, undefined);
+      yield* Fiber.join(lockedWrite);
+
+      // Invalid, unregistered, worktree, deleted, and ordinary callers fail resolvePersonalConversation.
+      const ordinary = ThreadId.make("ordinary-chat");
+      standaloneHarness.addThread(ordinary, linkedProject);
+      const spoofedSide = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_5);
+      standaloneHarness.addThread(spoofedSide, sideChatProjectId(standaloneBinding, spoofedSide));
+      for (const bad of [ordinary, spoofedSide]) {
+        expect(
+          Result.isFailure(yield* Effect.result(standalone.resolvePersonalConversation(bad))),
+        ).toBe(true);
+      }
+      standaloneHarness.threadMap.get(spaceSideChat)!.worktreePath = "/tmp/wt";
+      expect(
+        Result.isFailure(
+          yield* Effect.result(standalone.resolvePersonalConversation(spaceSideChat)),
+        ),
+      ).toBe(true);
+      standaloneHarness.threadMap.get(spaceSideChat)!.worktreePath = null;
+      standaloneHarness.projectMap.get(resolvedSide.projectId)!.deletedAt =
+        "2026-12-13T14:00:00.000Z";
+      expect(
+        Result.isFailure(
+          yield* Effect.result(standalone.resolvePersonalConversation(spaceSideChat)),
+        ),
+      ).toBe(true);
+
+      // 2. Coordinator host: space-linked side chat dispatches tasks and task-source saves stay isolated per conversation.
+      const coordinatorDir = yield* Effect.promise(makeTempStateDir);
+      yield* Effect.promise(() => writeNetworkFile(coordinatorDir, "coordinator"));
+      const coordHarness = makeHarness({ stateDir: coordinatorDir });
+      const coordAssistant = yield* coordHarness.buildAssistant();
+      yield* coordAssistant.provision;
+      const coordMain = yield* coordAssistant.request({ action: "open" });
+      const coordLinked = ProjectId.make("coord-linked");
+      coordHarness.addProject(coordLinked);
+      yield* coordAssistant.updateWorkspace({
+        threadId: coordMain.threadId,
+        revision: 0,
+        change: { action: "space", id: UUID_1, title: "Work", projectId: coordLinked },
+      });
+      yield* coordAssistant.updateWorkspace({
+        threadId: coordMain.threadId,
+        revision: 1,
+        change: { action: "newChat", id: UUID_2, title: "Work side", spaceId: UUID_1 },
+      });
+      const coordSide = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_2);
+      const coordEngine = yield* PavraTaskEngine.make.pipe(
+        Effect.provide(coordHarness.dependencies),
+        Effect.provideService(PavraAssistant.PavraAssistant, coordAssistant),
+      );
+      const notified = yield* coordEngine.run(coordSide, {
+        action: "notify",
+        machineId: coordAssistant.network!.id,
+        requestId: "space-task-1",
+        text: "Run status check",
+      });
+      const sideTaskId = (JSON.parse(notified.message) as { readonly taskId: string }).taskId;
+
+      // Main chat cannot save the side chat's task; side chat can save its own task.
+      expect(
+        yield* Effect.isFailure(
+          coordAssistant.updateWorkspace({
+            threadId: coordMain.threadId,
+            revision: 2,
+            change: {
+              action: "save",
+              source: { kind: "task", taskId: sideTaskId },
+              text: "Cross-chat leak attempt",
+            },
+          }),
+        ),
+      ).toBe(true);
+      yield* coordAssistant.updateWorkspace({
+        threadId: coordSide,
+        revision: 2,
+        change: {
+          action: "save",
+          source: { kind: "task", taskId: sideTaskId },
+          text: "Side chat task excerpt",
+        },
+      });
+      expect(
+        Option.getOrThrow(yield* firstWorkspace(coordAssistant, coordSide)).saved[0]?.source,
+      ).toEqual({ kind: "task", taskId: sideTaskId });
+    }),
+);
+
+const journalHarness = Effect.fn("test.journalHarness")(function* (role?: "coordinator") {
+  const stateDir = yield* Effect.promise(makeTempStateDir);
+  if (role) yield* Effect.promise(() => writeNetworkFile(stateDir, role));
+  const h = makeHarness({ stateDir });
+  const assistant = yield* h.buildAssistant();
+  if (role) yield* assistant.provision;
+  const main = yield* assistant.request({ action: "open" });
+  const binding = yield* assistant.resolve("personal");
+  const prompts: string[] = [];
+  const results = [
+    {
+      index: 0,
+      note: "私有整理",
+      headline: "完成选择",
+      update: "本次讨论的进展",
+      idea: "准备验证",
+      reason: "用户尚未验收",
+    },
+  ];
+  const build = () =>
+    PavraJournalService.make.pipe(
+      Effect.provideServiceEffect(PavraTaskEngine.PavraTaskEngine, PavraTaskEngine.make),
+      Effect.provideService(PavraAssistant.PavraAssistant, assistant),
+      Effect.provideService(JournalWriter, {
+        write: (_project, prompt) =>
+          Effect.sync(() => {
+            prompts.push(prompt);
+            return results;
+          }),
+      }),
+      Effect.provide(h.dependencies),
+    );
+  const service = yield* build();
+  const view = (id: ThreadId) =>
+    service.subscribe(id).pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+  const set = (current: PavraJournal, change: PavraJournalChange) =>
+    service.update({ threadId: current.threadId, revision: current.revision, change });
+  const context = (id: ThreadId) => {
+    const thread = h.threadMap.get(id)!;
+    return assistantTurnContext({
+      stateDir,
+      thread,
+      cwd: h.projectMap.get(thread.projectId)!.workspaceRoot,
+    });
+  };
+  function reply(threadId: ThreadId, at: DateTime.Utc, text: string, turn = "one") {
+    const common = {
+      threadId,
+      runId: RunId.make(turn),
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      title: null,
+      startedAt: at,
+      completedAt: at,
+      updatedAt: at,
+      status: "completed" as const,
+    };
+    const request = {
+      ...common,
+      ordinal: 0,
+      type: "user_message",
+      id: TurnItemId.make(turn + "-user"),
+      messageId: MessageId.make(turn + "-user"),
+      text: "我希望默认使用中文，只在这里保留个人原文",
+      createdBy: "user",
+      creationSource: "mobile",
+      attachments: [],
+      inputIntent: "turn_start",
+    } as const;
+    const answer = {
+      ...common,
+      ordinal: 1,
+      type: "assistant_message",
+      id: TurnItemId.make(turn + "-response"),
+      messageId: MessageId.make(turn + "-response"),
+      text,
+      streaming: false,
+    } as const;
+    h.threadMap.get(threadId)!.timeline = [request, answer].map((item, position) => ({
+      item,
+      position,
+      visibility: "local",
+      sourceItemId: item.id,
+      sourceThreadId: threadId,
+    }));
+  }
+  return {
+    assistant,
+    main,
+    stateDir,
+    h,
+    binding,
+    service,
+    view,
+    set,
+    context,
+    reply,
+    prompts,
+    results,
+    build,
+  };
+});
+
+it.effect(
+  "organizes only idle personal turns and shares only the edited summary after confirmation",
+  () =>
+    Effect.gen(function* () {
+      const {
+        main,
+        assistant,
+        binding,
+        service,
+        view,
+        set,
+        context,
+        stateDir,
+        reply,
+        prompts,
+        build,
+      } = yield* journalHarness();
+      yield* assistant.updateWorkspace({
+        threadId: main.threadId,
+        revision: 0,
+        change: { action: "newChat", id: UUID_1, title: "周末", spaceId: null },
+      });
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      reply(side, yield* DateTime.now, "我会在这个对话里保留。后续需要验证吗？");
+      yield* service.tick;
+      expect(prompts).toHaveLength(0);
+      yield* TestClock.adjust("5 minutes");
+      yield* service.tick;
+      yield* service.tick;
+      expect(prompts).toHaveLength(1);
+      const privateView = yield* view(side);
+      expect(privateView.notes.map((note) => note.summary)).toEqual(["私有整理"]);
+      expect(privateView.ideas[0]?.title).toBe("准备验证");
+      expect(privateView.feed[0]?.title).toBe("完成选择");
+      expect((yield* view(main.threadId)).notes).toEqual([]);
+      expect(yield* context(side)).toContain("私有整理");
+      expect(yield* context(main.threadId)).not.toContain("私有整理");
+      const noteId = privateView.notes[0]!.id;
+      const share = { action: "share", noteId, summary: "偏好中文回复" } as const;
+      expect(isDispatchError(yield* set(yield* view(main.threadId), share).pipe(Effect.flip))).toBe(
+        true,
+      );
+      const inbox = yield* Queue.unbounded<PavraJournal>();
+      const phone = yield* service.subscribe(main.threadId).pipe(
+        Stream.runForEach((next) => Queue.offer(inbox, next)),
+        Effect.forkChild,
+      );
+      expect((yield* Queue.take(inbox)).shared).toEqual([]);
+      yield* set(privateView, share);
+      const shared = yield* Queue.take(inbox);
+      expect(shared.shared.map((item) => item.summary)).toEqual(["偏好中文回复"]);
+      expect(JSON.stringify(shared)).not.toContain("个人原文");
+      expect(JSON.stringify(shared.shared)).not.toContain(side);
+      expect(yield* context(main.threadId)).toContain("偏好中文回复");
+      expect(yield* context(main.threadId)).not.toContain("私有整理");
+      expect(
+        isDispatchError(yield* set(privateView, { action: "forget", noteId }).pipe(Effect.flip)),
+      ).toBe(true);
+      yield* set(shared, { action: "unshare", id: shared.shared[0]!.id });
+      expect((yield* Queue.take(inbox)).shared).toEqual([]);
+      expect(yield* context(side)).not.toContain("偏好中文回复");
+      yield* Fiber.interrupt(phone);
+      yield* set(yield* view(side), { action: "forget", noteId });
+      const restarted = yield* build();
+      yield* restarted.tick;
+      expect((yield* view(side)).notes).toEqual([]);
+      expect(prompts).toHaveLength(1);
+      expect((yield* Effect.promise(sharedFile(stateDir, binding).read)).shared).toEqual([]);
+      expect((yield* Effect.promise(conversationFile(stateDir, binding, side).read)).notes).toEqual(
+        [],
+      );
+      for (const id of ["ordinary", "pavra-supervisor-test", PAVRA_SIDE_CHAT_PREFIX + UUID_4]) {
+        expect(isDispatchError(yield* view(ThreadId.make(id)).pipe(Effect.flip))).toBe(true);
+      }
+    }),
+);
+
+it.effect(
+  "prioritizes a pending task only in its originating chat and acknowledges the exact update across restarts",
+  () =>
+    Effect.gen(function* () {
+      const { assistant, main, stateDir, binding, view, set, build } =
+        yield* journalHarness("coordinator");
+      yield* assistant.updateWorkspace({
+        threadId: main.threadId,
+        revision: 0,
+        change: { action: "newChat", id: UUID_1, title: "工作", spaceId: null },
+      });
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      const machineId = assistant.network!.id;
+      const ledger = taskLedger(NodePath.join(stateDir, "secrets"), machineId);
+      const taskId = "a".repeat(64);
+      const record = (status: "waiting" | "failed") =>
+        Effect.promise(() =>
+          ledger.write({
+            version: 1,
+            machineId,
+            inbox: [],
+            outbox: [
+              {
+                id: taskId,
+                text: "核对行程",
+                machineId,
+                assistant: side,
+                attempted: true,
+                returned: false,
+                status,
+                updatedAt:
+                  status === "waiting" ? "2026-12-01T10:00:00.000Z" : "2026-12-01T11:00:00.000Z",
+              },
+            ],
+          }),
+        );
+      yield* record("waiting");
+      const file = conversationFile(stateDir, binding, side);
+      const initial = yield* Effect.promise(file.read);
+      yield* Effect.promise(() =>
+        file.write({
+          ...initial,
+          feed: Array.from({ length: 24 }, (_, i) => ({
+            id: i.toString(16).padStart(64, "0"),
+            updatedAt: "2026-12-12T10:00:00.000Z",
+            source: { kind: "message", threadId: side, messageId: "a" + i },
+            title: "新消息",
+            detail: "",
+            reason: "conversation",
+          })),
+        }),
+      );
+      const first = yield* view(side);
+      expect(first.reminders).toEqual([]);
+      yield* set(first, {
+        action: "preferences",
+        preferences: { ...first.preferences, importantReminders: true },
+      });
+      const waiting = yield* view(side);
+      const alert = waiting.reminders[0]!;
+      expect(waiting.reminders).toHaveLength(1);
+      expect(waiting.feed[0]).toMatchObject({
+        id: alert,
+        reason: "waiting",
+        source: { kind: "task", taskId },
+      });
+      expect(waiting.feed).toHaveLength(24);
+      const other = yield* view(main.threadId);
+      expect(other.feed).toEqual([]);
+      expect(yield* Effect.isFailure(set(other, { action: "acknowledge", itemId: alert }))).toBe(
+        true,
+      );
+      yield* set(waiting, { action: "acknowledge", itemId: alert });
+      const reload = Effect.gen(function* () {
+        const current = yield* build();
+        return yield* current.subscribe(side).pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+      });
+      expect((yield* reload).reminders).toEqual([]);
+      yield* record("failed");
+      const changed = yield* reload;
+      expect(changed.reminders).toHaveLength(1);
+      expect(changed.reminders[0]).not.toBe(alert);
+      expect(changed.feed[0]?.reason).toBe("failed");
+      // The task is projected from the ledger. The journal never copies the supervisor's text.
+      expect(
+        (yield* Effect.promise(file.read)).feed.some((row) => row.source.kind === "task"),
+      ).toBe(false);
+    }),
+);
+
+it.effect(
+  "batches idle exchanges once and matches out-of-order summaries to their exact sources",
+  () =>
+    Effect.gen(function* () {
+      const { main, view, reply, h, service, prompts, results } = yield* journalHarness();
+      const id = main.threadId;
+      const shell = h.threadMap.get(id)!;
+      reply(id, yield* DateTime.now, "第一次讨论的路线", "route");
+      const first = shell.timeline!;
+      yield* TestClock.adjust("1 second");
+      reply(id, yield* DateTime.now, "第二次讨论的时间", "time");
+      shell.timeline = [...first, ...shell.timeline!];
+      results.unshift({ ...results[0]!, index: 1, note: "确定出发时间", headline: "时间待核对" });
+      yield* TestClock.adjust("5 minutes");
+      yield* service.tick;
+      yield* service.tick;
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("第一次讨论的路线");
+      expect(prompts[0]).toContain("第二次讨论的时间");
+      expect(prompts[0]).not.toContain(id);
+      const { notes, feed } = yield* view(id);
+      expect(notes).toMatchObject([
+        { summary: "确定出发时间", source: { messageId: "time-user" } },
+        { summary: "私有整理", source: { messageId: "route-user" } },
+      ]);
+      expect(feed).toMatchObject([
+        { title: "时间待核对", source: { messageId: "time-response" } },
+        { title: "完成选择", source: { messageId: "route-response" } },
+      ]);
+      // An invalid duplicate index cannot attach an invented summary to a different turn.
+      yield* TestClock.adjust("1 second");
+      reply(id, yield* DateTime.now, "第三次讨论的车辆", "train");
+      const third = shell.timeline!;
+      yield* TestClock.adjust("1 second");
+      reply(id, yield* DateTime.now, "第四次讨论的住宿", "stay");
+      shell.timeline = [...third, ...shell.timeline!];
+      results[1] = { ...results[0]!, note: "来源不确定" };
+      yield* TestClock.adjust("5 minutes");
+      yield* service.tick;
+      expect(prompts).toHaveLength(2);
+      const next = yield* view(id);
+      expect(next.notes.map((note) => note.summary)).not.toContain("来源不确定");
+      expect(next.feed.slice(0, 2).map((item) => item.title)).toEqual([
+        "第四次讨论的住宿",
+        "第三次讨论的车辆",
+      ]);
+    }),
+);
+
+it.effect("does not send turns from a paused period to a writer when a feature is turned on", () =>
+  Effect.gen(function* () {
+    const { main, view, set, reply, service, prompts } = yield* journalHarness();
+    const id = main.threadId;
+    const first = yield* view(id);
+    const preferences = (autoNotes: boolean, autoBriefs: boolean) => ({
+      action: "preferences" as const,
+      preferences: { ...first.preferences, autoNotes, autoBriefs },
+    });
+    yield* set(first, preferences(false, false));
+    yield* TestClock.adjust("1 second");
+    reply(id, yield* DateTime.now, "这个回复只留在对话里", "paused");
+    yield* TestClock.adjust("1 second");
+    yield* set(yield* view(id), preferences(false, true));
+    yield* TestClock.adjust("5 minutes");
+    yield* service.tick;
+    expect(prompts).toEqual([]);
+    expect((yield* view(id)).feed).toEqual([]);
+    reply(id, yield* DateTime.now, "该回复可以生成动态，不能作为笔记保存", "brief-only");
+    yield* TestClock.adjust("1 second");
+    yield* set(yield* view(id), preferences(true, true));
+    yield* TestClock.adjust("5 minutes");
+    yield* service.tick;
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Leave note empty");
+    const next = yield* view(id);
+    expect(next.notes).toEqual([]);
+    expect(next.feed[0]?.source).toMatchObject({ messageId: "brief-only-response" });
+    reply(id, yield* DateTime.now, "用户已明确要求不要记录这次对话", "sensitive");
+    yield* TestClock.adjust("5 minutes");
+    yield* service.tick;
+    expect(prompts).toHaveLength(1);
+    expect((yield* view(id)).notes).toEqual([]);
+  }),
+);
+
+it.effect(
+  "previews an editor reply, versions a private page and detaches it permanently on space deletion",
+  () =>
+    Effect.gen(function* () {
+      const { main, assistant, service, h, context, reply, stateDir, binding } =
+        yield* journalHarness();
+      const threadId = main.threadId;
+      const spaceId = UUID_1;
+      const create = { action: "space", id: spaceId, title: "行程", projectId: null } as const;
+      yield* assistant.updateWorkspace({ threadId, revision: 0, change: create });
+      const page = () =>
+        service
+          .subscribePage(threadId, spaceId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+      const initial = yield* page();
+      const launch = yield* service.updatePage({
+        threadId,
+        spaceId,
+        revision: initial.revision,
+        change: { action: "openEditor" },
+      });
+      const editor = launch.editorThreadId!;
+      expect(editor).toMatch(/^pavra-assistant-side-/u);
+      expect(h.launchedInputs.at(-1)?.initialMessage).toBeUndefined();
+      expect(yield* context(editor)).toContain("pavra-page");
+      expect(yield* context(threadId)).not.toContain("pavra-page");
+      const content = "# 行程\n- [ ] 带伞\n- (x) 火车\n- ( ) 飞机";
+      reply(
+        editor,
+        yield* DateTime.now,
+        ["备选", "\x60\x60\x60pavra-page", content, "\x60\x60\x60"].join("\n"),
+      );
+      const draft = yield* page();
+      expect(draft.proposal?.content).toBe(content);
+      expect(draft.versions).toHaveLength(0);
+      const publish = {
+        threadId,
+        spaceId,
+        revision: draft.revision,
+        change: { action: "publish", content },
+      } as const;
+      const saved = yield* service.updatePage(publish);
+      expect(saved.proposal).toBeNull();
+      expect(saved.versions[0]?.version).toBe(1);
+      expect(isDispatchError(yield* service.updatePage(publish).pipe(Effect.flip))).toBe(true);
+      expect((yield* page()).proposal).toBeNull();
+      expect(yield* context(editor)).toContain("带伞");
+      expect(yield* context(threadId)).not.toContain("带伞");
+      reply(
+        editor,
+        yield* DateTime.now,
+        ["\x60\x60\x60pavra-page", content, "\x60\x60\x60"].join("\n"),
+        "same",
+      );
+      expect((yield* page()).revision).toBe(saved.revision);
+      const checked = yield* service.updatePage({
+        threadId,
+        spaceId,
+        revision: saved.revision,
+        change: { action: "toggle", row: 1 },
+      });
+      expect(checked.versions[0]?.content).toBe(content.replace("[ ]", "[x]"));
+      expect((yield* page()).proposal).toBeNull();
+      const restored = yield* service.updatePage({
+        threadId,
+        spaceId,
+        revision: checked.revision,
+        change: { action: "restore", version: 1 },
+      });
+      expect(restored.versions.map((row) => row.version)).toEqual([3, 2, 1]);
+      expect((yield* page()).proposal).toBeNull();
+      expect(restored.versions[0]).toMatchObject({ restoredFrom: 1, content });
+      reply(
+        editor,
+        yield* DateTime.now,
+        ["\x60\x60\x60pavra-page", "# 备选路线", "\x60\x60\x60"].join("\n"),
+        "proposal",
+      );
+      const proposed = yield* page();
+      expect(proposed.proposal?.content).toBe("# 备选路线");
+      const choose = {
+        threadId,
+        spaceId,
+        revision: proposed.revision,
+        change: { action: "toggle", row: 3 },
+      } as const;
+      const selected = yield* service.updatePage(choose);
+      expect(selected.versions[0]?.content).toBe("# 行程\n- [ ] 带伞\n- ( ) 火车\n- (x) 飞机");
+      expect(selected.proposal).toEqual(proposed.proposal);
+      expect(yield* Effect.isFailure(service.updatePage(choose))).toBe(true);
+      const repeated = yield* service.updatePage({ ...choose, revision: selected.revision });
+      expect(repeated).toEqual(selected);
+      expect(h.launchedInputs).toHaveLength(2);
+      const stored = yield* Effect.promise(() => assistantWorkspaceStore(stateDir).read(binding));
+      const deletedFile = pageFile(stateDir, binding, stored.spaces[0]!);
+      const stalePage = yield* Effect.promise(deletedFile.read);
+      yield* assistant.updateWorkspace({
+        threadId,
+        revision: 2,
+        change: { action: "removeSpace", id: spaceId },
+      });
+      expect(isDispatchError(yield* page().pipe(Effect.flip))).toBe(true);
+      expect(yield* context(editor)).not.toContain("带伞");
+      yield* assistant.updateWorkspace({ threadId, revision: 3, change: create });
+      const recreated = yield* page();
+      expect(recreated.editorThreadId).toBeNull();
+      expect(recreated.versions).toEqual([]);
+      expect(recreated.revision).not.toBe(initial.revision);
+      expect(
+        isDispatchError(yield* assistant.commitPage(threadId, stalePage).pipe(Effect.flip)),
+      ).toBe(true);
+      expect((yield* Effect.promise(deletedFile.read)).versions).toEqual([]);
+      expect(h.threadMap.has(editor)).toBe(true);
+    }),
+);
+
+it.effect(
+  "keeps a private page editable through unrelated workspace writes and a lost editor receipt",
+  () =>
+    Effect.gen(function* () {
+      const { main, assistant, h, service, binding, stateDir, reply } = yield* journalHarness();
+      const threadId = main.threadId;
+      const spaceId = UUID_1;
+      const target = { threadId, spaceId };
+      yield* assistant.updateWorkspace({
+        threadId,
+        revision: 0,
+        change: { action: "space", id: spaceId, title: "路线", projectId: null },
+      });
+      const view = () =>
+        service
+          .subscribePage(threadId, spaceId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+      const open = (revision: string) =>
+        service.updatePage({ ...target, revision, change: { action: "openEditor" } });
+      const first = yield* open((yield* view()).revision);
+      const old = first.editorThreadId!;
+      const workspace = assistantWorkspaceStore(stateDir);
+      const read = () => Effect.promise(() => workspace.read(binding));
+      const stored = yield* read();
+      const file = pageFile(stateDir, binding, stored.spaces[0]!);
+      const original = yield* Effect.promise(file.read);
+      yield* assistant.updateWorkspace({
+        threadId,
+        revision: stored.revision,
+        change: { action: "newChat", id: UUID_2, title: "其他", spaceId: null },
+      });
+      expect((yield* read()).chats[0]).not.toHaveProperty("pageEditor");
+      expect(yield* assistant.commitPage(threadId, original, old)).toBe(true);
+      const v1 = yield* service.updatePage({
+        ...target,
+        revision: first.revision,
+        change: { action: "publish", content: "# 车次" },
+      });
+      reply(old, yield* DateTime.now, "\x60\x60\x60pavra-page\n# 已失效\n\x60\x60\x60");
+      expect((yield* view()).proposal?.content).toBe("# 已失效");
+      h.threadMap.delete(old);
+      const lost = yield* view();
+      expect(lost.editorThreadId).toBeNull();
+      expect(lost.proposal).toBeNull();
+      expect(lost.versions).toEqual(v1.versions);
+      const v2 = yield* service.updatePage({
+        ...target,
+        revision: lost.revision,
+        change: { action: "publish", content: "# 车次\n- [x] 去程" },
+      });
+      const repaired = yield* open(v2.revision);
+      expect(repaired.editorThreadId).toBeTruthy();
+      expect(repaired.editorThreadId).not.toBe(old);
+      expect(repaired.versions).toEqual(v2.versions);
+      expect(yield* assistant.commitPage(threadId, original, old)).toBe(false);
+      expect((yield* open(repaired.revision)).editorThreadId).toBe(repaired.editorThreadId);
+      const restored = yield* service.updatePage({
+        ...target,
+        revision: repaired.revision,
+        change: { action: "restore", version: 1 },
+      });
+      expect(restored.versions[0]).toMatchObject({ version: 3, content: "# 车次" });
+      reply(
+        repaired.editorThreadId!,
+        yield* DateTime.now,
+        "\x60\x60\x60pavra-page\n# 旧旁聊\n\x60\x60\x60",
+      );
+      expect((yield* view()).proposal?.content).toBe("# 旧旁聊");
+      h.threadMap.delete(repaired.editorThreadId!);
+      // A different chat can prune the dead entry before the user opens the page.
+      yield* assistant.updateWorkspace({
+        threadId,
+        revision: (yield* read()).revision,
+        change: { action: "newChat", id: UUID_3, title: "另外", spaceId: null },
+      });
+      const retried = yield* open((yield* view()).revision);
+      expect(retried.editorThreadId).not.toBe(repaired.editorThreadId);
+      expect(retried.versions).toEqual(restored.versions);
+      expect(retried.proposal).toBeNull();
+    }),
+);
+
+it.effect(
+  "commits a topic independently of chat activity, then honors the cooldown after re-enabling it",
+  () =>
+    Effect.gen(function* () {
+      const { main, service, set, view, reply } = yield* journalHarness();
+      const threadId = main.threadId;
+      yield* set(yield* view(threadId), { action: "addTopic", query: "周末车次" });
+      const id = (yield* view(threadId)).topics[0]!.id;
+      const enable = (enabled: boolean) =>
+        Effect.gen(function* () {
+          yield* set(yield* view(threadId), { action: "enableTopic", id, enabled });
+        });
+      yield* enable(true);
+      let calls = 0;
+      const tick = Effect.gen(function* () {
+        const at = yield* DateTime.now;
+        yield* service.tick.pipe(
+          Effect.provideService(TopicNewsFetch, () => {
+            calls++;
+            reply(threadId, at, "用户刚发来新消息", "news-turn-" + calls);
+            return Promise.resolve(
+              new Response(
+                "<rss><channel><item><title>周末高铁调整</title><source>日报</source>" +
+                  "<pubDate>" +
+                  DateTime.formatIso(at) +
+                  "</pubDate>" +
+                  "<link>https://news.google.com/rss/articles/rail</link></item></channel></rss>",
+                { headers: { "content-type": "application/rss+xml" } },
+              ),
+            );
+          }),
+        );
+      });
+      yield* tick;
+      const available = yield* view(threadId);
+      expect(available.topics[0]?.refreshing).toBeUndefined();
+      expect(available.topics[0]?.failed).toBe(false);
+      expect(available.feed[0]?.source).toMatchObject({
+        kind: "news",
+        topicId: id,
+        publisher: "日报",
+      });
+      expect(available.ideas[0]?.title).not.toBe(available.feed[0]?.title);
+      expect(available.reminders).toEqual([]);
+      yield* tick;
+      expect(calls).toBe(1);
+      yield* enable(false);
+      expect((yield* view(threadId)).feed).toEqual([]);
+      yield* enable(true);
+      yield* tick;
+      expect(calls).toBe(1);
+      yield* TestClock.adjust("15 minutes");
+      yield* tick;
+      expect(calls).toBe(2);
+      expect((yield* view(threadId)).feed.some((item) => item.source.kind === "news")).toBe(true);
+      yield* set(yield* view(threadId), { action: "removeTopic", id });
+      expect((yield* view(threadId)).ideas.some((item) => item.source.kind === "news")).toBe(false);
+    }),
+);
+
+it.effect(
+  "keeps public writing separate, preserves source links and skips repeated or dismissed reports",
+  () =>
+    Effect.gen(function* () {
+      const { main, service, set, view, reply, prompts, results } = yield* journalHarness();
+      const id = main.threadId;
+      const start = yield* DateTime.now;
+      reply(id, start, "仅当前会话可见的私人细节", "private-turn");
+      yield* set(yield* view(id), { action: "addTopic", query: "自选检索词" });
+      const topic = (yield* view(id)).topics[0]!;
+      yield* set(yield* view(id), { action: "enableTopic", id: topic.id, enabled: true });
+      const url = "https://news.google.com/rss/articles/rail";
+      const tick = service.tick.pipe(
+        Effect.provideService(TopicNewsFetch, () =>
+          Promise.resolve(
+            new Response(
+              "<rss><channel><item><title>周末高铁调整</title><source>日报</source><pubDate>" +
+                DateTime.formatIso(start) +
+                "</pubDate><link>" +
+                url +
+                "</link></item></channel></rss>",
+              { headers: { "content-type": "application/rss+xml" } },
+            ),
+          ),
+        ),
+      );
+      results[0] = {
+        index: 0,
+        note: "新闻不应进入笔记",
+        headline: "不要替换原题",
+        update: "日报称部分列车有调整。",
+        idea: "核对哪几趟列车有变动",
+        reason: "需要查阅完整公告",
+      };
+      yield* tick;
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("周末高铁调整");
+      expect(prompts[0]).not.toContain("检索词");
+      expect(prompts[0]).not.toContain("私人细节");
+      expect(prompts[0]).not.toContain(url);
+      const initial = yield* view(id);
+      expect(initial.notes).toEqual([]);
+      expect(initial.shared).toEqual([]);
+      expect(initial.feed[0]).toMatchObject({
+        title: "周末高铁调整",
+        detail: "日报称部分列车有调整。",
+        source: { kind: "news", publisher: "日报", url },
+      });
+      expect(initial.ideas[0]).toMatchObject({
+        title: "核对哪几趟列车有变动",
+        detail: "需要查阅完整公告",
+        source: initial.feed[0]?.source,
+      });
+      expect(initial.reminders).toEqual([]);
+      // The later idle digest must get the private pair alone.
+      yield* set(initial, {
+        action: "preferences",
+        preferences: { ...initial.preferences, autoNotes: false },
+      });
+      yield* TestClock.adjust("5 minutes");
+      yield* tick;
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("私人细节");
+      expect(prompts[1]).not.toContain("周末高铁调整");
+      yield* TestClock.adjust("6 hours");
+      yield* tick;
+      expect(prompts).toHaveLength(2);
+      const fresh = yield* view(id);
+      expect(fresh.feed.find((row) => row.source.kind === "news")).toEqual(initial.feed[0]);
+      yield* set(fresh, { action: "dismiss", itemId: initial.feed[0]!.id });
+      yield* TestClock.adjust("6 hours");
+      yield* tick;
+      expect((yield* view(id)).feed.some((row) => row.source.kind === "news")).toBe(false);
+      expect(prompts).toHaveLength(2);
+    }),
+);
+
+it.effect(
+  "contacts only opted-in topics and interrupts an outstanding fetch when access is revoked",
+  () =>
+    Effect.gen(function* () {
+      const { main, service, set, view } = yield* journalHarness();
+      const entered = yield* Deferred.make<void>();
+      const requests: string[] = [];
+      let aborted = false;
+      const tick = service.tick.pipe(
+        Effect.provideService(TopicNewsFetch, (url, init) => {
+          requests.push(String(url));
+          Deferred.doneUnsafe(entered, Effect.void);
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("cancelled"));
+            });
+          });
+        }),
+      );
+      const first = yield* view(main.threadId);
+      yield* set(first, { action: "addTopic", query: "公开主题" });
+      yield* tick;
+      expect(requests).toHaveLength(0);
+      const registered = yield* view(main.threadId);
+      const id = registered.topics[0]!.id;
+      yield* set(registered, { action: "enableTopic", id, enabled: true });
+      const pending = yield* Effect.forkChild(tick);
+      yield* Deferred.await(entered);
+      yield* set(yield* view(main.threadId), { action: "enableTopic", id, enabled: false });
+      yield* Fiber.join(pending);
+      expect(aborted).toBe(true);
+      expect(requests).toHaveLength(1);
+      expect(new URL(requests[0]!).searchParams.get("q")).toBe("公开主题");
+      expect((yield* view(main.threadId)).feed).toEqual([]);
+      yield* TestClock.adjust("12 hours");
+      yield* tick;
+      expect(requests).toHaveLength(1);
     }),
 );

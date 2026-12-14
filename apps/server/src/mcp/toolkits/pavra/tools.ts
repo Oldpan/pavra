@@ -21,7 +21,7 @@ const PavraTaskIdField = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   description:
-    "Pavra role-scoped task dispatch. Caller identity is verified server-side from the calling local thread; never creates a supervisor. Personal assistant: `machines` (list allowed machines), `notify` (`machineId`, `requestId`, `text`). Supervisor: `projects` (list local projects), `assign` (`taskId`, `projectId`, `requestId`, `text`), `report` (`taskId`, `text`). Both roles: `status` (optional `taskId`), `cancel` (`taskId`). Reuse `requestId` when retrying the same intent; use a new `requestId` for a new intent.",
+    "Pavra role-scoped task dispatch. Caller identity is verified server-side from the calling local thread; never creates a supervisor. Personal assistant (main or side chat): `machines` (list allowed machines), `notify` (`machineId`, `requestId`, `text`: necessary task text only; never conversation history, spaces, private memory, or project permissions). Supervisor: `projects` (list local projects), `assign` (`taskId`, `projectId`, `requestId`, `text`), `report` (`taskId`, `text`). Both roles: `status` (optional `taskId`), `cancel` (`taskId`). Reuse `requestId` when retrying the same intent; use a new `requestId` for a new intent.",
   parameters: Schema.Struct({
     action: PavraTaskAction,
     machineId: Schema.optional(

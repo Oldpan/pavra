@@ -1151,6 +1151,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
             {
               id: textGenerateId,
               type: "textGenerate",
+              ...(input.requireSandbox ? { requireSandbox: true } : {}),
               prompt: input.prompt,
               apiKey: input.apiKey,
               model: input.model,

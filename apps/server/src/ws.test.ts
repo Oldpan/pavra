@@ -201,6 +201,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
+import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import { parseNetwork } from "./pavra/network.ts";
 import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
@@ -1701,6 +1702,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(DatabaseStorage.DatabaseStorage)({}),
   Layer.mock(TerminalManager.TerminalManager)({}),
   Layer.mock(PavraTaskEngine.PavraTaskEngine)({}),
+  Layer.mock(PavraJournalService)({}),
   Layer.mock(PavraAssistant)({
     network: null,
     provision: Effect.void,

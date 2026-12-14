@@ -15,6 +15,7 @@ import * as IssueService from "../../../issue/IssueService.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { canAccessPavraThread, pavraThreadAccessDenied } from "../../pavraPolicy.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   IssueLinkFailedError,
@@ -78,6 +79,7 @@ const make = Effect.gen(function* () {
     const scope = yield* McpInvocationContext.requireMcpCapability("issues");
     const threadId = requested ?? scope.thread?.threadId;
     if (threadId === undefined) return yield* new IssueThreadRequiredError();
+    if (!canAccessPavraThread(scope, threadId)) return yield* pavraThreadAccessDenied();
     const thread = yield* engine.getThreadShell(threadId).pipe(
       Effect.map(Option.fromNullishOr),
       Effect.mapError((cause) => new IssueLinkFailedError({ cause })),

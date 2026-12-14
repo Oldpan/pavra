@@ -43,7 +43,7 @@ Device proofs (DPoP) bind the session to the client. The app refuses unsigned pa
 
 The reference setup uses Spark as coordinator and Mac as a member. Both machines run a supervisor. Only the coordinator owns the personal assistant. Changing projects or selecting a different machine leaves the personal conversation on Spark. When the coordinator is offline, reconnect it to continue. A standalone, unbound development profile can still use the local assistant.
 
-- Open **Personal assistant** for preferences and cross-machine requests. Its `pavra_task` tool can list bound machines and notify an existing supervisor. Only the requested task text is forwarded.
+- Ask the personal assistant in the main chat, a side chat or a space chat to contact a machine. Spark uses `pavra_task` to find an existing supervisor. The request carries a task ID and task text. Chat history, memory, workspace links and project permissions stay on Spark. Include only details the supervisor needs in the task text.
 - Open **Machine supervisors** to speak to a particular machine. Its supervisor can assign a received task to an authorized local project. Work starts in a native project thread with approval required. Model selection and approvals belong to the machine running that thread.
 - Ask about progress or request cancellation from the assistant or the responsible supervisor. Review pending approvals on the machine doing the work.
 
@@ -51,15 +51,19 @@ The reference setup uses Spark as coordinator and Mac as a member. Both machines
 
 On Android (React Native), web and desktop, open the main chat and select the avatar to rename the assistant or edit **Shared preferences**. Save only what you want the assistant to use in every chat. Clear the field and save to stop including those preferences in future turns. The main chat's private memory stays in the main chat.
 
-Open the assistant menu to create a space or a side chat. Each side chat starts with its own history and working directory. Use its title to change its name, move it between spaces or archive it. Restore archived chats from the menu. A space can hold a reference to a project on the coordinator. Linking a project does not grant access to files, conversations or machine tasks. Removing a space keeps its chats, goals and linked project.
+Open the assistant menu to create a space or a side chat. Each chat starts with its own history and working directory. Rename, move or archive ordinary side chats from the menu. Linking a project to a space records a reference on the coordinator. The project keeps its own file, thread and task permissions.
 
-**Activity feed** uses replies loaded in this chat and excerpts you explicitly saved across chats. The main chat also shows machine updates, including a short preview of recent reports. **Ideas** highlights pending tasks, the latest unanswered question and saved updates. Both retain links to their sources. **Library** groups the attachments currently loaded in the conversation by file or media type. There is no automatic discovery in this version.
+Open **Space page** to edit a private page or ask the dedicated **Space chat** to suggest changes. Only this editor chat receives the saved page automatically. Review its proposal and save a version to accept it. Headings, checklists and groups of single-choice options are native controls. HTML, scripts and URLs remain text. Preview controls edit the draft. Changes to a saved page and confirmed restores create new versions. The latest 12 versions are kept. Deleting a space removes its page and history, detaches the editor and keeps the chats, goals and project.
+
+**Activity feed** shows updates from this chat, saved excerpts, machine reports and any topics you enabled. **Ideas** offers separate follow-ups. Check the source before acting. Open **Activity preferences** in the feed to change background processing for this chat. The coordinator works without an open client. Updates are silent. If you turn on important reminders, waiting or failed tasks can appear in their originating chat outside your device's quiet hours. Acknowledgment syncs across devices. These reminders do not send push notifications.
+
+New topics start offline. Enable each one separately to send its keywords to Google News about every six hours. Refresh requests have a 15-minute cooldown. A separate model request can summarize fresh public headlines using the publisher and date. Check the linked article for details. Turning off a topic removes its items and stops future searches. Pausing updates also pauses searches.
 
 Reactions stay in the current chat. Saving an excerpt makes a copy visible across chats without sending it to a model. Removing it clears that copy. **Discuss** puts a quote in an editable draft for you to send. **Goals** are shared records. Choose **Quote this update** to copy an excerpt into a goal. Removing the original bookmark does not erase a sent message or a separate goal. Starting or completing a goal does not dispatch or cancel work.
 
 ### Follow a machine task
 
-On a bound host that supports task progress, the conversation shows the most recently updated active task above the composer. Expand the list for all active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
+On a bound host, the originating conversation and the responsible supervisor each show the most recently updated active task above the composer. Other personal chats cannot query, cancel or receive it. Archiving a chat suspends new requests and defers delivery to that chat until it reopens. A deleted chat's result is never rerouted to the main chat. Expand the list for active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
 
 Choose **View task** to read the request and any supervisor report. From the supervisor conversation you can also open accessible local project threads. **Waiting** can mean that a worker needs input or that the supervisor still owes a report. **Report received** means the supervisor responded. Check the report to see whether the work succeeded.
 
@@ -79,9 +83,11 @@ Configure each provider in Pavra's own profile. Use **Settings → Providers** o
 
 Each role has a private working directory under `userdata/pavra/assistants/` or `userdata/pavra/supervisors/`. Project work uses the project directory. Open the book icon beside a role to edit its `MEMORY.md` index, up to 200 lines and 16,000 characters. A stale editor must compare revisions before saving. Keep credentials out of notes.
 
-An ordinary main chat or supervisor turn receives its own latest index. Side chats have separate working directories under `userdata/pavra/side-chats/` and receive only the shared profile from the assistant. The private prefix stays out of the chat projection and project prompts. Quoted notes can remain in visible history and the provider may retain what it has seen. Roles separate context and files. Filesystem access still depends on the provider sandbox and the OS account. Reopening an archived assistant restores its thread. Deleting the thread keeps its files for a new conversation.
+The main chat and supervisors each receive their own index. Side chats have separate working directories under `userdata/pavra/side-chats/`. Personal chats share the assistant's identity, saved preferences and explicitly confirmed summaries. The coordinator stores journals and pages outside role working directories under `userdata/pavra/journals/`. Protect this directory with the rest of the profile. File access still depends on the provider sandbox and OS account.
 
-The [assistant design proposal](pavra-assistant-design.md) covers memory review, forgetting, version history and future background consolidation. No automatic memory consolidation runs in this build.
+After five idle minutes, the coordinator can organize recent completed exchanges. Both note taking and updates start enabled. They can use the selected assistant account's quota. Only supported text-only drivers run background prompts. If the selection is unavailable or a request fails, local extraction can keep a short excerpt from the same conversation. Disabling note taking stops new notes. It leaves existing notes available in that chat.
+
+In **Library → Files**, review private notes with their sources. Edit the summary and confirm **Share summary** to make only that text available in the other personal chats. **Forget note** removes the local note. Use **Stop sharing** separately to withdraw a shared summary. These actions affect future context. They cannot erase sent messages, previous provider context or saved copies. The [assistant design](pavra-assistant-design.md) distinguishes this process from future consolidation of the role's memory index.
 
 ## Bind machines
 
@@ -152,6 +158,8 @@ pnpm run pavra:release:apk --apk "$OUT/signed.apk" --output "$OUT/assets" --note
 Test a fresh install and an update over the previous signed APK. Create a draft in `Oldpan/pavra` with the tag from `update.json` and the full commit SHA from `pavra/main`. The default branch is the upstream mirror. Attach exactly `pavra-arm64.apk`, `update.json` and `SHA256SUMS`. Verify the uploaded hashes, publish as **Latest**, then download all three from the public links and verify again. Keep the `pavra-v` tag prefix to avoid triggering upstream release workflows. Ship fixes under a new version so published links stay stable.
 
 ## Current limits
+
+- Older hosts keep the conversation-based feed and workspace. Clients request journal and space data only when advertised. Side-chat tasks also need coordinator support. Verify both directions before upgrading a mixed fleet.
 
 - The encrypted transport buffers individual HTTP bodies up to 32 MiB. Original file, media and permission limits still apply. Large video streaming and unbounded responses are outside this mode.
 - Mac and Android use local previews for signed media. The Mac HTML preview is static and strips scripts and remote subresources. Interactive MCP frames and Android multi-resource EPUB previews require a direct connection. Verify voice, live device streams, iOS and Nitro separately before relying on them over the relay.

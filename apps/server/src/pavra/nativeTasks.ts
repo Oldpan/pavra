@@ -86,9 +86,23 @@ export const makeNativeTasks = Effect.gen(function* () {
     key: string,
     text: string,
   ) {
-    const bound = yield* assistant.resolve(role);
-    if (bound.threadId !== threadId)
-      return yield* denied("This task belongs to a previous conversation.");
+    let projectId: ProjectId;
+    if (role === "personal") {
+      if (network?.role !== "coordinator")
+        return yield* denied("Only the coordinator can deliver personal task updates.");
+      const conversation = yield* assistant
+        .resolvePersonalConversation(threadId)
+        .pipe(Effect.option);
+      if (Option.isNone(conversation))
+        return yield* denied("This task belongs to a previous or unavailable conversation.");
+      if (conversation.value.archived) return yield* denied("This conversation is archived.");
+      projectId = conversation.value.projectId;
+    } else {
+      const bound = yield* assistant.resolve(role);
+      if (bound.threadId !== threadId)
+        return yield* denied("This task belongs to a previous conversation.");
+      projectId = bound.projectId;
+    }
     const commandId = command(key);
     if (yield* threads.hasReceipt(commandId)) {
       const { runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
@@ -98,7 +112,7 @@ export const makeNativeTasks = Effect.gen(function* () {
     yield* threads
       .sendToThread({
         commandId,
-        projectId: bound.projectId,
+        projectId,
         threadId,
         messageId: message(key),
         text,

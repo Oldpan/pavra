@@ -47,6 +47,10 @@ export const PAVRA_BLOCKED_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
   "t3_environment_links",
   "t3_environment_link",
   "t3_environment_unlink",
+  "t3_environment_read",
+  "t3_environment_preferences_update",
+  "t3_mcp_servers_read",
+  "t3_mcp_server_update",
   "schedule_task",
   "delete_scheduled_task",
   "run_scheduled_task_now",
@@ -71,7 +75,7 @@ export const pavraOrchestrationDenied = (toolName: string, scope: McpInvocationS
     code: "capability_denied",
     message:
       scope.thread && isPavraSideChat(scope.thread.threadId)
-        ? `This side chat cannot use \`${toolName}\`. Stay in the current conversation.`
+        ? `This side chat cannot use \`${toolName}\`. Stay in the current conversation, or use \`${PAVRA_TASK_TOOL_NAME}\` for machine tasks.`
         : `This Pavra role cannot use \`${toolName}\`. For machine tasks use \`${PAVRA_TASK_TOOL_NAME}\`.`,
   });
 

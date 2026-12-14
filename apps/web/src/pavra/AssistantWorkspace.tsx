@@ -1,5 +1,6 @@
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { visibleReminder } from "@t3tools/client-runtime/pavra/journal";
 import {
   Dialog,
   DialogFooter,
@@ -21,9 +22,12 @@ import {
 import type { PavraWorkspaceChange, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { useMessages } from "gt-react";
 import {
   BlocksIcon,
+  BellDotIcon,
+  PanelsTopLeftIcon,
   LightbulbIcon,
   MessageCircleIcon,
   NewspaperIcon,
@@ -33,6 +37,7 @@ import { createContext, useContext, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { openThreadFindOnQuery } from "~/components/chat/threadFindStore";
 import { Button } from "~/components/ui/button";
+import { useNowMinute } from "~/hooks/useNowMinute";
 import { toastManager } from "~/components/ui/toast";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
@@ -46,6 +51,7 @@ import "./assistant.css";
 interface Props {
   readonly threadRef: ScopedThreadRef;
   readonly tasksSupported: boolean;
+  readonly journalSupported?: boolean;
   readonly timestampFormat: TimestampFormat;
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly onDraft: (prompt: string) => boolean;
@@ -81,6 +87,7 @@ function PersonalWorkspace({
   threadRef,
   children,
   tasksSupported,
+  journalSupported,
   timestampFormat,
   onDraft,
   onRevealMessage,
@@ -95,6 +102,9 @@ function PersonalWorkspace({
   const update = useAtomCommand(projectEnvironment.pavraUpdateWorkspace, { reportFailure: false });
   const canReadTasks = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(threadRef.environmentId),
+  );
+  const canUseJournal = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId),
   );
   const [tab, show] = useState<AssistantTab>("chat");
   const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
@@ -135,10 +145,15 @@ function PersonalWorkspace({
     ? {
         threadRef,
         workspace,
+        journalSupported: journalSupported === true && canUseJournal,
         save,
         edit,
         openChat,
         openSpace: (spaceId) => setDrawer({ spaceId }),
+        draft(text) {
+          flushSync(() => show("chat"));
+          if (!onDraft(text)) toastManager.add({ type: "info", title: copy.draftBusy });
+        },
         openSource(source, text) {
           if (source.kind === "task") {
             if (tasksSupported && canReadTasks) select({ id: source.taskId, confirm: false });
@@ -191,10 +206,7 @@ function PersonalWorkspace({
                 session,
                 tab,
                 show,
-                tasksSupported:
-                  tasksSupported &&
-                  canReadTasks &&
-                  session.workspace.mainThreadId === threadRef.threadId,
+                tasksSupported: tasksSupported && canReadTasks,
                 timestampFormat,
               }
             : null
@@ -228,12 +240,8 @@ function PersonalWorkspace({
         <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
       )}
       {session && selected && tasksSupported && canReadTasks && (
-        <SourceTask
-          threadRef={{
-            environmentId: threadRef.environmentId,
-            threadId: session.workspace.mainThreadId,
-          }}
-          fromSideChat={threadRef.threadId !== session.workspace.mainThreadId}
+        <LiveTaskSource
+          threadRef={threadRef}
           timestampFormat={timestampFormat}
           selection={selected}
           select={select}
@@ -241,38 +249,6 @@ function PersonalWorkspace({
         />
       )}
     </AssistantActionsContext>
-  );
-}
-
-function SourceTask({
-  threadRef,
-  selection,
-  fromSideChat,
-  select,
-  onOpenThread,
-  timestampFormat,
-}: Pick<Props, "threadRef" | "onOpenThread" | "timestampFormat"> & {
-  readonly selection: { id: string; confirm: boolean };
-  readonly fromSideChat: boolean;
-  readonly select: (value: { id: string; confirm: boolean } | null) => void;
-}) {
-  if (fromSideChat)
-    return (
-      <TaskSourceDialog
-        threadRef={threadRef}
-        onOpenThread={onOpenThread}
-        taskId={selection.id}
-        onClose={() => select(null)}
-      />
-    );
-  return (
-    <LiveTaskSource
-      threadRef={threadRef}
-      selection={selection}
-      select={select}
-      timestampFormat={timestampFormat}
-      onOpenThread={onOpenThread}
-    />
   );
 }
 
@@ -318,7 +294,10 @@ function LiveTaskSource({
   select,
   timestampFormat,
   onOpenThread,
-}: Omit<Parameters<typeof SourceTask>[0], "fromSideChat">) {
+}: Pick<Props, "threadRef" | "onOpenThread" | "timestampFormat"> & {
+  readonly selection: { id: string; confirm: boolean };
+  readonly select: (value: { id: string; confirm: boolean } | null) => void;
+}) {
   const progress = useAtomValue(projectEnvironment.pavraTasksAtom(threadRef));
   const canCancel = useAtomValue(
     projectEnvironment.pavraCancelTask.permissionAtom(threadRef.environmentId),
@@ -347,12 +326,84 @@ function LiveTaskSource({
   );
 }
 
+function JournalNotice({ session }: { readonly session: AssistantSession }) {
+  const m = useMessages();
+  const labels = pavraJournalCopy(m);
+  const { threadRef, workspace } = session;
+  const progress = useAtomValue(projectEnvironment.pavraJournalAtom(threadRef));
+  const update = useAtomCommand(projectEnvironment.pavraUpdateJournal, { reportFailure: false });
+  const now = new Date(useNowMinute() + ":00Z");
+  const [pending, setPending] = useState(false);
+  const spaceId = workspace.chats.find(
+    (item) => item.threadId === threadRef.threadId && item.pageEditor,
+  )?.spaceId;
+  const journal =
+    progress._tag === "Success" && progress.value.threadId === threadRef.threadId
+      ? progress.value
+      : null;
+  const item = journal && visibleReminder(journal, now.getHours() * 60 + now.getMinutes());
+  const acknowledge = async () => {
+    if (!journal || !item || pending) return;
+    setPending(true);
+    const result = await update({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        revision: journal.revision,
+        change: { action: "acknowledge", itemId: item.id },
+      },
+    });
+    setPending(false);
+    if (result._tag !== "Success")
+      toastManager.add({ type: "error", title: pavraWorkspaceCopy(m).saveError });
+  };
+  if (!spaceId && !item) return null;
+  return (
+    <div className="mx-auto flex w-full max-w-2xl shrink-0 items-center justify-center gap-2 px-3 pb-1">
+      {spaceId && (
+        <Button variant="outline" size="sm" onClick={() => session.openSpace(spaceId)}>
+          <PanelsTopLeftIcon />
+          {labels.page}
+        </Button>
+      )}
+      {item && (
+        <>
+          <button
+            type="button"
+            aria-live="polite"
+            className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2 text-start text-sm"
+            onClick={() => {
+              if (item.source.kind === "task") session.openSource(item.source, item.title);
+            }}
+          >
+            <BellDotIcon className="size-4 shrink-0 text-warning-foreground" />
+            <span className="truncate">
+              {labels.important} · {item.title}
+            </span>
+          </button>
+          <Button
+            variant="ghost-muted"
+            size="sm"
+            disabled={pending}
+            onClick={() => void acknowledge()}
+          >
+            {labels.acknowledge}
+          </Button>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function AssistantChatBody({ children }: { readonly children: ReactNode }) {
   const model = useContext(WorkspaceContext);
   const copy = pavraWorkspaceCopy(useMessages());
   const reading = model !== null && model.tab !== "chat";
   return (
     <>
+      {model?.tab === "chat" && model.session.journalSupported && (
+        <JournalNotice session={model.session} />
+      )}
       <div
         className={cn("relative flex min-h-0 min-w-0 flex-1", reading && "hidden")}
         inert={reading}

@@ -384,6 +384,25 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       }),
   );
 
+  it.effect("keeps a private digest in a temporary workspace on the selected model", () =>
+    Effect.gen(function* () {
+      const digest = {
+        entries: [{ index: 0, note: "中文", headline: "行程", update: "", idea: "", reason: "" }],
+      };
+      const fixture = yield* makeFixture({ outputs: [JSON.stringify(digest)] });
+      expect(
+        yield* fixture.textGeneration.generateAssistantDigest!({
+          cwd: fixture.projectDirectory,
+          modelSelection,
+          prompt: "只整理当前会话",
+        }),
+      ).toEqual(digest);
+      expect(fixture.state.selectedModels).toEqual([modelSelection.model]);
+      expect(fixture.state.workspaces).not.toContain(fixture.projectDirectory);
+      yield* fixture.assertCleaned;
+    }),
+  );
+
   it.effect.each(["tool_call"] as const)(
     "aborts on %s even without a permission request",
     (sessionUpdate) =>

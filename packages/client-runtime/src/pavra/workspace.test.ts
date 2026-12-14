@@ -1,11 +1,14 @@
 import {
   EnvironmentId,
   MessageId,
+  PAVRA_TOPIC_REFRESH_MS,
   ProjectId,
   RunId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ProjectedTurnItem,
+  type PavraJournal,
+  type PavraJournalItem,
   type PavraTaskSummary,
   type PavraWorkspace,
   type PavraWorkspaceChange,
@@ -32,6 +35,13 @@ import {
   workspaceEditConflict,
   workspaceMatchesThread,
 } from "./workspace.ts";
+import {
+  journalEntries,
+  journalDraft,
+  journalGoal,
+  visibleReminder,
+  topicRefreshState,
+} from "./journal.ts";
 
 const main = ThreadId.make("pavra-assistant-main");
 const side = ThreadId.make("pavra-assistant-side-00000000-0000-4000-8000-000000000001");
@@ -61,6 +71,121 @@ const task: PavraTaskSummary = {
   reportPreview: "All checks passed",
   unreachable: false,
 };
+
+describe("Pavra journal presentation", () => {
+  const item: PavraJournalItem = {
+    id: "f".repeat(64),
+    title: "行动待确认",
+    detail: "检查本次任务",
+    updatedAt,
+    reason: "waiting",
+    source: { kind: "task", taskId: task.id },
+  };
+  const preferences = {
+    autoNotes: true,
+    autoBriefs: true,
+    importantReminders: true,
+    quietFrom: 22 * 60,
+    quietUntil: 8 * 60,
+  };
+  const journal: PavraJournal = {
+    threadId: side,
+    revision: "a".repeat(64),
+    preferences,
+    reminders: [item.id],
+    feed: [item],
+    ideas: [],
+    shared: [],
+    notes: [],
+    topics: [],
+  };
+  it("delivers unacknowledged items only during local waking hours", () => {
+    expect(visibleReminder(journal, 21 * 60 + 59)).toBe(item);
+    expect(visibleReminder(journal, 22 * 60)).toBeNull();
+    expect(visibleReminder(journal, 0)).toBeNull();
+    expect(visibleReminder(journal, 8 * 60 - 1)).toBeNull();
+    expect(visibleReminder(journal, 8 * 60)).toBe(item);
+    const daytime = {
+      ...journal,
+      preferences: { ...preferences, quietFrom: 600, quietUntil: 700 },
+    };
+    expect(visibleReminder(daytime, 599)).toBe(item);
+    expect(visibleReminder(daytime, 600)).toBeNull();
+    expect(visibleReminder(daytime, 700)).toBe(item);
+    expect(
+      visibleReminder({ ...journal, preferences: { ...preferences, quietFrom: 480 } }, 0),
+    ).toBe(item);
+    expect(
+      visibleReminder(
+        { ...journal, preferences: { ...preferences, importantReminders: false } },
+        600,
+      ),
+    ).toBeNull();
+    expect(visibleReminder({ ...journal, reminders: [] }, 600)).toBeNull();
+    expect(visibleReminder({ ...journal, feed: [] }, 600)).toBeNull();
+  });
+  it("keeps dismissed feeds empty and uses only the saved text for the saved view", () => {
+    const saved = [{ source, text: "An explicitly saved excerpt", updatedAt }];
+    expect(journalEntries({ ...journal, feed: [] }, "feed", false, saved)).toEqual([]);
+    expect(journalEntries(journal, "ideas", false, saved)).toEqual([]);
+    expect(journalEntries(null, "feed", true, saved)).toEqual([]);
+    expect(journalEntries(journal, "feed", true, saved)).toEqual([
+      { kind: "saved", item: { ...saved[0], saved: true } },
+    ]);
+    expect(journalEntries(journal, "feed", false, saved)).toEqual([
+      { kind: "journal", item, saved: false },
+    ]);
+    const current = journalGoal(item, false);
+    expect(initialWorkspaceForm(workspace, current)).toMatchObject({ title: "", detail: "" });
+  });
+  it("retains public attribution for a news goal without inventing a workspace source or passing unchecked links", () => {
+    const url = "https://news.google.com/rss/articles/id_1?oc=5";
+    const article = (href: string): PavraJournalItem => ({
+      ...item,
+      title: "本周出行",
+      reason: "topic",
+      source: {
+        kind: "news",
+        topicId: spaceId,
+        publishedAt: updatedAt,
+        publisher: "日报",
+        url: href,
+      },
+    });
+    const editor = journalGoal(article(url), false);
+    const draft = initialWorkspaceForm(workspace, editor);
+    expect(draft).toMatchObject({ title: "本周出行", detail: "日报 · 2026-12-12\n" + url });
+    expect(formChange(editor, draft, spaceId)).toMatchObject({ source: null, action: "goal" });
+    expect(journalDraft("讨论", article(url))).toContain("> " + url);
+    const unsafe = article("https://news.google.com.evil.example/read/article");
+    expect(journalDraft("讨论", unsafe)).not.toContain("https");
+    expect(initialWorkspaceForm(workspace, journalGoal(unsafe, false)).detail).toBe(
+      "日报 · 2026-12-12",
+    );
+    expect(
+      initialWorkspaceForm(
+        workspace,
+        journalGoal(article(url.replace("id_1", "a".repeat(650))), false),
+      ).detail,
+    ).toBe("日报 · 2026-12-12");
+  });
+  it("renders the refresh cooldown and pending state using the same interval as the server", () => {
+    const topic = {
+      id: spaceId,
+      query: "Rail",
+      enabled: true,
+      failed: false,
+      lastCheckedAt: updatedAt,
+    };
+    const at = Date.parse(updatedAt) + PAVRA_TOPIC_REFRESH_MS;
+    expect(topicRefreshState(topic, true, at - 1)).toBe("cooldown");
+    expect(topicRefreshState({ ...topic, refreshing: true }, true, at)).toBe("refreshing");
+    expect(topicRefreshState({ ...topic, lastCheckedAt: null }, true, at)).toBe("refreshing");
+    expect(topicRefreshState(topic, true, at)).toBe("refresh");
+    expect(topicRefreshState(topic, false, at)).toBe("paused");
+    expect(topicRefreshState({ ...topic, enabled: false }, true, at)).toBe("paused");
+  });
+});
 
 function reply(id: ThreadId, text: string) {
   const item = {
@@ -208,8 +333,13 @@ describe("personal assistant workspace", () => {
       discussPrompt: "Discuss",
     };
     expect(ideaPreview(local.ideas[0]!, labels).title).toContain("Would you like");
-    const fromSide = workspaceContent(side, workspace, messages, [task]);
+    const fromSide = workspaceContent(side, workspace, messages, []);
     expect(fromSide.feed.map((row) => row.text)).toEqual(["Private side history"]);
+    expect(
+      workspaceContent(side, workspace, messages, [task]).feed.some(
+        (row) => row.task?.id === task.id,
+      ),
+    ).toBe(true);
     const changes: PavraWorkspaceChange[] = [];
     const actions = workspaceActions(
       side,

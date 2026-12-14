@@ -21,6 +21,18 @@ import {
 } from "./textGenerationUtils.ts";
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
+const AssistantDigestOutput = Schema.Struct({
+  entries: Schema.Array(
+    Schema.Struct({
+      index: Schema.Int,
+      note: Schema.String,
+      headline: Schema.String,
+      update: Schema.String,
+      idea: Schema.String,
+      reason: Schema.String,
+    }),
+  ),
+});
 
 // Only for runners that decode JSON from plain text: with an enforced schema, also asking for
 // a JSON object makes some models put a JSON string inside the "transcription" field.
@@ -122,6 +134,7 @@ export function fromRunner(
   name: string,
   runner: Runner,
   options?: {
+    readonly assistantDigest?: boolean;
     readonly timesResponse?: boolean;
     /** The runner makes the model reply in `outputSchema`, so prompts need not ask for JSON. */
     readonly enforcesOutputSchema?: boolean;
@@ -245,6 +258,17 @@ export function fromRunner(
   });
 
   return {
+    ...(options?.assistantDigest
+      ? {
+          generateAssistantDigest: (input) =>
+            run({
+              ...input,
+              operation: "generateAssistantDigest",
+              outputSchema: AssistantDigestOutput,
+              responseTimeout: "60 seconds",
+            }),
+        }
+      : {}),
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

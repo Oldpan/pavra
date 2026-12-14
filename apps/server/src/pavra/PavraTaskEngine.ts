@@ -72,6 +72,7 @@ export class PavraTaskEngine extends Context.Service<
 >()("t3/pavra/PavraTaskEngine") {}
 
 interface TaskSnapshot {
+  readonly retired: ReadonlySet<ThreadId> | undefined;
   readonly revision: number;
   readonly ledger: Ledger;
   readonly unreachable: ReadonlySet<string>;
@@ -163,11 +164,12 @@ export const make = Effect.gen(function* () {
   const syncEpoch = new Map<string, number>();
   const changes = yield* PubSub.sliding<TaskSnapshot>(64);
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
-  const publish = Effect.fnUntraced(function* (ledger: Ledger) {
+  const publish = Effect.fnUntraced(function* (ledger: Ledger, retired?: ReadonlySet<ThreadId>) {
     revision += 1;
     yield* PubSub.publish(changes, {
       revision,
       ledger,
+      retired,
       unreachable: new Set(unreachableTasks),
     });
   });
@@ -185,7 +187,7 @@ export const make = Effect.gen(function* () {
           ),
         ),
   );
-  const commit = (data: Ledger) =>
+  const commit = (data: Ledger, retired?: ReadonlySet<ThreadId>) =>
     Effect.tryPromise({
       try: () => storage.write(data),
       catch: () => failed("Could not commit the Pavra delivery. Check disk space and permissions."),
@@ -193,7 +195,7 @@ export const make = Effect.gen(function* () {
       Effect.tap(() =>
         Effect.sync(() => {
           cached = data;
-        }).pipe(Effect.andThen(publish(data))),
+        }).pipe(Effect.andThen(publish(data, retired))),
       ),
       Effect.onError(() =>
         Effect.sync(() => {
@@ -225,17 +227,25 @@ export const make = Effect.gen(function* () {
   const localMachine = { id: network.id, name: network.name } as const;
 
   const resolveCaller = Effect.fn("Pavra.resolveCaller")(function* (caller: ThreadId) {
-    const role =
-      assistant.features().pavraMachine?.supervisorThreadId === caller ? "supervisor" : "personal";
-    const binding = yield* assistant.resolve(role).pipe(Effect.option);
-    if (
-      Option.isNone(binding) ||
-      binding.value.threadId !== caller ||
-      (role === "personal" && network.role !== "coordinator")
-    ) {
+    if (assistant.features().pavraMachine?.supervisorThreadId === caller) {
+      const binding = yield* assistant.resolve("supervisor").pipe(Effect.option);
+      if (Option.isNone(binding) || binding.value.threadId !== caller) {
+        return yield* denied("Only the machine's bound agent can use Pavra tasks.");
+      }
+      return { role: "supervisor", binding: binding.value, archived: false } as const;
+    }
+    if (network.role !== "coordinator") {
       return yield* denied("Only the machine's bound agent can use Pavra tasks.");
     }
-    return { role, binding: binding.value } as const;
+    const conversation = yield* assistant.resolvePersonalConversation(caller).pipe(Effect.option);
+    if (Option.isNone(conversation)) {
+      return yield* denied("Only the machine's bound agent can use Pavra tasks.");
+    }
+    return {
+      role: "personal",
+      binding: conversation.value.binding,
+      archived: conversation.value.archived,
+    } as const;
   });
 
   const buildSummaries = (
@@ -350,18 +360,29 @@ export const make = Effect.gen(function* () {
 
   const run = Effect.fn("Pavra.run")(
     function* (caller: ThreadId, input: PavraTaskInput) {
-      const { role, binding } = yield* resolveCaller(caller);
+      const { role, binding, archived } = yield* resolveCaller(caller);
       const ledger = yield* load;
       if (role === "personal") {
         if (input.action === "machines")
           return asMessage(machines.map(({ id, name }) => ({ machineId: id, name })));
         if (input.action === "notify") {
+          if (archived)
+            return yield* denied(
+              "Archived conversations cannot start new tasks. Restore this chat first.",
+            );
           const machine = machines.find((m) => m.id === input.machineId);
           if (!machine || !validKey(input.requestId) || !validText(input.text))
             return yield* badRequest(
               "Select a bound machine and supply a requestId and task text.",
             );
-          const id = taskKey(network.id, binding.id, input.requestId);
+          // Preserve v1 retries, but a replaced main chat may choose a request id
+          // that its predecessor already used. Never return that task to the new chat.
+          const legacy = taskKey(network.id, binding.id, input.requestId);
+          const id =
+            caller === binding.threadId &&
+            !ledger.outbox.some((t) => t.id === legacy && t.assistant !== caller)
+              ? legacy
+              : taskKey(network.id, binding.id, caller, input.requestId);
           const existing = ledger.outbox.find((t) => t.id === id);
           if (existing) {
             if (
@@ -374,7 +395,9 @@ export const make = Effect.gen(function* () {
               );
             return asMessage(view(existing));
           }
-          if (ledger.outbox.filter((t) => !terminal(t.status)).length >= maxOutstanding)
+          if (
+            ledger.outbox.filter((t) => !t.returned && !terminal(t.status)).length >= maxOutstanding
+          )
             return yield* denied("Too many open tasks.");
           const created = yield* putOutbox({
             id,
@@ -455,6 +478,8 @@ export const make = Effect.gen(function* () {
           Stream.filter((event) => event.revision > lastRevision),
           Stream.mapEffect(
             Effect.fnUntraced(function* (event) {
+              if (event.retired?.has(threadId))
+                return yield* denied("This conversation is no longer active.");
               const next = buildSummaries(initial.role, threadId, event.ledger, event.unreachable);
               lastRevision = event.revision;
               if (sameTaskSummaries(lastSummaries, next)) return null;
@@ -644,7 +669,7 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const data = yield* load;
         const current = data.outbox.find((t) => t.id === id);
-        if (!current) {
+        if (!current || current.returned) {
           unreachableTasks.delete(id);
           syncEpoch.delete(id);
           return;
@@ -690,8 +715,29 @@ export const make = Effect.gen(function* () {
       (row) => advance(row.id).pipe(Effect.ignore),
       { discard: true },
     );
+    const pending = data.outbox.filter((t) => !t.returned);
+    if (!pending.length || network.role !== "coordinator") return;
+    const retired = yield* assistant.retiredTaskOrigins(
+      new Set(pending.map((row) => row.assistant)),
+    );
+    if (retired.size) {
+      // Close only the delivery route. A supervisor may still finish previously
+      // dispatched work. Do not claim cancellation or forward its report elsewhere.
+      yield* locked(
+        Effect.gen(function* () {
+          const current = yield* load;
+          const outbox = current.outbox.map((row) => {
+            if (row.returned || !retired.has(row.assistant)) return row;
+            unreachableTasks.delete(row.id);
+            syncEpoch.delete(row.id);
+            return { ...row, returned: true };
+          });
+          yield* commit({ ...current, outbox }, retired);
+        }),
+      );
+    }
     yield* Effect.forEach(
-      data.outbox.filter((t) => !t.returned),
+      pending.filter((row) => !retired.has(row.assistant)),
       (row) => sync(row.id).pipe(Effect.ignore),
       { discard: true, concurrency: 4 },
     );

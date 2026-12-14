@@ -3,7 +3,6 @@ import {
   type AuthMcpClientAccess,
   type EnvironmentId,
   isPavraAgentThread,
-  isPavraSideChat,
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
@@ -241,8 +240,7 @@ export const pavraAgentThreadsOnly = (): boolean => {
     scope?.client === undefined &&
     scope?.thread !== undefined &&
     scope.thread.subagent !== true &&
-    isPavraAgentThread(scope.thread.threadId) &&
-    !isPavraSideChat(scope.thread.threadId)
+    isPavraAgentThread(scope.thread.threadId)
   );
 };
 

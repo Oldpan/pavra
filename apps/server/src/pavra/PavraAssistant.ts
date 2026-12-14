@@ -11,6 +11,7 @@ import {
   type PavraWorkspace,
   PavraWorkspaceUpdate,
   type Project,
+  type ProjectId,
   ProviderInstanceId,
   type ThreadId,
   isPavraAssistantProject,
@@ -61,6 +62,7 @@ import {
 } from "./assistantWorkspace.ts";
 
 import { taskLedger } from "./taskLedger.ts";
+import { editorChat, editorId, pageFile, type Page, type Space } from "./journalStore.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
 
 export class PavraAssistant extends Context.Service<
@@ -70,11 +72,26 @@ export class PavraAssistant extends Context.Service<
     readonly provision: Effect.Effect<void, OrchestrationDispatchCommandError>;
     readonly features: () => Pick<
       ClientServerConfig,
-      "pavraMachine" | "pavraAssistant" | "pavraWorkspace" | "pavraAssistantModelSettings"
+      | "pavraMachine"
+      | "pavraAssistant"
+      | "pavraWorkspace"
+      | "pavraJournal"
+      | "pavraAssistantModelSettings"
     >;
     readonly resolve: (
       role: AgentRole,
     ) => Effect.Effect<Binding, OrchestrationDispatchCommandError>;
+    readonly retiredTaskOrigins: (
+      candidates: ReadonlySet<ThreadId>,
+    ) => Effect.Effect<ReadonlySet<ThreadId>, OrchestrationDispatchCommandError>;
+    readonly resolvePersonalConversation: (threadId: ThreadId) => Effect.Effect<
+      {
+        readonly binding: Binding;
+        readonly projectId: ProjectId;
+        readonly archived: boolean;
+      },
+      OrchestrationDispatchCommandError
+    >;
     readonly request: (
       input: PavraAssistantRequest,
     ) => Effect.Effect<PavraAssistantSnapshot, OrchestrationDispatchCommandError>;
@@ -83,7 +100,14 @@ export class PavraAssistant extends Context.Service<
     ) => Stream.Stream<PavraWorkspace, OrchestrationDispatchCommandError>;
     readonly updateWorkspace: (
       input: PavraWorkspaceUpdate,
+      /** Internal only, supplied by PavraJournalService. Never decoded from a client action. */
+      editorSpace?: Space,
     ) => Effect.Effect<void, OrchestrationDispatchCommandError>;
+    readonly commitPage: (
+      threadId: ThreadId,
+      page: Page,
+      proposalEditor?: ThreadId,
+    ) => Effect.Effect<boolean, OrchestrationDispatchCommandError>;
   }
 >()("t3/pavra/PavraAssistant") {}
 
@@ -309,8 +333,8 @@ export const make = Effect.gen(function* () {
       : yield* files(() => home.storeBinding({ ...binding, launched: true }));
     if (
       role === "personal" &&
-      previousBinding !== null &&
-      (previousBinding.id !== saved.id ||
+      (previousBinding === null ||
+        previousBinding.id !== saved.id ||
         previousBinding.projectId !== saved.projectId ||
         previousBinding.threadId !== saved.threadId)
     ) {
@@ -359,12 +383,77 @@ export const make = Effect.gen(function* () {
         "The bound project or thread is unavailable. Check the machine binding.",
       );
     }
-    return { binding, project: project.value };
+    return { binding, project: project.value, thread };
   });
 
   const resolve = Effect.fn("PavraAssistant.resolve")(function* (role: AgentRole) {
     return (yield* resolveRole(role)).binding;
   }, Effect.mapError(toDispatchError));
+
+  // An unavailable binding or a failed read is transient. Only an authoritative
+  // replacement, an absent registration or a deleted thread retires a route.
+  const retiredTaskOrigins = Effect.fn("PavraAssistant.retiredTaskOrigins")(function* (
+    candidates: ReadonlySet<ThreadId>,
+  ) {
+    const binding = yield* resolve("personal");
+    const retired = new Set(candidates);
+    retired.delete(binding.threadId);
+    if (!retired.size) return retired;
+    const stored = yield* files(() => workspaceStore.read(binding));
+    for (const chat of stored.chats) {
+      if (!retired.has(chat.threadId)) continue;
+      const shell = yield* threads.getThreadShell(chat.threadId);
+      if (shell && shell.deletedAt === null) retired.delete(chat.threadId);
+    }
+    return retired;
+  }, Effect.mapError(toDispatchError));
+
+  // Runs without taking `serial` (same as `resolve`) so callers holding another lock or
+  // invoking from within Pavra services cannot deadlock; files are atomically replaced.
+  const resolvePersonalConversation = Effect.fn("PavraAssistant.resolvePersonalConversation")(
+    function* (threadId: ThreadId) {
+      const { binding, project, thread } = yield* resolveRole("personal");
+      if (threadId === binding.threadId) {
+        return {
+          binding,
+          projectId: binding.projectId,
+          archived: thread.archivedAt !== null || project.archivedAt !== null,
+        };
+      }
+      if (!isValidSideChatId(threadId)) {
+        return yield* failed(
+          "Only the active personal assistant and its side chats can access this conversation.",
+        );
+      }
+      const stored = yield* files(() => workspaceStore.read(binding));
+      const entry = stored.chats.find((chat) => chat.threadId === threadId);
+      if (!entry) {
+        return yield* failed(
+          "Only the active personal assistant and its side chats can access this conversation.",
+        );
+      }
+      const shell = yield* threads.getThreadShell(threadId);
+      if (!isValidSideChatShell(binding, shell)) {
+        return yield* failed("That side chat is no longer available.");
+      }
+      const expectedRoot = yield* files(() => sideChatHome(config.stateDir, binding, threadId));
+      const sideProject = yield* projects.getById(shell.projectId);
+      if (
+        Option.isNone(sideProject) ||
+        sideProject.value.deletedAt !== null ||
+        sideProject.value.workspaceRoot !== expectedRoot
+      ) {
+        return yield* failed("That side chat is no longer available.");
+      }
+      return {
+        binding,
+        projectId: shell.projectId,
+        archived:
+          entry.archived || shell.archivedAt !== null || sideProject.value.archivedAt !== null,
+      };
+    },
+    Effect.mapError(toDispatchError),
+  );
 
   // Untraced: helper shared by workspace authorization, source checks and projection.
   const isValidRegisteredSideChat = Effect.fnUntraced(function* (
@@ -396,18 +485,19 @@ export const make = Effect.gen(function* () {
     binding: Binding,
     stored: StoredWorkspace,
     source: PavraSource,
+    callerThreadId: ThreadId,
   ) {
     if (source.kind === "task") {
       if (network?.role === "coordinator") {
         const ledger = yield* files(() => taskLedger(config.secretsDir, network.id).read());
         if (
           ledger.outbox.some(
-            (task) => task.id === source.taskId && task.assistant === binding.threadId,
+            (task) => task.id === source.taskId && task.assistant === callerThreadId,
           )
         )
           return;
       }
-      return yield* failed("That task does not belong to this assistant.");
+      return yield* failed("That task does not belong to this conversation.");
     }
     if (source.threadId === binding.threadId) return;
     if (yield* isValidRegisteredSideChat(binding, stored, source.threadId)) return;
@@ -426,6 +516,9 @@ export const make = Effect.gen(function* () {
         if (isValidSideChatShell(binding, shell)) visible.add(shell.id);
       }
     }
+    const editors = new Map(
+      stored.spaces.map((space) => [space.id, sideChatThreadId(editorId(binding, space))]),
+    );
     const workspace: PavraWorkspace = {
       version: stored.version,
       revision: stored.revision,
@@ -433,8 +526,22 @@ export const make = Effect.gen(function* () {
       displayName: stored.displayName,
       preferences: stored.preferences,
       reactions: stored.reactions,
-      spaces: stored.spaces,
-      chats: stored.chats.filter((chat) => visible.has(chat.threadId)),
+      spaces: stored.spaces.map(({ id, title, projectId, updatedAt }) => ({
+        id,
+        title,
+        projectId,
+        updatedAt,
+      })),
+      chats: stored.chats
+        .filter((chat) => visible.has(chat.threadId))
+        .map(({ threadId, spaceId, title, archived, updatedAt }) => ({
+          threadId,
+          spaceId,
+          title,
+          archived,
+          updatedAt,
+          ...(spaceId && editors.get(spaceId) === threadId ? { pageEditor: true as const } : {}),
+        })),
       goals: stored.goals,
       saved: stored.saved,
     };
@@ -498,14 +605,49 @@ export const make = Effect.gen(function* () {
     ).pipe(Stream.mapError(toWorkspaceError));
 
   const updateWorkspace = Effect.fn("PavraAssistant.updateWorkspace")(
-    function* (rawInput: PavraWorkspaceUpdate) {
+    function* (rawInput: PavraWorkspaceUpdate, editorSpace?: Space) {
       const input = yield* decodeWorkspaceUpdate(rawInput).pipe(
         Effect.mapError(() => failed("Invalid workspace update.")),
       );
       const { binding, project } = yield* resolveRole("personal");
-      const current = yield* files(() => workspaceStore.read(binding));
-      yield* authorizeWorkspaceCaller(binding, current, input.threadId);
-      const { change } = input;
+      const stored = yield* files(() => workspaceStore.read(binding));
+      yield* authorizeWorkspaceCaller(binding, stored, input.threadId);
+      let current = stored;
+      let replacementId: string | undefined;
+      if (editorSpace) {
+        const change = input.change;
+        const space = stored.spaces.find((row) => row.id === editorSpace.id);
+        if (
+          !space ||
+          space.generation !== editorSpace.generation ||
+          space.editorGeneration !== editorSpace.editorGeneration ||
+          change.action !== "newChat" ||
+          change.spaceId !== space.id ||
+          change.id !== editorId(binding, space)
+        )
+          return yield* failed("The editor changed. Reopen this space.");
+        const prior = editorChat(binding, stored, space);
+        const target = sideChatThreadId(change.id);
+        // A launch receipt without a workspace entry may be an interrupted creation.
+        // Reuse a healthy one, but never reclaim a tombstone or retarget the page.
+        const stale = prior
+          ? Option.isNone(yield* resolvePersonalConversation(target).pipe(Effect.option))
+          : (yield* threads.hasReceipt(CommandId.make("pavra-side-chat-" + change.id))) &&
+            !isValidSideChatShell(binding, yield* threads.getThreadShell(target));
+        if (stale) {
+          const replacement = { ...space, editorGeneration: (space.editorGeneration ?? 0) + 1 };
+          current = {
+            ...stored,
+            spaces: stored.spaces.map((row) => (row.id === space.id ? replacement : row)),
+            chats: stored.chats.filter((row) => row.threadId !== target),
+          };
+          replacementId = editorId(binding, replacement);
+        }
+      }
+      const change =
+        input.change.action === "newChat" && replacementId
+          ? { ...input.change, id: replacementId }
+          : input.change;
 
       // Exact retries of an already registered active side chat are idempotent without relaunching.
       if (change.action === "newChat") {
@@ -559,17 +701,25 @@ export const make = Effect.gen(function* () {
           (!existing || !sameOptionalSource(existing.source, change.source)) &&
           !current.saved.some((entry) => sameOptionalSource(entry.source, change.source))
         ) {
-          yield* validateWorkspaceSource(binding, current, change.source);
+          yield* validateWorkspaceSource(binding, current, change.source, input.threadId);
         }
       } else if (change.action === "react" || change.action === "unreact") {
         if (change.source.threadId !== input.threadId)
           return yield* failed("Reactions belong to the current chat.");
       } else if (change.action === "save") {
-        yield* validateWorkspaceSource(binding, current, change.source);
+        yield* validateWorkspaceSource(binding, current, change.source, input.threadId);
       } else if (change.action === "chat") {
         const registered = current.chats.find((entry) => entry.threadId === change.threadId);
         if (!registered) {
           return yield* failed("Unknown workspace side chat.");
+        }
+        const assigned = current.spaces.find((space) => space.id === registered.spaceId);
+        if (
+          assigned &&
+          change.spaceId !== assigned.id &&
+          registered.threadId === sideChatThreadId(editorId(binding, assigned))
+        ) {
+          return yield* failed("A space's dedicated chat stays with its page.");
         }
         const shell = yield* threads.getThreadShell(change.threadId);
         if (!isValidSideChatId(change.threadId) || !isValidSideChatShell(binding, shell)) {
@@ -578,10 +728,13 @@ export const make = Effect.gen(function* () {
       }
 
       const now = DateTime.formatIso(yield* DateTime.now);
-      const base =
-        change.action === "newChat" && current.chats.length > 0
-          ? { ...current, chats: (yield* projectWorkspace(binding, current)).chats }
-          : current;
+      let base = current;
+      if (change.action === "newChat" && current.chats.length > 0) {
+        const visible = new Set(
+          (yield* projectWorkspace(binding, current)).chats.map((row) => row.threadId),
+        );
+        base = { ...current, chats: current.chats.filter((row) => visible.has(row.threadId)) };
+      }
       const outcome = applyWorkspaceChange(base, change, now);
       if (!outcome.ok) return yield* failed(outcome.message);
       if (!outcome.changed) return;
@@ -649,8 +802,33 @@ export const make = Effect.gen(function* () {
 
           yield* files(() => workspaceStore.write(binding, outcome.next));
           yield* publishWorkspace(binding, outcome.next);
+          if (change.action === "removeSpace") {
+            const removed = current.spaces.find((entry) => entry.id === change.id);
+            if (removed) yield* files(pageFile(config.stateDir, binding, removed).remove);
+          }
         }),
       );
+    },
+    serial.withPermits(1),
+    Effect.mapError(toWorkspaceError),
+  );
+
+  // Page edits and space deletion share the same final write lock. A slow proposal may
+  // have been read before deletion, even when its original id has since been reused.
+  const commitPage = Effect.fn("PavraAssistant.commitPage")(
+    function* (threadId: ThreadId, page: Page, proposalEditor?: ThreadId) {
+      const { binding } = yield* resolveRole("personal");
+      const stored = yield* files(() => workspaceStore.read(binding));
+      yield* authorizeWorkspaceCaller(binding, stored, threadId);
+      const space = stored.spaces.find((entry) => entry.id === page.spaceId);
+      if (!space || binding.id !== page.bindingId || (space.generation ?? 0) !== page.generation)
+        return yield* failed("This space changed. Reopen it before saving.");
+      if (proposalEditor) {
+        const editor = editorChat(binding, stored, space);
+        if (!editor || editor.threadId !== proposalEditor || editor.archived) return false;
+      }
+      yield* files(() => pageFile(config.stateDir, binding, space).write(page));
+      return true;
     },
     serial.withPermits(1),
     Effect.mapError(toWorkspaceError),
@@ -718,14 +896,18 @@ export const make = Effect.gen(function* () {
     provision,
     network,
     resolve,
+    resolvePersonalConversation,
+    retiredTaskOrigins,
     subscribeWorkspace,
     updateWorkspace,
+    commitPage,
     features: () => ({
       ...(network?.role === "member"
         ? {}
         : {
             pavraAssistant: true as const,
             pavraWorkspace: true as const,
+            pavraJournal: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
           }),
       ...(network && supervisor
@@ -736,6 +918,7 @@ export const make = Effect.gen(function* () {
               supervisorThreadId: supervisor.threadId,
               relayOrigin: network.origin,
               taskProgress: true as const,
+              ...(network.role === "coordinator" ? { sideChatTasks: true as const } : {}),
             },
           }
         : {}),

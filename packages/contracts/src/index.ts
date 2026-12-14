@@ -3,6 +3,7 @@ export * from "./canonicalDigest.ts";
 export * from "./assistantCitations.ts";
 export * from "./pavraAssistant.ts";
 export * from "./pavraWorkspace.ts";
+export * from "./pavraJournal.ts";
 export * from "./composerContext.ts";
 export * from "./composerContextClipboard.ts";
 export * from "./background.ts";

@@ -22,6 +22,9 @@ export const assistantTabs = ["chat", "feed", "ideas", "goals", "library"] as co
 export type AssistantTab = (typeof assistantTabs)[number];
 export interface AssistantSession {
   readonly threadRef: ScopedThreadRef;
+  readonly journalSupported?: boolean;
+  /** Prefill this conversation without submitting or replacing existing drafts. */
+  readonly draft?: (text: string) => void;
   readonly workspace: PavraWorkspace;
   readonly save: (change: PavraWorkspaceChange) => Promise<boolean>;
   readonly edit: (editor: WorkspaceEditor) => void;
@@ -265,7 +268,6 @@ export function workspaceContent(
   messages: readonly AssistantMessage[],
   tasks: readonly PavraTaskSummary[],
 ) {
-  const main = workspace.mainThreadId === threadId;
   const entries = new Map<string, AssistantActivity>();
   const files = new Map<string, AssistantFile>();
   const saved = new Map(workspace.saved.map((row) => [sourceKey(row.source), row]));
@@ -291,7 +293,8 @@ export function workspaceContent(
       saved: saved.has(key),
     });
   }
-  if (main) {
+  // Only pass summaries from the subscription keyed by this exact thread.
+  if (workspaceMatchesThread(workspace, threadId)) {
     for (const task of tasks) {
       if (task.status !== "completed" && task.status !== "failed" && task.status !== "waiting")
         continue;
@@ -336,6 +339,7 @@ export type WorkspaceEditor =
       readonly type: "goal";
       readonly goal?: AssistantGoal;
       readonly activity?: AssistantActivity;
+      readonly newsDraft?: Pick<AssistantGoal, "title" | "detail">;
       readonly spaceId?: string;
     };
 
@@ -462,12 +466,14 @@ export function initialWorkspaceForm(workspace: PavraWorkspace, editor: Workspac
         ? editor.space?.title
         : editor.type === "chat"
           ? editor.chat?.title
-          : (editor.goal?.title ?? clipped(quote.split("\n")[0] ?? "", 120));
+          : (editor.goal?.title ??
+            editor.newsDraft?.title ??
+            clipped(quote.split("\n")[0] ?? "", 120));
   return {
     title: title ?? "",
     detail:
       editor.type === "goal"
-        ? (editor.goal?.detail ?? quote)
+        ? (editor.goal?.detail ?? editor.newsDraft?.detail ?? quote)
         : editor.type === "rename"
           ? workspace.preferences
           : "",

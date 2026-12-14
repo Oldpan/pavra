@@ -448,7 +448,7 @@ function ProgressList(props: Props) {
       <ComposerBanner.Root detached density={allSettled && !isExpanded ? "default" : "comfortable"}>
         <ul
           id={listId}
-          className="m-0 max-h-[min(16rem,28dvh)] list-none divide-y divide-border/60 overflow-y-auto overscroll-contain p-0"
+          className="m-0 max-h-[clamp(4rem,calc(100dvh-18.5rem),min(16rem,28dvh))] list-none divide-y divide-border/60 overflow-y-auto overscroll-contain p-0"
         >
           {allSettled && !isExpanded ? (
             <SettledSummaryRow

@@ -334,6 +334,34 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
       ),
   );
 
+  it.effect("keeps an assistant digest on the explicit model with web and MCP disabled", () => {
+    const digest = {
+      entries: [{ index: 0, note: "中文", headline: "行程", update: "", idea: "", reason: "" }],
+    };
+    return withFakeCodexEnv(
+      {
+        output: JSON.stringify(digest),
+        models: ["gpt-6-astra"],
+        defaultModel: "gpt-6-astra",
+        forbidArg: "--model gpt-6-astra",
+        requireArg:
+          'features.shell_tool=false --config features.unified_exec=false --config features.multi_agent=false --config web_search="disabled"',
+        mcpServers: [{ name: "external", enabled: true }],
+        requireMcpServersOff: ["external"],
+        stdinMustContain: "当前会话",
+      },
+      (generator) =>
+        Effect.gen(function* () {
+          const result = yield* generator.generateAssistantDigest!({
+            cwd: process.cwd(),
+            prompt: "当前会话",
+            modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-6-luna"),
+          });
+          expect(result).toEqual(digest);
+        }),
+    );
+  });
+
   it.effect("preserves custom PR instructions while allowing checkout inspection", () =>
     withFakeCodexEnv(
       {

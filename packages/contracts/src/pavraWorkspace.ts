@@ -62,9 +62,14 @@ export const PavraWorkspace = Schema.Struct({
   spaces: Schema.Array(Schema.Struct({ ...space, updatedAt: IsoDateTime })).check(
     Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.spaces),
   ),
-  chats: Schema.Array(Schema.Struct({ ...chat, updatedAt: IsoDateTime })).check(
-    Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.chats),
-  ),
+  chats: Schema.Array(
+    Schema.Struct({
+      ...chat,
+      updatedAt: IsoDateTime,
+      // Projected by the server only. There is no corresponding flag in a client edit.
+      pageEditor: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ).check(Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.chats)),
   goals: Schema.Array(Schema.Struct({ ...goal, updatedAt: IsoDateTime })).check(
     Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.goals),
   ),

@@ -6,6 +6,7 @@ import IconBulb from "@tabler/icons-react-native/IconBulb";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconApps from "@tabler/icons-react-native/IconApps";
 import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
+import { visibleReminder } from "@t3tools/client-runtime/pavra/journal";
 import {
   assistantTabs,
   saveWorkspaceChange,
@@ -23,6 +24,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { useMessages } from "gt-react-native";
 import { useContext, useState, type ReactNode } from "react";
 import { Keyboard, Pressable, View } from "react-native";
@@ -34,6 +36,7 @@ import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { useHardwareBack } from "../../lib/backHandler";
+import { useNowMinuteMs } from "../../lib/clock";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -96,6 +99,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const canReadTasks = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(environmentId),
   );
+  const canUseJournal = useAtomValue(
+    projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId),
+  );
   const [tab, setTab] = useState<AssistantTab>("chat");
   const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
   const [editor, edit] = useState<WorkspaceEditor | null>(null);
@@ -107,7 +113,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     canReadTasks &&
     workspace !== null &&
     isPavraTaskProgressSupported({
-      threadId: workspace.mainThreadId,
+      threadId,
       serverConfig: screen.serverConfig,
     });
   const show = (next: AssistantTab) => {
@@ -168,10 +174,15 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     ? {
         threadRef,
         workspace,
+        journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
         save,
         openChat,
         edit,
         openSpace: (spaceId) => setDrawer({ spaceId }),
+        draft(text) {
+          show("chat");
+          if (!insert(text)) Dialog.alert(copy.discuss, copy.draftBusy);
+        },
         openSource(source) {
           if (source.kind === "task") {
             if (tasksSupported) selectTask(source.taskId);
@@ -201,6 +212,16 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     <AssistantActionsContext value={actions}>
       {header}
       <View className="flex-1" style={{ backgroundColor: surface }}>
+        {session?.journalSupported && focused && !keyboard && tab === "chat" ? (
+          <JournalNotice
+            session={session}
+            onView={(id) => {
+              if (!tasksSupported) return;
+              show("goals");
+              selectTask(id);
+            }}
+          />
+        ) : null}
         {!session && state._tag !== "Initial" ? (
           <View className="flex-row items-center gap-2 px-4 py-1">
             <Text accessibilityRole="alert" className="flex-1 text-sm text-foreground-secondary">
@@ -290,5 +311,75 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
       ) : null}
     </AssistantActionsContext>
+  );
+}
+
+function JournalNotice({
+  session,
+  onView,
+}: {
+  readonly session: AssistantSession;
+  readonly onView: (id: string) => void;
+}) {
+  const m = useMessages();
+  const labels = pavraJournalCopy(m);
+  const navigation = useNavigation();
+  const { threadRef, workspace } = session;
+  const progress = useAtomValue(projectEnvironment.pavraJournalAtom(threadRef));
+  const update = useAtomCommand(projectEnvironment.pavraUpdateJournal, { reportFailure: false });
+  const journal =
+    progress._tag === "Success" && progress.value.threadId === threadRef.threadId
+      ? progress.value
+      : null;
+  const now = new Date(useNowMinuteMs(!!journal?.reminders.length));
+  const [pending, setPending] = useState(false);
+  const spaceId = workspace.chats.find(
+    (item) => item.threadId === threadRef.threadId && item.pageEditor,
+  )?.spaceId;
+  const item = journal && visibleReminder(journal, now.getHours() * 60 + now.getMinutes());
+  const acknowledge = async () => {
+    if (!journal || !item || pending) return;
+    setPending(true);
+    const result = await update({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        revision: journal.revision,
+        change: { action: "acknowledge", itemId: item.id },
+      },
+    });
+    setPending(false);
+    if (result._tag !== "Success" && navigation.isFocused())
+      Dialog.alert(pavraWorkspaceCopy(m).saveError);
+  };
+  if (!spaceId && !item) return null;
+  return (
+    <View className="flex-row items-center justify-center gap-2 px-4 pb-1">
+      {spaceId ? (
+        <Button size="compact" label={labels.page} onPress={() => session.openSpace(spaceId)} />
+      ) : null}
+      {item ? (
+        <>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLiveRegion="polite"
+            className="min-h-[44px] flex-1 justify-center active:opacity-60"
+            onPress={() => {
+              if (item.source.kind === "task") onView(item.source.taskId);
+            }}
+          >
+            <Text className="text-sm font-medium text-foreground" numberOfLines={2}>
+              {labels.important} · {item.title}
+            </Text>
+          </Pressable>
+          <Button
+            size="compact"
+            disabled={pending}
+            label={labels.acknowledge}
+            onPress={() => void acknowledge()}
+          />
+        </>
+      ) : null}
+    </View>
   );
 }

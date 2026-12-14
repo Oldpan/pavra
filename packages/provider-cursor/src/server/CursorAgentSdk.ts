@@ -199,6 +199,8 @@ export interface CursorAgentSdkSession {
 }
 
 export interface CursorAgentSdkTextGenerateInput {
+  /** Private background jobs cannot retry outside the SDK sandbox. */
+  readonly requireSandbox?: boolean;
   readonly prompt: string;
   readonly apiKey: string;
   readonly model: NonNullable<AgentOptions["model"]>;

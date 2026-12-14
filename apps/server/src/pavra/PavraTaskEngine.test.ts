@@ -11,6 +11,7 @@ import {
   OrchestratorMcpFailure,
   PavraTaskDetails,
   PavraTaskSummary,
+  PAVRA_SIDE_CHAT_PREFIX,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -274,6 +275,21 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
   }
 
   const receipts = new Set<CommandId>();
+  const sentMessages: Array<{
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+    readonly messageId: MessageId;
+    readonly text: string;
+  }> = [];
+  const sideChats = new Map<
+    ThreadId,
+    {
+      readonly projectId: ProjectId;
+      archived: boolean;
+      deleted: boolean;
+    }
+  >();
+  let personalArchived = false;
   let peerSender: PavraTaskEngine.PavraPeerSender =
     options.peerSender ??
     (() =>
@@ -295,12 +311,25 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
               role: options.network.role,
               supervisorThreadId: supervisorBinding.threadId,
               taskProgress: true,
+              ...(options.network.role === "coordinator" ? { sideChatTasks: true as const } : {}),
             },
           }
         : {},
     request: () => Effect.die("unused in PavraTaskEngine test"),
     subscribeWorkspace: () => Stream.die("unused in PavraTaskEngine test"),
     updateWorkspace: () => Effect.die("unused in PavraTaskEngine test"),
+    commitPage: () => Effect.die("unused in PavraTaskEngine test"),
+    retiredTaskOrigins: (ids) =>
+      Effect.sync(
+        () =>
+          new Set(
+            [...ids].filter(
+              (id) =>
+                id !== personalBinding?.threadId &&
+                (!sideChats.has(id) || sideChats.get(id)?.deleted),
+            ),
+          ),
+      ),
     resolve: (role: AgentRole) => {
       const binding = role === "personal" ? personalBinding : supervisorBinding;
       if (!binding || (role === "personal" && options.network?.role === "member")) {
@@ -311,6 +340,43 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
         );
       }
       return Effect.succeed(binding);
+    },
+    resolvePersonalConversation: (threadId: ThreadId) => {
+      if (!personalBinding || options.network?.role === "member") {
+        return Effect.fail(
+          new OrchestrationDispatchCommandError({
+            message: "This machine has no active personal binding.",
+          }),
+        );
+      }
+      if (threadId === personalBinding.threadId) {
+        return Effect.succeed({
+          binding: personalBinding,
+          projectId: personalBinding.projectId,
+          archived: personalArchived,
+        });
+      }
+      const side = sideChats.get(threadId);
+      const thread = threadMap.get(threadId);
+      if (
+        !side ||
+        side.deleted ||
+        !thread ||
+        thread.deletedAt !== null ||
+        thread.projectId !== side.projectId ||
+        thread.worktreePath !== null
+      ) {
+        return Effect.fail(
+          new OrchestrationDispatchCommandError({
+            message: "Unknown or unavailable personal conversation.",
+          }),
+        );
+      }
+      return Effect.succeed({
+        binding: personalBinding,
+        projectId: side.projectId,
+        archived: side.archived,
+      });
     },
   });
 
@@ -360,6 +426,12 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
           });
         }
         receipts.add(input.commandId);
+        sentMessages.push({
+          threadId: input.threadId,
+          projectId: input.projectId,
+          messageId: input.messageId,
+          text: input.text,
+        });
         const thread = ensureThread(input.threadId, input.projectId, "Thread");
         const run = makeFakeRun(input.threadId, input.messageId, thread.runs.length + 1, "running");
         thread.runs.push(run);
@@ -424,6 +496,17 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
       personalBinding = next;
       if (next) ensureThread(next.threadId, next.projectId, "Personal assistant");
     },
+    set personalArchived(next: boolean) {
+      personalArchived = next;
+    },
+    registerSideChat(id: ThreadId, projectId: ProjectId, opts?: { readonly archived?: boolean }) {
+      const entry = { projectId, archived: opts?.archived ?? false, deleted: false };
+      sideChats.set(id, entry);
+      ensureThread(id, projectId, "Side chat");
+      return entry;
+    },
+    sideChats,
+    sentMessages,
     supervisorBinding,
     projects: projectMap,
     ensureThread,
@@ -1436,7 +1519,7 @@ it.effect(
         yield* harness.engine.run(rotatedBinding.threadId, {
           action: "notify",
           machineId: mac.id,
-          requestId: "after-rotate",
+          requestId: "burst-1",
           text: "New conversation task",
         });
         // Old personal subscriber does not see new conversation's task (summaries unchanged for old threadId).
@@ -1454,6 +1537,394 @@ it.effect(
 
         yield* supSub.stop;
         yield* personalSub.stop;
+      }),
+    ),
+);
+
+it.effect(
+  "dispatches and isolates side-chat tasks, avoids requestId collisions with v1 main chat, and delivers reports only to the originating chat",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("proj-local-auth");
+        const network = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [projectId],
+          members: [{ name: "Mac", secretHex: "33".repeat(32) }],
+        });
+        const mac = network.members[0]!;
+        const harness = yield* makeHarness({
+          network,
+          projects: [{ id: projectId, title: "Local Auth", deletedAt: null, archivedAt: null }],
+        });
+        const personal = harness.personalBinding!;
+        const supervisor = harness.supervisorBinding!;
+        const sideA = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+        );
+        const sideB = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+        );
+        const sideAProject = ProjectId.make(`pavra-home-side-${personal.id}-aaaaaaaa`);
+        const sideBProject = ProjectId.make(`pavra-home-side-${personal.id}-bbbbbbbb`);
+        harness.registerSideChat(sideA, sideAProject);
+        harness.registerSideChat(sideB, sideBProject);
+
+        const mainSub = yield* startSubscriber(harness.engine, personal.threadId);
+        const sideASub = yield* startSubscriber(harness.engine, sideA);
+        const sideBSub = yield* startSubscriber(harness.engine, sideB);
+
+        // Main chat and two side chats all use the same requestId without collision or existence leak.
+        yield* harness.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "shared-req",
+          text: "Main chat work",
+        });
+        yield* harness.engine.run(sideA, {
+          action: "notify",
+          machineId: network.id,
+          requestId: "shared-req",
+          text: "Side A local work",
+        });
+        yield* harness.engine.run(sideB, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "shared-req",
+          text: "Side B remote work",
+        });
+
+        const mainTaskId = taskKey(network.id, personal.id, "shared-req");
+        const sideATaskId = taskKey(network.id, personal.id, sideA, "shared-req");
+        const sideBTaskId = taskKey(network.id, personal.id, sideB, "shared-req");
+        expect(new Set([mainTaskId, sideATaskId, sideBTaskId]).size).toBe(3);
+
+        // Duplicate retry with same requestId/machine/text on sideA deduplicates; conflicting body fails.
+        const retryRes = yield* harness.engine.run(sideA, {
+          action: "notify",
+          machineId: network.id,
+          requestId: "shared-req",
+          text: "Side A local work",
+        });
+        expect(decodeJson(retryRes.message)).toMatchObject({ taskId: sideATaskId });
+        expect(
+          yield* Effect.isFailure(
+            harness.engine.run(sideA, {
+              action: "notify",
+              machineId: network.id,
+              requestId: "shared-req",
+              text: "Different side A work",
+            }),
+          ),
+        ).toBe(true);
+
+        // Side chats can dispatch remote tasks too; verify peer payload contains only id, action and text.
+        yield* harness.engine.run(sideA, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "side-a-remote",
+          text: "Build Mac artifact",
+        });
+        const sideARemoteId = taskKey(network.id, personal.id, sideA, "side-a-remote");
+
+        // Each subscriber sees strictly its own tasks.
+        expect((yield* mainSub.take).map((item) => item.id)).toEqual([mainTaskId]);
+        expect((yield* sideASub.take).map((item) => item.id)).toEqual([sideATaskId]);
+        expect((yield* sideASub.take).map((item) => item.id)).toEqual([sideARemoteId, sideATaskId]);
+        expect((yield* sideBSub.take).map((item) => item.id)).toEqual([sideBTaskId]);
+        expect(yield* mainSub.pending).toBe(0);
+        expect(yield* sideBSub.pending).toBe(0);
+
+        // Main chat and sideB cannot view status, details, or cancel sideA's tasks; sideA cannot access theirs or use supervisor actions.
+        for (const [caller, foreignTask] of [
+          [personal.threadId, sideATaskId],
+          [personal.threadId, sideARemoteId],
+          [sideB, sideATaskId],
+          [sideB, mainTaskId],
+          [sideA, mainTaskId],
+          [sideA, sideBTaskId],
+        ] as const) {
+          expect(
+            yield* Effect.isFailure(
+              harness.engine.run(caller, { action: "status", taskId: foreignTask }),
+            ),
+          ).toBe(true);
+          expect(
+            yield* Effect.isFailure(
+              harness.engine.run(caller, { action: "cancel", taskId: foreignTask }),
+            ),
+          ).toBe(true);
+          expect(yield* Effect.isFailure(harness.engine.details(caller, foreignTask))).toBe(true);
+        }
+        expect(yield* Effect.isFailure(harness.engine.run(sideA, { action: "projects" }))).toBe(
+          true,
+        );
+        expect(
+          yield* Effect.isFailure(
+            harness.engine.run(sideA, {
+              action: "assign",
+              taskId: sideATaskId,
+              projectId,
+              requestId: "w1",
+              text: "Unauthorized assign",
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            harness.engine.run(sideA, {
+              action: "report",
+              taskId: sideATaskId,
+              text: "Unauthorized report",
+            }),
+          ),
+        ).toBe(true);
+
+        // Pre-attempt cancel from sideB stops immediately without affecting sideA or main.
+        yield* harness.engine.run(sideB, { action: "cancel", taskId: sideBTaskId });
+        expect((yield* sideBSub.take).find((item) => item.id === sideBTaskId)?.status).toBe(
+          "cancelled",
+        );
+
+        const peerBodies: Array<Record<string, unknown>> = [];
+        let remoteDone = false;
+        harness.setPeerSender((_peer, body) =>
+          Effect.sync(() => {
+            const parsed = decodeJson(body) as Record<string, unknown>;
+            peerBodies.push(parsed);
+            if (parsed.id === sideARemoteId && remoteDone) {
+              return encodeJson({ id: parsed.id, status: "completed", result: "Mac build ready" });
+            }
+            return encodeJson({ id: parsed.id, status: "working" });
+          }),
+        );
+
+        // Tick delivers sideA local task to supervisor and sends sideA remote task to Mac.
+        yield* harness.engine.tick;
+        yield* harness.engine.tick;
+        const sideAPeerNotify = peerBodies.find(
+          (body) => body.id === sideARemoteId && body.action === "notify",
+        );
+        expect(sideAPeerNotify).toEqual({
+          id: sideARemoteId,
+          action: "notify",
+          text: "Build Mac artifact",
+        });
+
+        // Local supervisor assigns work in its authorized project, and sideA details never expose local worker links.
+        yield* harness.engine.run(supervisor.threadId, {
+          action: "assign",
+          taskId: sideATaskId,
+          projectId,
+          requestId: "w-local",
+          text: "Check local tests",
+        });
+        expect(decodeDetails(yield* harness.engine.details(sideA, sideATaskId)).workers).toEqual(
+          [],
+        );
+        const workerReq = taskKey(sideATaskId, "w-local");
+        const workerThread = ThreadId.make("pavra-worker-" + workerReq);
+        harness.setRunStatus(workerThread, workerReq, "completed", "Tests green");
+        yield* harness.engine.tick;
+        yield* harness.engine.run(supervisor.threadId, {
+          action: "report",
+          taskId: sideATaskId,
+          text: "Local checks succeeded",
+        });
+        remoteDone = true;
+        yield* harness.engine.tick;
+        yield* harness.engine.tick;
+
+        // Reports for sideA's tasks go ONLY to sideA with sideA's projectId; main chat receives neither.
+        const sideAReports = harness.sentMessages.filter(
+          (msg) =>
+            msg.messageId === MessageId.make("pavra-message-result-" + sideATaskId) ||
+            msg.messageId === MessageId.make("pavra-message-result-" + sideARemoteId),
+        );
+        expect(sideAReports).toHaveLength(2);
+        expect(sideAReports.every((msg) => msg.threadId === sideA)).toBe(true);
+        expect(sideAReports.every((msg) => msg.projectId === sideAProject)).toBe(true);
+        expect(harness.sentMessages.some((msg) => msg.threadId === personal.threadId)).toBe(false);
+        expect(
+          harness.sentMessages.some(
+            (msg) =>
+              msg.threadId === sideB &&
+              msg.messageId !== MessageId.make("pavra-message-result-" + sideBTaskId),
+          ),
+        ).toBe(false);
+
+        expect((yield* harness.engine.details(sideA, sideATaskId)).result).toBe(
+          "Local checks succeeded",
+        );
+        expect((yield* harness.engine.details(sideA, sideARemoteId)).result).toBe(
+          "Mac build ready",
+        );
+
+        yield* mainSub.stop;
+        yield* sideASub.stop;
+        yield* sideBSub.stop;
+      }),
+    ),
+);
+
+it.effect(
+  "never falls back to main chat for invalid or deleted side chats, and preserves reports while blocking new tasks on archived chats until restored",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const network = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          members: [{ name: "Mac", secretHex: "33".repeat(32) }],
+        });
+        const mac = network.members[0]!;
+        const harness = yield* makeHarness({ network });
+        const personal = harness.personalBinding!;
+
+        const unregisteredSide = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}99999999-9999-4999-8999-999999999999`,
+        );
+        const deletedSide = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}dddddddd-dddd-4ddd-8ddd-dddddddddddd`,
+        );
+        const archivedSide = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}cccccccc-cccc-4ccc-8ccc-cccccccccccc`,
+        );
+        const deletedSideProject = ProjectId.make(`pavra-home-side-${personal.id}-dddddddd`);
+        const archivedSideProject = ProjectId.make(`pavra-home-side-${personal.id}-cccccccc`);
+        const deletedEntry = harness.registerSideChat(deletedSide, deletedSideProject);
+        const archivedEntry = harness.registerSideChat(archivedSide, archivedSideProject);
+
+        // Unregistered side chat cannot notify, subscribe, or inspect details.
+        for (const call of [
+          harness.engine.run(unregisteredSide, { action: "machines" }).pipe(Effect.asVoid),
+          harness.engine.subscribe(unregisteredSide).pipe(Stream.runHead, Effect.asVoid),
+          harness.engine.details(unregisteredSide, taskKey("any")).pipe(Effect.asVoid),
+        ]) {
+          const outcome = yield* Effect.result(call);
+          expect(Result.isFailure(outcome)).toBe(true);
+          if (Result.isFailure(outcome)) expect(outcome.failure.code).toBe("capability_denied");
+        }
+
+        // Start one task in deletedSide and two tasks in archivedSide (one completes, one can be cancelled while archived).
+        let completeAll = false;
+        harness.setPeerSender((_peer, body) =>
+          Effect.sync(() => {
+            const req = decodeJson(body) as { readonly id: string; readonly action: string };
+            if (req.action === "cancel") return encodeJson({ id: req.id, status: "cancelled" });
+            return encodeJson({
+              id: req.id,
+              status: completeAll ? "completed" : "working",
+              ...(completeAll ? { result: "Finished report" } : {}),
+            });
+          }),
+        );
+
+        yield* harness.engine.run(deletedSide, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "del-1",
+          text: "Task from deleted side chat",
+        });
+        yield* harness.engine.run(archivedSide, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "arch-report",
+          text: "Task completing while archived",
+        });
+        yield* harness.engine.run(archivedSide, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "arch-cancel",
+          text: "Task cancelled while archived",
+        });
+        const deletedTaskId = taskKey(network.id, personal.id, deletedSide, "del-1");
+        const archivedReportId = taskKey(network.id, personal.id, archivedSide, "arch-report");
+        const archivedCancelId = taskKey(network.id, personal.id, archivedSide, "arch-cancel");
+
+        const deletedSub = yield* startSubscriber(harness.engine, deletedSide);
+        const archivedSub = yield* startSubscriber(harness.engine, archivedSide);
+        yield* harness.engine.tick;
+        yield* deletedSub.take;
+        yield* archivedSub.take;
+        yield* archivedSub.take;
+
+        // Delete deletedSide and soft-archive archivedSide.
+        deletedEntry.deleted = true;
+        archivedEntry.archived = true;
+
+        // Archived side chat cannot initiate new tasks.
+        const blockedNotify = yield* Effect.result(
+          harness.engine.run(archivedSide, {
+            action: "notify",
+            machineId: mac.id,
+            requestId: "arch-new",
+            text: "Must be blocked while archived",
+          }),
+        );
+        expect(Result.isFailure(blockedNotify)).toBe(true);
+        if (Result.isFailure(blockedNotify)) {
+          expect(blockedNotify.failure.code).toBe("capability_denied");
+        }
+
+        // Archived side chat can still cancel an active task it owns.
+        yield* harness.engine.run(archivedSide, { action: "cancel", taskId: archivedCancelId });
+        const afterCancel = yield* archivedSub.take;
+        expect(afterCancel.find((item) => item.id === archivedCancelId)?.status).toBe("cancelling");
+
+        // Complete remote tasks -> deletedSub closes with capability_denied; archivedSub receives completed report.
+        completeAll = true;
+        yield* harness.engine.tick;
+        const deletedFailure = yield* deletedSub.failure;
+        expect(deletedFailure.code).toBe("capability_denied");
+
+        const archivedCompleted = yield* archivedSub.take;
+        const reportSummary = archivedCompleted.find((item) => item.id === archivedReportId);
+        expect(reportSummary?.status).toBe("completed");
+        expect(reportSummary?.reportPreview).toBe("Finished report");
+        expect((yield* harness.engine.details(archivedSide, archivedReportId)).result).toBe(
+          "Finished report",
+        );
+
+        // Next tick tries to deliver terminal reports:
+        // - deletedSide MUST NOT deliver to deletedSide or fall back to main chat.
+        // - archivedSide MUST hold report delivery while archived (no surprise run, no fallback to main chat).
+        yield* harness.engine.tick;
+        expect(harness.sentMessages).toEqual([]);
+        expect(yield* Effect.isFailure(harness.engine.details(deletedSide, deletedTaskId))).toBe(
+          true,
+        );
+        expect(
+          yield* Effect.isFailure(harness.engine.details(personal.threadId, deletedTaskId)),
+        ).toBe(true);
+
+        // Restoring archivedSide recovers pending report delivery to archivedSide (with its projectId) and re-enables notify.
+        archivedEntry.archived = false;
+        yield* harness.engine.tick;
+        const delivered = harness.sentMessages.filter(
+          (msg) => msg.messageId === MessageId.make("pavra-message-result-" + archivedReportId),
+        );
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]?.threadId).toBe(archivedSide);
+        expect(delivered[0]?.projectId).toBe(archivedSideProject);
+        // Main chat and deletedSide still received zero deliveries.
+        expect(harness.sentMessages.some((msg) => msg.threadId === personal.threadId)).toBe(false);
+        expect(harness.sentMessages.some((msg) => msg.threadId === deletedSide)).toBe(false);
+
+        const resumedNotify = yield* harness.engine.run(archivedSide, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "arch-restored",
+          text: "Allowed after restore",
+        });
+        expect(decodeJson(resumedNotify.message)).toMatchObject({
+          taskId: taskKey(network.id, personal.id, archivedSide, "arch-restored"),
+          status: "pending",
+        });
+
+        yield* deletedSub.stop;
+        yield* archivedSub.stop;
       }),
     ),
 );

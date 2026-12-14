@@ -23,6 +23,8 @@ import { WS_METHODS } from "./rpc.ts";
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraAssistant]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraUpdateWorkspace]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraUpdateJournal]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraUpdateSpacePage]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraTaskDetails]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraCancelTask]: AuthOrchestrationOperateScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
@@ -139,6 +141,10 @@ export function clientRpcRequiredScopes(
   if (
     method === WS_METHODS.pavraSubscribeWorkspace ||
     method === WS_METHODS.pavraUpdateWorkspace ||
+    method === WS_METHODS.pavraSubscribeJournal ||
+    method === WS_METHODS.pavraUpdateJournal ||
+    method === WS_METHODS.pavraSubscribeSpacePage ||
+    method === WS_METHODS.pavraUpdateSpacePage ||
     method === WS_METHODS.pavraSubscribeTasks ||
     method === WS_METHODS.pavraTaskDetails ||
     method === WS_METHODS.pavraCancelTask

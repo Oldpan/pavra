@@ -1,0 +1,291 @@
+import {
+  OrchestrationDispatchCommandError,
+  PavraJournal,
+  PavraJournalUpdate,
+  PavraSpacePage,
+  PavraSpacePageUpdate,
+  type PavraTaskSummary,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import { ServerConfig } from "../config.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
+import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraTaskEngine } from "./PavraTaskEngine.ts";
+import * as JournalWriter from "./JournalWriter.ts";
+import {
+  conversationFile,
+  editorChat,
+  editorId,
+  journalView,
+  pageFile,
+  pageView,
+  sharedFile,
+  type Conversation,
+} from "./journalStore.ts";
+import { changeJournal } from "./journalChanges.ts";
+import { completedExchanges, reconcileSources } from "./journalDigest.ts";
+import { changePage, pageProposal, proposePage } from "./spacePage.ts";
+import { makeSchedule } from "./journalSchedule.ts";
+
+type Failure = OrchestrationDispatchCommandError;
+export class PavraJournalService extends Context.Service<
+  PavraJournalService,
+  {
+    readonly subscribe: (threadId: ThreadId) => Stream.Stream<PavraJournal, Failure>;
+    readonly update: (input: PavraJournalUpdate) => Effect.Effect<void, Failure>;
+    readonly subscribePage: (
+      threadId: ThreadId,
+      spaceId: string,
+    ) => Stream.Stream<PavraSpacePage, Failure>;
+    readonly updatePage: (input: PavraSpacePageUpdate) => Effect.Effect<PavraSpacePage, Failure>;
+    readonly tick: Effect.Effect<void>;
+    readonly run: Effect.Effect<never>;
+  }
+>()("t3/pavra/PavraJournalService") {}
+
+const invalid = () =>
+  new OrchestrationDispatchCommandError({
+    message: "Reopen this assistant conversation and try again.",
+  });
+const conflict = () =>
+  new OrchestrationDispatchCommandError({
+    message: "The assistant data changed. Review the latest version and try again.",
+  });
+const files = <A>(load: () => Promise<A>) => Effect.tryPromise({ try: load, catch: invalid });
+const decodeJournal = Schema.decodeUnknownEffect(PavraJournalUpdate);
+const decodePage = Schema.decodeUnknownEffect(PavraSpacePageUpdate);
+const sameView = Schema.toEquivalence(PavraJournal);
+const samePage = Schema.toEquivalence(PavraSpacePage);
+const emptyTasks: readonly PavraTaskSummary[] = [];
+
+export const make = Effect.gen(function* () {
+  const { stateDir } = yield* ServerConfig;
+  const assistant = yield* PavraAssistant;
+  const tasks = yield* PavraTaskEngine;
+  const threads = yield* ThreadManagementService;
+  const writer = yield* JournalWriter.JournalWriter;
+  const random = yield* SecureRandom.SecureRandom;
+  const store = assistantWorkspaceStore(stateDir);
+  const serial = yield* Semaphore.make(1);
+  const lock = serial.withPermits(1);
+  // Wake-ups contain no content. Even a slow subscriber always rereads the current
+  // authorized snapshot. Register before the first read so there is no missed update.
+  const changed = yield* PubSub.sliding<void>(1);
+  const notify = PubSub.publish(changed, undefined).pipe(Effect.asVoid);
+  const wake = Stream.unwrap(
+    Effect.gen(function* () {
+      const subscription = yield* PubSub.subscribe(changed);
+      return Stream.concat(Stream.make(undefined), Stream.fromSubscription(subscription));
+    }),
+  );
+
+  const resolve = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const conversation = yield* assistant.resolvePersonalConversation(threadId);
+    if (assistant.network?.role === "member") return yield* invalid();
+    return conversation;
+  });
+  const progress = (threadId: ThreadId) =>
+    assistant.network?.role === "coordinator"
+      ? tasks.subscribe(threadId).pipe(Stream.mapError(invalid))
+      : Stream.make(emptyTasks);
+
+  const read = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const caller = yield* resolve(threadId);
+    const localFile = conversationFile(stateDir, caller.binding, threadId);
+    const commonFile = sharedFile(stateDir, caller.binding);
+    const local = yield* files(localFile.read);
+    const common = yield* files(commonFile.read);
+    return { caller, localFile, commonFile, local, common };
+  });
+
+  const subscribe = (threadId: ThreadId) =>
+    Stream.zipLatestAll(wake, assistant.subscribeWorkspace(threadId), progress(threadId)).pipe(
+      Stream.mapEffect(([, workspace, owned]) =>
+        lock(
+          Effect.gen(function* () {
+            const { local, common, caller } = yield* read(threadId);
+            // A valid side chat can outlive its main thread. A task update can beat the
+            // workspace broadcast during rotation, so refresh the stale snapshot once.
+            const current =
+              workspace.mainThreadId === caller.binding.threadId
+                ? workspace
+                : yield* files(() => store.read(caller.binding));
+            return journalView(reconcileSources(local, current, owned), common);
+          }),
+        ),
+      ),
+      Stream.changesWith(sameView),
+    );
+
+  const dirty = new Set<ThreadId>();
+  const saveLocal = (local: Conversation, save: (data: Conversation) => Promise<void>) =>
+    Effect.uninterruptible(files(() => save(local)).pipe(Effect.andThen(notify)));
+
+  const update = Effect.fn("PavraJournal.update")(function* (input: PavraJournalUpdate) {
+    const { threadId, revision, change } = yield* decodeJournal(input).pipe(
+      Effect.mapError(invalid),
+    );
+    const { caller, localFile, commonFile, local, common } = yield* read(threadId);
+    if (revision !== journalView(local, common).revision) return yield* conflict();
+    let visible = local;
+    if (change.action === "acknowledge" || change.action === "dismiss") {
+      const owned = yield* Stream.runHead(progress(threadId));
+      const stored = yield* files(() => store.read(caller.binding));
+      visible = reconcileSources(
+        local,
+        stored,
+        Option.getOrElse(owned, () => emptyTasks),
+      );
+    }
+    const next = changeJournal(
+      local,
+      common,
+      change,
+      DateTime.formatIso(yield* DateTime.now),
+      yield* random.uuidV4(),
+      visible,
+    );
+    if (!next) return yield* invalid();
+    if (local !== next.local) {
+      yield* saveLocal(next.local, localFile.write);
+      yield* invalidate(threadId, change);
+    }
+    if (common !== next.common) {
+      yield* Effect.uninterruptible(
+        files(() => commonFile.write(next.common)).pipe(Effect.andThen(notify)),
+      );
+    }
+  }, lock);
+
+  const recent = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const window = yield* threads
+      .getTimelinePage(threadId, {
+        view: "messages",
+        limit: 32,
+        beforePosition: Number.POSITIVE_INFINITY,
+      })
+      .pipe(Effect.mapError(invalid));
+    return completedExchanges(threadId, window.items);
+  });
+
+  const pageState = Effect.fnUntraced(function* (threadId: ThreadId, spaceId: string) {
+    const { binding } = yield* resolve(threadId);
+    const workspace = yield* files(() => store.read(binding));
+    const space = workspace.spaces.find((item) => item.id === spaceId);
+    if (!space) return yield* invalid();
+    const file = pageFile(stateDir, binding, space);
+    const page = yield* files(file.read);
+    const editor = editorChat(binding, workspace, space);
+    if (editor) {
+      const owner = yield* resolve(editor.threadId).pipe(Effect.option);
+      if (Option.isNone(owner)) {
+        // A missing side-chat directory or thread must not make a healthy page unreadable.
+        return {
+          binding,
+          space,
+          page,
+          editor: undefined,
+          workspace: { ...workspace, chats: workspace.chats.filter((chat) => chat !== editor) },
+        };
+      }
+      if (owner.value.binding.id !== binding.id) return yield* invalid();
+    }
+    return { binding, workspace, space, page, editor };
+  });
+
+  const checkProposal = Effect.fnUntraced(function* (threadId: ThreadId, spaceId: string) {
+    const data = yield* pageState(threadId, spaceId);
+    const { binding, workspace, space, editor, page } = data;
+    if (!editor || editor.archived) return pageView(binding, workspace, space, page);
+    const response = (yield* recent(editor.threadId)).findLast(
+      ({ answer }) => pageProposal(answer) !== null,
+    )?.answer;
+    const next = response ? proposePage(page, response) : page;
+    if (next !== page) {
+      const committed = yield* Effect.uninterruptible(
+        assistant
+          .commitPage(threadId, next, editor.threadId)
+          .pipe(Effect.tap((ok) => (ok ? notify : Effect.void))),
+      );
+      if (!committed) return pageView(binding, workspace, space, page);
+    }
+    return pageView(binding, workspace, space, next);
+  });
+
+  const subscribePage = (threadId: ThreadId, spaceId: string) =>
+    Stream.zipLatest(wake, assistant.subscribeWorkspace(threadId)).pipe(
+      Stream.mapEffect(() => lock(checkProposal(threadId, spaceId))),
+      Stream.changesWith(samePage),
+    );
+
+  const updatePage = Effect.fn("PavraJournal.updatePage")(function* (input: PavraSpacePageUpdate) {
+    const { threadId, spaceId, revision, change } = yield* decodePage(input).pipe(
+      Effect.mapError(invalid),
+    );
+    const { binding, workspace, space, page, editor } = yield* pageState(threadId, spaceId);
+    const current = pageView(binding, workspace, space, page);
+    if (current.revision !== revision) return yield* conflict();
+    if (change.action === "openEditor") {
+      if (editor && !editor.archived) return current;
+      const id = editorId(binding, space);
+      const target = sideChatThreadId(id);
+      if (!editor && workspace.chats.some((row) => row.threadId === target))
+        return yield* invalid();
+      yield* assistant.updateWorkspace(
+        {
+          threadId,
+          revision: workspace.revision,
+          change: editor
+            ? { action: "chat", title: editor.title, threadId: target, spaceId, archived: false }
+            : { action: "newChat", title: space.title, spaceId, id },
+        },
+        editor ? undefined : space,
+      );
+      const after = yield* pageState(threadId, spaceId);
+      if (
+        !after.editor ||
+        after.editor.archived ||
+        after.binding.id !== binding.id ||
+        after.space.generation !== space.generation
+      )
+        return yield* conflict();
+      return pageView(after.binding, after.workspace, after.space, after.page);
+    }
+    const next = changePage(page, change, DateTime.formatIso(yield* DateTime.now));
+    if (next === null) return yield* invalid();
+    if (next !== page) {
+      yield* Effect.uninterruptible(
+        assistant.commitPage(threadId, next).pipe(Effect.andThen(notify)),
+      );
+    }
+    return pageView(binding, workspace, space, next);
+  }, lock);
+
+  const { tick, run, invalidate } = yield* makeSchedule({
+    assistant,
+    threads,
+    writer,
+    stateDir,
+    dirty,
+    lock,
+    recent,
+    saveLocal,
+    checkProposal: (threadId, spaceId) => lock(checkProposal(threadId, spaceId)),
+  });
+  return PavraJournalService.of({ subscribe, update, subscribePage, updatePage, tick, run });
+});
+
+export const layer = Layer.effect(PavraJournalService, make).pipe(
+  Layer.provide(JournalWriter.layer),
+);

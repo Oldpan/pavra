@@ -1146,6 +1146,7 @@ export const ServerConfig = Schema.Struct({
   secretRequestReferences: Schema.optionalKey(Schema.Boolean),
   pavraAssistant: Schema.optionalKey(Schema.Literal(true)),
   pavraWorkspace: Schema.optionalKey(Schema.Literal(true)),
+  pavraJournal: Schema.optionalKey(Schema.Literal(true)),
   pavraAssistantModelSettings: Schema.optionalKey(
     Schema.Struct({ projectId: Schema.NullOr(ProjectId) }),
   ),
@@ -1156,6 +1157,7 @@ export const ServerConfig = Schema.Struct({
       supervisorThreadId: ThreadId,
       relayOrigin: Schema.optionalKey(TrimmedNonEmptyString),
       taskProgress: Schema.optionalKey(Schema.Literal(true)),
+      sideChatTasks: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),

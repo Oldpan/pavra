@@ -124,6 +124,16 @@ export function createProjectEnvironmentAtoms<R, E>(
         ),
       ),
   });
+  const pavraJournal = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:journal",
+    tag: WS_METHODS.pavraSubscribeJournal,
+    idleTtlMs: 0,
+  });
+  const pavraSpacePage = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:space-page",
+    tag: WS_METHODS.pavraSubscribeSpacePage,
+    idleTtlMs: 0,
+  });
   const pavraTasks = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:pavra:tasks",
     tag: WS_METHODS.pavraSubscribeTasks,
@@ -286,6 +296,22 @@ export function createProjectEnvironmentAtoms<R, E>(
     pavraUpdateWorkspace: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:pavra:update-workspace",
       tag: WS_METHODS.pavraUpdateWorkspace,
+      scheduler: projectScheduler,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    pavraJournalAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
+      pavraJournal({ environmentId, input: { threadId } }),
+    pavraUpdateJournal: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:update-journal",
+      tag: WS_METHODS.pavraUpdateJournal,
+      scheduler: projectScheduler,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    pavraSpacePageAtom: ({ environmentId, threadId }: ScopedThreadRef, spaceId: string) =>
+      pavraSpacePage({ environmentId, input: { threadId, spaceId } }),
+    pavraUpdateSpacePage: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:update-space-page",
+      tag: WS_METHODS.pavraUpdateSpacePage,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
     }),

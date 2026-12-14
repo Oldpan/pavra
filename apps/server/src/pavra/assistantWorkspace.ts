@@ -29,7 +29,15 @@ const StoredWorkspaceSchema = Schema.Struct({
   displayName: PavraWorkspace.fields.displayName,
   preferences: PavraWorkspace.fields.preferences,
   reactions: PavraWorkspace.fields.reactions,
-  spaces: PavraWorkspace.fields.spaces,
+  // A client can reuse a space UUID after deletion. Never reattach its old page or editor.
+  spaces: Schema.Array(
+    Schema.Struct({
+      ...PavraWorkspace.fields.spaces.value.fields,
+      generation: Schema.optionalKey(PavraWorkspace.fields.revision),
+      // A broken editor can be replaced without changing the page or losing its history.
+      editorGeneration: Schema.optionalKey(PavraWorkspace.fields.revision),
+    }),
+  ).check(Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.spaces)),
   chats: PavraWorkspace.fields.chats,
   goals: PavraWorkspace.fields.goals,
   saved: PavraWorkspace.fields.saved,
@@ -241,7 +249,7 @@ export function applyWorkspaceChange(
             spaces: current.spaces.map((entry) =>
               entry.id === change.id
                 ? {
-                    id: change.id,
+                    ...entry,
                     title: change.title,
                     projectId: change.projectId,
                     updatedAt: now,
@@ -262,7 +270,13 @@ export function applyWorkspaceChange(
           revision: current.revision + 1,
           spaces: [
             ...current.spaces,
-            { id: change.id, title: change.title, projectId: change.projectId, updatedAt: now },
+            {
+              id: change.id,
+              title: change.title,
+              projectId: change.projectId,
+              updatedAt: now,
+              generation: current.revision + 1,
+            },
           ],
         },
       };

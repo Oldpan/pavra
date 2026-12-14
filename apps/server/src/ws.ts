@@ -291,6 +291,7 @@ import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
+import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
 import { mutateProjectWithClone } from "./project/ProjectMutation.ts";
@@ -2071,6 +2072,7 @@ export const layerWsRpc = (
       const projectService = yield* ProjectService.ProjectService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const pavraAssistant = yield* PavraAssistant;
+      const journal = yield* PavraJournalService;
       const pavraTasks = yield* PavraTaskEngine.PavraTaskEngine;
       const taskDispatchError = ({ message }: { readonly message: string }) =>
         new OrchestrationDispatchCommandError({ message });
@@ -4046,6 +4048,20 @@ export const layerWsRpc = (
         [WS_METHODS.pavraUpdateWorkspace]: (input) =>
           startup
             .enqueueCommand(pavraAssistant.updateWorkspace(input))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeJournal]: ({ threadId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(journal.subscribe(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraUpdateJournal]: (input) =>
+          startup.enqueueCommand(journal.update(input)).pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeSpacePage]: ({ threadId, spaceId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(journal.subscribePage(threadId, spaceId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraUpdateSpacePage]: (input) =>
+          startup
+            .enqueueCommand(journal.updatePage(input))
             .pipe(Effect.mapError(taskDispatchError)),
         [WS_METHODS.pavraSubscribeTasks]: ({ threadId }) =>
           Stream.unwrap(

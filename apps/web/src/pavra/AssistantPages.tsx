@@ -37,6 +37,7 @@ import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { useThreadVisibleTurnItems } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
+import { AssistantJournalFeedPage, AssistantJournalLibrarySections } from "./AssistantJournal";
 
 interface Props {
   readonly session: AssistantSession;
@@ -51,19 +52,42 @@ export function AssistantPages({
   return tasksSupported ? (
     <WithTasks {...props} />
   ) : (
-    <Pages key={props.tab} {...props} tasks={noTasks} />
+    <TabContent key={props.tab} {...props} tasks={noTasks} />
   );
 }
 
 function WithTasks(props: Props) {
   const progress = useAtomValue(projectEnvironment.pavraTasksAtom(props.session.threadRef));
   return (
-    <Pages
+    <TabContent
       key={props.tab}
       {...props}
       tasks={progress._tag === "Success" ? progress.value : noTasks}
     />
   );
+}
+
+function TabContent(props: Props & { readonly tasks: readonly PavraTaskSummary[] }) {
+  if (props.session.journalSupported === true && (props.tab === "feed" || props.tab === "ideas")) {
+    return (
+      <AssistantJournalFeedPage
+        session={props.session}
+        tab={props.tab}
+        timestampFormat={props.timestampFormat}
+        tasks={props.tasks}
+        renderSaved={(item) => (
+          <Activity
+            key={sourceKey(item.source)}
+            item={item}
+            session={props.session}
+            ideas={false}
+            timestampFormat={props.timestampFormat}
+          />
+        )}
+      />
+    );
+  }
+  return <Pages {...props} />;
 }
 
 function Pages({
@@ -262,6 +286,12 @@ function Pages({
                 </button>
               ))}
             </div>
+            {!media && session.journalSupported === true && (
+              <AssistantJournalLibrarySections
+                session={session}
+                timestampFormat={timestampFormat}
+              />
+            )}
             {!media &&
               workspace.spaces.map((space) => (
                 <div key={space.id} className="flex items-center gap-2">

@@ -66,8 +66,18 @@ export function isPavraTaskSettled(status: PavraTaskStatus) {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+export const PAVRA_TASK_HISTORY_MAX = 12;
+export const PavraTaskHistoryEntry = Schema.Struct({
+  status: PavraTaskStatus,
+  at: IsoDateTime,
+});
+export type PavraTaskHistoryEntry = typeof PavraTaskHistoryEntry.Type;
+
 const taskTitle = Schema.String.check(Schema.isMaxLength(120));
 const taskText = Schema.String.check(Schema.isMaxLength(8_000));
+const taskHistory = Schema.Array(PavraTaskHistoryEntry).check(
+  Schema.isMaxLength(PAVRA_TASK_HISTORY_MAX),
+);
 export const PavraTaskSummary = Schema.Struct({
   id: PavraTaskId,
   machineId: PavraTaskId,
@@ -77,13 +87,20 @@ export const PavraTaskSummary = Schema.Struct({
   status: PavraTaskStatus,
   updatedAt: Schema.NullOr(IsoDateTime),
   unreachable: Schema.Boolean,
+  // Oldest to newest status transitions recorded by the serving host.
+  history: Schema.optionalKey(taskHistory),
 });
 export type PavraTaskSummary = typeof PavraTaskSummary.Type;
 
 // Keep the full request and report out of the live list. Only the owning supervisor
-// can link to its local project threads.
+// can link to its local project threads. Optional metadata lets linked tasks outside
+// the recent summary list render status and history without breaking older clients.
 export const PavraTaskDetails = Schema.Struct({
   id: PavraTaskId,
+  machineName: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(PavraTaskStatus),
+  updatedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  history: Schema.optionalKey(taskHistory),
   text: taskText,
   result: Schema.NullOr(taskText),
   workers: Schema.Array(Schema.Struct({ threadId: ThreadId, title: taskTitle })),

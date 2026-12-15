@@ -13,17 +13,17 @@ import {
   type AssistantFile,
 } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraTaskSummary } from "@t3tools/contracts";
+import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { Image } from "expo-image";
 import { useMessages } from "gt-react-native";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { View, ScrollView, Pressable } from "react-native";
 
-import { PAVRA_ASSISTANT_SOURCE } from "../../components/brandAssets";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { Button } from "../../components/ui/Button";
+import { Menu } from "../../components/ui/Menu";
 import { cn } from "../../lib/cn";
 import { projectEnvironment } from "../../state/projects";
 import { environmentThreadDetails } from "../../state/threads";
@@ -33,17 +33,15 @@ import {
   AssistantJournalPreferencesToggle,
   AssistantJournalStream,
 } from "./AssistantJournal";
+import { AssistantAvatar } from "./AssistantAvatar";
 import { AssistantGoals } from "./AssistantGoals";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
-import { PavraTaskSheet } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 interface Props {
   readonly session: AssistantSession;
   readonly tab: Exclude<AssistantTab, "chat">;
   readonly tasksSupported: boolean;
-  readonly taskId: string | null;
-  readonly onCloseTask: () => void;
 }
 const noTasks: readonly PavraTaskSummary[] = [];
 export function AssistantPages(props: Props) {
@@ -55,29 +53,15 @@ function WithTasks(props: Props) {
   const { threadRef } = props.session;
   const progress = useAtomValue(projectEnvironment.pavraTasksAtom(threadRef));
   const tasks = progress._tag === "Success" ? progress.value : noTasks;
-  const task = tasks.find((item) => item.id === props.taskId);
-  const format = useMessageTimeFormatter();
-  return (
-    <>
-      <Pages {...props} tasks={tasks} />
-      {props.taskId ? (
-        <PavraTaskSheet
-          key={`${threadRef.environmentId}:${threadRef.threadId}:${props.taskId}`}
-          threadRef={threadRef}
-          task={task ?? props.taskId}
-          time={task?.updatedAt ? format(task.updatedAt) : null}
-          onClose={props.onCloseTask}
-        />
-      ) : null}
-    </>
-  );
+  return <Pages {...props} tasks={tasks} />;
 }
 
 interface PageProps {
   readonly session: AssistantSession;
   readonly tasks: readonly PavraTaskSummary[];
+  readonly tasksSupported: boolean;
 }
-function Pages({ tab, session, tasks }: PageProps & Pick<Props, "tab">) {
+function Pages({ tab, session, tasks, tasksSupported }: PageProps & Pick<Props, "tab">) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [saved, setSaved] = useState(false);
   const format = useMessageTimeFormatter();
@@ -125,7 +109,7 @@ function Pages({ tab, session, tasks }: PageProps & Pick<Props, "tab">) {
           </View>
         ) : null}
         {tab === "goals" ? (
-          <Goals session={session} tasks={tasks} />
+          <Goals session={session} tasks={tasks} tasksSupported={tasksSupported} />
         ) : session.journalSupported && tab !== "library" ? (
           <AssistantJournalStream
             tab={tab}
@@ -144,7 +128,13 @@ function Pages({ tab, session, tasks }: PageProps & Pick<Props, "tab">) {
             )}
           />
         ) : (
-          <Content tab={tab} session={session} tasks={tasks} saved={saved} />
+          <Content
+            tab={tab}
+            session={session}
+            tasks={tasks}
+            tasksSupported={tasksSupported}
+            saved={saved}
+          />
         )}
       </View>
     </ScrollView>
@@ -176,13 +166,45 @@ function Note({ children }: { readonly children: ReactNode }) {
   return <Text className="my-5 text-base leading-relaxed text-foreground-muted">{children}</Text>;
 }
 
-function Goals({ session, tasks }: PageProps) {
+function Goals({ session, tasks, tasksSupported }: PageProps) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
+  const activityCopy = pavraActivityCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const format = useMessageTimeFormatter();
-  const { workspace, edit, openSource } = session;
+  const { workspace, edit, openSource, threadRef } = session;
   const [limit, setLimit] = useState(8);
+  const [linkingBusy, setLinkingBusy] = useState(false);
+  const linkInFlight = useRef(false);
+  const mounted = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async save completions after leaving the goals tab.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const hasActivity = workspace.activity?.threadId === threadRef.threadId;
+  const archived = workspace.chats.some(
+    (row) => row.threadId === threadRef.threadId && row.archived,
+  );
+  const links = hasActivity && tasksSupported ? (workspace.activity?.links ?? []) : [];
+
+  const toggleGoalTask = async (goalId: string, taskId: string, linked: boolean) => {
+    if (!tasksSupported || !hasActivity || linkInFlight.current || (linked && archived)) return;
+    linkInFlight.current = true;
+    setLinkingBusy(true);
+    await session
+      .save({ action: "goalTask", goalId, taskId, linked })
+      .catch(() => false)
+      .finally(() => {
+        linkInFlight.current = false;
+        if (mounted.current) setLinkingBusy(false);
+      });
+  };
+
   return (
     <>
       {!workspace.goals.length ? (
@@ -191,48 +213,97 @@ function Goals({ session, tasks }: PageProps) {
           <Button label={copy.newGoal} icon="plus" onPress={() => edit({ type: "goal" })} />
         </View>
       ) : null}
-      <AssistantGoals session={session} />
-      {tasks.length ? (
+      <AssistantGoals session={session} tasksSupported={tasksSupported} tasks={tasks} />
+      {tasksSupported && tasks.length ? (
         <View className="mt-3 border-t border-border-subtle pt-5">
           <Text accessibilityRole="header" className="mb-3 font-t3-semibold text-lg">
             {taskCopy.tasks}
           </Text>
-          {tasks.slice(0, limit).map((task) => (
-            <Pressable
-              key={task.id}
-              accessibilityRole="button"
-              className="min-h-16 flex-row items-center gap-4 py-2 active:opacity-60"
-              onPress={() => openSource({ kind: "task", taskId: task.id }, task.title)}
-            >
-              <SymbolView
-                name="server.rack"
-                size={23}
-                tintColorClassName="accent-foreground-muted"
-              />
-              <View className="min-w-0 flex-1 gap-1">
-                <Text numberOfLines={2} className="font-t3-medium text-base">
-                  {task.title}
-                </Text>
-                <Text className="text-sm text-foreground-secondary">
-                  {[
-                    task.machineName ?? taskCopy.unknownMachine,
-                    pavraTaskStatusLabel(task.status, m),
-                    task.updatedAt ? format(task.updatedAt) : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Text>
-                {task.unreachable ? (
-                  <Text className="text-sm text-warning-foreground">{taskCopy.unreachable}</Text>
+          {tasks.slice(0, limit).map((task) => {
+            const linkedGoalIds = new Set(
+              links.flatMap((row) => (row.taskId === task.id ? [row.goalId] : [])),
+            );
+            const selectableGoals = hasActivity
+              ? workspace.goals.filter((goal) => !archived || linkedGoalIds.has(goal.id))
+              : [];
+            return (
+              <View key={task.id} className="flex-row items-center">
+                <Pressable
+                  accessibilityRole="button"
+                  className="min-h-16 min-w-0 flex-1 flex-row items-center gap-4 py-2 active:opacity-60"
+                  onPress={() => openSource({ kind: "task", taskId: task.id }, task.title)}
+                >
+                  <SymbolView
+                    name="server.rack"
+                    size={23}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                  <View className="min-w-0 flex-1 gap-1">
+                    <Text numberOfLines={2} className="font-t3-medium text-base">
+                      {task.title}
+                    </Text>
+                    <Text className="text-sm text-foreground-secondary">
+                      {[
+                        task.machineName ?? taskCopy.unknownMachine,
+                        pavraTaskStatusLabel(task.status, m),
+                        task.updatedAt ? format(task.updatedAt) : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Text>
+                    {task.unreachable ? (
+                      <Text className="text-sm text-warning-foreground">
+                        {taskCopy.unreachable}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <SymbolView
+                    name="chevron.right"
+                    size={14}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                </Pressable>
+                {selectableGoals.length > 0 ? (
+                  <Menu
+                    accessibilityLabel={`${activityCopy.link} · ${task.title}`}
+                    title={activityCopy.chooseGoal}
+                    actions={selectableGoals.map((goal) => ({
+                      id: goal.id,
+                      title: goal.title,
+                      state: linkedGoalIds.has(goal.id) ? "on" : "off",
+                    }))}
+                    onPressAction={({ nativeEvent: { event } }) => {
+                      if (selectableGoals.some((goal) => goal.id === event)) {
+                        void toggleGoalTask(event, task.id, !linkedGoalIds.has(event));
+                      }
+                    }}
+                  >
+                    <View
+                      className={cn(
+                        "h-12 w-11 items-center justify-center",
+                        linkingBusy && "opacity-40",
+                      )}
+                    >
+                      <SymbolView
+                        name="link"
+                        size={19}
+                        tintColorClassName={
+                          linkedGoalIds.size > 0
+                            ? "accent-primary-text"
+                            : "accent-foreground-secondary"
+                        }
+                      />
+                    </View>
+                  </Menu>
                 ) : null}
               </View>
-              <SymbolView
-                name="chevron.right"
-                size={14}
-                tintColorClassName="accent-foreground-muted"
-              />
-            </Pressable>
-          ))}
+            );
+          })}
+          {hasActivity && workspace.goals.length > 0 ? (
+            <Text className="mt-2 text-xs leading-relaxed text-foreground-muted">
+              {activityCopy.linkHint}
+            </Text>
+          ) : null}
           {tasks.length > limit ? (
             <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 12)} />
           ) : null}
@@ -434,11 +505,7 @@ function Activity({
         ) : ideas ? (
           <IconBulb color={theme.secondary} size={26} />
         ) : (
-          <Image
-            source={PAVRA_ASSISTANT_SOURCE}
-            accessible={false}
-            style={{ width: 38, height: 38 }}
-          />
+          <AssistantAvatar size={40} />
         )}
       </View>
       <View className="min-w-0 flex-1">

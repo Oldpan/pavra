@@ -2,6 +2,8 @@ import {
   isPavraAssistantProject,
   isPavraPersonalThread,
   isPavraSideChat,
+  isPavraTaskSettled,
+  type PavraGoalEvent,
   PAVRA_SIDE_CHAT_PREFIX,
   ThreadId,
   type ChatAttachment,
@@ -19,6 +21,9 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import type { M } from "gt-i18n";
+import { THREAD_STATUS_TEXT } from "../state/threadActivityAnnouncement.ts";
+import { resolveThreadListStatus, type ThreadListStatusInput } from "../state/threadStatus.ts";
 import { sameReminder } from "./goalTracking.ts";
 export {
   canScheduleGoal,
@@ -37,6 +42,7 @@ export type AssistantTab = (typeof assistantTabs)[number];
 export interface AssistantSession {
   readonly threadRef: ScopedThreadRef;
   readonly journalSupported?: boolean;
+  readonly tasksSupported?: boolean;
   /** Prefill this conversation without submitting or replacing existing drafts. */
   readonly draft?: (text: string) => void;
   readonly workspace: PavraWorkspace;
@@ -53,6 +59,7 @@ export type AssistantChat = PavraWorkspace["chats"][number];
 export type AssistantProject = { readonly id: ProjectId; readonly title: string };
 
 export interface AssistantActions {
+  readonly openActivity?: () => void;
   readonly openDrawer: () => void;
   readonly displayName: string;
   readonly chatTitle: string | null;
@@ -81,9 +88,99 @@ export function supportsAssistantWorkspace(
 
 export function workspaceMatchesThread(workspace: PavraWorkspace, threadId: ThreadId) {
   return (
+    (!workspace.activity || workspace.activity.threadId === threadId) &&
+    workspaceHasChat(workspace, threadId)
+  );
+}
+
+// Opening an explicitly saved source navigates to its chat. Never reuse the
+// current chat's private activity projection as that destination's snapshot.
+export function workspaceHasChat(workspace: PavraWorkspace, threadId: ThreadId) {
+  return (
     threadId === workspace.mainThreadId ||
     (isPavraSideChat(threadId) && workspace.chats.some((chat) => chat.threadId === threadId))
   );
+}
+
+// Keep native requests in their original composer. Remote work has its own
+// task status and must never be presented as a local approval.
+export function chatActivityLabel(thread: ThreadListStatusInput | null, resolve: M) {
+  if (!thread) return null;
+  const status = resolveThreadListStatus(thread);
+  if (status === "approval" || status === "input") return resolve(THREAD_STATUS_TEXT[status]);
+  if (
+    status === "preparing" ||
+    status === "working" ||
+    (status === "waiting" && thread.runtime?.status === "running")
+  )
+    return resolve(THREAD_STATUS_TEXT.working);
+  return null;
+}
+
+type TimelineEntry =
+  | { readonly kind: "task"; readonly at: string | null; readonly task: PavraTaskSummary }
+  | {
+      readonly kind: "goal";
+      readonly at: string;
+      readonly goal: AssistantGoal;
+      readonly event: PavraGoalEvent;
+    };
+
+export function activityForChat(session: AssistantSession, tasks: readonly PavraTaskSummary[]) {
+  const {
+    workspace,
+    threadRef: { threadId },
+  } = session;
+  const activity = workspaceMatchesThread(workspace, threadId) ? workspace.activity : undefined;
+  const attention: PavraTaskSummary[] = [];
+  const running: PavraTaskSummary[] = [];
+  const timeline: TimelineEntry[] = [];
+  if (!activity)
+    return {
+      proposals: [],
+      links: [],
+      archived: false,
+      attention,
+      running,
+      timeline,
+      upcoming: [],
+    };
+  for (const task of tasks) {
+    if (isPavraTaskSettled(task.status)) timeline.push({ kind: "task", at: task.updatedAt, task });
+    else if (task.status === "waiting" || task.unreachable) attention.push(task);
+    else running.push(task);
+  }
+  const goals = new Map(workspace.goals.map((goal) => [goal.id, goal]));
+  for (const event of activity.events) {
+    const goal = goals.get(event.goalId);
+    if (goal) timeline.push({ kind: "goal", at: event.at, goal, event });
+  }
+  timeline.sort((a, b) => (b.at ? Date.parse(b.at) : 0) - (a.at ? Date.parse(a.at) : 0));
+  const upcoming = workspace.goals
+    .filter(
+      (goal) =>
+        goal.followUp?.threadId === threadId &&
+        goal.followUp.state !== "acknowledged" &&
+        !goal.completed,
+    )
+    .sort((a, b) => {
+      const first = a.followUp!;
+      const second = b.followUp!;
+      return (
+        Number(second.state === "due") - Number(first.state === "due") ||
+        Number(first.state === "paused") - Number(second.state === "paused") ||
+        Date.parse(first.nextAt) - Date.parse(second.nextAt)
+      );
+    });
+  return {
+    proposals: activity.proposals,
+    links: activity.links,
+    archived: workspace.chats.some((row) => row.threadId === threadId && row.archived),
+    attention,
+    running,
+    timeline,
+    upcoming,
+  };
 }
 
 export function projectChoices(
@@ -429,6 +526,9 @@ function canReplayChange(
   )
     return false;
   switch (change.action) {
+    case "decidePlan":
+    case "goalTask":
+      return false;
     case "rename":
       return !workspaceEditConflict(after, { type: "rename" }, before);
     case "space":

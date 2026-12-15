@@ -1,11 +1,10 @@
 import { useAssistantActions } from "./AssistantActions";
+import { AssistantAvatar } from "./AssistantAvatar";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
-import { Image } from "expo-image";
 import { useMessages } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
-import { T3_CODE_BRAND_MARK_SOURCE } from "../../components/brandAssets";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 
@@ -123,14 +122,7 @@ export function AssistantWelcome(props: AssistantWelcomeProps) {
     >
       <View className="w-full max-w-[328px] items-center gap-4">
         <View className="items-center gap-2.5">
-          {!actions ? (
-            <Image
-              source={T3_CODE_BRAND_MARK_SOURCE}
-              accessible={false}
-              accessibilityIgnoresInvertColors
-              style={{ width: 44, height: 44, borderRadius: 13 }}
-            />
-          ) : null}
+          {!actions ? <AssistantAvatar size={64} /> : null}
           <View className="items-center gap-1">
             {!actions ? (
               <Text textRole="label" className="font-t3-medium text-foreground-muted">

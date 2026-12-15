@@ -4,6 +4,7 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   type ModelSelection,
   OrchestrationDispatchCommandError,
+  OrchestratorMcpFailure,
   type OrchestrationV2ThreadShell,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
@@ -64,6 +65,10 @@ import {
 } from "./assistantWorkspace.ts";
 
 import { taskLedger } from "./taskLedger.ts";
+import { summarizeTaskTitle } from "./taskProgress.ts";
+import { changeTaskLink, projectActivity, recordDueGoals, retainActivity } from "./goalActivity.ts";
+import { decidePlan, listPlans, proposePlan } from "./goalPlans.ts";
+import * as PavraPlanning from "./PavraPlanning.ts";
 import {
   markGoalsDue,
   nextGoalReminder,
@@ -103,6 +108,7 @@ export class PavraAssistant extends Context.Service<
     readonly request: (
       input: PavraAssistantRequest,
     ) => Effect.Effect<PavraAssistantSnapshot, OrchestrationDispatchCommandError>;
+    readonly plan: PavraPlanning.PavraPlanning["Service"]["run"];
     readonly subscribeWorkspace: (
       threadId: ThreadId,
     ) => Stream.Stream<PavraWorkspace, OrchestrationDispatchCommandError>;
@@ -426,7 +432,7 @@ export const make = Effect.gen(function* () {
           : stored.goals;
         const goals = markGoalsDue(activeGoals, DateTime.formatIso(now));
         if (goals !== stored.goals) {
-          const next = { ...stored, revision: stored.revision + 1, goals };
+          const next = recordDueGoals(stored, goals, DateTime.formatIso(now));
           yield* Effect.uninterruptible(
             files(() => workspaceStore.write(binding, next)).pipe(
               Effect.andThen(publishWorkspace(binding, next)),
@@ -528,6 +534,20 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  // The task engine calls back into this service. Read its atomic ledger without
+  // acquiring another lock while holding the workspace permit.
+  const taskTitleFor = Effect.fn("PavraAssistant.taskTitleFor")(function* (
+    threadId: ThreadId,
+    taskId: string,
+  ) {
+    if (network?.role === "coordinator") {
+      const ledger = yield* files(() => taskLedger(config.secretsDir, network.id).read());
+      const row = ledger.outbox.find((task) => task.id === taskId && task.assistant === threadId);
+      if (row) return summarizeTaskTitle(row.text);
+    }
+    return yield* failed("That task does not belong to this conversation.");
+  });
+
   // Untraced: shares the enclosing updateWorkspace span.
   const validateWorkspaceSource = Effect.fnUntraced(function* (
     binding: Binding,
@@ -536,16 +556,8 @@ export const make = Effect.gen(function* () {
     callerThreadId: ThreadId,
   ) {
     if (source.kind === "task") {
-      if (network?.role === "coordinator") {
-        const ledger = yield* files(() => taskLedger(config.secretsDir, network.id).read());
-        if (
-          ledger.outbox.some(
-            (task) => task.id === source.taskId && task.assistant === callerThreadId,
-          )
-        )
-          return;
-      }
-      return yield* failed("That task does not belong to this conversation.");
+      yield* taskTitleFor(callerThreadId, source.taskId);
+      return;
     }
     if (source.threadId === binding.threadId) return;
     if (yield* isValidRegisteredSideChat(binding, stored, source.threadId)) return;
@@ -555,7 +567,7 @@ export const make = Effect.gen(function* () {
   });
 
   // Untraced: per-snapshot projection inside subscribeWorkspace.
-  const projectWorkspace = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
+  const visibleSideChats = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
     const threadIds = stored.chats.map((chat) => chat.threadId).filter(isValidSideChatId);
     const visible = new Set<ThreadId>();
     if (threadIds.length) {
@@ -564,6 +576,29 @@ export const make = Effect.gen(function* () {
         if (isValidSideChatShell(binding, shell)) visible.add(shell.id);
       }
     }
+    return visible;
+  });
+
+  // Use the same ownership view for manual edits, agent proposals and scheduling.
+  // A reminder from a replaced chat cannot claim a shared goal indefinitely.
+  const activeGoalState = Effect.fnUntraced(function* (
+    binding: Binding,
+    stored: StoredWorkspace,
+    pruneChats: boolean,
+  ) {
+    const visible = yield* visibleSideChats(binding, stored);
+    return {
+      ...stored,
+      goals: retainGoalReminders(stored.goals, binding.threadId, visible),
+      ...(stored.planning && {
+        planning: retainActivity(stored.planning, binding.threadId, visible),
+      }),
+      ...(pruneChats && { chats: stored.chats.filter((row) => visible.has(row.threadId)) }),
+    };
+  });
+
+  const projectWorkspace = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
+    const visible = yield* visibleSideChats(binding, stored);
     const editors = new Map(
       stored.spaces.map((space) => [space.id, sideChatThreadId(editorId(binding, space))]),
     );
@@ -597,8 +632,13 @@ export const make = Effect.gen(function* () {
     return workspace;
   });
 
-  const forCaller = (workspace: PavraWorkspace, threadId: ThreadId): PavraWorkspace => ({
+  const forCaller = (
+    workspace: PavraWorkspace,
+    stored: StoredWorkspace,
+    threadId: ThreadId,
+  ): PavraWorkspace => ({
     ...workspace,
+    activity: projectActivity({ ...stored, goals: workspace.goals }, threadId),
     goals: projectGoals(workspace.goals, threadId),
     reactions: workspace.reactions.filter((entry) => entry.source.threadId === threadId),
   });
@@ -616,7 +656,7 @@ export const make = Effect.gen(function* () {
             yield* authorizeWorkspaceCaller(binding, stored, threadId);
             return {
               seq: workspaceSeq,
-              snapshot: forCaller(yield* projectWorkspace(binding, stored), threadId),
+              snapshot: forCaller(yield* projectWorkspace(binding, stored), stored, threadId),
             };
           }),
         );
@@ -639,7 +679,7 @@ export const make = Effect.gen(function* () {
                     event.snapshot && event.bindingId === binding.id
                       ? yield* event.snapshot
                       : yield* projectWorkspace(binding, stored);
-                  return forCaller({ ...view, mainThreadId: binding.threadId }, threadId);
+                  return forCaller({ ...view, mainThreadId: binding.threadId }, stored, threadId);
                 }),
               );
               lastSeq = event.seq;
@@ -653,6 +693,42 @@ export const make = Effect.gen(function* () {
         return Stream.concat(Stream.make(lastSnapshot), live);
       }),
     ).pipe(Stream.mapError(toWorkspaceError));
+
+  const commitWorkspace = Effect.fn("PavraAssistant.commitWorkspace")(
+    (binding: Binding, next: StoredWorkspace) =>
+      files(() => workspaceStore.write(binding, next)).pipe(
+        Effect.andThen(publishWorkspace(binding, next)),
+        Effect.uninterruptible,
+      ),
+  );
+
+  const plan = Effect.fn("PavraPlanning.run")(
+    function* (threadId: ThreadId, input: PavraPlanning.PavraPlanInput) {
+      const { binding, archived } = yield* resolvePersonalConversation(threadId);
+      if (archived) return yield* failed("Restore this conversation to manage goals.");
+      const stored = yield* files(() => workspaceStore.read(binding));
+      const now = DateTime.formatIso(yield* DateTime.now);
+      if (input.action === "listGoals" || input.action === "listReminders") {
+        return { message: listPlans(stored, threadId, input, now) };
+      }
+      const taskTitle = input.taskId ? yield* taskTitleFor(threadId, input.taskId) : undefined;
+      const current = yield* activeGoalState(binding, stored, false);
+      const outcome = proposePlan(current, threadId, input, yield* random.uuidV4(), now, taskTitle);
+      if (!outcome.ok)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: outcome.message,
+        });
+      if (outcome.next !== current) yield* commitWorkspace(binding, outcome.next);
+      return { message: outcome.message };
+    },
+    serial.withPermits(1),
+    Effect.mapError((error) =>
+      error._tag === "OrchestratorMcpFailure"
+        ? error
+        : new OrchestratorMcpFailure({ code: "capability_denied", message: error.message }),
+    ),
+  );
 
   const updateWorkspace = Effect.fn("PavraAssistant.updateWorkspace")(
     function* (rawInput: PavraWorkspaceUpdate, editorSpace?: Space) {
@@ -725,6 +801,48 @@ export const make = Effect.gen(function* () {
         );
       }
 
+      if (change.action === "decidePlan" || change.action === "goalTask") {
+        const { archived } = yield* resolvePersonalConversation(input.threadId);
+        current = yield* activeGoalState(binding, current, false);
+        const now = DateTime.formatIso(yield* DateTime.now);
+        if (change.action === "decidePlan") {
+          const entry = current.planning?.pending.find(
+            (item) => item.threadId === input.threadId && item.proposal.id === change.proposalId,
+          );
+          if (!entry) return yield* failed("This suggestion is no longer available.");
+          if (change.decision === "accept") {
+            if (archived) return yield* failed("Restore this conversation before confirming.");
+            const { taskId, taskTitle } = entry.proposal;
+            if (taskId && (yield* taskTitleFor(input.threadId, taskId)) !== taskTitle)
+              return yield* failed("This task changed. Request a new suggestion.");
+          }
+          const result = decidePlan(current, entry, change.decision, now);
+          if (!result.ok) return yield* failed(result.message);
+          return yield* commitWorkspace(binding, result.next);
+        }
+        const { goalId, taskId, linked } = change;
+        if (linked && archived)
+          return yield* failed("Restore this conversation before linking tasks.");
+        const title = linked
+          ? yield* taskTitleFor(input.threadId, taskId)
+          : current.planning?.links.find(
+              (row) =>
+                row.goalId === goalId && row.taskId === taskId && row.threadId === input.threadId,
+            )?.title;
+        if (!title) return yield* failed("No such link in this conversation.");
+        const updated = { ...current, revision: current.revision + 1 };
+        const result = changeTaskLink(
+          updated,
+          input.threadId,
+          { goalId, taskId, title },
+          linked,
+          now,
+        );
+        if (!result.ok) return yield* failed(result.message);
+        if (result.next === updated) return;
+        return yield* commitWorkspace(binding, result.next);
+      }
+
       if (
         change.action === "space" &&
         change.projectId !== null &&
@@ -786,15 +904,7 @@ export const make = Effect.gen(function* () {
         (change.action === "newChat" && current.chats.length > 0) ||
         (change.action === "planGoal" && change.schedule)
       ) {
-        const projected = yield* projectWorkspace(binding, current);
-        const visible = new Set(projected.chats.map((row) => row.threadId));
-        base = {
-          ...current,
-          goals: projected.goals,
-          ...(change.action === "newChat" && {
-            chats: current.chats.filter((row) => visible.has(row.threadId)),
-          }),
-        };
+        base = yield* activeGoalState(binding, current, change.action === "newChat");
       }
       if ((change.action === "planGoal" && change.schedule) || change.action === "goalReminder") {
         const owner = yield* resolvePersonalConversation(input.threadId);
@@ -871,8 +981,7 @@ export const make = Effect.gen(function* () {
             }
           }
 
-          yield* files(() => workspaceStore.write(binding, outcome.next));
-          yield* publishWorkspace(binding, outcome.next);
+          yield* commitWorkspace(binding, outcome.next);
           if (change.action === "removeSpace") {
             const removed = current.spaces.find((entry) => entry.id === change.id);
             if (removed) yield* files(pageFile(config.stateDir, binding, removed).remove);
@@ -966,6 +1075,7 @@ export const make = Effect.gen(function* () {
   if (network?.role !== "member" && Option.isSome(scheduler))
     yield* scheduler.value.register("pavra.goal-reminders", runDueGoals);
   return PavraAssistant.of({
+    plan,
     request,
     provision,
     network,
@@ -1000,4 +1110,12 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(PavraAssistant, make).pipe(Layer.provide(CommandReceipts.layer));
+export const layer = Layer.effect(
+  PavraPlanning.PavraPlanning,
+  Effect.map(PavraAssistant, (assistant) =>
+    PavraPlanning.PavraPlanning.of({ run: assistant.plan }),
+  ),
+).pipe(
+  Layer.provideMerge(Layer.effect(PavraAssistant, make)),
+  Layer.provide(CommandReceipts.layer),
+);

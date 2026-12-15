@@ -41,7 +41,7 @@ import { primaryServerKeybindingsAtom } from "../../state/server";
 import { useAtomValue } from "@effect/atom-react";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
-import { PavraMark } from "../PavraMark";
+import { AssistantAvatar } from "~/pavra/AssistantAvatar";
 import { ProjectFavicon } from "../ProjectFavicon";
 import {
   WorkspaceBreadcrumb,
@@ -405,9 +405,7 @@ export const ChatHeader = memo(function ChatHeader({
           current
           className={cn("min-w-10 flex-1", isPersonalAssistant && "gap-1.5")}
         >
-          {isPersonalAssistant ? (
-            <PavraMark aria-hidden className="size-4 shrink-0 text-foreground/85" />
-          ) : null}
+          {isPersonalAssistant ? <AssistantAvatar className="size-5 rounded-md" /> : null}
           {renamingTitle !== null ? (
             <input
               autoFocus

@@ -40,7 +40,7 @@ import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
-import avatar from "../../../../assets/pavra/assistant.png";
+import { AssistantAvatar } from "./AssistantAvatar";
 import { AssistantJournalMemory } from "./AssistantJournalMemory";
 import { AssistantJournalPreferences } from "./AssistantJournalPreferences";
 
@@ -325,7 +325,7 @@ export function JournalItemCard({
 
   return (
     <article className="flex gap-3 py-5 sm:gap-4">
-      <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl text-muted-foreground">
+      <div className="mt-0.5 flex size-10 shrink-0 items-center justify-center rounded-xl text-muted-foreground">
         {isNews ? (
           <GlobeIcon aria-hidden className="size-4.5" />
         ) : item.source.kind === "task" ? (
@@ -333,7 +333,7 @@ export function JournalItemCard({
         ) : ideas ? (
           <LightbulbIcon aria-hidden className="size-4.5" />
         ) : (
-          <img alt="" src={avatar} className="size-9" />
+          <AssistantAvatar className="size-10" />
         )}
       </div>
 

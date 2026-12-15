@@ -28,12 +28,10 @@ import type {
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { Image } from "expo-image";
 import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
-import { PAVRA_ASSISTANT_SOURCE } from "../../components/brandAssets";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
@@ -49,6 +47,7 @@ import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
+import { AssistantAvatar } from "./AssistantAvatar";
 import {
   buildQuietHoursPreferences,
   createQuietHoursDraft,
@@ -413,11 +412,7 @@ function JournalItemCard({
         ) : ideas ? (
           <IconBulb color={theme.secondary} size={25} />
         ) : (
-          <Image
-            source={PAVRA_ASSISTANT_SOURCE}
-            accessible={false}
-            style={{ width: 38, height: 38 }}
-          />
+          <AssistantAvatar size={40} />
         )}
       </View>
       <View className="min-w-0 flex-1">

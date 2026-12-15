@@ -8,8 +8,9 @@ import {
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import { BookmarkIcon, SmilePlusIcon } from "lucide-react";
-import { useState } from "react";
+import { use, useState } from "react";
 
+import { TimelineRowActivityCtx } from "~/components/chat/timelineRowContext";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { cn } from "~/lib/utils";
@@ -19,7 +20,7 @@ import type { ChatMessage } from "~/types";
 type AssistantActions = NonNullable<ReturnType<typeof useAssistantActions>>;
 
 export const PERSONAL_ASSISTANT_BUBBLE_CLASS_NAME =
-  "min-w-0 max-w-[92%] sm:max-w-[85%] rounded-3xl rounded-bl-md bg-card px-3.5 py-2.5 text-foreground shadow-2xs ring-1 ring-inset ring-border/75 sm:px-4 sm:py-3 dark:bg-message dark:shadow-none dark:ring-white/[0.07]";
+  "min-w-0 max-w-[92%] sm:max-w-[85%] rounded-3xl rounded-bl-md bg-card px-3.5 py-2.5 text-foreground shadow-2xs ring-1 ring-inset ring-border/75 sm:px-4 sm:py-3 dark:bg-foreground/12 dark:shadow-none dark:ring-0";
 
 export function canReactToPersonalAssistantMessage(input: {
   readonly threadId: ThreadId | undefined;
@@ -38,15 +39,17 @@ export function canReactToPersonalAssistantMessage(input: {
 
 export function PersonalMessageReactionMenu({
   actions,
-  messageId,
+  message,
   text,
 }: {
   readonly actions: AssistantActions;
-  readonly messageId: string;
+  readonly message: Pick<ChatMessage, "id" | "runId">;
   readonly text: string;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
+  const { latestRunId } = use(TimelineRowActivityCtx);
+  const messageId = message.id;
   const activeReaction = actions.reactionFor(messageId);
   const saved = actions.isSaved(messageId);
   const copy = pavraWorkspaceCopy(useMessages());
@@ -67,6 +70,11 @@ export function PersonalMessageReactionMenu({
                 aria-haspopup="dialog"
                 className={cn(
                   "relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:after:absolute pointer-coarse:after:left-1/2 pointer-coarse:after:top-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2",
+                  !open &&
+                    !saved &&
+                    activeReaction === null &&
+                    message.runId !== latestRunId &&
+                    "opacity-0 group-hover/assistant:opacity-100 group-focus-within/assistant:opacity-100 pointer-coarse:opacity-100",
                   activeReaction !== null
                     ? "h-6 border-border/80 bg-card px-2 text-sm leading-none shadow-2xs hover:bg-accent/70 dark:border-white/12 dark:bg-message dark:shadow-none dark:hover:bg-white/[0.12]"
                     : "size-6 border-transparent text-muted-foreground/65 hover:border-border/60 hover:bg-accent/70 hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground",

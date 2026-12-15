@@ -42,6 +42,57 @@ export const PavraGoalSchedule = Schema.Struct({
   repeat: Schema.Literals(["once", "daily", "weekly"]),
 });
 export type PavraGoalSchedule = typeof PavraGoalSchedule.Type;
+export const PavraPlanAction = Schema.Literals([
+  "create",
+  "update",
+  "complete",
+  "reopen",
+  "linkTask",
+  "unlinkTask",
+  "setReminder",
+  "pause",
+  "resume",
+  "cancel",
+  "snooze",
+  "acknowledge",
+]);
+export type PavraPlanAction = typeof PavraPlanAction.Type;
+export const PavraPlanProposal = Schema.Struct({
+  id: PavraTaskId,
+  action: PavraPlanAction,
+  createdAt: IsoDateTime,
+  goalId: id,
+  title,
+  detail: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  parentId: Schema.optionalKey(id),
+  spaceId: Schema.optionalKey(id),
+  taskId: Schema.optionalKey(PavraTaskId),
+  taskTitle: Schema.optionalKey(title),
+  schedule: Schema.optionalKey(PavraGoalSchedule),
+  stale: Schema.optionalKey(Schema.Literal(true)),
+});
+export type PavraPlanProposal = typeof PavraPlanProposal.Type;
+export const PavraGoalEvent = Schema.Struct({
+  revision,
+  goalId: id,
+  action: Schema.Union([PavraPlanAction, Schema.Literal("due")]),
+  at: IsoDateTime,
+  taskId: Schema.optionalKey(PavraTaskId),
+});
+export type PavraGoalEvent = typeof PavraGoalEvent.Type;
+export const PavraGoalTaskLink = Schema.Struct({ goalId: id, taskId: PavraTaskId, title });
+export type PavraGoalTaskLink = typeof PavraGoalTaskLink.Type;
+export const PAVRA_ACTIVITY_LIMITS = { proposals: 8, events: 48, links: 128 } as const;
+// A chat's timeline and suggested edits never travel with its shared goal records.
+export const PavraActivity = Schema.Struct({
+  threadId: ThreadId,
+  proposals: Schema.Array(PavraPlanProposal).check(
+    Schema.isMaxLength(PAVRA_ACTIVITY_LIMITS.proposals),
+  ),
+  events: Schema.Array(PavraGoalEvent).check(Schema.isMaxLength(PAVRA_ACTIVITY_LIMITS.events)),
+  links: Schema.Array(PavraGoalTaskLink).check(Schema.isMaxLength(PAVRA_ACTIVITY_LIMITS.links)),
+});
+export type PavraActivity = typeof PavraActivity.Type;
 // The server owns routing and delivery state. A client can only choose the schedule.
 const followUp = Schema.Struct({
   ...PavraGoalSchedule.fields,
@@ -70,6 +121,7 @@ export const PavraWorkspace = Schema.Struct({
   revision,
   mainThreadId: ThreadId,
   goalTracking: Schema.optionalKey(Schema.Literal(true)),
+  activity: Schema.optionalKey(PavraActivity),
   displayName: name,
   preferences,
   reactions: Schema.Array(Schema.Struct(reaction)).check(
@@ -111,6 +163,14 @@ export const PavraWorkspaceFrame = Schema.Union([
   Schema.Struct({
     baseRevision: revision,
     revision,
+    activity: Schema.optionalKey(
+      Schema.Struct({
+        threadId: ThreadId,
+        proposals: rangeEdit(PavraActivity.fields.proposals),
+        events: rangeEdit(PavraActivity.fields.events),
+        links: rangeEdit(PavraActivity.fields.links),
+      }),
+    ),
     displayName: Schema.optionalKey(name),
     preferences: Schema.optionalKey(preferences),
     reactions: rangeEdit(PavraWorkspace.fields.reactions),
@@ -145,6 +205,17 @@ export const PavraWorkspaceChange = Schema.Union([
     response: Schema.Literals(["acknowledge", "snooze", "pause", "resume", "cancel"]),
   }),
   Schema.Struct({ action: Schema.Literal("removeGoal"), id }),
+  Schema.Struct({
+    action: Schema.Literal("decidePlan"),
+    proposalId: PavraTaskId,
+    decision: Schema.Literals(["accept", "dismiss"]),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("goalTask"),
+    goalId: id,
+    taskId: PavraTaskId,
+    linked: Schema.Boolean,
+  }),
   Schema.Struct({ action: Schema.Literal("react"), ...reaction }),
   Schema.Struct({ action: Schema.Literal("unreact"), source: messageSource }),
   Schema.Struct({ action: Schema.Literal("save"), ...saved }),

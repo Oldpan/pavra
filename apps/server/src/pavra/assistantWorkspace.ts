@@ -18,6 +18,7 @@ import {
 } from "./assistantHome.ts";
 
 import { updateGoals, validGoalTree } from "./goalTracking.ts";
+import { recordGoalChange, StoredActivity } from "./goalActivity.ts";
 
 const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
 
@@ -43,6 +44,7 @@ const StoredWorkspaceSchema = Schema.Struct({
   chats: PavraWorkspace.fields.chats,
   goals: PavraWorkspace.fields.goals,
   saved: PavraWorkspace.fields.saved,
+  planning: Schema.optionalKey(StoredActivity),
 });
 export type StoredWorkspace = typeof StoredWorkspaceSchema.Type;
 
@@ -221,7 +223,7 @@ type WorkspaceChangeOutcome =
 
 export function applyWorkspaceChange(
   current: StoredWorkspace,
-  change: PavraWorkspaceChange,
+  change: Exclude<PavraWorkspaceChange, { action: "decidePlan" | "goalTask" }>,
   now: string,
   threadId: ThreadId,
 ): WorkspaceChangeOutcome {
@@ -333,7 +335,13 @@ export function applyWorkspaceChange(
       return {
         ok: true,
         changed: true,
-        next: { ...current, revision: current.revision + 1, goals: result.goals },
+        next: recordGoalChange(
+          current,
+          { ...current, revision: current.revision + 1, goals: result.goals },
+          threadId,
+          change,
+          now,
+        ),
       };
     }
     case "react":

@@ -28,6 +28,7 @@ import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { OpenThread } from "../home/HostPressurePill";
 
+import { AssistantAvatar } from "./AssistantAvatar";
 import {
   buildMemoryReadRequest,
   buildMemorySaveRequest,
@@ -96,6 +97,7 @@ export function AssistantEntry(props: {
   });
 
   const personalLabel = gt`Personal assistant`;
+  const personalAvatar = <AssistantAvatar size={24} />;
   const supervisorLabel = gt`Machine supervisor`;
   const supervisorsLabel = gt`Machine supervisors`;
 
@@ -134,7 +136,7 @@ export function AssistantEntry(props: {
     if (resolved.personalTargets.length === 1) {
       return (
         <ListActionRow
-          icon="brain"
+          leading={personalAvatar}
           label={personalLabel}
           detail={first.label}
           loading={busyKind === "personal"}
@@ -160,7 +162,7 @@ export function AssistantEntry(props: {
       >
         <View className="bg-grouped-card">
           <ListRowLayout
-            icon="brain"
+            leading={personalAvatar}
             label={personalLabel}
             detail={busyKind === "personal" ? gt`Opening…` : gt`Computer`}
           />
@@ -182,7 +184,7 @@ export function AssistantEntry(props: {
     <View>
       {singleCoordinator ? (
         <ListActionRow
-          icon="brain"
+          leading={personalAvatar}
           label={personalLabel}
           detail={singleCoordinator.label}
           loading={busyKind === "personal"}
@@ -206,7 +208,7 @@ export function AssistantEntry(props: {
         >
           <View className="bg-grouped-card">
             <ListRowLayout
-              icon="brain"
+              leading={personalAvatar}
               label={personalLabel}
               detail={busyKind === "personal" ? gt`Opening…` : gt`Computer`}
             />
@@ -214,7 +216,7 @@ export function AssistantEntry(props: {
         </Menu>
       ) : (
         <ListActionRow
-          icon="brain"
+          leading={personalAvatar}
           label={personalLabel}
           detail={
             resolved.offlineCoordinatorName

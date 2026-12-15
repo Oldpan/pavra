@@ -20,6 +20,7 @@ import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  activityForChat,
   assistantMessages,
   applyGoalAction,
   canScheduleGoal,
@@ -210,6 +211,7 @@ describe("Pavra journal presentation", () => {
       threadRef,
       workspace: {
         ...tracking,
+        activity: { threadId: side, events: [], proposals: [], links: [] },
         saved: [{ source: { ...source, threadId: main }, text: "Explicit excerpt", updatedAt }],
       },
       journalSupported: true,
@@ -231,7 +233,10 @@ describe("Pavra journal presentation", () => {
     expect(searchLibrary(input, local, "checks passed")[0]?.kind).toBe("tasks");
     expect(searchLibrary(input, local, "已确认")[0]?.target).toBeNull();
     expect(searchLibrary(input, local, "private text")).toEqual([]);
-    expect(searchLibrary(input, local, "explicit")[0]?.kind).toBe("saved");
+    expect(searchLibrary(input, local, "explicit")[0]).toMatchObject({
+      kind: "saved",
+      target: { kind: "source", source: { ...source, threadId: main } },
+    });
     expect(searchLibrary(input, { ...local, threadId: main }, "私有笔记")).toEqual([]);
     expect(
       searchLibrary(
@@ -645,5 +650,320 @@ describe("personal assistant workspace", () => {
       ),
     ).toBe(false);
     expect(attempted).toEqual([5, 5, 5]);
+  });
+
+  it("keeps each chat's activity on that chat for old and new snapshots", () => {
+    const wire = Schema.fromJsonString(PavraWorkspaceFrame);
+    const encode = Schema.encodeSync(wire);
+    const decode = Schema.decodeUnknownSync(wire);
+    const dueId = "10000000-0000-4000-8000-000000000010";
+    const scheduledId = "10000000-0000-4000-8000-000000000011";
+    const pausedId = "10000000-0000-4000-8000-000000000012";
+    const acknowledgedId = "10000000-0000-4000-8000-000000000013";
+    const completedId = "10000000-0000-4000-8000-000000000014";
+    const mainGoalId = "10000000-0000-4000-8000-000000000015";
+    const sideSecret = "只在研究聊天确认的改期";
+    const mainSecret = "只在主聊天确认的计划";
+    const savedText = "用户保存的摘录不会随目标更新重发";
+    const linkTitle = "核对研究聊天的构建";
+    const heldEventAt = "2026-12-14T08:11:00.000Z";
+    const pauseEventAt = "2026-12-15T09:31:00.000Z";
+    const reminder = (
+      threadId: ThreadId,
+      state: "scheduled" | "due" | "paused" | "acknowledged",
+      nextAt: string,
+    ) => ({
+      startAt: updatedAt,
+      timeZone: "Asia/Shanghai",
+      repeat: "once" as const,
+      threadId,
+      state,
+      nextAt,
+      ...(state === "acknowledged" ? { acknowledgedAt: nextAt } : {}),
+    });
+    const goal = (
+      id: string,
+      title: string,
+      patch: Partial<PavraWorkspace["goals"][number]> = {},
+    ): PavraWorkspace["goals"][number] => ({
+      id,
+      title,
+      detail: "",
+      source: null,
+      spaceId,
+      completed: false,
+      updatedAt,
+      ...patch,
+    });
+    const projectGoal = (item: PavraWorkspace["goals"][number], owner: ThreadId) => {
+      if (!item.followUp || item.followUp.threadId === owner) return item;
+      const { followUp: _otherChat, ...shared } = item;
+      return { ...shared, followUpElsewhere: true as const };
+    };
+    const sharedGoals = [
+      goal(dueId, "订车票", { followUp: reminder(side, "due", "2026-12-14T02:07:00.000Z") }),
+      // A delayed scheduler tick must not put an unprocessed reminder before a due one.
+      goal(scheduledId, "返程", {
+        followUp: reminder(side, "scheduled", "2026-12-14T02:06:00.000Z"),
+      }),
+      goal(pausedId, "暂缓", { followUp: reminder(side, "paused", "2026-12-13T01:00:00.000Z") }),
+      goal(acknowledgedId, "已读", {
+        followUp: reminder(side, "acknowledged", "2026-12-01T00:00:00.000Z"),
+      }),
+      goal(completedId, "已完成", {
+        completed: true,
+        followUp: reminder(side, "due", "2026-12-02T00:00:00.000Z"),
+      }),
+      goal(mainGoalId, "主聊天提醒", {
+        followUp: reminder(main, "due", "2026-12-03T04:00:00.000Z"),
+      }),
+    ];
+    const sideActivity = {
+      threadId: side,
+      proposals: [
+        {
+          id: "c".repeat(64),
+          action: "update" as const,
+          createdAt: updatedAt,
+          goalId: dueId,
+          title: "改期",
+          detail: sideSecret,
+          stale: true as const,
+        },
+      ],
+      events: [{ revision: 5, goalId: dueId, action: "due" as const, at: heldEventAt }],
+      links: [{ goalId: dueId, taskId: "b".repeat(64), title: linkTitle }],
+    };
+    const mainActivity = {
+      threadId: main,
+      proposals: [
+        {
+          id: "a".repeat(64),
+          action: "create" as const,
+          createdAt: updatedAt,
+          goalId: mainGoalId,
+          title: "补充计划",
+          detail: mainSecret,
+        },
+      ],
+      events: [{ revision: 5, goalId: mainGoalId, action: "create" as const, at: updatedAt }],
+      links: [{ goalId: mainGoalId, taskId: "d".repeat(64), title: "主聊天的巡检" }],
+    };
+    const projection = (
+      owner: ThreadId,
+      activity: NonNullable<PavraWorkspace["activity"]>,
+    ): PavraWorkspace => ({
+      ...workspace,
+      revision: 5,
+      goalTracking: true,
+      preferences: "Use Celsius",
+      saved: [{ source, text: savedText, updatedAt }],
+      activity,
+      goals: sharedGoals.map((item) => projectGoal(item, owner)),
+    });
+    const sideView = projection(side, sideActivity);
+    const mainView = projection(main, mainActivity);
+    const legacy = applyWorkspaceFrame(
+      null,
+      decode(
+        JSON.stringify({
+          version: 1,
+          revision: 4,
+          mainThreadId: main,
+          displayName: "Pavra",
+          preferences: "",
+          reactions: [],
+          spaces: workspace.spaces,
+          chats: workspace.chats,
+          goals: [
+            {
+              id: "10000000-0000-4000-8000-000000000099",
+              title: "旧目标",
+              spaceId,
+              completed: false,
+              detail: "旧服务器没有提醒",
+              source: null,
+              updatedAt,
+            },
+          ],
+          saved: [],
+        }),
+      ),
+    );
+    expect(legacy?.activity).toBeUndefined();
+    expect(legacy?.goalTracking).toBeUndefined();
+    expect(legacy && workspaceMatchesThread(legacy, main)).toBe(true);
+    expect(legacy && workspaceMatchesThread(legacy, side)).toBe(true);
+    const renamedLegacy = { ...legacy!, revision: 5, displayName: "Finch" };
+    const oldPatch = encode(workspaceFrame(legacy, renamedLegacy));
+    expect(oldPatch).not.toContain("activity");
+    expect(oldPatch).not.toContain("goalTracking");
+    expect(applyWorkspaceFrame(legacy, decode(oldPatch))).toEqual(renamedLegacy);
+    expect(workspaceFrame(legacy, sideView)).toBe(sideView);
+    expect(applyWorkspaceFrame(null, decode(encode(sideView)))).toEqual(sideView);
+
+    const reviewed = {
+      ...sideView,
+      revision: 6,
+      goals: sideView.goals.map((item) =>
+        item.id === dueId ? { ...item, title: "改订车票" } : item,
+      ),
+      activity: {
+        ...sideActivity,
+        events: [
+          { revision: 6, goalId: dueId, action: "pause" as const, at: pauseEventAt },
+          ...sideActivity.events,
+        ],
+      },
+    };
+    const reviewPatch = encode(workspaceFrame(sideView, reviewed));
+    expect(reviewPatch).toContain(pauseEventAt);
+    expect(reviewPatch).not.toContain(heldEventAt);
+    expect(reviewPatch).not.toContain(sideSecret);
+    expect(reviewPatch).not.toContain(linkTitle);
+    expect(reviewPatch).not.toContain(savedText);
+    expect(reviewPatch).not.toContain("Use Celsius");
+    expect(applyWorkspaceFrame(sideView, decode(reviewPatch))).toEqual(reviewed);
+    expect(applyWorkspaceFrame(mainView, decode(reviewPatch))).toBeNull();
+    expect(applyWorkspaceFrame({ ...legacy!, revision: 5 }, decode(reviewPatch))).toBeNull();
+    const renamedSide = { ...sideView, revision: 6, displayName: "Finch" };
+    const renamePatch = encode(workspaceFrame(sideView, renamedSide));
+    expect(renamePatch).not.toContain(sideSecret);
+    expect(applyWorkspaceFrame(sideView, decode(renamePatch))).toEqual(renamedSide);
+    expect(applyWorkspaceFrame(mainView, decode(renamePatch))).toBeNull();
+
+    expect(workspaceMatchesThread(sideView, side)).toBe(true);
+    expect(workspaceMatchesThread(sideView, main)).toBe(false);
+    expect(workspaceMatchesThread(mainView, main)).toBe(true);
+    expect(workspaceMatchesThread(mainView, side)).toBe(false);
+    const hidden = sideView.goals.find((item) => item.id === mainGoalId);
+    expect(hidden?.followUp).toBeUndefined();
+    expect(hidden?.followUpElsewhere).toBe(true);
+    const taskRow = (
+      id: string,
+      status: PavraTaskSummary["status"],
+      patch: Partial<PavraTaskSummary> = {},
+    ): PavraTaskSummary => ({ ...task, id, status, unreachable: false, ...patch });
+    const tasks = [
+      taskRow("1".repeat(64), "completed", { updatedAt: "2026-12-15T09:00:00.000Z" }),
+      taskRow("2".repeat(64), "cancelled", { updatedAt: null }),
+      task,
+      taskRow("3".repeat(64), "waiting"),
+      taskRow("4".repeat(64), "working", { unreachable: true }),
+      taskRow("5".repeat(64), "working"),
+    ];
+    const open = (threadId: ThreadId, snapshot: PavraWorkspace): AssistantSession => ({
+      threadRef: { environmentId: EnvironmentId.make("spark"), threadId },
+      workspace: snapshot,
+      save: async () => false,
+      edit: () => undefined,
+      openSpace: () => undefined,
+      openChat: () => undefined,
+      openSource: () => undefined,
+      discuss: () => undefined,
+    });
+    const feed = activityForChat(open(side, sideView), tasks);
+    expect(feed.proposals.map((item) => item.detail)).toEqual([sideSecret]);
+    expect(feed.proposals[0]?.stale).toBe(true);
+    expect(feed.links.map((item) => item.title)).toEqual([linkTitle]);
+    expect(feed.upcoming.map((item) => item.id)).toEqual([dueId, scheduledId, pausedId]);
+    expect(feed.attention.map((item) => item.id)).toEqual(["3".repeat(64), "4".repeat(64)]);
+    expect(feed.running.map((item) => item.id)).toEqual(["5".repeat(64)]);
+    expect(
+      feed.timeline.map((entry) => (entry.kind === "task" ? entry.task.id : entry.event.at)),
+    ).toEqual(["1".repeat(64), heldEventAt, task.id, "2".repeat(64)]);
+    const mixed = activityForChat(open(side, { ...sideView, goals: sharedGoals }), tasks);
+    expect(mixed.upcoming.map((item) => item.id)).toEqual([dueId, scheduledId, pausedId]);
+    const otherChat = activityForChat(open(main, sideView), tasks);
+    expect(otherChat.proposals).toEqual([]);
+    expect(otherChat.links).toEqual([]);
+    expect(otherChat.upcoming).toEqual([]);
+    expect(otherChat.timeline).toEqual([]);
+    expect(otherChat.attention).toEqual([]);
+    expect(otherChat.running).toEqual([]);
+    expect(JSON.stringify(otherChat)).not.toContain(sideSecret);
+    const sideOnMain = activityForChat(open(side, mainView), []);
+    expect(sideOnMain.proposals).toEqual([]);
+    expect(sideOnMain.upcoming).toEqual([]);
+    expect(JSON.stringify(sideOnMain)).not.toContain(mainSecret);
+    expect(activityForChat(open(main, mainView), []).proposals.map((item) => item.detail)).toEqual([
+      mainSecret,
+    ]);
+    expect(activityForChat(open(main, mainView), []).upcoming.map((item) => item.id)).toEqual([
+      mainGoalId,
+    ]);
+  });
+
+  it("does not replay an approval, a task link, or a plan an older server cannot store", async () => {
+    const proposalId = "a".repeat(64);
+    const goalId = "10000000-0000-4000-8000-000000000010";
+    const current: PavraWorkspace = {
+      ...workspace,
+      revision: 5,
+      goalTracking: true,
+      activity: {
+        threadId: side,
+        proposals: [
+          {
+            id: proposalId,
+            action: "update",
+            createdAt: updatedAt,
+            goalId,
+            title: "改期",
+            detail: "只在研究聊天确认的改期",
+          },
+        ],
+        events: [],
+        links: [{ goalId, taskId: "b".repeat(64), title: "核对研究聊天的构建" }],
+      },
+    };
+    const raced = {
+      ...current,
+      revision: 6,
+      reactions: [{ source, reaction: "👍" as const }],
+    };
+    const attempts: number[] = [];
+    const write = async (revision: number) => {
+      attempts.push(revision);
+      return false;
+    };
+    expect(
+      await saveWorkspaceChange(
+        current,
+        { action: "decidePlan", proposalId, decision: "accept" },
+        () => raced,
+        write,
+      ),
+    ).toBe(false);
+    expect(
+      await saveWorkspaceChange(
+        current,
+        { action: "goalTask", goalId, taskId: "b".repeat(64), linked: true },
+        () => raced,
+        write,
+      ),
+    ).toBe(false);
+    expect(
+      await saveWorkspaceChange(
+        current,
+        {
+          action: "planGoal",
+          id: "10000000-0000-4000-8000-000000000020",
+          title: "返程",
+          detail: "",
+          source: null,
+          completed: false,
+          spaceId,
+          schedule: {
+            startAt: "2026-12-20T09:00:00.000Z",
+            timeZone: "Asia/Shanghai",
+            repeat: "once",
+          },
+        },
+        () => ({ ...workspace, revision: 6 }),
+        write,
+      ),
+    ).toBe(false);
+    expect(attempts).toEqual([5, 5, 5]);
   });
 });

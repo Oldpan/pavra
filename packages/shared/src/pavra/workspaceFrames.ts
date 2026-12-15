@@ -1,5 +1,7 @@
 import {
   PAVRA_WORKSPACE_LIMITS,
+  PAVRA_ACTIVITY_LIMITS,
+  PavraActivity,
   PavraWorkspace,
   type PavraWorkspaceFrame,
 } from "@t3tools/contracts";
@@ -38,6 +40,21 @@ const diffSpaces = difference(Schema.toEquivalence(fields.spaces.value));
 const diffChats = difference(Schema.toEquivalence(fields.chats.value));
 const diffGoals = difference(Schema.toEquivalence(fields.goals.value));
 const diffSaved = difference(Schema.toEquivalence(fields.saved.value));
+const diffProposals = difference(Schema.toEquivalence(PavraActivity.fields.proposals.value));
+const diffEvents = difference(Schema.toEquivalence(PavraActivity.fields.events.value));
+const diffLinks = difference(Schema.toEquivalence(PavraActivity.fields.links.value));
+
+function activityFrame(before: PavraActivity, after: PavraActivity) {
+  const proposals = diffProposals(before.proposals, after.proposals);
+  const events = diffEvents(before.events, after.events);
+  const links = diffLinks(before.links, after.links);
+  return {
+    threadId: after.threadId,
+    ...(proposals && { proposals }),
+    ...(events && { events }),
+    ...(links && { links }),
+  };
+}
 
 export function workspaceFrame(
   previous: PavraWorkspace | null,
@@ -47,6 +64,7 @@ export function workspaceFrame(
     !previous ||
     previous.mainThreadId !== next.mainThreadId ||
     previous.goalTracking !== next.goalTracking ||
+    previous.activity?.threadId !== next.activity?.threadId ||
     next.revision <= previous.revision
   )
     return next;
@@ -60,6 +78,9 @@ export function workspaceFrame(
     revision: next.revision,
     ...(previous.displayName === next.displayName ? {} : { displayName: next.displayName }),
     ...(previous.preferences === next.preferences ? {} : { preferences: next.preferences }),
+    ...(next.activity && previous.activity
+      ? { activity: activityFrame(previous.activity, next.activity) }
+      : {}),
     ...(reactions && { reactions }),
     ...(spaces && { spaces }),
     ...(chats && { chats }),
@@ -85,6 +106,20 @@ export function applyWorkspaceFrame(
   if ("version" in frame) return frame;
   if (!previous || previous.revision !== frame.baseRevision || frame.revision <= frame.baseRevision)
     return null;
+  if (frame.activity?.threadId !== previous.activity?.threadId) return null;
+  let activity = previous.activity;
+  if (activity && frame.activity) {
+    const proposals = applyRange(
+      activity.proposals,
+      frame.activity.proposals,
+      PAVRA_ACTIVITY_LIMITS.proposals,
+    );
+    const events = applyRange(activity.events, frame.activity.events, PAVRA_ACTIVITY_LIMITS.events);
+    const links = applyRange(activity.links, frame.activity.links, PAVRA_ACTIVITY_LIMITS.links);
+    if (!proposals || !events || !links) return null;
+    if (proposals !== activity.proposals || events !== activity.events || links !== activity.links)
+      activity = { threadId: activity.threadId, proposals, events, links };
+  }
   const reactions = applyRange(
     previous.reactions,
     frame.reactions,
@@ -98,6 +133,7 @@ export function applyWorkspaceFrame(
   return {
     ...previous,
     revision: frame.revision,
+    ...(activity && { activity }),
     displayName: frame.displayName ?? previous.displayName,
     preferences: frame.preferences ?? previous.preferences,
     reactions,

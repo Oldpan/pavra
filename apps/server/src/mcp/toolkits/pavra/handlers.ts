@@ -1,46 +1,90 @@
-import { isPavraAgentThread, OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  isPavraAgentThread,
+  isPavraPersonalThread,
+  OrchestratorMcpFailure,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
+import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { pavraTaskAccessDenied } from "../../pavraPolicy.ts";
+import {
+  PAVRA_GOAL_TOOL_NAME,
+  PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_TASK_TOOL_NAME,
+  pavraTaskAccessDenied,
+} from "../../pavraPolicy.ts";
 import { readCaller } from "../../threadAccess.ts";
 import { PavraToolkit } from "./tools.ts";
+
+// Untraced: runs inside the enclosing MCP tool call span.
+const requirePavraCaller = Effect.fnUntraced(function* (options: {
+  readonly toolName: string;
+  readonly allowed: (threadId: ThreadId) => boolean;
+  readonly roleLabel: string;
+  readonly threadDeniedMessage: string;
+}) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  if (scope.client !== undefined) {
+    return yield* pavraTaskAccessDenied(
+      `${options.toolName} is only available to a local ${options.roleLabel}, not an outside or peer MCP client.`,
+    );
+  }
+  if (scope.thread === undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_credential_required",
+      message: `${options.toolName} requires a local ${options.roleLabel}.`,
+    });
+  }
+  if (scope.thread.subagent === true) {
+    return yield* pavraTaskAccessDenied(`Subagent threads cannot invoke ${options.toolName}.`);
+  }
+  if (!options.allowed(scope.thread.threadId)) {
+    return yield* pavraTaskAccessDenied(options.threadDeniedMessage);
+  }
+  const { caller } = yield* readCaller();
+  if (caller === undefined || caller.id !== scope.thread.threadId) {
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_not_found",
+      message: "The calling thread was not found.",
+    });
+  }
+  if (caller.linkOrigin !== undefined) {
+    return yield* pavraTaskAccessDenied(`Peer-linked threads cannot invoke ${options.toolName}.`);
+  }
+  return caller;
+});
+
+// Untraced: shares the MCP tool span. The authenticated thread is never an input field.
+const runPlan = Effect.fnUntraced(function* (
+  toolName: typeof PAVRA_GOAL_TOOL_NAME | typeof PAVRA_REMINDER_TOOL_NAME,
+  input: PavraPlanning.PavraPlanInput,
+) {
+  const caller = yield* requirePavraCaller({
+    toolName,
+    allowed: isPavraPersonalThread,
+    roleLabel: "Pavra personal assistant chat",
+    threadDeniedMessage: toolName + " is only available to Pavra personal assistant chats.",
+  });
+  const checked = PavraPlanning.checkPlanInput(input);
+  if (!checked.ok)
+    return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: checked.message });
+  const planning = yield* PavraPlanning.PavraPlanning;
+  return yield* planning.run(caller.id, input);
+});
 
 const handlers = {
   pavra_task: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      if (scope.client !== undefined) {
-        return yield* pavraTaskAccessDenied(
-          "pavra_task is only available to a local Pavra assistant or supervisor thread, not an outside or peer MCP client.",
-        );
-      }
-      if (scope.thread === undefined) {
-        return yield* new OrchestratorMcpFailure({
-          code: "thread_credential_required",
-          message: "pavra_task requires a local Pavra assistant or supervisor thread.",
-        });
-      }
-      if (scope.thread.subagent === true) {
-        return yield* pavraTaskAccessDenied("Subagent threads cannot invoke pavra_task.");
-      }
-      if (!isPavraAgentThread(scope.thread.threadId)) {
-        return yield* pavraTaskAccessDenied(
+      const caller = yield* requirePavraCaller({
+        toolName: PAVRA_TASK_TOOL_NAME,
+        allowed: isPavraAgentThread,
+        roleLabel: "Pavra assistant or supervisor thread",
+        threadDeniedMessage:
           "pavra_task is only available to Pavra personal assistant and supervisor threads.",
-        );
-      }
-      const { caller } = yield* readCaller();
-      if (caller === undefined || caller.id !== scope.thread.threadId) {
-        return yield* new OrchestratorMcpFailure({
-          code: "thread_not_found",
-          message: "The calling thread was not found.",
-        });
-      }
-      if (caller.linkOrigin !== undefined) {
-        return yield* pavraTaskAccessDenied("Peer-linked threads cannot invoke pavra_task.");
-      }
+      });
       const dispatch = yield* PavraDispatch.PavraDispatch;
       return yield* dispatch.run(caller.id, {
         action: input.action,
@@ -50,6 +94,23 @@ const handlers = {
         ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
         ...(input.text === undefined ? {} : { text: input.text }),
       });
+    }),
+  ),
+  pavra_goal: McpToolAccess.actsAsCaller((input) =>
+    runPlan(PAVRA_GOAL_TOOL_NAME, {
+      ...input,
+      action: input.action === "list" ? "listGoals" : input.action,
+    }),
+  ),
+  pavra_reminder: McpToolAccess.actsAsCaller((input) =>
+    runPlan(PAVRA_REMINDER_TOOL_NAME, {
+      ...input,
+      action:
+        input.action === "list"
+          ? "listReminders"
+          : input.action === "set"
+            ? "setReminder"
+            : input.action,
     }),
   ),
 } satisfies McpToolAccess.Handlers<typeof PavraToolkit.tools>;

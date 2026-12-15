@@ -6,6 +6,7 @@
     "./pavra": "./src/pavra/index.ts",
     "./pavra/taskProgress": "./src/pavra/taskProgress.ts",
     "./pavra/personalFeedTimestamps": "./src/pavra/personalFeedTimestamps.ts",
+    "./pavra/planReview": "./src/pavra/planReview.ts",
     "./pavra/workspace": "./src/pavra/workspace.ts",
     "./pavra/journal": "./src/pavra/journal.ts",
     "./mobile-terminal-input": "./src/mobileTerminalInput.ts",

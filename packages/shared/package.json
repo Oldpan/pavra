@@ -9,6 +9,7 @@
     "./pavra/assistantModelCopy": "./src/pavra/assistantModelCopy.ts",
     "./pavra/assistantUiCopy": "./src/pavra/assistantUiCopy.ts",
     "./pavra/workspaceCopy": "./src/pavra/workspaceCopy.ts",
+    "./pavra/activityCopy": "./src/pavra/activityCopy.ts",
     "./pavra/journalCopy": "./src/pavra/journalCopy.ts",
     "./pavra/news": "./src/pavra/news.ts",
     "./pavra/spacePage": "./src/pavra/spacePage.ts",

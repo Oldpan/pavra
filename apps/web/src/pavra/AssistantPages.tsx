@@ -29,12 +29,13 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
-import avatar from "../../../../assets/pavra/assistant.png";
+import { AssistantAvatar } from "./AssistantAvatar";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { useThreadVisibleTurnItems } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { AssistantGoals } from "./AssistantGoals";
+import { GoalTaskLinkMenu } from "./AssistantGoalTasks";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { AssistantJournalFeedPage, AssistantJournalLibrarySections } from "./AssistantJournal";
 
@@ -148,36 +149,38 @@ function Pages({
               <div className="mt-7 border-t border-border pt-6">
                 <h3 className="mb-2 font-semibold">{taskCopy.tasks}</h3>
                 {tasks.map((task) => (
-                  <button
-                    key={task.id}
-                    type="button"
-                    className="flex min-h-12 w-full cursor-pointer items-center gap-3 rounded-xl py-2 text-start hover:bg-accent"
-                    onClick={() => openSource({ kind: "task", taskId: task.id }, task.title)}
-                  >
-                    <MonitorIcon className="size-5 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate">{task.title}</span>
-                      <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                        <span className="max-w-48 truncate">
-                          {task.machineName ?? taskCopy.unknownMachine}
+                  <div key={task.id} className="flex min-w-0 items-center gap-1">
+                    <button
+                      type="button"
+                      className="flex min-h-12 min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-xl py-2 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      onClick={() => openSource({ kind: "task", taskId: task.id }, task.title)}
+                    >
+                      <MonitorIcon className="size-5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate">{task.title}</span>
+                        <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                          <span className="max-w-48 truncate">
+                            {task.machineName ?? taskCopy.unknownMachine}
+                          </span>
+                          {pavraTaskStatusLabel(task.status, m)}
+                          {task.updatedAt && (
+                            <TimelineRowTimestamp
+                              alwaysVisible
+                              createdAt={task.updatedAt}
+                              timestampFormat={timestampFormat}
+                            />
+                          )}
                         </span>
-                        {pavraTaskStatusLabel(task.status, m)}
-                        {task.updatedAt && (
-                          <TimelineRowTimestamp
-                            alwaysVisible
-                            createdAt={task.updatedAt}
-                            timestampFormat={timestampFormat}
-                          />
+                        {task.unreachable && (
+                          <span className="text-xs text-warning-foreground">
+                            {taskCopy.unreachable}
+                          </span>
                         )}
                       </span>
-                      {task.unreachable && (
-                        <span className="text-xs text-warning-foreground">
-                          {taskCopy.unreachable}
-                        </span>
-                      )}
-                    </span>
-                    <ChevronRightIcon className="size-4 text-muted-foreground" />
-                  </button>
+                      <ChevronRightIcon className="size-4 text-muted-foreground" />
+                    </button>
+                    <GoalTaskLinkMenu session={session} taskId={task.id} taskTitle={task.title} />
+                  </div>
                 ))}
               </div>
             )}
@@ -325,13 +328,13 @@ function Activity({
   };
   return (
     <article className="flex gap-3 py-5 sm:gap-4">
-      <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl">
+      <div className="mt-0.5 flex size-10 shrink-0 items-center justify-center rounded-xl">
         {item.task ? (
           <MonitorIcon className="size-4.5" />
         ) : ideas ? (
           <LightbulbIcon className="size-4.5" />
         ) : (
-          <img alt="" src={avatar} className="size-9" />
+          <AssistantAvatar className="size-10" />
         )}
       </div>
       <div className="min-w-0 flex-1">

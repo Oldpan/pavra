@@ -153,6 +153,29 @@ export function validGoalTime(schedule: PavraGoalSchedule | null, now: number) {
   return schedule === null || Date.parse(schedule.startAt) > now;
 }
 
+/** Always preview the host's schedule in its configured zone, including its local weekday. */
+export function formatReminderTime(
+  at: string,
+  timeZone: string,
+  repeat: PavraGoalSchedule["repeat"],
+  locale: string | undefined,
+): string {
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      timeZone,
+      ...(repeat === "weekly" ? { weekday: "short" } : {}),
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(Date.parse(at));
+  } catch {
+    // A device can have an older time zone database than the host.
+    return at;
+  }
+}
+
 export function reminderLabel(goal: AssistantGoal, copy: Copy, locale: string | undefined) {
   if (goal.followUpElsewhere) return copy.otherReminder;
   const reminder = goal.followUp;
@@ -160,22 +183,6 @@ export function reminderLabel(goal: AssistantGoal, copy: Copy, locale: string | 
   const label = reminder.state === "scheduled" ? copy[reminder.repeat] : copy[reminder.state];
   const at = reminder.state === "acknowledged" ? reminder.acknowledgedAt : reminder.nextAt;
   if (!at) return label;
-  let time: string;
-  try {
-    time =
-      new Intl.DateTimeFormat(locale, {
-        timeZone: reminder.timeZone,
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      }).format(Date.parse(at)) +
-      " · " +
-      reminder.timeZone;
-  } catch {
-    // A device can have an older time zone database than the host.
-    time = at;
-  }
-  return label + " · " + time;
+  const time = formatReminderTime(at, reminder.timeZone, reminder.repeat, locale);
+  return label + " · " + time + " · " + reminder.timeZone;
 }

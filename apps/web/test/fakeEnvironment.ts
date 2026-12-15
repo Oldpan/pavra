@@ -621,7 +621,9 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
-    readonly assistant?: boolean;
+    readonly assistant?:
+      | boolean
+      | Pick<ServerConfig, "pavraWorkspace" | "pavraJournal" | "pavraMachine">;
     readonly settings?: Record<string, unknown>;
     readonly scratchWorkspaceRoot?: string;
   },
@@ -636,7 +638,11 @@ export function installFakeEnvironment(
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
     ...(options?.assistant
-      ? { pavraAssistant: true, pavraAssistantModelSettings: { projectId: null } }
+      ? {
+          pavraAssistant: true,
+          pavraAssistantModelSettings: { projectId: null },
+          ...(typeof options.assistant === "object" && options.assistant),
+        }
       : {}),
   };
   dispatched = [];

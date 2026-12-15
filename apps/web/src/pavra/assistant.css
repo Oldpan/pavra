@@ -1,9 +1,17 @@
 [data-chat-column]:has(> [data-chat-header] [data-pavra-personal-header]) {
-  --workspace-topbar-height: 80px;
+  --workspace-topbar-height: max(80px, 5rem);
 }
 
 [data-pavra-personal-composer="pill"] .composer-tiptap {
   min-height: calc(1lh + 0.5rem);
+}
+
+[data-pavra-assistant-avatar] {
+  background-color: #f3f4f2;
+}
+
+.dark [data-pavra-assistant-avatar] {
+  background-color: #cdd1ca;
 }
 
 [data-pavra-reaction-emoji] {
@@ -30,7 +38,7 @@
     display: none;
   }
   [data-chat-column]:has(> [data-chat-header] [data-pavra-personal-header]) {
-    --workspace-topbar-height: 88px;
+    --workspace-topbar-height: max(88px, 5.5rem);
   }
   [data-chat-column] [data-chat-header]:has([data-pavra-personal-header]) {
     padding-inline-start: max(env(safe-area-inset-left), 1rem);

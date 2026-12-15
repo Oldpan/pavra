@@ -135,7 +135,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
           <div className="mt-1.5 ps-1">
             <PersonalMessageReactionMenu
               actions={assistantActions}
-              messageId={row.message.id}
+              message={row.message}
               text={text}
             />
           </div>
@@ -337,7 +337,7 @@ function AssistantMessageMeta({
       <div className={cn("flex flex-wrap items-center gap-1.5 text-xs tabular-nums", className)}>
         <PersonalMessageReactionMenu
           actions={assistantActions}
-          messageId={message.id}
+          message={message}
           text={message.text}
         />
         <div

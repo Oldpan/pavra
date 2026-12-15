@@ -1,3 +1,4 @@
+import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
@@ -11,11 +12,13 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraGoalSchedule } from "@t3tools/contracts";
+import type { PavraGoalSchedule, PavraGoalTaskLink, PavraTaskSummary } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Keyboard, Pressable, View } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -23,11 +26,31 @@ import { Button } from "../../components/ui/Button";
 import { Menu } from "../../components/ui/Menu";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { cn } from "../../lib/cn";
+import { linkedTasksForGoal } from "./AssistantActivity.logic";
+import { PavraTaskStatusBadge } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
-export function AssistantGoals({ session }: { readonly session: AssistantSession }) {
+const noTasks: readonly PavraTaskSummary[] = [];
+const noLinks: readonly PavraGoalTaskLink[] = [];
+
+export function AssistantGoals({
+  session,
+  tasksSupported = false,
+  tasks = noTasks,
+}: {
+  readonly session: AssistantSession;
+  readonly tasksSupported?: boolean;
+  readonly tasks?: readonly PavraTaskSummary[];
+}) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [limit, setLimit] = useState(8);
+  const canLinkTasks =
+    tasksSupported && session.workspace.activity?.threadId === session.threadRef.threadId;
+  const links = canLinkTasks ? (session.workspace.activity?.links ?? noLinks) : noLinks;
+  const archived = session.workspace.chats.some(
+    (row) => row.threadId === session.threadRef.threadId && row.archived,
+  );
+  const visibleTasks = canLinkTasks ? tasks : noTasks;
   return [false, true].map((completed) => {
     const groups = goalGroups(session.workspace, completed);
     if (!groups.length) return null;
@@ -57,6 +80,10 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
               goal={goal}
               locked={locked}
               progress={subgoals.length ? done + " / " + subgoals.length : null}
+              canLinkTasks={canLinkTasks}
+              archived={archived}
+              links={links}
+              tasks={visibleTasks}
             />
             {subgoals.length ? (
               <View className="ml-3 border-l border-border-subtle pl-3">
@@ -67,6 +94,10 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
                     goal={child}
                     locked={completed}
                     progress={null}
+                    canLinkTasks={canLinkTasks}
+                    archived={archived}
+                    links={links}
+                    tasks={visibleTasks}
                   />
                 ))}
               </View>
@@ -81,36 +112,99 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
   });
 }
 
+const TASK_LINK_EVENT_PREFIX = "pavra-goal-task:";
+
 function GoalRow({
   session,
   goal,
   locked,
   progress,
+  canLinkTasks,
+  archived,
+  links,
+  tasks,
 }: {
   readonly session: AssistantSession;
   readonly goal: AssistantGoal;
   readonly locked: boolean;
   readonly progress: string | null;
+  readonly canLinkTasks: boolean;
+  readonly archived: boolean;
+  readonly links: readonly PavraGoalTaskLink[];
+  readonly tasks: readonly PavraTaskSummary[];
 }) {
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const aCopy = pavraActivityCopy(m);
   const locale = useFormattingLocale();
   const theme = usePersonalChatTheme();
   const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const mounted = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async save completions after navigating away from the goals tab.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const actions = goalActions(session, goal);
   const Check = goal.completed ? IconCheckbox : IconSquare;
   const space = !goal.parentId && session.workspace.spaces.find((item) => item.id === goal.spaceId);
   const reminder = reminderLabel(goal, copy, locale);
   const source = goal.source;
   const reason = locked ? (goal.parentId ? copy.reopenParent : copy.finishChildren) : null;
+  const goalLinks = canLinkTasks ? linkedTasksForGoal(links, goal.id) : noLinks;
+  const linkedIds = new Set(goalLinks.map((item) => item.taskId));
+  const linkableTasks = canLinkTasks
+    ? tasks.filter((task) => !archived || linkedIds.has(task.id))
+    : noTasks;
+
   const submit = async (action: (typeof actions)[number] | "toggle") => {
-    if (pending) return;
+    if (inFlight.current) return;
+    inFlight.current = true;
     setPending(true);
     await Promise.resolve(
       action === "toggle"
         ? session.save(toggleGoal(goal))
         : applyGoalAction(session, goal, action, copy),
-    ).finally(() => setPending(false));
+    )
+      .catch(() => false)
+      .finally(() => {
+        inFlight.current = false;
+        if (mounted.current) setPending(false);
+      });
   };
+
+  const toggleTaskLink = async (taskId: string, linked: boolean) => {
+    if (!canLinkTasks || inFlight.current || (linked && archived)) return;
+    inFlight.current = true;
+    setPending(true);
+    await session
+      .save({ action: "goalTask", goalId: goal.id, taskId, linked })
+      .catch(() => false)
+      .finally(() => {
+        inFlight.current = false;
+        if (mounted.current) setPending(false);
+      });
+  };
+
+  const menuActions: MenuAction[] = actions.map((action) => ({ id: action, title: copy[action] }));
+  if (linkableTasks.length > 0) {
+    menuActions.push({
+      id: "pavra-goal-link-menu",
+      title: aCopy.actions.linkTask,
+      image: "link",
+      subactions: linkableTasks.map((task) => ({
+        id: TASK_LINK_EVENT_PREFIX + task.id,
+        title: task.title,
+        state: linkedIds.has(task.id) ? "on" : "off",
+      })),
+    });
+  }
+
   return (
     <View className="flex-row items-start">
       <Pressable
@@ -161,6 +255,64 @@ function GoalRow({
             </Text>
           ) : null}
         </Pressable>
+        {goalLinks.length > 0 ? (
+          <View className="mt-1 gap-1 border-t border-border-subtle pt-1.5">
+            <Text className="text-xs font-t3-medium text-foreground-muted">{aCopy.linked}</Text>
+            {goalLinks.map((link) => {
+              const live = tasks.find((item) => item.id === link.taskId);
+              return (
+                <View key={link.taskId} className="flex-row items-center gap-1">
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={[
+                      link.title,
+                      live ? pavraTaskStatusLabel(live.status, m) : null,
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                    onPress={() =>
+                      session.openSource({ kind: "task", taskId: link.taskId }, link.title)
+                    }
+                    className="min-h-11 min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-1 py-1 active:opacity-60"
+                  >
+                    <SymbolView
+                      name="server.rack"
+                      size={14}
+                      tintColorClassName="accent-foreground-muted"
+                    />
+                    <Text numberOfLines={2} className="min-w-0 shrink text-sm text-foreground">
+                      {link.title}
+                    </Text>
+                    {live ? (
+                      <PavraTaskStatusBadge
+                        status={live.status}
+                        label={pavraTaskStatusLabel(live.status, m)}
+                      />
+                    ) : null}
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`${aCopy.actions.unlinkTask} · ${link.title}`}
+                    accessibilityState={{ disabled: pending }}
+                    disabled={pending}
+                    hitSlop={4}
+                    onPress={() => void toggleTaskLink(link.taskId, false)}
+                    className={cn(
+                      "h-11 w-11 items-center justify-center active:opacity-60",
+                      pending && "opacity-40",
+                    )}
+                  >
+                    <SymbolView
+                      name="xmark"
+                      size={15}
+                      tintColorClassName="accent-foreground-muted"
+                    />
+                  </Pressable>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
         {source ? (
           <Pressable
             accessibilityRole="button"
@@ -173,8 +325,15 @@ function GoalRow({
       </View>
       <Menu
         accessibilityLabel={copy.goalActions + " · " + goal.title}
-        actions={actions.map((action) => ({ id: action, title: copy[action] }))}
+        actions={menuActions}
         onPressAction={({ nativeEvent: { event } }) => {
+          if (event.startsWith(TASK_LINK_EVENT_PREFIX)) {
+            const taskId = event.slice(TASK_LINK_EVENT_PREFIX.length);
+            if (linkableTasks.some((task) => task.id === taskId)) {
+              void toggleTaskLink(taskId, !linkedIds.has(taskId));
+            }
+            return;
+          }
           const action = actions.find((id) => id === event);
           if (action) void submit(action);
         }}

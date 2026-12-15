@@ -2,6 +2,7 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   canCancelPavraTask,
   pavraTaskStatusTone,
+  resolveTaskSnapshot,
   type PavraTaskTone,
 } from "@t3tools/client-runtime/pavra/taskProgress";
 import {
@@ -11,11 +12,14 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
-import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { DEFAULT_CLIENT_SETTINGS, type TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { useGT, useMessages } from "gt-react";
 import {
   ChevronDownIcon,
+  ChevronRightIcon,
+  ClipboardCheckIcon,
   ChevronUpIcon,
   ExternalLinkIcon,
   MonitorIcon,
@@ -38,6 +42,8 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useAssistantActions, useAssistantSession } from "./AssistantActions";
+import { GoalTaskLinkMenu, hasSessionActivity } from "./AssistantGoalTasks";
 
 type Props = {
   readonly threadRef: ScopedThreadRef;
@@ -54,7 +60,7 @@ const STATUS_TONE_CLASS = {
   cancelled: "text-muted-foreground",
 } as const satisfies Record<PavraTaskTone, string>;
 
-function TaskStatus({ status }: { readonly status: PavraTaskStatus }) {
+function PavraTaskStatusBadge({ status }: { readonly status: PavraTaskStatus }) {
   const m = useMessages();
   const tone = pavraTaskStatusTone(status);
   return (
@@ -68,7 +74,7 @@ function TaskStatus({ status }: { readonly status: PavraTaskStatus }) {
   );
 }
 
-function TaskIcon({ unreachable }: { readonly unreachable: boolean }) {
+export function PavraTaskIcon({ unreachable }: { readonly unreachable: boolean }) {
   return (
     <span
       aria-hidden
@@ -79,13 +85,13 @@ function TaskIcon({ unreachable }: { readonly unreachable: boolean }) {
   );
 }
 
-function TaskMetadata({
+export function PavraTaskMetadata({
   task,
   timestampFormat,
   className,
   truncateMachine = true,
 }: {
-  readonly task: PavraTaskSummary;
+  readonly task: Pick<PavraTaskSummary, "machineName" | "status" | "updatedAt">;
   readonly timestampFormat: TimestampFormat;
   readonly className?: string;
   readonly truncateMachine?: boolean;
@@ -95,7 +101,7 @@ function TaskMetadata({
   return (
     <span
       className={cn(
-        "flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-muted-foreground *:data-[slot=composer-banner-separator]:mx-0",
+        "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground",
         className,
       )}
     >
@@ -109,18 +115,14 @@ function TaskMetadata({
       ) : (
         <span className="min-w-0 wrap-anywhere">{machineName}</span>
       )}
-      <ComposerBanner.Separator />
-      <TaskStatus status={task.status} />
+      <PavraTaskStatusBadge status={task.status} />
       {task.updatedAt && (
-        <>
-          <ComposerBanner.Separator />
-          <TimelineRowTimestamp
-            alwaysVisible
-            className="me-0"
-            createdAt={task.updatedAt}
-            timestampFormat={timestampFormat}
-          />
-        </>
+        <TimelineRowTimestamp
+          alwaysVisible
+          className="me-0"
+          createdAt={task.updatedAt}
+          timestampFormat={timestampFormat}
+        />
       )}
     </span>
   );
@@ -137,27 +139,34 @@ function TaskRow({
   readonly onView: () => void;
   readonly toggle?: ReactNode;
 }) {
-  const m = useMessages();
-  const copy = pavraTaskCopy(m);
-  const settled = isSettledTask(task.status);
+  const copy = pavraTaskCopy(useMessages());
   return (
-    <li className="px-2.5 py-2">
-      <div className="flex min-w-0 items-center gap-2">
-        <TaskIcon unreachable={task.unreachable} />
-        <span dir="auto" className="min-w-0 flex-1 truncate text-xs/5 font-medium text-foreground">
-          {task.title}
+    <li className="flex min-w-0 items-center gap-1 pe-1">
+      <button
+        type="button"
+        onClick={onView}
+        aria-label={copy.view + " · " + task.title}
+        className="flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-xl px-2 py-1.5 text-start hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      >
+        <span className="flex w-full min-w-0 items-center gap-2">
+          <PavraTaskIcon unreachable={task.unreachable} />
+          <span
+            dir="auto"
+            className="min-w-0 flex-1 truncate text-sm/5 font-medium text-foreground"
+          >
+            {task.title}
+          </span>
+          <span className="flex max-w-[42%] items-center gap-0.5 text-xs text-muted-foreground">
+            <span className="truncate">{copy.view}</span>
+            <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
+          </span>
         </span>
-        <div className="flex shrink-0 items-center gap-1">
-          <Button size="compact" variant={settled ? "ghost" : "outline"} onClick={onView}>
-            {copy.view}
-          </Button>
-          {toggle}
-        </div>
-      </div>
-      <TaskMetadata task={task} timestampFormat={timestampFormat} className="mt-1 ps-6" />
-      {task.unreachable && (
-        <p className="mt-1 ps-6 text-xs text-warning-foreground">{copy.unreachable}</p>
-      )}
+        <PavraTaskMetadata task={task} timestampFormat={timestampFormat} className="w-full ps-6" />
+        {task.unreachable && (
+          <span className="ps-6 text-xs text-warning-foreground">{copy.unreachable}</span>
+        )}
+      </button>
+      {toggle}
     </li>
   );
 }
@@ -179,7 +188,7 @@ function SettledSummaryRow({
   return (
     <li className="px-2.5 py-1.5">
       <div className="flex min-w-0 items-center gap-2">
-        <TaskIcon unreachable={task.unreachable} />
+        <PavraTaskIcon unreachable={task.unreachable} />
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-muted-foreground *:data-[slot=composer-banner-separator]:mx-0 @min-[28rem]:flex-nowrap">
           <SharedTooltipTrigger
             render={
@@ -190,7 +199,7 @@ function SettledSummaryRow({
             {machineName}
           </SharedTooltipTrigger>
           <ComposerBanner.Separator />
-          <TaskStatus status={task.status} />
+          <PavraTaskStatusBadge status={task.status} />
           {task.updatedAt && (
             <>
               <ComposerBanner.Separator />
@@ -232,16 +241,27 @@ function SettledSummaryRow({
 export function PavraTaskBody({
   threadRef,
   task,
+  timestampFormat,
   onOpenThread,
 }: Pick<Props, "threadRef" | "onOpenThread"> & {
   readonly task: PavraTaskSummary | string;
+  readonly timestampFormat?: TimestampFormat;
 }) {
   const m = useMessages();
   const gt = useGT();
   const copy = pavraTaskCopy(m);
+  const acopy = pavraActivityCopy(m);
+  const session = useAssistantSession();
+  const matchingSession =
+    session &&
+    session.threadRef.environmentId === threadRef.environmentId &&
+    session.threadRef.threadId === threadRef.threadId
+      ? session
+      : null;
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(threadRef, task);
   const result = useAtomValue(detailsAtom);
   const retry = useAtomRefresh(detailsAtom);
+  const resolvedTimestampFormat = timestampFormat ?? DEFAULT_CLIENT_SETTINGS.timestampFormat;
   if (result._tag === "Initial" || result.waiting) return <p role="status">{gt`Loading…`}</p>;
   const details = result._tag === "Success" ? result.value : null;
   if (!details)
@@ -253,8 +273,45 @@ export function PavraTaskBody({
         </Button>
       </div>
     );
+  const snapshot = resolveTaskSnapshot(task, details);
+  const showSourceMeta =
+    typeof task === "string" && (snapshot.status || snapshot.hasMachineName || snapshot.updatedAt);
   return (
     <>
+      {showSourceMeta &&
+        (details.status !== undefined ? (
+          <PavraTaskMetadata
+            task={{
+              machineName: details.machineName ?? null,
+              status: details.status,
+              updatedAt: details.updatedAt ?? null,
+            }}
+            timestampFormat={resolvedTimestampFormat}
+            truncateMachine={false}
+          />
+        ) : (
+          <span className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-muted-foreground">
+            {details.machineName !== undefined && (
+              <span className="min-w-0 wrap-anywhere">
+                {details.machineName ?? copy.unknownMachine}
+              </span>
+            )}
+            {details.updatedAt && (
+              <>
+                {details.machineName !== undefined && <ComposerBanner.Separator />}
+                <TimelineRowTimestamp
+                  alwaysVisible
+                  className="me-0"
+                  createdAt={details.updatedAt}
+                  timestampFormat={resolvedTimestampFormat}
+                />
+              </>
+            )}
+          </span>
+        ))}
+      {typeof task === "string" && snapshot.waitingForMachine && (
+        <p className="text-sm text-muted-foreground">{acopy.taskHint}</p>
+      )}
       {details.result && (
         <section>
           <h3 className="mb-1 text-xs font-medium text-muted-foreground">{copy.report}</h3>
@@ -269,6 +326,35 @@ export function PavraTaskBody({
           {details.text}
         </p>
       </section>
+      {matchingSession && (
+        <GoalTaskLinkMenu
+          session={matchingSession}
+          taskId={typeof task === "string" ? task : task.id}
+          taskTitle={typeof task === "string" ? details.text.slice(0, 120) : task.title}
+          variant="button"
+        />
+      )}
+      {snapshot.history.length > 0 && (
+        <section>
+          <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">{acopy.history}</h3>
+          <ol className="m-0 flex list-none flex-col gap-1.5 p-0">
+            {snapshot.history.map((entry) => (
+              <li
+                key={entry.key}
+                className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <PavraTaskStatusBadge status={entry.status} />
+                <TimelineRowTimestamp
+                  alwaysVisible
+                  className="me-0 text-muted-foreground"
+                  createdAt={entry.at}
+                  timestampFormat={resolvedTimestampFormat}
+                />
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
       {details.workers.length > 0 && (
         <section>
           <h3 className="mb-1 text-xs font-medium text-muted-foreground">{copy.workers}</h3>
@@ -309,6 +395,7 @@ export function PavraTaskDialog({
   const gt = useGT();
   const m = useMessages();
   const copy = pavraTaskCopy(m);
+  const acopy = pavraActivityCopy(m);
   const cancel = useAtomCommand(projectEnvironment.pavraCancelTask, { reportFailure: false });
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -336,14 +423,25 @@ export function PavraTaskDialog({
     >
       <DialogPopup showCloseButton={false}>
         <DialogHeader>
-          <DialogTitle>{confirming ? copy.confirmCancel : copy.tasks}</DialogTitle>
+          <DialogTitle dir="auto">
+            <span className="line-clamp-3 wrap-anywhere">
+              {confirming ? copy.confirmCancel : task.title}
+            </span>
+          </DialogTitle>
           <DialogDescription>
-            <TaskMetadata task={task} timestampFormat={timestampFormat} truncateMachine={false} />
+            <PavraTaskMetadata
+              task={task}
+              timestampFormat={timestampFormat}
+              truncateMachine={false}
+            />
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
           {task.unreachable && (
             <p className="text-sm text-warning-foreground">{copy.unreachable}</p>
+          )}
+          {!confirming && task.status === "waiting" && (
+            <p className="text-sm text-muted-foreground">{acopy.taskHint}</p>
           )}
           {confirming ? (
             <>
@@ -361,6 +459,7 @@ export function PavraTaskDialog({
             <PavraTaskBody
               threadRef={threadRef}
               task={task}
+              timestampFormat={timestampFormat}
               onOpenThread={(id) => {
                 select(null);
                 onOpenThread(id);
@@ -368,13 +467,13 @@ export function PavraTaskDialog({
             />
           )}
         </DialogPanel>
-        <DialogFooter>
+        <DialogFooter className="flex-col sm:flex-row">
           <Button variant="outline" onClick={() => select(null)}>
             {confirming && !submitting ? copy.keepRunning : gt`Close`}
           </Button>
           {allowed && (
             <Button
-              variant={confirming ? "destructive" : "destructive-outline"}
+              variant={confirming ? "destructive" : "ghost-destructive"}
               disabled={submitting}
               onClick={() => {
                 if (confirming) void requestCancellation();
@@ -390,7 +489,26 @@ export function PavraTaskDialog({
   );
 }
 
-function ProgressList(props: Props) {
+// The suggestion remains available on a standalone host and when a machine
+// subscription fails. Both use the composer's one existing notice area.
+function ProgressPanel({
+  review,
+  children,
+}: {
+  readonly review: ReactNode;
+  readonly children?: ReactNode;
+}) {
+  if (!review && !children) return null;
+  return (
+    <ComposerBanner.Root detached className="mb-1.5">
+      {review}
+      {review && children && <div className="mx-2 border-t border-border/65" />}
+      {children}
+    </ComposerBanner.Root>
+  );
+}
+
+function ProgressList({ review, ...props }: Props & { readonly review: ReactNode }) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
   const listId = useId();
@@ -404,7 +522,7 @@ function ProgressList(props: Props) {
   const [selection, select] = useState<Selection | null>(null);
   if (progress._tag === "Failure")
     return (
-      <ComposerBanner.Root detached className="mb-1.5">
+      <ProgressPanel review={review}>
         <ComposerBanner.Row>
           <ComposerBanner.Content role="status">{copy.progressError}</ComposerBanner.Content>
           <ComposerBanner.Actions>
@@ -413,9 +531,10 @@ function ProgressList(props: Props) {
             </Button>
           </ComposerBanner.Actions>
         </ComposerBanner.Row>
-      </ComposerBanner.Root>
+      </ProgressPanel>
     );
-  if (progress._tag !== "Success" || progress.value.length === 0) return null;
+  if (progress._tag !== "Success" || progress.value.length === 0)
+    return <ProgressPanel review={review} />;
   const tasks = progress.value;
   const isExpanded = expanded && tasks.length > 1;
   const allSettled = tasks.every((task) => isSettledTask(task.status));
@@ -444,8 +563,8 @@ function ProgressList(props: Props) {
       </SharedTooltipTrigger>
     ) : null;
   return (
-    <section aria-label={copy.tasks} className="mb-1.5">
-      <ComposerBanner.Root detached density={allSettled && !isExpanded ? "default" : "comfortable"}>
+    <section aria-label={copy.tasks}>
+      <ProgressPanel review={review}>
         <ul
           id={listId}
           className="m-0 max-h-[clamp(4rem,calc(100dvh-18.5rem),min(16rem,28dvh))] list-none divide-y divide-border/60 overflow-y-auto overscroll-contain p-0"
@@ -469,7 +588,7 @@ function ProgressList(props: Props) {
             ))
           )}
         </ul>
-      </ComposerBanner.Root>
+      </ProgressPanel>
       {selection && selected && (
         <PavraTaskDialog
           key={selected.id}
@@ -484,9 +603,52 @@ function ProgressList(props: Props) {
   );
 }
 
-export function PavraTaskProgress(props: Props) {
+export function PavraTaskProgress({
+  tasksSupported,
+  ...props
+}: Props & { readonly tasksSupported: boolean }) {
   const allowed = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(props.threadRef.environmentId),
   );
-  return allowed ? <ProgressList {...props} /> : null;
+  const actions = useAssistantActions();
+  const session = useAssistantSession();
+  const acopy = pavraActivityCopy(useMessages());
+  const proposals =
+    session &&
+    hasSessionActivity(session) &&
+    session.threadRef.threadId === props.threadRef.threadId &&
+    session.threadRef.environmentId === props.threadRef.environmentId
+      ? session.workspace.activity?.proposals
+      : undefined;
+  const first = proposals?.[0];
+  const review =
+    first && proposals && actions?.openActivity ? (
+      <ComposerBanner.Row
+        className="min-h-11 gap-x-2 px-2"
+        render={<button type="button" onClick={actions.openActivity} />}
+      >
+        <ComposerBanner.Icon>
+          <ClipboardCheckIcon
+            className={first.stale ? "text-warning-foreground" : "text-primary"}
+            aria-hidden
+          />
+        </ComposerBanner.Icon>
+        <ComposerBanner.Content aria-live="polite" className="flex-wrap gap-x-2 py-1">
+          <span className="font-medium text-foreground">
+            {acopy.review} · {proposals.length}
+          </span>
+          <span className="min-w-0 flex-[1_1_10rem] truncate text-muted-foreground">
+            {acopy.actions[first.action]} · <bdi>{first.title}</bdi>
+          </span>
+        </ComposerBanner.Content>
+        <ComposerBanner.Actions>
+          <ChevronRightIcon className="size-4 text-muted-foreground" aria-hidden />
+        </ComposerBanner.Actions>
+      </ComposerBanner.Row>
+    ) : null;
+  return tasksSupported && allowed ? (
+    <ProgressList {...props} review={review} />
+  ) : (
+    <ProgressPanel review={review} />
+  );
 }

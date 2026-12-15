@@ -2,7 +2,7 @@ import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
 import { useMessages } from "gt-react";
 import { CalendarDaysIcon, MonitorIcon, UserRoundIcon } from "lucide-react";
 
-import avatar from "../../../../assets/pavra/assistant.png";
+import { AssistantAvatar } from "./AssistantAvatar";
 import { useAssistantActions } from "./AssistantActions";
 import { Button } from "~/components/ui/button";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "~/components/ui/empty";
@@ -33,7 +33,7 @@ export function AssistantWelcome({ showMachines, onPickPrompt }: AssistantWelcom
     <Empty size="compact">
       {!actions && (
         <EmptyMedia>
-          <img alt="" src={avatar} className="size-16" />
+          <AssistantAvatar className="size-16 rounded-2xl" />
         </EmptyMedia>
       )}
       <EmptyHeader>

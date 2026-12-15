@@ -49,7 +49,9 @@ The reference setup uses Spark as coordinator and Mac as a member. Both machines
 
 ### Work with one assistant across conversations
 
-On Android (React Native), web and desktop, open the main chat and select the avatar to rename the assistant or edit **Shared preferences**. Save only what you want the assistant to use in every chat. Clear the field and save to stop including those preferences in future turns. The main chat's private memory stays in the main chat.
+On Android (React Native), web and desktop, select the frog avatar to see **Activity** and **Upcoming** for the current chat. **Activity** brings together suggestions, work that needs attention, running tasks and recent changes. **Upcoming** shows due, scheduled and paused reminders. Switch chats to see the work that belongs to another conversation.
+
+In the main chat, select the avatar and choose **Name and preferences** to rename the assistant or edit **Shared preferences**. In a side chat, choose **Manage this chat**. On older hosts the avatar opens these settings directly. Save only what you want the assistant to use in every chat. Clear the field and save to stop including those preferences in future turns. The main chat's private memory stays in the main chat.
 
 Open the assistant menu to create a space or a side chat. Each chat starts with its own history and working directory. Rename, move or archive ordinary side chats from the menu. Linking a project to a space records a reference on the coordinator. The project keeps its own file, thread and task permissions.
 
@@ -62,6 +64,8 @@ New topics start offline. Enable each one separately to send its keywords to Goo
 Reactions stay in the current chat. Saving an excerpt makes a copy visible across chats without sending it to a model. Removing it clears that copy. **Discuss** puts a quote in an editable draft for you to send. **Goals** are shared records. Choose **Quote this update** to copy an excerpt into a goal. Removing the original bookmark does not erase a sent message or a separate goal. Starting or completing a goal does not dispatch or cancel work.
 
 ### Follow up on a goal
+
+You can ask in the main chat, a side chat or a space chat. Try “Create a goal to test the Android upgrade and remind me next Monday at 9 am Shanghai time.” Choose **Review suggestion**, check the goal, time zone and repeat setting, then choose **Confirm change** or **Dismiss**. Only a confirmation saves the change. If another device changes the goal or the time has passed, ask for an updated suggestion. An older client can still show shared goals. Use an updated client and coordinator to review suggestions.
 
 In **Goals**, open the menu beside an active goal and choose **Add a subgoal**. Subgoals stay in their parent's space. Finish them before completing the parent. Deleting a parent keeps its subgoals as independent goals.
 
@@ -78,6 +82,10 @@ Enter a keyword in **Library** and filter the results by source. The client sear
 On a bound host, the originating conversation and the responsible supervisor each show the most recently updated active task above the composer. Other personal chats cannot query, cancel or receive it. Archiving a chat suspends new requests and defers delivery to that chat until it reopens. A deleted chat's result is never rerouted to the main chat. Expand the list for active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
 
 Choose **View task** to read the request and any supervisor report. From the supervisor conversation you can also open accessible local project threads. **Waiting** can mean that a worker needs input or that the supervisor still owes a report. **Report received** means the supervisor responded. Check the report to see whether the work succeeded.
+
+Under **Task history**, you can see up to 12 status changes observed by this host. Brief transitions can fall between updates. A temporary disconnection does not add a status change.
+
+In the originating chat, choose **Link to a goal** to attach a task to an existing goal or subgoal. Open the goal to revisit the task even after it leaves the recent list. Other chats see the shared goal without this link. Linking, unlinking and completing a goal leave the task running.
 
 Choose **Request cancellation** and confirm. A task that was never sent can stop immediately. Otherwise the request stays pending until the machine responds, even if it disconnects. A result that arrived before the machine could stop the work is preserved. Cancellation cannot undo actions already taken.
 

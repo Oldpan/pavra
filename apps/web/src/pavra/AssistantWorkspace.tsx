@@ -3,7 +3,6 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
 import {
   Dialog,
-  DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
@@ -14,6 +13,7 @@ import {
   saveWorkspaceChange,
   discussionPrompt,
   workspaceActions,
+  workspaceHasChat,
   workspaceMatchesThread,
   type AssistantSession,
   type AssistantTab,
@@ -42,7 +42,8 @@ import { toastManager } from "~/components/ui/toast";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
-import { AssistantActionsContext } from "./AssistantActions";
+import { AssistantActionsContext, AssistantSessionContext } from "./AssistantActions";
+import { AssistantActivityDialog } from "./AssistantActivity";
 import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
 import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages } from "./AssistantPages";
@@ -107,14 +108,26 @@ function PersonalWorkspace({
   const canUseJournal = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId),
   );
+  const threadKey = scopedThreadKey(threadRef);
   const [tab, show] = useState<AssistantTab>("chat");
   const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
   const [editor, edit] = useState<WorkspaceEditor | null>(null);
-  const [selected, select] = useState<{ id: string; confirm: boolean } | null>(null);
+  const [activityThread, setActivityThread] = useState<string | null>(null);
+  const [selected, select] = useState<{
+    id: string;
+    confirm: boolean;
+    threadKey: string;
+    title?: string;
+  } | null>(null);
   const workspace =
     progress._tag === "Success" && workspaceMatchesThread(progress.value, threadRef.threadId)
       ? progress.value
       : null;
+  const hasActivity = workspace !== null && workspace.activity?.threadId === threadRef.threadId;
+  const activityOpen = hasActivity && activityThread === threadKey;
+  const activeSelected = selected && selected.threadKey === threadKey ? selected : null;
+  const openActivity = () => setActivityThread(threadKey);
+  const closeActivity = () => setActivityThread(null);
   const save = async (change: PavraWorkspaceChange) => {
     if (!workspace) return false;
     const ok = await saveWorkspaceChange(
@@ -139,6 +152,7 @@ function PersonalWorkspace({
   };
   const openChat = (id: ThreadId) => {
     setDrawer(null);
+    setActivityThread(null);
     show("chat");
     if (threadRef.threadId !== id) onOpenThread(id);
   };
@@ -147,6 +161,7 @@ function PersonalWorkspace({
         threadRef,
         workspace,
         journalSupported: journalSupported === true && canUseJournal,
+        tasksSupported: tasksSupported && canReadTasks,
         save,
         edit,
         openChat,
@@ -157,11 +172,12 @@ function PersonalWorkspace({
         },
         openSource(source, text) {
           if (source.kind === "task") {
-            if (tasksSupported && canReadTasks) select({ id: source.taskId, confirm: false });
-            else toastManager.add({ type: "info", title: copy.unavailable });
+            if (tasksSupported && canReadTasks) {
+              select({ id: source.taskId, confirm: false, threadKey, title: text });
+            } else toastManager.add({ type: "info", title: copy.unavailable });
             return;
           }
-          if (!workspaceMatchesThread(workspace, source.threadId)) {
+          if (!workspaceHasChat(workspace, source.threadId)) {
             toastManager.add({ type: "info", title: copy.unavailable });
             return;
           }
@@ -188,7 +204,7 @@ function PersonalWorkspace({
         },
       }
     : null;
-  const actions = workspace
+  const baseActions = workspace
     ? workspaceActions(
         threadRef.threadId,
         workspace,
@@ -198,71 +214,109 @@ function PersonalWorkspace({
         edit,
       )
     : null;
+  const actions = baseActions
+    ? hasActivity
+      ? { ...baseActions, openActivity }
+      : baseActions
+    : null;
   return (
     <AssistantActionsContext value={actions}>
-      <WorkspaceContext
-        value={
-          session
-            ? {
-                session,
-                tab,
-                show,
-                tasksSupported: tasksSupported && canReadTasks,
-                timestampFormat,
-              }
-            : null
-        }
-      >
-        {children}
-        {!session && progress._tag !== "Initial" && (
-          <div
-            className="absolute inset-x-0 top-16 z-10 mx-auto flex w-fit max-w-full items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2 text-sm"
-            role="alert"
-          >
-            {copy.loadError}
-            <Button size="sm" variant="outline" onClick={retry}>
-              {copy.reload}
-            </Button>
-          </div>
+      <AssistantSessionContext value={session}>
+        <WorkspaceContext
+          value={
+            session
+              ? {
+                  session,
+                  tab,
+                  show,
+                  tasksSupported: tasksSupported && canReadTasks,
+                  timestampFormat,
+                }
+              : null
+          }
+        >
+          {children}
+          {!session && progress._tag !== "Initial" && (
+            <div
+              className="absolute inset-x-0 top-16 z-10 mx-auto flex w-fit max-w-full items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2 text-sm"
+              role="alert"
+            >
+              {copy.loadError}
+              <Button size="sm" variant="outline" onClick={retry}>
+                {copy.reload}
+              </Button>
+            </div>
+          )}
+        </WorkspaceContext>
+        {session && drawer && (
+          <AssistantDrawer
+            initialSpaceId={drawer.spaceId}
+            session={session}
+            onSettings={() => {
+              setDrawer(null);
+              onSettings();
+            }}
+            onClose={() => setDrawer(null)}
+          />
         )}
-      </WorkspaceContext>
-      {session && drawer && (
-        <AssistantDrawer
-          initialSpaceId={drawer.spaceId}
-          session={session}
-          onSettings={() => {
-            setDrawer(null);
-            onSettings();
-          }}
-          onClose={() => setDrawer(null)}
-        />
-      )}
-      {session && editor && (
-        <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
-      )}
-      {session && selected && tasksSupported && canReadTasks && (
-        <LiveTaskSource
-          threadRef={threadRef}
-          timestampFormat={timestampFormat}
-          selection={selected}
-          select={select}
-          onOpenThread={onOpenThread}
-        />
-      )}
+        {session && actions && activityOpen && (
+          <AssistantActivityDialog
+            key={threadKey}
+            session={session}
+            tasksSupported={tasksSupported && canReadTasks}
+            timestampFormat={timestampFormat}
+            editIdentity={actions.editIdentity}
+            onClose={closeActivity}
+          />
+        )}
+        {session && editor && (
+          <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
+        )}
+        {session && activeSelected && tasksSupported && canReadTasks && (
+          <LiveTaskSource
+            key={threadKey}
+            session={session}
+            threadRef={threadRef}
+            timestampFormat={timestampFormat}
+            selection={activeSelected}
+            select={(next) =>
+              select(
+                next
+                  ? {
+                      ...next,
+                      threadKey,
+                      ...(activeSelected.title ? { title: activeSelected.title } : {}),
+                    }
+                  : null,
+              )
+            }
+            onOpenThread={onOpenThread}
+          />
+        )}
+      </AssistantSessionContext>
     </AssistantActionsContext>
   );
 }
 
 function TaskSourceDialog({
+  session,
   threadRef,
   taskId,
+  taskTitle,
+  timestampFormat,
   onOpenThread,
   onClose,
-}: Pick<Props, "threadRef" | "onOpenThread"> & {
+}: Pick<Props, "threadRef" | "onOpenThread" | "timestampFormat"> & {
+  readonly session: AssistantSession;
   readonly taskId: string;
+  readonly taskTitle?: string;
   readonly onClose: () => void;
 }) {
   const copy = pavraWorkspaceCopy(useMessages());
+  const title =
+    taskTitle?.trim() ||
+    session.workspace.activity?.links.find((link) => link.taskId === taskId)?.title ||
+    copy.source;
   return (
     <Dialog
       open
@@ -272,31 +326,38 @@ function TaskSourceDialog({
     >
       <DialogPopup>
         <DialogHeader>
-          <DialogTitle>{copy.source}</DialogTitle>
+          <DialogTitle dir="auto">
+            <span className="line-clamp-3 wrap-anywhere">{title}</span>
+          </DialogTitle>
         </DialogHeader>
         <DialogPanel>
           <div className="flex flex-col gap-4">
-            <PavraTaskBody threadRef={threadRef} task={taskId} onOpenThread={onOpenThread} />
+            <PavraTaskBody
+              threadRef={threadRef}
+              task={taskId}
+              timestampFormat={timestampFormat}
+              onOpenThread={(id) => {
+                onClose();
+                onOpenThread(id);
+              }}
+            />
           </div>
         </DialogPanel>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            {copy.close}
-          </Button>
-        </DialogFooter>
       </DialogPopup>
     </Dialog>
   );
 }
 
 function LiveTaskSource({
+  session,
   threadRef,
   selection,
   select,
   timestampFormat,
   onOpenThread,
 }: Pick<Props, "threadRef" | "onOpenThread" | "timestampFormat"> & {
-  readonly selection: { id: string; confirm: boolean };
+  readonly session: AssistantSession;
+  readonly selection: { id: string; confirm: boolean; title?: string };
   readonly select: (value: { id: string; confirm: boolean } | null) => void;
 }) {
   const progress = useAtomValue(projectEnvironment.pavraTasksAtom(threadRef));
@@ -308,14 +369,18 @@ function LiveTaskSource({
   if (!task)
     return (
       <TaskSourceDialog
+        session={session}
         threadRef={threadRef}
+        timestampFormat={timestampFormat}
         onOpenThread={onOpenThread}
         taskId={selection.id}
+        {...(selection.title ? { taskTitle: selection.title } : {})}
         onClose={() => select(null)}
       />
     );
   return (
     <PavraTaskDialog
+      key={task.id}
       threadRef={threadRef}
       task={task}
       timestampFormat={timestampFormat}

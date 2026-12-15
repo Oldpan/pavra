@@ -1,5 +1,6 @@
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -8,11 +9,14 @@ import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -21,7 +25,11 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import { assistantHome, sideChatHome, sideChatProjectId } from "../../../pavra/assistantHome.ts";
+import { assistantWorkspaceStore } from "../../../pavra/assistantWorkspace.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
+import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
+import { assistantTurnContext } from "../../../pavra/turnContext.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -29,7 +37,12 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpSessionRegistry from "../../McpSessionRegistry.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell, threadsLayerFor } from "../../McpToolAccess.testkit.ts";
-import { PAVRA_BLOCKED_ORCHESTRATION_TOOLS, PAVRA_TASK_TOOL_NAME } from "../../pavraPolicy.ts";
+import {
+  PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
+  PAVRA_GOAL_TOOL_NAME,
+  PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_TASK_TOOL_NAME,
+} from "../../pavraPolicy.ts";
 import { threadNotFound } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "../attachment/tools.ts";
 import { EnvironmentToolkit } from "../environment/tools.ts";
@@ -45,10 +58,17 @@ const localEnv = EnvironmentId.make("environment:pavra-local");
 const remoteEnv = EnvironmentId.make("environment:pavra-remote");
 const assistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}personal-1`);
 const sideThreadId = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}bd1429ea-dd44-41dd-979d-9abb961cf49c`);
+const spaceEditorThreadId = ThreadId.make(
+  `${PAVRA_SIDE_CHAT_PREFIX}57c1cc11-1834-4a34-b0b7-6bb75d5e1022`,
+);
 const supervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}work-1`);
 const devThreadId = ThreadId.make("thread:dev-1");
 const targetThreadId = ThreadId.make("thread:target-1");
 const endedAssistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}ended`);
+const archivedAssistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}archived`);
+const archivedSideThreadId = ThreadId.make(
+  `${PAVRA_SIDE_CHAT_PREFIX}9d54e98b-90e5-4e92-8be8-0a99b8c7c111`,
+);
 const archivedSupervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}archived`);
 const deletedAssistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}deleted`);
 const missingAssistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}missing`);
@@ -57,6 +77,7 @@ const linkedAssistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}l
 const baseShells = new Map([
   [assistantThreadId, liveThreadShell(assistantThreadId, { runtimeMode: "approval-required" })],
   [sideThreadId, liveThreadShell(sideThreadId, { runtimeMode: "approval-required" })],
+  [spaceEditorThreadId, liveThreadShell(spaceEditorThreadId, { runtimeMode: "approval-required" })],
   [supervisorThreadId, liveThreadShell(supervisorThreadId, { runtimeMode: "approval-required" })],
   [devThreadId, liveThreadShell(devThreadId, { runtimeMode: "full-access" })],
   [targetThreadId, liveThreadShell(targetThreadId, { runtimeMode: "approval-required" })],
@@ -66,6 +87,20 @@ const baseShells = new Map([
       runtimeMode: "approval-required",
       activeRunId: null,
     }),
+  ],
+  [
+    archivedAssistantThreadId,
+    {
+      ...liveThreadShell(archivedAssistantThreadId, { runtimeMode: "approval-required" }),
+      archivedAt: liveThreadShell(archivedAssistantThreadId).updatedAt,
+    },
+  ],
+  [
+    archivedSideThreadId,
+    {
+      ...liveThreadShell(archivedSideThreadId, { runtimeMode: "approval-required" }),
+      archivedAt: liveThreadShell(archivedSideThreadId).updatedAt,
+    },
   ],
   [
     archivedSupervisorThreadId,
@@ -257,12 +292,16 @@ const makeProbeLayer = (executed: Array<string>, forwarded: Array<string>) => {
   ).pipe(Layer.provide(makePeerForwardingStub(forwarded)));
 };
 
-it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pavra threads", () =>
+it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const dispatchCalls: Array<{
         readonly callerThreadId: ThreadId;
         readonly input: PavraDispatch.PavraTaskInput;
+      }> = [];
+      const planCalls: Array<{
+        readonly callerThreadId: ThreadId;
+        readonly input: PavraPlanning.PavraPlanInput;
       }> = [];
       const executed: Array<string> = [];
       const forwarded: Array<string> = [];
@@ -281,6 +320,10 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         threadId: sideThreadId,
         providerInstanceId: ProviderInstanceId.make("codex"),
       });
+      const spaceEditorCred = yield* registry.issue({
+        threadId: spaceEditorThreadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
       const supervisorCred = yield* registry.issue({
         threadId: supervisorThreadId,
         providerInstanceId: ProviderInstanceId.make("codex"),
@@ -293,6 +336,14 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         threadId: assistantThreadId,
         providerInstanceId: ProviderInstanceId.make("codex"),
         subagent: true,
+      });
+      const archivedAssistantCred = yield* registry.issue({
+        threadId: archivedAssistantThreadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      const endedAssistantCred = yield* registry.issue({
+        threadId: endedAssistantThreadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
       });
 
       const serverLayer = McpHttpServer.layerMcpTransport(
@@ -312,6 +363,18 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
                 Effect.sync(() => {
                   dispatchCalls.push({ callerThreadId, input });
                   return { message: `ok:${callerThreadId}:${input.action}` };
+                }),
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            PavraPlanning.PavraPlanning,
+            PavraPlanning.PavraPlanning.of({
+              run: (callerThreadId, input) =>
+                Effect.sync(() => {
+                  planCalls.push({ callerThreadId, input });
+                  return { message: `plan:${callerThreadId}:${input.action}` };
                 }),
             }),
           ),
@@ -410,15 +473,26 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
 
       const assistant = yield* openSession(assistantCred.config.authorizationHeader);
       const side = yield* openSession(sideCred.config.authorizationHeader);
+      const spaceEditor = yield* openSession(spaceEditorCred.config.authorizationHeader);
       const sideTools = (yield* side.listTools).map((tool) => tool.name);
-      expect(sideTools).toContain(PAVRA_TASK_TOOL_NAME);
-      for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
-        expect(sideTools).not.toContain(blocked);
+      const spaceEditorTools = (yield* spaceEditor.listTools).map((tool) => tool.name);
+      for (const personalTools of [sideTools, spaceEditorTools]) {
+        expect(personalTools).toContain(PAVRA_TASK_TOOL_NAME);
+        expect(personalTools).toContain(PAVRA_GOAL_TOOL_NAME);
+        expect(personalTools).toContain(PAVRA_REMINDER_TOOL_NAME);
+        for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
+          expect(personalTools).not.toContain(blocked);
+        }
       }
       const assistantDeferred = yield* openSession(
         assistantCred.config.authorizationHeader,
         "deferred",
       );
+      const assistantProxy = yield* openSession(
+        assistantCred.config.authorizationHeader,
+        "deferred-proxy",
+      );
+      const supervisor = yield* openSession(supervisorCred.config.authorizationHeader);
       const supervisorProxy = yield* openSession(
         supervisorCred.config.authorizationHeader,
         "deferred-proxy",
@@ -428,10 +502,16 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       const outside = yield* openSession("Bearer outsideToken");
       const peer = yield* openSession("Bearer peerToken");
       const subagent = yield* openSession(subagentCred.config.authorizationHeader);
+      const archivedAssistant = yield* openSession(
+        archivedAssistantCred.config.authorizationHeader,
+      );
+      const endedAssistant = yield* openSession(endedAssistantCred.config.authorizationHeader);
 
       const assistantTools = yield* assistant.listTools;
       const assistantNames = assistantTools.map((tool) => tool.name);
       expect(assistantNames).toContain(PAVRA_TASK_TOOL_NAME);
+      expect(assistantNames).toContain(PAVRA_GOAL_TOOL_NAME);
+      expect(assistantNames).toContain(PAVRA_REMINDER_TOOL_NAME);
       expect(assistantNames).toContain("local_read_probe");
       for (const tool of [
         "t3_thread_read",
@@ -439,6 +519,8 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         "t3_thread_search",
         "t3_queue",
         "t3_project_list",
+        "schedule_task",
+        "list_scheduled_tasks",
       ]) {
         expect(assistantNames).not.toContain(tool);
         expect(sideTools).not.toContain(tool);
@@ -447,6 +529,11 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
         expect(assistantNames).not.toContain(blocked);
       }
+
+      const supervisorNames = (yield* supervisor.listTools).map((tool) => tool.name);
+      expect(supervisorNames).toContain(PAVRA_TASK_TOOL_NAME);
+      expect(supervisorNames).not.toContain(PAVRA_GOAL_TOOL_NAME);
+      expect(supervisorNames).not.toContain(PAVRA_REMINDER_TOOL_NAME);
 
       const pavraTool = assistantTools.find((tool) => tool.name === PAVRA_TASK_TOOL_NAME);
       expect(pavraTool?.description).toContain("machines");
@@ -469,7 +556,16 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       ]);
 
       expect((yield* assistantDeferred.listTools).map((t) => t.name).sort()).toEqual([
+        PAVRA_GOAL_TOOL_NAME,
+        PAVRA_REMINDER_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
+        "tool_search",
+      ]);
+      expect((yield* assistantProxy.listTools).map((t) => t.name).sort()).toEqual([
+        PAVRA_GOAL_TOOL_NAME,
+        PAVRA_REMINDER_TOOL_NAME,
+        PAVRA_TASK_TOOL_NAME,
+        "tool_call",
         "tool_search",
       ]);
       expect((yield* supervisorProxy.listTools).map((t) => t.name).sort()).toEqual([
@@ -477,6 +573,54 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         "tool_call",
         "tool_search",
       ]);
+
+      const personalPavraSearch = (yield* assistantProxy.call("tool_search", { query: "pavra" }))
+        .result?.structuredContent as {
+        readonly tools: ReadonlyArray<{
+          readonly name: string;
+          readonly inputSchema?: unknown;
+        }>;
+      };
+      expect(personalPavraSearch.tools.map((t) => t.name).sort()).toEqual([
+        PAVRA_GOAL_TOOL_NAME,
+        PAVRA_REMINDER_TOOL_NAME,
+        PAVRA_TASK_TOOL_NAME,
+      ]);
+      for (const match of personalPavraSearch.tools) {
+        expect(match.inputSchema).toMatchObject({ type: "object" });
+      }
+      expect(Buffer.byteLength(JSON.stringify(personalPavraSearch), "utf8")).toBeLessThanOrEqual(
+        8_000,
+      );
+
+      const assistantRemindSearch = (yield* assistantProxy.call("tool_search", {
+        query: "remind me tomorrow",
+      })).result?.structuredContent as {
+        readonly tools: ReadonlyArray<{ readonly name: string; readonly inputSchema?: unknown }>;
+      };
+      expect(assistantRemindSearch.tools[0]).toMatchObject({
+        name: PAVRA_REMINDER_TOOL_NAME,
+        inputSchema: expect.objectContaining({ type: "object" }),
+      });
+      expect(assistantRemindSearch.tools.map((t) => t.name)).not.toContain("schedule_task");
+      expect(
+        (yield* assistantDeferred.call("tool_search", { query: "reminders" })).result
+          ?.structuredContent,
+      ).toEqual({
+        tools: expect.arrayContaining([
+          expect.objectContaining({ name: PAVRA_REMINDER_TOOL_NAME }),
+        ]),
+      });
+      const goalSearch = (yield* assistantProxy.call("tool_search", { query: "pavra_goal" })).result
+        ?.structuredContent as {
+        readonly tools: ReadonlyArray<{ readonly name: string }>;
+      };
+      expect(goalSearch.tools[0]?.name).toBe(PAVRA_GOAL_TOOL_NAME);
+      expect(
+        (yield* assistantProxy.call("tool_search", { query: "schedule_task" })).result
+          ?.structuredContent,
+      ).toEqual({ tools: [] });
+
       expect(
         (yield* supervisorProxy.call("tool_search", { query: "delegate_task" })).result
           ?.structuredContent,
@@ -487,9 +631,33 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       ).toEqual({
         tools: [expect.objectContaining({ name: PAVRA_TASK_TOOL_NAME })],
       });
+      expect(
+        (yield* supervisorProxy.call("tool_search", { query: "pavra" })).result?.structuredContent,
+      ).toEqual({
+        tools: [expect.objectContaining({ name: PAVRA_TASK_TOOL_NAME })],
+      });
+      expect(
+        (yield* supervisorProxy.call("tool_search", { query: "pavra_goal" })).result
+          ?.structuredContent,
+      ).toEqual({ tools: [] });
+      expect(
+        (yield* supervisorProxy.call("tool_search", { query: "pavra_reminder" })).result
+          ?.structuredContent,
+      ).toEqual({ tools: [] });
+      const supervisorRemindSearch = (yield* supervisorProxy.call("tool_search", {
+        query: "remind me tomorrow",
+      })).result?.structuredContent as {
+        readonly tools: ReadonlyArray<{ readonly name: string }>;
+      };
+      expect(supervisorRemindSearch.tools.map((t) => t.name)).not.toContain(
+        PAVRA_REMINDER_TOOL_NAME,
+      );
+      expect(supervisorRemindSearch.tools.map((t) => t.name)).not.toContain("schedule_task");
 
       const devNames = (yield* dev.listTools).map((tool) => tool.name);
       expect(devNames).not.toContain(PAVRA_TASK_TOOL_NAME);
+      expect(devNames).not.toContain(PAVRA_GOAL_TOOL_NAME);
+      expect(devNames).not.toContain(PAVRA_REMINDER_TOOL_NAME);
       expect(devNames).toContain("delegate_task");
       expect(devNames).toContain("t3_thread_launch");
       expect((yield* devProxy.listTools).map((t) => t.name).sort()).toEqual([
@@ -501,9 +669,19 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
       expect(
         (yield* devProxy.call("tool_search", { query: "pavra" })).result?.structuredContent,
       ).toEqual({ tools: [] });
-      expect((yield* outside.listTools).map((t) => t.name)).not.toContain(PAVRA_TASK_TOOL_NAME);
-      expect((yield* peer.listTools).map((t) => t.name)).not.toContain(PAVRA_TASK_TOOL_NAME);
-      expect((yield* subagent.listTools).map((t) => t.name)).not.toContain(PAVRA_TASK_TOOL_NAME);
+      const devRemindSearch = (yield* devProxy.call("tool_search", {
+        query: "remind me tomorrow",
+      })).result?.structuredContent as {
+        readonly tools: ReadonlyArray<{ readonly name: string }>;
+      };
+      expect(devRemindSearch.tools[0]?.name).toBe("schedule_task");
+      expect(devRemindSearch.tools.map((t) => t.name)).not.toContain(PAVRA_REMINDER_TOOL_NAME);
+      for (const restricted of [outside, peer, subagent]) {
+        const names = (yield* restricted.listTools).map((t) => t.name);
+        expect(names).not.toContain(PAVRA_TASK_TOOL_NAME);
+        expect(names).not.toContain(PAVRA_GOAL_TOOL_NAME);
+        expect(names).not.toContain(PAVRA_REMINDER_TOOL_NAME);
+      }
 
       const notifyRes = yield* assistant.call(PAVRA_TASK_TOOL_NAME, {
         action: "notify",
@@ -553,6 +731,94 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         },
       ]);
 
+      const listGoalsRes = yield* assistant.call(PAVRA_GOAL_TOOL_NAME, {
+        action: "list",
+        query: "trip",
+        offset: 20,
+      });
+      expect(listGoalsRes.result?.isError).not.toBe(true);
+      expect(listGoalsRes.result?.structuredContent).toEqual({
+        message: `plan:${assistantThreadId}:listGoals`,
+      });
+
+      const createGoalRes = yield* side.call(PAVRA_GOAL_TOOL_NAME, {
+        action: "create",
+        requestId: "goal-req-1",
+        title: "Book train",
+        detail: "Check morning departures",
+        spaceId: "space-1",
+        taskId: "task-1",
+        startAt: "2026-12-16T09:00:00+08:00",
+        timeZone: "Asia/Shanghai",
+        repeat: "once",
+      });
+      expect(createGoalRes.result?.isError).not.toBe(true);
+      expect(createGoalRes.result?.structuredContent).toEqual({
+        message: `plan:${sideThreadId}:create`,
+      });
+
+      const listRemindersRes = yield* spaceEditor.call(PAVRA_REMINDER_TOOL_NAME, {
+        action: "list",
+        query: "train",
+        offset: 0,
+      });
+      expect(listRemindersRes.result?.isError).not.toBe(true);
+      expect(listRemindersRes.result?.structuredContent).toEqual({
+        message: `plan:${spaceEditorThreadId}:listReminders`,
+      });
+
+      const setReminderRes = yield* assistantProxy.call("tool_call", {
+        name: PAVRA_REMINDER_TOOL_NAME,
+        arguments: {
+          action: "set",
+          requestId: "rem-req-1",
+          goalId: "goal-1",
+          startAt: "2026-12-16T01:00:00Z",
+          timeZone: "UTC",
+          repeat: "daily",
+        },
+      });
+      expect(setReminderRes.result?.isError).not.toBe(true);
+      expect(setReminderRes.result?.structuredContent).toEqual({
+        message: `plan:${assistantThreadId}:setReminder`,
+      });
+
+      expect(planCalls).toEqual([
+        {
+          callerThreadId: assistantThreadId,
+          input: { action: "listGoals", query: "trip", offset: 20 },
+        },
+        {
+          callerThreadId: sideThreadId,
+          input: {
+            action: "create",
+            requestId: "goal-req-1",
+            title: "Book train",
+            detail: "Check morning departures",
+            spaceId: "space-1",
+            taskId: "task-1",
+            startAt: "2026-12-16T09:00:00+08:00",
+            timeZone: "Asia/Shanghai",
+            repeat: "once",
+          },
+        },
+        {
+          callerThreadId: spaceEditorThreadId,
+          input: { action: "listReminders", query: "train", offset: 0 },
+        },
+        {
+          callerThreadId: assistantThreadId,
+          input: {
+            action: "setReminder",
+            requestId: "rem-req-1",
+            goalId: "goal-1",
+            startAt: "2026-12-16T01:00:00Z",
+            timeZone: "UTC",
+            repeat: "daily",
+          },
+        },
+      ]);
+
       for (const forgedArgs of [
         { action: "machines", role: "supervisor" },
         { action: "machines", threadId: supervisorThreadId },
@@ -562,12 +828,60 @@ it.effect("discovers and invokes pavra_task end-to-end over HTTP MCP only for Pa
         const forged = yield* assistant.call(PAVRA_TASK_TOOL_NAME, forgedArgs);
         expect(forged.error?.message).toContain("Unknown argument");
       }
+      for (const forgedArgs of [
+        { action: "list", role: "personal" },
+        { action: "list", threadId: sideThreadId },
+        { action: "list", callerThreadId: sideThreadId },
+        { action: "list", environmentId: remoteEnv },
+        { action: "create", requestId: "r-1", title: "X", confirm: true },
+      ]) {
+        const forged = yield* assistant.call(PAVRA_GOAL_TOOL_NAME, forgedArgs);
+        expect(forged.error?.message).toContain("Unknown argument");
+      }
+      for (const forgedArgs of [
+        { action: "list", threadId: sideThreadId },
+        { action: "set", requestId: "r-1", goalId: "g-1", title: "New goal" },
+        { action: "set", requestId: "r-1", goalId: "g-1", confirm: true },
+      ]) {
+        const forged = yield* assistant.call(PAVRA_REMINDER_TOOL_NAME, forgedArgs);
+        expect(forged.error?.message).toContain("Unknown argument");
+      }
 
       for (const caller of [dev, outside, peer, subagent]) {
         const res = yield* caller.call(PAVRA_TASK_TOOL_NAME, { action: "machines" });
         expect(res.error?.message).toContain("not found");
       }
+      for (const caller of [supervisor, dev, outside, peer, subagent]) {
+        const goalRes = yield* caller.call(PAVRA_GOAL_TOOL_NAME, { action: "list" });
+        expect(goalRes.error?.message).toContain("not found");
+        const remRes = yield* caller.call(PAVRA_REMINDER_TOOL_NAME, { action: "list" });
+        expect(remRes.error?.message).toContain("not found");
+      }
+      const supervisorProxyGoal = yield* supervisorProxy.call("tool_call", {
+        name: PAVRA_GOAL_TOOL_NAME,
+        arguments: { action: "list" },
+      });
+      expect(supervisorProxyGoal.error?.message).toContain("not found");
+
+      for (const staleCaller of [archivedAssistant, endedAssistant]) {
+        const staleGoal = yield* staleCaller.call(PAVRA_GOAL_TOOL_NAME, { action: "list" });
+        expect(staleGoal.result?.isError).toBe(true);
+        expect(
+          yield* decodeOutcome(
+            (staleGoal.result?.content ?? []).map((part) => part.text ?? "").join(""),
+          ),
+        ).toMatchObject({ code: "parent_not_active" });
+        const staleRem = yield* staleCaller.call(PAVRA_REMINDER_TOOL_NAME, { action: "list" });
+        expect(staleRem.result?.isError).toBe(true);
+        expect(
+          yield* decodeOutcome(
+            (staleRem.result?.content ?? []).map((part) => part.text ?? "").join(""),
+          ),
+        ).toMatchObject({ code: "parent_not_active" });
+      }
+
       expect(dispatchCalls).toHaveLength(2);
+      expect(planCalls).toHaveLength(4);
       const sideNotify = yield* side.call(PAVRA_TASK_TOOL_NAME, {
         action: "notify",
         machineId: "mac-studio",
@@ -630,6 +944,10 @@ it.effect(
               return Effect.succeed({ message: `handled:${callerThreadId}` });
             },
           }),
+        ),
+        Layer.succeed(
+          PavraPlanning.PavraPlanning,
+          PavraPlanning.PavraPlanning.of({ run: () => Effect.die("unused") }),
         ),
         threadsLayerFor(baseShells),
       );
@@ -740,6 +1058,130 @@ it.effect(
     }),
 );
 
+it.effect("rejects invalid callers and ambiguous plans before invoking planning tools", () =>
+  Effect.gen(function* () {
+    const envLayer = Layer.mergeAll(
+      McpToolAccess.HandlersLayer.layer(PavraHandlers.layer),
+      Layer.succeed(
+        PavraDispatch.PavraDispatch,
+        PavraDispatch.PavraDispatch.of({ run: () => Effect.die("unused") }),
+      ),
+      Layer.succeed(
+        PavraPlanning.PavraPlanning,
+        PavraPlanning.PavraPlanning.of({
+          run: () => Effect.die("rejected calls must not reach the workspace"),
+        }),
+      ),
+      threadsLayerFor(baseShells),
+    );
+
+    const invokeDirect = (
+      toolName: typeof PAVRA_GOAL_TOOL_NAME | typeof PAVRA_REMINDER_TOOL_NAME,
+      scope: McpInvocationContext.McpInvocationScope,
+      input: object,
+    ) =>
+      PavraToolkit.pipe(
+        Effect.flatMap((built) =>
+          built
+            .handle(toolName, input as never)
+            .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+        ),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provide(envLayer),
+      );
+
+    const rejectedCallers: ReadonlyArray<
+      readonly [string, McpInvocationContext.McpInvocationScope, string]
+    > = [
+      ["outside client", clientScope(), "thread_credential_required"],
+      ["peer client", clientScope({ linked: true }), "thread_credential_required"],
+      ["read-only client", clientScope({ access: "read-only" }), "thread_credential_required"],
+      [
+        "threadless scope",
+        {
+          environmentId: localEnv,
+          requestNamespace: "none",
+          thread: undefined,
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        },
+        "thread_credential_required",
+      ],
+      [
+        "mixed thread and client scope",
+        threadScope(assistantThreadId, {
+          client: { sessionId: "s", label: "peer", access: "full-access", linked: true },
+        }),
+        "capability_denied",
+      ],
+      [
+        "main subagent caller",
+        threadScope(assistantThreadId, { subagent: true }),
+        "capability_denied",
+      ],
+      [
+        "side chat subagent caller",
+        threadScope(sideThreadId, { subagent: true }),
+        "capability_denied",
+      ],
+      [
+        "space editor subagent caller",
+        threadScope(spaceEditorThreadId, { subagent: true }),
+        "capability_denied",
+      ],
+      ["supervisor thread", threadScope(supervisorThreadId), "capability_denied"],
+      ["ordinary dev thread", threadScope(devThreadId), "capability_denied"],
+      ["peer-originated thread", threadScope(linkedAssistantThreadId), "capability_denied"],
+      ["ended assistant thread", threadScope(endedAssistantThreadId), "parent_not_active"],
+      ["archived assistant thread", threadScope(archivedAssistantThreadId), "parent_not_active"],
+      ["archived side chat", threadScope(archivedSideThreadId), "parent_not_active"],
+      ["deleted assistant thread", threadScope(deletedAssistantThreadId), "thread_not_found"],
+      ["missing assistant thread", threadScope(missingAssistantThreadId), "thread_not_found"],
+      [
+        "mismatched provider instance",
+        threadScope(assistantThreadId, { providerInstanceId: ProviderInstanceId.make("claude") }),
+        "parent_not_active",
+      ],
+      [
+        "credential without orchestration capability",
+        threadScope(assistantThreadId, { capabilities: new Set(["preview"]) }),
+        "capability_denied",
+      ],
+    ];
+
+    for (const [label, scope, expectedCode] of rejectedCallers) {
+      const goalList = yield* invokeDirect(PAVRA_GOAL_TOOL_NAME, scope, { action: "list" });
+      expect(goalList.result, `goal:${label}`).toMatchObject({ code: expectedCode });
+      const remList = yield* invokeDirect(PAVRA_REMINDER_TOOL_NAME, scope, { action: "list" });
+      expect(remList.result, `reminder:${label}`).toMatchObject({ code: expectedCode });
+    }
+
+    const personal = threadScope(assistantThreadId);
+    const write = { requestId: "one", goalId: "goal-1" };
+    for (const input of [
+      { action: "list", requestId: "one" },
+      { action: "create", title: "Ship" },
+      { action: "create", requestId: "one", title: "Ship", startAt: "2027-01-15T12:00:00Z" },
+      { action: "update", ...write, title: "Ship", spaceId: "other" },
+      { action: "complete", ...write, taskId: "other" },
+      { action: "linkTask", ...write },
+    ]) {
+      const { result } = yield* invokeDirect(PAVRA_GOAL_TOOL_NAME, personal, input);
+      expect(result).toMatchObject({ code: "invalid_request" });
+    }
+    for (const input of [
+      { action: "set", ...write, timeZone: "UTC", repeat: "daily" },
+      { action: "set", ...write, startAt: "2027-01-15T12:00:00", timeZone: "UTC", repeat: "once" },
+      { action: "acknowledge", goalId: "goal-1" },
+      { action: "cancel", ...write, query: "another" },
+    ]) {
+      const { result } = yield* invokeDirect(PAVRA_REMINDER_TOOL_NAME, personal, input);
+      expect(result).toMatchObject({ code: "invalid_request" });
+    }
+  }),
+);
+
 it.effect(
   "blocks Pavra roles from bypassing hierarchy while leaving normal dev threads unchanged",
   () => {
@@ -768,7 +1210,15 @@ it.effect(
       ]) {
         for (const toolName of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
           const outcome = yield* callTool(toolName, roleScope, {});
-          expect(JSON.stringify(outcome)).toContain(PAVRA_TASK_TOOL_NAME);
+          const serialized = JSON.stringify(outcome);
+          expect(serialized).toContain(PAVRA_TASK_TOOL_NAME);
+          if (roleScope.thread?.threadId === supervisorThreadId) {
+            expect(serialized).not.toContain(PAVRA_GOAL_TOOL_NAME);
+            expect(serialized).not.toContain(PAVRA_REMINDER_TOOL_NAME);
+          } else {
+            expect(serialized).toContain(PAVRA_GOAL_TOOL_NAME);
+            expect(serialized).toContain(PAVRA_REMINDER_TOOL_NAME);
+          }
           expect(outcome, `${roleScope.thread?.threadId}:${toolName}`).toMatchObject({
             code: "capability_denied",
           });
@@ -858,7 +1308,163 @@ it("matches real registered T3 orchestration tool names in PAVRA_BLOCKED_ORCHEST
     expect(realToolNames.has(blocked), blocked).toBe(true);
   }
   expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(PAVRA_TASK_TOOL_NAME)).toBe(false);
+  expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(PAVRA_GOAL_TOOL_NAME)).toBe(false);
+  expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(PAVRA_REMINDER_TOOL_NAME)).toBe(false);
 });
+
+it.effect(
+  "injects goal and reminder guidance only into active personal chats without adding text to supervisor or ordinary threads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-turn-guidance-" });
+        const personalHome = assistantHome(stateDir, "personal");
+        const supervisorHome = assistantHome(stateDir, "supervisor");
+        const personalBinding = {
+          ...(yield* Effect.promise(personalHome.initialize)),
+          launched: true,
+        };
+        yield* Effect.promise(() => personalHome.storeBinding(personalBinding));
+        const supervisorBinding = yield* Effect.promise(supervisorHome.initialize);
+        const activeSideId = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-1111-4111-8111-111111111111`,
+        );
+        const archivedSideId = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-2222-4222-8222-222222222222`,
+        );
+        const activeSideDir = yield* Effect.promise(() =>
+          sideChatHome(stateDir, personalBinding, activeSideId, true),
+        );
+        const archivedSideDir = yield* Effect.promise(() =>
+          sideChatHome(stateDir, personalBinding, archivedSideId, true),
+        );
+        const store = assistantWorkspaceStore(stateDir);
+        const initialWorkspace = yield* Effect.promise(() => store.read(personalBinding));
+        yield* Effect.promise(() =>
+          store.write(personalBinding, {
+            ...initialWorkspace,
+            chats: [
+              {
+                threadId: activeSideId,
+                title: "Trip",
+                spaceId: null,
+                archived: false,
+                updatedAt: "2026-12-15T00:00:00.000Z",
+              },
+              {
+                threadId: archivedSideId,
+                title: "Old",
+                spaceId: null,
+                archived: true,
+                updatedAt: "2026-12-15T00:00:00.000Z",
+              },
+            ],
+          }),
+        );
+
+        const mainTurn = {
+          stateDir,
+          cwd: personalHome.directory(personalBinding),
+          thread: {
+            id: personalBinding.threadId,
+            projectId: personalBinding.projectId,
+            worktreePath: null,
+          },
+        };
+        const activeSideTurn = {
+          stateDir,
+          cwd: activeSideDir,
+          thread: {
+            id: activeSideId,
+            projectId: sideChatProjectId(personalBinding, activeSideId),
+            worktreePath: null,
+          },
+        };
+        const archivedSideTurn = {
+          stateDir,
+          cwd: archivedSideDir,
+          thread: {
+            id: archivedSideId,
+            projectId: sideChatProjectId(personalBinding, archivedSideId),
+            worktreePath: null,
+          },
+        };
+
+        // Standalone personal chats get planning guidance without mentioning pavra_task.
+        for (const standalone of [
+          yield* assistantTurnContext(mainTurn),
+          yield* assistantTurnContext(activeSideTurn),
+        ]) {
+          expect(standalone).toContain(PAVRA_GOAL_TOOL_NAME);
+          expect(standalone).toContain(PAVRA_REMINDER_TOOL_NAME);
+          expect(standalone).toContain("pending proposal");
+          expect(standalone).toContain(
+            "Shared goals are visible across all personal assistant chats",
+          );
+          expect(standalone).toContain("reminders stay in this chat");
+          expect(standalone).not.toContain(PAVRA_TASK_TOOL_NAME);
+        }
+        expect(yield* assistantTurnContext(archivedSideTurn)).toContain(
+          "do not propose goal or reminder changes",
+        );
+
+        // Ordinary threads never receive any injected context.
+        expect(
+          yield* assistantTurnContext({
+            stateDir,
+            cwd: stateDir,
+            thread: { id: devThreadId, projectId: ProjectId.make("project-1"), worktreePath: null },
+          }),
+        ).toBe("");
+
+        // Coordinator mode adds pavra_task distinction to personal chats while leaving supervisor untouched.
+        const secretsDir = path.join(stateDir, "secrets");
+        yield* fs.makeDirectory(secretsDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(secretsDir, "pavra-network.json"),
+          JSON.stringify({
+            version: 1,
+            name: "Spark",
+            role: "coordinator",
+            members: [],
+            projects: [],
+            secretKey: "11".repeat(32),
+            registrationKey: "22".repeat(32),
+            relayUrl: "ws://127.0.0.1:24931",
+          }),
+        );
+        for (const boundPersonal of [
+          yield* assistantTurnContext(mainTurn),
+          yield* assistantTurnContext(activeSideTurn),
+        ]) {
+          expect(boundPersonal).toContain(PAVRA_GOAL_TOOL_NAME);
+          expect(boundPersonal).toContain(PAVRA_REMINDER_TOOL_NAME);
+          expect(boundPersonal).toContain(PAVRA_TASK_TOOL_NAME);
+          expect(boundPersonal).toContain("never trigger or cancel machine work");
+        }
+        const archivedBound = yield* assistantTurnContext(archivedSideTurn);
+        expect(archivedBound).toContain(
+          "do not start new machine tasks or propose goal or reminder changes",
+        );
+        expect(archivedBound).not.toContain(PAVRA_GOAL_TOOL_NAME);
+
+        const supervisorContext = yield* assistantTurnContext({
+          stateDir,
+          cwd: supervisorHome.directory(supervisorBinding),
+          thread: {
+            id: supervisorBinding.threadId,
+            projectId: supervisorBinding.projectId,
+            worktreePath: null,
+          },
+        });
+        expect(supervisorContext).toContain(PAVRA_TASK_TOOL_NAME);
+        expect(supervisorContext).not.toContain(PAVRA_GOAL_TOOL_NAME);
+        expect(supervisorContext).not.toContain(PAVRA_REMINDER_TOOL_NAME);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect("omits linked-environment hints from threadNotFound for Pavra agent threads", () =>
   Effect.gen(function* () {

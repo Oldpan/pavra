@@ -3,6 +3,7 @@ import {
   type AuthMcpClientAccess,
   type EnvironmentId,
   isPavraAgentThread,
+  isPavraPersonalThread,
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
@@ -241,6 +242,22 @@ export const pavraAgentThreadsOnly = (): boolean => {
     scope?.thread !== undefined &&
     scope.thread.subagent !== true &&
     isPavraAgentThread(scope.thread.threadId)
+  );
+};
+
+/**
+ * `McpSchema.EnabledWhen` for Pavra personal assistant tools (main chat, side chats, and space
+ * editor chats): hidden from supervisors, outside clients, peer links, subagents, and ordinary
+ * threads. Handlers still enforce caller checks.
+ */
+export const pavraPersonalThreadsOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return (
+    scope?.client === undefined &&
+    scope?.thread !== undefined &&
+    scope.thread.subagent !== true &&
+    isPavraPersonalThread(scope.thread.threadId)
   );
 };
 

@@ -2,7 +2,11 @@ import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSessi
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
-import { PAVRA_TASK_TOOL_NAME } from "./pavraPolicy.ts";
+import {
+  PAVRA_GOAL_TOOL_NAME,
+  PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_TASK_TOOL_NAME,
+} from "./pavraPolicy.ts";
 
 export const TOOL_SEARCH = "tool_search";
 export const TOOL_CALL = "tool_call";
@@ -13,6 +17,8 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "task_status",
   PAVRA_TASK_TOOL_NAME,
+  PAVRA_GOAL_TOOL_NAME,
+  PAVRA_REMINDER_TOOL_NAME,
   TOOL_SEARCH,
 ]);
 
@@ -98,11 +104,11 @@ export const make = (
         .toLowerCase()
         .split(/[^a-z0-9_]+/u)
         .filter(Boolean);
-      if (
-        options?.mode === "deferred-proxy" &&
-        terms.some((term) => term === "remind" || term === "reminder" || term === "reminders")
-      ) {
-        terms.push("schedule_task");
+      if (terms.some((term) => term === "remind" || term === "reminder" || term === "reminders")) {
+        terms.push(PAVRA_REMINDER_TOOL_NAME);
+        if (options?.mode === "deferred-proxy") {
+          terms.push("schedule_task");
+        }
       }
       const found = tools()
         .filter(

@@ -4,6 +4,7 @@ import type { PavraJournal, PavraSource, PavraTaskSummary, ThreadId } from "@t3t
 import {
   clipped,
   sourceKey,
+  workspaceHasChat,
   workspaceMatchesThread,
   type AssistantGoal,
   type AssistantMessage,
@@ -121,7 +122,7 @@ export function searchLibrary(
     const source = entry.source;
     const accessible =
       source.kind === "message"
-        ? workspaceMatchesThread(workspace, source.threadId)
+        ? workspaceHasChat(workspace, source.threadId)
         : tasks.some((task) => task.id === source.taskId);
     add(
       "saved",

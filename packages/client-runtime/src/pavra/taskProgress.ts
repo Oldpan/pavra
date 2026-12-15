@@ -1,6 +1,7 @@
 import {
   isPavraPersonalThread,
   isPavraSideChat,
+  type PavraTaskDetails,
   type PavraTaskStatus,
   type PavraTaskSummary,
   type ServerConfig,
@@ -64,4 +65,40 @@ export function canConfirmPavraTaskCancellation(
     progress._tag === "Success" &&
     progress.value.some((task) => task.id === taskId && canCancelPavraTask(task.status))
   );
+}
+
+// The subscription owns the current status and history. Links to older tasks outside
+// its recent window have just an id and get their metadata from the details response.
+export function resolveTaskSnapshot(
+  source: PavraTaskSummary | string,
+  details: PavraTaskDetails | null,
+) {
+  const task = typeof source === "string" ? null : source;
+  const taskId = typeof source === "string" ? source : source.id;
+  const hasMachineName = task !== null || details?.machineName !== undefined;
+  const machineName = task ? task.machineName : (details?.machineName ?? null);
+  const status = task?.status ?? details?.status ?? null;
+  const updatedAt = task ? task.updatedAt : (details?.updatedAt ?? null);
+  const rawHistory = task?.history ?? details?.history ?? [];
+  const seen = new Map<string, number>();
+  const history = rawHistory.map((entry) => {
+    const base = `${entry.at}:${entry.status}`;
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return {
+      key: count === 0 ? base : `${base}#${count}`,
+      status: entry.status,
+      at: entry.at,
+    };
+  });
+  return {
+    taskId,
+    machineName,
+    hasMachineName,
+    status,
+    updatedAt,
+    unreachable: task?.unreachable === true,
+    history,
+    waitingForMachine: status === "waiting",
+  };
 }

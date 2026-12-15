@@ -12,6 +12,7 @@ import {
   saveWorkspaceChange,
   discussionPrompt,
   workspaceActions,
+  workspaceHasChat,
   workspaceMatchesThread,
   type AssistantSession,
   type AssistantTab,
@@ -47,11 +48,15 @@ import {
   AssistantActionsContext,
   AssistantDraftContext,
   AssistantNameContext,
+  AssistantSessionContext,
   useAssistantDraft,
 } from "./AssistantActions";
+import { AssistantActivitySheet, PlanProposalNotice } from "./AssistantActivity";
+import { resolveProposalViewSelection, type ActivitySheetState } from "./AssistantActivity.logic";
 import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
 import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages } from "./AssistantPages";
+import { PavraTaskSheet } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 interface Props {
@@ -71,7 +76,12 @@ export function AssistantWorkspace(props: Props) {
         <ScreenContent surface="canvas">{props.children}</ScreenContent>
       </>
     );
-  return <PersonalWorkspace {...props} />;
+  return (
+    <PersonalWorkspace
+      key={`${props.screen.environmentId}:${props.screen.selectedThread.id}`}
+      {...props}
+    />
+  );
 }
 
 const icons = {
@@ -106,10 +116,15 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const [tab, setTab] = useState<AssistantTab>("chat");
   const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
   const [editor, edit] = useState<WorkspaceEditor | null>(null);
-  const [taskId, selectTask] = useState<string | null>(null);
+  const [selectedTask, setSelectedTask] = useState<{
+    readonly id: string;
+    readonly title?: string;
+  } | null>(null);
+  const [activitySheet, setActivitySheet] = useState<ActivitySheetState | null>(null);
   const { ref: draft, insert } = useAssistantDraft();
   const workspace =
     state._tag === "Success" && workspaceMatchesThread(state.value, threadId) ? state.value : null;
+  const hasActivity = workspace !== null && workspace.activity?.threadId === threadId;
   const tasksSupported =
     canReadTasks &&
     workspace !== null &&
@@ -117,15 +132,37 @@ function PersonalWorkspace({ header, children, screen }: Props) {
       threadId,
       serverConfig: screen.serverConfig,
     });
+  const [prevTasksSupported, setPrevTasksSupported] = useState(tasksSupported);
+  if (prevTasksSupported !== tasksSupported) {
+    setPrevTasksSupported(tasksSupported);
+    if (!tasksSupported) setSelectedTask(null);
+  }
+  const [prevHasActivity, setPrevHasActivity] = useState(hasActivity);
+  if (prevHasActivity !== hasActivity) {
+    setPrevHasActivity(hasActivity);
+    if (!hasActivity) setActivitySheet(null);
+  }
+  const pendingProposals = hasActivity ? (workspace.activity?.proposals ?? []) : [];
+  const resolvedActivitySheet =
+    hasActivity && activitySheet
+      ? resolveProposalViewSelection(pendingProposals, activitySheet)
+      : null;
+  if (hasActivity && activitySheet !== null && activitySheet !== resolvedActivitySheet) {
+    setActivitySheet(resolvedActivitySheet);
+  }
   const show = (next: AssistantTab) => {
     if (next !== "chat") Keyboard.dismiss();
     setTab(next);
-    selectTask(null);
+    setSelectedTask(null);
+    setActivitySheet(null);
   };
-  useHardwareBack(tab !== "chat" && !drawer && !editor && !taskId, () => {
-    show("chat");
-    return true;
-  });
+  useHardwareBack(
+    tab !== "chat" && !drawer && !editor && !selectedTask && !resolvedActivitySheet,
+    () => {
+      show("chat");
+      return true;
+    },
+  );
   const save = async (change: PavraWorkspaceChange) => {
     if (!workspace) return false;
     const ok = await saveWorkspaceChange(
@@ -150,6 +187,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   };
   const openChat = (id: ThreadId) => {
     setDrawer(null);
+    edit(null);
+    setSelectedTask(null);
+    setActivitySheet(null);
     show("chat");
     if (id === threadId) return;
     const target = { environmentId, threadId: id };
@@ -158,12 +198,13 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     if (step === "pop") navigation.dispatch(StackActions.pop());
     else if (step === "push") navigation.dispatch(StackActions.push("Thread", target));
   };
-  const actions = workspace
+  const baseActions = workspace
     ? workspaceActions(
         threadId,
         workspace,
         () => {
           Keyboard.dismiss();
+          setActivitySheet(null);
           setDrawer({ spaceId: null });
         },
         () => show("library"),
@@ -171,26 +212,49 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         edit,
       )
     : null;
+  const actions =
+    baseActions && hasActivity
+      ? {
+          ...baseActions,
+          openActivity: () => {
+            Keyboard.dismiss();
+            setDrawer(null);
+            edit(null);
+            setSelectedTask(null);
+            setActivitySheet({ mode: "status", tab: "activity", proposalId: null });
+          },
+        }
+      : baseActions;
   const session: AssistantSession | null = workspace
     ? {
         threadRef,
         workspace,
         journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
+        tasksSupported,
         save,
         openChat,
         edit,
-        openSpace: (spaceId) => setDrawer({ spaceId }),
+        openSpace: (spaceId) => {
+          setActivitySheet(null);
+          setDrawer({ spaceId });
+        },
         draft(text) {
+          setDrawer(null);
+          edit(null);
+          setSelectedTask(null);
+          setActivitySheet(null);
           show("chat");
           if (!insert(text)) Dialog.alert(copy.discuss, copy.draftBusy);
         },
-        openSource(source) {
+        openSource(source, query) {
           if (source.kind === "task") {
-            if (tasksSupported) selectTask(source.taskId);
-            else Dialog.alert(copy.unavailable);
+            if (tasksSupported) {
+              Keyboard.dismiss();
+              setSelectedTask({ id: source.taskId, ...(query ? { title: query } : {}) });
+            } else Dialog.alert(copy.unavailable);
             return;
           }
-          if (!workspaceMatchesThread(workspace, source.threadId)) {
+          if (!workspaceHasChat(workspace, source.threadId)) {
             Dialog.alert(copy.unavailable);
             return;
           }
@@ -201,6 +265,10 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           openChat(source.threadId);
         },
         discuss(entry) {
+          setDrawer(null);
+          edit(null);
+          setSelectedTask(null);
+          setActivitySheet(null);
           show("chat");
           if (!insert(discussionPrompt(copy, entry, workspace)))
             Dialog.alert(copy.discuss, copy.draftBusy);
@@ -209,109 +277,171 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     : null;
   const reading = session !== null && tab !== "chat";
   const showTabs = session !== null && (!keyboard || reading);
+  const review =
+    session &&
+    focused &&
+    !keyboard &&
+    tab === "chat" &&
+    hasActivity &&
+    pendingProposals.length > 0 ? (
+      <PlanProposalNotice
+        session={session}
+        onOpenProposal={(proposalId) => {
+          setDrawer(null);
+          edit(null);
+          setSelectedTask(null);
+          setActivitySheet({ mode: "proposal", proposalId });
+        }}
+      />
+    ) : null;
+  const sessionBinding = session ? { session, tasksSupported, review } : null;
   return (
     <AssistantActionsContext value={actions}>
-      {header}
-      <View className="flex-1" style={{ backgroundColor: surface }}>
-        {session?.journalSupported && focused && !keyboard && tab === "chat" ? (
-          <JournalNotice
-            session={session}
-            onView={(id) => {
-              if (!tasksSupported) return;
-              show("goals");
-              selectTask(id);
-            }}
-          />
-        ) : null}
-        {!session && state._tag !== "Initial" ? (
-          <View className="flex-row items-center gap-2 px-4 py-1">
-            <Text accessibilityRole="alert" className="flex-1 text-sm text-foreground-secondary">
-              {copy.loadError}
-            </Text>
-            <Button size="compact" label={copy.reload} onPress={retry} />
-          </View>
-        ) : null}
-        <View className="flex-1">
-          <View
-            className="flex-1"
-            pointerEvents={reading ? "none" : "auto"}
-            importantForAccessibility={reading ? "no-hide-descendants" : "auto"}
-          >
-            <AssistantDraftContext value={showTabs ? draft : null}>
-              <AssistantNameContext value={actions?.displayName}>{children}</AssistantNameContext>
-            </AssistantDraftContext>
-          </View>
-          {session && tab !== "chat" ? (
+      <AssistantSessionContext value={sessionBinding}>
+        {header}
+        <View className="flex-1" style={{ backgroundColor: surface }}>
+          {session?.journalSupported && focused && !keyboard && tab === "chat" ? (
+            <JournalNotice
+              session={session}
+              onView={(id) => {
+                if (!tasksSupported) return;
+                Keyboard.dismiss();
+                setSelectedTask({ id });
+              }}
+            />
+          ) : null}
+          {!session && state._tag !== "Initial" ? (
+            <View className="flex-row items-center gap-2 px-4 py-1">
+              <Text accessibilityRole="alert" className="flex-1 text-sm text-foreground-secondary">
+                {copy.loadError}
+              </Text>
+              <Button size="compact" label={copy.reload} onPress={retry} />
+            </View>
+          ) : null}
+          <View className="flex-1">
             <View
-              className="absolute inset-0"
+              className="flex-1"
+              pointerEvents={reading ? "none" : "auto"}
+              importantForAccessibility={reading ? "no-hide-descendants" : "auto"}
+            >
+              <AssistantDraftContext value={showTabs ? draft : null}>
+                <AssistantNameContext value={actions?.displayName}>{children}</AssistantNameContext>
+              </AssistantDraftContext>
+            </View>
+            {session && tab !== "chat" ? (
+              <View
+                className="absolute inset-0"
+                style={{
+                  backgroundColor: surface,
+                  paddingLeft: insets.left,
+                  paddingRight: insets.right,
+                }}
+              >
+                <AssistantPages
+                  key={tab}
+                  tab={tab}
+                  session={session}
+                  tasksSupported={tasksSupported && focused}
+                />
+              </View>
+            ) : null}
+          </View>
+          {showTabs ? (
+            <View
+              accessibilityRole="tablist"
+              className="w-full max-w-[520px] flex-row items-center self-center"
               style={{
-                backgroundColor: surface,
-                paddingLeft: insets.left,
-                paddingRight: insets.right,
+                paddingBottom: Math.max(6, insets.bottom),
+                paddingLeft: Math.max(12, insets.left),
+                paddingRight: Math.max(12, insets.right),
               }}
             >
-              <AssistantPages
-                key={tab}
-                tab={tab}
-                session={session}
-                tasksSupported={tasksSupported && focused}
-                taskId={focused ? taskId : null}
-                onCloseTask={() => selectTask(null)}
-              />
+              {assistantTabs.map((name) => {
+                const Icon = icons[name];
+                const selected = tab === name;
+                const color = selected ? foreground : timestampColor;
+                return (
+                  <Pressable
+                    key={name}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={copy[name]}
+                    className="min-h-[52px] flex-1 items-center justify-center active:opacity-60"
+                    onPress={() => show(name)}
+                  >
+                    <Icon
+                      size={25}
+                      color={color}
+                      strokeWidth={selected ? 2.45 : 1.9}
+                      fill={selected && (name === "chat" || name === "ideas") ? color : "none"}
+                    />
+                  </Pressable>
+                );
+              })}
             </View>
           ) : null}
         </View>
-        {showTabs ? (
-          <View
-            accessibilityRole="tablist"
-            className="w-full max-w-[520px] flex-row items-center self-center"
-            style={{
-              paddingBottom: Math.max(6, insets.bottom),
-              paddingLeft: Math.max(12, insets.left),
-              paddingRight: Math.max(12, insets.right),
+        {session && focused && drawer ? (
+          <AssistantDrawer
+            session={session}
+            initialSpaceId={drawer.spaceId}
+            visible={!editor && !selectedTask && !resolvedActivitySheet}
+            onClose={() => setDrawer(null)}
+            onSettings={() => {
+              setDrawer(null);
+              navigation.navigate("SettingsPersonalAssistant");
             }}
-          >
-            {assistantTabs.map((name) => {
-              const Icon = icons[name];
-              const selected = tab === name;
-              const color = selected ? foreground : timestampColor;
-              return (
-                <Pressable
-                  key={name}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected }}
-                  accessibilityLabel={copy[name]}
-                  className="min-h-[52px] flex-1 items-center justify-center active:opacity-60"
-                  onPress={() => show(name)}
-                >
-                  <Icon
-                    size={25}
-                    color={color}
-                    strokeWidth={selected ? 2.45 : 1.9}
-                    fill={selected && (name === "chat" || name === "ideas") ? color : "none"}
-                  />
-                </Pressable>
-              );
-            })}
-          </View>
+          />
         ) : null}
-      </View>
-      {session && focused && drawer ? (
-        <AssistantDrawer
-          session={session}
-          initialSpaceId={drawer.spaceId}
-          visible={!editor}
-          onClose={() => setDrawer(null)}
-          onSettings={() => {
-            setDrawer(null);
-            navigation.navigate("SettingsPersonalAssistant");
-          }}
-        />
-      ) : null}
-      {session && focused && editor ? (
-        <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
-      ) : null}
+        {session && focused && editor ? (
+          <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
+        ) : session && focused && selectedTask && tasksSupported ? (
+          <WorkspaceTaskSheet
+            key={`${environmentId}:${threadId}:${selectedTask.id}`}
+            threadRef={threadRef}
+            taskId={selectedTask.id}
+            fallbackTitle={selectedTask.title}
+            onClose={() => setSelectedTask(null)}
+          />
+        ) : session && focused && resolvedActivitySheet && actions ? (
+          <AssistantActivitySheet
+            key={`${environmentId}:${threadId}`}
+            session={session}
+            state={resolvedActivitySheet}
+            thread={selectedThread}
+            tasksSupported={tasksSupported}
+            onChangeState={setActivitySheet}
+            onEditIdentity={actions.editIdentity}
+            onClose={() => setActivitySheet(null)}
+          />
+        ) : null}
+      </AssistantSessionContext>
     </AssistantActionsContext>
+  );
+}
+
+function WorkspaceTaskSheet({
+  threadRef,
+  taskId,
+  fallbackTitle,
+  onClose,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly taskId: string;
+  readonly fallbackTitle?: string;
+  readonly onClose: () => void;
+}) {
+  const progress = useAtomValue(projectEnvironment.pavraTasksAtom(threadRef));
+  const task =
+    progress._tag === "Success" ? progress.value.find((item) => item.id === taskId) : undefined;
+  return (
+    <PavraTaskSheet
+      key={`${threadRef.environmentId}:${threadRef.threadId}:${taskId}`}
+      threadRef={threadRef}
+      task={task ?? taskId}
+      fallbackTitle={fallbackTitle}
+      onClose={onClose}
+    />
   );
 }
 

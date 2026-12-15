@@ -456,7 +456,13 @@ it.effect(
       expect(Result.getOrThrow(yield* mac.take)).toEqual(due);
       expect(due.revision).toBe(3);
       expect(due.goals[0]?.followUp?.state).toBe("due");
+      expect(due.activity?.events.map((item) => item.action)).toEqual([
+        "due",
+        "setReminder",
+        "create",
+      ]);
       const foreign = Option.getOrThrow(yield* firstWorkspace(assistant, main));
+      expect(foreign.activity?.events).toEqual([]);
       expect(foreign.goals[0]?.followUp).toBeUndefined();
       expect(foreign.goals[0]?.followUpElsewhere).toBe(true);
       const ack = { action: "goalReminder", id: UUID_2, response: "acknowledge" } as const;
@@ -476,6 +482,7 @@ it.effect(
       expect(Result.getOrThrow(yield* phone.take)).toEqual(recorded);
       expect(recorded.goals[0]?.followUp?.state).toBe("acknowledged");
       expect(recorded.goals[0]?.completed).toBe(false);
+      expect(recorded.activity?.events[0]?.action).toBe("acknowledge");
       yield* TestClock.adjust("30 seconds");
       expect(Option.getOrThrow(yield* firstWorkspace(assistant, side))).toEqual(recorded);
       expect(harness.launchedInputs).toHaveLength(launches);
@@ -483,6 +490,242 @@ it.effect(
       yield* phone.stop;
       yield* mac.stop;
     }).pipe(Effect.provide(Scheduler.layer)),
+);
+
+it.effect(
+  "keeps proposals, task links and reminders private and atomically confirms once after restart",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      yield* Effect.promise(() => writeNetworkFile(stateDir, "coordinator"));
+      const harness = makeHarness({ stateDir });
+      const original = yield* harness.buildAssistant();
+      yield* original.provision;
+      const { threadId: main } = yield* original.request({ action: "open" });
+      yield* original.updateWorkspace({
+        threadId: main,
+        revision: 0,
+        change: { action: "newChat", id: UUID_1, title: "Android", spaceId: null },
+      });
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      const machineId = original.network!.id;
+      const tasks = [TASK_ID, "b".repeat(64)].map((id) => ({
+        id,
+        text: "Private build " + id[0] + "\nDo not share the rest.",
+        result: "private report",
+        status: "completed" as const,
+        machineId,
+        assistant: side,
+        attempted: true,
+        returned: true,
+      }));
+      yield* Effect.promise(() =>
+        taskLedger(NodePath.join(stateDir, "secrets"), machineId).write({
+          version: 1,
+          machineId,
+          outbox: tasks,
+          inbox: [],
+        }),
+      );
+      const input = {
+        action: "create",
+        requestId: "review-1",
+        title: "Check the build",
+        detail: "Confirmed goal details",
+        startAt: "2027-01-10T09:00:00+08:00",
+        timeZone: "Asia/Shanghai",
+        repeat: "weekly",
+        taskId: TASK_ID,
+      } as const;
+      const start = harness.launchedInputs.length;
+      expect(yield* Effect.isFailure(original.plan(main, input))).toBe(true);
+      expect(
+        yield* Effect.isFailure(original.plan(newBinding().threadId, { action: "listGoals" })),
+      ).toBe(true);
+      const first = yield* original.plan(side, input);
+      expect(yield* original.plan(side, input)).toEqual(first);
+      expect(
+        yield* Effect.isFailure(original.plan(side, { ...input, title: "different intent" })),
+      ).toBe(true);
+      const before = Option.getOrThrow(yield* firstWorkspace(original, side));
+      expect(before.revision).toBe(2);
+      expect(before.goals).toEqual([]);
+      expect(before.activity?.links).toEqual([]);
+      expect(before.activity?.proposals).toHaveLength(1);
+      const proposal = before.activity!.proposals[0]!;
+      expect(proposal.taskTitle).toBe("Private build a");
+      expect(proposal.schedule?.startAt).toBe("2027-01-10T01:00:00.000Z");
+      expect(Option.getOrThrow(yield* firstWorkspace(original, main)).activity?.proposals).toEqual(
+        [],
+      );
+      const assistant = yield* harness.buildAssistant();
+      const accept = { action: "decidePlan", proposalId: proposal.id, decision: "accept" } as const;
+      expect(
+        yield* Effect.isFailure(
+          assistant.updateWorkspace({ threadId: main, revision: 2, change: accept }),
+        ),
+      ).toBe(true);
+      const approve = assistant
+        .updateWorkspace({ threadId: side, revision: 2, change: accept })
+        .pipe(Effect.result);
+      const results = yield* Effect.all([approve, approve], { concurrency: "unbounded" });
+      expect(results.filter(Result.isSuccess)).toHaveLength(1);
+      expect((yield* assistant.plan(side, input)).message).toContain("confirmed");
+      const confirmed = Option.getOrThrow(yield* firstWorkspace(assistant, side));
+      expect(confirmed.revision).toBe(3);
+      expect(confirmed.goals).toHaveLength(1);
+      expect(confirmed.goals[0]).toMatchObject({
+        title: input.title,
+        source: null,
+        followUp: { threadId: side, repeat: "weekly" },
+      });
+      expect(confirmed.activity?.proposals).toEqual([]);
+      expect(confirmed.activity?.events.map((entry) => entry.action)).toEqual([
+        "linkTask",
+        "setReminder",
+        "create",
+      ]);
+      const change = {
+        action: "goalTask",
+        taskId: tasks[1]!.id,
+        goalId: proposal.goalId,
+        linked: true,
+      } as const;
+      expect(
+        yield* Effect.isFailure(assistant.updateWorkspace({ threadId: main, revision: 3, change })),
+      ).toBe(true);
+      yield* assistant.updateWorkspace({ threadId: side, revision: 3, change });
+      yield* assistant.updateWorkspace({ threadId: side, revision: 4, change });
+      const linked = Option.getOrThrow(yield* firstWorkspace(assistant, side));
+      expect(linked.revision).toBe(4);
+      expect(linked.activity?.links).toHaveLength(2);
+      const shared = Option.getOrThrow(yield* firstWorkspace(assistant, main));
+      expect(shared.activity).toEqual({ threadId: main, links: [], events: [], proposals: [] });
+      expect(shared.goals[0]?.followUpElsewhere).toBe(true);
+      const listed = (yield* assistant.plan(main, { action: "listGoals" })).message;
+      expect(listed).toContain(input.title);
+      for (const hidden of [
+        input.detail,
+        "Private build",
+        "weekly",
+        "private report",
+        TASK_ID,
+        String(side),
+      ]) {
+        expect(listed).not.toContain(hidden);
+      }
+      expect((yield* assistant.plan(main, { action: "listReminders" })).message).not.toContain(
+        input.title,
+      );
+      expect((yield* assistant.plan(side, { action: "listReminders" })).message).toContain(
+        "weekly",
+      );
+      expect(
+        yield* Effect.isFailure(
+          assistant.plan(main, {
+            action: "complete",
+            goalId: proposal.goalId,
+            requestId: "complete",
+          }),
+        ),
+      ).toBe(true);
+      yield* assistant.updateWorkspace({
+        threadId: side,
+        revision: 4,
+        change: { ...change, linked: false },
+      });
+      expect(
+        Option.getOrThrow(yield* firstWorkspace(assistant, side)).activity?.links,
+      ).toHaveLength(1);
+      yield* assistant.updateWorkspace({
+        threadId: side,
+        revision: 5,
+        change: { action: "removeGoal", id: proposal.goalId },
+      });
+      const removed = Option.getOrThrow(yield* firstWorkspace(assistant, side));
+      expect(removed.activity?.events).toEqual([]);
+      expect(removed.activity?.links).toEqual([]);
+      expect(harness.launchedInputs).toHaveLength(start);
+      expect(harness.dispatchedCommands).toEqual([]);
+    }),
+);
+
+it.effect("revalidates suggested changes against the target, clock and chat upon review", () =>
+  Effect.gen(function* () {
+    const stateDir = yield* Effect.promise(makeTempStateDir);
+    const harness = makeHarness({ stateDir });
+    const assistant = yield* harness.buildAssistant();
+    const { threadId } = yield* assistant.request({ action: "open" });
+    const read = () => firstWorkspace(assistant, threadId).pipe(Effect.map(Option.getOrThrow));
+    const update = (revision: number, change: PavraWorkspaceUpdate["change"]) =>
+      assistant.updateWorkspace({ threadId, revision, change });
+    const parent = {
+      action: "goal",
+      id: UUID_1,
+      title: "Plan",
+      detail: "",
+      completed: false,
+      spaceId: null,
+      source: null,
+    } as const;
+    yield* update(0, parent);
+    const edit = {
+      action: "update",
+      goalId: UUID_1,
+      title: "Assistant suggestion",
+      requestId: "edit-1",
+    } as const;
+    yield* assistant.plan(threadId, edit);
+    const proposalId = (yield* read()).activity!.proposals[0]!.id;
+    yield* update(2, { ...parent, title: "A newer edit" });
+    expect((yield* read()).activity?.proposals[0]?.stale).toBe(true);
+    const accept = { action: "decidePlan", decision: "accept", proposalId } as const;
+    expect(yield* Effect.isFailure(update(3, accept))).toBe(true);
+    expect((yield* read()).goals[0]?.title).toBe("A newer edit");
+    yield* update(3, { ...accept, decision: "dismiss" });
+    expect((yield* assistant.plan(threadId, edit)).message).toContain("dismissed");
+    const child = {
+      action: "create",
+      title: "A step",
+      parentId: UUID_1,
+      requestId: "step-1",
+    } as const;
+    yield* assistant.plan(threadId, child);
+    yield* update(5, { action: "rename", displayName: "Moss" });
+    const draft = (yield* read()).activity!.proposals[0]!;
+    expect(draft.stale).toBeUndefined();
+    yield* update(6, { ...accept, proposalId: draft.id });
+    expect((yield* read()).goals[1]?.parentId).toBe(parent.id);
+    expect(
+      yield* Effect.isFailure(
+        assistant.plan(threadId, { action: "complete", goalId: UUID_1, requestId: "block" }),
+      ),
+    ).toBe(true);
+    const reminder = {
+      action: "setReminder",
+      goalId: draft.goalId,
+      requestId: "set",
+      timeZone: "Asia/Shanghai",
+      repeat: "once",
+    } as const;
+    for (const startAt of [
+      "2027-02-30T00:00:00Z",
+      "2027-01-10T09:00:00+01:00",
+      "2027-01-10T09:00:00",
+    ]) {
+      expect(yield* Effect.isFailure(assistant.plan(threadId, { ...reminder, startAt }))).toBe(
+        true,
+      );
+    }
+    const startAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
+    yield* assistant.plan(threadId, { ...reminder, startAt });
+    const expired = (yield* read()).activity!.proposals[0]!;
+    yield* TestClock.adjust("2 minutes");
+    expect(yield* Effect.isFailure(update(8, { ...accept, proposalId: expired.id }))).toBe(true);
+    expect((yield* read()).goals[1]?.followUp).toBeUndefined();
+    yield* update(8, { ...accept, proposalId: expired.id, decision: "dismiss" });
+    expect((yield* read()).activity?.proposals).toEqual([]);
+  }),
 );
 
 it.effect(
@@ -523,15 +766,40 @@ it.effect(
         expect(harness.launchedInputs).toHaveLength(1);
         yield* stream.stop;
       }).pipe(Effect.provide(Scheduler.layer));
+      yield* original.plan(main, {
+        action: "create",
+        title: "Private proposal",
+        requestId: "draft",
+      });
       harness.threadMap.get(main)!.deletedAt = yield* DateTime.now;
       const { threadId: next } = yield* original.request({ action: "open" });
       const replaced = Option.getOrThrow(yield* firstWorkspace(original, next));
       expect(replaced.goals[0]?.title).toBe(plan.title);
       expect(replaced.goals[0]?.followUp).toBeUndefined();
       expect(replaced.goals[0]?.followUpElsewhere).toBeUndefined();
+      expect(replaced.activity).toMatchObject({ proposals: [], events: [], links: [] });
+      // The retired owner's reminder must not block a fresh suggestion in the new chat.
+      yield* original.plan(next, {
+        action: "setReminder",
+        goalId: plan.id,
+        requestId: "draft",
+        ...plan.schedule,
+        startAt: "2026-12-09T09:00:00+08:00",
+      });
+      const review = Option.getOrThrow(yield* firstWorkspace(original, next));
+      expect(review.activity?.proposals).toHaveLength(1);
       yield* original.updateWorkspace({
         threadId: next,
-        revision: replaced.revision,
+        revision: review.revision,
+        change: {
+          action: "decidePlan",
+          decision: "accept",
+          proposalId: review.activity!.proposals[0]!.id,
+        },
+      });
+      yield* original.updateWorkspace({
+        threadId: next,
+        revision: review.revision + 1,
         change: {
           ...plan,
           schedule: { ...plan.schedule, startAt: "2026-12-09T10:00:00.000Z" },
@@ -680,6 +948,7 @@ it.effect(
         revision: 0,
         mainThreadId: opened.threadId,
         goalTracking: true,
+        activity: { threadId: opened.threadId, proposals: [], events: [], links: [] },
         displayName: "Pavra",
         preferences: "",
         reactions: [],
@@ -1518,7 +1787,11 @@ it.effect(
       // Phone subscribes from the side chat and updates workspace; both devices receive revision 2.
       const phoneStream = yield* collectWorkspaceStream(assistant, sideChatId);
       const phoneInitial = Result.getOrThrow(yield* phoneStream.take);
-      expect(phoneInitial).toEqual(macInitial);
+      expect(macInitial.activity?.threadId).toBe(opened.threadId);
+      expect(phoneInitial).toEqual({
+        ...macInitial,
+        activity: { ...macInitial.activity, threadId: sideChatId },
+      });
 
       yield* assistant.updateWorkspace({
         threadId: sideChatId,
@@ -1529,7 +1802,7 @@ it.effect(
       const phoneUpdate = Result.getOrThrow(yield* phoneStream.take);
       expect(macUpdate.revision).toBe(2);
       expect(macUpdate.displayName).toBe("Shared Pavra");
-      expect(phoneUpdate).toEqual(macUpdate);
+      expect(phoneUpdate).toEqual({ ...macUpdate, activity: phoneInitial.activity });
 
       // Delete the side chat natively; on the next push, Phone's stream fails identity re-verification
       // while Mac receives revision 3 without the deleted chat.

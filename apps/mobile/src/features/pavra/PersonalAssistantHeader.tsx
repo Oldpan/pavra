@@ -1,14 +1,13 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import { Image } from "expo-image";
 import { useGT, useMessages } from "gt-react-native";
+import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { use, type ReactNode } from "react";
 import { Pressable, View, useWindowDimensions } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { PAVRA_ASSISTANT_SOURCE } from "../../components/brandAssets";
 import type { AppBarMenu } from "../../components/ui/AppBar.types";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -25,6 +24,7 @@ import { InspectorCloseContext } from "../layout/inspector-bar-store";
 import { useSidebarToggle } from "../layout/useSidebarToggle";
 
 import { useAssistantActions } from "./AssistantActions";
+import { AssistantAvatar } from "./AssistantAvatar";
 import type { MobilePavraThreadMemoryTarget } from "./assistantTargets.logic";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
@@ -54,7 +54,9 @@ export function PersonalAssistantHeader(props: {
   const actions = useAssistantActions();
   const closeInspector = use(InspectorCloseContext);
   const gt = useGT();
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const activityCopy = pavraActivityCopy(m);
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardState((state) => state.isVisible);
   const { height } = useWindowDimensions();
@@ -73,7 +75,7 @@ export function PersonalAssistantHeader(props: {
   const slotSize = Math.max(44, circleSize + 4);
   const iconSize = Math.round(19 * scale);
   const compact = keyboard || height < 560;
-  const brandSize = compact ? 34 : Math.round(58 * scale);
+  const brandSize = compact ? Math.round(32 * scale) : Math.round(52 * scale);
 
   const developerSubactions: MenuAction[] = [];
   if (props.gitMenu && props.gitMenu.items.length > 0) {
@@ -251,38 +253,41 @@ export function PersonalAssistantHeader(props: {
               accessibilityLabel={
                 actions.chatTitle ? displayName + " · " + actions.chatTitle : displayName
               }
-              accessibilityHint={actions.chatTitle ? copy.editChat : copy.rename}
+              accessibilityHint={
+                actions.openActivity
+                  ? activityCopy.status
+                  : actions.chatTitle
+                    ? copy.editChat
+                    : copy.rename
+              }
               hitSlop={4}
-              onPress={actions.editIdentity}
+              onPress={actions.openActivity ?? actions.editIdentity}
               className="max-w-full items-center justify-center active:opacity-75"
               style={{
                 minHeight: slotSize,
                 flexDirection: compact ? "row" : "column",
+                gap: compact ? 6 : 0,
               }}
             >
-              <Image
-                source={PAVRA_ASSISTANT_SOURCE}
-                accessible={false}
-                accessibilityIgnoresInvertColors
-                style={{
-                  width: brandSize,
-                  height: brandSize,
-                  zIndex: 1,
-                }}
-              />
+              <AssistantAvatar size={brandSize} />
               <View
                 className="max-w-full shrink flex-row items-center justify-center rounded-full px-3"
                 style={{
                   backgroundColor: personalTheme.controlFill,
-                  marginTop: compact ? 0 : -8,
-                  paddingTop: compact ? 4 : 6,
+                  marginTop: compact ? 0 : -2,
+                  paddingTop: 4,
                   paddingBottom: 4,
                 }}
               >
                 <Text
                   numberOfLines={1}
                   textRole="footnote"
-                  className="shrink font-t3-semibold text-foreground"
+                  className="font-t3-semibold text-foreground"
+                  style={
+                    actions.chatTitle && !compact
+                      ? { maxWidth: "55%", flexShrink: 0 }
+                      : { flexShrink: 1 }
+                  }
                 >
                   {displayName}
                 </Text>
@@ -290,7 +295,7 @@ export function PersonalAssistantHeader(props: {
                   <Text
                     numberOfLines={1}
                     textRole="footnote"
-                    className="max-w-[60%] shrink text-foreground-secondary"
+                    className="shrink text-foreground-secondary"
                   >
                     {" · " + actions.chatTitle}
                   </Text>

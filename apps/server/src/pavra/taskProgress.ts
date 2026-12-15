@@ -1,4 +1,11 @@
-import { type OrchestrationV2Run, PavraTaskSummary, type ThreadId } from "@t3tools/contracts";
+import {
+  PAVRA_TASK_HISTORY_MAX,
+  type OrchestrationV2Run,
+  type PavraTaskDetails,
+  type PavraTaskHistoryEntry,
+  PavraTaskSummary,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { type Inbox, type Outbox, terminal } from "./taskLedger.ts";
 
@@ -54,24 +61,35 @@ export function selectOwnedTasks<T extends Inbox | Outbox>(
   ];
 }
 
+function projectTaskHistory(
+  history: readonly PavraTaskHistoryEntry[] | undefined,
+): readonly PavraTaskHistoryEntry[] | undefined {
+  if (!history?.length) return undefined;
+  return history.slice(-PAVRA_TASK_HISTORY_MAX).map(({ status, at }) => ({ status, at }));
+}
+
 export function projectPersonalSummaries(
   rows: readonly Outbox[],
   caller: ThreadId,
   machineNames: ReadonlyMap<string, string>,
   unreachable: ReadonlySet<string>,
 ): readonly PavraTaskSummary[] {
-  return selectOwnedTasks(rows, caller).map((row) => ({
-    id: row.id,
-    machineId: row.machineId,
-    machineName: machineNames.get(row.machineId) ?? null,
-    title: summarizeTaskTitle(row.text),
-    ...(terminal(row.status) && row.result?.trim()
-      ? { reportPreview: summarizeTaskTitle(row.result) }
-      : {}),
-    status: row.status,
-    updatedAt: row.updatedAt ?? null,
-    unreachable: !terminal(row.status) && unreachable.has(row.id),
-  }));
+  return selectOwnedTasks(rows, caller).map((row) => {
+    const history = projectTaskHistory(row.history);
+    return {
+      id: row.id,
+      machineId: row.machineId,
+      machineName: machineNames.get(row.machineId) ?? null,
+      title: summarizeTaskTitle(row.text),
+      ...(terminal(row.status) && row.result?.trim()
+        ? { reportPreview: summarizeTaskTitle(row.result) }
+        : {}),
+      status: row.status,
+      updatedAt: row.updatedAt ?? null,
+      unreachable: !terminal(row.status) && unreachable.has(row.id),
+      ...(history ? { history } : {}),
+    };
+  });
 }
 
 export function projectSupervisorSummaries(
@@ -79,15 +97,54 @@ export function projectSupervisorSummaries(
   caller: ThreadId,
   localMachine: { readonly id: string; readonly name: string },
 ): readonly PavraTaskSummary[] {
-  return selectOwnedTasks(rows, caller).map((row) => ({
-    id: row.id,
-    machineId: localMachine.id,
+  return selectOwnedTasks(rows, caller).map((row) => {
+    const history = projectTaskHistory(row.history);
+    return {
+      id: row.id,
+      machineId: localMachine.id,
+      machineName: localMachine.name,
+      title: summarizeTaskTitle(row.text),
+      status: row.status,
+      updatedAt: row.updatedAt ?? null,
+      unreachable: false,
+      ...(history ? { history } : {}),
+    };
+  });
+}
+
+export function projectPersonalDetails(
+  task: Outbox,
+  machineNames: ReadonlyMap<string, string>,
+): PavraTaskDetails {
+  const history = projectTaskHistory(task.history);
+  return {
+    id: task.id,
+    machineName: machineNames.get(task.machineId) ?? null,
+    status: task.status,
+    updatedAt: task.updatedAt ?? null,
+    ...(history ? { history } : {}),
+    text: task.text,
+    result: task.result ?? null,
+    workers: [],
+  };
+}
+
+export function projectSupervisorDetails(
+  task: Inbox,
+  localMachine: { readonly id: string; readonly name: string },
+  workers: PavraTaskDetails["workers"],
+): PavraTaskDetails {
+  const history = projectTaskHistory(task.history);
+  return {
+    id: task.id,
     machineName: localMachine.name,
-    title: summarizeTaskTitle(row.text),
-    status: row.status,
-    updatedAt: row.updatedAt ?? null,
-    unreachable: false,
-  }));
+    status: task.status,
+    updatedAt: task.updatedAt ?? null,
+    ...(history ? { history } : {}),
+    text: task.text,
+    result: task.result ?? null,
+    workers,
+  };
 }
 
 export const sameTaskSummaries = Schema.toEquivalence(Schema.Array(PavraTaskSummary));

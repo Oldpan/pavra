@@ -4418,8 +4418,10 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    {pavraTaskProgressSupported && activeThreadRef ? (
+                    {(pavraTaskProgressSupported || isConfirmedPersonalAssistant) &&
+                    activeThreadRef ? (
                       <PavraTaskProgress
+                        tasksSupported={pavraTaskProgressSupported}
                         key={activeThreadKey}
                         threadRef={activeThreadRef}
                         timestampFormat={timestampFormat}

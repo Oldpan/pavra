@@ -1,5 +1,6 @@
 import {
   isPavraAgentThread,
+  isPavraPersonalThread,
   isPavraSideChat,
   OrchestratorMcpFailure,
   type ThreadId,
@@ -8,6 +9,8 @@ import {
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 
 export const PAVRA_TASK_TOOL_NAME = "pavra_task";
+export const PAVRA_GOAL_TOOL_NAME = "pavra_goal";
+export const PAVRA_REMINDER_TOOL_NAME = "pavra_reminder";
 
 /**
  * T3 orchestration, cross-machine, and thread-lifecycle tools that Pavra personal assistant and
@@ -75,8 +78,10 @@ export const pavraOrchestrationDenied = (toolName: string, scope: McpInvocationS
     code: "capability_denied",
     message:
       scope.thread && isPavraSideChat(scope.thread.threadId)
-        ? `This side chat cannot use \`${toolName}\`. Stay in the current conversation, or use \`${PAVRA_TASK_TOOL_NAME}\` for machine tasks.`
-        : `This Pavra role cannot use \`${toolName}\`. For machine tasks use \`${PAVRA_TASK_TOOL_NAME}\`.`,
+        ? `This side chat cannot use \`${toolName}\`. Stay in the current conversation; use \`${PAVRA_TASK_TOOL_NAME}\` for machine tasks, or \`${PAVRA_GOAL_TOOL_NAME}\` and \`${PAVRA_REMINDER_TOOL_NAME}\` for goals and reminders.`
+        : scope.thread && isPavraPersonalThread(scope.thread.threadId)
+          ? `This Pavra assistant cannot use \`${toolName}\`. Use \`${PAVRA_TASK_TOOL_NAME}\` for machine tasks, or \`${PAVRA_GOAL_TOOL_NAME}\` and \`${PAVRA_REMINDER_TOOL_NAME}\` for goals and reminders.`
+          : `This Pavra role cannot use \`${toolName}\`. For machine tasks use \`${PAVRA_TASK_TOOL_NAME}\`.`,
   });
 
 export const pavraThreadAccessDenied = () =>

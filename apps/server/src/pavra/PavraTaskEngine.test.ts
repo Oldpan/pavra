@@ -9,6 +9,7 @@ import {
   MessageId,
   OrchestrationDispatchCommandError,
   OrchestratorMcpFailure,
+  PAVRA_TASK_HISTORY_MAX,
   PavraTaskDetails,
   PavraTaskSummary,
   PAVRA_SIDE_CHAT_PREFIX,
@@ -19,6 +20,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
+  type PavraTaskStatus,
   type Project,
 } from "@t3tools/contracts";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
@@ -316,6 +318,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
           }
         : {},
     request: () => Effect.die("unused in PavraTaskEngine test"),
+    plan: () => Effect.die("unused in PavraTaskEngine test"),
     subscribeWorkspace: () => Stream.die("unused in PavraTaskEngine test"),
     updateWorkspace: () => Effect.die("unused in PavraTaskEngine test"),
     commitPage: () => Effect.die("unused in PavraTaskEngine test"),
@@ -515,6 +518,9 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     },
     writeRawLedger: (data: unknown) =>
       Effect.promise(() => NodeFSP.writeFile(ledgerPath, JSON.stringify(data), { mode: 0o600 })),
+    readRawLedger: () =>
+      Effect.promise(async () => decodeJson(await NodeFSP.readFile(ledgerPath, "utf8"))),
+    recreateEngine: () => PavraTaskEngine.make.pipe(Effect.provide(layer)),
     ledgerInode: () => Effect.promise(async () => (await NodeFSP.stat(ledgerPath)).ino),
     setRunStatus(
       threadId: ThreadId,
@@ -751,14 +757,40 @@ it.effect(
       );
       expect(personalDetails).toEqual({
         id: localTaskId,
+        machineName: "Spark",
+        status: "received",
+        updatedAt: "1970-01-01T00:00:00.000Z",
+        history: [
+          { status: "pending", at: "1970-01-01T00:00:00.000Z" },
+          { status: "received", at: "1970-01-01T00:00:00.000Z" },
+        ],
         text: "Audit local repo\nInclude details",
         result: null,
         workers: [],
       });
+      const unlinkedDetails = decodeDetails(
+        yield* harness.engine.details(personal.threadId, unlinkedTaskId),
+      );
+      expect(unlinkedDetails).toEqual({
+        id: unlinkedTaskId,
+        machineName: null,
+        status: "completed",
+        updatedAt: null,
+        text: "Check removed machine",
+        result: "Done before unlink",
+        workers: [],
+      });
+      expect("history" in unlinkedDetails).toBe(false);
       // Supervisor details expose started authorized local worker links.
       const supervisorDetails = decodeDetails(
         yield* harness.engine.details(supervisor.threadId, localTaskId),
       );
+      expect(supervisorDetails.machineName).toBe("Spark");
+      expect(supervisorDetails.status).toBe("working");
+      expect(supervisorDetails.history).toEqual([
+        { status: "received", at: "1970-01-01T00:00:00.000Z" },
+        { status: "working", at: "1970-01-01T00:00:00.000Z" },
+      ]);
       expect(supervisorDetails.text).toBe("Audit local repo\nInclude details");
       expect(supervisorDetails.workers).toHaveLength(1);
       expect(supervisorDetails.workers[0]!.threadId).toBe(
@@ -988,9 +1020,10 @@ it.effect(
       const initial = yield* harness.engine
         .subscribe(personal.threadId)
         .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
-      // Subscribing to a v1 ledger never rewrites it or invents timestamps.
+      // Subscribing to a v1 ledger never rewrites it or invents timestamps/history.
       expect(yield* harness.ledgerInode()).toBe(inodeBefore);
       expect(initial.every((item) => item.updatedAt === null)).toBe(true);
+      expect(initial.every((item) => item.history === undefined)).toBe(true);
       expect(initial.map((item) => item.id)).toEqual([
         activeNew,
         activeOld,
@@ -998,7 +1031,8 @@ it.effect(
       ]);
       expect(initial).toHaveLength(10);
 
-      // A real change on activeOld stamps updatedAt and moves it to the top of the terminal group once completed.
+      // A real change on activeOld stamps updatedAt and records only the observed transition
+      // without guessing prior v1 history, moving it to the top of the terminal group once completed.
       yield* TestClock.adjust(Duration.seconds(10));
       harness.setPeerSender((_peer, body) =>
         Effect.sync(() => {
@@ -1030,11 +1064,36 @@ it.effect(
         activeOld,
         ...terminalIds.slice(3).reverse(),
       ]);
-      expect(updated.find((item) => item.id === newestActiveId)?.updatedAt).not.toBeNull();
-      expect(updated.find((item) => item.id === activeOld)?.updatedAt).not.toBeNull();
-      // Untouched v1 rows keep null updatedAt.
+      const newestActive = updated.find((item) => item.id === newestActiveId);
+      const completedV1 = updated.find((item) => item.id === activeOld);
+      expect(newestActive?.updatedAt).toBe("1970-01-01T00:00:15.000Z");
+      expect(newestActive?.history).toEqual([
+        { status: "pending", at: "1970-01-01T00:00:15.000Z" },
+      ]);
+      expect(completedV1?.updatedAt).toBe("1970-01-01T00:00:10.000Z");
+      expect(completedV1?.history).toEqual([
+        { status: "completed", at: "1970-01-01T00:00:10.000Z" },
+      ]);
+      // Untouched v1 rows keep null updatedAt and omit history.
       expect(updated.find((item) => item.id === activeNew)?.updatedAt).toBeNull();
+      expect(updated.find((item) => item.id === activeNew)?.history).toBeUndefined();
       expect(updated.find((item) => item.id === terminalIds[9])?.updatedAt).toBeNull();
+      expect(updated.find((item) => item.id === terminalIds[9])?.history).toBeUndefined();
+      // An older v1 task evicted by the 8-recent-terminal cap remains readable via details without inventing history.
+      expect(updated.some((item) => item.id === terminalIds[0])).toBe(false);
+      const evictedV1Details = decodeDetails(
+        yield* harness.engine.details(personal.threadId, terminalIds[0]!),
+      );
+      expect(evictedV1Details).toEqual({
+        id: terminalIds[0],
+        machineName: "Mac",
+        status: "completed",
+        updatedAt: null,
+        text: "Finished v1 task 0",
+        result: "Result 0",
+        workers: [],
+      });
+      expect("history" in evictedV1Details).toBe(false);
       const listed = yield* harness.engine.run(personal.threadId, { action: "status" });
       expect(listed.message).toContain(activeOld);
       expect(listed.message).not.toContain(terminalIds[2]!);
@@ -1069,6 +1128,8 @@ it.effect(
         expect(pendingSnap).toHaveLength(1);
         expect(pendingSnap[0]!.status).toBe("pending");
         expect(pendingSnap[0]!.unreachable).toBe(false);
+        const pendingUpdatedAt = pendingSnap[0]!.updatedAt!;
+        expect(pendingSnap[0]!.history).toEqual([{ status: "pending", at: pendingUpdatedAt }]);
 
         let mode: "working" | "offline" | "completed" = "working";
         harness.setPeerSender((_peer, body) => {
@@ -1095,7 +1156,12 @@ it.effect(
         const workingSnap = yield* sub.take;
         expect(workingSnap[0]!.status).toBe("working");
         expect(workingSnap[0]!.unreachable).toBe(false);
-        const workingUpdatedAt = workingSnap[0]!.updatedAt;
+        const workingUpdatedAt = workingSnap[0]!.updatedAt!;
+        const workingHistory = [
+          { status: "pending", at: pendingUpdatedAt },
+          { status: "working", at: workingUpdatedAt },
+        ] as const;
+        expect(workingSnap[0]!.history).toEqual(workingHistory);
         const workingInode = yield* harness.ledgerInode();
 
         // Repeated steady-state polls must neither rewrite disk nor emit duplicate snapshots.
@@ -1106,7 +1172,7 @@ it.effect(
         expect(yield* harness.ledgerInode()).toBe(workingInode);
         expect(yield* sub.pending).toBe(0);
 
-        // A single peer failure marks unreachable without writing to disk.
+        // A single peer failure marks unreachable without writing to disk or appending history.
         mode = "offline";
         yield* TestClock.adjust(Duration.seconds(4));
         yield* harness.engine.tick;
@@ -1114,6 +1180,7 @@ it.effect(
         expect(unreachableSnap[0]!.status).toBe("working");
         expect(unreachableSnap[0]!.unreachable).toBe(true);
         expect(unreachableSnap[0]!.updatedAt).toBe(workingUpdatedAt);
+        expect(unreachableSnap[0]!.history).toEqual(workingHistory);
         expect(yield* harness.ledgerInode()).toBe(workingInode);
 
         // Continued 4s failures do not rewrite disk or emit duplicate snapshots.
@@ -1124,7 +1191,7 @@ it.effect(
         expect(yield* harness.ledgerInode()).toBe(workingInode);
         expect(yield* sub.pending).toBe(0);
 
-        // Recovery with the same status clears unreachable without writing to disk.
+        // Recovery with the same status clears unreachable without writing to disk or changing history.
         mode = "working";
         yield* TestClock.adjust(Duration.seconds(4));
         yield* harness.engine.tick;
@@ -1132,6 +1199,7 @@ it.effect(
         expect(recoveredSnap[0]!.status).toBe("working");
         expect(recoveredSnap[0]!.unreachable).toBe(false);
         expect(recoveredSnap[0]!.updatedAt).toBe(workingUpdatedAt);
+        expect(recoveredSnap[0]!.history).toEqual(workingHistory);
         expect(yield* harness.ledgerInode()).toBe(workingInode);
 
         // Completion updates ledger once and emits once; follow-up personal delivery (returned=true) emits nothing extra.
@@ -1142,16 +1210,24 @@ it.effect(
         expect(completedSnap[0]!.status).toBe("completed");
         expect(completedSnap[0]!.unreachable).toBe(false);
         expect(completedSnap[0]!.updatedAt).not.toBe(workingUpdatedAt);
+        const completedHistory = [
+          ...workingHistory,
+          { status: "completed", at: completedSnap[0]!.updatedAt! },
+        ];
+        expect(completedSnap[0]!.history).toEqual(completedHistory);
         const completedInode = yield* harness.ledgerInode();
         expect(completedInode).not.toBe(workingInode);
 
         // Next tick delivers the report to the personal assistant thread (returned=true).
         yield* harness.engine.tick;
-        // Repeated cancel on terminal task is a no-op (no disk write, no snapshot).
+        // Repeated cancel on terminal task is a no-op (no disk write, no snapshot, no history change).
         const afterReturnInode = yield* harness.ledgerInode();
         yield* harness.engine.run(personal.threadId, { action: "cancel", taskId });
         expect(yield* harness.ledgerInode()).toBe(afterReturnInode);
         expect(yield* sub.pending).toBe(0);
+        expect((yield* harness.engine.details(personal.threadId, taskId)).history).toEqual(
+          completedHistory,
+        );
         yield* sub.stop;
       }),
     ),
@@ -1184,6 +1260,9 @@ it.effect(
         yield* harness.engine.run(personal.threadId, { action: "cancel", taskId: preId });
         const preCancelled = yield* sub.take;
         expect(preCancelled.find((item) => item.id === preId)?.status).toBe("cancelled");
+        expect(
+          preCancelled.find((item) => item.id === preId)?.history?.map((entry) => entry.status),
+        ).toEqual(["pending", "cancelled"]);
 
         // 2. Post-attempt cancel enters cancelling and ignores a late non-terminal working reply.
         yield* harness.engine.run(personal.threadId, {
@@ -1240,6 +1319,9 @@ it.effect(
         expect(actionsSeen).toContain("cancel");
         const confirmedCancel = yield* sub.take;
         expect(confirmedCancel.find((item) => item.id === lateId)?.status).toBe("cancelled");
+        expect(
+          confirmedCancel.find((item) => item.id === lateId)?.history?.map((entry) => entry.status),
+        ).toEqual(["pending", "working", "cancelling", "cancelled"]);
 
         // 3. A late terminal completed reply while cancelling is accepted with its report.
         yield* harness.engine.run(personal.threadId, {
@@ -1277,6 +1359,11 @@ it.effect(
         yield* Fiber.join(doneTick);
         const lateCompletedSnap = yield* sub.take;
         expect(lateCompletedSnap.find((item) => item.id === doneId)?.status).toBe("completed");
+        expect(
+          lateCompletedSnap
+            .find((item) => item.id === doneId)
+            ?.history?.map((entry) => entry.status),
+        ).toEqual(["pending", "working", "cancelling", "completed"]);
         expect((yield* harness.engine.details(personal.threadId, doneId)).result).toBe(
           "Finished before cancel",
         );
@@ -1431,9 +1518,18 @@ it.effect(
         });
         const doneSnap = yield* supSub.take;
         expect(doneSnap[0]!.status).toBe("completed");
-        expect((yield* harness.engine.details(supervisor.threadId, taskId)).result).toBe(
-          "Combined summary",
-        );
+        expect(doneSnap[0]!.history?.map((entry) => entry.status)).toEqual([
+          "received",
+          "working",
+          "waiting",
+          "working",
+          "waiting",
+          "working",
+          "completed",
+        ]);
+        const supDetails = yield* harness.engine.details(supervisor.threadId, taskId);
+        expect(supDetails.result).toBe("Combined summary");
+        expect(supDetails.history).toEqual(doneSnap[0]!.history);
         yield* supSub.stop;
       }),
     ),
@@ -1925,6 +2021,378 @@ it.effect(
 
         yield* deletedSub.stop;
         yield* archivedSub.stop;
+      }),
+    ),
+);
+
+it.effect(
+  "persists bounded history across restarts, deduplicates retries and disconnect cancels, and restricts evicted task details to the owner",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("proj-mac");
+        const memberSecret = "33".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          members: [{ name: "Mac", secretHex: memberSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: memberSecret,
+          projects: [projectId],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+        const coordinator = yield* makeHarness({ network: coordinatorNetwork });
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          projects: [{ id: projectId, title: "Mac App", deletedAt: null, archivedAt: null }],
+        });
+        const personal = coordinator.personalBinding!;
+        const localSupervisor = coordinator.supervisorBinding!;
+        const memberSupervisor = member.supervisorBinding!;
+
+        // 1. Retried notify after a dropped reply records once on member and once on coordinator.
+        let transportMode: "drop-after-receive" | "live" | "offline" = "drop-after-receive";
+        coordinator.setPeerSender((_peer, body) => {
+          if (transportMode === "offline") {
+            return Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Supervisor offline.",
+              }),
+            );
+          }
+          if (transportMode === "drop-after-receive") {
+            return member.engine.receive(body).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Reply dropped after delivery.",
+                  }),
+                ),
+              ),
+            );
+          }
+          return member.engine.receive(body);
+        });
+
+        const sub = yield* startSubscriber(coordinator.engine, personal.threadId);
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "retry-disconnect",
+          text: "Check Mac build",
+        });
+        const retryTaskId = taskKey(coordinatorNetwork.id, personal.id, "retry-disconnect");
+        const createdSnap = yield* sub.take;
+        const t0 = "1970-01-01T00:00:00.000Z";
+        expect(createdSnap[0]!.history).toEqual([{ status: "pending", at: t0 }]);
+
+        // Identical personal notify retry does not duplicate history.
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "retry-disconnect",
+          text: "Check Mac build",
+        });
+        expect(yield* sub.pending).toBe(0);
+
+        // Member receives at T=2s, reply drops -> coordinator marks unreachable without advancing status.
+        yield* coordinator.engine.tick;
+        const droppedSnap = yield* sub.take;
+        expect(droppedSnap[0]!.status).toBe("pending");
+        expect(droppedSnap[0]!.unreachable).toBe(true);
+        expect(droppedSnap[0]!.history).toEqual([{ status: "pending", at: t0 }]);
+
+        // Retry succeeds at T=5s -> member preserves original T=2s received entry, coordinator records received at T=5s.
+        transportMode = "live";
+        yield* TestClock.adjust(Duration.seconds(3));
+        yield* coordinator.engine.tick;
+        const receivedSnap = yield* sub.take;
+        expect(receivedSnap[0]!.status).toBe("received");
+        expect(receivedSnap[0]!.unreachable).toBe(false);
+        expect(receivedSnap[0]!.history).toEqual([
+          { status: "pending", at: t0 },
+          { status: "received", at: "1970-01-01T00:00:05.000Z" },
+        ]);
+
+        // Notify supervisor and assign the same worker twice (retry) -> single working entry on member.
+        yield* member.engine.tick;
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* member.engine.run(memberSupervisor.threadId, {
+          action: "assign",
+          taskId: retryTaskId,
+          projectId,
+          requestId: "w-retry",
+          text: "Inspect logs",
+        });
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* member.engine.run(memberSupervisor.threadId, {
+          action: "assign",
+          taskId: retryTaskId,
+          projectId,
+          requestId: "w-retry",
+          text: "Inspect logs",
+        });
+        const memberDetails = decodeDetails(
+          yield* member.engine.details(memberSupervisor.threadId, retryTaskId),
+        );
+        expect(memberDetails.history).toEqual([
+          { status: "received", at: "1970-01-01T00:00:02.000Z" },
+          { status: "working", at: "1970-01-01T00:00:10.000Z" },
+        ]);
+
+        // Coordinator syncs working at T=12s, then disconnects and cancels while offline.
+        yield* coordinator.engine.tick;
+        const workingSnap = yield* sub.take;
+        expect(workingSnap[0]!.status).toBe("working");
+
+        transportMode = "offline";
+        yield* TestClock.adjust(Duration.seconds(4));
+        yield* coordinator.engine.tick;
+        const offlineSnap = yield* sub.take;
+        expect(offlineSnap[0]!.unreachable).toBe(true);
+
+        yield* TestClock.adjust(Duration.seconds(4));
+        yield* coordinator.engine.run(personal.threadId, { action: "cancel", taskId: retryTaskId });
+        const cancellingSnap = yield* sub.take;
+        expect(cancellingSnap[0]!.status).toBe("cancelling");
+
+        // Offline cancel retries do not duplicate cancelling.
+        yield* TestClock.adjust(Duration.seconds(4));
+        yield* coordinator.engine.tick;
+        expect(yield* sub.pending).toBe(0);
+
+        // Reconnect: member enters cancelling on first cancel request (no duplicate on coordinator), then confirms cancelled.
+        transportMode = "live";
+        yield* TestClock.adjust(Duration.seconds(4));
+        yield* coordinator.engine.tick;
+        const reconnectedCancelling = yield* sub.take;
+        expect(reconnectedCancelling[0]!.status).toBe("cancelling");
+        expect(reconnectedCancelling[0]!.unreachable).toBe(false);
+
+        // First member tick interrupts active runs while staying cancelling; second tick settles to cancelled.
+        yield* TestClock.adjust(Duration.seconds(4));
+        yield* member.engine.tick;
+        yield* member.engine.tick;
+        const memberCancelledDetails = decodeDetails(
+          yield* member.engine.details(memberSupervisor.threadId, retryTaskId),
+        );
+        expect(memberCancelledDetails.history).toEqual([
+          { status: "received", at: "1970-01-01T00:00:02.000Z" },
+          { status: "working", at: "1970-01-01T00:00:10.000Z" },
+          { status: "cancelling", at: "1970-01-01T00:00:28.000Z" },
+          { status: "cancelled", at: "1970-01-01T00:00:32.000Z" },
+        ]);
+        yield* coordinator.engine.tick;
+        const cancelledSnap = yield* sub.take;
+        expect(cancelledSnap[0]!.history).toEqual([
+          { status: "pending", at: t0 },
+          { status: "received", at: "1970-01-01T00:00:05.000Z" },
+          { status: "working", at: "1970-01-01T00:00:12.000Z" },
+          { status: "cancelling", at: "1970-01-01T00:00:20.000Z" },
+          { status: "cancelled", at: "1970-01-01T00:00:32.000Z" },
+        ]);
+
+        // Cancel arriving at member before delivery records one cancelled entry; duplicate cancel and late notify leave it unchanged.
+        const unknownTaskId = taskKey("cancel-before-delivery");
+        yield* TestClock.adjust(Duration.seconds(3));
+        yield* member.engine.receive(encodeJson({ id: unknownTaskId, action: "cancel" }));
+        yield* TestClock.adjust(Duration.seconds(3));
+        yield* member.engine.receive(encodeJson({ id: unknownTaskId, action: "cancel" }));
+        yield* member.engine.receive(
+          encodeJson({ id: unknownTaskId, action: "notify", text: "Late notify" }),
+        );
+        const preCancelledMember = decodeDetails(
+          yield* member.engine.details(memberSupervisor.threadId, unknownTaskId),
+        );
+        expect(preCancelledMember.history).toEqual([
+          { status: "cancelled", at: "1970-01-01T00:00:35.000Z" },
+        ]);
+
+        // 2. Cap history at 12 entries (oldest to newest) and persist across engine restart.
+        let syntheticStatus: PavraTaskStatus = "received";
+        let syntheticResult: string | undefined;
+        coordinator.setPeerSender((_peer, body) =>
+          Effect.sync(() => {
+            const req = decodeJson(body) as { readonly id: string };
+            return encodeJson({
+              id: req.id,
+              status: syntheticStatus,
+              ...(syntheticResult ? { result: syntheticResult } : {}),
+            });
+          }),
+        );
+
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "capped-history",
+          text: "Long oscillating task",
+        });
+        const cappedId = taskKey(coordinatorNetwork.id, personal.id, "capped-history");
+        const expectedEntries: Array<{ readonly status: PavraTaskStatus; readonly at: string }> = [
+          { status: "pending", at: "1970-01-01T00:00:43.000Z" },
+        ];
+        const statusSequence: readonly PavraTaskStatus[] = [
+          "received",
+          "working",
+          "waiting",
+          "working",
+          "waiting",
+          "working",
+          "waiting",
+          "working",
+          "waiting",
+          "working",
+          "waiting",
+          "working",
+          "waiting",
+          "completed",
+        ];
+        for (const [index, nextStatus] of statusSequence.entries()) {
+          syntheticStatus = nextStatus;
+          syntheticResult = nextStatus === "completed" ? "Finished after 15 states" : undefined;
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* coordinator.engine.tick;
+          expectedEntries.push({
+            status: nextStatus,
+            at: `1970-01-01T00:00:${String(44 + index).padStart(2, "0")}.000Z`,
+          });
+        }
+        const expectedCapped = expectedEntries.slice(-PAVRA_TASK_HISTORY_MAX);
+        expect(expectedCapped).toHaveLength(PAVRA_TASK_HISTORY_MAX);
+
+        // Also leave one in-flight task before restart to verify post-restart appends cleanly.
+        syntheticStatus = "working";
+        syntheticResult = undefined;
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "survives-restart",
+          text: "Continue after restart",
+        });
+        const restartId = taskKey(coordinatorNetwork.id, personal.id, "survives-restart");
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* coordinator.engine.tick;
+
+        // Verify disk ledger stays v1 with exact bounded history persisted.
+        const rawDisk = (yield* coordinator.readRawLedger()) as {
+          readonly version: number;
+          readonly outbox: readonly { readonly id: string; readonly history?: unknown }[];
+        };
+        expect(rawDisk.version).toBe(1);
+        expect(rawDisk.outbox.find((row) => row.id === cappedId)?.history).toEqual(expectedCapped);
+
+        yield* sub.stop;
+        const inodeBeforeRestart = yield* coordinator.ledgerInode();
+        const restarted = yield* coordinator.recreateEngine();
+        const afterRestartSnap = yield* restarted
+          .subscribe(personal.threadId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        expect(yield* coordinator.ledgerInode()).toBe(inodeBeforeRestart);
+        expect(afterRestartSnap.find((item) => item.id === cappedId)?.history).toEqual(
+          expectedCapped,
+        );
+        const restartedDetails = decodeDetails(
+          yield* restarted.details(personal.threadId, cappedId),
+        );
+        expect(restartedDetails.history).toEqual(expectedCapped);
+        expect(restartedDetails.machineName).toBe("Mac");
+        expect(restartedDetails.status).toBe("completed");
+        expect(restartedDetails.updatedAt).toBe(expectedCapped.at(-1)?.at);
+
+        // Post-restart transition appends onto persisted history.
+        syntheticStatus = "completed";
+        syntheticResult = "Done after restart";
+        yield* TestClock.adjust(Duration.seconds(3));
+        yield* restarted.tick;
+        const postRestartDetails = decodeDetails(
+          yield* restarted.details(personal.threadId, restartId),
+        );
+        expect(postRestartDetails.history).toEqual([
+          { status: "pending", at: "1970-01-01T00:00:59.000Z" },
+          { status: "working", at: "1970-01-01T00:01:01.000Z" },
+          { status: "completed", at: "1970-01-01T00:01:04.000Z" },
+        ]);
+
+        // 3. Side chat with >8 terminal tasks keeps subscribe capped at 8, serves evicted task details only to owner.
+        const sideA = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-1111-4111-8111-111111111111`,
+        );
+        const sideB = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-2222-4222-8222-222222222222`,
+        );
+        coordinator.registerSideChat(
+          sideA,
+          ProjectId.make(`pavra-home-side-${personal.id}-11111111`),
+        );
+        coordinator.registerSideChat(
+          sideB,
+          ProjectId.make(`pavra-home-side-${personal.id}-22222222`),
+        );
+
+        const sideTaskIds: string[] = [];
+        for (let index = 0; index < 10; index += 1) {
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* restarted.run(sideA, {
+            action: "notify",
+            machineId: mac.id,
+            requestId: `evict-${index}`,
+            text: `Side task ${index}\nPrivate detail ${index}`,
+          });
+          const taskId = taskKey(coordinatorNetwork.id, personal.id, sideA, `evict-${index}`);
+          sideTaskIds.push(taskId);
+          syntheticStatus = "completed";
+          syntheticResult = `Report ${index}`;
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* restarted.tick;
+        }
+
+        const sideSnap = yield* restarted
+          .subscribe(sideA)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        expect(sideSnap).toHaveLength(8);
+        expect(sideSnap.map((item) => item.id)).toEqual(sideTaskIds.slice(2).reverse());
+        for (const summary of sideSnap) {
+          expect("text" in summary).toBe(false);
+          expect("result" in summary).toBe(false);
+          expect("workers" in summary).toBe(false);
+          for (const entry of summary.history ?? []) {
+            expect(Object.keys(entry).sort()).toEqual(["at", "status"]);
+          }
+        }
+
+        // Oldest evicted task is absent from subscribe, yet its owner can read status/time/machine/history via details.
+        const evictedId = sideTaskIds[0]!;
+        expect(sideSnap.some((item) => item.id === evictedId)).toBe(false);
+        const evictedDetails = decodeDetails(yield* restarted.details(sideA, evictedId));
+        expect(evictedDetails.machineName).toBe("Mac");
+        expect(evictedDetails.status).toBe("completed");
+        expect(evictedDetails.updatedAt).toBe(evictedDetails.history?.at(-1)?.at);
+        expect(evictedDetails.history?.map((entry) => entry.status)).toEqual([
+          "pending",
+          "completed",
+        ]);
+        expect(evictedDetails.result).toBe("Report 0");
+        expect(evictedDetails.workers).toEqual([]);
+
+        // Unauthorized callers (main chat, other side chat, supervisor, impostor) cannot read evicted task details.
+        for (const unauthorized of [
+          personal.threadId,
+          sideB,
+          localSupervisor.threadId,
+          ThreadId.make("pavra-assistant-impostor"),
+        ]) {
+          expect(yield* Effect.isFailure(restarted.details(unauthorized, evictedId))).toBe(true);
+        }
       }),
     ),
 );

@@ -49,6 +49,7 @@ import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
+import { AssistantAvatar } from "./AssistantAvatar";
 import {
   buildMemorySaveRequest,
   buildPersonalMemoryLoadRequest,
@@ -368,7 +369,7 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
     });
   };
 
-  const logo = <img src="/pavra-icon.png" alt="" className="size-5 shrink-0 rounded-md" />;
+  const logo = <AssistantAvatar className="size-5 rounded-md" />;
   const personalLabel = busyKind === "personal" ? gt`Opening…` : gt`Personal assistant`;
   const supervisorLabel = busyKind === "supervisor" ? gt`Opening…` : gt`Machine supervisor`;
   const supervisorsLabel = busyKind === "supervisor" ? gt`Opening…` : gt`Machine supervisors`;
@@ -378,7 +379,7 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
     return (
       <div className="mb-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/30 px-4 py-3">
         <div className="flex min-w-0 items-center gap-3">
-          <img src="/pavra-icon.png" alt="" className="size-10 rounded-xl" />
+          <AssistantAvatar className="size-11 shrink-0" />
           <div>
             <div className="font-medium">
               <T>Pavra personal assistant</T>

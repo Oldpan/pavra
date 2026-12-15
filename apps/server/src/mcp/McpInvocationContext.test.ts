@@ -2,6 +2,9 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   McpCapabilityUnavailableError,
+  PAVRA_ASSISTANT_THREAD_PREFIX,
+  PAVRA_SIDE_CHAT_PREFIX,
+  PAVRA_SUPERVISOR_THREAD_PREFIX,
   PreviewAutomationUnavailableError,
   ProviderInstanceId,
   ThreadId,
@@ -105,3 +108,63 @@ it("acts at an administrator's ceiling for a client approved above it", () => {
     ).runtimeModeCeiling,
   ).toBe("auto");
 });
+
+it.effect("restricts pavraPersonalThreadsOnly to local non-subagent personal assistant chats", () =>
+  Effect.gen(function* () {
+    const check = (scope: McpInvocationContext.McpInvocationScope | undefined) =>
+      Effect.sync(() => McpInvocationContext.pavraPersonalThreadsOnly()).pipe(
+        scope === undefined
+          ? (effect) => effect
+          : Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      );
+    const threadScope = (
+      threadId: ThreadId,
+      options?: {
+        readonly subagent?: boolean;
+        readonly client?: McpInvocationContext.McpClientCaller;
+      },
+    ): McpInvocationContext.McpInvocationScope => ({
+      environmentId: EnvironmentId.make("environment-1"),
+      requestNamespace: `session:${threadId}`,
+      thread: {
+        threadId,
+        providerSessionId: `session:${threadId}`,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        ...(options?.subagent === undefined ? {} : { subagent: options.subagent }),
+      },
+      client: options?.client,
+      capabilities: new Set(["orchestration"]),
+      issuedAt: 1,
+    });
+
+    const mainId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}main`);
+    const sideId = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}bd1429ea-dd44-41dd-979d-9abb961cf49c`);
+    const supervisorId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}mac`);
+    const devId = ThreadId.make("thread:dev");
+
+    expect(yield* check(threadScope(mainId))).toBe(true);
+    expect(yield* check(threadScope(sideId))).toBe(true);
+    expect(yield* check(threadScope(supervisorId))).toBe(false);
+    expect(yield* check(threadScope(devId))).toBe(false);
+    expect(yield* check(threadScope(mainId, { subagent: true }))).toBe(false);
+    expect(yield* check(threadScope(sideId, { subagent: true }))).toBe(false);
+    expect(
+      yield* check(
+        threadScope(mainId, {
+          client: { sessionId: "peer-1", label: "Peer", access: "full-access", linked: true },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      yield* check({
+        environmentId: EnvironmentId.make("environment-1"),
+        requestNamespace: "client:1",
+        thread: undefined,
+        client: { sessionId: "client-1", label: "Outside", access: "full-access" },
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      }),
+    ).toBe(false);
+    expect(yield* check(undefined)).toBe(false);
+  }),
+);

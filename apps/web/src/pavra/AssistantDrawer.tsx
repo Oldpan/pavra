@@ -49,6 +49,7 @@ import { cn, randomUUID } from "~/lib/utils";
 import { useProjects } from "~/state/entities";
 import { AssistantSpacePageBoundary } from "./AssistantSpacePage";
 import { GoalScheduleEditor } from "./AssistantGoals";
+import { GoalLinkedTasks } from "./AssistantGoalTasks";
 import { useNowMinute } from "~/hooks/useNowMinute";
 
 type CommonProps = { readonly session: AssistantSession; readonly onClose: () => void };
@@ -459,6 +460,14 @@ export function AssistantEditor({
                 />
               )}
               {schedule && !canSchedule && <p role="alert">{copy.unavailable}</p>}
+              {editor.type === "goal" && goal && (
+                <GoalLinkedTasks
+                  session={session}
+                  goalId={goal.id}
+                  showHeading
+                  onOpenTask={onClose}
+                />
+              )}
               {editor.type !== "rename" && !chat?.pageEditor && !parent && (
                 <div className="grid gap-1.5">
                   <div className="text-xs text-muted-foreground">

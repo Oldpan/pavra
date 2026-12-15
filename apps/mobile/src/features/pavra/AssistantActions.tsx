@@ -1,10 +1,21 @@
-import { createContext, useContext, useRef, type RefObject } from "react";
+import { createContext, useContext, useRef, type ReactNode, type RefObject } from "react";
 
-import type { AssistantActions } from "@t3tools/client-runtime/pavra/workspace";
+import type { AssistantActions, AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 
 export const AssistantActionsContext = createContext<AssistantActions | null>(null);
 export function useAssistantActions() {
   return useContext(AssistantActionsContext);
+}
+
+export interface AssistantSessionBinding {
+  readonly session: AssistantSession;
+  readonly tasksSupported: boolean;
+  readonly review: ReactNode;
+}
+
+export const AssistantSessionContext = createContext<AssistantSessionBinding | null>(null);
+export function useAssistantSession() {
+  return useContext(AssistantSessionContext);
 }
 
 export const AssistantNameContext = createContext<string | undefined>(undefined);

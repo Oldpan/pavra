@@ -5,6 +5,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
   IsoDateTime,
+  PAVRA_TASK_HISTORY_MAX,
+  PavraTaskHistoryEntry,
   PavraTaskId,
   PavraTaskStatus,
   ProjectId,
@@ -14,6 +16,9 @@ import {
 import * as Schema from "effect/Schema";
 
 const taskText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8000));
+const taskHistory = Schema.Array(PavraTaskHistoryEntry).check(
+  Schema.isMaxLength(PAVRA_TASK_HISTORY_MAX),
+);
 const Worker = Schema.Struct({
   request: PavraTaskId,
   threadId: ThreadId,
@@ -31,6 +36,7 @@ const Inbox = Schema.Struct({
   notified: Schema.Boolean,
   result: Schema.optionalKey(taskText),
   updatedAt: Schema.optionalKey(IsoDateTime),
+  history: Schema.optionalKey(taskHistory),
   workers: Schema.Array(Worker),
 });
 export type Inbox = typeof Inbox.Type;
@@ -44,6 +50,7 @@ const Outbox = Schema.Struct({
   returned: Schema.Boolean,
   result: Schema.optionalKey(taskText),
   updatedAt: Schema.optionalKey(IsoDateTime),
+  history: Schema.optionalKey(taskHistory),
 });
 export type Outbox = typeof Outbox.Type;
 const Ledger = Schema.Struct({
@@ -74,6 +81,40 @@ export function upsert<T extends { readonly id: string }>(rows: readonly T[], en
   return rows.some((r) => r.id === entry.id)
     ? rows.map((r) => (r.id === entry.id ? entry : r))
     : [...rows, entry];
+}
+
+function recordTaskHistory(
+  previous: readonly PavraTaskHistoryEntry[] | undefined,
+  status: PavraTaskStatus,
+  at: IsoDateTime,
+): readonly PavraTaskHistoryEntry[] {
+  const existing = previous ?? [];
+  if (existing.at(-1)?.status === status) return existing;
+  const next = [...existing, { status, at }];
+  return next.length > PAVRA_TASK_HISTORY_MAX
+    ? next.slice(next.length - PAVRA_TASK_HISTORY_MAX)
+    : next;
+}
+
+export function withTaskTransition<T extends Inbox | Outbox>(
+  previous: T | undefined,
+  entry: T,
+  at?: IsoDateTime,
+): T {
+  const statusChanged = previous === undefined || previous.status !== entry.status;
+  const history =
+    statusChanged && at !== undefined
+      ? recordTaskHistory(previous?.history, entry.status, at)
+      : previous?.history;
+  const next = {
+    ...entry,
+    ...(at !== undefined ? { updatedAt: at } : {}),
+    ...(history?.length ? { history } : {}),
+  };
+  if (!history?.length && "history" in next) {
+    delete (next as { history?: readonly PavraTaskHistoryEntry[] }).history;
+  }
+  return next;
 }
 
 const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Ledger));

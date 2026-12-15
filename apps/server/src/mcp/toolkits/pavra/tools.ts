@@ -4,8 +4,13 @@ import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
+import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
-import { PAVRA_TASK_TOOL_NAME } from "../../pavraPolicy.ts";
+import {
+  PAVRA_GOAL_TOOL_NAME,
+  PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_TASK_TOOL_NAME,
+} from "../../pavraPolicy.ts";
 
 const PavraTaskAction = Schema.Literals([
   "machines",
@@ -16,6 +21,28 @@ const PavraTaskAction = Schema.Literals([
   "cancel",
   "report",
 ]);
+
+const PavraGoalAction = Schema.Literals([
+  "list",
+  "create",
+  "update",
+  "complete",
+  "reopen",
+  "linkTask",
+  "unlinkTask",
+]);
+
+const PavraReminderAction = Schema.Literals([
+  "list",
+  "set",
+  "pause",
+  "resume",
+  "cancel",
+  "snooze",
+  "acknowledge",
+]);
+
+const PavraReminderRepeat = Schema.Literals(["once", "daily", "weekly"]);
 
 const PavraTaskIdField = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
@@ -67,4 +94,95 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraAgentThreadsOnly);
 
-export const PavraToolkit = Toolkit.make(PavraTaskTool);
+const planFields = {
+  requestId: Schema.optional(
+    PavraTaskIdField.annotate({ description: "Required for changes. Reuse only for retries." }),
+  ),
+  goalId: Schema.optional(
+    PavraTaskIdField.annotate({
+      description: "Existing goal from list. Omit for list and create.",
+    }),
+  ),
+  startAt: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
+  timeZone: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(80))),
+  repeat: Schema.optional(PavraReminderRepeat),
+  query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
+  offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+};
+
+const planTool = {
+  success: Schema.Struct({ message: Schema.String }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return" as const,
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    PavraPlanning.PavraPlanning,
+  ],
+};
+
+const reviewGuidance =
+  "Each change needs a requestId and only creates a pending confirmation proposal here. Never self-confirm or claim it was applied. " +
+  "For a schedule supply startAt (future ISO 8601 with offset or Z), IANA timeZone and repeat together. Clarify ambiguous times first. " +
+  "Machine tasks are separate (pavra_task).";
+
+const PavraGoalTool = Tool.make(PAVRA_GOAL_TOOL_NAME, {
+  ...planTool,
+  description:
+    "Goals are shared by all personal chats. Keep private text out of titles and details. " +
+    "Use list (query, offset, 20 per page), create (title, optional detail, parentId or spaceId, taskId and schedule), " +
+    "update (title or detail), complete, reopen, linkTask or unlinkTask. " +
+    reviewGuidance,
+  parameters: Schema.Struct({
+    action: PavraGoalAction,
+    ...planFields,
+    title: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(120)).annotate({
+        description: "Shared goal title (required for `create`, optional for `update`).",
+      }),
+    ),
+    detail: Schema.optional(
+      Schema.String.check(Schema.isMaxLength(500)).annotate({
+        description: "Optional shared text. Use an empty string to clear it on `update`.",
+      }),
+    ),
+    parentId: Schema.optional(
+      PavraTaskIdField.annotate({
+        description: "Active parent goal id for creating a subgoal (omit `spaceId`).",
+      }),
+    ),
+    spaceId: Schema.optional(
+      PavraTaskIdField.annotate({
+        description: "Space id for creating a top-level goal (omit `parentId`).",
+      }),
+    ),
+    taskId: Schema.optional(
+      PavraTaskIdField.annotate({
+        description:
+          "Task from this chat. Required for `linkTask` and `unlinkTask`, optional for `create`.",
+      }),
+    ),
+  }),
+})
+  .annotate(Tool.Title, "Pavra goals")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
+
+const PavraReminderTool = Tool.make(PAVRA_REMINDER_TOOL_NAME, {
+  ...planTool,
+  description:
+    "Reminders stay in this chat and never start work. Use list (query, offset, 20 per page) or provide goalId for " +
+    "set (schedule required), pause, resume, cancel, snooze by one hour or acknowledge. For a new goal with a reminder use pavra_goal create. " +
+    reviewGuidance,
+  parameters: Schema.Struct({
+    action: PavraReminderAction,
+    ...planFields,
+  }),
+})
+  .annotate(Tool.Title, "Pavra goal reminders")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
+
+export const PavraToolkit = Toolkit.make(PavraTaskTool, PavraGoalTool, PavraReminderTool);

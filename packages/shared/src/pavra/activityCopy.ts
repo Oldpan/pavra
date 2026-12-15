@@ -1,0 +1,67 @@
+import type { PavraGoalEvent } from "@t3tools/contracts";
+import { mFallback, msg, type M } from "gt-i18n";
+
+export function pavraActivityCopy(resolve: M = mFallback) {
+  const actions = {
+    create: resolve(msg("Create a goal")),
+    update: resolve(msg("Edit goal")),
+    complete: resolve(msg("Mark as completed")),
+    reopen: resolve(msg("Reopen goal")),
+    linkTask: resolve(msg("Link task to goal")),
+    unlinkTask: resolve(msg("Unlink task")),
+    setReminder: resolve(msg("Set a reminder")),
+    pause: resolve(msg("Pause reminder")),
+    resume: resolve(msg("Resume reminder")),
+    cancel: resolve(msg("Remove reminder")),
+    snooze: resolve(msg("Remind me in an hour")),
+    acknowledge: resolve(msg("Acknowledge reminder")),
+  };
+  const events = {
+    create: resolve(msg("Goal created")),
+    update: resolve(msg("Goal updated")),
+    complete: resolve(msg("Goal completed")),
+    reopen: resolve(msg("Goal reopened")),
+    linkTask: resolve(msg("Task linked")),
+    unlinkTask: resolve(msg("Task unlinked")),
+    setReminder: resolve(msg("Reminder scheduled")),
+    pause: resolve(msg("Reminder paused")),
+    resume: resolve(msg("Reminder resumed")),
+    cancel: resolve(msg("Reminder removed")),
+    snooze: resolve(msg("Reminder delayed")),
+    acknowledge: resolve(msg("Reminder acknowledged")),
+    due: resolve(msg("Reminder due")),
+  } satisfies Record<PavraGoalEvent["action"], string>;
+  return {
+    actions,
+    events,
+    status: resolve(msg("Assistant status")),
+    scope: resolve(msg("Only activity in this chat is shown.")),
+    activity: resolve(msg("Activity")),
+    upcoming: resolve(msg("Upcoming")),
+    identity: resolve(msg("Name and preferences")),
+    manageChat: resolve(msg("Manage this chat")),
+    running: resolve(msg("In progress")),
+    attention: resolve(msg("Needs attention")),
+    recent: resolve(msg("Recent activity")),
+    history: resolve(msg("Task history")),
+    emptyActivity: resolve(msg("Goal changes and machine tasks will appear here.")),
+    emptyUpcoming: resolve(msg("No upcoming reminders in this chat.")),
+    proposals: resolve(msg("Waiting for your confirmation")),
+    review: resolve(msg("Review suggestion")),
+    accept: resolve(msg("Confirm change")),
+    dismiss: resolve(msg("Dismiss")),
+    stale: resolve(msg("This suggestion is out of date. Ask for a new one.")),
+    sharedHint: resolve(msg("Goals are shared across your chats. Reminders stay in this chat.")),
+    completionHint: resolve(
+      msg("Completing this goal removes its reminder. Machine tasks keep running."),
+    ),
+    linkHint: resolve(msg("Links stay in this chat. Linking a task won’t start or stop work.")),
+    linked: resolve(msg("Linked tasks")),
+    link: resolve(msg("Link to a goal")),
+    chooseGoal: resolve(msg("Choose a goal")),
+    taskHint: resolve(msg("Check the machine running the task for any approvals.")),
+    previous: resolve(msg("Current goal")),
+    clearDetail: resolve(msg("Remove the description")),
+    locked: resolve(msg("Restore this chat to confirm suggestions.")),
+  };
+}

@@ -541,3 +541,22 @@ it.effect("refuses to build a thread-bound tool that outside clients would be of
     );
   }),
 );
+
+it.effect("accepts pavraPersonalThreadsOnly on thread-bound declarations", () =>
+  Effect.gen(function* () {
+    const PersonalToolkit = Toolkit.make(
+      Tool.make("pavra_personal_probe", probe).annotate(
+        McpSchema.EnabledWhen,
+        McpInvocationContext.pavraPersonalThreadsOnly,
+      ),
+    );
+    const built = yield* Layer.build(
+      McpToolAccess.HandlersLayer.layer(
+        McpToolAccess.toLayer(PersonalToolkit, {
+          pavra_personal_probe: McpToolAccess.actsAsCaller(() => ran),
+        }),
+      ),
+    ).pipe(Effect.scoped, Effect.exit);
+    expect(Exit.isSuccess(built)).toBe(true);
+  }),
+);

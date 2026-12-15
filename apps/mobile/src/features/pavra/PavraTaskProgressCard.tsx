@@ -5,6 +5,7 @@ import {
   canConfirmPavraTaskCancellation,
   isPavraTaskProgressSupported,
   pavraTaskStatusTone,
+  resolveTaskSnapshot,
   type PavraTaskTone,
 } from "@t3tools/client-runtime/pavra/taskProgress";
 import {
@@ -13,9 +14,11 @@ import {
   type ScopedThreadRef,
   type ServerConfig,
 } from "@t3tools/contracts";
+import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Keyboard, Pressable, ScrollView, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -25,6 +28,7 @@ import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { ListRow } from "../../components/ui/ListRow";
 import { ListSection } from "../../components/ui/ListSection";
+import { Menu } from "../../components/ui/Menu";
 import { Notice } from "../../components/ui/Notice";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
@@ -34,6 +38,8 @@ import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import { useOpenLinkedThread } from "../threads/useOpenLinkedThread";
+import { useAssistantSession } from "./AssistantActions";
+import { linkedGoalsForTask, unlinkedGoalsForTask } from "./AssistantActivity.logic";
 
 const STATUS_DOT_CLASS = {
   working: "bg-adaptive-sky-600-400",
@@ -62,7 +68,7 @@ const STATUS_TEXT_CLASS = {
   cancelled: "text-foreground-muted",
 } as const satisfies Record<PavraTaskTone, string>;
 
-function PavraTaskStatusBadge(props: {
+export function PavraTaskStatusBadge(props: {
   readonly status: PavraTaskSummary["status"];
   readonly label: string;
 }) {
@@ -85,25 +91,61 @@ export function PavraTaskProgressCard(
     readonly serverConfig: Pick<ServerConfig, "pavraMachine" | "pavraAssistant"> | null;
   },
 ) {
-  if (!isPavraTaskProgressSupported(props)) return null;
-  return <TaskPermissionGate environmentId={props.environmentId} threadId={props.threadId} />;
+  const binding = useAssistantSession();
+  const review =
+    binding &&
+    binding.session.threadRef.threadId === props.threadId &&
+    binding.session.threadRef.environmentId === props.environmentId
+      ? binding.review
+      : null;
+  if (!isPavraTaskProgressSupported(props)) return <TaskPanel review={review} />;
+  return (
+    <TaskPermissionGate
+      threadRef={{ environmentId: props.environmentId, threadId: props.threadId }}
+      review={review}
+    />
+  );
 }
 
-function TaskPermissionGate(threadRef: ScopedThreadRef) {
+function TaskPanel({
+  review,
+  children,
+}: {
+  readonly review: ReactNode;
+  readonly children?: ReactNode;
+}) {
+  if (!review && !children) return null;
+  return (
+    <View className="mx-3 mb-2 overflow-hidden rounded-2xl border border-border-subtle bg-card">
+      {review}
+      {review && children ? <View className="mx-3 border-t border-border-subtle" /> : null}
+      {children}
+    </View>
+  );
+}
+
+interface TaskListProps {
+  readonly threadRef: ScopedThreadRef;
+  readonly review: ReactNode;
+}
+
+function TaskPermissionGate({ threadRef, review }: TaskListProps) {
   const focused = useIsFocused();
   const canRead = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(threadRef.environmentId),
   );
-  if (!focused || !canRead) return null;
+  if (!focused) return null;
+  if (!canRead) return <TaskPanel review={review} />;
   return (
     <TaskList
+      review={review}
       key={JSON.stringify([threadRef.environmentId, threadRef.threadId])}
       threadRef={threadRef}
     />
   );
 }
 
-function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+function TaskList({ threadRef, review }: TaskListProps) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
   const tasksAtom = projectEnvironment.pavraTasksAtom(threadRef);
@@ -115,15 +157,18 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
 
   if (progress._tag === "Failure") {
     return (
-      <View className="mx-3 mb-2 flex-row items-center gap-2 rounded-2xl border border-border-subtle bg-card px-3 py-2">
-        <Text accessibilityRole="alert" className="min-w-0 flex-1 text-xs text-danger-foreground">
-          {copy.progressError}
-        </Text>
-        <Button label={copy.retry} size="compact" onPress={retry} />
-      </View>
+      <TaskPanel review={review}>
+        <View className="flex-row items-center gap-2 px-3 py-2">
+          <Text accessibilityRole="alert" className="min-w-0 flex-1 text-xs text-danger-foreground">
+            {copy.progressError}
+          </Text>
+          <Button label={copy.retry} size="compact" onPress={retry} />
+        </View>
+      </TaskPanel>
     );
   }
-  if (progress._tag !== "Success" || progress.value.length === 0) return null;
+  if (progress._tag !== "Success" || progress.value.length === 0)
+    return <TaskPanel review={review} />;
   const tasks = progress.value;
   const selected = tasks.find((task) => task.id === selectedId);
   const allFinished = tasks.every((task) => isPavraTaskSettled(task.status));
@@ -140,71 +185,73 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
     const latestTime = latest.updatedAt ? formatTime(latest.updatedAt) : null;
     return (
       <>
-        <View className="mx-3 mb-2 flex-row items-center overflow-hidden rounded-2xl border border-border-subtle bg-card">
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={[
-              copy.more,
-              latestMachine,
-              latestStatus,
-              latestTime,
-              tasks.length > 1 ? String(tasks.length) : null,
-            ]
-              .filter(Boolean)
-              .join(", ")}
-            accessibilityState={{ expanded: false }}
-            hitSlop={4}
-            onPress={() => setExpanded(true)}
-            className="min-h-10 min-w-0 flex-1 flex-row items-center gap-1.5 py-2 pl-3 pr-2 active:opacity-70"
-          >
-            <View
-              className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT_CLASS[latestTone])}
-            />
-            <Text
-              numberOfLines={1}
-              className="max-w-[42%] shrink font-t3-medium text-xs text-foreground-secondary"
+        <TaskPanel review={review}>
+          <View className="flex-row items-center">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={[
+                copy.more,
+                latestMachine,
+                latestStatus,
+                latestTime,
+                tasks.length > 1 ? String(tasks.length) : null,
+              ]
+                .filter(Boolean)
+                .join(", ")}
+              accessibilityState={{ expanded: false }}
+              hitSlop={4}
+              onPress={() => setExpanded(true)}
+              className="min-h-10 min-w-0 flex-1 flex-row items-center gap-1.5 py-2 pl-3 pr-2 active:opacity-70"
             >
-              {latestMachine}
-            </Text>
-            <Text
-              numberOfLines={1}
-              className={cn("shrink font-t3-medium text-xs", STATUS_TEXT_CLASS[latestTone])}
-            >
-              {latestStatus}
-            </Text>
-            {latestTime ? (
+              <View
+                className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT_CLASS[latestTone])}
+              />
               <Text
                 numberOfLines={1}
-                className="shrink-0 text-2xs text-foreground-muted tabular-nums"
+                className="max-w-[42%] shrink font-t3-medium text-xs text-foreground-secondary"
               >
-                {latestTime}
+                {latestMachine}
               </Text>
-            ) : null}
-            {tasks.length > 1 ? (
               <Text
                 numberOfLines={1}
-                className="shrink-0 text-2xs text-foreground-muted tabular-nums"
+                className={cn("shrink font-t3-medium text-xs", STATUS_TEXT_CLASS[latestTone])}
               >
-                · {tasks.length}
+                {latestStatus}
               </Text>
-            ) : null}
-            <SymbolView name="chevron.down" size={11} tintColorClassName="accent-icon-muted" />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={[copy.view, latestMachine, latestStatus, latestTime, latest.title]
-              .filter(Boolean)
-              .join(", ")}
-            hitSlop={4}
-            onPress={() => openTask(latest.id)}
-            className="min-h-10 shrink-0 flex-row items-center gap-1 border-l border-border-subtle py-2 pl-2.5 pr-3 active:opacity-70"
-          >
-            <Text numberOfLines={1} className="font-t3-medium text-xs text-primary-text">
-              {copy.view}
-            </Text>
-            <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
-          </Pressable>
-        </View>
+              {latestTime ? (
+                <Text
+                  numberOfLines={1}
+                  className="shrink-0 text-2xs text-foreground-muted tabular-nums"
+                >
+                  {latestTime}
+                </Text>
+              ) : null}
+              {tasks.length > 1 ? (
+                <Text
+                  numberOfLines={1}
+                  className="shrink-0 text-2xs text-foreground-muted tabular-nums"
+                >
+                  · {tasks.length}
+                </Text>
+              ) : null}
+              <SymbolView name="chevron.down" size={11} tintColorClassName="accent-icon-muted" />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={[copy.view, latestMachine, latestStatus, latestTime, latest.title]
+                .filter(Boolean)
+                .join(", ")}
+              hitSlop={4}
+              onPress={() => openTask(latest.id)}
+              className="min-h-10 shrink-0 flex-row items-center gap-1 border-l border-border-subtle py-2 pl-2.5 pr-3 active:opacity-70"
+            >
+              <Text numberOfLines={1} className="font-t3-medium text-xs text-primary-text">
+                {copy.view}
+              </Text>
+              <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
+            </Pressable>
+          </View>
+        </TaskPanel>
         {selected ? (
           <PavraTaskSheet
             key={selected.id}
@@ -243,6 +290,18 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
           index > 0 && "border-t border-border-subtle",
         )}
       >
+        <View className="flex-row items-center gap-1.5">
+          <Text
+            numberOfLines={expanded ? 2 : 1}
+            className="min-w-0 flex-1 font-t3-medium text-sm leading-snug text-foreground"
+          >
+            {task.title}
+          </Text>
+          <Text numberOfLines={1} className="max-w-[40%] font-t3-medium text-xs text-primary-text">
+            {copy.view}
+          </Text>
+          <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
+        </View>
         <View className="flex-row flex-wrap items-center gap-1.5">
           <SymbolView name="server.rack" size={12} tintColorClassName="accent-icon-muted" />
           <Text
@@ -256,18 +315,6 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
             <Text className="text-2xs text-foreground-muted tabular-nums">{time}</Text>
           ) : null}
         </View>
-        <View className="flex-row items-center gap-1.5">
-          <Text
-            numberOfLines={expanded ? 2 : 1}
-            className="min-w-0 flex-1 text-sm leading-snug text-foreground"
-          >
-            {task.title}
-          </Text>
-          <Text numberOfLines={1} className="max-w-[40%] font-t3-medium text-xs text-primary-text">
-            {copy.view}
-          </Text>
-          <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
-        </View>
         {task.unreachable ? (
           <Text className="text-xs text-warning-foreground">{copy.unreachable}</Text>
         ) : null}
@@ -277,7 +324,7 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
 
   return (
     <>
-      <View className="mx-3 mb-2 overflow-hidden rounded-2xl border border-border-subtle bg-card">
+      <TaskPanel review={review}>
         {showHeader ? (
           <Pressable
             accessibilityRole="button"
@@ -314,7 +361,7 @@ function TaskList({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
         ) : (
           rows
         )}
-      </View>
+      </TaskPanel>
       {selected ? (
         <PavraTaskSheet
           key={selected.id}
@@ -332,28 +379,40 @@ export function PavraTaskSheet({
   task: source,
   threadRef,
   time,
+  fallbackTitle,
   onClose,
 }: {
   readonly task: PavraTaskSummary | string;
   readonly threadRef: ScopedThreadRef;
-  readonly time: string | null;
+  readonly time?: string | null;
+  readonly fallbackTitle?: string;
   readonly onClose: () => void;
 }) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
+  const activityCopy = pavraActivityCopy(m);
+  const workspaceCopy = pavraWorkspaceCopy(m);
+  const formatTime = useMessageTimeFormatter();
   const registry = useContext(RegistryContext);
   const openThread = useOpenLinkedThread();
+  const assistant = useAssistantSession();
   const task = typeof source === "string" ? null : source;
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(threadRef, source);
   const result = useAtomValue(detailsAtom);
   const retry = useAtomRefresh(detailsAtom);
   const details = result._tag === "Success" ? result.value : null;
+  const snapshot = resolveTaskSnapshot(source, details);
+  const formattedTime = time ?? (snapshot.updatedAt ? formatTime(snapshot.updatedAt) : null);
   const cancel = useAtomCommand(projectEnvironment.pavraCancelTask, { reportFailure: false });
-  const canCancel = useAtomValue(
-    projectEnvironment.pavraCancelTask.permissionAtom(threadRef.environmentId),
+  const cancelPermission = projectEnvironment.pavraCancelTask.permissionAtom(
+    threadRef.environmentId,
   );
+  const canCancel = useAtomValue(cancelPermission);
+  const cancelSent = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [linkBusy, setLinkBusy] = useState(false);
+  const linkInFlight = useRef(false);
   const mounted = useRef(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Android can deliver a native confirmation after the task sheet was closed.
@@ -363,6 +422,45 @@ export function PavraTaskSheet({
       mounted.current = false;
     };
   }, []);
+
+  const session =
+    details &&
+    assistant &&
+    assistant.tasksSupported &&
+    assistant.session.threadRef.environmentId === threadRef.environmentId &&
+    assistant.session.threadRef.threadId === threadRef.threadId &&
+    assistant.session.workspace.activity?.threadId === threadRef.threadId
+      ? assistant.session
+      : null;
+  const activityLinks = session?.workspace.activity?.links ?? [];
+  const chatArchived =
+    session !== null &&
+    session.workspace.chats.some((row) => row.threadId === threadRef.threadId && row.archived);
+  const linkedGoals = session
+    ? linkedGoalsForTask(activityLinks, session.workspace.goals, snapshot.taskId)
+    : [];
+  const unlinkedGoals =
+    session && !chatArchived
+      ? unlinkedGoalsForTask(activityLinks, session.workspace.goals, snapshot.taskId)
+      : [];
+
+  const toggleGoalLink = async (goalId: string, linked: boolean) => {
+    if (!session || linkInFlight.current || (linked && chatArchived)) return;
+    linkInFlight.current = true;
+    setLinkBusy(true);
+    await session
+      .save({
+        action: "goalTask",
+        goalId,
+        taskId: snapshot.taskId,
+        linked,
+      })
+      .catch(() => false)
+      .finally(() => {
+        linkInFlight.current = false;
+        if (mounted.current) setLinkBusy(false);
+      });
+  };
 
   const cancellable = task !== null && canCancel && canCancelPavraTask(task.status);
   const requestCancellation = () => {
@@ -376,19 +474,26 @@ export function PavraTaskSheet({
       onConfirm: () => {
         if (
           !mounted.current ||
+          cancelSent.current ||
+          !registry.get(cancelPermission) ||
+          !registry.get(
+            projectEnvironment.pavraTaskDetails.permissionAtom(threadRef.environmentId),
+          ) ||
           !canConfirmPavraTaskCancellation(
             registry.get(projectEnvironment.pavraTasksAtom(threadRef)),
             task.id,
           )
         )
           return;
+        cancelSent.current = true;
         setSubmitting(true);
         setFailed(false);
         void cancel({
           environmentId: threadRef.environmentId,
           input: { threadId: threadRef.threadId, taskId: task.id },
         }).then((outcome) => {
-          if (outcome._tag === "Failure") {
+          if (outcome._tag === "Failure" && mounted.current) {
+            cancelSent.current = false;
             setSubmitting(false);
             setFailed(true);
           }
@@ -396,8 +501,9 @@ export function PavraTaskSheet({
       },
     });
   };
+  const sheetTitle = task?.title ?? fallbackTitle ?? copy.report;
   return (
-    <Sheet title={task ? (task.machineName ?? copy.unknownMachine) : copy.report} onClose={onClose}>
+    <Sheet title={sheetTitle} onClose={onClose}>
       <SheetScrollView
         contentContainerStyle={{
           paddingHorizontal: 20,
@@ -406,22 +512,34 @@ export function PavraTaskSheet({
           gap: 16,
         }}
       >
-        {task ? (
+        {snapshot.hasMachineName || snapshot.status !== null || formattedTime ? (
           <View className="flex-row flex-wrap items-center gap-2">
-            <PavraTaskStatusBadge
-              status={task.status}
-              label={pavraTaskStatusLabel(task.status, m)}
-            />
-            {time ? (
+            {snapshot.hasMachineName ? (
+              <Text textRole="footnote" className="min-w-0 shrink text-foreground-secondary">
+                {snapshot.machineName ?? copy.unknownMachine}
+              </Text>
+            ) : null}
+            {snapshot.status !== null ? (
+              <PavraTaskStatusBadge
+                status={snapshot.status}
+                label={pavraTaskStatusLabel(snapshot.status, m)}
+              />
+            ) : null}
+            {formattedTime ? (
               <Text textRole="footnote" className="text-foreground-muted tabular-nums">
-                {time}
+                {formattedTime}
               </Text>
             ) : null}
           </View>
         ) : null}
-        {task?.unreachable ? (
+        {snapshot.unreachable ? (
           <Text textRole="footnote" className="text-warning-foreground">
             {copy.unreachable}
+          </Text>
+        ) : null}
+        {snapshot.waitingForMachine ? (
+          <Text textRole="footnote" className="text-foreground-secondary">
+            {activityCopy.taskHint}
           </Text>
         ) : null}
         {details?.result ? (
@@ -433,9 +551,11 @@ export function PavraTaskSheet({
         ) : null}
         <ListSection title={copy.request}>
           <View className="gap-3 px-4 py-3">
-            <Text selectable textRole="body" className="text-foreground">
-              {details?.text ?? task?.title}
-            </Text>
+            {details?.text || task?.title || fallbackTitle ? (
+              <Text selectable textRole="body" className="text-foreground">
+                {details?.text ?? task?.title ?? fallbackTitle}
+              </Text>
+            ) : null}
             {result._tag === "Initial" || result.waiting ? (
               <AppActivityIndicator />
             ) : !details ? (
@@ -452,6 +572,118 @@ export function PavraTaskSheet({
             ) : null}
           </View>
         </ListSection>
+        {snapshot.history.length > 0 ? (
+          <ListSection title={activityCopy.history}>
+            <View className="px-4 py-2">
+              {snapshot.history.map((entry, index) => {
+                const tone = pavraTaskStatusTone(entry.status);
+                const statusLabel = pavraTaskStatusLabel(entry.status, m);
+                const entryTime = entry.at ? formatTime(entry.at) : null;
+                return (
+                  <View
+                    key={entry.key}
+                    className={cn(
+                      "flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2",
+                      index > 0 && "border-t border-border-subtle",
+                    )}
+                  >
+                    <View className="min-w-0 shrink flex-row items-center gap-2">
+                      <View
+                        className={cn("h-2 w-2 shrink-0 rounded-full", STATUS_DOT_CLASS[tone])}
+                      />
+                      <Text className="min-w-0 shrink text-sm text-foreground">{statusLabel}</Text>
+                    </View>
+                    {entryTime ? (
+                      <Text className="text-xs text-foreground-muted tabular-nums">
+                        {entryTime}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          </ListSection>
+        ) : null}
+        {session && (linkedGoals.length > 0 || unlinkedGoals.length > 0) ? (
+          <ListSection title={workspaceCopy.goals}>
+            <View className="gap-2 px-4 py-3">
+              {linkedGoals.map((goal) => (
+                <View
+                  key={goal.id}
+                  className="min-h-11 flex-row items-center gap-2 border-b border-border-subtle py-1.5"
+                >
+                  <SymbolView
+                    name="target"
+                    size={16}
+                    tintColorClassName="accent-foreground-secondary"
+                  />
+                  <Text
+                    numberOfLines={2}
+                    className={cn(
+                      "min-w-0 flex-1 text-sm text-foreground",
+                      goal.completed && "text-foreground-muted line-through",
+                    )}
+                  >
+                    {goal.title}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`${activityCopy.actions.unlinkTask} · ${goal.title}`}
+                    accessibilityState={{ disabled: linkBusy }}
+                    disabled={linkBusy}
+                    hitSlop={4}
+                    onPress={() => void toggleGoalLink(goal.id, false)}
+                    className={cn(
+                      "h-11 w-11 items-center justify-center active:opacity-60",
+                      linkBusy && "opacity-40",
+                    )}
+                  >
+                    <SymbolView
+                      name="xmark"
+                      size={16}
+                      tintColorClassName="accent-foreground-muted"
+                    />
+                  </Pressable>
+                </View>
+              ))}
+              {unlinkedGoals.length > 0 ? (
+                <Menu
+                  accessibilityLabel={activityCopy.chooseGoal}
+                  title={activityCopy.chooseGoal}
+                  actions={unlinkedGoals.map((goal) => ({
+                    id: goal.id,
+                    title: goal.title,
+                  }))}
+                  onPressAction={({ nativeEvent: { event } }) => {
+                    if (unlinkedGoals.some((goal) => goal.id === event)) {
+                      void toggleGoalLink(event, true);
+                    }
+                  }}
+                >
+                  <View
+                    className={cn(
+                      "min-h-11 flex-row items-center gap-2 py-1 active:opacity-60",
+                      linkBusy && "opacity-40",
+                    )}
+                  >
+                    <SymbolView name="link" size={16} tintColorClassName="accent-primary-text" />
+                    <Text className="min-w-0 flex-1 font-t3-medium text-sm text-primary-text">
+                      {activityCopy.link}
+                    </Text>
+                    <SymbolView
+                      name="chevron.down"
+                      size={12}
+                      tintColorClassName="accent-foreground-muted"
+                    />
+                  </View>
+                </Menu>
+              ) : null}
+              <Text className="text-xs leading-relaxed text-foreground-muted">
+                {activityCopy.linkHint}
+              </Text>
+            </View>
+          </ListSection>
+        ) : null}
         {details && details.workers.length > 0 ? (
           <ListSection title={copy.workers}>
             {details.workers.map((worker) => (

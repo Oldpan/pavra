@@ -29,6 +29,7 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
+import { GoalLinkedTasks } from "./AssistantGoalTasks";
 
 export function AssistantGoals({ session }: { readonly session: AssistantSession }) {
   const copy = pavraWorkspaceCopy(useMessages());
@@ -171,6 +172,7 @@ function GoalRow({
             {copy.source}
           </Button>
         )}
+        <GoalLinkedTasks session={session} goalId={goal.id} />
       </div>
       <Menu>
         <MenuTrigger

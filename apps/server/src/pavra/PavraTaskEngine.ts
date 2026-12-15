@@ -34,9 +34,12 @@ import {
   requestSchema,
   replySchema,
   upsert,
+  withTaskTransition,
 } from "./taskLedger.ts";
 import {
+  projectPersonalDetails,
   projectPersonalSummaries,
+  projectSupervisorDetails,
   projectSupervisorSummaries,
   resolveSupervisorIdleStatus,
   sameTaskSummaries,
@@ -206,7 +209,13 @@ export const make = Effect.gen(function* () {
     );
   const putInbox = Effect.fn("Pavra.writeInbox")(function* (entry: Inbox, touchUpdatedAt = true) {
     const data = yield* load;
-    const next = touchUpdatedAt ? { ...entry, updatedAt: yield* nowIso } : entry;
+    const previous = data.inbox.find((row) => row.id === entry.id);
+    const statusChanged = previous === undefined || previous.status !== entry.status;
+    const next = withTaskTransition(
+      previous,
+      entry,
+      touchUpdatedAt || statusChanged ? yield* nowIso : undefined,
+    );
     yield* commit({ ...data, inbox: upsert(data.inbox, next) });
     return next;
   });
@@ -215,7 +224,13 @@ export const make = Effect.gen(function* () {
     touchUpdatedAt = true,
   ) {
     const data = yield* load;
-    const next = touchUpdatedAt ? { ...entry, updatedAt: yield* nowIso } : entry;
+    const previous = data.outbox.find((row) => row.id === entry.id);
+    const statusChanged = previous === undefined || previous.status !== entry.status;
+    const next = withTaskTransition(
+      previous,
+      entry,
+      touchUpdatedAt || statusChanged ? yield* nowIso : undefined,
+    );
     yield* commit({ ...data, outbox: upsert(data.outbox, next) });
     return next;
   });
@@ -500,21 +515,11 @@ export const make = Effect.gen(function* () {
     if (role === "personal") {
       const task = ledger.outbox.find((t) => t.id === taskId && t.assistant === caller);
       if (!task) return yield* badRequest("Unknown personal task.");
-      return {
-        id: task.id,
-        text: task.text,
-        result: task.result ?? null,
-        workers: [],
-      } satisfies PavraTaskDetails;
+      return projectPersonalDetails(task, machineNames);
     }
     const task = ledger.inbox.find((t) => t.id === taskId && t.supervisor === caller);
     if (!task) return yield* badRequest("Unknown supervisor task.");
-    return {
-      id: task.id,
-      text: task.text,
-      result: task.result ?? null,
-      workers: yield* native.workerLinks(task.workers),
-    } satisfies PavraTaskDetails;
+    return projectSupervisorDetails(task, localMachine, yield* native.workerLinks(task.workers));
   }, Effect.mapError(asFailure));
 
   const advance = Effect.fn("Pavra.advance")(function* (id: string) {

@@ -438,17 +438,19 @@ export function reconcileSources(
     };
     feed.push(item);
     if (task.status === "completed" && task.recurringCandidate && local.preferences.autoBriefs) {
+      const chinese = /[\u3400-\u9fff]/u.test(task.title);
+      const sentence = /[.!?。！？…]$/u.test(item.title)
+        ? item.title
+        : item.title + (chinese ? "。" : ".");
       ideas.push({
         ...item,
         id: taskKey("repeat", task.id),
         reason: "followUp",
-        title: /[\u3400-\u9fff]/u.test(task.title)
-          ? "把这项工作设为周期任务？"
-          : "Make this a recurring task?",
-        detail: /[\u3400-\u9fff]/u.test(task.title)
-          ? item.title + "。你已手动完成至少三次。打开原任务，核对指令和时间后再授权。"
-          : item.title +
-            ". You’ve completed this manually at least three times. Open the original task to review its instructions and schedule.",
+        title: chinese ? "把这项工作设为周期任务？" : "Make this a recurring task?",
+        detail: chinese
+          ? sentence + "你已手动完成至少三次。打开原任务，核对指令和时间后再授权。"
+          : sentence +
+            " You’ve completed this manually at least three times. Open the original task to review its instructions and schedule.",
       });
     }
     if (important) {

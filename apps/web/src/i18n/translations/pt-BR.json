@@ -2714,15 +2714,15 @@
   "061db4286660c980": "Este dispositivo está offline",
   "7ada273df5553bca": "Este dispositivo ainda está carregando o login do T3 Connect",
   "bc1e9f13486ec3a5": [["host"], " está aguardando alguém aprovar este dispositivo"],
-  "48914c27b7c236c1": [["host"], " usa uma versão antiga do T3 Code"],
+  "f2f03dc0fce8d9c7": [["host"], " usa uma versão antiga do Pavra"],
   "1264a8595d7f54c0": "O relógio deste dispositivo está errado",
   "7f1fbbeca06af652": [["host"], " não está vinculado à sua conta do T3 Connect"],
   "a74cb03733de05dd": "O T3 Connect retornou um erro",
   "9cb566bb725d2984": ["O túnel de ", ["host"], " ainda está sendo configurado"],
   "57dea97fc7fb406f": ["O T3 Connect não está ativado em ", ["host"]],
   "ec84381209552a7a": ["O túnel de ", ["host"], " está offline"],
-  "ff7dd3aab2eb7853": ["O túnel funciona, mas o T3 Code em ", ["host"], " não respondeu"],
-  "d5e292bd317ce0f5": ["O T3 Code em ", ["host"], " enviou uma resposta inesperada"],
+  "fb409aebaa2abe86": ["O túnel funciona, mas o Pavra em ", ["host"], " não respondeu"],
+  "50a29854b3afefc2": ["O Pavra em ", ["host"], " enviou uma resposta inesperada"],
   "1eaee247ae41504e": ["O endereço do túnel de ", ["host"], " não foi resolvido"],
   "e10f24b8aaffb6cc": ["A conexão segura com o túnel de ", ["host"], " falhou"],
   "89afd6fd3f7e1da0": ["O túnel de ", ["host"], " recusou a conexão"],
@@ -2732,16 +2732,12 @@
   "c987a6d0235cc6c4": "Este dispositivo não consegue acessar o T3 Connect",
   "8f820ec6dbabefd2": ["Este dispositivo não consegue acessar o túnel de ", ["host"]],
   "5ec39810fe974f5c": ["O T3 Connect não conseguiu acessar o túnel de ", ["host"]],
-  "51ae508ed80acee6": ["O T3 Code em ", ["host"], " não aceitou este dispositivo"],
-  "0bdc021cb93821d7": ["O T3 Code em ", ["host"], " não respondeu"],
-  "bb54c41bcdcd711b": [
-    "Em ",
-    ["host"],
-    ", verifique Configurações > Compartilhamento e acesso ou execute `t3 connect status`."
-  ],
-  "b3fb340aca1c3cf1": "Conecte este dispositivo à internet. O T3 Code se reconecta sozinho.",
-  "6c121f1343c70355": "Aguarde um momento. O T3 Code tenta novamente sozinho.",
-  "50aa3d832d08ed63": "Se continuar aguardando, recarregue ou reinicie o T3 Code neste dispositivo.",
+  "c3337d55170eeea3": ["O Pavra em ", ["host"], " não aceitou este dispositivo"],
+  "f0abe468990d83e1": ["O Pavra em ", ["host"], " não respondeu"],
+  "540268e9734fff7b": ["Em ", ["host"], ", verifique Configurações > Compartilhamento e acesso."],
+  "831d6493c1d8d660": "Conecte este dispositivo à internet. O Pavra se reconecta sozinho.",
+  "dd7c160d2af52857": "Aguarde um momento. O Pavra tenta novamente sozinho.",
+  "cbafe51dbb031a4e": "Se continuar aguardando, recarregue ou reinicie o Pavra neste dispositivo.",
   "d8acbd125d2486c5": [
     "Em um dispositivo já conectado a ",
     ["host"],
@@ -2761,7 +2757,7 @@
     ["host"],
     "."
   ],
-  "2cdb53a074eaf3e2": ["Atualize o T3 Code em ", ["host"], "."],
+  "ce54a72f8a7d83c1": ["Atualize o Pavra em ", ["host"], "."],
   "1bac9f2b328d0f1a": [
     "Ative data e hora automáticas neste dispositivo e em ",
     ["host"],
@@ -2773,18 +2769,18 @@
     ["host"],
     ", abra Configurações > Compartilhamento e acesso e ative o T3 Connect."
   ],
-  "5aa542d96a0586e4": "Aguarde um minuto. O T3 Code tenta novamente sozinho.",
-  "da20a85d67fc4a71": "Aguarde alguns minutos. O T3 Code tenta novamente sozinho.",
+  "2b4ce00913c3be9b": "Aguarde um minuto. O Pavra tenta novamente sozinho.",
+  "3931a5fe67c1cb6a": "Aguarde alguns minutos. O Pavra tenta novamente sozinho.",
   "e3f82d69d5f4af68": "Se continuar falhando, copie o diagnóstico e relate o problema.",
-  "22c061bbf746d551": ["Verifique se ", ["host"], " está ativo e com o T3 Code em execução."],
+  "6e03453e30eca3e9": ["Verifique se ", ["host"], " está ativo e com o Pavra em execução."],
   "39eb7a38b5f05efa": [
     "Uma VPN ou um exit node do Tailscale em ",
     ["host"],
     " pode bloquear o túnel (porta 7844). Desative-o ou libere o túnel."
   ],
-  "3819e28f9f4791d8": ["Abra ou reinicie o T3 Code em ", ["host"], "."],
+  "e9590d757ea2c64b": ["Abra ou reinicie o Pavra em ", ["host"], "."],
   "9bf7e48e6694d2cf": ["Verifique se ", ["host"], " está ativo e online."],
-  "66be29976146fa46": "Reinicie o T3 Code neste dispositivo.",
+  "b6b19fb986317a9e": "Reinicie o Pavra neste dispositivo.",
   "a06bdd94d9a766d7": [
     "Se continuar falhando, remova ",
     ["host"],
@@ -2802,11 +2798,11 @@
     ["host"],
     "."
   ],
-  "af6e26f55b8534f4": ["Verifique se o T3 Code está em execução em ", ["host"], "."],
+  "3f25fb5b5028a1e5": ["Verifique se o Pavra está em execução em ", ["host"], "."],
   "908211dc25baaa25": "Tente novamente. Se continuar falhando, copie o diagnóstico.",
   "d794ec1b0592d85a": "Este dispositivo",
   "febd60fc49e52e52": ["Túnel de ", ["host"]],
-  "77cf0dd437e97fc8": ["T3 Code em ", ["host"]],
+  "ab3b9f3b4c635619": ["Pavra em ", ["host"]],
   "19525502f7f9d83d": "Causa",
   "142615b813f083e3": "Status HTTP",
   "5097e97ca9105f0b": "Tentativas",
@@ -22924,9 +22920,9 @@
   "b71568956ab7ff02": ["Fixar ", ["label"]],
   "4b3c32488aeb6888": ["A sessão deste dispositivo em ", ["host"], " expirou"],
   "4f999b756625e3c9": ["O acesso deste dispositivo a ", ["host"], " foi revogado"],
-  "2c0262f6931c8c4d": ["O T3 Code em ", ["host"], " não recebeu o login deste dispositivo"],
+  "47985dd8838422ac": ["O Pavra em ", ["host"], " não recebeu o login deste dispositivo"],
   "96b19540d3b0d48b": "O T3 Connect rejeitou a prova de login deste dispositivo",
-  "133b5b6c6db541b9": ["O T3 Code em ", ["host"], " rejeitou a prova de login deste dispositivo"],
+  "d7795c8711358285": ["O Pavra em ", ["host"], " rejeitou a prova de login deste dispositivo"],
   "99764ff16fb386f2": ["Este dispositivo não tem permissão para acessar ", ["host"]],
   "f121312ffb55e385": [
     "A sessão deste dispositivo em ",
@@ -22979,8 +22975,8 @@
     ["host"],
     " que conceda as permissões necessárias."
   ],
-  "a424fe10a4cfed9d": [
-    "O T3 Code em ",
+  "38f3b13af39a0feb": [
+    "O Pavra em ",
     ["host"],
     " não aceitou o login deste dispositivo. Tente novamente ou saia do T3 Connect e faça login novamente."
   ],

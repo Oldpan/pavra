@@ -61,6 +61,18 @@ New topics start offline. Enable each one separately to send its keywords to Goo
 
 Reactions stay in the current chat. Saving an excerpt makes a copy visible across chats without sending it to a model. Removing it clears that copy. **Discuss** puts a quote in an editable draft for you to send. **Goals** are shared records. Choose **Quote this update** to copy an excerpt into a goal. Removing the original bookmark does not erase a sent message or a separate goal. Starting or completing a goal does not dispatch or cancel work.
 
+### Follow up on a goal
+
+In **Goals**, open the menu beside an active goal and choose **Add a subgoal**. Subgoals stay in their parent's space. Finish them before completing the parent. Deleting a parent keeps its subgoals as independent goals.
+
+Open a goal or subgoal and choose **Set a reminder** in the chat where you want to follow up. Pick a future time and choose **Once**, **Daily** or **Weekly**. The coordinator keeps the time zone shown when you save. Missed occurrences appear as one reminder when you next open that chat outside quiet hours. **Got it** acknowledges the reminder across devices. **Remind me in an hour** delays this occurrence only. Use the goal menu in the same chat to pause, resume or remove the reminder. Completing a goal clears its reminder.
+
+Explicit reminders work with automatic task alerts turned off. They never start an agent, contact a machine or send a push notification.
+
+### Find assistant materials
+
+Enter a keyword in **Library** and filter the results by source. The client searches loaded messages, attachment names, notes, updates and machine report previews in this chat, along with shared goals, saved excerpts, approved summaries and space and side chat titles. It does not load other chats, read attachment contents or scan linked projects. Search terms stay on the device.
+
 ### Follow a machine task
 
 On a bound host, the originating conversation and the responsible supervisor each show the most recently updated active task above the composer. Other personal chats cannot query, cancel or receive it. Archiving a chat suspends new requests and defers delivery to that chat until it reopens. A deleted chat's result is never rerouted to the main chat. Expand the list for active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
@@ -159,7 +171,7 @@ Test a fresh install and an update over the previous signed APK. Create a draft 
 
 ## Current limits
 
-- Older hosts keep the conversation-based feed and workspace. Clients request journal and space data only when advertised. Side-chat tasks also need coordinator support. Verify both directions before upgrading a mixed fleet.
+- Older hosts keep the conversation-based feed and workspace. Clients request journal and space data only when advertised. Subgoals and reminders require a host with goal tracking. Older clients show a flat list of goals. Side-chat tasks need coordinator support. Verify both directions before upgrading a mixed fleet.
 
 - The encrypted transport buffers individual HTTP bodies up to 32 MiB. Original file, media and permission limits still apply. Large video streaming and unbounded responses are outside this mode.
 - Mac and Android use local previews for signed media. The Mac HTML preview is static and strips scripts and remote subresources. Interactive MCP frames and Android multi-resource EPUB previews require a direct connection. Verify voice, live device streams, iOS and Nitro separately before relying on them over the relay.

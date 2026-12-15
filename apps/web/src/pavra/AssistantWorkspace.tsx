@@ -1,6 +1,6 @@
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { visibleReminder } from "@t3tools/client-runtime/pavra/journal";
+import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
 import {
   Dialog,
   DialogFooter,
@@ -44,6 +44,7 @@ import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { AssistantActionsContext } from "./AssistantActions";
 import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
+import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages } from "./AssistantPages";
 import { PavraTaskBody, PavraTaskDialog } from "./PavraTaskProgress";
 import "./assistant.css";
@@ -341,7 +342,9 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
     progress._tag === "Success" && progress.value.threadId === threadRef.threadId
       ? progress.value
       : null;
-  const item = journal && visibleReminder(journal, now.getHours() * 60 + now.getMinutes());
+  const localMinutes = now.getHours() * 60 + now.getMinutes();
+  const goal = journal && visibleGoalReminder(workspace, journal, localMinutes);
+  const item = !goal && journal && visibleReminder(journal, localMinutes);
   const acknowledge = async () => {
     if (!journal || !item || pending) return;
     setPending(true);
@@ -357,7 +360,7 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
     if (result._tag !== "Success")
       toastManager.add({ type: "error", title: pavraWorkspaceCopy(m).saveError });
   };
-  if (!spaceId && !item) return null;
+  if (!spaceId && !item && !goal) return null;
   return (
     <div className="mx-auto flex w-full max-w-2xl shrink-0 items-center justify-center gap-2 px-3 pb-1">
       {spaceId && (
@@ -366,6 +369,7 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
           {labels.page}
         </Button>
       )}
+      {goal && <GoalNotice key={goal.id} session={session} goal={goal} />}
       {item && (
         <>
           <button

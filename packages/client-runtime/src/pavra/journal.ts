@@ -9,6 +9,12 @@ import {
 } from "@t3tools/contracts";
 import { clipped, sourceKey, type AssistantActivity, type WorkspaceEditor } from "./workspace.ts";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+export {
+  searchLibrary,
+  openLibraryHit,
+  type LibraryHit,
+  type LibrarySearchInput,
+} from "./librarySearch.ts";
 
 type JournalEntry =
   | { readonly kind: "journal"; readonly item: PavraJournalItem; readonly saved: boolean }
@@ -55,14 +61,47 @@ export function parseClockTime(input: string): number | null {
   return match ? Number(match[1]) * 60 + Number(match[2]) : null;
 }
 
+function isQuiet(journal: PavraJournal, localMinutes: number) {
+  const { quietFrom, quietUntil } = journal.preferences;
+  return quietFrom < quietUntil
+    ? localMinutes >= quietFrom && localMinutes < quietUntil
+    : quietFrom > quietUntil && (localMinutes >= quietFrom || localMinutes < quietUntil);
+}
+
 export function visibleReminder(journal: PavraJournal, localMinutes: number) {
-  const { importantReminders, quietFrom, quietUntil } = journal.preferences;
-  if (!importantReminders || !journal.reminders.length) return null;
-  const quiet =
-    quietFrom < quietUntil
-      ? localMinutes >= quietFrom && localMinutes < quietUntil
-      : quietFrom > quietUntil && (localMinutes >= quietFrom || localMinutes < quietUntil);
-  return quiet ? null : (journal.feed.find((item) => journal.reminders.includes(item.id)) ?? null);
+  if (
+    !journal.preferences.importantReminders ||
+    !journal.reminders.length ||
+    isQuiet(journal, localMinutes)
+  )
+    return null;
+  return journal.feed.find((item) => journal.reminders.includes(item.id)) ?? null;
+}
+
+// Explicit follow-ups respect quiet hours independently of the optional machine alerts.
+export function visibleGoalReminder(
+  workspace: PavraWorkspace,
+  journal: PavraJournal,
+  localMinutes: number,
+) {
+  if (
+    !workspace.goalTracking ||
+    isQuiet(journal, localMinutes) ||
+    workspace.chats.some((chat) => chat.threadId === journal.threadId && chat.archived)
+  )
+    return null;
+  let next: PavraWorkspace["goals"][number] | null = null;
+  for (const goal of workspace.goals) {
+    const reminder = goal.followUp;
+    if (
+      !goal.completed &&
+      reminder?.threadId === journal.threadId &&
+      reminder.state === "due" &&
+      (!next?.followUp || reminder.nextAt < next.followUp.nextAt)
+    )
+      next = goal;
+  }
+  return next;
 }
 
 export function journalDraft(intro: string, item: PavraJournalItem) {

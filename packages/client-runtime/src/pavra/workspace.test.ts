@@ -15,11 +15,21 @@ import {
   PavraWorkspaceFrame,
 } from "@t3tools/contracts";
 import { applyWorkspaceFrame, workspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import {
   assistantMessages,
+  applyGoalAction,
+  canScheduleGoal,
+  defaultGoalSchedule,
+  goalActions,
+  goalGroups,
+  localGoalTime,
+  parseLocalGoalTime,
+  validGoalTime,
+  type AssistantSession,
   clipped,
   discussionPrompt,
   formChange,
@@ -39,6 +49,9 @@ import {
   journalEntries,
   journalDraft,
   journalGoal,
+  searchLibrary,
+  openLibraryHit,
+  visibleGoalReminder,
   visibleReminder,
   topicRefreshState,
 } from "./journal.ts";
@@ -99,6 +112,194 @@ describe("Pavra journal presentation", () => {
     notes: [],
     topics: [],
   };
+  const goal = {
+    id: "10000000-0000-4000-8000-000000000002",
+    title: "周末安排",
+    detail: "周五订车票",
+    source: null,
+    spaceId,
+    completed: false,
+    updatedAt,
+    followUp: {
+      startAt: updatedAt,
+      nextAt: updatedAt,
+      threadId: side,
+      timeZone: "Asia/Shanghai",
+      repeat: "weekly",
+      state: "due",
+    },
+  } as const;
+  const tracking = { ...workspace, goalTracking: true, goals: [goal] } as const;
+  const threadRef = { environmentId: EnvironmentId.make("test"), threadId: side };
+
+  it("keeps manual follow-ups in one chat and respects quiet hours separately from machine alerts", () => {
+    const local = { ...journal, preferences: { ...preferences, importantReminders: false } };
+    expect(visibleGoalReminder(workspace, local, 500)).toBeNull();
+    expect(visibleGoalReminder(tracking, local, 7 * 60)).toBeNull();
+    expect(visibleGoalReminder(tracking, local, 8 * 60)).toBe(goal);
+    expect(visibleGoalReminder(tracking, { ...local, threadId: main }, 8 * 60)).toBeNull();
+    expect(
+      visibleGoalReminder(
+        { ...tracking, chats: [{ ...tracking.chats[0]!, archived: true }] },
+        local,
+        510,
+      ),
+    ).toBeNull();
+    const older = {
+      ...goal,
+      id: spaceId,
+      followUp: { ...goal.followUp, nextAt: "2026-12-10T00:00:00.000Z" },
+    };
+    expect(visibleGoalReminder({ ...tracking, goals: [goal, older] }, local, 500)).toBe(older);
+  });
+
+  it("sends a single schedule, groups children and rejects stale edits across stream revisions", async () => {
+    const editor = { type: "goal", parent: goal } as const;
+    const childId = "10000000-0000-4000-8000-000000000003";
+    const form = { ...initialWorkspaceForm(tracking, editor), title: "返程" };
+    const schedule = defaultGoalSchedule(Date.parse(updatedAt), goal.followUp);
+    expect(formChange(editor, form, childId, schedule)).toMatchObject({
+      action: "planGoal",
+      parentId: goal.id,
+      spaceId,
+      schedule: { repeat: "weekly" },
+    });
+    expect(validGoalTime(schedule, Date.parse(updatedAt))).toBe(true);
+    expect(validGoalTime(schedule, Date.parse(schedule.startAt))).toBe(false);
+    expect(parseLocalGoalTime(localGoalTime(schedule.startAt))).toBe(schedule.startAt);
+    expect(parseLocalGoalTime("2027-02-30T14:40")).toBe("");
+    const moved = { ...goal, spaceId: null };
+    expect(workspaceEditConflict({ ...tracking, goals: [moved] }, editor, tracking)).toEqual({
+      ...editor,
+      parent: moved,
+    });
+    expect(workspaceEditConflict({ ...tracking, goals: [] }, editor, tracking)).toBe("missing");
+    const child = { ...goal, id: childId, parentId: goal.id };
+    const next = { ...tracking, revision: 6, goals: [goal, child] };
+    expect(goalGroups(next, false)).toMatchObject([{ locked: true, done: 0, subgoals: [child] }]);
+    expect(
+      goalGroups({ ...next, goals: [goal, { ...child, completed: true }] }, false),
+    ).toMatchObject([{ locked: false, done: 1 }]);
+    expect(workspaceFrame(workspace, next)).toEqual(next);
+    expect(applyWorkspaceFrame(tracking, workspaceFrame(tracking, next))).toEqual(next);
+    const pending = {
+      ...next,
+      goals: [{ ...goal, followUp: { ...goal.followUp, state: "scheduled" as const } }],
+    };
+    const attempts: number[] = [];
+    expect(
+      await saveWorkspaceChange(
+        tracking,
+        { action: "goalReminder", id: goal.id, response: "acknowledge" },
+        () => pending,
+        async (revision) => {
+          attempts.push(revision);
+          return false;
+        },
+      ),
+    ).toBe(false);
+    expect(attempts).toEqual([tracking.revision]);
+  });
+
+  it("limits local search to loaded chat content, explicit excerpts and matching journal projections", () => {
+    const messages = assistantMessages([
+      reply(side, "周末去湖边\nMac’s test + [a]"),
+      reply(main, "private text from main"),
+    ]);
+    const session = {
+      threadRef,
+      workspace: {
+        ...tracking,
+        saved: [{ source: { ...source, threadId: main }, text: "Explicit excerpt", updatedAt }],
+      },
+      journalSupported: true,
+    };
+    const input = { session, messages, tasks: [task] };
+    const local = {
+      ...journal,
+      notes: [{ id: "note", summary: "私有笔记 周末", updatedAt, source }],
+      shared: [{ id: "memory", summary: "已确认的偏好", updatedAt }],
+      ideas: [{ ...item, id: "idea", title: "周末散步", source }],
+    };
+    expect(
+      searchLibrary(input, local, "周末")
+        .map((hit) => hit.kind)
+        .sort(),
+    ).toEqual(["chat", "goals", "ideas", "notes"]);
+    expect(searchLibrary(input, local, "  MAC'S   TEST  ")[0]?.match).toBe("Mac’s test");
+    expect(searchLibrary(input, local, "+ [a]")[0]?.kind).toBe("chat");
+    expect(searchLibrary(input, local, "checks passed")[0]?.kind).toBe("tasks");
+    expect(searchLibrary(input, local, "已确认")[0]?.target).toBeNull();
+    expect(searchLibrary(input, local, "private text")).toEqual([]);
+    expect(searchLibrary(input, local, "explicit")[0]?.kind).toBe("saved");
+    expect(searchLibrary(input, { ...local, threadId: main }, "私有笔记")).toEqual([]);
+    expect(
+      searchLibrary(
+        { ...input, session: { ...session, journalSupported: false } },
+        local,
+        "私有笔记",
+      ),
+    ).toEqual([]);
+    expect(
+      searchLibrary(
+        {
+          ...input,
+          session: { ...session, threadRef: { ...threadRef, threadId: ThreadId.make("other") } },
+        },
+        local,
+        "周末",
+      ),
+    ).toEqual([]);
+    expect(searchLibrary(input, local, "   ")).toEqual([]);
+    const hits = searchLibrary(
+      { ...input, messages: [{ ...messages[0]!, streaming: true }] },
+      local,
+      "[a]",
+    );
+    expect(hits).toEqual([]);
+  });
+
+  it("only navigates or prefills a user-selected hit and never sends a message", async () => {
+    const actions: string[] = [];
+    const session: AssistantSession = {
+      threadRef,
+      workspace: tracking,
+      journalSupported: true,
+      draft: (text) => actions.push(text),
+      edit: (editor) => actions.push(editor.type),
+      openSpace: (id) => actions.push(id),
+      openChat: (id) => actions.push(id),
+      openSource: (source) => actions.push(source.kind),
+      discuss: () => actions.push("unexpected"),
+      save: async (change) => {
+        actions.push(change.action);
+        return true;
+      },
+    };
+    const input = { session, messages: [], tasks: [task] };
+    for (const word of ["周末", "work", "research", "checks passed"])
+      openLibraryHit(session, searchLibrary(input, journal, word)[0]!);
+    expect(actions).toEqual(["goal", spaceId, side, "task"]);
+    expect(goalActions({ ...session, workspace }, goal)).toEqual(["editGoal", "discuss"]);
+    const foreign = { ...session, threadRef: { ...threadRef, threadId: main } };
+    expect(goalActions(foreign, goal)).not.toContain("acknowledge");
+    const archived = {
+      ...session,
+      workspace: { ...tracking, chats: [{ ...tracking.chats[0]!, archived: true }] },
+    };
+    expect(canScheduleGoal(session)).toBe(true);
+    expect(canScheduleGoal({ ...session, journalSupported: false })).toBe(false);
+    expect(canScheduleGoal(archived)).toBe(false);
+    expect(goalActions(archived, goal)).not.toContain("snooze");
+    const paused = { ...goal, followUp: { ...goal.followUp, state: "paused" as const } };
+    expect(goalActions(archived, paused)).not.toContain("resume");
+    expect(goalActions(archived, paused)).toContain("cancelReminder");
+    expect(goalActions(session, paused)).toContain("resume");
+    const copy = pavraWorkspaceCopy();
+    await applyGoalAction(foreign, goal, "acknowledge", copy);
+    await applyGoalAction(session, goal, "discuss", copy);
+    expect(actions.slice(4)).toEqual([copy.discussGoal + "\n\n> 周末安排\n> 周五订车票"]);
+  });
   it("delivers unacknowledged items only during local waking hours", () => {
     expect(visibleReminder(journal, 21 * 60 + 59)).toBe(item);
     expect(visibleReminder(journal, 22 * 60)).toBeNull();

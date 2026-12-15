@@ -1,16 +1,18 @@
 import {
+  canScheduleGoal,
   createdChatId,
   editorHeading,
   formChange,
   initialWorkspaceForm,
   projectChoices,
+  validGoalTime,
   workspaceDrawerRows,
   workspaceEditAction,
   workspaceEditConflict,
   type AssistantSession,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
-import { PAVRA_PREFERENCE_CHARS } from "@t3tools/contracts";
+import { PAVRA_PREFERENCE_CHARS, type PavraGoalSchedule } from "@t3tools/contracts";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
@@ -29,6 +31,8 @@ import { uuidv4 } from "../../lib/uuid";
 import { useProjects } from "../../state/entities";
 import { AssistantSpacePageDrawerSection, AssistantSpacePageSheet } from "./AssistantSpacePage";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
+import { GoalScheduleEditor } from "./AssistantGoals";
+import { useNowMinuteMs } from "../../lib/clock";
 
 type CommonProps = { readonly session: AssistantSession; readonly onClose: () => void };
 function Action({
@@ -342,6 +346,9 @@ export function AssistantEditor({
   const jCopy = pavraJournalCopy(messages);
   const { workspace } = session;
   const [form, setForm] = useState(() => initialWorkspaceForm(workspace, editor));
+  const [schedule, setSchedule] = useState<PavraGoalSchedule | null>(null);
+  const canSchedule = editor.type === "goal" && canScheduleGoal(session);
+  const invalidTime = !validGoalTime(schedule, useNowMinuteMs(!!schedule));
   const [initialProfile, setInitialProfile] = useState({
     displayName: workspace.displayName,
     preferences: workspace.preferences,
@@ -359,17 +366,28 @@ export function AssistantEditor({
   const archive = workspaceEditAction(editor, "archive");
   const remove = workspaceEditAction(editor, "remove");
   const chat = editor.type === "chat" ? editor.chat : null;
+  const goal = editor.type === "goal" ? editor.goal : null;
+  const parent =
+    editor.type === "goal"
+      ? (editor.parent ?? workspace.goals.find((row) => row.id === goal?.parentId))
+      : null;
+  const hasChildren = goal && workspace.goals.some((row) => row.parentId === goal.id);
   const reload = () => {
     if (!conflict || conflict === "missing") return;
     session.edit(conflict);
     setInitialProfile({ displayName: workspace.displayName, preferences: workspace.preferences });
     setForm(initialWorkspaceForm(workspace, conflict));
+    setSchedule(null);
     setRemoving(false);
   };
   const submit = async (action: "save" | "archive" | "remove") => {
     if (busy || conflict) return;
     const change =
-      action === "archive" ? archive : action === "remove" ? remove : formChange(editor, form, id);
+      action === "archive"
+        ? archive
+        : action === "remove"
+          ? remove
+          : formChange(editor, form, id, schedule);
     if (!change) return;
     setBusy(true);
     if (await session.save(change)) {
@@ -397,10 +415,15 @@ export function AssistantEditor({
               ? session.journalSupported === true
                 ? jCopy.deleteSpace
                 : copy.removeSpace
-              : copy.removeGoal}
+              : hasChildren
+                ? copy.keepChildren
+                : copy.removeGoal}
           </Text>
         ) : (
           <>
+            {parent ? (
+              <Text className="text-sm text-foreground-secondary">{parent.title}</Text>
+            ) : null}
             <AppTextInput
               accessibilityLabel={copy.name}
               placeholder={copy.name}
@@ -445,7 +468,18 @@ export function AssistantEditor({
                 onPress={() => setForm({ ...form, detail: editor.activity?.text ?? "" })}
               />
             ) : null}
-            {editor.type !== "rename" && !chat?.pageEditor ? (
+            {canSchedule ? (
+              <GoalScheduleEditor
+                goal={goal ?? null}
+                schedule={schedule}
+                onChange={setSchedule}
+                invalid={invalidTime}
+              />
+            ) : null}
+            {schedule && !canSchedule ? (
+              <Text accessibilityRole="alert">{copy.unavailable}</Text>
+            ) : null}
+            {editor.type !== "rename" && !chat?.pageEditor && !parent ? (
               <View className="gap-2">
                 <Text className="text-sm text-foreground-secondary">{label}</Text>
                 <Menu
@@ -514,7 +548,10 @@ export function AssistantEditor({
             label={removing ? copy.remove : copy.save}
             tone={removing ? "danger" : "contrast"}
             loading={busy}
-            disabled={!!conflict || (!removing && !form.title.trim())}
+            disabled={
+              !!conflict ||
+              (!removing && (!form.title.trim() || invalidTime || (!!schedule && !canSchedule)))
+            }
             onPress={() => void submit(removing ? "remove" : "save")}
           />
         </View>

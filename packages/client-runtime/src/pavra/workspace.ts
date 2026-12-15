@@ -8,6 +8,7 @@ import {
   type EnvironmentId,
   type OrchestrationV2ProjectedTurnItem,
   PavraReaction,
+  type PavraGoalSchedule,
   type PavraSource,
   type PavraTaskSummary,
   type PavraWorkspace,
@@ -17,6 +18,19 @@ import {
   type ServerConfig,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import { sameReminder } from "./goalTracking.ts";
+export {
+  canScheduleGoal,
+  goalGroups,
+  goalActions,
+  applyGoalAction,
+  reminderLabel,
+  defaultGoalSchedule,
+  localGoalTime,
+  parseLocalGoalTime,
+  validGoalTime,
+} from "./goalTracking.ts";
 
 export const assistantTabs = ["chat", "feed", "ideas", "goals", "library"] as const;
 export type AssistantTab = (typeof assistantTabs)[number];
@@ -338,6 +352,7 @@ export type WorkspaceEditor =
   | {
       readonly type: "goal";
       readonly goal?: AssistantGoal;
+      readonly parent?: AssistantGoal;
       readonly activity?: AssistantActivity;
       readonly newsDraft?: Pick<AssistantGoal, "title" | "detail">;
       readonly spaceId?: string;
@@ -377,12 +392,22 @@ export function workspaceEditConflict(
     }
     case "goal": {
       const previous = editor.goal;
+      if (!previous && editor.parent) {
+        const parent = workspace.goals.find((row) => row.id === editor.parent?.id);
+        if (!workspace.goalTracking || !parent || parent.completed || parent.parentId)
+          return "missing";
+        return parent.spaceId === editor.parent.spaceId && parent.title === editor.parent.title
+          ? null
+          : { type: "goal", parent };
+      }
       if (!previous) return null;
       const goal = workspace.goals.find((row) => row.id === previous.id);
       if (!goal) return "missing";
       return previous.title === goal.title &&
         previous.detail === goal.detail &&
         previous.spaceId === goal.spaceId &&
+        previous.parentId === goal.parentId &&
+        sameReminder(previous, goal) &&
         previous.completed === goal.completed &&
         (previous.source && sourceKey(previous.source)) === (goal.source && sourceKey(goal.source))
         ? null
@@ -420,12 +445,27 @@ function canReplayChange(
     }
     case "newChat":
       return !after.chats.some((row) => row.threadId === createdChatId(change));
+    case "planGoal":
+    case "goalReminder":
     case "goal":
     case "removeGoal": {
+      if ((change.action === "planGoal" || change.action === "goalReminder") && !after.goalTracking)
+        return false;
+      if (
+        change.action === "planGoal" &&
+        change.parentId &&
+        !after.goals.some(
+          (row) => row.id === change.parentId && !row.completed && row.spaceId === change.spaceId,
+        )
+      )
+        return false;
       const goal = before.goals.find((entry) => entry.id === change.id);
       return goal
-        ? !workspaceEditConflict(after, { type: "goal", goal }, before)
-        : change.action === "goal" && !after.goals.some((row) => row.id === change.id);
+        ? !workspaceEditConflict(after, { type: "goal", goal }, before) &&
+            (change.action !== "goalReminder" ||
+              after.goals.find((row) => row.id === change.id)?.updatedAt === goal.updatedAt)
+        : (change.action === "goal" || change.action === "planGoal") &&
+            !after.goals.some((row) => row.id === change.id);
     }
     case "react":
     case "unreact": {
@@ -482,7 +522,7 @@ export function initialWorkspaceForm(workspace: PavraWorkspace, editor: Workspac
       editor.type === "chat"
         ? (editor.chat?.spaceId ?? editor.spaceId ?? null)
         : editor.type === "goal"
-          ? (editor.goal?.spaceId ?? editor.spaceId ?? null)
+          ? (editor.goal?.spaceId ?? editor.parent?.spaceId ?? editor.spaceId ?? null)
           : null,
   };
 }
@@ -491,6 +531,7 @@ export function formChange(
   editor: WorkspaceEditor,
   form: ReturnType<typeof initialWorkspaceForm>,
   id: string,
+  schedule?: PavraGoalSchedule | null,
 ): PavraWorkspaceChange {
   const title = form.title.trim();
   switch (editor.type) {
@@ -498,9 +539,8 @@ export function formChange(
       return { action: "rename", displayName: title, preferences: form.detail.trim() };
     case "space":
       return { action: "space", id: editor.space?.id ?? id, title, projectId: form.projectId };
-    case "goal":
-      return {
-        action: "goal",
+    case "goal": {
+      const goal = {
         id: editor.goal?.id ?? id,
         title,
         detail: form.detail.trim(),
@@ -508,6 +548,15 @@ export function formChange(
         completed: editor.goal?.completed ?? false,
         spaceId: form.spaceId,
       };
+      return editor.parent || schedule
+        ? {
+            action: "planGoal",
+            ...goal,
+            ...(editor.parent && { parentId: editor.parent.id }),
+            ...(schedule && { schedule }),
+          }
+        : { action: "goal", ...goal };
+    }
     case "chat":
       return editor.chat
         ? {
@@ -532,15 +581,17 @@ export function workspaceDrawerRows(
   showArchived: boolean,
 ) {
   const space = workspace.spaces.find((item) => item.id === spaceId);
-  const query = search.trim().toLowerCase();
-  const matches = (title: string) => title.toLowerCase().includes(query);
+  const query = search.trim();
+  const matches = (title: string) => !query || countThreadSearchOccurrences(title, query) > 0;
   const inSpace = workspace.chats.filter((item) => !space || item.spaceId === space.id);
   const hasArchive = inSpace.some((chat) => chat.archived);
   const archived = hasArchive && showArchived;
   const chats = inSpace.filter((chat) => chat.archived === archived && matches(chat.title));
   const spaces = space ? [] : workspace.spaces.filter((item) => matches(item.title));
   const goals = space
-    ? workspace.goals.filter((goal) => goal.spaceId === space.id && matches(goal.title))
+    ? workspace.goals.filter(
+        (goal) => goal.spaceId === space.id && (matches(goal.title) || matches(goal.detail)),
+      )
     : [];
   return {
     space,
@@ -582,7 +633,7 @@ export function editorHeading(editor: WorkspaceEditor) {
     case "chat":
       return editor.chat ? "editChat" : "newChat";
     case "goal":
-      return editor.goal ? "editGoal" : "newGoal";
+      return editor.goal ? "editGoal" : editor.parent ? "newSubgoal" : "newGoal";
   }
 }
 

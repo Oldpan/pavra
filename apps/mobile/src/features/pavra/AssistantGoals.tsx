@@ -1,0 +1,362 @@
+import { DateTimePicker } from "@expo/ui/community/datetime-picker";
+import IconSquare from "@tabler/icons-react-native/IconSquare";
+import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
+import {
+  applyGoalAction,
+  defaultGoalSchedule,
+  goalActions,
+  goalGroups,
+  reminderLabel,
+  toggleGoal,
+  type AssistantGoal,
+  type AssistantSession,
+} from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraGoalSchedule } from "@t3tools/contracts";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useMessages } from "gt-react-native";
+import { useState } from "react";
+import { Keyboard, Pressable, View } from "react-native";
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import { Menu } from "../../components/ui/Menu";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
+import { cn } from "../../lib/cn";
+import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+export function AssistantGoals({ session }: { readonly session: AssistantSession }) {
+  const copy = pavraWorkspaceCopy(useMessages());
+  const [limit, setLimit] = useState(8);
+  return [false, true].map((completed) => {
+    const groups = goalGroups(session.workspace, completed);
+    if (!groups.length) return null;
+    return (
+      <View key={String(completed)} className="mb-4">
+        <View className="mb-2 min-h-11 flex-row items-center gap-2">
+          <View
+            className={cn(
+              "h-2 w-2 rounded-full",
+              completed ? "bg-foreground-muted" : "bg-adaptive-emerald-600-400",
+            )}
+          />
+          <Text
+            className={cn(
+              "font-t3-medium text-base",
+              completed ? "text-foreground-muted" : "text-adaptive-emerald-600-400",
+            )}
+          >
+            {completed ? copy.done : copy.tracking}
+          </Text>
+          <Text className="text-sm text-foreground-muted">{groups.length}</Text>
+        </View>
+        {groups.slice(0, limit).map(({ goal, subgoals, done, locked }) => (
+          <View key={goal.id} className="mb-3">
+            <GoalRow
+              session={session}
+              goal={goal}
+              locked={locked}
+              progress={subgoals.length ? done + " / " + subgoals.length : null}
+            />
+            {subgoals.length ? (
+              <View className="ml-3 border-l border-border-subtle pl-3">
+                {subgoals.map((child) => (
+                  <GoalRow
+                    key={child.id}
+                    session={session}
+                    goal={child}
+                    locked={completed}
+                    progress={null}
+                  />
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ))}
+        {groups.length > limit ? (
+          <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 12)} />
+        ) : null}
+      </View>
+    );
+  });
+}
+
+function GoalRow({
+  session,
+  goal,
+  locked,
+  progress,
+}: {
+  readonly session: AssistantSession;
+  readonly goal: AssistantGoal;
+  readonly locked: boolean;
+  readonly progress: string | null;
+}) {
+  const copy = pavraWorkspaceCopy(useMessages());
+  const locale = useFormattingLocale();
+  const theme = usePersonalChatTheme();
+  const [pending, setPending] = useState(false);
+  const actions = goalActions(session, goal);
+  const Check = goal.completed ? IconCheckbox : IconSquare;
+  const space = !goal.parentId && session.workspace.spaces.find((item) => item.id === goal.spaceId);
+  const reminder = reminderLabel(goal, copy, locale);
+  const source = goal.source;
+  const reason = locked ? (goal.parentId ? copy.reopenParent : copy.finishChildren) : null;
+  const submit = async (action: (typeof actions)[number] | "toggle") => {
+    if (pending) return;
+    setPending(true);
+    await Promise.resolve(
+      action === "toggle"
+        ? session.save(toggleGoal(goal))
+        : applyGoalAction(session, goal, action, copy),
+    ).finally(() => setPending(false));
+  };
+  return (
+    <View className="flex-row items-start">
+      <Pressable
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked: goal.completed, disabled: locked || pending }}
+        accessibilityLabel={goal.title}
+        accessibilityHint={reason ?? (goal.completed ? copy.reopen : copy.markDone)}
+        className={cn("min-h-12 w-11 pt-2 active:opacity-60", locked && "opacity-40")}
+        disabled={locked || pending}
+        onPress={() => void submit("toggle")}
+      >
+        <Check color={theme.timestampColor} size={24} />
+      </Pressable>
+      <View className="min-w-0 flex-1">
+        <Pressable
+          accessibilityRole="button"
+          className="min-h-12 gap-1 py-2 active:opacity-60"
+          onPress={() => session.edit({ type: "goal", goal })}
+        >
+          <Text
+            className={cn(
+              goal.parentId ? "text-base" : "font-t3-medium text-base",
+              goal.completed && "text-foreground-muted line-through",
+            )}
+          >
+            {goal.title}
+          </Text>
+          {goal.detail ? (
+            <Text numberOfLines={3} className="text-sm leading-relaxed text-foreground-secondary">
+              {goal.detail}
+            </Text>
+          ) : null}
+          {space || progress ? (
+            <Text numberOfLines={2} className="text-xs text-foreground-muted">
+              {[progress, space && space.title].filter(Boolean).join(" · ")}
+            </Text>
+          ) : null}
+          {reminder ? (
+            <Text
+              className={cn(
+                "text-sm",
+                goal.followUp?.state === "due"
+                  ? "text-warning-foreground"
+                  : "text-foreground-secondary",
+              )}
+            >
+              {reminder}
+            </Text>
+          ) : null}
+        </Pressable>
+        {source ? (
+          <Pressable
+            accessibilityRole="button"
+            className="min-h-11 justify-center active:opacity-60"
+            onPress={() => session.openSource(source, goal.detail || goal.title)}
+          >
+            <Text className="text-sm text-primary-text">{copy.source}</Text>
+          </Pressable>
+        ) : null}
+      </View>
+      <Menu
+        accessibilityLabel={copy.goalActions + " · " + goal.title}
+        actions={actions.map((action) => ({ id: action, title: copy[action] }))}
+        onPressAction={({ nativeEvent: { event } }) => {
+          const action = actions.find((id) => id === event);
+          if (action) void submit(action);
+        }}
+      >
+        <View className="h-12 w-11 items-center justify-center">
+          <SymbolView name="ellipsis" size={20} tintColorClassName="accent-foreground-muted" />
+        </View>
+      </Menu>
+    </View>
+  );
+}
+
+export function GoalScheduleEditor({
+  goal,
+  schedule,
+  onChange,
+  invalid,
+}: {
+  readonly goal: AssistantGoal | null;
+  readonly schedule: PavraGoalSchedule | null;
+  readonly onChange: (value: PavraGoalSchedule | null) => void;
+  readonly invalid: boolean;
+}) {
+  const copy = pavraWorkspaceCopy(useMessages());
+  const locale = useFormattingLocale();
+  const [picker, setPicker] = useState<"date" | "time" | null>(null);
+  if (goal?.completed) return null;
+  const label = goal && reminderLabel(goal, copy, locale);
+  const date = schedule && new Date(schedule.startAt);
+  return (
+    <View className="gap-2">
+      {!schedule && label ? (
+        <Text className="text-sm text-foreground-secondary">{label}</Text>
+      ) : null}
+      {!goal?.followUpElsewhere && !schedule ? (
+        <Button
+          label={goal?.followUp ? copy.reschedule : copy.schedule}
+          icon="calendar.badge.clock"
+          onPress={() => {
+            Keyboard.dismiss();
+            onChange(defaultGoalSchedule(Date.now(), goal?.followUp));
+          }}
+        />
+      ) : null}
+      {schedule && date ? (
+        <>
+          <View className="flex-row flex-wrap items-center justify-between gap-2">
+            <Text className="font-t3-medium text-sm">{copy.startAt}</Text>
+            <Button
+              size="compact"
+              tone="text"
+              label={copy.undoSchedule}
+              onPress={() => {
+                setPicker(null);
+                onChange(null);
+              }}
+            />
+          </View>
+          {(["date", "time"] as const).map((part) => {
+            const value = new Intl.DateTimeFormat(
+              locale,
+              part === "date" ? { dateStyle: "medium" } : { hour: "numeric", minute: "2-digit" },
+            ).format(date);
+            return (
+              <Pressable
+                key={part}
+                accessibilityRole="button"
+                className="min-h-12 flex-row items-center justify-between gap-3 rounded-2xl bg-subtle px-4 active:opacity-70"
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setPicker(part);
+                }}
+              >
+                <Text className="text-sm">{copy[part]}</Text>
+                <Text className="min-w-0 flex-1 text-right text-sm text-foreground-secondary">
+                  {value}
+                </Text>
+              </Pressable>
+            );
+          })}
+          {picker ? (
+            <DateTimePicker
+              value={date}
+              mode={picker}
+              display="default"
+              onDismiss={() => setPicker(null)}
+              onValueChange={(_, selection) => {
+                setPicker(null);
+                const next = new Date(schedule.startAt);
+                if (picker === "date")
+                  next.setFullYear(
+                    selection.getFullYear(),
+                    selection.getMonth(),
+                    selection.getDate(),
+                  );
+                else next.setHours(selection.getHours(), selection.getMinutes(), 0, 0);
+                onChange({ ...schedule, startAt: next.toISOString() });
+              }}
+            />
+          ) : null}
+          <View className="flex-row flex-wrap gap-2">
+            {(["once", "daily", "weekly"] as const).map((repeat) => (
+              <Pressable
+                key={repeat}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: schedule.repeat === repeat }}
+                className={cn(
+                  "min-h-11 min-w-14 items-center justify-center rounded-full px-3",
+                  schedule.repeat === repeat ? "bg-foreground" : "bg-subtle",
+                )}
+                onPress={() => onChange({ ...schedule, repeat })}
+              >
+                <Text
+                  className={cn(
+                    "text-sm",
+                    schedule.repeat === repeat ? "text-screen" : "text-foreground",
+                  )}
+                >
+                  {copy[repeat]}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          {invalid ? (
+            <Text accessibilityRole="alert" className="text-sm text-warning-foreground">
+              {copy.futureTime}
+            </Text>
+          ) : null}
+          <Text className="text-sm text-foreground-secondary">
+            {schedule.timeZone} · {copy.reminderHint}
+          </Text>
+        </>
+      ) : null}
+    </View>
+  );
+}
+
+export function GoalNotice({
+  session,
+  goal,
+}: {
+  readonly session: AssistantSession;
+  readonly goal: AssistantGoal;
+}) {
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const [pending, setPending] = useState(false);
+  const respond = async (action: "snooze" | "acknowledge") => {
+    if (pending) return;
+    setPending(true);
+    await Promise.resolve(applyGoalAction(session, goal, action, copy)).finally(() =>
+      setPending(false),
+    );
+  };
+  return (
+    <View className="min-w-0 flex-1 flex-row items-center gap-1">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLiveRegion="polite"
+        className="min-h-11 min-w-0 flex-1 flex-row items-center gap-1 active:opacity-60"
+        onPress={() => session.edit({ type: "goal", goal })}
+      >
+        <SymbolView name="bell.badge" size={15} tintColorClassName="accent-foreground-secondary" />
+        <Text numberOfLines={2} className="min-w-0 flex-1 font-t3-medium text-sm">
+          {goal.title}
+        </Text>
+      </Pressable>
+      <Button
+        size="compact"
+        tone="text"
+        icon="clock"
+        accessibilityLabel={copy.snooze}
+        label={formatDuration(3_600_000, m)}
+        disabled={pending}
+        onPress={() => void respond("snooze")}
+      />
+      <Button
+        size="compact"
+        label={copy.acknowledge}
+        disabled={pending}
+        onPress={() => void respond("acknowledge")}
+      />
+    </View>
+  );
+}

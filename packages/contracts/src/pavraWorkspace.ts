@@ -35,6 +35,21 @@ export const PavraReaction = Schema.Literals(["👍", "❤️", "😂", "😮", 
 export type PavraReaction = typeof PavraReaction.Type;
 const space = { id, title, projectId: Schema.NullOr(ProjectId) };
 const chat = { threadId: ThreadId, title, spaceId, archived: Schema.Boolean };
+const instant = Schema.String.check(Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/));
+export const PavraGoalSchedule = Schema.Struct({
+  startAt: instant,
+  timeZone: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+  repeat: Schema.Literals(["once", "daily", "weekly"]),
+});
+export type PavraGoalSchedule = typeof PavraGoalSchedule.Type;
+// The server owns routing and delivery state. A client can only choose the schedule.
+const followUp = Schema.Struct({
+  ...PavraGoalSchedule.fields,
+  threadId: ThreadId,
+  state: Schema.Literals(["scheduled", "due", "paused", "acknowledged"]),
+  nextAt: instant,
+  acknowledgedAt: Schema.optionalKey(instant),
+});
 const goal = {
   id,
   title,
@@ -54,6 +69,7 @@ export const PavraWorkspace = Schema.Struct({
   version: Schema.Literal(1),
   revision,
   mainThreadId: ThreadId,
+  goalTracking: Schema.optionalKey(Schema.Literal(true)),
   displayName: name,
   preferences,
   reactions: Schema.Array(Schema.Struct(reaction)).check(
@@ -70,9 +86,16 @@ export const PavraWorkspace = Schema.Struct({
       pageEditor: Schema.optionalKey(Schema.Literal(true)),
     }),
   ).check(Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.chats)),
-  goals: Schema.Array(Schema.Struct({ ...goal, updatedAt: IsoDateTime })).check(
-    Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.goals),
-  ),
+  goals: Schema.Array(
+    Schema.Struct({
+      ...goal,
+      updatedAt: IsoDateTime,
+      parentId: Schema.optionalKey(id),
+      followUp: Schema.optionalKey(followUp),
+      // Projected in other conversations instead of the owner and reminder details.
+      followUpElsewhere: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ).check(Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.goals)),
   saved: Schema.Array(Schema.Struct({ ...saved, updatedAt: IsoDateTime })).check(
     Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.saved),
   ),
@@ -108,6 +131,19 @@ export const PavraWorkspaceChange = Schema.Union([
   Schema.Struct({ action: Schema.Literal("space"), ...space }),
   Schema.Struct({ action: Schema.Literal("removeSpace"), id }),
   Schema.Struct({ action: Schema.Literal("goal"), ...goal }),
+  // Keep the legacy edit intact. An older server must reject a new plan rather than
+  // silently saving a flat goal without the requested reminder.
+  Schema.Struct({
+    action: Schema.Literal("planGoal"),
+    ...goal,
+    parentId: Schema.optionalKey(id),
+    schedule: Schema.optionalKey(PavraGoalSchedule),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("goalReminder"),
+    id,
+    response: Schema.Literals(["acknowledge", "snooze", "pause", "resume", "cancel"]),
+  }),
   Schema.Struct({ action: Schema.Literal("removeGoal"), id }),
   Schema.Struct({ action: Schema.Literal("react"), ...reaction }),
   Schema.Struct({ action: Schema.Literal("unreact"), source: messageSource }),

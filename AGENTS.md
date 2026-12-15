@@ -9,11 +9,12 @@ Use this checkout’s client and server, fresh test profiles and free loopback p
 - **Start** with `git status -sb` and `git fetch origin`. Preserve local changes. Base work on `origin/pavra/main`. Small fixes can land directly on `pavra/main`. Branch per feature or parallel task. Reserve `main` for [upstream sync](docs/operations/pavra.md#verification-and-upstream-sync).
 - **Spark** leads development, including backend, assistant and cross-machine tasks. Prefix dev, build and test commands with `.pavra-next/run`.
 - **Mac** handles Electron development, review and Android builds.
+- Maintain **English and Chinese** for new Pavra copy. Preserve existing translations and leave GT's generated English defaults for other locales.
 - **Before pushing**, run focused tests and `vp run check:changed <base-sha>`. Use GitHub noreply for author and committer. Sync code via GitHub. Hand off the branch, exact SHA, results and gaps.
 
 ## Verifying
 
-On Mac, [verify](AGENTS.t3.md#verifying) the same SHA in Electron and the Android emulator. Check affected flows, especially Chinese layouts, pairing, isolation between main and side chats, and cross-machine tasks. Test protocol changes with older clients and servers.
+On Mac, [verify](AGENTS.t3.md#verifying) the same SHA in Electron and the Android emulator. Check affected flows, especially Chinese and English layouts, pairing, isolation between main and side chats, and cross-machine tasks. Test protocol changes with older clients and servers.
 
 ## Release
 

@@ -48,6 +48,7 @@ import * as CommandReceipts from "../persistence/OrchestrationCommandReceipts.ts
 import { ProjectService } from "../project/ProjectService.ts";
 import { layerEmpty as layerEmptyProviders } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as PavraAssistant from "./PavraAssistant.ts";
 import * as PavraTaskEngine from "./PavraTaskEngine.ts";
 import * as PavraJournalService from "./PavraJournalService.ts";
@@ -408,6 +409,209 @@ function collectWorkspaceStream(
   });
 }
 
+it.effect(
+  "schedules only in the originating conversation and acknowledges once across devices",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      yield* Effect.promise(() => writeNetworkFile(stateDir, "coordinator"));
+      const harness = makeHarness({ stateDir });
+      const assistant = yield* harness.buildAssistant();
+      yield* assistant.provision;
+      const { threadId: main } = yield* assistant.request({ action: "open" });
+      yield* assistant.updateWorkspace({
+        threadId: main,
+        revision: 0,
+        change: { action: "newChat", id: UUID_1, title: "Trip", spaceId: null },
+      });
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      const start = DateTime.toEpochMillis(yield* DateTime.now);
+      const startAt = DateTime.formatIso(DateTime.makeUnsafe(start + 60_000));
+      const change = {
+        action: "planGoal",
+        id: UUID_2,
+        title: "Follow up",
+        detail: "",
+        source: null,
+        completed: false,
+        spaceId: null,
+        schedule: { startAt, timeZone: "Asia/Shanghai", repeat: "once" },
+      } as const;
+      const launches = harness.launchedInputs.length;
+      const dispatches = harness.dispatchedCommands.length;
+      yield* assistant.updateWorkspace({ threadId: side, revision: 1, change });
+      const phone = yield* collectWorkspaceStream(assistant, side);
+      const mac = yield* collectWorkspaceStream(assistant, side);
+      const before = Result.getOrThrow(yield* phone.take);
+      expect(Result.getOrThrow(yield* mac.take)).toEqual(before);
+      expect(before.goals[0]?.followUp).toMatchObject({
+        threadId: side,
+        state: "scheduled",
+        nextAt: startAt,
+      });
+      yield* TestClock.adjust("40 seconds");
+      expect(Option.getOrThrow(yield* firstWorkspace(assistant, side)).revision).toBe(2);
+      yield* TestClock.adjust("30 seconds");
+      const due = Result.getOrThrow(yield* phone.take);
+      expect(Result.getOrThrow(yield* mac.take)).toEqual(due);
+      expect(due.revision).toBe(3);
+      expect(due.goals[0]?.followUp?.state).toBe("due");
+      const foreign = Option.getOrThrow(yield* firstWorkspace(assistant, main));
+      expect(foreign.goals[0]?.followUp).toBeUndefined();
+      expect(foreign.goals[0]?.followUpElsewhere).toBe(true);
+      const ack = { action: "goalReminder", id: UUID_2, response: "acknowledge" } as const;
+      expect(
+        Result.isFailure(
+          yield* Effect.result(
+            assistant.updateWorkspace({ threadId: main, revision: 3, change: ack }),
+          ),
+        ),
+      ).toBe(true);
+      const confirm = assistant
+        .updateWorkspace({ threadId: side, revision: 3, change: ack })
+        .pipe(Effect.result);
+      const both = yield* Effect.all([confirm, confirm], { concurrency: "unbounded" });
+      expect(both.filter(Result.isSuccess)).toHaveLength(1);
+      const recorded = Result.getOrThrow(yield* mac.take);
+      expect(Result.getOrThrow(yield* phone.take)).toEqual(recorded);
+      expect(recorded.goals[0]?.followUp?.state).toBe("acknowledged");
+      expect(recorded.goals[0]?.completed).toBe(false);
+      yield* TestClock.adjust("30 seconds");
+      expect(Option.getOrThrow(yield* firstWorkspace(assistant, side))).toEqual(recorded);
+      expect(harness.launchedInputs).toHaveLength(launches);
+      expect(harness.dispatchedCommands).toHaveLength(dispatches);
+      yield* phone.stop;
+      yield* mac.stop;
+    }).pipe(Effect.provide(Scheduler.layer)),
+);
+
+it.effect(
+  "coalesces missed reminders on startup and never transfers them to a replacement chat",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      const harness = makeHarness({ stateDir });
+      const original = yield* harness.buildAssistant();
+      const { threadId: main } = yield* original.request({ action: "open" });
+      const plan = {
+        action: "planGoal",
+        id: UUID_2,
+        title: "Next meeting",
+        source: null,
+        completed: false,
+        spaceId: null,
+        detail: "",
+        schedule: {
+          startAt: "2026-12-02T01:00:00.000Z",
+          timeZone: "Asia/Shanghai",
+          repeat: "daily",
+        },
+      } as const;
+      yield* TestClock.setTime(Date.parse("2026-12-01T12:00:00.000Z"));
+      yield* original.updateWorkspace({ threadId: main, revision: 0, change: plan });
+      yield* TestClock.setTime(Date.parse("2026-12-08T16:00:00.000Z"));
+      yield* Effect.gen(function* () {
+        const restarted = yield* harness.buildAssistant();
+        const stream = yield* collectWorkspaceStream(restarted, main);
+        const snapshot = Result.getOrThrow(yield* stream.take);
+        const due = snapshot.revision === 1 ? Result.getOrThrow(yield* stream.take) : snapshot;
+        expect(due.revision).toBe(2);
+        expect(due.goals[0]?.followUp).toMatchObject({
+          state: "due",
+          nextAt: plan.schedule.startAt,
+        });
+        expect(harness.launchedInputs).toHaveLength(1);
+        yield* stream.stop;
+      }).pipe(Effect.provide(Scheduler.layer));
+      harness.threadMap.get(main)!.deletedAt = yield* DateTime.now;
+      const { threadId: next } = yield* original.request({ action: "open" });
+      const replaced = Option.getOrThrow(yield* firstWorkspace(original, next));
+      expect(replaced.goals[0]?.title).toBe(plan.title);
+      expect(replaced.goals[0]?.followUp).toBeUndefined();
+      expect(replaced.goals[0]?.followUpElsewhere).toBeUndefined();
+      yield* original.updateWorkspace({
+        threadId: next,
+        revision: replaced.revision,
+        change: {
+          ...plan,
+          schedule: { ...plan.schedule, startAt: "2026-12-09T10:00:00.000Z" },
+        },
+      });
+      const fresh = Option.getOrThrow(yield* firstWorkspace(original, next));
+      expect(fresh.goals[0]?.followUp).toMatchObject({ threadId: next, state: "scheduled" });
+    }),
+);
+
+it.effect(
+  "retains paused reminders in the archived chat and releases their slot after deletion",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      const harness = makeHarness({ stateDir });
+      const assistant = yield* harness.buildAssistant();
+      const { threadId: main } = yield* assistant.request({ action: "open" });
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      const chat = { title: "My chat", spaceId: null };
+      const plan = {
+        action: "planGoal",
+        id: UUID_2,
+        title: "Call",
+        source: null,
+        completed: false,
+        spaceId: null,
+        detail: "",
+        schedule: {
+          startAt: "2026-12-02T01:00:00.000Z",
+          timeZone: "Asia/Shanghai",
+          repeat: "daily",
+        },
+      } as const;
+      yield* assistant.updateWorkspace({
+        threadId: main,
+        revision: 0,
+        change: { action: "newChat", id: UUID_1, ...chat },
+      });
+      yield* assistant.updateWorkspace({ threadId: side, revision: 1, change: plan });
+      yield* assistant.updateWorkspace({
+        threadId: side,
+        revision: 2,
+        change: { action: "goalReminder", id: UUID_2, response: "pause" },
+      });
+      yield* assistant.updateWorkspace({
+        threadId: main,
+        revision: 3,
+        change: { action: "chat", threadId: side, archived: true, ...chat },
+      });
+      expect(
+        Result.isFailure(
+          yield* Effect.result(
+            assistant.updateWorkspace({
+              threadId: side,
+              revision: 4,
+              change: { action: "goalReminder", id: UUID_2, response: "resume" },
+            }),
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        Result.isFailure(
+          yield* Effect.result(
+            assistant.updateWorkspace({ threadId: main, revision: 4, change: plan }),
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        Option.getOrThrow(yield* firstWorkspace(assistant, side)).goals[0]?.followUp?.state,
+      ).toBe("paused");
+      harness.threadMap.get(side)!.deletedAt = yield* DateTime.now;
+      const afterDelete = Option.getOrThrow(yield* firstWorkspace(assistant, main));
+      expect(afterDelete.goals[0]?.followUpElsewhere).toBeUndefined();
+      yield* assistant.updateWorkspace({ threadId: main, revision: 4, change: plan });
+      const reset = Option.getOrThrow(yield* firstWorkspace(assistant, main));
+      expect(reset.goals[0]?.followUp?.threadId).toBe(main);
+    }),
+);
+
 it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on members", () =>
   Effect.gen(function* () {
     const standaloneDir = yield* Effect.promise(makeTempStateDir);
@@ -475,6 +679,7 @@ it.effect(
         version: 1,
         revision: 0,
         mainThreadId: opened.threadId,
+        goalTracking: true,
         displayName: "Pavra",
         preferences: "",
         reactions: [],

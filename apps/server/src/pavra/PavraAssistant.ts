@@ -41,6 +41,8 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import * as CommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import * as DueHint from "../scheduling/DueHint.ts";
+import { Scheduler } from "../scheduling/Scheduler.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   isAssistantFileError,
@@ -62,6 +64,12 @@ import {
 } from "./assistantWorkspace.ts";
 
 import { taskLedger } from "./taskLedger.ts";
+import {
+  markGoalsDue,
+  nextGoalReminder,
+  projectGoals,
+  retainGoalReminders,
+} from "./goalTracking.ts";
 import { editorChat, editorId, pageFile, type Page, type Space } from "./journalStore.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
 
@@ -198,6 +206,7 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const network = yield* Effect.promise(() => readNetwork(config.stateDir));
   const workspaceStore = assistantWorkspaceStore(config.stateDir);
+  const goalHint = DueHint.make();
   const workspaceChanges = yield* PubSub.sliding<WorkspaceBroadcast>(64);
   let workspaceSeq = 0;
   let personalProjectId: Binding["projectId"] | null = null;
@@ -210,6 +219,13 @@ export const make = Effect.gen(function* () {
     binding: Binding,
     stored?: StoredWorkspace,
   ) {
+    yield* goalHint.invalidate;
+    if (stored)
+      yield* goalHint.record(
+        yield* goalHint.version,
+        nextGoalReminder(stored.goals),
+        DateTime.toEpochMillis(yield* DateTime.now),
+      );
     workspaceSeq += 1;
     const snapshot = stored
       ? yield* Effect.cached(
@@ -390,6 +406,38 @@ export const make = Effect.gen(function* () {
     return (yield* resolveRole(role)).binding;
   }, Effect.mapError(toDispatchError));
 
+  // No provider turn, push notification, or machine dispatch. A due reminder is
+  // durable workspace state until its own conversation acknowledges it.
+  const runDueGoals = Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
+    if (yield* goalHint.isIdle(nowMs)) return;
+    yield* serial.withPermits(1)(
+      Effect.gen(function* () {
+        const active = yield* resolve("personal").pipe(Effect.option);
+        if (Option.isNone(active)) {
+          yield* goalHint.record(yield* goalHint.version, Infinity, nowMs);
+          return;
+        }
+        const binding = active.value;
+        const stored = yield* files(() => workspaceStore.read(binding));
+        const activeGoals = stored.goals.some((row) => row.followUp)
+          ? (yield* projectWorkspace(binding, stored)).goals
+          : stored.goals;
+        const goals = markGoalsDue(activeGoals, DateTime.formatIso(now));
+        if (goals !== stored.goals) {
+          const next = { ...stored, revision: stored.revision + 1, goals };
+          yield* Effect.uninterruptible(
+            files(() => workspaceStore.write(binding, next)).pipe(
+              Effect.andThen(publishWorkspace(binding, next)),
+            ),
+          );
+        }
+        yield* goalHint.record(yield* goalHint.version, nextGoalReminder(goals), nowMs);
+      }),
+    );
+  }).pipe(Effect.mapError(toWorkspaceError));
+
   // An unavailable binding or a failed read is transient. Only an authoritative
   // replacement, an absent registration or a deleted thread retires a route.
   const retiredTaskOrigins = Effect.fn("PavraAssistant.retiredTaskOrigins")(function* (
@@ -523,6 +571,7 @@ export const make = Effect.gen(function* () {
       version: stored.version,
       revision: stored.revision,
       mainThreadId: binding.threadId,
+      goalTracking: true,
       displayName: stored.displayName,
       preferences: stored.preferences,
       reactions: stored.reactions,
@@ -542,7 +591,7 @@ export const make = Effect.gen(function* () {
           updatedAt,
           ...(spaceId && editors.get(spaceId) === threadId ? { pageEditor: true as const } : {}),
         })),
-      goals: stored.goals,
+      goals: retainGoalReminders(stored.goals, binding.threadId, visible),
       saved: stored.saved,
     };
     return workspace;
@@ -550,6 +599,7 @@ export const make = Effect.gen(function* () {
 
   const forCaller = (workspace: PavraWorkspace, threadId: ThreadId): PavraWorkspace => ({
     ...workspace,
+    goals: projectGoals(workspace.goals, threadId),
     reactions: workspace.reactions.filter((entry) => entry.source.threadId === threadId),
   });
 
@@ -695,7 +745,10 @@ export const make = Effect.gen(function* () {
         ) {
           return yield* failed("Choose an active, unarchived local project for this space.");
         }
-      } else if (change.action === "goal" && change.source !== null) {
+      } else if (
+        (change.action === "goal" || change.action === "planGoal") &&
+        change.source !== null
+      ) {
         const existing = current.goals.find((entry) => entry.id === change.id);
         if (
           (!existing || !sameOptionalSource(existing.source, change.source)) &&
@@ -729,13 +782,31 @@ export const make = Effect.gen(function* () {
 
       const now = DateTime.formatIso(yield* DateTime.now);
       let base = current;
-      if (change.action === "newChat" && current.chats.length > 0) {
-        const visible = new Set(
-          (yield* projectWorkspace(binding, current)).chats.map((row) => row.threadId),
-        );
-        base = { ...current, chats: current.chats.filter((row) => visible.has(row.threadId)) };
+      if (
+        (change.action === "newChat" && current.chats.length > 0) ||
+        (change.action === "planGoal" && change.schedule)
+      ) {
+        const projected = yield* projectWorkspace(binding, current);
+        const visible = new Set(projected.chats.map((row) => row.threadId));
+        base = {
+          ...current,
+          goals: projected.goals,
+          ...(change.action === "newChat" && {
+            chats: current.chats.filter((row) => visible.has(row.threadId)),
+          }),
+        };
       }
-      const outcome = applyWorkspaceChange(base, change, now);
+      if ((change.action === "planGoal" && change.schedule) || change.action === "goalReminder") {
+        const owner = yield* resolvePersonalConversation(input.threadId);
+        if (
+          owner.archived &&
+          (change.action === "planGoal" ||
+            change.response === "resume" ||
+            change.response === "snooze")
+        )
+          return yield* failed("Restore this conversation to schedule reminders.");
+      }
+      const outcome = applyWorkspaceChange(base, change, now, input.threadId);
       if (!outcome.ok) return yield* failed(outcome.message);
       if (!outcome.changed) return;
 
@@ -891,6 +962,9 @@ export const make = Effect.gen(function* () {
     serial.withPermits(1),
     Effect.mapError(toDispatchError),
   );
+  const scheduler = yield* Effect.serviceOption(Scheduler);
+  if (network?.role !== "member" && Option.isSome(scheduler))
+    yield* scheduler.value.register("pavra.goal-reminders", runDueGoals);
   return PavraAssistant.of({
     request,
     provision,

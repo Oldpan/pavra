@@ -1,15 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
-import IconSquare from "@tabler/icons-react-native/IconSquare";
-import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import {
   assistantMessages,
   ideaPreview,
   workspaceContent,
   sourceKey,
   saveChange,
-  toggleGoal,
   type AssistantActivity,
   type AssistantTab,
   type AssistantSession,
@@ -36,6 +33,8 @@ import {
   AssistantJournalPreferencesToggle,
   AssistantJournalStream,
 } from "./AssistantJournal";
+import { AssistantGoals } from "./AssistantGoals";
+import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { PavraTaskSheet } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
@@ -183,7 +182,6 @@ function Goals({ session, tasks }: PageProps) {
   const taskCopy = pavraTaskCopy(m);
   const format = useMessageTimeFormatter();
   const { workspace, edit, openSource } = session;
-  const theme = usePersonalChatTheme();
   const [limit, setLimit] = useState(8);
   return (
     <>
@@ -193,96 +191,7 @@ function Goals({ session, tasks }: PageProps) {
           <Button label={copy.newGoal} icon="plus" onPress={() => edit({ type: "goal" })} />
         </View>
       ) : null}
-      {[false, true].map((done) => {
-        const goals = workspace.goals.filter((goal) => goal.completed === done);
-        if (!goals.length) return null;
-        return (
-          <View key={String(done)} className="mb-4">
-            <View className="mb-2 min-h-11 flex-row items-center gap-2">
-              <View
-                className={cn(
-                  "h-2 w-2 rounded-full",
-                  done ? "bg-foreground-muted" : "bg-adaptive-emerald-600-400",
-                )}
-              />
-              <Text
-                className={cn(
-                  "font-t3-medium text-base",
-                  done ? "text-foreground-muted" : "text-adaptive-emerald-600-400",
-                )}
-              >
-                {done ? copy.done : copy.tracking}
-              </Text>
-              <Text className="text-sm text-foreground-muted">{goals.length}</Text>
-            </View>
-            {goals.slice(0, limit).map((goal) => {
-              const source = goal.source;
-              const space = workspace.spaces.find((item) => item.id === goal.spaceId);
-              const Check = done ? IconCheckbox : IconSquare;
-              return (
-                <View key={goal.id} className="mb-3 flex-row items-start">
-                  <Pressable
-                    accessibilityRole="checkbox"
-                    accessibilityState={{ checked: done }}
-                    accessibilityLabel={goal.title}
-                    accessibilityHint={done ? copy.reopen : copy.markDone}
-                    className="min-h-12 w-12 pt-2 active:opacity-60"
-                    onPress={() => void session.save(toggleGoal(goal))}
-                  >
-                    <Check color={theme.timestampColor} size={24} />
-                  </Pressable>
-                  <View className="min-w-0 flex-1">
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => edit({ type: "goal", goal })}
-                      className="min-h-12 gap-1 pt-2 active:opacity-60"
-                    >
-                      <Text
-                        className={cn(
-                          "font-t3-medium text-base",
-                          done && "text-foreground-muted line-through",
-                        )}
-                      >
-                        {goal.title}
-                      </Text>
-                      {goal.detail ? (
-                        <Text
-                          numberOfLines={3}
-                          className="text-sm leading-relaxed text-foreground-secondary"
-                        >
-                          {goal.detail}
-                        </Text>
-                      ) : null}
-                      {space ? (
-                        <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                          {space.title}
-                        </Text>
-                      ) : null}
-                    </Pressable>
-                    {source ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        className="min-h-11 justify-center active:opacity-60"
-                        onPress={() => openSource(source, goal.detail || goal.title)}
-                      >
-                        <Text className="text-sm text-primary-text">{copy.source}</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                  <IconButton
-                    icon="ellipsis"
-                    label={copy.editGoal + " · " + goal.title}
-                    onPress={() => edit({ type: "goal", goal })}
-                  />
-                </View>
-              );
-            })}
-            {goals.length > limit ? (
-              <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 12)} />
-            ) : null}
-          </View>
-        );
-      })}
+      <AssistantGoals session={session} />
       {tasks.length ? (
         <View className="mt-3 border-t border-border-subtle pt-5">
           <Text accessibilityRole="header" className="mb-3 font-t3-semibold text-lg">
@@ -344,15 +253,21 @@ function Content({
 }) {
   const copy = pavraWorkspaceCopy(useMessages());
   const rows = useAtomValue(environmentThreadDetails.visibleTurnItemsAtom(session.threadRef));
+  const messages = assistantMessages(rows);
   const { files, feed, ideas } = workspaceContent(
     session.threadRef.threadId,
     session.workspace,
-    assistantMessages(rows),
+    messages,
     tasks,
   );
   const [limit, setLimit] = useState(12);
   const format = useMessageTimeFormatter();
-  if (tab === "library") return <Library files={files} session={session} tasks={tasks} />;
+  if (tab === "library")
+    return (
+      <AssistantLibrarySearch session={session} messages={messages} tasks={tasks}>
+        <Library files={files} session={session} tasks={tasks} />
+      </AssistantLibrarySearch>
+    );
   const entries = tab === "ideas" ? ideas : saved ? feed.filter((item) => item.saved) : feed;
   return (
     <>

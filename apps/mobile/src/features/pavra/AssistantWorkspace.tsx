@@ -6,7 +6,7 @@ import IconBulb from "@tabler/icons-react-native/IconBulb";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconApps from "@tabler/icons-react-native/IconApps";
 import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
-import { visibleReminder } from "@t3tools/client-runtime/pavra/journal";
+import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
 import {
   assistantTabs,
   saveWorkspaceChange,
@@ -50,6 +50,7 @@ import {
   useAssistantDraft,
 } from "./AssistantActions";
 import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
+import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages } from "./AssistantPages";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
@@ -331,12 +332,18 @@ function JournalNotice({
     progress._tag === "Success" && progress.value.threadId === threadRef.threadId
       ? progress.value
       : null;
-  const now = new Date(useNowMinuteMs(!!journal?.reminders.length));
+  const now = new Date(
+    useNowMinuteMs(
+      !!journal?.reminders.length || workspace.goals.some((row) => row.followUp?.state === "due"),
+    ),
+  );
   const [pending, setPending] = useState(false);
   const spaceId = workspace.chats.find(
     (item) => item.threadId === threadRef.threadId && item.pageEditor,
   )?.spaceId;
-  const item = journal && visibleReminder(journal, now.getHours() * 60 + now.getMinutes());
+  const localMinutes = now.getHours() * 60 + now.getMinutes();
+  const goal = journal && visibleGoalReminder(workspace, journal, localMinutes);
+  const item = !goal && journal && visibleReminder(journal, localMinutes);
   const acknowledge = async () => {
     if (!journal || !item || pending) return;
     setPending(true);
@@ -352,12 +359,13 @@ function JournalNotice({
     if (result._tag !== "Success" && navigation.isFocused())
       Dialog.alert(pavraWorkspaceCopy(m).saveError);
   };
-  if (!spaceId && !item) return null;
+  if (!spaceId && !item && !goal) return null;
   return (
     <View className="flex-row items-center justify-center gap-2 px-4 pb-1">
       {spaceId ? (
         <Button size="compact" label={labels.page} onPress={() => session.openSpace(spaceId)} />
       ) : null}
+      {goal ? <GoalNotice key={goal.id} session={session} goal={goal} /> : null}
       {item ? (
         <>
           <Pressable

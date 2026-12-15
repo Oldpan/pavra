@@ -46,6 +46,7 @@ export function workspaceFrame(
   if (
     !previous ||
     previous.mainThreadId !== next.mainThreadId ||
+    previous.goalTracking !== next.goalTracking ||
     next.revision <= previous.revision
   )
     return next;

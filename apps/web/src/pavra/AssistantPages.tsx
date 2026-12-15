@@ -4,7 +4,6 @@ import {
   ideaPreview,
   saveChange,
   sourceKey,
-  toggleGoal,
   workspaceContent,
   type AssistantSession,
   type AssistantTab,
@@ -16,7 +15,6 @@ import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { useMessages } from "gt-react";
 import {
-  CheckSquare2Icon,
   ChevronRightIcon,
   EllipsisIcon,
   FileTextIcon,
@@ -28,7 +26,6 @@ import {
   MessageCircleIcon,
   MonitorIcon,
   PlusIcon,
-  SquareIcon,
 } from "lucide-react";
 import { useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
@@ -37,6 +34,8 @@ import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { useThreadVisibleTurnItems } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
+import { AssistantGoals } from "./AssistantGoals";
+import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { AssistantJournalFeedPage, AssistantJournalLibrarySections } from "./AssistantJournal";
 
 interface Props {
@@ -99,17 +98,13 @@ function Pages({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const taskCopy = pavraTaskCopy(m);
-  const { workspace, edit, save, openSource } = session;
+  const { workspace, edit, openSource } = session;
   const [media, setMedia] = useState(false);
   const [limit, setLimit] = useState(12);
   const [savedOnly, setSavedOnly] = useState(false);
   const rows = useThreadVisibleTurnItems(tab === "goals" ? null : session.threadRef);
-  const content = workspaceContent(
-    session.threadRef.threadId,
-    workspace,
-    assistantMessages(rows),
-    tasks,
-  );
+  const messages = assistantMessages(rows);
+  const content = workspaceContent(session.threadRef.threadId, workspace, messages, tasks);
   const entries =
     tab === "ideas"
       ? content.ideas
@@ -148,88 +143,7 @@ function Pages({
             {!workspace.goals.length && (
               <p className="my-8 text-muted-foreground">{copy.emptyGoals}</p>
             )}
-            {[false, true].map((completed) => {
-              const goals = workspace.goals.filter((item) => item.completed === completed);
-              if (!goals.length) return null;
-              return (
-                <div key={String(completed)} className="mb-6">
-                  <h3
-                    className={cn(
-                      "mb-2 flex items-center gap-2 text-sm font-medium",
-                      completed ? "text-muted-foreground" : "text-success-foreground",
-                    )}
-                  >
-                    <span className="size-2 rounded-full bg-current" />
-                    {completed ? copy.done : copy.tracking}
-                    <span className="text-xs tabular-nums text-muted-foreground">
-                      {goals.length}
-                    </span>
-                  </h3>
-                  {goals.map((goal) => {
-                    const space = workspace.spaces.find((s) => s.id === goal.spaceId);
-                    const source = goal.source;
-                    return (
-                      <div key={goal.id} className="flex items-start gap-2 py-2.5">
-                        <Button
-                          size="icon"
-                          variant="ghost-muted"
-                          aria-label={
-                            (goal.completed ? copy.reopen : copy.markDone) + " · " + goal.title
-                          }
-                          onClick={() => void save(toggleGoal(goal))}
-                        >
-                          {goal.completed ? <CheckSquare2Icon /> : <SquareIcon />}
-                        </Button>
-                        <div className="min-w-0 flex-1 pt-1">
-                          <button
-                            type="button"
-                            className="block w-full cursor-pointer text-start wrap-anywhere"
-                            onClick={() => edit({ type: "goal", goal })}
-                          >
-                            <span
-                              className={cn(
-                                "font-medium",
-                                completed && "text-muted-foreground line-through",
-                              )}
-                            >
-                              {goal.title}
-                            </span>
-                            {goal.detail && (
-                              <span className="mt-1 line-clamp-3 text-sm/5 text-muted-foreground">
-                                {goal.detail}
-                              </span>
-                            )}
-                            {space && (
-                              <span className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
-                                <FolderIcon className="size-3" />
-                                {space.title}
-                              </span>
-                            )}
-                          </button>
-                          {source && (
-                            <Button
-                              size="xs"
-                              variant="link"
-                              onClick={() => openSource(source, goal.detail || goal.title)}
-                            >
-                              {copy.source}
-                            </Button>
-                          )}
-                        </div>
-                        <Button
-                          size="icon"
-                          variant="ghost-muted"
-                          aria-label={copy.editGoal + " · " + goal.title}
-                          onClick={() => edit({ type: "goal", goal })}
-                        >
-                          <EllipsisIcon />
-                        </Button>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })}
+            <AssistantGoals session={session} />
             {tasks.length > 0 && (
               <div className="mt-7 border-t border-border pt-6">
                 <h3 className="mb-2 font-semibold">{taskCopy.tasks}</h3>
@@ -269,7 +183,12 @@ function Pages({
             )}
           </>
         ) : tab === "library" ? (
-          <>
+          <AssistantLibrarySearch
+            session={session}
+            messages={messages}
+            tasks={tasks}
+            timestampFormat={timestampFormat}
+          >
             <div className="mb-4 flex rounded-full bg-muted p-1">
               {[false, true].map((value) => (
                 <button
@@ -343,7 +262,7 @@ function Pages({
             {files.length === 0 && (
               <p className="mt-6 text-sm text-muted-foreground">{copy.emptyFiles}</p>
             )}
-          </>
+          </AssistantLibrarySearch>
         ) : (
           <>
             {!entries.length && (

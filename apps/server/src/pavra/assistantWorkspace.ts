@@ -17,6 +17,8 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 
+import { updateGoals, validGoalTree } from "./goalTracking.ts";
+
 const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
 
 const utf8Encoder = new TextEncoder();
@@ -130,6 +132,11 @@ function validateWorkspaceIntegrity(
     }
     chatIds.add(chat.threadId);
   }
+  if (!validGoalTree(workspace.goals)) {
+    throw new AssistantFileError({
+      message: "The assistant workspace contains invalid goal tracking data.",
+    });
+  }
   const goalIds = new Set<string>();
   for (const goal of workspace.goals) {
     if (goalIds.has(goal.id)) {
@@ -216,6 +223,7 @@ export function applyWorkspaceChange(
   current: StoredWorkspace,
   change: PavraWorkspaceChange,
   now: string,
+  threadId: ThreadId,
 ): WorkspaceChangeOutcome {
   switch (change.action) {
     case "rename": {
@@ -308,79 +316,24 @@ export function applyWorkspaceChange(
         },
       };
     }
-    case "goal": {
-      if (change.spaceId !== null && !current.spaces.some((entry) => entry.id === change.spaceId)) {
+    case "goal":
+    case "planGoal":
+    case "goalReminder":
+    case "removeGoal": {
+      if (
+        "spaceId" in change &&
+        change.spaceId !== null &&
+        !current.spaces.some((entry) => entry.id === change.spaceId)
+      ) {
         return { ok: false, message: "Unknown workspace space." };
       }
-      const existing = current.goals.find((entry) => entry.id === change.id);
-      if (existing) {
-        if (
-          existing.title === change.title &&
-          existing.spaceId === change.spaceId &&
-          existing.completed === change.completed &&
-          existing.detail === change.detail &&
-          sameOptionalSource(existing.source, change.source)
-        ) {
-          return { ok: true, changed: false, next: current };
-        }
-        return {
-          ok: true,
-          changed: true,
-          next: {
-            ...current,
-            revision: current.revision + 1,
-            goals: current.goals.map((entry) =>
-              entry.id === change.id
-                ? {
-                    id: change.id,
-                    title: change.title,
-                    spaceId: change.spaceId,
-                    completed: change.completed,
-                    detail: change.detail,
-                    source: change.source,
-                    updatedAt: now,
-                  }
-                : entry,
-            ),
-          },
-        };
-      }
-      if (current.goals.length >= PAVRA_WORKSPACE_LIMITS.goals) {
-        return { ok: false, message: "Workspace goal limit reached." };
-      }
+      const result = updateGoals(current.goals, change, threadId, now);
+      if (!result.ok) return result;
+      if (result.goals === current.goals) return { ok: true, changed: false, next: current };
       return {
         ok: true,
         changed: true,
-        next: {
-          ...current,
-          revision: current.revision + 1,
-          goals: [
-            ...current.goals,
-            {
-              id: change.id,
-              title: change.title,
-              spaceId: change.spaceId,
-              completed: change.completed,
-              detail: change.detail,
-              source: change.source,
-              updatedAt: now,
-            },
-          ],
-        },
-      };
-    }
-    case "removeGoal": {
-      if (!current.goals.some((entry) => entry.id === change.id)) {
-        return { ok: true, changed: false, next: current };
-      }
-      return {
-        ok: true,
-        changed: true,
-        next: {
-          ...current,
-          revision: current.revision + 1,
-          goals: current.goals.filter((entry) => entry.id !== change.id),
-        },
+        next: { ...current, revision: current.revision + 1, goals: result.goals },
       };
     }
     case "react":

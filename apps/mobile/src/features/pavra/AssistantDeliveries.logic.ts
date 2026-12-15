@@ -1,9 +1,7 @@
-import {
-  canStartDeliveryMode,
-  createDirectDeliveryReader,
-  createRelayDeliveryReader,
-  type DeliveryRoute,
-  type DeliveryTransferMode,
+import { createDeliveryTransferReader } from "@t3tools/client-runtime/pavra/deliveryAccess";
+import type {
+  DeliveryRoute,
+  DeliveryTransferMode,
 } from "@t3tools/client-runtime/pavra/deliveryRoute";
 import {
   workspaceHasChat,
@@ -339,58 +337,16 @@ export async function executeMobileDeliveryTransfer(input: {
   readonly now?: () => number;
   readonly onProgress?: (received: number) => void;
 }): Promise<MobileDeliveryTransferOutcome> {
-  if (
-    input.signal.aborted ||
-    !input.checkContext() ||
-    !canStartDeliveryMode(input.route, input.mode)
-  ) {
-    return { status: "aborted" };
-  }
-  if (input.mode === "direct") {
-    if (input.route.kind !== "direct") return { status: "aborted" };
-    const { memberEnvironmentId, machineId } = input.route;
-    const directReader = createDirectDeliveryReader({
-      threadId: input.threadRef.threadId,
-      taskId: input.taskId,
-      machineId,
-      file: input.file,
-      signal: input.signal,
-      checkContext: input.checkContext,
-      authorize: (request) =>
-        input.commands.authorize(input.threadRef.environmentId, request, input.signal),
-      readMember: (request) =>
-        input.commands.readMember(memberEnvironmentId, request, input.signal),
-      ...(input.now ? { now: input.now } : {}),
-    });
-    return retrieveMobileDeliveryFile({
-      threadId: input.threadRef.threadId,
-      taskId: input.taskId,
-      file: input.file,
-      signal: input.signal,
-      checkPermission: input.checkContext,
-      read: directReader.read,
-      streamToTempFile: input.streamToTempFile,
-      ...(input.onProgress ? { onProgress: input.onProgress } : {}),
-      onFinally: directReader.clear,
-    });
-  }
-  const relayReader = createRelayDeliveryReader({
-    threadId: input.threadRef.threadId,
-    taskId: input.taskId,
-    file: input.file,
-    saveCopy: input.mode === "host-copy",
-    signal: input.signal,
-    checkContext: input.checkContext,
-    fetchDelivery: (request) =>
-      input.commands.fetchDelivery(input.threadRef.environmentId, request, input.signal),
-  });
+  const reader = createDeliveryTransferReader(input);
+  if (!reader) return { status: "aborted" };
   return retrieveMobileDeliveryFile({
     threadId: input.threadRef.threadId,
     taskId: input.taskId,
     file: input.file,
     signal: input.signal,
     checkPermission: input.checkContext,
-    read: relayReader.read,
+    read: reader.read,
+    onFinally: reader.clear,
     streamToTempFile: input.streamToTempFile,
     ...(input.onProgress ? { onProgress: input.onProgress } : {}),
   });

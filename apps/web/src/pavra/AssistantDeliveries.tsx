@@ -1,5 +1,8 @@
 import {
   createDeliveryRouteAtom,
+  clearDeliveryRefusal,
+  deliveryRefusalKey,
+  refusedDeliveriesAtom,
   createRpcCommands,
   isExpectedLiveRoute,
 } from "@t3tools/client-runtime/pavra/deliveryAccess";
@@ -148,6 +151,8 @@ export function AssistantDeliveriesSection({
       route={route}
       readLiveRoute={() => registry.get(routeAtom)}
       commands={createRpcCommands({
+        registry,
+        threadRef,
         authorize: authorizeDelivery,
         readMember: readMemberDelivery,
         fetchDelivery,
@@ -176,6 +181,8 @@ export function AssistantDeliveriesList({
   const m = useMessages();
   const wcopy = pavraWorkCopy(m);
 
+  const registry = useContext(RegistryContext);
+  const refused = useAtomValue(refusedDeliveriesAtom);
   const [items, setItems] = useState<Readonly<Record<string, DeliveryItemState>>>({});
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -262,9 +269,14 @@ export function AssistantDeliveriesList({
     const key = deliveryKey(file);
     if (activeTransferRef.current !== null || !mountedRef.current) return;
     const liveAtStart = readLiveRoute();
-    if (!canStartDeliveryMode(liveAtStart, mode)) return;
-    const expectedMemberEnvId =
-      mode === "direct" && liveAtStart.kind === "direct" ? liveAtStart.memberEnvironmentId : null;
+    const refusalKey = deliveryRefusalKey(threadRef, taskId, file.id);
+    if (
+      liveAtStart.kind === "resolving" ||
+      liveAtStart.machineId !== machineId ||
+      !isExpectedLiveRoute(liveAtStart, mode, route) ||
+      (mode !== "direct" && registry.get(refusedDeliveriesAtom).has(refusalKey))
+    )
+      return;
 
     revokePreviewFor(key);
     const controller = new AbortController();
@@ -284,7 +296,8 @@ export function AssistantDeliveriesList({
 
     const checkContext = () =>
       mountedRef.current &&
-      isExpectedLiveRoute(readLiveRoute(), mode, expectedMemberEnvId, machineId);
+      isExpectedLiveRoute(readLiveRoute(), mode, liveAtStart) &&
+      (mode === "direct" || !registry.get(refusedDeliveriesAtom).has(refusalKey));
 
     const outcome = await executeWebDeliveryTransfer({
       threadRef,
@@ -310,6 +323,9 @@ export function AssistantDeliveriesList({
     if (mountedRef.current) setActiveKey(null);
     if (!mountedRef.current) return;
 
+    if (outcome.status === "verified" && mode === "direct") {
+      clearDeliveryRefusal(registry, refusalKey);
+    }
     if (outcome.status === "aborted") {
       setItems((current) => {
         const entry = current[key];
@@ -458,12 +474,17 @@ export function AssistantDeliveriesList({
       <ul className="m-0 flex list-none flex-col gap-2 p-0">
         {deliveries.map((file) => {
           const key = deliveryKey(file);
+          const rejected = refused.has(deliveryRefusalKey(threadRef, taskId, file.id));
           const state = items[key];
+          const canCopy = route.canSaveHostCopy && !rejected;
           const safeName = safeDeliveryBasename(file.name);
           const isImage = isSafeWebInlineImageDelivery(file);
           const anotherInFlight = activeKey !== null && activeKey !== key;
           const actionsDisabled =
-            route.kind === "denied" || route.kind === "resolving" || anotherInFlight;
+            route.kind === "denied" ||
+            route.kind === "resolving" ||
+            (rejected && route.kind !== "direct") ||
+            anotherInFlight;
           const percent =
             state?.phase === "fetching"
               ? deliveryProgressPercent(state.received, file.sizeBytes)
@@ -569,7 +590,7 @@ export function AssistantDeliveriesList({
                           <span>{primaryLabel}</span>
                         </Button>
                       )}
-                      {!state && route.canSaveHostCopy && (
+                      {!state && canCopy && (
                         <Button
                           size="sm-multiline"
                           variant="secondary"
@@ -594,19 +615,20 @@ export function AssistantDeliveriesList({
                       )}
                       {state?.phase === "failed" && (
                         <>
-                          {canStartDeliveryMode(route, state.mode) && (
-                            <Button
-                              size="sm-multiline"
-                              variant="outline"
-                              disabled={actionsDisabled}
-                              aria-label={`${wcopy.retry} · ${safeName}`}
-                              onClick={() => void startTransfer(file, state.mode)}
-                            >
-                              <RotateCwIcon aria-hidden />
-                              <span>{wcopy.retry}</span>
-                            </Button>
-                          )}
-                          {state.mode === "relay" && route.canSaveHostCopy && (
+                          {canStartDeliveryMode(route, state.mode) &&
+                            (!rejected || state.mode === "direct") && (
+                              <Button
+                                size="sm-multiline"
+                                variant="outline"
+                                disabled={actionsDisabled}
+                                aria-label={`${wcopy.retry} · ${safeName}`}
+                                onClick={() => void startTransfer(file, state.mode)}
+                              >
+                                <RotateCwIcon aria-hidden />
+                                <span>{wcopy.retry}</span>
+                              </Button>
+                            )}
+                          {state.mode === "relay" && canCopy && (
                             <Button
                               size="sm-multiline"
                               variant="secondary"
@@ -659,7 +681,7 @@ export function AssistantDeliveriesList({
                             <DownloadIcon aria-hidden />
                             <span>{wcopy.saveFile}</span>
                           </Button>
-                          {route.canSaveHostCopy && !state.hostCopyKept && (
+                          {canCopy && !state.hostCopyKept && (
                             <Button
                               size="sm-multiline"
                               variant="secondary"
@@ -692,12 +714,14 @@ export function AssistantDeliveriesList({
                   />
                 </div>
               )}
-              {(state?.phase === "failed" || (state?.phase === "verified" && state.saveFailed)) && (
+              {(rejected ||
+                state?.phase === "failed" ||
+                (state?.phase === "verified" && state.saveFailed)) && (
                 <p
                   role="alert"
                   className="mt-2 text-xs leading-relaxed text-destructive-foreground"
                 >
-                  {state.phase === "failed" && state.mode === "direct"
+                  {rejected || (state?.phase === "failed" && state.mode === "direct")
                     ? directFailedLabel
                     : wcopy.unavailable}
                 </p>

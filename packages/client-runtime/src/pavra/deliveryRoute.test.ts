@@ -3,7 +3,9 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  EnvironmentAuthorizationError,
   EnvironmentId,
+  OrchestrationDispatchCommandError,
   ThreadId,
   type AuthEnvironmentScope,
   type AuthSessionState,
@@ -20,13 +22,21 @@ import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Base64 from "effect/encoding/Base64";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, AtomRegistry } from "effect/reactivity";
 import * as Cause from "effect/Cause";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { BearerConnectionProfile, type ConnectionCatalogEntry } from "../connection/catalog.ts";
 import { BearerConnectionTarget } from "../connection/model.ts";
 import { RemoteEnvironmentAuthUndeclaredStatusError } from "../rpc/http.ts";
+import {
+  clearDeliveryRefusal,
+  createRpcCommands,
+  createDeliveryTransferReader,
+  deliveryRefusalKey,
+  isExpectedLiveRoute,
+  refusedDeliveriesAtom,
+} from "./deliveryAccess.ts";
 import {
   canStartDeliveryMode,
   createDirectDeliveryReader,
@@ -282,6 +292,134 @@ describe("deliveryRoute", () => {
     expect(canStartDeliveryMode(route, "direct")).toBe(true);
     expect(canStartDeliveryMode(route, "host-copy")).toBe(true);
     expect(canStartDeliveryMode(route, "relay")).toBe(false);
+  });
+
+  it("keeps a member refusal across remount and disconnect until the file succeeds directly", async () => {
+    const registry = AtomRegistry.make();
+    const threadRef = { environmentId: HOST_ENV, threadId: MAIN_THREAD };
+    const frame = { threadId: MAIN_THREAD, taskId: TASK_ID, deliveryId: DELIVERY_ID, offset: 0 };
+    const request = {
+      ticket: {
+        scope: SCOPE_1,
+        signature: SIG_1,
+        machineId: MEMBER_MACHINE_ID,
+        taskId: TASK_ID,
+        deliveryId: DELIVERY_ID,
+        sha256: "e".repeat(64),
+        expiresAt: 100_000,
+      },
+      offset: 0,
+    };
+    const signal = new AbortController().signal;
+    const fetchDelivery = vi.fn(async ({ input }: { input: PavraFetchDelivery }) =>
+      AsyncResult.success({ ...input, data: "YQ==" }),
+    );
+    const open = (error: unknown) =>
+      createRpcCommands({
+        registry,
+        threadRef,
+        fetchDelivery,
+        authorize: async () => AsyncResult.success(request.ticket),
+        readMember: async () => AsyncResult.failure(Cause.fail(error)),
+      });
+    try {
+      const transient = open(new Error("connection lost"));
+      await expect(transient.readMember(MEMBER_ENV, request, signal)).rejects.toThrow();
+      await transient.fetchDelivery(HOST_ENV, frame, signal);
+      expect(registry.get(refusedDeliveriesAtom).size).toBe(0);
+      for (const refusal of [
+        new EnvironmentAuthorizationError({
+          message: "denied",
+          requiredScope: AuthFilesystemReadScope,
+        }),
+        new OrchestrationDispatchCommandError({ message: "unavailable" }),
+      ]) {
+        await expect(open(refusal).readMember(MEMBER_ENV, request, signal)).rejects.toThrow();
+        const reopened = open(null);
+        fetchDelivery.mockClear();
+        await expect(reopened.fetchDelivery(HOST_ENV, frame, signal)).rejects.toThrow();
+        await expect(
+          reopened.fetchDelivery(HOST_ENV, { ...frame, saveCopy: true }, signal),
+        ).rejects.toThrow();
+        expect(fetchDelivery).not.toHaveBeenCalled();
+        await reopened.fetchDelivery(HOST_ENV, { ...frame, deliveryId: "9".repeat(64) }, signal);
+        expect(
+          registry
+            .get(refusedDeliveriesAtom)
+            .has(deliveryRefusalKey({ ...threadRef, threadId: SIDE_THREAD }, TASK_ID, DELIVERY_ID)),
+        ).toBe(false);
+        clearDeliveryRefusal(registry, deliveryRefusalKey(threadRef, TASK_ID, DELIVERY_ID));
+        await reopened.fetchDelivery(HOST_ENV, frame, signal);
+        expect(fetchDelivery).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      registry.dispose();
+    }
+  });
+
+  it("binds an explicit host copy to a fresh read of the selected member file and its original route", async () => {
+    const payload = new TextEncoder().encode("authorized file");
+    const file = await makeFile(payload);
+    const route = {
+      kind: "direct",
+      hostEnvironmentId: HOST_ENV,
+      memberEnvironmentId: MEMBER_ENV,
+      machineId: MEMBER_MACHINE_ID,
+      canSaveHostCopy: true,
+    } as const;
+    const offline = { ...route, kind: "relay-choice", reason: "member-offline" } as const;
+    const signal = new AbortController().signal;
+    const data = Base64.encode(payload);
+    const fetchDelivery = vi.fn(async (_env: EnvironmentId, request: PavraFetchDelivery) => ({
+      ...request,
+      data,
+    }));
+    let connected = true;
+    const reader = (disconnect: boolean) =>
+      createDeliveryTransferReader({
+        threadRef: { environmentId: HOST_ENV, threadId: MAIN_THREAD },
+        taskId: TASK_ID,
+        file,
+        route,
+        mode: "host-copy",
+        signal,
+        now: () => 10_000,
+        checkContext: () => isExpectedLiveRoute(connected ? route : offline, "host-copy", route),
+        commands: {
+          authorize: async (_, request) => ({
+            ...request,
+            scope: SCOPE_1,
+            signature: SIG_1,
+            machineId: MEMBER_MACHINE_ID,
+            sha256: file.sha256,
+            expiresAt: 100_000,
+          }),
+          readMember: async (env, { ticket, offset }) => {
+            expect(env).toBe(MEMBER_ENV);
+            expect(ticket.deliveryId).toBe(file.id);
+            expect(fetchDelivery).not.toHaveBeenCalled();
+            if (disconnect) connected = false;
+            return {
+              scope: ticket.scope,
+              taskId: ticket.taskId,
+              deliveryId: ticket.deliveryId,
+              offset,
+              data,
+            };
+          },
+          fetchDelivery,
+        },
+      });
+    const frame = { threadId: MAIN_THREAD, taskId: TASK_ID, deliveryId: DELIVERY_ID, offset: 0 };
+    await expect(reader(true)!.read(frame)).rejects.toThrow();
+    expect(fetchDelivery).not.toHaveBeenCalled();
+    connected = true;
+    expect((await reader(false)!.read(frame)).data).toBe(data);
+    expect(fetchDelivery).toHaveBeenCalledWith(HOST_ENV, { ...frame, saveCopy: true }, signal);
+    expect(isExpectedLiveRoute(route, "host-copy", offline)).toBe(false);
+    expect(
+      isExpectedLiveRoute({ ...route, memberEnvironmentId: OTHER_ENV }, "host-copy", route),
+    ).toBe(false);
   });
 
   it("never matches a member by machine name or label when machineId differs", () => {

@@ -1,5 +1,8 @@
 import {
   createDeliveryRouteAtom,
+  clearDeliveryRefusal,
+  deliveryRefusalKey,
+  refusedDeliveriesAtom,
   createRpcCommands,
   isExpectedLiveRoute,
 } from "@t3tools/client-runtime/pavra/deliveryAccess";
@@ -161,6 +164,7 @@ function DeliveryListView({
     reportFailure: false,
   });
 
+  const refused = useAtomValue(refusedDeliveriesAtom);
   const [items, setItems] = useState<Readonly<Record<string, DeliveryItemState>>>({});
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [activePreview, setActivePreview] = useState<FilePreviewSource | null>(null);
@@ -243,9 +247,14 @@ function DeliveryListView({
     const key = deliveryKey(file);
     if (activeTransferRef.current !== null || !mountedRef.current) return;
     const liveAtStart = readLiveRoute();
-    if (!canStartDeliveryMode(liveAtStart, mode)) return;
-    const expectedMemberEnvId =
-      mode === "direct" && liveAtStart.kind === "direct" ? liveAtStart.memberEnvironmentId : null;
+    const refusalKey = deliveryRefusalKey(threadRef, taskId, file.id);
+    if (
+      liveAtStart.kind === "resolving" ||
+      liveAtStart.machineId !== machineId ||
+      !isExpectedLiveRoute(liveAtStart, mode, route) ||
+      (mode !== "direct" && registry.get(refusedDeliveriesAtom).has(refusalKey))
+    )
+      return;
 
     setActivePreview(null);
     const controller = new AbortController();
@@ -265,7 +274,8 @@ function DeliveryListView({
 
     const checkContext = () =>
       mountedRef.current &&
-      isExpectedLiveRoute(readLiveRoute(), mode, expectedMemberEnvId, machineId);
+      isExpectedLiveRoute(readLiveRoute(), mode, liveAtStart) &&
+      (mode === "direct" || !registry.get(refusedDeliveriesAtom).has(refusalKey));
 
     const outcome = await executeMobileDeliveryTransfer({
       threadRef,
@@ -276,6 +286,8 @@ function DeliveryListView({
       signal: controller.signal,
       checkContext,
       commands: createRpcCommands({
+        registry,
+        threadRef,
         authorize: authorizeDelivery,
         readMember: readMemberDelivery,
         fetchDelivery,
@@ -305,6 +317,9 @@ function DeliveryListView({
       return;
     }
 
+    if (outcome.status === "verified" && mode === "direct") {
+      clearDeliveryRefusal(registry, refusalKey);
+    }
     if (outcome.status === "aborted") {
       setItems((current) => {
         const entry = current[key];
@@ -475,12 +490,17 @@ function DeliveryListView({
           ) : null}
           {deliveries.map((file, index) => {
             const key = deliveryKey(file);
+            const rejected = refused.has(deliveryRefusalKey(threadRef, taskId, file.id));
             const state = items[key];
+            const canCopy = route.canSaveHostCopy && !rejected;
             const safeName = safeDeliveryBasename(file.name);
             const previewKind = mobileDeliveryPreviewKind(file);
             const anotherInFlight = activeKey !== null && activeKey !== key;
             const actionsDisabled =
-              route.kind === "denied" || route.kind === "resolving" || anotherInFlight;
+              route.kind === "denied" ||
+              route.kind === "resolving" ||
+              (rejected && route.kind !== "direct") ||
+              anotherInFlight;
             const percent =
               state?.phase === "fetching"
                 ? deliveryProgressPercent(state.received, file.sizeBytes)
@@ -582,13 +602,15 @@ function DeliveryListView({
                   </View>
                 ) : null}
 
-                {state?.phase === "failed" || (state?.phase === "verified" && state.shareFailed) ? (
+                {rejected ||
+                state?.phase === "failed" ||
+                (state?.phase === "verified" && state.shareFailed) ? (
                   <Text
                     accessibilityRole="alert"
                     textRole="footnote"
                     className="leading-relaxed text-danger-foreground"
                   >
-                    {state.phase === "failed" && state.mode === "direct"
+                    {rejected || (state?.phase === "failed" && state.mode === "direct")
                       ? directFailedLabel
                       : wcopy.unavailable}
                   </Text>
@@ -629,7 +651,7 @@ function DeliveryListView({
                           onPress={() => void startTransfer(file, primaryMode)}
                         />
                       ) : null}
-                      {!state && route.canSaveHostCopy ? (
+                      {!state && canCopy ? (
                         <Button
                           size="compact"
                           tone="secondary"
@@ -652,7 +674,8 @@ function DeliveryListView({
                       ) : null}
                       {state?.phase === "failed" ? (
                         <>
-                          {canStartDeliveryMode(route, state.mode) ? (
+                          {canStartDeliveryMode(route, state.mode) &&
+                          (!rejected || state.mode === "direct") ? (
                             <Button
                               size="compact"
                               tone="secondary"
@@ -663,7 +686,7 @@ function DeliveryListView({
                               onPress={() => void startTransfer(file, state.mode)}
                             />
                           ) : null}
-                          {state.mode === "relay" && route.canSaveHostCopy ? (
+                          {state.mode === "relay" && canCopy ? (
                             <Button
                               size="compact"
                               tone="secondary"
@@ -708,7 +731,7 @@ function DeliveryListView({
                             loading={state.sharing}
                             onPress={() => void shareFile(key, state.artifact)}
                           />
-                          {route.canSaveHostCopy && !state.hostCopyKept ? (
+                          {canCopy && !state.hostCopyKept ? (
                             <Button
                               size="compact"
                               tone="secondary"

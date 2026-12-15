@@ -479,34 +479,38 @@ describe("AssistantDeliveries.logic (web)", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(new Uint8Array(await ok.artifact.downloadBlob.arrayBuffer())).toEqual(payload);
 
-    // Direct call failure (e.g. rejected signature / expired ticket) fails cleanly without fallback.
-    const failedDirect = await executeWebDeliveryTransfer({
-      threadRef: scopeThreadRef(ENV_A, MAIN_THREAD),
-      taskId: TASK_ID,
-      file,
-      mode: "direct",
-      route: directRoute,
-      signal: new AbortController().signal,
-      checkContext: () => true,
-      now: () => clockMs,
-      commands: {
-        authorize: async (_, input) => ({
-          scope: "5".repeat(64),
-          machineId: MACHINE_ID,
-          taskId: input.taskId,
-          deliveryId: input.deliveryId,
-          sha256: file.sha256,
-          expiresAt: clockMs + PAVRA_DELIVERY_TICKET_LIFETIME_MS,
-          signature: "6".repeat(64),
-        }),
-        readMember: async () => {
-          throw new Error("denied");
-        },
-        fetchDelivery: fetchSpy,
-      },
+    // Reopening the panel and requesting a copy must still require a live member read.
+    const refuse = vi.fn(async () => {
+      throw new Error("denied");
     });
-    expect(failedDirect).toEqual({ status: "failed" });
-    expect(fetchSpy).not.toHaveBeenCalled();
+    for (const mode of ["direct", "host-copy"] as const) {
+      const failedDirect = await executeWebDeliveryTransfer({
+        threadRef: scopeThreadRef(ENV_A, MAIN_THREAD),
+        taskId: TASK_ID,
+        file,
+        mode,
+        route: directRoute,
+        signal: new AbortController().signal,
+        checkContext: () => true,
+        now: () => clockMs,
+        commands: {
+          authorize: async (_, input) => ({
+            scope: "5".repeat(64),
+            machineId: MACHINE_ID,
+            taskId: input.taskId,
+            deliveryId: input.deliveryId,
+            sha256: file.sha256,
+            expiresAt: clockMs + PAVRA_DELIVERY_TICKET_LIFETIME_MS,
+            signature: "6".repeat(64),
+          }),
+          readMember: refuse,
+          fetchDelivery: fetchSpy,
+        },
+      });
+      expect(failedDirect).toEqual({ status: "failed" });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    }
+    expect(refuse).toHaveBeenCalledTimes(2);
   });
 
   it("enforces no default host caching, explicit saveCopy:true, denied blocking, and environment-switch abort", async () => {

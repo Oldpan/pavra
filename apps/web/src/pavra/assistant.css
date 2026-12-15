@@ -52,7 +52,7 @@
     width: 1.5rem;
     height: 1.5rem;
   }
-  @media (height >= 640px) {
+  @media (height >= 640px) and (width >= 360px) {
     [data-chat-column]:has(
       > [data-chat-header] [data-pavra-personal-header]:not([data-pavra-reading])
     ) {
@@ -62,10 +62,10 @@
       align-self: start;
     }
   }
-  @media (height < 640px) {
+  @media (height < 640px) or (width < 360px) {
     [data-pavra-personal-header] [data-pavra-assistant-avatar] {
-      max-height: 3rem;
-      max-width: 3rem;
+      max-height: 48px;
+      max-width: 48px;
     }
   }
   [data-chat-column] [data-chat-header]:has([data-pavra-personal-header]) {

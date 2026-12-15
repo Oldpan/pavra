@@ -1326,14 +1326,14 @@ const MACHINE_BADGE_BG = {
 
 const MACHINE_BADGE_DOT = {
   local: "bg-foreground-secondary",
-  contacted: "bg-adaptive-emerald-600-400",
+  contacted: "bg-foreground-muted",
   unreachable: "bg-warning-foreground",
   unknown: "bg-foreground-muted",
 } as const satisfies Record<WorkMachine["state"], string>;
 
 const MACHINE_BADGE_TEXT = {
   local: "text-foreground-secondary",
-  contacted: "text-adaptive-emerald-600-400",
+  contacted: "text-foreground-muted",
   unreachable: "text-warning-foreground",
   unknown: "text-foreground-muted",
 } as const satisfies Record<WorkMachine["state"], string>;

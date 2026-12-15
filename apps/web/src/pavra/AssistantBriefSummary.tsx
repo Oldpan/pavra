@@ -17,7 +17,7 @@ import {
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import { useState, useId } from "react";
 import { CheckCheckIcon, CheckIcon, ExternalLinkIcon, ChevronDownIcon } from "lucide-react";
 import { Badge } from "~/components/ui/badge";
@@ -457,6 +457,7 @@ export function AssistantBriefFilters({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const bcopy = pavraBriefingCopy(m);
+  const gt = useGT();
 
   const items: readonly {
     readonly value: BriefFilter;
@@ -467,7 +468,7 @@ export function AssistantBriefFilters({
       ? [
           { value: "all", label: bcopy.all },
           { value: "unread", label: bcopy.unread },
-          { value: "saved", label: copy.saved },
+          { value: "saved", label: gt({ context: "filter for saved assistant updates" })`Saved` },
           { value: "later", label: bcopy.later, count: laterCount },
           { value: "hidden", label: bcopy.hidden, count: hiddenCount },
         ]
@@ -489,6 +490,7 @@ export function AssistantBriefFilters({
             key={entry.value}
             size="xs-multiline"
             variant={active ? "secondary" : "ghost-muted"}
+            aria-label={entry.value === "saved" ? copy.saved : undefined}
             aria-pressed={active}
             onClick={() => onSelect(entry.value)}
           >

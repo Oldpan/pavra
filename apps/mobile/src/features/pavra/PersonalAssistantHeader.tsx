@@ -94,7 +94,7 @@ export function PersonalAssistantHeader(props: {
       </Text>
     </View>
   );
-  const brandSize = compact ? Math.round(32 * scale) : Math.round(60 * scale);
+  const brandSize = Math.round((compact ? 32 : width < 360 ? 48 : 60) * scale);
 
   const developerSubactions: MenuAction[] = [];
   if (props.gitMenu && props.gitMenu.items.length > 0) {

@@ -179,6 +179,20 @@ export function evaluatePlanProposal(
   };
 }
 
+/** Compare the same instant, including any change of date or weekday on the device. */
+export function scheduleInDeviceTime(
+  schedule: PavraGoalSchedule,
+  locale: string | undefined,
+  deviceZone = Intl.DateTimeFormat().resolvedOptions().timeZone,
+) {
+  if (!deviceZone || schedule.timeZone === deviceZone) return null;
+  const local = formatReminderTime(schedule.startAt, deviceZone, schedule.repeat, locale);
+  const planned = formatReminderTime(schedule.startAt, schedule.timeZone, schedule.repeat, locale);
+  return local === planned || local === schedule.startAt || planned === schedule.startAt
+    ? null
+    : local;
+}
+
 export function formatProposalSchedule(
   schedule: PavraGoalSchedule,
   repeatLabel: string,

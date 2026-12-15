@@ -30,7 +30,7 @@ import type { PavraWorkspaceChange, ScopedThreadRef, ThreadId } from "@t3tools/c
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import {
   BlocksIcon,
   BellDotIcon,
@@ -619,6 +619,7 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
 export function AssistantChatBody({ children }: { readonly children: ReactNode }) {
   const model = useContext(WorkspaceContext);
   const copy = pavraWorkspaceCopy(useMessages());
+  const gt = useGT();
   const reading = model !== null && model.tab !== "chat";
   return (
     <>
@@ -677,7 +678,11 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
                       fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
                     />
                   </span>
-                  <span className="hidden sm:inline">{copy[tab]}</span>
+                  <span className="hidden sm:inline">
+                    {tab === "feed"
+                      ? gt({ context: "short label for the assistant activity feed" })`Feed`
+                      : copy[tab]}
+                  </span>
                 </button>
               );
             })}

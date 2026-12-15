@@ -12,8 +12,7 @@ import type {
   PavraTaskSummary,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
-import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -228,7 +227,6 @@ export function AssistantBriefItem({
 }: AssistantBriefItemProps) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
-  const jcopy = pavraJournalCopy(m);
   const bcopy = pavraBriefingCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const whyPanelId = useId();
@@ -244,7 +242,6 @@ export function AssistantBriefItem({
     Boolean(session.openWork) &&
     ((item.reason === "followUp" && item.source.kind === "task") ||
       buildIdeaWorkDraftText(item).length > 0);
-  const reasonLabel = jcopy[item.reason];
   const sourceLabel = journalSourceLabel(item, session.workspace, tasks, {
     savedExcerpt: copy.savedExcerpt,
     unknownMachine: taskCopy.unknownMachine,
@@ -484,14 +481,15 @@ export function AssistantBriefItem({
           >
             <div className="flex items-start justify-between gap-2">
               <p className="m-0 min-w-0 flex-1">
-                <span className="font-medium text-foreground/85">{reasonLabel}</span>
-                <span aria-hidden> · </span>
-                <span>{sourceLabel}</span>
-                {topicQuery && (
-                  <>
-                    <span aria-hidden> · </span>
-                    <span dir="auto">{topicQuery}</span>
-                  </>
+                {briefExplanation(
+                  item,
+                  {
+                    machine: matchedTask?.machineName,
+                    topic: topicQuery,
+                    focusTerms: focusMatches,
+                    reduced,
+                  },
+                  m,
                 )}
               </p>
               <Button
@@ -505,14 +503,6 @@ export function AssistantBriefItem({
               </Button>
             </div>
 
-            {important && <p className="m-0 text-warning-foreground">{bcopy.important}</p>}
-            {focused && (
-              <p className="m-0 text-info-foreground">
-                {bcopy.focused}
-                {focusMatches.length > 0 ? ` · ${focusMatches.join(", ")}` : ""}
-              </p>
-            )}
-            {reduced && <p className="m-0">{bcopy.reduced}</p>}
             {activeFeedback && (
               <p className="m-0 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                 <span>{feedbackKindLabel(activeFeedback.kind, bcopy)}</span>

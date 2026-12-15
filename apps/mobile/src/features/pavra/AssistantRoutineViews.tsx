@@ -1,3 +1,4 @@
+import { scheduleInDeviceTime } from "@t3tools/client-runtime/pavra/planReview";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import {
   PAVRA_ROUTINE_TEXT_MAX,
@@ -72,14 +73,14 @@ const MACHINE_BADGE_BG = {
 
 const MACHINE_BADGE_DOT = {
   local: "bg-foreground-secondary",
-  contacted: "bg-adaptive-emerald-600-400",
+  contacted: "bg-foreground-muted",
   unreachable: "bg-warning-foreground",
   unknown: "bg-foreground-muted",
 } as const satisfies Record<WorkMachine["state"], string>;
 
 const MACHINE_BADGE_TEXT = {
   local: "text-foreground-secondary",
-  contacted: "text-adaptive-emerald-600-400",
+  contacted: "text-foreground-muted",
   unreachable: "text-warning-foreground",
   unknown: "text-foreground-muted",
 } as const satisfies Record<WorkMachine["state"], string>;
@@ -121,8 +122,23 @@ export function RoutineOutcomeBadge({ outcome }: { readonly outcome: PavraRoutin
   );
 }
 
-export function WorkMachineStateBadge({ state }: { readonly state: WorkMachine["state"] }) {
+export function WorkMachineStateBadge({
+  state,
+  lastContactAt,
+}: {
+  readonly state: WorkMachine["state"];
+  readonly lastContactAt?: string | null;
+}) {
   const labels = useMachineStateLabels();
+  const format = useMessageTimeFormatter();
+  const tracking = pavraTrackingCopy(useMessages());
+  if (state === "contacted" && lastContactAt) {
+    return (
+      <Text className="min-w-0 shrink text-xs text-foreground-muted">
+        {tracking.lastContact} · {format(lastContactAt)}
+      </Text>
+    );
+  }
   return (
     <View
       className={cn(
@@ -252,7 +268,7 @@ function WorkRulesCard({ isRecurring }: { readonly isRecurring: boolean }) {
           />
         </View>
         <Text className="min-w-0 flex-1 text-xs leading-relaxed text-foreground-secondary">
-          {workCopy.risk}
+          {isRecurring ? workCopy.recurringRisk : workCopy.risk}
         </Text>
       </View>
       <View className="flex-row items-start gap-2">
@@ -1024,6 +1040,7 @@ export function WorkConfirmView({
   const locale = useFormattingLocale();
   const theme = usePersonalChatTheme();
 
+  const localTime = evaluation.schedule ? scheduleInDeviceTime(evaluation.schedule, locale) : null;
   const scheduleInfo = evaluation.schedule
     ? formatRoutineSchedule(evaluation.schedule, workCopy[evaluation.schedule.repeat], locale)
     : null;
@@ -1100,7 +1117,10 @@ export function WorkConfirmView({
           value={evaluation.selectedMachine?.name ?? workCopy.select}
           badge={
             evaluation.selectedMachine ? (
-              <WorkMachineStateBadge state={evaluation.selectedMachine.state} />
+              <WorkMachineStateBadge
+                state={evaluation.selectedMachine.state}
+                lastContactAt={evaluation.selectedMachine.lastContactAt}
+              />
             ) : undefined
           }
         />
@@ -1119,16 +1139,14 @@ export function WorkConfirmView({
               value={scheduleInfo.formattedTime}
             />
             <PreviewMetaRow icon="globe" label={workCopy.tz} value={scheduleInfo.timeZone} />
+            {localTime ? (
+              <PreviewMetaRow icon="clock" label={workCopy.deviceTime} value={localTime} />
+            ) : null}
           </>
         ) : null}
 
         <View className="gap-1.5 border-t border-border-subtle pt-3">
-          <View className="flex-row flex-wrap items-baseline justify-between gap-2">
-            <Text className="font-t3-medium text-xs text-foreground-muted">{workCopy.task}</Text>
-            <Text className="text-2xs text-foreground-muted tabular-nums">
-              {`${evaluation.trimmedText.length} / ${PAVRA_ROUTINE_TEXT_MAX}`}
-            </Text>
-          </View>
+          <Text className="font-t3-medium text-xs text-foreground-muted">{workCopy.task}</Text>
           <View className="rounded-xl border border-border-subtle p-3">
             <Text selectable className="text-sm leading-relaxed text-foreground">
               {evaluation.trimmedText}
@@ -1190,6 +1208,7 @@ export function RoutineProposalReviewView({
     workCopy[proposal.schedule.repeat],
     locale,
   );
+  const localTime = scheduleInDeviceTime(proposal.schedule, locale);
   const machineName = evaluation.liveMachine?.name ?? proposal.machineName;
   const blockDisplay = evaluation.blockReason
     ? proposalBlockMessage(evaluation.blockReason, { workCopy, aCopy, wCopy, trackCopy, extra })
@@ -1282,7 +1301,10 @@ export function RoutineProposalReviewView({
           value={machineName}
           badge={
             evaluation.liveMachine ? (
-              <WorkMachineStateBadge state={evaluation.liveMachine.state} />
+              <WorkMachineStateBadge
+                state={evaluation.liveMachine.state}
+                lastContactAt={evaluation.liveMachine.lastContactAt}
+              />
             ) : undefined
           }
         />
@@ -1294,14 +1316,12 @@ export function RoutineProposalReviewView({
         />
         <PreviewMetaRow icon="clock" label={workCopy.starts} value={scheduleInfo.formattedTime} />
         <PreviewMetaRow icon="globe" label={workCopy.tz} value={scheduleInfo.timeZone} />
+        {localTime ? (
+          <PreviewMetaRow icon="clock" label={workCopy.deviceTime} value={localTime} />
+        ) : null}
 
         <View className="gap-1.5 border-t border-border-subtle pt-3">
-          <View className="flex-row flex-wrap items-baseline justify-between gap-2">
-            <Text className="font-t3-medium text-xs text-foreground-muted">{workCopy.task}</Text>
-            <Text className="text-2xs text-foreground-muted tabular-nums">
-              {`${proposal.text.length} / ${PAVRA_ROUTINE_TEXT_MAX}`}
-            </Text>
-          </View>
+          <Text className="font-t3-medium text-xs text-foreground-muted">{workCopy.task}</Text>
           <View className="rounded-xl border border-border-subtle p-3">
             <Text selectable className="text-sm leading-relaxed text-foreground">
               {proposal.text}

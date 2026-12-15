@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   evaluatePlanProposal,
   formatProposalSchedule,
+  scheduleInDeviceTime,
 } from "@t3tools/client-runtime/pavra/planReview";
 import {
   activeTasksByMachine,
@@ -211,6 +212,14 @@ describe("AssistantActivity.logic", () => {
     );
     expect(weekly.formattedTime).toContain("Thu");
     expect(weekly.formattedTime).toContain("7:30");
+    const schedule = {
+      startAt: "2026-12-16T23:30:00.000Z",
+      timeZone: "Asia/Shanghai",
+      repeat: "weekly",
+    } as const;
+    expect(scheduleInDeviceTime(schedule, "en-US", "America/Los_Angeles")).toContain("Wed");
+    expect(scheduleInDeviceTime(schedule, "en-US", "Asia/Shanghai")).toBeNull();
+    expect(scheduleInDeviceTime(schedule, "en-US", "Mars/Olympus_Mons")).toBeNull();
 
     const fallback = formatProposalSchedule(
       { startAt: "2026-12-16T09:30:00.000Z", timeZone: "Mars/Olympus_Mons", repeat: "once" },

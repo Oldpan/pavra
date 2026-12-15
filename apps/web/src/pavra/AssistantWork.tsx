@@ -534,6 +534,7 @@ function WorkDialogBody({
               busy={busy}
               actionError={actionError}
               locale={locale}
+              timestampFormat={timestampFormat}
               onClearError={() => setActionError(false)}
               onStepChange={(nextStep, repeat) => {
                 setComposeStep(nextStep);
@@ -720,6 +721,7 @@ function ComposePane({
   busy,
   actionError,
   locale,
+  timestampFormat,
   onClearError,
   onStepChange,
   onRetryOverview,
@@ -746,6 +748,7 @@ function ComposePane({
   readonly busy: boolean;
   readonly actionError: boolean;
   readonly locale: string | undefined;
+  readonly timestampFormat: TimestampFormat;
   readonly onClearError: () => void;
   readonly onStepChange: (nextStep: "edit" | "confirm", repeat?: RoutineRepeatChoice) => void;
   readonly onRetryOverview: () => void;
@@ -870,6 +873,7 @@ function ComposePane({
           />
         ) : (
           <RoutineReviewStepView
+            timestampFormat={timestampFormat}
             form={form}
             validation={validation}
             archived={archived}

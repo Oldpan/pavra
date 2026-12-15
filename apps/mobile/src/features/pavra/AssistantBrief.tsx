@@ -17,7 +17,7 @@ import {
   type PavraJournalItem,
   type PavraTaskSummary,
 } from "@t3tools/contracts";
-import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
+import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -486,7 +486,6 @@ export function BriefItemRow({
 }) {
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
-  const jCopy = pavraJournalCopy(messages);
   const bCopy = pavraBriefingCopy(messages);
   const theme = usePersonalChatTheme();
 
@@ -497,7 +496,6 @@ export function BriefItemRow({
   const canSave = activity !== null;
   const canDiscuss = Boolean(session.draft || activity);
   const label = briefSourceDisplayLabel(source, session, tasks, messages);
-  const reasonLabel = jCopy[item.reason];
 
   const isUnread = isBriefItemUnread(journal, view, item.id);
   const activeFeedback = activeItemFeedback(journal.briefing, item.id, nowMs);
@@ -620,25 +618,24 @@ export function BriefItemRow({
           : null;
 
   const whyDetails: { readonly key: string; readonly text: string }[] = [];
-  const sourceContext = [
-    reasonLabel,
-    label,
-    why.topicQuery && why.topicQuery.toLowerCase() !== label.toLowerCase() ? why.topicQuery : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  if (sourceContext) whyDetails.push({ key: "source", text: sourceContext });
-  if (why.reminder || why.urgent) whyDetails.push({ key: "important", text: bCopy.important });
-  if (why.focused) {
+  if (whyExpanded) {
     whyDetails.push({
-      key: "focused",
-      text:
-        why.matchedFocusTerms.length > 0
-          ? `${bCopy.focused}: ${why.matchedFocusTerms.join(", ")}`
-          : bCopy.focused,
+      key: "source",
+      text: briefExplanation(
+        item,
+        {
+          machine:
+            source.kind === "task"
+              ? tasks.find((task) => task.id === source.taskId)?.machineName
+              : undefined,
+          topic: why.topicQuery,
+          focusTerms: why.focused ? why.matchedFocusTerms : [],
+          reduced: why.reduced,
+        },
+        messages,
+      ),
     });
   }
-  if (why.reduced) whyDetails.push({ key: "reduced", text: bCopy.reduced });
   if (why.feedbackKind) {
     const fbText = feedbackKindLabel(why.feedbackKind, bCopy);
     const untilText = why.feedbackUntil ? formatTime(why.feedbackUntil) : null;

@@ -18,6 +18,12 @@ export function pavraWorkCopy(resolve: M = mFallback) {
     starts: resolve(msg("First run")),
     next: resolve(msg("Next run")),
     tz: resolve(msg("Time zone")),
+    deviceTime: resolve(msg("Your local time")),
+    recurringRisk: resolve(
+      msg(
+        "No end date. Each run can use the selected machine’s agent quota. Approvals stay there.",
+      ),
+    ),
     risk: resolve(
       msg(
         "This uses the selected machine’s agent quota on each run. Approvals stay on that machine.",

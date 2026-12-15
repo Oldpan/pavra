@@ -302,7 +302,7 @@ function ActivityDialogView({
         if (!open) onClose();
       }}
     >
-      <DialogPopup>
+      <DialogPopup className="h-[min(42rem,88dvh)]">
         <DialogHeader className="@container">
           {detail ? (
             <div className="flex min-w-0 items-center gap-2 pe-6">

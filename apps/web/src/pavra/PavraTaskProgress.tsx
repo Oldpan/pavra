@@ -107,11 +107,13 @@ export function PavraTaskMetadata({
   timestampFormat,
   className,
   truncateMachine = true,
+  compact = false,
 }: {
   readonly task: Pick<PavraTaskSummary, "machineName" | "status" | "updatedAt">;
   readonly timestampFormat: TimestampFormat;
   readonly className?: string;
   readonly truncateMachine?: boolean;
+  readonly compact?: boolean;
 }) {
   const m = useMessages();
   const machineName = task.machineName ?? pavraTaskCopy(m).unknownMachine;
@@ -136,7 +138,7 @@ export function PavraTaskMetadata({
       {task.updatedAt && (
         <TimelineRowTimestamp
           alwaysVisible
-          className="me-0"
+          className={compact ? "me-0 @max-[21rem]:hidden" : "me-0"}
           createdAt={task.updatedAt}
           timestampFormat={timestampFormat}
         />
@@ -148,12 +150,14 @@ export function PavraTaskMetadata({
 function TaskRow({
   task,
   timestampFormat,
+  compact,
   showDeliveryCount,
   onView,
   toggle,
 }: {
   readonly task: PavraTaskSummary;
   readonly timestampFormat: TimestampFormat;
+  readonly compact: boolean;
   readonly showDeliveryCount?: boolean;
   readonly onView: () => void;
   readonly toggle?: ReactNode;
@@ -178,7 +182,10 @@ function TaskRow({
           <PavraTaskIcon unreachable={task.unreachable} />
           <span
             dir="auto"
-            className="line-clamp-2 min-w-0 flex-1 text-sm/5 font-medium text-foreground wrap-anywhere @min-[22rem]:line-clamp-1"
+            className={cn(
+              "min-w-0 flex-1 text-sm/5 font-medium text-foreground",
+              compact ? "truncate" : "line-clamp-2 wrap-anywhere @min-[22rem]:line-clamp-1",
+            )}
           >
             {task.title}
           </span>
@@ -188,7 +195,12 @@ function TaskRow({
           </span>
         </span>
         <span className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 ps-6 text-xs text-muted-foreground">
-          <PavraTaskMetadata task={task} timestampFormat={timestampFormat} className="w-auto" />
+          <PavraTaskMetadata
+            task={task}
+            timestampFormat={timestampFormat}
+            compact={compact}
+            className="w-auto"
+          />
           {deliveryCount > 0 && (
             <span aria-hidden className="inline-flex shrink-0 items-center gap-0.5 tabular-nums">
               <PaperclipIcon className="size-3 shrink-0" />
@@ -687,6 +699,7 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
               <TaskRow
                 key={task.id}
                 task={task}
+                compact={!!review && !isExpanded}
                 timestampFormat={props.timestampFormat}
                 showDeliveryCount={canDisplayDeliveryCount({
                   session,

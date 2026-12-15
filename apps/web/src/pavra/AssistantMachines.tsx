@@ -21,7 +21,7 @@ import { PavraTaskIcon, PavraTaskMetadata } from "./PavraTaskProgress";
 
 const MACHINE_STATE_VARIANT = {
   local: "secondary",
-  contacted: "info",
+  contacted: "secondary",
   unreachable: "warning",
   unknown: "outline",
 } as const;

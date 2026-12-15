@@ -386,7 +386,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
               <Text className="text-2xs text-foreground-muted tabular-nums">{deliveryCount}</Text>
             </View>
           ) : null}
-          {time ? (
+          {time && (!review || expanded) ? (
             <Text className="text-2xs text-foreground-muted tabular-nums">{time}</Text>
           ) : null}
         </View>

@@ -1,3 +1,4 @@
+import { scheduleInDeviceTime } from "@t3tools/client-runtime/pavra/planReview";
 import { watchTimeFields, watchTimeInstant } from "@t3tools/client-runtime/pavra/tracking";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import {
@@ -57,7 +58,7 @@ import {
 
 const MACHINE_STATE_VARIANT = {
   local: "secondary",
-  contacted: "info",
+  contacted: "secondary",
   unreachable: "warning",
   unknown: "outline",
 } as const;
@@ -68,8 +69,29 @@ const RUN_OUTCOME_VARIANT = {
   failed: "error",
 } as const satisfies Record<PavraRoutineRun["outcome"], "success" | "secondary" | "error">;
 
-function RoutineMachineBadge({ state }: { readonly state: PavraWorkMachine["state"] }) {
+function RoutineMachineBadge({
+  state,
+  lastContactAt,
+  timestampFormat = "locale",
+}: {
+  readonly state: PavraWorkMachine["state"];
+  readonly lastContactAt?: string | null;
+  readonly timestampFormat?: TimestampFormat;
+}) {
   const tcopy = pavraTrackingCopy(useMessages());
+  if (state === "contacted" && lastContactAt) {
+    return (
+      <span className="inline-flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground">
+        {tcopy.lastContact}
+        <TimelineRowTimestamp
+          alwaysVisible
+          className="me-0"
+          createdAt={lastContactAt}
+          timestampFormat={timestampFormat}
+        />
+      </span>
+    );
+  }
   const label =
     state === "local"
       ? tcopy.coordinator
@@ -114,7 +136,9 @@ function RoutineRulesNotice({ recurring }: { readonly recurring: boolean }) {
     <div className="flex min-w-0 flex-col gap-1.5 rounded-xl border border-border/80 bg-muted/25 p-3 text-xs leading-relaxed text-muted-foreground">
       <div className="flex items-start gap-2 text-foreground">
         <ShieldAlertIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-warning-foreground" />
-        <p className="min-w-0 flex-1 wrap-anywhere">{wcopy.risk}</p>
+        <p className="min-w-0 flex-1 wrap-anywhere">
+          {recurring ? wcopy.recurringRisk : wcopy.risk}
+        </p>
       </div>
       <p className="ps-5.5 wrap-anywhere">{wcopy.scope}</p>
       <p className="ps-5.5 wrap-anywhere">{recurring ? wcopy.silent : wcopy.private}</p>
@@ -546,7 +570,7 @@ export function RoutineProposalReviewView({
     wcopy,
     locale,
   );
-  const trimmedLength = proposal.text.trim().length;
+  const localTime = scheduleInDeviceTime(proposal.schedule, locale);
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -636,7 +660,11 @@ export function RoutineProposalReviewView({
                 {evaluation.validMachine?.name ?? proposal.machineName}
               </span>
               {evaluation.validMachine ? (
-                <RoutineMachineBadge state={evaluation.validMachine.state} />
+                <RoutineMachineBadge
+                  state={evaluation.validMachine.state}
+                  lastContactAt={evaluation.validMachine.lastContactAt}
+                  timestampFormat={timestampFormat}
+                />
               ) : evaluation.blockReason === "invalidMachine" ? (
                 <Badge size="sm" variant="warning">
                   {taskCopy.unknownMachine}
@@ -662,16 +690,19 @@ export function RoutineProposalReviewView({
               {formatted.timeZone}
             </dd>
           </div>
+          {localTime && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="text-muted-foreground">{wcopy.deviceTime}</dt>
+              <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {localTime}
+              </dd>
+            </div>
+          )}
         </dl>
 
         <div className="flex min-w-0 flex-col gap-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span className="font-medium">{wcopy.task}</span>
-            <span className="tabular-nums">
-              {trimmedLength} / {PAVRA_ROUTINE_TEXT_MAX}
-            </span>
-          </div>
-          <div className="max-h-56 overflow-y-auto rounded-xl border border-border/70 bg-background/75 p-2.5">
+          <span className="text-xs font-medium text-muted-foreground">{wcopy.task}</span>
+          <div className="rounded-xl border border-border/70 bg-background/75 p-2.5">
             <p dir="auto" className="text-sm/6 text-foreground whitespace-pre-wrap wrap-anywhere">
               {proposal.text}
             </p>
@@ -1169,6 +1200,7 @@ export function RoutineReviewStepView({
   busy,
   actionError,
   locale,
+  timestampFormat = "locale",
   onReloadRoutine,
 }: {
   readonly form: WorkComposeForm;
@@ -1179,6 +1211,7 @@ export function RoutineReviewStepView({
   readonly busy: boolean;
   readonly actionError: boolean;
   readonly locale: string | undefined;
+  readonly timestampFormat?: TimestampFormat;
   readonly onReloadRoutine: () => void;
 }) {
   const m = useMessages();
@@ -1187,6 +1220,9 @@ export function RoutineReviewStepView({
   const wcopy = pavraWorkCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const recurring = form.repeat !== "once";
+  const localTime = recurring
+    ? scheduleInDeviceTime({ ...form.schedule, repeat: form.repeat }, locale)
+    : null;
   const formatted = recurring
     ? formatRoutineSchedule(
         { ...form.schedule, repeat: form.repeat },
@@ -1251,7 +1287,11 @@ export function RoutineReviewStepView({
                 {validation.validMachine?.name ?? taskCopy.unknownMachine}
               </span>
               {validation.validMachine && (
-                <RoutineMachineBadge state={validation.validMachine.state} />
+                <RoutineMachineBadge
+                  state={validation.validMachine.state}
+                  lastContactAt={validation.validMachine.lastContactAt}
+                  timestampFormat={timestampFormat}
+                />
               )}
             </dd>
           </div>
@@ -1277,16 +1317,19 @@ export function RoutineReviewStepView({
               </div>
             </>
           )}
+          {localTime && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <dt className="text-muted-foreground">{wcopy.deviceTime}</dt>
+              <dd className="m-0 min-w-0 flex-1 basis-32 text-foreground wrap-anywhere">
+                {localTime}
+              </dd>
+            </div>
+          )}
         </dl>
 
         <div className="flex min-w-0 flex-col gap-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span className="font-medium">{wcopy.task}</span>
-            <span className="tabular-nums">
-              {validation.trimmedText.length} / {PAVRA_ROUTINE_TEXT_MAX}
-            </span>
-          </div>
-          <div className="max-h-56 overflow-y-auto rounded-xl border border-border/70 bg-background/75 p-2.5">
+          <span className="text-xs font-medium text-muted-foreground">{wcopy.task}</span>
+          <div className="rounded-xl border border-border/70 bg-background/75 p-2.5">
             <p dir="auto" className="text-sm/6 text-foreground whitespace-pre-wrap wrap-anywhere">
               {validation.trimmedText}
             </p>

@@ -1,5 +1,5 @@
 [data-chat-column]:has(> [data-chat-header] [data-pavra-personal-header]) {
-  --workspace-topbar-height: max(80px, 5rem);
+  --workspace-topbar-height: max(104px, 6.5rem);
 }
 
 [data-pavra-personal-composer="pill"] .composer-tiptap {
@@ -36,9 +36,6 @@
   [data-slot="sidebar-wrapper"]:has([data-pavra-personal-header]) [data-sidebar-control],
   [data-chat-header]:has([data-pavra-personal-header]) [data-workspace-titlebar-controls] {
     display: none;
-  }
-  [data-chat-column]:has(> [data-chat-header] [data-pavra-personal-header]) {
-    --workspace-topbar-height: max(88px, 5.5rem);
   }
   [data-pavra-personal-header] > :is(:first-child, :last-child) > button {
     width: 3rem;

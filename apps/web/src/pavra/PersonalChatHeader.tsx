@@ -93,14 +93,15 @@ export function PersonalChatHeader({
         </SharedTooltipTrigger>
       </div>
 
-      <div className="flex min-w-0 items-center justify-center">
+      {/* Center on the chat column despite asymmetric window controls. The grid cell caps the title width. */}
+      <div className="@container flex min-w-0 items-center justify-center">
         <button
           type="button"
           aria-label={avatarLabel + " · " + (trimmedTitle || displayName)}
           aria-description={attentionLabel}
           onClick={onAvatarClick}
           className={cn(
-            "group inline-flex min-h-11 max-w-full min-w-0 cursor-pointer items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            "group inline-flex min-h-11 max-w-full min-w-0 cursor-pointer items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:absolute sm:left-1/2 sm:max-w-[100cqi] sm:-translate-x-1/2",
             actions.compactHeader ? "gap-1.5" : "flex-col",
           )}
         >

@@ -56,8 +56,8 @@ it.each([
     expect(config.scheme).toBe(expectedScheme);
     expect(config.ios?.bundleIdentifier).toBe(expectedId);
     expect(config.android?.package).toBe(expectedId);
-    expect(config.version).toBe("2.6.1");
-    expect(config.android?.versionCode).toBe(4);
+    expect(config.version).toBe("2.7.0");
+    expect(config.android?.versionCode).toBe(5);
     expect(config.icon).toBe("../../assets/pavra/icon.png");
     expect(config.android?.icon).toBe("../../assets/pavra/icon.png");
     expect(config.android?.adaptiveIcon?.foregroundImage).toBe("../../assets/pavra/icon.png");
@@ -103,7 +103,7 @@ it("ignores external T3CODE_* environment variables when building Pavra config",
   expect(config.android?.package).toBe(`${PAVRA.mobileId}.dev`);
   expect(config.ios?.bundleIdentifier).toBe(`${PAVRA.mobileId}.dev`);
   expect(config.android?.googleServicesFile).toBeUndefined();
-  expect(config.version).toBe("2.6.1");
+  expect(config.version).toBe("2.7.0");
   expect(config.updates?.enabled).toBe(false);
   expect(config.extra?.relay?.url).toBeNull();
   expect(config.extra?.clerk?.publishableKey).toBeNull();

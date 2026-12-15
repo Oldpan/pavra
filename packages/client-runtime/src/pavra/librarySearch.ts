@@ -4,6 +4,7 @@ import type { PavraJournal, PavraSource, PavraTaskSummary, ThreadId } from "@t3t
 import {
   clipped,
   sourceKey,
+  visibleResults,
   workspaceHasChat,
   workspaceMatchesThread,
   type AssistantGoal,
@@ -16,6 +17,7 @@ type Kind =
   | "files"
   | "media"
   | "tasks"
+  | "results"
   | "goals"
   | "spaces"
   | "sideChats"
@@ -43,7 +45,10 @@ export interface LibraryHit {
   readonly target: Target;
 }
 export interface LibrarySearchInput {
-  readonly session: Pick<AssistantSession, "threadRef" | "workspace" | "journalSupported">;
+  readonly session: Pick<
+    AssistantSession,
+    "threadRef" | "workspace" | "journalSupported" | "tasksSupported"
+  >;
   readonly messages: readonly AssistantMessage[];
   /** Only the task subscription for session.threadRef. */
   readonly tasks: readonly PavraTaskSummary[];
@@ -108,6 +113,11 @@ export function searchLibrary(
       target,
     });
   };
+  for (const result of visibleResults(input.session))
+    add("results", result.id, result.title, result.preview, result.updatedAt, {
+      kind: "source",
+      source: result.source,
+    });
   for (const goal of workspace.goals)
     add("goals", goal.id, goal.title, goal.detail, goal.updatedAt, { kind: "goal", goal });
   for (const space of workspace.spaces)
@@ -199,7 +209,8 @@ export function openLibraryHit(session: AssistantSession, hit: LibraryHit) {
       session.openSource(target.source, hit.match);
       return;
     case "goal":
-      session.edit({ type: "goal", goal: target.goal });
+      if (session.openGoal) session.openGoal(target.goal.id);
+      else session.edit({ type: "goal", goal: target.goal });
       return;
     case "space":
       session.openSpace(target.id);

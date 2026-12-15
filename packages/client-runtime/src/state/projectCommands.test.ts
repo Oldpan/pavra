@@ -74,6 +74,24 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
         client: {
           [WS_METHODS.pavraSubscribeTasks]: () =>
             Stream.concat(Stream.make([workingTask]), Stream.never),
+          [WS_METHODS.pavraWorkOverview]: ({
+            threadId,
+            beforeTaskId,
+          }: {
+            threadId: ThreadId;
+            beforeTaskId?: string;
+          }) =>
+            Effect.succeed({
+              threadId:
+                beforeTaskId === "f".repeat(64) ? ThreadId.make("pavra-assistant-other") : threadId,
+              machines: [
+                { id: workingTask.machineId, name: "Spark", state: "local", lastContactAt: null },
+              ],
+              reports: beforeTaskId
+                ? []
+                : [{ ...workingTask, status: "completed", reportPreview: "Verified" }],
+              nextBeforeTaskId: beforeTaskId ? null : workingTask.id,
+            }),
           [WS_METHODS.pavraTaskDetails]: ({ threadId }: { threadId: ThreadId }) =>
             Effect.sync(() => ({ ...reports.get(threadId), workers: [] })),
           [WS_METHODS.projectsEnsureScratch]: () => Effect.succeed({ projectId: PROJECT_ID }),
@@ -172,6 +190,46 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     reports,
   };
 });
+
+it.effect("keys report pages by the original chat and cursor and refuses stale responses", () =>
+  Effect.gen(function* () {
+    const { registry, commands } = yield* makeHarness();
+    const owner = {
+      environmentId: ENVIRONMENT_ID,
+      threadId: ThreadId.make("pavra-assistant-owner"),
+    };
+    const side = { ...owner, threadId: ThreadId.make("pavra-assistant-side-other") };
+    const permissions = commands.pavraWorkOverview.permissionAtom(ENVIRONMENT_ID);
+    const session = yield* AtomRegistry.getResult(registry, sessions(ENVIRONMENT_ID));
+    expect(registry.get(permissions)).toBe(false);
+    registry.set(
+      sessions(ENVIRONMENT_ID),
+      AsyncResult.success({
+        ...session,
+        scopes: AuthStandardClientScopes,
+        permissions: AuthStandardClientScopes,
+      }),
+    );
+    expect(registry.get(permissions)).toBe(true);
+    const first = commands.pavraWorkOverviewAtom(owner);
+    const read = (thread: typeof owner, cursor?: string) => {
+      const atom = commands.pavraWorkOverviewAtom(thread, cursor);
+      registry.mount(atom);
+      return AtomRegistry.getResult(registry, atom, { suspendOnWaiting: true });
+    };
+    expect(first).toBe(commands.pavraWorkOverviewAtom(owner));
+    expect(first).not.toBe(commands.pavraWorkOverviewAtom(side));
+    expect(first).not.toBe(commands.pavraWorkOverviewAtom(owner, workingTask.id));
+    expect(first).not.toBe(
+      commands.pavraWorkOverviewAtom({ ...owner, environmentId: EnvironmentId.make("other") }),
+    );
+    const result = yield* read(owner);
+    expect(result.reports[0]?.reportPreview).toBe("Verified");
+    expect((yield* read(owner, workingTask.id)).reports).toEqual([]);
+    expect((yield* read(side)).threadId).toBe(side.threadId);
+    expect((yield* Effect.exit(read(side, "f".repeat(64))))._tag).toBe("Failure");
+  }),
+);
 
 it.effect(
   "isolates the two sides of a Pavra task and reads a fresh report after a remote update",

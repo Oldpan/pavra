@@ -45,12 +45,14 @@ export function AssistantJournalMemory({
   journal,
   busy,
   timestampFormat,
+  initialNotesOpen = false,
   onUpdate,
 }: {
   readonly session: Pick<AssistantSession, "openSource">;
   readonly journal: PavraJournal;
   readonly busy: boolean;
   readonly timestampFormat: TimestampFormat;
+  readonly initialNotesOpen?: boolean;
   readonly onUpdate: (revision: string, change: PavraJournalChange) => Promise<boolean>;
 }) {
   const m = useMessages();
@@ -59,7 +61,7 @@ export function AssistantJournalMemory({
   const jcopy = pavraJournalCopy(m);
   const idPrefix = useId();
 
-  const [notesOpen, setNotesOpen] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(initialNotesOpen);
   const [sharedOpen, setSharedOpen] = useState(false);
   const [removal, setRemoval] = useState<{
     revision: string;

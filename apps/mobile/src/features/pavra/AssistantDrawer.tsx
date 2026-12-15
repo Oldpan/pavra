@@ -193,7 +193,14 @@ export function AssistantDrawer({
                           key={goal.id}
                           accessibilityRole="button"
                           className="min-h-12 justify-center px-3 active:opacity-60"
-                          onPress={() => edit({ type: "goal", goal })}
+                          onPress={() => {
+                            if (session.openGoal) {
+                              Keyboard.dismiss();
+                              session.openGoal(goal.id);
+                            } else {
+                              edit({ type: "goal", goal });
+                            }
+                          }}
                         >
                           <Text
                             numberOfLines={2}

@@ -1,13 +1,16 @@
 import {
   PAVRA_TASK_HISTORY_MAX,
+  PAVRA_WORK_REPORTS_PAGE_SIZE,
   PavraTaskDetails,
   PavraTaskSummary,
+  PavraWorkOverview,
   ProjectId,
   ThreadId,
   type PavraTaskStatus,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
+import { createMachineContactTracker, projectPersonalReportPage } from "./machineWork.ts";
 import { type Inbox, type Outbox, taskKey, withTaskTransition } from "./taskLedger.ts";
 import {
   projectPersonalDetails,
@@ -19,6 +22,7 @@ import {
 
 const decodeSummary = Schema.decodeUnknownSync(PavraTaskSummary);
 const decodeDetails = Schema.decodeUnknownSync(PavraTaskDetails);
+const decodeOverview = Schema.decodeUnknownSync(PavraWorkOverview);
 
 const sparkId = taskKey("machine", "spark");
 const macId = taskKey("machine", "mac");
@@ -316,5 +320,267 @@ describe("taskLedger transitions and taskProgress projections", () => {
     expect(sameTaskSummaries(withOne, withDifferentTime)).toBe(false);
     expect(sameTaskSummaries(withOne, withDifferentStatus)).toBe(false);
     expect(sameTaskSummaries(withOne, withTwo)).toBe(false);
+  });
+
+  it("tracks per-conversation machine contacts without leaking secrets or cross-chat state", () => {
+    const miniId = taskKey("machine", "mini");
+    const network = {
+      id: sparkId,
+      name: "Spark",
+      members: [
+        {
+          id: macId,
+          name: "Mac",
+          origin: "https://mac.pavra.invalid",
+          token: "f".repeat(64),
+          endpoint: {
+            origin: "https://mac.pavra.invalid",
+            relayUrl: "wss://relay.example",
+            connectUrl: "wss://relay.example/host",
+            publicKey: new Uint8Array(32),
+          },
+        },
+        {
+          id: miniId,
+          name: "Mini",
+          origin: "https://mini.pavra.invalid",
+          token: "e".repeat(64),
+          endpoint: {
+            origin: "https://mini.pavra.invalid",
+            relayUrl: "wss://relay.example",
+            connectUrl: "wss://relay.example/host",
+            publicKey: new Uint8Array(32),
+          },
+        },
+      ],
+    };
+
+    const tracker = createMachineContactTracker();
+    const initialMain = tracker.snapshot(personalThread, network);
+    expect(initialMain).toEqual([
+      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
+      { id: macId, name: "Mac", state: "unknown", lastContactAt: null },
+      { id: miniId, name: "Mini", state: "unknown", lastContactAt: null },
+    ]);
+    for (const machine of initialMain) {
+      expect(Object.keys(machine).sort()).toEqual(["id", "lastContactAt", "name", "state"]);
+    }
+
+    // Failure before first contact stays null; success records lastContactAt; later failure preserves it.
+    tracker.recordFailure(personalThread, miniId);
+    tracker.recordSuccess(personalThread, macId, ts(10));
+    expect(tracker.snapshot(personalThread, network)).toEqual([
+      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
+      { id: macId, name: "Mac", state: "contacted", lastContactAt: ts(10) },
+      { id: miniId, name: "Mini", state: "unreachable", lastContactAt: null },
+    ]);
+
+    // Other conversations never inherit contact state.
+    expect(tracker.snapshot(otherPersonalThread, network)).toEqual([
+      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
+      { id: macId, name: "Mac", state: "unknown", lastContactAt: null },
+      { id: miniId, name: "Mini", state: "unknown", lastContactAt: null },
+    ]);
+
+    tracker.recordFailure(personalThread, macId);
+    tracker.recordFailure(personalThread, macId);
+    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
+      id: macId,
+      name: "Mac",
+      state: "unreachable",
+      lastContactAt: ts(10),
+    });
+
+    tracker.recordSuccess(personalThread, macId, ts(25));
+    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
+      id: macId,
+      name: "Mac",
+      state: "contacted",
+      lastContactAt: ts(25),
+    });
+
+    // Retiring personalThread clears its memory while leaving otherPersonalThread intact.
+    tracker.recordSuccess(otherPersonalThread, miniId, ts(30));
+    tracker.retire(new Set([personalThread]));
+    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
+      id: macId,
+      name: "Mac",
+      state: "unknown",
+      lastContactAt: null,
+    });
+    expect(tracker.snapshot(otherPersonalThread, network)[2]).toEqual({
+      id: miniId,
+      name: "Mini",
+      state: "contacted",
+      lastContactAt: ts(30),
+    });
+  });
+
+  it("paginates settled personal reports 24 per page with stable tie-breaking, v1 support, and cursor isolation", () => {
+    const legacyRows: Outbox[] = Array.from({ length: 27 }, (_, index) =>
+      makeOutbox({
+        id: taskKey("legacy-report", String(index)),
+        status: "completed",
+        attempted: true,
+        returned: true,
+        result: `Legacy output ${index}\nPrivate second line`,
+      }),
+    );
+    const tiedA = makeOutbox({
+      id: taskKey("tied-a"),
+      status: "completed",
+      attempted: true,
+      returned: true,
+      result: "Tied A",
+      updatedAt: "2026-12-15T00:00:10.000Z",
+    });
+    const tiedB = makeOutbox({
+      id: taskKey("tied-b"),
+      status: "failed",
+      attempted: true,
+      returned: true,
+      result: "Tied B",
+      updatedAt: "2026-12-15T08:00:10.000+08:00",
+    });
+    const newestRows: Outbox[] = Array.from({ length: 22 }, (_, index) =>
+      makeOutbox({
+        id: taskKey("timed-report", String(index)),
+        status: index % 4 === 0 ? "failed" : "completed",
+        attempted: true,
+        returned: true,
+        result: `Timed output ${index}\nHidden detail`,
+        updatedAt: ts(20 + index),
+      }),
+    );
+    const excludedRows: Outbox[] = [
+      makeOutbox({
+        id: taskKey("active-with-partial"),
+        status: "working",
+        attempted: true,
+        returned: false,
+        result: "Partial note",
+        updatedAt: ts(59),
+      }),
+      makeOutbox({
+        id: taskKey("cancelled-no-result"),
+        status: "cancelled",
+        attempted: true,
+        returned: true,
+        updatedAt: ts(58),
+      }),
+      makeOutbox({
+        id: taskKey("blank-result"),
+        status: "completed",
+        attempted: true,
+        returned: true,
+        result: "   \n  ",
+        updatedAt: ts(57),
+      }),
+      makeOutbox({
+        id: taskKey("foreign-chat-report"),
+        assistant: otherPersonalThread,
+        status: "completed",
+        attempted: true,
+        returned: true,
+        result: "Other chat report",
+        updatedAt: ts(56),
+      }),
+    ];
+
+    const outbox: Outbox[] = [...legacyRows, tiedA, tiedB, ...newestRows, ...excludedRows];
+    const expectedOrder = [
+      ...newestRows.slice().reverse(),
+      tiedB,
+      tiedA,
+      ...legacyRows.slice().reverse(),
+    ].map((row) => row.id);
+    expect(expectedOrder).toHaveLength(51);
+
+    const page1 = projectPersonalReportPage(outbox, personalThread, machineNames);
+    expect(page1).not.toBeNull();
+    expect(page1!.reports).toHaveLength(PAVRA_WORK_REPORTS_PAGE_SIZE);
+    expect(page1!.reports.map((item) => item.id)).toEqual(expectedOrder.slice(0, 24));
+    expect(page1!.nextBeforeTaskId).toBe(expectedOrder[23]);
+
+    // Prepending a newer report before fetching page 2 neither duplicates nor skips items.
+    const newlyArrived = makeOutbox({
+      id: taskKey("new-arrival"),
+      status: "completed",
+      attempted: true,
+      returned: true,
+      result: "Arrived mid-scroll",
+      updatedAt: "2026-12-15T00:02:00.000Z",
+    });
+    const outboxWithNew = [...outbox, newlyArrived];
+
+    const page2 = projectPersonalReportPage(
+      outboxWithNew,
+      personalThread,
+      machineNames,
+      page1!.nextBeforeTaskId!,
+    );
+    expect(page2).not.toBeNull();
+    expect(page2!.reports).toHaveLength(PAVRA_WORK_REPORTS_PAGE_SIZE);
+    expect(page2!.reports.map((item) => item.id)).toEqual(expectedOrder.slice(24, 48));
+    expect(page2!.nextBeforeTaskId).toBe(expectedOrder[47]);
+
+    const page3 = projectPersonalReportPage(
+      outboxWithNew,
+      personalThread,
+      machineNames,
+      page2!.nextBeforeTaskId!,
+    );
+    expect(page3).not.toBeNull();
+    expect(page3!.reports).toHaveLength(3);
+    expect(page3!.reports.map((item) => item.id)).toEqual(expectedOrder.slice(48));
+    expect(page3!.nextBeforeTaskId).toBeNull();
+    expect(page3!.reports.every((item) => item.updatedAt === null)).toBe(true);
+
+    // Every projected page decodes cleanly as PavraWorkOverview and strips full payloads.
+    const overview = decodeOverview({
+      threadId: personalThread,
+      machines: [{ id: sparkId, name: "Spark", state: "local", lastContactAt: null }],
+      reports: page1!.reports,
+      nextBeforeTaskId: page1!.nextBeforeTaskId,
+    });
+    for (const report of overview.reports) {
+      expect(report.reportPreview).toBeDefined();
+      expect(report.unreachable).toBe(false);
+      expect("text" in report).toBe(false);
+      expect("result" in report).toBe(false);
+      expect("workers" in report).toBe(false);
+    }
+
+    // Exact multiple of 24 ends cleanly with nextBeforeTaskId = null.
+    const exact24 = projectPersonalReportPage(
+      legacyRows.slice(0, 24),
+      personalThread,
+      machineNames,
+    );
+    expect(exact24?.reports).toHaveLength(24);
+    expect(exact24?.nextBeforeTaskId).toBeNull();
+
+    // Cursor at the final report returns an empty tail with null cursor.
+    const tail = projectPersonalReportPage(
+      outboxWithNew,
+      personalThread,
+      machineNames,
+      expectedOrder.at(-1)!,
+    );
+    expect(tail).toEqual({ reports: [], nextBeforeTaskId: null });
+
+    // Foreign, non-report, unknown, and empty cursors are rejected.
+    for (const invalidCursor of [
+      "",
+      taskKey("unknown"),
+      taskKey("active-with-partial"),
+      taskKey("cancelled-no-result"),
+      taskKey("blank-result"),
+      taskKey("foreign-chat-report"),
+    ]) {
+      expect(
+        projectPersonalReportPage(outboxWithNew, personalThread, machineNames, invalidCursor),
+      ).toBeNull();
+    }
   });
 });

@@ -199,6 +199,7 @@ function makeHarness(options: HarnessOptions) {
   const receipts = new Set<CommandId>();
   const launchedInputs: ThreadLaunchInput[] = [];
   const dispatchedCommands: unknown[] = [];
+  let shellSnapshotCalls = 0;
   let settings: ServerSettings = {
     ...DEFAULT_SERVER_SETTINGS,
     pavraAssistantModel: options.pavraAssistantModel ?? null,
@@ -242,14 +243,23 @@ function makeHarness(options: HarnessOptions) {
   } as unknown as ProjectService["Service"];
 
   const threadService = {
-    getTimelinePage: (id: ThreadId, options: { limit: number; view?: string }) =>
+    getTimelinePage: (
+      id: ThreadId,
+      options: { limit: number; view?: string; itemId?: TurnItemId },
+    ) =>
       Effect.sync(() => {
         expect(options.view).toBe("messages");
         expect(options.limit).toBeLessThanOrEqual(32);
-        return { items: threadMap.get(id)?.timeline?.slice(-options.limit) ?? [] };
+        const rows = threadMap.get(id)?.timeline ?? [];
+        return {
+          items: options.itemId
+            ? rows.filter((row) => row.sourceItemId === options.itemId)
+            : rows.slice(-options.limit),
+        };
       }),
     getShellSnapshot: ({ threadIds }: { readonly threadIds: readonly ThreadId[] }) =>
       Effect.sync(() => {
+        shellSnapshotCalls += 1;
         const rows = threadIds.flatMap((id) => {
           const row = threadMap.get(id);
           return row && row.deletedAt === null ? [toThreadShell(row)] : [];
@@ -344,6 +354,9 @@ function makeHarness(options: HarnessOptions) {
     receipts,
     launchedInputs,
     dispatchedCommands,
+    get shellSnapshotCalls() {
+      return shellSnapshotCalls;
+    },
     dependencies,
     buildAssistant,
     setPersonalModel(model: ModelSelection | null) {
@@ -577,6 +590,7 @@ it.effect(
       expect(confirmed.goals[0]).toMatchObject({
         title: input.title,
         source: null,
+        suggested: true,
         followUp: { threadId: side, repeat: "weekly" },
       });
       expect(confirmed.activity?.proposals).toEqual([]);
@@ -948,6 +962,8 @@ it.effect(
         revision: 0,
         mainThreadId: opened.threadId,
         goalTracking: true,
+        tracking: { threadId: opened.threadId, watches: [], checks: [], suggestions: [] },
+        results: { threadId: opened.threadId, items: [] },
         activity: { threadId: opened.threadId, proposals: [], events: [], links: [] },
         displayName: "Pavra",
         preferences: "",
@@ -1788,8 +1804,11 @@ it.effect(
       const phoneStream = yield* collectWorkspaceStream(assistant, sideChatId);
       const phoneInitial = Result.getOrThrow(yield* phoneStream.take);
       expect(macInitial.activity?.threadId).toBe(opened.threadId);
+      expect(macInitial.tracking?.threadId).toBe(opened.threadId);
       expect(phoneInitial).toEqual({
         ...macInitial,
+        tracking: { ...macInitial.tracking, threadId: sideChatId },
+        results: { threadId: sideChatId, items: [] },
         activity: { ...macInitial.activity, threadId: sideChatId },
       });
 
@@ -1802,7 +1821,12 @@ it.effect(
       const phoneUpdate = Result.getOrThrow(yield* phoneStream.take);
       expect(macUpdate.revision).toBe(2);
       expect(macUpdate.displayName).toBe("Shared Pavra");
-      expect(phoneUpdate).toEqual({ ...macUpdate, activity: phoneInitial.activity });
+      expect(phoneUpdate).toEqual({
+        ...macUpdate,
+        tracking: phoneInitial.tracking,
+        results: phoneInitial.results,
+        activity: phoneInitial.activity,
+      });
 
       // Delete the side chat natively; on the next push, Phone's stream fails identity re-verification
       // while Mac receives revision 3 without the deleted chat.
@@ -2757,5 +2781,975 @@ it.effect(
       yield* TestClock.adjust("12 hours");
       yield* tick;
       expect(requests).toHaveLength(1);
+    }),
+);
+
+it.effect(
+  "tracks goals across devices with atomic ack, deduped anomalies, recovery re-alert and intact manual checks",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      yield* Effect.promise(() => writeNetworkFile(stateDir, "coordinator"));
+      const harness = makeHarness({ stateDir });
+      // Set clock before mounting Scheduler.layer so TestClock never steps 5s ticks from epoch 0.
+      yield* TestClock.setTime(Date.parse("2026-10-31T05:29:00.000Z"));
+      const setup = yield* harness.buildAssistant();
+      yield* setup.provision;
+      const { threadId: main } = yield* setup.request({ action: "open" });
+      const machineId = setup.network!.id;
+      const ledger = taskLedger(NodePath.join(stateDir, "secrets"), machineId);
+      const writeTasks = (
+        status: "working" | "waiting" | "failed" | "completed",
+        updatedAt: string,
+      ) =>
+        Effect.promise(() =>
+          ledger.write({
+            version: 1,
+            machineId,
+            inbox: [],
+            outbox: [
+              {
+                id: TASK_ID,
+                text: "Verify upgrade",
+                machineId,
+                status,
+                assistant: main,
+                attempted: true,
+                returned: status === "completed" || status === "failed",
+                updatedAt,
+              },
+            ],
+          }),
+        );
+      yield* writeTasks("waiting", "2026-10-31T03:00:00.000Z");
+
+      yield* setup.updateWorkspace({
+        threadId: main,
+        revision: 0,
+        change: {
+          action: "goal",
+          id: UUID_1,
+          title: "Upgrade release",
+          detail: "",
+          completed: false,
+          spaceId: null,
+          source: null,
+        },
+      });
+      yield* setup.updateWorkspace({
+        threadId: main,
+        revision: 1,
+        change: { action: "goalTask", goalId: UUID_1, taskId: TASK_ID, linked: true },
+      });
+
+      // Manual check without a watch records a check without creating a watch or alert.
+      yield* setup.updateWorkspace({
+        threadId: main,
+        revision: 2,
+        change: { action: "controlGoalWatch", goalId: UUID_1, response: "check" },
+      });
+      const afterManualNoWatch = Option.getOrThrow(yield* firstWorkspace(setup, main));
+      expect(afterManualNoWatch.tracking?.watches).toEqual([]);
+      expect(afterManualNoWatch.tracking?.checks).toEqual([
+        {
+          goalId: UUID_1,
+          at: "2026-10-31T05:29:00.000Z",
+          scheduledFor: null,
+          progress: "atRisk",
+          waiting: 1,
+          failed: 0,
+          stalled: 0,
+          openChildren: 0,
+          totalChildren: 0,
+          reminderDue: false,
+        },
+      ]);
+
+      // Day 1: configure watch on the live scheduled assistant, verify atomic cross-device alert & concurrent ack.
+      const startAt = "2026-10-31T05:30:00.000Z"; // 01:30 EDT
+      const launches = harness.launchedInputs.length;
+      const dispatches = harness.dispatchedCommands.length;
+      let revisionAfterDay1 = 0;
+      yield* Effect.gen(function* () {
+        const assistant = yield* harness.buildAssistant();
+        yield* assistant.updateWorkspace({
+          threadId: main,
+          revision: afterManualNoWatch.revision,
+          change: {
+            action: "setGoalWatch",
+            goalId: UUID_1,
+            schedule: { startAt, timeZone: "America/New_York", repeat: "daily" },
+            staleDays: 3,
+          },
+        });
+        const phone = yield* collectWorkspaceStream(assistant, main);
+        const mac = yield* collectWorkspaceStream(assistant, main);
+        const before = Result.getOrThrow(yield* phone.take);
+        expect(Result.getOrThrow(yield* mac.take)).toEqual(before);
+        expect(before.tracking?.watches[0]).toMatchObject({
+          goalId: UUID_1,
+          nextAt: startAt,
+          paused: false,
+          staleDays: 3,
+        });
+        expect(before.tracking?.watches[0]?.alertAt).toBeUndefined();
+
+        yield* TestClock.adjust("40 seconds");
+        expect(Option.getOrThrow(yield* firstWorkspace(assistant, main)).revision).toBe(
+          before.revision,
+        );
+        yield* TestClock.adjust("30 seconds");
+        const alerted = Result.getOrThrow(yield* phone.take);
+        expect(Result.getOrThrow(yield* mac.take)).toEqual(alerted);
+        expect(alerted.tracking?.watches[0]).toMatchObject({
+          nextAt: "2026-11-01T05:30:00.000Z",
+          alertAt: "2026-10-31T05:30:00.000Z",
+        });
+        expect(alerted.tracking?.checks[0]).toMatchObject({
+          at: "2026-10-31T05:30:00.000Z",
+          scheduledFor: startAt,
+          progress: "atRisk",
+          waiting: 1,
+        });
+
+        const ack = assistant
+          .updateWorkspace({
+            threadId: main,
+            revision: alerted.revision,
+            change: { action: "controlGoalWatch", goalId: UUID_1, response: "acknowledge" },
+          })
+          .pipe(Effect.result);
+        const acks = yield* Effect.all([ack, ack], { concurrency: "unbounded" });
+        expect(acks.filter(Result.isSuccess)).toHaveLength(1);
+        const acked = Result.getOrThrow(yield* phone.take);
+        expect(Result.getOrThrow(yield* mac.take)).toEqual(acked);
+        expect(acked.tracking?.watches[0]?.alertAt).toBeUndefined();
+        revisionAfterDay1 = acked.revision;
+        yield* phone.stop;
+        yield* mac.stop;
+      }).pipe(Effect.provide(Scheduler.layer));
+
+      // Day 2 (DST fall-back Nov 1 01:30 EDT = 05:30Z): unchanged anomaly records check, stays quiet,
+      // and advances to Nov 2 01:30 EST (06:30Z) instead of firing twice during the repeated hour.
+      yield* TestClock.setTime(Date.parse("2026-11-01T05:30:00.000Z"));
+      yield* Effect.gen(function* () {
+        const assistant = yield* harness.buildAssistant();
+        const stream = yield* collectWorkspaceStream(assistant, main);
+        const snap = Result.getOrThrow(yield* stream.take);
+        const day2 =
+          snap.revision === revisionAfterDay1 ? Result.getOrThrow(yield* stream.take) : snap;
+        expect(day2.tracking?.watches[0]?.alertAt).toBeUndefined();
+        expect(day2.tracking?.watches[0]?.nextAt).toBe("2026-11-02T06:30:00.000Z");
+        expect(day2.tracking?.checks[0]).toMatchObject({
+          at: "2026-11-01T05:30:00.000Z",
+          scheduledFor: "2026-11-01T05:30:00.000Z",
+          progress: "atRisk",
+        });
+
+        // Manual check after task recovers does not change nextAt and clears ack for future recurrence.
+        yield* writeTasks("working", "2026-11-01T05:00:00.000Z");
+        yield* assistant.updateWorkspace({
+          threadId: main,
+          revision: day2.revision,
+          change: { action: "controlGoalWatch", goalId: UUID_1, response: "check" },
+        });
+        const recovered = Result.getOrThrow(yield* stream.take);
+        expect(recovered.tracking?.checks[0]).toMatchObject({
+          scheduledFor: null,
+          progress: "onTrack",
+        });
+        expect(recovered.tracking?.watches[0]?.nextAt).toBe("2026-11-02T06:30:00.000Z");
+        revisionAfterDay1 = recovered.revision;
+        yield* stream.stop;
+      }).pipe(Effect.provide(Scheduler.layer));
+
+      // Repeated fall-back hour (Nov 1 06:30Z) must not fire a second check.
+      yield* TestClock.setTime(Date.parse("2026-11-01T06:30:00.000Z"));
+      yield* Effect.gen(function* () {
+        const assistant = yield* harness.buildAssistant();
+        yield* TestClock.adjust("15 seconds");
+        expect(Option.getOrThrow(yield* firstWorkspace(assistant, main)).revision).toBe(
+          revisionAfterDay1,
+        );
+      }).pipe(Effect.provide(Scheduler.layer));
+
+      // Anomaly recurs before Nov 2 06:30Z -> fresh alert fires on schedule.
+      yield* writeTasks("waiting", "2026-11-02T05:00:00.000Z");
+      yield* TestClock.setTime(Date.parse("2026-11-02T06:30:00.000Z"));
+      yield* Effect.gen(function* () {
+        const assistant = yield* harness.buildAssistant();
+        const stream = yield* collectWorkspaceStream(assistant, main);
+        const snap = Result.getOrThrow(yield* stream.take);
+        const recurred =
+          snap.revision === revisionAfterDay1 ? Result.getOrThrow(yield* stream.take) : snap;
+        expect(recurred.tracking?.watches[0]?.alertAt).toBe("2026-11-02T06:30:00.000Z");
+        expect(recurred.tracking?.watches[0]?.nextAt).toBe("2026-11-03T06:30:00.000Z");
+        yield* stream.stop;
+      }).pipe(Effect.provide(Scheduler.layer));
+
+      expect(harness.launchedInputs).toHaveLength(launches);
+      expect(harness.dispatchedCommands).toHaveLength(dispatches);
+    }),
+);
+
+it.effect(
+  "marks assistant-created goals as suggested, blocks forgery, preserves across edits and loads legacy v1 files",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      const harness = makeHarness({ stateDir });
+      const assistant = yield* harness.buildAssistant();
+      const opened = yield* assistant.request({ action: "open" });
+      const main = opened.threadId;
+      const read = () => firstWorkspace(assistant, main).pipe(Effect.map(Option.getOrThrow));
+
+      // Attempt to forge suggested:true via manual goal creation is ignored/stripped.
+      const forged = {
+        action: "goal",
+        id: UUID_1,
+        title: "Manual goal",
+        detail: "",
+        completed: false,
+        spaceId: null,
+        source: null,
+        suggested: true,
+      } as unknown as PavraWorkspaceUpdate["change"];
+      yield* assistant.updateWorkspace({ threadId: main, revision: 0, change: forged });
+      expect((yield* read()).goals[0]?.suggested).toBeUndefined();
+
+      // Assistant create proposal confirmed by user gets suggested:true and keeps it across edits.
+      yield* assistant.plan(main, {
+        action: "create",
+        title: "Suggested goal",
+        requestId: "suggest-1",
+      });
+      const pending = yield* read();
+      const proposal = pending.activity!.proposals[0]!;
+      yield* assistant.updateWorkspace({
+        threadId: main,
+        revision: pending.revision,
+        change: { action: "decidePlan", proposalId: proposal.id, decision: "accept" },
+      });
+      const created = yield* read();
+      const suggestedGoal = created.goals.find((g) => g.id === proposal.goalId)!;
+      expect(suggestedGoal.suggested).toBe(true);
+
+      // Subsequent manual edit, completion, and reopen preserve suggested:true.
+      yield* assistant.updateWorkspace({
+        threadId: main,
+        revision: created.revision,
+        change: {
+          action: "goal",
+          id: suggestedGoal.id,
+          title: "Edited suggested goal",
+          detail: "Updated",
+          completed: true,
+          spaceId: null,
+          source: null,
+        },
+      });
+      const completed = yield* read();
+      expect(completed.goals.find((g) => g.id === suggestedGoal.id)?.suggested).toBe(true);
+      yield* assistant.updateWorkspace({
+        threadId: main,
+        revision: completed.revision,
+        change: {
+          action: "goal",
+          id: suggestedGoal.id,
+          title: "Reopened suggested goal",
+          detail: "Updated",
+          completed: false,
+          spaceId: null,
+          source: null,
+        },
+      });
+      expect((yield* read()).goals.find((g) => g.id === suggestedGoal.id)?.suggested).toBe(true);
+
+      // Legacy v1 workspace file without tracking or suggested decodes cleanly and projects empty tracking.
+      const paths = workspacePaths(stateDir, opened.id);
+      const legacyJson = JSON.stringify({
+        version: 1,
+        bindingId: opened.id,
+        revision: 9,
+        displayName: "Legacy",
+        preferences: "",
+        reactions: [],
+        spaces: [],
+        chats: [],
+        goals: [
+          {
+            id: UUID_2,
+            title: "Old v1 goal",
+            spaceId: null,
+            completed: false,
+            detail: "",
+            source: null,
+            updatedAt: "2026-10-01T00:00:00.000Z",
+          },
+        ],
+        saved: [],
+      });
+      yield* Effect.promise(() =>
+        NodeFSP.writeFile(paths.file, legacyJson + "\n", { mode: 0o600 }),
+      );
+      const reloaded = yield* harness.buildAssistant();
+      const legacyView = Option.getOrThrow(yield* firstWorkspace(reloaded, main));
+      expect(legacyView.revision).toBe(9);
+      expect(legacyView.tracking).toEqual({
+        threadId: main,
+        watches: [],
+        checks: [],
+        suggestions: [],
+      });
+      expect(legacyView.results).toEqual({ threadId: main, items: [] });
+      expect(legacyView.goals[0]?.suggested).toBeUndefined();
+    }),
+);
+
+it.effect(
+  "isolates tracking across main, side and space chats, rejects forged prefixes and cleans up on complete, delete and chat retirement",
+  () =>
+    Effect.gen(function* () {
+      const { main, assistant, h, service } = yield* journalHarness();
+      const mainId = main.threadId;
+      const read = (threadId: ThreadId) =>
+        firstWorkspace(assistant, threadId).pipe(Effect.map(Option.getOrThrow));
+      yield* TestClock.setTime(Date.parse("2026-11-01T00:00:00.000Z"));
+
+      // Create a space with its dedicated space chat, an ordinary side chat, and a shared goal.
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: 0,
+        change: { action: "space", id: UUID_1, title: "Launch", projectId: null },
+      });
+      const pageView = yield* service
+        .subscribePage(mainId, UUID_1)
+        .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+      const openedEditor = yield* service.updatePage({
+        threadId: mainId,
+        spaceId: UUID_1,
+        revision: pageView.revision,
+        change: { action: "openEditor" },
+      });
+      const spaceChat = openedEditor.editorThreadId!;
+      const revAfterEditor = (yield* read(mainId)).revision;
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: revAfterEditor,
+        change: { action: "newChat", id: UUID_2, title: "Side", spaceId: null },
+      });
+      const sideChat = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_2);
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: revAfterEditor + 1,
+        change: {
+          action: "goal",
+          id: UUID_3,
+          title: "Shared goal",
+          detail: "",
+          completed: false,
+          spaceId: null,
+          source: null,
+        },
+      });
+
+      const scheduleA = {
+        startAt: "2026-11-02T01:00:00.000Z",
+        timeZone: "Asia/Shanghai",
+        repeat: "daily" as const,
+      };
+      const scheduleB = {
+        startAt: "2026-11-03T02:00:00.000Z",
+        timeZone: "UTC",
+        repeat: "weekly" as const,
+      };
+
+      // Forged prefix (unregistered side chat ID) is rejected.
+      const forgedThread = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_5);
+      expect(
+        yield* Effect.isFailure(
+          assistant.updateWorkspace({
+            threadId: forgedThread,
+            revision: revAfterEditor + 2,
+            change: { action: "setGoalWatch", goalId: UUID_3, schedule: scheduleA, staleDays: 3 },
+          }),
+        ),
+      ).toBe(true);
+
+      // Each originating chat configures an independent watch on the shared goal and runs a check.
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: revAfterEditor + 2,
+        change: { action: "setGoalWatch", goalId: UUID_3, schedule: scheduleA, staleDays: 1 },
+      });
+      yield* assistant.updateWorkspace({
+        threadId: sideChat,
+        revision: revAfterEditor + 3,
+        change: { action: "setGoalWatch", goalId: UUID_3, schedule: scheduleB, staleDays: 7 },
+      });
+      yield* assistant.updateWorkspace({
+        threadId: spaceChat,
+        revision: revAfterEditor + 4,
+        change: { action: "setGoalWatch", goalId: UUID_3, schedule: scheduleA, staleDays: 3 },
+      });
+      yield* assistant.updateWorkspace({
+        threadId: sideChat,
+        revision: revAfterEditor + 5,
+        change: { action: "controlGoalWatch", goalId: UUID_3, response: "check" },
+      });
+      yield* assistant.updateWorkspace({
+        threadId: spaceChat,
+        revision: revAfterEditor + 6,
+        change: { action: "controlGoalWatch", goalId: UUID_3, response: "check" },
+      });
+
+      const mainView = yield* read(mainId);
+      const sideView = yield* read(sideChat);
+      const spaceView = yield* read(spaceChat);
+      expect(mainView.tracking?.watches.map((w) => w.staleDays)).toEqual([1]);
+      expect(mainView.tracking?.checks).toEqual([]);
+      expect(sideView.tracking?.watches.map((w) => w.staleDays)).toEqual([7]);
+      expect(sideView.tracking?.checks).toHaveLength(1);
+      expect(spaceView.tracking?.watches.map((w) => w.staleDays)).toEqual([3]);
+      expect(spaceView.tracking?.checks).toHaveLength(1);
+      // Cross-chat data never leaks into another chat's projection.
+      expect(JSON.stringify(mainView.tracking)).not.toContain(String(sideChat));
+      expect(JSON.stringify(mainView.tracking)).not.toContain(String(spaceChat));
+
+      // Stopping in main only stops main's watch; side and space keep theirs.
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: mainView.revision,
+        change: { action: "controlGoalWatch", goalId: UUID_3, response: "stop" },
+      });
+      expect((yield* read(mainId)).tracking?.watches).toEqual([]);
+      expect((yield* read(sideChat)).tracking?.watches).toHaveLength(1);
+      expect((yield* read(spaceChat)).tracking?.watches).toHaveLength(1);
+
+      // Completing the shared goal stops remaining watches across all chats while preserving check history.
+      const beforeComplete = yield* read(mainId);
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: beforeComplete.revision,
+        change: {
+          action: "goal",
+          id: UUID_3,
+          title: "Shared goal",
+          detail: "",
+          completed: true,
+          spaceId: null,
+          source: null,
+        },
+      });
+      expect((yield* read(sideChat)).tracking?.watches).toEqual([]);
+      expect((yield* read(sideChat)).tracking?.checks).toHaveLength(1);
+      expect((yield* read(spaceChat)).tracking?.watches).toEqual([]);
+      expect((yield* read(spaceChat)).tracking?.checks).toHaveLength(1);
+      expect(
+        yield* Effect.isFailure(
+          assistant.updateWorkspace({
+            threadId: sideChat,
+            revision: beforeComplete.revision + 1,
+            change: { action: "controlGoalWatch", goalId: UUID_3, response: "check" },
+          }),
+        ),
+      ).toBe(true);
+
+      // Deleting the goal removes both watches and historical checks everywhere.
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: beforeComplete.revision + 1,
+        change: { action: "removeGoal", id: UUID_3 },
+      });
+      expect((yield* read(sideChat)).tracking?.checks).toEqual([]);
+      expect((yield* read(spaceChat)).tracking?.checks).toEqual([]);
+
+      // Retiring a chat drops its tracking data and never transfers it to a replacement main chat.
+      const revForRetire = (yield* read(mainId)).revision;
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: revForRetire,
+        change: {
+          action: "goal",
+          id: UUID_4,
+          title: "Surviving goal",
+          detail: "",
+          completed: false,
+          spaceId: null,
+          source: null,
+        },
+      });
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: revForRetire + 1,
+        change: { action: "setGoalWatch", goalId: UUID_4, schedule: scheduleA, staleDays: 3 },
+      });
+      yield* assistant.updateWorkspace({
+        threadId: mainId,
+        revision: revForRetire + 2,
+        change: { action: "controlGoalWatch", goalId: UUID_4, response: "check" },
+      });
+      h.threadMap.get(mainId)!.deletedAt = yield* DateTime.now;
+      const replacement = yield* assistant.request({ action: "open" });
+      const replacementView = yield* read(replacement.threadId);
+      expect(replacementView.tracking).toEqual({
+        threadId: replacement.threadId,
+        suggestions: [],
+        watches: [],
+        checks: [],
+      });
+    }),
+);
+
+it.effect(
+  "coalesces restart catch-up, avoids archived busy-loops or unarchive storms, fails closed on corrupt ledger and skips polling for legacy users",
+  () =>
+    Effect.gen(function* () {
+      // 1. Legacy user with no reminders and no watches incurs zero extra thread polling.
+      const legacyDir = yield* Effect.promise(makeTempStateDir);
+      const legacyHarness = makeHarness({ stateDir: legacyDir });
+      yield* Effect.gen(function* () {
+        const legacy = yield* legacyHarness.buildAssistant();
+        yield* legacy.request({ action: "open" });
+        const baselineCalls = legacyHarness.shellSnapshotCalls;
+        yield* TestClock.adjust("5 minutes");
+        expect(legacyHarness.shellSnapshotCalls).toBe(baselineCalls);
+      }).pipe(Effect.provide(Scheduler.layer));
+
+      // 2. Restart catch-up runs once (no storm) and archived chats avoid busy-loops and unarchive storms.
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      yield* Effect.promise(() => writeNetworkFile(stateDir, "coordinator"));
+      const harness = makeHarness({ stateDir });
+      const initial = yield* harness.buildAssistant();
+      yield* initial.provision;
+      yield* TestClock.setTime(Date.parse("2026-12-01T12:00:00.000Z"));
+      const { threadId: main } = yield* initial.request({ action: "open" });
+      yield* initial.updateWorkspace({
+        threadId: main,
+        revision: 0,
+        change: { action: "newChat", id: UUID_1, title: "Archived chat", spaceId: null },
+      });
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      yield* initial.updateWorkspace({
+        threadId: main,
+        revision: 1,
+        change: {
+          action: "goal",
+          id: UUID_2,
+          title: "Daily goal",
+          detail: "",
+          completed: false,
+          spaceId: null,
+          source: null,
+        },
+      });
+      const schedule = {
+        startAt: "2026-12-02T01:00:00.000Z",
+        timeZone: "Asia/Shanghai",
+        repeat: "daily" as const,
+      };
+      yield* initial.updateWorkspace({
+        threadId: main,
+        revision: 2,
+        change: { action: "setGoalWatch", goalId: UUID_2, schedule, staleDays: 3 },
+      });
+      yield* initial.updateWorkspace({
+        threadId: side,
+        revision: 3,
+        change: { action: "setGoalWatch", goalId: UUID_2, schedule, staleDays: 3 },
+      });
+      yield* initial.updateWorkspace({
+        threadId: main,
+        revision: 4,
+        change: {
+          action: "chat",
+          threadId: side,
+          title: "Archived chat",
+          spaceId: null,
+          archived: true,
+        },
+      });
+
+      // Archived chat rejects new watches, checks, and resume, while allowing pause.
+      expect(
+        yield* Effect.isFailure(
+          initial.updateWorkspace({
+            threadId: side,
+            revision: 5,
+            change: { action: "controlGoalWatch", goalId: UUID_2, response: "check" },
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          initial.updateWorkspace({
+            threadId: side,
+            revision: 5,
+            change: { action: "setGoalWatch", goalId: UUID_2, schedule, staleDays: 1 },
+          }),
+        ),
+      ).toBe(true);
+
+      // Offline for 5 days, then restart with Scheduler active -> main catches up ONCE, side stays skipped.
+      yield* TestClock.setTime(Date.parse("2026-12-06T12:00:00.000Z"));
+      yield* Effect.gen(function* () {
+        const restarted = yield* harness.buildAssistant();
+        const stream = yield* collectWorkspaceStream(restarted, main);
+        const snap = Result.getOrThrow(yield* stream.take);
+        const afterCatchUp = snap.revision === 5 ? Result.getOrThrow(yield* stream.take) : snap;
+        expect(afterCatchUp.tracking?.checks).toHaveLength(1);
+        expect(afterCatchUp.tracking?.checks[0]).toMatchObject({
+          at: "2026-12-06T12:00:00.000Z",
+          scheduledFor: "2026-12-02T01:00:00.000Z",
+          progress: "onTrack",
+        });
+        expect(afterCatchUp.tracking?.watches[0]?.nextAt).toBe("2026-12-07T01:00:00.000Z");
+
+        // Archived side chat did not run checks and must not cause per-tick busy-loop polling.
+        const sideView = Option.getOrThrow(yield* firstWorkspace(restarted, side));
+        expect(sideView.tracking?.checks).toEqual([]);
+        const scansBefore = harness.shellSnapshotCalls;
+        yield* TestClock.adjust("1 minute");
+        expect(harness.shellSnapshotCalls).toBe(scansBefore);
+
+        // Unarchiving side chat advances its overdue nextAt past now -> zero catch-up storm.
+        yield* restarted.updateWorkspace({
+          threadId: main,
+          revision: afterCatchUp.revision,
+          change: {
+            action: "chat",
+            threadId: side,
+            title: "Archived chat",
+            spaceId: null,
+            archived: false,
+          },
+        });
+        const unarchivedSide = Option.getOrThrow(yield* firstWorkspace(restarted, side));
+        expect(unarchivedSide.tracking?.watches[0]?.nextAt).toBe("2026-12-07T01:00:00.000Z");
+        yield* TestClock.adjust("1 minute");
+        expect(Option.getOrThrow(yield* firstWorkspace(restarted, side)).tracking?.checks).toEqual(
+          [],
+        );
+
+        // 3. Corrupt task ledger fails closed on manual and scheduled checks without blocking ordinary reminders.
+        yield* restarted.updateWorkspace({
+          threadId: main,
+          revision: unarchivedSide.revision,
+          change: {
+            action: "planGoal",
+            id: UUID_2,
+            title: "Daily goal",
+            detail: "",
+            completed: false,
+            spaceId: null,
+            source: null,
+            schedule: {
+              startAt: "2026-12-07T01:00:00.000Z",
+              timeZone: "Asia/Shanghai",
+              repeat: "once",
+            },
+          },
+        });
+        const beforeCorrupt = Option.getOrThrow(yield* firstWorkspace(restarted, main));
+        const ledgerPath = NodePath.join(stateDir, "secrets", "pavra-tasks.json");
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(ledgerPath, "{corrupt json", { mode: 0o600 }),
+        );
+        expect(
+          yield* Effect.isFailure(
+            restarted.updateWorkspace({
+              threadId: main,
+              revision: beforeCorrupt.revision,
+              change: { action: "controlGoalWatch", goalId: UUID_2, response: "check" },
+            }),
+          ),
+        ).toBe(true);
+        // No fabricated check was stored.
+        expect(
+          Option.getOrThrow(yield* firstWorkspace(restarted, main)).tracking?.checks,
+        ).toHaveLength(1);
+        yield* stream.stop;
+      }).pipe(Effect.provide(Scheduler.layer));
+
+      // Jump past 2026-12-07T01:00:00.000Z outside Scheduler.layer, then boot Scheduler:
+      // ordinary reminder still becomes due, while watch fails closed without fabricating onTrack.
+      yield* TestClock.setTime(Date.parse("2026-12-07T01:00:00.000Z"));
+      yield* Effect.gen(function* () {
+        const restarted = yield* harness.buildAssistant();
+        const stream = yield* collectWorkspaceStream(restarted, main);
+        const snap = Result.getOrThrow(yield* stream.take);
+        const afterCorruptTick =
+          snap.goals[0]?.followUp?.state === "due" ? snap : Result.getOrThrow(yield* stream.take);
+        expect(afterCorruptTick.goals[0]?.followUp?.state).toBe("due");
+        expect(afterCorruptTick.tracking?.checks).toHaveLength(1);
+        expect(afterCorruptTick.tracking?.watches[0]?.nextAt).toBe("2026-12-07T01:00:00.000Z");
+        yield* stream.stop;
+      }).pipe(Effect.provide(Scheduler.layer));
+    }),
+);
+
+it.effect(
+  "confirms a tracked goal and its private schedule atomically and revalidates replacement proposals",
+  () =>
+    Effect.gen(function* () {
+      const { assistant, main, h } = yield* journalHarness("coordinator");
+      yield* assistant.updateWorkspace({
+        threadId: main.threadId,
+        revision: 0,
+        change: { action: "newChat", id: UUID_1, title: "Android", spaceId: null },
+      });
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      const launches = h.launchedInputs.length;
+      const read = (threadId = side) =>
+        firstWorkspace(assistant, threadId).pipe(Effect.map(Option.getOrThrow));
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      const startAt = DateTime.formatIso(DateTime.makeUnsafe(now + 3_600_000));
+      const schedule = { startAt, repeat: "daily" as const, timeZone: "Asia/Shanghai" };
+      const input = {
+        action: "createTracked" as const,
+        title: "Ship the Android update",
+        requestId: "android-1",
+        ...schedule,
+      };
+      yield* assistant.plan(side, input);
+      const pending = yield* read();
+      const proposal = pending.tracking!.suggestions![0]!;
+      expect(proposal).toMatchObject({
+        action: "createTracked",
+        title: input.title,
+        staleDays: 3,
+        schedule,
+      });
+      expect(pending.goals).toEqual([]);
+      expect(pending.tracking!.watches).toEqual([]);
+      expect(pending.activity!.proposals).toEqual([]);
+      expect(JSON.stringify(yield* read(main.threadId))).not.toContain(input.title);
+      yield* assistant.plan(side, input);
+      expect((yield* read()).revision).toBe(pending.revision);
+      yield* assistant.plan(side, { ...input, staleDays: 7 }).pipe(Effect.flip);
+      const decision = {
+        action: "decidePlan" as const,
+        proposalId: proposal.id,
+        decision: "accept" as const,
+      };
+      yield* assistant
+        .updateWorkspace({ threadId: main.threadId, revision: pending.revision, change: decision })
+        .pipe(Effect.flip);
+      yield* assistant.updateWorkspace({
+        threadId: side,
+        revision: pending.revision,
+        change: decision,
+      });
+      const accepted = yield* read();
+      expect(accepted.revision).toBe(pending.revision + 1);
+      expect(accepted.goals[0]).toMatchObject({ id: proposal.goalId, suggested: true });
+      expect(accepted.goals[0]?.followUp).toBeUndefined();
+      expect(accepted.tracking?.watches).toEqual([
+        { goalId: proposal.goalId, paused: false, staleDays: 3, nextAt: startAt, schedule },
+      ]);
+      expect((yield* read(main.threadId)).tracking?.watches).toEqual([]);
+      expect((yield* assistant.plan(side, { action: "listGoals" })).message).toContain(
+        "progressChecks",
+      );
+      expect((yield* assistant.plan(main.threadId, { action: "listGoals" })).message).not.toContain(
+        "progressChecks",
+      );
+      expect((yield* assistant.plan(side, input)).message).toContain("Already confirmed");
+      const again = yield* h.buildAssistant();
+      yield* again.provision;
+      expect(
+        (yield* firstWorkspace(again, side).pipe(Effect.map(Option.getOrThrow))).tracking,
+      ).toEqual(accepted.tracking);
+      yield* assistant.plan(side, {
+        action: "track",
+        requestId: "android-2",
+        goalId: proposal.goalId,
+        ...schedule,
+        repeat: "weekly",
+        staleDays: 1,
+      });
+      const replace = yield* read();
+      const replacement = replace.tracking!.suggestions![0]!;
+      yield* assistant.updateWorkspace({
+        threadId: side,
+        revision: replace.revision,
+        change: { action: "controlGoalWatch", goalId: proposal.goalId, response: "pause" },
+      });
+      const paused = yield* read();
+      expect(paused.tracking!.suggestions![0]?.stale).toBe(true);
+      const stale = { ...decision, proposalId: replacement.id };
+      yield* assistant
+        .updateWorkspace({ threadId: side, revision: paused.revision, change: stale })
+        .pipe(Effect.flip);
+      yield* assistant.updateWorkspace({
+        threadId: side,
+        revision: paused.revision,
+        change: { ...stale, decision: "dismiss" },
+      });
+      expect((yield* read()).tracking?.watches[0]?.paused).toBe(true);
+      expect(h.launchedInputs).toHaveLength(launches);
+    }),
+);
+
+it.effect(
+  "references only same-chat settled replies, actual attachments and owned reports without sharing their contents with goals",
+  () =>
+    Effect.gen(function* () {
+      const { assistant, main, h, stateDir, reply, context } = yield* journalHarness("coordinator");
+      const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+      const read = (threadId = side) =>
+        firstWorkspace(assistant, threadId).pipe(Effect.map(Option.getOrThrow));
+      const write = Effect.fnUntraced(function* (
+        change: PavraWorkspaceUpdate["change"],
+        threadId = side,
+      ) {
+        const snapshot = yield* read(threadId);
+        yield* assistant.updateWorkspace({ threadId, revision: snapshot.revision, change });
+      });
+      yield* write(
+        { action: "newChat", id: UUID_1, title: "Android", spaceId: null },
+        main.threadId,
+      );
+      yield* write(
+        {
+          action: "goal",
+          id: UUID_2,
+          title: "Release",
+          spaceId: null,
+          source: null,
+          detail: "",
+          completed: false,
+        },
+        main.threadId,
+      );
+      const at = yield* DateTime.now;
+      const text = "Private answer 🧪\nDo not send this anywhere.";
+      reply(side, at, text);
+      const timeline = h.threadMap.get(side)!.timeline!;
+      const response = timeline[1]!;
+      if (response.item.type !== "assistant_message")
+        throw new Error("Expected assistant response");
+      const source = {
+        kind: "message" as const,
+        threadId: side,
+        itemId: response.sourceItemId,
+        messageId: response.item.messageId,
+      };
+      const save = { action: "saveResult", source, goalId: UUID_2 } as const;
+      yield* write(save, main.threadId).pipe(Effect.flip);
+      yield* write({ ...save, source: { ...source, messageId: "forged" } }).pipe(Effect.flip);
+      yield* write({ ...save, source: { ...source, itemId: TurnItemId.make("wrong") } }).pipe(
+        Effect.flip,
+      );
+      yield* write({ ...save, attachmentId: "nonexistent" }).pipe(Effect.flip);
+      yield* write({ ...save, goalId: UUID_3 }).pipe(Effect.flip);
+      const user = {
+        ...save,
+        source: { ...source, itemId: TurnItemId.make("one-user"), messageId: "one-user" },
+      };
+      yield* write(user).pipe(Effect.flip);
+      for (const invalid of [
+        { streaming: true },
+        { phase: "commentary" as const },
+        { phase: "partial_answer" as const },
+      ]) {
+        h.threadMap.get(side)!.timeline = [{ ...response, item: { ...response.item, ...invalid } }];
+        yield* write(save).pipe(Effect.flip);
+      }
+      h.threadMap.get(side)!.timeline = [{ ...response, visibility: "inherited" }];
+      yield* write(save).pipe(Effect.flip);
+      h.threadMap.get(side)!.timeline = timeline;
+      yield* write(save);
+      const saved = yield* read();
+      expect(saved.results!.items[0]).toMatchObject({
+        kind: "message",
+        source,
+        title: "Private answer 🧪",
+        goalId: UUID_2,
+      });
+      yield* write(save);
+      expect((yield* read()).revision).toBe(saved.revision);
+      expect((yield* read()).saved).toEqual([]);
+      const req = timeline[0]!;
+      if (req.item.type !== "user_message") throw new Error("Expected user message");
+      h.threadMap.get(side)!.timeline = [
+        {
+          ...req,
+          item: {
+            ...req.item,
+            attachments: [
+              {
+                id: "report-csv",
+                name: "release.csv",
+                type: "file",
+                sizeBytes: 200,
+                mimeType: "text/csv",
+              },
+              {
+                id: "shot-png",
+                name: "screenshot.png",
+                type: "image",
+                sizeBytes: 32,
+                mimeType: "image/png",
+              },
+            ],
+          },
+        },
+        response,
+      ];
+      yield* write({ ...user, attachmentId: "report-csv" });
+      yield* write({ ...user, attachmentId: "shot-png", goalId: null });
+      const machineId = assistant.network!.id;
+      const report = {
+        id: TASK_ID,
+        text: "Verify release",
+        status: "completed" as const,
+        result: "Confidential build report",
+        machineId,
+        assistant: side,
+        attempted: true,
+        returned: true,
+      };
+      yield* Effect.promise(() =>
+        taskLedger(NodePath.join(stateDir, "secrets"), machineId).write({
+          version: 1,
+          machineId,
+          inbox: [],
+          outbox: [report, { ...report, id: "b".repeat(64), status: "working" }],
+        }),
+      );
+      const saveReport = { ...save, source: { kind: "task" as const, taskId: TASK_ID } };
+      yield* write(saveReport, main.threadId).pipe(Effect.flip);
+      yield* write({ ...saveReport, attachmentId: "file" }).pipe(Effect.flip);
+      yield* write({ ...saveReport, source: { kind: "task", taskId: "b".repeat(64) } }).pipe(
+        Effect.flip,
+      );
+      yield* write(saveReport);
+      const results = (yield* read()).results!.items;
+      expect(results.map((row) => row.kind)).toEqual(["report", "image", "data", "message"]);
+      expect(results[0]?.preview).toBe(report.result);
+      const clear = { action: "removeResult" as const, id: results[0]!.id };
+      yield* write(clear, main.threadId).pipe(Effect.flip);
+      const link = { action: "linkResult" as const, id: results[1]!.id, goalId: UUID_2 };
+      yield* write(link, main.threadId).pipe(Effect.flip);
+      yield* write(link);
+      const other = yield* read(main.threadId);
+      expect(other.results?.items).toEqual([]);
+      expect(JSON.stringify(other)).not.toMatch(
+        /Private answer|release\.csv|screenshot\.png|Confidential build/,
+      );
+      expect(JSON.stringify(yield* context(main.threadId))).not.toMatch(
+        /Private answer|release\.csv|screenshot\.png|Confidential build/,
+      );
+      expect((yield* read()).results!.items.every((row) => row.goalId === UUID_2)).toBe(true);
+      yield* write({ action: "removeGoal", id: UUID_2 }, main.threadId);
+      expect((yield* read()).results!.items.every((row) => row.goalId === null)).toBe(true);
+      yield* write(clear);
+      expect((yield* read()).results!.items).toHaveLength(3);
+      expect((yield* read()).goals).toEqual([]);
+      const reboot = yield* h.buildAssistant();
+      yield* reboot.provision;
+      const after = yield* firstWorkspace(reboot, side).pipe(Effect.map(Option.getOrThrow));
+      expect(after.results).toEqual((yield* read()).results);
     }),
 );

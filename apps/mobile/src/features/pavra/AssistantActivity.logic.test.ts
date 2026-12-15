@@ -11,8 +11,10 @@ import {
   formatProposalSchedule,
 } from "@t3tools/client-runtime/pavra/planReview";
 import {
+  activeTasksByMachine,
   linkedGoalsForTask,
   linkedTasksForGoal,
+  resolveActivitySheetTab,
   resolveProposalViewSelection,
   unlinkedGoalsForTask,
 } from "./AssistantActivity.logic";
@@ -249,5 +251,60 @@ describe("AssistantActivity.logic", () => {
         proposalId: PROPOSAL_1,
       }),
     ).toEqual({ mode: "status", tab: "activity", proposalId: null });
+  });
+
+  it("groups only active tasks by machine and falls back when machine overview access is revoked", () => {
+    const machineA = "e".repeat(64);
+    const machineB = "f".repeat(64);
+    const machineMissing = "9".repeat(64);
+    const grouped = activeTasksByMachine(
+      [
+        { id: machineA, name: "Spark", state: "local", lastContactAt: null },
+        {
+          id: machineB,
+          name: "Mac",
+          state: "contacted",
+          lastContactAt: "2026-12-15T11:00:00.000Z",
+        },
+      ],
+      [
+        {
+          id: TASK_1,
+          machineId: machineB,
+          machineName: "Mac",
+          title: "Run Android check",
+          status: "waiting",
+          updatedAt: "2026-12-15T11:30:00.000Z",
+          unreachable: false,
+        },
+        {
+          id: TASK_2,
+          machineId: machineB,
+          machineName: "Mac",
+          title: "Finished build",
+          status: "completed",
+          updatedAt: "2026-12-15T10:00:00.000Z",
+          unreachable: false,
+        },
+        {
+          id: PROPOSAL_1,
+          machineId: machineMissing,
+          machineName: "Old laptop",
+          title: "Legacy sync",
+          status: "working",
+          updatedAt: "2026-12-15T11:45:00.000Z",
+          unreachable: true,
+        },
+      ],
+    );
+    expect(grouped.totalActive).toBe(2);
+    expect(grouped.groups[0]?.active).toEqual([]);
+    expect(grouped.groups[1]?.active.map((task) => task.id)).toEqual([TASK_1]);
+    expect(grouped.groups[1]?.attentionCount).toBe(1);
+    expect(grouped.unassignedActive.map((task) => task.id)).toEqual([PROPOSAL_1]);
+
+    expect(resolveActivitySheetTab("machines", true)).toBe("machines");
+    expect(resolveActivitySheetTab("machines", false)).toBe("activity");
+    expect(resolveActivitySheetTab("profile", false)).toBe("profile");
   });
 });

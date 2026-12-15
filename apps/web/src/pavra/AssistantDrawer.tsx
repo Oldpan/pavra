@@ -143,7 +143,14 @@ export function AssistantDrawer({
                 goal.completed && "text-muted-foreground line-through",
               )}
               key={goal.id}
-              onClick={() => edit({ type: "goal", goal })}
+              onClick={() => {
+                if (session.openGoal) {
+                  onClose();
+                  session.openGoal(goal.id);
+                } else {
+                  edit({ type: "goal", goal });
+                }
+              }}
             >
               {goal.title}
             </button>

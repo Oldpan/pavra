@@ -106,3 +106,27 @@ export const PavraTaskDetails = Schema.Struct({
   workers: Schema.Array(Schema.Struct({ threadId: ThreadId, title: taskTitle })),
 });
 export type PavraTaskDetails = typeof PavraTaskDetails.Type;
+
+export const PAVRA_WORK_REPORTS_PAGE_SIZE = 24;
+
+export const PavraWorkQuery = Schema.Struct({
+  threadId: ThreadId,
+  beforeTaskId: Schema.optionalKey(PavraTaskId),
+});
+export type PavraWorkQuery = typeof PavraWorkQuery.Type;
+
+const workMachine = Schema.Struct({
+  id: PavraTaskId,
+  name: Schema.String,
+  // "contacted" reflects the last successful sync in this chat, not live online presence.
+  state: Schema.Literals(["local", "unknown", "contacted", "unreachable"]),
+  lastContactAt: Schema.NullOr(IsoDateTime),
+});
+
+export const PavraWorkOverview = Schema.Struct({
+  threadId: ThreadId,
+  machines: Schema.Array(workMachine),
+  reports: Schema.Array(PavraTaskSummary).check(Schema.isMaxLength(PAVRA_WORK_REPORTS_PAGE_SIZE)),
+  nextBeforeTaskId: Schema.NullOr(PavraTaskId),
+});
+export type PavraWorkOverview = typeof PavraWorkOverview.Type;

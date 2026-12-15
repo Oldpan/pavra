@@ -7,13 +7,16 @@ import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconApps from "@tabler/icons-react-native/IconApps";
 import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
 import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
+import { visibleWatchAlert } from "@t3tools/client-runtime/pavra/tracking";
 import {
   assistantTabs,
   saveWorkspaceChange,
+  pendingReviewsForChat,
   discussionPrompt,
   workspaceActions,
   workspaceHasChat,
   workspaceMatchesThread,
+  type AssistantGoal,
   type AssistantSession,
   type AssistantTab,
   type WorkspaceEditor,
@@ -24,14 +27,16 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { useMessages } from "gt-react-native";
-import { useContext, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Keyboard, Pressable, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
@@ -54,6 +59,7 @@ import {
 import { AssistantActivitySheet, PlanProposalNotice } from "./AssistantActivity";
 import { resolveProposalViewSelection, type ActivitySheetState } from "./AssistantActivity.logic";
 import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
+import { AssistantGoalDetailSheet } from "./AssistantGoalDetail";
 import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages } from "./AssistantPages";
 import { PavraTaskSheet } from "./PavraTaskProgressCard";
@@ -120,11 +126,15 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     readonly id: string;
     readonly title?: string;
   } | null>(null);
+  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [activitySheet, setActivitySheet] = useState<ActivitySheetState | null>(null);
+  const [openPreferencesNonce, setOpenPreferencesNonce] = useState(0);
+  const [openMemoryNonce, setOpenMemoryNonce] = useState(0);
   const { ref: draft, insert } = useAssistantDraft();
   const workspace =
     state._tag === "Success" && workspaceMatchesThread(state.value, threadId) ? state.value : null;
   const hasActivity = workspace !== null && workspace.activity?.threadId === threadId;
+  const hasTracking = workspace !== null && workspace.tracking?.threadId === threadId;
   const tasksSupported =
     canReadTasks &&
     workspace !== null &&
@@ -142,7 +152,16 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setPrevHasActivity(hasActivity);
     if (!hasActivity) setActivitySheet(null);
   }
-  const pendingProposals = hasActivity ? (workspace.activity?.proposals ?? []) : [];
+  const activeGoalId =
+    hasTracking &&
+    selectedGoalId !== null &&
+    workspace.goals.some((row) => row.id === selectedGoalId)
+      ? selectedGoalId
+      : null;
+  if (selectedGoalId !== null && activeGoalId === null) {
+    setSelectedGoalId(null);
+  }
+  const pendingProposals = hasActivity ? pendingReviewsForChat({ workspace, threadRef }) : [];
   const resolvedActivitySheet =
     hasActivity && activitySheet
       ? resolveProposalViewSelection(pendingProposals, activitySheet)
@@ -153,11 +172,19 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const show = (next: AssistantTab) => {
     if (next !== "chat") Keyboard.dismiss();
     setTab(next);
+    if (next !== "feed") setOpenPreferencesNonce(0);
+    if (next !== "library") setOpenMemoryNonce(0);
     setSelectedTask(null);
+    setSelectedGoalId(null);
     setActivitySheet(null);
   };
   useHardwareBack(
-    tab !== "chat" && !drawer && !editor && !selectedTask && !resolvedActivitySheet,
+    tab !== "chat" &&
+      !drawer &&
+      !editor &&
+      !selectedTask &&
+      !activeGoalId &&
+      !resolvedActivitySheet,
     () => {
       show("chat");
       return true;
@@ -189,6 +216,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setDrawer(null);
     edit(null);
     setSelectedTask(null);
+    setSelectedGoalId(null);
     setActivitySheet(null);
     show("chat");
     if (id === threadId) return;
@@ -204,6 +232,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         workspace,
         () => {
           Keyboard.dismiss();
+          setSelectedGoalId(null);
           setActivitySheet(null);
           setDrawer({ spaceId: null });
         },
@@ -221,6 +250,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
             setDrawer(null);
             edit(null);
             setSelectedTask(null);
+            setSelectedGoalId(null);
             setActivitySheet({ mode: "status", tab: "activity", proposalId: null });
           },
         }
@@ -231,10 +261,20 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         workspace,
         journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
         tasksSupported,
+        ...(hasTracking
+          ? {
+              openGoal: (id: string) => {
+                if (!workspace.goals.some((row) => row.id === id)) return;
+                Keyboard.dismiss();
+                setSelectedGoalId(id);
+              },
+            }
+          : {}),
         save,
         openChat,
         edit,
         openSpace: (spaceId) => {
+          setSelectedGoalId(null);
           setActivitySheet(null);
           setDrawer({ spaceId });
         },
@@ -242,6 +282,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           setDrawer(null);
           edit(null);
           setSelectedTask(null);
+          setSelectedGoalId(null);
           setActivitySheet(null);
           show("chat");
           if (!insert(text)) Dialog.alert(copy.discuss, copy.draftBusy);
@@ -268,6 +309,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           setDrawer(null);
           edit(null);
           setSelectedTask(null);
+          setSelectedGoalId(null);
           setActivitySheet(null);
           show("chat");
           if (!insert(discussionPrompt(copy, entry, workspace)))
@@ -290,6 +332,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           setDrawer(null);
           edit(null);
           setSelectedTask(null);
+          setSelectedGoalId(null);
           setActivitySheet({ mode: "proposal", proposalId });
         }}
       />
@@ -342,6 +385,8 @@ function PersonalWorkspace({ header, children, screen }: Props) {
                   tab={tab}
                   session={session}
                   tasksSupported={tasksSupported && focused}
+                  openPreferencesNonce={openPreferencesNonce}
+                  openMemoryNonce={openMemoryNonce}
                 />
               </View>
             ) : null}
@@ -385,7 +430,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           <AssistantDrawer
             session={session}
             initialSpaceId={drawer.spaceId}
-            visible={!editor && !selectedTask && !resolvedActivitySheet}
+            visible={!editor && !selectedTask && !activeGoalId && !resolvedActivitySheet}
             onClose={() => setDrawer(null)}
             onSettings={() => {
               setDrawer(null);
@@ -403,6 +448,17 @@ function PersonalWorkspace({ header, children, screen }: Props) {
             fallbackTitle={selectedTask.title}
             onClose={() => setSelectedTask(null)}
           />
+        ) : session && focused && activeGoalId ? (
+          <AssistantGoalDetailSheet
+            key={`${environmentId}:${threadId}`}
+            session={session}
+            goalId={activeGoalId}
+            tasksSupported={tasksSupported}
+            onSelectGoal={(id) => {
+              if (session.workspace.goals.some((row) => row.id === id)) setSelectedGoalId(id);
+            }}
+            onClose={() => setSelectedGoalId(null)}
+          />
         ) : session && focused && resolvedActivitySheet && actions ? (
           <AssistantActivitySheet
             key={`${environmentId}:${threadId}`}
@@ -412,6 +468,36 @@ function PersonalWorkspace({ header, children, screen }: Props) {
             tasksSupported={tasksSupported}
             onChangeState={setActivitySheet}
             onEditIdentity={actions.editIdentity}
+            onOpenPreferences={
+              session.journalSupported
+                ? () => {
+                    Keyboard.dismiss();
+                    setDrawer(null);
+                    edit(null);
+                    setSelectedTask(null);
+                    setSelectedGoalId(null);
+                    setActivitySheet(null);
+                    setOpenMemoryNonce(0);
+                    setTab("feed");
+                    setOpenPreferencesNonce((count) => count + 1);
+                  }
+                : undefined
+            }
+            onOpenMemory={
+              session.journalSupported
+                ? () => {
+                    Keyboard.dismiss();
+                    setDrawer(null);
+                    edit(null);
+                    setSelectedTask(null);
+                    setSelectedGoalId(null);
+                    setActivitySheet(null);
+                    setOpenPreferencesNonce(0);
+                    setTab("library");
+                    setOpenMemoryNonce((count) => count + 1);
+                  }
+                : undefined
+            }
             onClose={() => setActivitySheet(null)}
           />
         ) : null}
@@ -462,9 +548,14 @@ function JournalNotice({
     progress._tag === "Success" && progress.value.threadId === threadRef.threadId
       ? progress.value
       : null;
+  const hasWatchAlert =
+    workspace.tracking?.threadId === threadRef.threadId &&
+    workspace.tracking.watches.some((watch) => !watch.paused && watch.alertAt !== undefined);
   const now = new Date(
     useNowMinuteMs(
-      !!journal?.reminders.length || workspace.goals.some((row) => row.followUp?.state === "due"),
+      !!journal?.reminders.length ||
+        workspace.goals.some((row) => row.followUp?.state === "due") ||
+        hasWatchAlert,
     ),
   );
   const [pending, setPending] = useState(false);
@@ -473,7 +564,8 @@ function JournalNotice({
   )?.spaceId;
   const localMinutes = now.getHours() * 60 + now.getMinutes();
   const goal = journal && visibleGoalReminder(workspace, journal, localMinutes);
-  const item = !goal && journal && visibleReminder(journal, localMinutes);
+  const watchAlert = !goal && journal && visibleWatchAlert(session, journal, localMinutes);
+  const item = !goal && !watchAlert && journal && visibleReminder(journal, localMinutes);
   const acknowledge = async () => {
     if (!journal || !item || pending) return;
     setPending(true);
@@ -489,13 +581,16 @@ function JournalNotice({
     if (result._tag !== "Success" && navigation.isFocused())
       Dialog.alert(pavraWorkspaceCopy(m).saveError);
   };
-  if (!spaceId && !item && !goal) return null;
+  if (!spaceId && !item && !goal && !watchAlert) return null;
   return (
     <View className="flex-row items-center justify-center gap-2 px-4 pb-1">
       {spaceId ? (
         <Button size="compact" label={labels.page} onPress={() => session.openSpace(spaceId)} />
       ) : null}
       {goal ? <GoalNotice key={goal.id} session={session} goal={goal} /> : null}
+      {watchAlert ? (
+        <WatchAlertNotice key={watchAlert.id} session={session} goal={watchAlert} />
+      ) : null}
       {item ? (
         <>
           <Pressable
@@ -518,6 +613,84 @@ function JournalNotice({
           />
         </>
       ) : null}
+    </View>
+  );
+}
+
+function WatchAlertNotice({
+  session,
+  goal,
+}: {
+  readonly session: AssistantSession;
+  readonly goal: AssistantGoal;
+}) {
+  const m = useMessages();
+  const tCopy = pavraTrackingCopy(m);
+  const registry = useContext(RegistryContext);
+  const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const mounted = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async save completions after unmounting the watch notice.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const acknowledge = async () => {
+    if (
+      inFlight.current ||
+      pending ||
+      !registry.get(
+        projectEnvironment.pavraUpdateWorkspace.permissionAtom(session.threadRef.environmentId),
+      )
+    )
+      return;
+    inFlight.current = true;
+    setPending(true);
+    try {
+      await session.save({
+        action: "controlGoalWatch",
+        goalId: goal.id,
+        response: "acknowledge",
+      });
+    } catch {
+      // session.save already reports failures when focused.
+    }
+    inFlight.current = false;
+    if (mounted.current) setPending(false);
+  };
+
+  return (
+    <View className="min-w-0 flex-1 flex-row items-center gap-2">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLiveRegion="polite"
+        accessibilityLabel={`${tCopy.watchDue} · ${goal.title}`}
+        accessibilityHint={tCopy.review}
+        className="min-h-11 min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-60"
+        onPress={() => {
+          if (session.openGoal) session.openGoal(goal.id);
+          else session.edit({ type: "goal", goal });
+        }}
+      >
+        <SymbolView
+          name="exclamationmark.triangle"
+          size={15}
+          tintColorClassName="accent-warning-foreground"
+        />
+        <Text numberOfLines={2} className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">
+          {`${tCopy.watchDue} · ${goal.title}`}
+        </Text>
+      </Pressable>
+      <Button
+        size="compact"
+        label={tCopy.read}
+        disabled={pending}
+        onPress={() => void acknowledge()}
+      />
     </View>
   );
 }

@@ -35,6 +35,28 @@ export function summarizeTaskTitle(text: string): string {
   return `${line.slice(0, end).trimEnd()}…`;
 }
 
+function parseUpdatedAt(updatedAt: string | undefined): number | null {
+  if (!updatedAt) return null;
+  const parsed = Date.parse(updatedAt);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function compareTaskUpdatedAtNewestFirst(
+  a: { readonly updatedAt?: string },
+  b: { readonly updatedAt?: string },
+): number {
+  const aMs = parseUpdatedAt(a.updatedAt);
+  const bMs = parseUpdatedAt(b.updatedAt);
+  if (aMs === bMs) return 0;
+  if (aMs === null) return 1;
+  if (bMs === null) return -1;
+  return bMs - aMs;
+}
+
+export function hasPersonalReport(row: Outbox): boolean {
+  return terminal(row.status) && Boolean(row.result?.trim());
+}
+
 export function selectOwnedTasks<T extends Inbox | Outbox>(
   rows: readonly T[],
   caller: ThreadId,
@@ -49,15 +71,9 @@ export function selectOwnedTasks<T extends Inbox | Outbox>(
   for (const row of owned) {
     (terminal(row.status) ? finished : active).push(row);
   }
-  function newestFirst(a: T, b: T) {
-    if (a.updatedAt === b.updatedAt) return 0;
-    if (!a.updatedAt) return 1;
-    if (!b.updatedAt) return -1;
-    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-  }
   return [
-    ...active.sort(newestFirst),
-    ...finished.sort(newestFirst).slice(0, MAX_RECENT_TERMINAL_TASKS),
+    ...active.sort(compareTaskUpdatedAtNewestFirst),
+    ...finished.sort(compareTaskUpdatedAtNewestFirst).slice(0, MAX_RECENT_TERMINAL_TASKS),
   ];
 }
 
@@ -68,28 +84,36 @@ function projectTaskHistory(
   return history.slice(-PAVRA_TASK_HISTORY_MAX).map(({ status, at }) => ({ status, at }));
 }
 
+export function projectPersonalSummary(
+  row: Outbox,
+  machineNames: ReadonlyMap<string, string>,
+  unreachable: ReadonlySet<string>,
+): PavraTaskSummary {
+  const history = projectTaskHistory(row.history);
+  return {
+    id: row.id,
+    machineId: row.machineId,
+    machineName: machineNames.get(row.machineId) ?? null,
+    title: summarizeTaskTitle(row.text),
+    ...(hasPersonalReport(row) && row.result
+      ? { reportPreview: summarizeTaskTitle(row.result) }
+      : {}),
+    status: row.status,
+    updatedAt: row.updatedAt ?? null,
+    unreachable: !terminal(row.status) && unreachable.has(row.id),
+    ...(history ? { history } : {}),
+  };
+}
+
 export function projectPersonalSummaries(
   rows: readonly Outbox[],
   caller: ThreadId,
   machineNames: ReadonlyMap<string, string>,
   unreachable: ReadonlySet<string>,
 ): readonly PavraTaskSummary[] {
-  return selectOwnedTasks(rows, caller).map((row) => {
-    const history = projectTaskHistory(row.history);
-    return {
-      id: row.id,
-      machineId: row.machineId,
-      machineName: machineNames.get(row.machineId) ?? null,
-      title: summarizeTaskTitle(row.text),
-      ...(terminal(row.status) && row.result?.trim()
-        ? { reportPreview: summarizeTaskTitle(row.result) }
-        : {}),
-      status: row.status,
-      updatedAt: row.updatedAt ?? null,
-      unreachable: !terminal(row.status) && unreachable.has(row.id),
-      ...(history ? { history } : {}),
-    };
-  });
+  return selectOwnedTasks(rows, caller).map((row) =>
+    projectPersonalSummary(row, machineNames, unreachable),
+  );
 }
 
 export function projectSupervisorSummaries(

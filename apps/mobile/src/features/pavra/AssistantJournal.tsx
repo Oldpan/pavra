@@ -895,9 +895,11 @@ function PreferenceSwitchRow({
 export function AssistantJournalLibrarySections({
   session,
   tasks,
+  expandNotesNonce = 0,
 }: {
   readonly session: AssistantSession;
   readonly tasks: readonly PavraTaskSummary[];
+  readonly expandNotesNonce?: number;
 }) {
   const canUpdate = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
@@ -908,6 +910,7 @@ export function AssistantJournalLibrarySections({
       key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
       session={session}
       tasks={tasks}
+      expandNotesNonce={expandNotesNonce}
     />
   );
 }
@@ -919,9 +922,11 @@ type ConfirmLibraryAction =
 function JournalLibraryInner({
   session,
   tasks,
+  expandNotesNonce,
 }: {
   readonly session: AssistantSession;
   readonly tasks: readonly PavraTaskSummary[];
+  readonly expandNotesNonce: number;
 }) {
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
@@ -932,12 +937,17 @@ function JournalLibraryInner({
   const state = useAtomValue(journalAtom);
   const retryLoad = useAtomRefresh(journalAtom);
   const mutation = useJournalMutation(session);
-  const [notesExpanded, setNotesExpanded] = useState(false);
+  const [notesExpanded, setNotesExpanded] = useState(() => expandNotesNonce > 0);
+  const [prevExpandNotesNonce, setPrevExpandNotesNonce] = useState(expandNotesNonce);
   const [sharedExpanded, setSharedExpanded] = useState(false);
   const [confirming, setConfirming] = useState<ConfirmLibraryAction | null>(null);
   const [actionFailed, setActionFailed] = useState<ConfirmLibraryAction | null>(null);
   const [shareDraft, setShareDraft] = useState<ShareNoteDraft | null>(null);
   const [shareFailed, setShareFailed] = useState(false);
+  if (prevExpandNotesNonce !== expandNotesNonce) {
+    setPrevExpandNotesNonce(expandNotesNonce);
+    if (expandNotesNonce > 0) setNotesExpanded(true);
+  }
 
   const journal =
     state._tag === "Success"

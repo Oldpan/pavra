@@ -73,11 +73,23 @@ Open a goal or subgoal and choose **Set a reminder** in the chat where you want 
 
 Explicit reminders work with automatic task alerts turned off. They never start an agent, contact a machine or send a push notification.
 
+### Check progress on a goal
+
+Ask “Track the Android release every evening at 8 pm Shanghai time and flag tasks with no updates for three days.” Choose **Review checks** to compare the proposed schedule with any existing checks in this chat. Confirming creates the goal or updates its checks. You can also open a goal in **Goals** and choose **Check now** for a single check or **Set up checks** for a daily or weekly schedule. Choose one, three or seven days without an update.
+
+Each check reads the tasks linked to the goal and its subgoals in this chat, counts completed subgoals and looks for due reminders. A stalled task or a due reminder means **Behind**. Otherwise, a waiting or failed task means **At risk**. **On track** means no issue was found in the available updates. Open **Check history** to see the evidence. Checks never start an agent, dispatch work or contact another machine.
+
+New issues appear in the originating chat outside quiet hours. Choose **Got it** to clear the notice on all devices. An unchanged issue stays quiet. Open the goal to change the schedule, pause, resume or stop checks. Completing the goal stops its checks in all chats. Stopping checks preserves history and leaves running tasks alone.
+
 ### Find assistant materials
 
 Enter a keyword in **Library** and filter the results by source. The client searches loaded messages, attachment names, notes, updates and machine report previews in this chat, along with shared goals, saved excerpts, approved summaries and space and side chat titles. It does not load other chats, read attachment contents or scan linked projects. Search terms stay on the device.
 
+Under **Library** → **Results**, choose **Save result** beside an assistant reply, an attachment or a machine report. Use **Older reports** to look beyond the recent task list. Saving keeps a reference and a short preview in this chat. Linking it to a shared goal does not share the source. **Open source** takes you back to the original. **Discuss** prepares a draft for you to review. Removing the result leaves the original intact.
+
 ### Follow a machine task
+
+Open the assistant avatar and choose **My machines** to see the coordinator, its members and the active tasks in this chat. **Contacted** records a successful exchange in this chat since the coordinator last started. It does not guarantee the machine is still online. Refreshing reads the coordinator's records without probing the machines. Approve work on the machine where it runs. Choose **Identity and preferences** to manage the chat, activity settings or assistant memory.
 
 On a bound host, the originating conversation and the responsible supervisor each show the most recently updated active task above the composer. Other personal chats cannot query, cancel or receive it. Archiving a chat suspends new requests and defers delivery to that chat until it reopens. A deleted chat's result is never rerouted to the main chat. Expand the list for active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
 
@@ -180,6 +192,8 @@ Test a fresh install and an update over the previous signed APK. Create a draft 
 ## Current limits
 
 - Older hosts keep the conversation-based feed and workspace. Clients request journal and space data only when advertised. Subgoals and reminders require a host with goal tracking. Older clients show a flat list of goals. Side-chat tasks need coordinator support. Verify both directions before upgrading a mixed fleet.
+
+- Progress checks and saved results need an updated host and client. Each chat can have 32 check schedules and keeps up to 96 recent checks and 100 saved results. The assistant can hold 512 saved results across chats. Machine reports load in pages of up to 24 on a coordinator that supports the overview.
 
 - The encrypted transport buffers individual HTTP bodies up to 32 MiB. Original file, media and permission limits still apply. Large video streaming and unbounded responses are outside this mode.
 - Mac and Android use local previews for signed media. The Mac HTML preview is static and strips scripts and remote subresources. Interactive MCP frames and Android multi-resource EPUB previews require a direct connection. Verify voice, live device streams, iOS and Nitro separately before relying on them over the relay.

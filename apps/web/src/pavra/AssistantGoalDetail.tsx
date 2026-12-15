@@ -1,0 +1,998 @@
+import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
+import {
+  goalTrackingFor,
+  watchSignature,
+  hasWatchConflict,
+  createWatchDraft,
+  goalCheckEvidence,
+  hasGoalCheckIssues,
+  keyedGoalChecks,
+  WATCH_REPEATS,
+  WATCH_STALE_DAYS,
+  type WatchScheduleDraft,
+} from "@t3tools/client-runtime/pavra/tracking";
+import {
+  applyGoalAction,
+  reminderLabel,
+  toggleGoal,
+  validGoalTime,
+  type AssistantGoal,
+  type AssistantSession,
+} from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraGoalCheck, PavraGoalEvent, PavraWorkResult } from "@t3tools/contracts";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useMessages } from "gt-react";
+import {
+  ActivityIcon,
+  BellIcon,
+  BotIcon,
+  CheckSquare2Icon,
+  ChevronRightIcon,
+  DatabaseIcon,
+  EllipsisIcon,
+  FileTextIcon,
+  FolderIcon,
+  ImageIcon,
+  InfoIcon,
+  Link2Icon,
+  MessageCircleIcon,
+  MonitorIcon,
+  PauseIcon,
+  PencilIcon,
+  PlayIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  SquareCheckBigIcon,
+  SquareIcon,
+  Unlink2Icon,
+} from "lucide-react";
+import { useRef, useState } from "react";
+import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { useNowMinute } from "~/hooks/useNowMinute";
+import { useFormattingLocale } from "~/i18n/I18nProvider";
+import { cn } from "~/lib/utils";
+import { GoalProgressBadge, GoalScheduleEditor } from "./AssistantGoals";
+import { GoalLinkedTasks } from "./AssistantGoalTasks";
+
+function ResultIcon({ kind }: { readonly kind: PavraWorkResult["kind"] }) {
+  if (kind === "report")
+    return <MonitorIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
+  if (kind === "message")
+    return <MessageCircleIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
+  if (kind === "image")
+    return <ImageIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
+  if (kind === "data")
+    return <DatabaseIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
+  return <FileTextIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
+}
+
+function eventIcon(action: PavraGoalEvent["action"]) {
+  if (action === "complete") return CheckSquare2Icon;
+  if (action === "linkTask" || action === "unlinkTask") return Link2Icon;
+  if (
+    action === "setReminder" ||
+    action === "pause" ||
+    action === "resume" ||
+    action === "cancel" ||
+    action === "snooze" ||
+    action === "acknowledge" ||
+    action === "due"
+  ) {
+    return BellIcon;
+  }
+  return SquareCheckBigIcon;
+}
+
+export function AssistantGoalDetailDialog({
+  session,
+  goalId,
+  timestampFormat,
+  onClose,
+}: {
+  readonly session: AssistantSession;
+  readonly goalId: string;
+  readonly timestampFormat: TimestampFormat;
+  readonly onClose: () => void;
+}) {
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const acopy = pavraActivityCopy(m);
+  const tcopy = pavraTrackingCopy(m);
+  const locale = useFormattingLocale();
+  const nowMs = Date.parse(useNowMinute() + ":00Z");
+
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [watchDraft, setWatchDraft] = useState<WatchScheduleDraft | null>(null);
+  const [confirmStopBaseKey, setConfirmStopBaseKey] = useState<string | null>(null);
+  const [checksLimit, setChecksLimit] = useState(3);
+  const [eventsLimit, setEventsLimit] = useState(5);
+  const inFlightRef = useRef(false);
+
+  const hasTracking = session.workspace.tracking?.threadId === session.threadRef.threadId;
+  const goal = hasTracking
+    ? (session.workspace.goals.find((row) => row.id === goalId) ?? null)
+    : null;
+
+  if (!hasTracking || !goal) {
+    return (
+      <Dialog
+        open
+        onOpenChange={(open) => {
+          if (!open) onClose();
+        }}
+      >
+        <DialogPopup>
+          <DialogHeader>
+            <DialogTitle>{tcopy.detail}</DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            <p className="text-sm text-muted-foreground">{copy.unavailable}</p>
+          </DialogPanel>
+          <DialogFooter>
+            <Button variant="outline" onClick={onClose}>
+              {copy.close}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+    );
+  }
+
+  const tracking = goalTrackingFor(session, goal.id);
+  const { watch, latest, checks, results, events, children, canChange } = tracking;
+  const archived = session.workspace.chats.some(
+    (chat) => chat.threadId === session.threadRef.threadId && chat.archived,
+  );
+  const parent = goal.parentId
+    ? (session.workspace.goals.find((row) => row.id === goal.parentId) ?? null)
+    : null;
+  const space = session.workspace.spaces.find((row) => row.id === goal.spaceId) ?? null;
+  const reminder = reminderLabel(goal, copy, locale);
+  const completedChildren = children.filter((child) => child.completed).length;
+  const toggleLocked = goal.parentId
+    ? Boolean(parent?.completed)
+    : !goal.completed && completedChildren < children.length;
+  const toggleReason = toggleLocked
+    ? goal.parentId
+      ? copy.reopenParent
+      : copy.finishChildren
+    : null;
+  const currentWatchKey = watchSignature(watch);
+  const watchConflict = watchDraft !== null && hasWatchConflict(watchDraft.baseSignature, watch);
+  const stopConflict =
+    confirmStopBaseKey !== null && (watch === null || confirmStopBaseKey !== currentWatchKey);
+  const invalidWatchTime = watchDraft !== null && !validGoalTime(watchDraft.schedule, nowMs);
+  const nextWatchSchedule = watch
+    ? formatProposalSchedule(
+        { ...watch.schedule, startAt: watch.nextAt },
+        copy[watch.schedule.repeat],
+        locale,
+      )
+    : null;
+
+  const runMutation = async (task: () => Promise<boolean>) => {
+    if (inFlightRef.current || busy) return false;
+    inFlightRef.current = true;
+    setBusy(true);
+    setFailed(false);
+    const ok = await task();
+    inFlightRef.current = false;
+    setBusy(false);
+    if (!ok) setFailed(true);
+    return ok;
+  };
+
+  const toggleCompletion = async () => {
+    if (toggleLocked) return;
+    await runMutation(() => session.save(toggleGoal(goal)));
+  };
+
+  const openWatchEditor = () => {
+    if (!canChange || busy) return;
+    setFailed(false);
+    setConfirmStopBaseKey(null);
+    setWatchDraft(createWatchDraft(watch, nowMs));
+  };
+
+  const saveWatch = async () => {
+    if (!canChange || !watchDraft || watchConflict || invalidWatchTime) return;
+    const ok = await runMutation(() =>
+      session.save({
+        action: "setGoalWatch",
+        goalId: goal.id,
+        schedule: watchDraft.schedule,
+        staleDays: watchDraft.staleDays,
+      }),
+    );
+    if (ok) {
+      setWatchDraft(null);
+    }
+  };
+
+  const controlWatch = async (response: "pause" | "resume" | "stop" | "check" | "acknowledge") => {
+    if (!canChange) return;
+    if (response !== "check" && !watch) return;
+    if (response === "stop" && stopConflict) return;
+    const ok = await runMutation(() =>
+      session.save({ action: "controlGoalWatch", goalId: goal.id, response }),
+    );
+    if (ok && response === "stop") {
+      setConfirmStopBaseKey(null);
+    }
+  };
+
+  const unlinkResult = async (resultId: string) => {
+    if (archived) return;
+    await runMutation(() => session.save({ action: "linkResult", id: resultId, goalId: null }));
+  };
+
+  const openEditGoal = () => {
+    if (busy) return;
+    onClose();
+    session.edit({ type: "goal", goal });
+  };
+
+  const openAddSubgoal = () => {
+    if (busy) return;
+    onClose();
+    session.edit({ type: "goal", parent: goal });
+  };
+
+  const openGoalSource = () => {
+    if (!goal.source) return;
+    onClose();
+    session.openSource(goal.source, goal.detail || goal.title);
+  };
+
+  const discussGoal = () => {
+    onClose();
+    applyGoalAction(session, goal, "discuss", copy);
+  };
+
+  const openGoalSpace = () => {
+    if (!space) return;
+    onClose();
+    session.openSpace(space.id);
+  };
+
+  const openGoalById = (targetId: string) => {
+    if (busy) return;
+    session.openGoal?.(targetId);
+  };
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
+      <DialogPopup className="sm:max-w-xl">
+        <DialogHeader>
+          <div className="flex min-w-0 items-center gap-1 pe-4">
+            <Button
+              size="icon-sm"
+              variant="ghost-muted"
+              disabled={toggleLocked || busy}
+              aria-label={
+                (toggleReason ?? (goal.completed ? copy.reopen : copy.markDone)) +
+                " · " +
+                goal.title
+              }
+              onClick={() => void toggleCompletion()}
+            >
+              {goal.completed ? <CheckSquare2Icon aria-hidden /> : <SquareIcon aria-hidden />}
+            </Button>
+            <DialogTitle className="min-w-0 flex-1">{tcopy.detail}</DialogTitle>
+            <SharedTooltipTrigger
+              label={copy.editGoal}
+              render={
+                <Button
+                  size="icon-sm"
+                  variant="ghost-muted"
+                  className="shrink-0"
+                  disabled={busy}
+                  aria-label={copy.editGoal}
+                  onClick={openEditGoal}
+                />
+              }
+            >
+              <PencilIcon aria-hidden />
+            </SharedTooltipTrigger>
+          </div>
+        </DialogHeader>
+
+        <DialogPanel className="min-w-0">
+          <div className="flex min-w-0 flex-col gap-4">
+            <div className="flex min-w-0 flex-col gap-2">
+              <h3
+                dir="auto"
+                className={cn(
+                  "text-base leading-snug font-semibold wrap-anywhere sm:text-lg",
+                  goal.completed && "text-muted-foreground line-through",
+                )}
+              >
+                {goal.title}
+              </h3>
+              <DialogDescription className="min-w-0">
+                <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-xs">
+                  <Badge size="sm" variant={goal.suggested ? "info" : "secondary"}>
+                    {goal.suggested && <BotIcon aria-hidden />}
+                    {goal.suggested ? tcopy.suggested : tcopy.user}
+                  </Badge>
+                  {!goal.completed && latest && <GoalProgressBadge progress={latest.progress} />}
+                  {parent && (
+                    <button
+                      type="button"
+                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-md text-muted-foreground hover:text-foreground hover:underline"
+                      onClick={() => openGoalById(parent.id)}
+                    >
+                      <SquareCheckBigIcon aria-hidden className="size-3 shrink-0" />
+                      <span dir="auto" className="truncate">
+                        {parent.title}
+                      </span>
+                    </button>
+                  )}
+                  {space && (
+                    <button
+                      type="button"
+                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-md text-muted-foreground hover:text-foreground hover:underline"
+                      onClick={openGoalSpace}
+                    >
+                      <FolderIcon aria-hidden className="size-3 shrink-0" />
+                      <span dir="auto" className="truncate">
+                        {space.title}
+                      </span>
+                    </button>
+                  )}
+                </span>
+              </DialogDescription>
+
+              {reminder && (
+                <p
+                  className={cn(
+                    "flex items-baseline gap-1.5 text-xs/5",
+                    goal.followUp?.state === "due"
+                      ? "text-warning-foreground"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  <BellIcon aria-hidden className="size-3 shrink-0" />
+                  <span className="wrap-anywhere">{reminder}</span>
+                </p>
+              )}
+            </div>
+            {(goal.detail || goal.source || session.draft) && (
+              <section className="flex min-w-0 flex-col gap-2.5">
+                {goal.detail && (
+                  <p
+                    dir="auto"
+                    className="text-sm/6 text-foreground whitespace-pre-wrap wrap-anywhere"
+                  >
+                    {goal.detail}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {goal.source && (
+                    <Button size="xs" variant="outline" onClick={openGoalSource}>
+                      <InfoIcon aria-hidden />
+                      {copy.source}
+                    </Button>
+                  )}
+                  {session.draft && (
+                    <Button size="xs" variant="ghost-muted" onClick={discussGoal}>
+                      <MessageCircleIcon aria-hidden />
+                      {copy.discuss}
+                    </Button>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {(children.length > 0 ||
+              (!goal.parentId && !goal.completed && session.workspace.goalTracking)) && (
+              <section
+                aria-label={tcopy.children}
+                className="flex min-w-0 flex-col gap-2.5 border-t border-border/70 pt-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs font-medium text-muted-foreground">{tcopy.children}</h3>
+                    {children.length > 0 && (
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {completedChildren} / {children.length}
+                      </span>
+                    )}
+                  </div>
+                  {!goal.parentId && !goal.completed && session.workspace.goalTracking && (
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      disabled={busy}
+                      onClick={openAddSubgoal}
+                    >
+                      <PlusIcon aria-hidden />
+                      {copy.newSubgoal}
+                    </Button>
+                  )}
+                </div>
+                {children.length > 0 && (
+                  <>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full rounded-full bg-primary transition-[width]"
+                        style={{
+                          width: `${Math.round((completedChildren / children.length) * 100)}%`,
+                        }}
+                      />
+                    </div>
+                    <ul className="m-0 flex list-none flex-col divide-y divide-border/60 p-0">
+                      {children.map((child) => {
+                        const childLatest = goalTrackingFor(session, child.id).latest;
+                        return (
+                          <li key={child.id}>
+                            <button
+                              type="button"
+                              className="flex min-h-10 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1 py-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                              onClick={() => openGoalById(child.id)}
+                            >
+                              {child.completed ? (
+                                <CheckSquare2Icon
+                                  aria-hidden
+                                  className="size-4 shrink-0 text-muted-foreground"
+                                />
+                              ) : (
+                                <SquareIcon
+                                  aria-hidden
+                                  className="size-4 shrink-0 text-muted-foreground"
+                                />
+                              )}
+                              <span
+                                dir="auto"
+                                className={cn(
+                                  "min-w-0 flex-1 truncate text-sm",
+                                  child.completed && "text-muted-foreground line-through",
+                                )}
+                              >
+                                {child.title}
+                              </span>
+                              {childLatest && <GoalProgressBadge progress={childLatest.progress} />}
+                              <ChevronRightIcon
+                                aria-hidden
+                                className="size-3.5 shrink-0 text-muted-foreground"
+                              />
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </>
+                )}
+              </section>
+            )}
+
+            <section
+              aria-label={tcopy.checks}
+              className="flex min-w-0 flex-col gap-3 border-t border-border/70 pt-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-medium text-muted-foreground">{tcopy.checks}</h3>
+                {latest && (
+                  <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <span>{tcopy.latest}</span>
+                    <TimelineRowTimestamp
+                      alwaysVisible
+                      className="me-0"
+                      createdAt={latest.at}
+                      timestampFormat={timestampFormat}
+                    />
+                  </span>
+                )}
+              </div>
+
+              <p className="text-xs leading-relaxed text-muted-foreground">{tcopy.checkHint}</p>
+
+              {archived && (
+                <p role="status" className="text-xs text-warning-foreground">
+                  {tcopy.archived}
+                </p>
+              )}
+
+              {watch?.alertAt && !watch.paused && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/30 bg-warning/8 px-3 py-2.5"
+                >
+                  <div className="flex min-w-0 flex-1 basis-44 flex-wrap items-center gap-2 text-xs text-warning-foreground">
+                    <ActivityIcon aria-hidden className="size-4 shrink-0" />
+                    <span className="min-w-0 flex-1 basis-24 font-medium wrap-anywhere">
+                      {tcopy.watchDue}
+                    </span>
+                    <TimelineRowTimestamp
+                      alwaysVisible
+                      className="me-0 shrink-0 text-warning-foreground/80"
+                      createdAt={watch.alertAt}
+                      timestampFormat={timestampFormat}
+                    />
+                  </div>
+                  {canChange && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void controlWatch("acknowledge")}
+                    >
+                      {tcopy.read}
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {watch && !watchDraft && (
+                <dl className="m-0 grid grid-cols-1 gap-1.5 text-xs">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <dt className="min-w-0 text-muted-foreground wrap-anywhere">
+                      {watch.paused ? tcopy.inactive : tcopy.next}
+                    </dt>
+                    <dd className="m-0 min-w-0 flex-1 basis-20 text-foreground wrap-anywhere">
+                      {watch.paused
+                        ? tcopy.pauseHint
+                        : nextWatchSchedule
+                          ? `${nextWatchSchedule.repeatLabel} · ${nextWatchSchedule.formattedTime} · ${nextWatchSchedule.timeZone}`
+                          : watch.nextAt}
+                    </dd>
+                  </div>
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <dt className="min-w-0 text-muted-foreground wrap-anywhere">
+                      {tcopy.staleDays}
+                    </dt>
+                    <dd className="m-0 min-w-0 flex-1 basis-20 text-foreground">
+                      {staleDaysLabel(watch.staleDays, tcopy)}
+                    </dd>
+                  </div>
+                </dl>
+              )}
+
+              {confirmStopBaseKey !== null && (
+                <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-muted/25 p-3">
+                  <p className="text-xs leading-relaxed text-foreground">{tcopy.stopHint}</p>
+                  {stopConflict && (
+                    <p role="alert" className="text-xs text-warning-foreground">
+                      {tcopy.conflict}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => setConfirmStopBaseKey(null)}
+                    >
+                      {copy.cancel}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="destructive"
+                      disabled={busy || stopConflict || !canChange}
+                      onClick={() => void controlWatch("stop")}
+                    >
+                      {tcopy.stop}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {watchDraft && canChange && (
+                <div className="flex flex-col gap-3 rounded-xl border border-border bg-muted/25 p-3">
+                  <GoalScheduleEditor
+                    goal={goal}
+                    schedule={watchDraft.schedule}
+                    onChange={(next) => {
+                      setFailed(false);
+                      if (next) setWatchDraft({ ...watchDraft, schedule: next });
+                    }}
+                    invalid={invalidWatchTime}
+                    repeats={WATCH_REPEATS}
+                    embedded
+                    timeLabel={tcopy.next}
+                  />
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      {tcopy.staleDays}
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {WATCH_STALE_DAYS.map((days) => (
+                        <Button
+                          key={days}
+                          size="sm-touch"
+                          variant={watchDraft.staleDays === days ? "outline" : "ghost-muted"}
+                          aria-pressed={watchDraft.staleDays === days}
+                          disabled={busy}
+                          onClick={() => setWatchDraft({ ...watchDraft, staleDays: days })}
+                        >
+                          {staleDaysLabel(days, tcopy)}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                  {watchConflict && (
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs text-warning-foreground"
+                    >
+                      <span className="min-w-0 flex-1">{tcopy.conflict}</span>
+                      <Button size="xs" variant="outline" disabled={busy} onClick={openWatchEditor}>
+                        {copy.reload}
+                      </Button>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => {
+                        setWatchDraft(null);
+                      }}
+                    >
+                      {copy.cancel}
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={busy || watchConflict || invalidWatchTime}
+                      onClick={() => void saveWatch()}
+                    >
+                      {tcopy.save}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {canChange && !watchDraft && confirmStopBaseKey === null && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => void controlWatch("check")}
+                  >
+                    <RefreshCwIcon aria-hidden />
+                    {tcopy.checkNow}
+                  </Button>
+                  <Button size="xs" variant="outline" disabled={busy} onClick={openWatchEditor}>
+                    <ActivityIcon aria-hidden />
+                    {watch ? tcopy.adjust : tcopy.start}
+                  </Button>
+                  {watch && (
+                    <Menu>
+                      <MenuTrigger
+                        render={
+                          <Button
+                            size="icon-sm"
+                            variant="ghost-muted"
+                            aria-label={tcopy.checks + " · " + goal.title}
+                            disabled={busy}
+                          />
+                        }
+                      >
+                        <EllipsisIcon aria-hidden />
+                      </MenuTrigger>
+                      <MenuPopup align="end">
+                        <MenuItem
+                          onClick={() => void controlWatch(watch.paused ? "resume" : "pause")}
+                        >
+                          {watch.paused ? <PlayIcon aria-hidden /> : <PauseIcon aria-hidden />}
+                          {watch.paused ? tcopy.resume : tcopy.pause}
+                        </MenuItem>
+                        <MenuItem
+                          onClick={() => {
+                            setFailed(false);
+                            setConfirmStopBaseKey(currentWatchKey);
+                          }}
+                        >
+                          {tcopy.stop}
+                        </MenuItem>
+                      </MenuPopup>
+                    </Menu>
+                  )}
+                </div>
+              )}
+
+              {failed && (
+                <p role="alert" className="text-xs text-destructive-foreground">
+                  {copy.saveError}
+                </p>
+              )}
+
+              <div className="flex flex-col gap-2 pt-1">
+                <h4 className="text-xs font-medium text-muted-foreground">{tcopy.history}</h4>
+                {checks.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">{tcopy.noCheck}</p>
+                ) : (
+                  <>
+                    <ul className="m-0 flex list-none flex-col divide-y divide-border/60 p-0">
+                      {keyedGoalChecks(checks.slice(0, checksLimit)).map(({ key, check }) => (
+                        <CheckHistoryRow
+                          key={key}
+                          check={check}
+                          timestampFormat={timestampFormat}
+                        />
+                      ))}
+                    </ul>
+                    {checks.length > checksLimit && (
+                      <div className="self-start">
+                        <Button
+                          size="xs"
+                          variant="ghost-muted"
+                          onClick={() => setChecksLimit(checksLimit + 6)}
+                        >
+                          {tcopy.more}
+                        </Button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </section>
+
+            {tracking.links.length > 0 && (
+              <div className="border-t border-border/70 pt-4">
+                <GoalLinkedTasks
+                  session={session}
+                  goalId={goal.id}
+                  showHeading
+                  onOpenTask={onClose}
+                />
+              </div>
+            )}
+
+            {results.length > 0 && (
+              <section
+                aria-label={tcopy.results}
+                className="flex min-w-0 flex-col gap-2 border-t border-border/70 pt-4"
+              >
+                <div className="flex items-center gap-1.5">
+                  <h3 className="text-xs font-medium text-muted-foreground">{tcopy.results}</h3>
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    {results.length}
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-muted-foreground">{tcopy.privateHint}</p>
+                <ul className="m-0 flex list-none flex-col divide-y divide-border/60 p-0">
+                  {results.map((item) => (
+                    <li key={item.id} className="flex min-w-0 items-start gap-1.5 py-2 first:pt-0">
+                      <button
+                        type="button"
+                        className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-lg p-1 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        onClick={() => {
+                          onClose();
+                          session.openSource(item.source, item.title);
+                        }}
+                      >
+                        <span className="mt-0.5 shrink-0">
+                          <ResultIcon kind={item.kind} />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span dir="auto" className="block truncate text-sm font-medium">
+                            {item.title}
+                          </span>
+                          <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+                            <span>{tcopy[item.kind]}</span>
+                            <span aria-hidden>·</span>
+                            <TimelineRowTimestamp
+                              alwaysVisible
+                              className="me-0"
+                              createdAt={item.updatedAt}
+                              timestampFormat={timestampFormat}
+                            />
+                          </span>
+                        </span>
+                      </button>
+                      {!archived && (
+                        <SharedTooltipTrigger
+                          label={tcopy.unlink}
+                          render={
+                            <Button
+                              size="icon-xs"
+                              variant="ghost-muted"
+                              disabled={busy}
+                              aria-label={tcopy.unlink + " · " + item.title}
+                              onClick={() => void unlinkResult(item.id)}
+                            />
+                          }
+                        >
+                          <Unlink2Icon aria-hidden />
+                        </SharedTooltipTrigger>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {events.length > 0 && (
+              <section
+                aria-label={tcopy.goalUpdates}
+                className="flex min-w-0 flex-col gap-2 border-t border-border/70 pt-4"
+              >
+                <h3 className="text-xs font-medium text-muted-foreground">{tcopy.goalUpdates}</h3>
+                <ul className="m-0 flex list-none flex-col divide-y divide-border/60 p-0">
+                  {events.slice(0, eventsLimit).map((event) => {
+                    const Icon = eventIcon(event.action);
+                    const rowContent = (
+                      <>
+                        <Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                          {acopy.events[event.action]}
+                        </span>
+                        <TimelineRowTimestamp
+                          alwaysVisible
+                          className="me-0 shrink-0 text-xs text-muted-foreground"
+                          createdAt={event.at}
+                          timestampFormat={timestampFormat}
+                        />
+                      </>
+                    );
+                    const taskId = event.taskId;
+                    return (
+                      <li
+                        key={`${event.revision}:${event.action}:${event.at}`}
+                        className="py-1.5 first:pt-0"
+                      >
+                        {taskId && session.tasksSupported ? (
+                          <button
+                            type="button"
+                            className="flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                            onClick={() => {
+                              onClose();
+                              session.openSource({ kind: "task", taskId }, goal.title);
+                            }}
+                          >
+                            {rowContent}
+                            <ChevronRightIcon
+                              aria-hidden
+                              className="size-3.5 shrink-0 text-muted-foreground"
+                            />
+                          </button>
+                        ) : (
+                          <div className="flex min-h-8 min-w-0 items-center gap-2 px-1">
+                            {rowContent}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+                {events.length > eventsLimit && (
+                  <div className="self-start">
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      onClick={() => setEventsLimit(eventsLimit + 8)}
+                    >
+                      {tcopy.more}
+                    </Button>
+                  </div>
+                )}
+              </section>
+            )}
+          </div>
+        </DialogPanel>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function CheckHistoryRow({
+  check,
+  timestampFormat,
+}: {
+  readonly check: PavraGoalCheck;
+  readonly timestampFormat: TimestampFormat;
+}) {
+  const tcopy = pavraTrackingCopy(useMessages());
+  return (
+    <li className="flex flex-col gap-1 py-2.5 first:pt-1 last:pb-0">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+        <GoalProgressBadge progress={check.progress} />
+        <span className="text-muted-foreground">
+          {check.scheduledFor ? tcopy.scheduled : tcopy.manual}
+        </span>
+        <TimelineRowTimestamp
+          alwaysVisible
+          className="ms-auto me-0 text-muted-foreground"
+          createdAt={check.at}
+          timestampFormat={timestampFormat}
+        />
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs tabular-nums">
+        {goalCheckEvidence(check).map((evidence) => (
+          <span
+            key={evidence.kind}
+            className={
+              evidence.tone === "danger"
+                ? "text-destructive-foreground"
+                : evidence.tone === "warning"
+                  ? "text-warning-foreground"
+                  : "text-muted-foreground"
+            }
+          >
+            {tcopy[evidence.kind]}{" "}
+            {evidence.kind === "children"
+              ? `${evidence.completed}/${evidence.total}`
+              : evidence.count}
+          </span>
+        ))}
+        {!hasGoalCheckIssues(check) && (
+          <span className="text-muted-foreground">{tcopy.noIssue}</span>
+        )}
+      </div>
+    </li>
+  );
+}
+
+export function WatchNotice({
+  session,
+  goal,
+}: {
+  readonly session: AssistantSession;
+  readonly goal: AssistantGoal;
+}) {
+  const tcopy = pavraTrackingCopy(useMessages());
+  const [pending, setPending] = useState(false);
+  const inFlightRef = useRef(false);
+  const tracking = goalTrackingFor(session, goal.id);
+  const acknowledge = async () => {
+    if (inFlightRef.current || pending || !tracking.canChange || !tracking.watch) return;
+    inFlightRef.current = true;
+    setPending(true);
+    await session.save({
+      action: "controlGoalWatch",
+      goalId: goal.id,
+      response: "acknowledge",
+    });
+    inFlightRef.current = false;
+    setPending(false);
+  };
+  return (
+    <div className="@container flex min-w-0 flex-1 items-center gap-1">
+      <button
+        type="button"
+        className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2 text-start text-sm"
+        aria-live="polite"
+        onClick={() => {
+          if (session.openGoal) session.openGoal(goal.id);
+          else session.edit({ type: "goal", goal });
+        }}
+      >
+        <ActivityIcon aria-hidden className="size-4 shrink-0 text-warning-foreground" />
+        <span className="truncate">
+          <span className="hidden @md:inline">{tcopy.watchDue} · </span>
+          {goal.title}
+        </span>
+      </button>
+      {tracking.canChange && tracking.watch && (
+        <Button variant="outline" size="sm" disabled={pending} onClick={() => void acknowledge()}>
+          {tcopy.read}
+        </Button>
+      )}
+    </div>
+  );
+}

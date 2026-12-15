@@ -143,6 +143,33 @@ export function createProjectEnvironmentAtoms<R, E>(
     label: "environment-data:pavra:task-details",
     tag: WS_METHODS.pavraTaskDetails,
   });
+  const pavraWorkOverview = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:pavra:work-overview",
+    tag: WS_METHODS.pavraWorkOverview,
+  });
+  const workOverview = Atom.family((key: string) => {
+    const [environmentId, threadId, beforeTaskId] = JSON.parse(key) as [
+      EnvironmentId,
+      ThreadId,
+      string | null,
+    ];
+    return Atom.make((get) =>
+      pavraWorkOverview
+        .run(get.registry, {
+          environmentId,
+          input: { threadId, ...(beforeTaskId && { beforeTaskId }) },
+        })
+        .pipe(
+          Effect.filterOrFail(
+            (value) => value.threadId === threadId,
+            () =>
+              new OrchestrationDispatchCommandError({
+                message: "The active conversation changed.",
+              }),
+          ),
+        ),
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel("environment-data:pavra:machine-reports"));
+  });
   const closedTask = Atom.make(AsyncResult.initial<never, never>());
   const taskDetails = Atom.family((key: string) => {
     const [environmentId, threadId, taskId] = JSON.parse(key) as [
@@ -318,6 +345,9 @@ export function createProjectEnvironmentAtoms<R, E>(
     pavraTasksAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
       pavraTasks({ environmentId, input: { threadId } }),
     pavraTaskDetails,
+    pavraWorkOverview,
+    pavraWorkOverviewAtom: ({ environmentId, threadId }: ScopedThreadRef, beforeTaskId?: string) =>
+      workOverview(JSON.stringify([environmentId, threadId, beforeTaskId ?? null])),
     // A new status must not reuse an earlier report, even during a slow read on another device.
     pavraTaskDetailsAtom: (
       { environmentId, threadId }: ScopedThreadRef,

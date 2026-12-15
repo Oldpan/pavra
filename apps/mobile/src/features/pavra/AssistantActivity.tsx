@@ -1,7 +1,13 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import {
+  evaluatePlanProposal,
+  formatProposalSchedule,
+} from "@t3tools/client-runtime/pavra/planReview";
+import { goalTrackingFor, upcomingWatches } from "@t3tools/client-runtime/pavra/tracking";
+import {
   activityForChat,
+  pendingReviewsForChat,
   applyGoalAction,
   chatActivityLabel,
   goalActions,
@@ -9,11 +15,18 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraGoalEvent, PavraPlanProposal, PavraTaskSummary } from "@t3tools/contracts";
+import type {
+  PavraGoalEvent,
+  PavraGoalWatch,
+  PavraPlanReview,
+  PavraTaskSummary,
+} from "@t3tools/contracts";
 import type { ThreadListStatusInput } from "@t3tools/client-runtime/state/thread-status";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
@@ -32,11 +45,15 @@ import { cn } from "../../lib/cn";
 import { projectEnvironment } from "../../state/projects";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import {
-  evaluatePlanProposal,
-  formatProposalSchedule,
-} from "@t3tools/client-runtime/pavra/planReview";
-import { type ActivitySheetState, type ActivitySheetTab } from "./AssistantActivity.logic";
+  activeTasksByMachine,
+  resolveActivitySheetTab,
+  type ActivitySheetState,
+  type ActivitySheetTab,
+  type WorkMachine,
+} from "./AssistantActivity.logic";
 import { AssistantAvatar } from "./AssistantAvatar";
+import { GoalProgressBadge } from "./AssistantGoals";
+import { matchingWorkOverview } from "./AssistantResults.logic";
 import { PavraTaskStatusBadge } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
@@ -79,7 +96,9 @@ export function PlanProposalNotice({
 }) {
   const m = useMessages();
   const aCopy = pavraActivityCopy(m);
-  const { proposals, archived } = activityForChat(session, noTasks);
+  const tCopy = pavraTrackingCopy(m);
+  const { archived } = activityForChat(session, noTasks);
+  const proposals = pendingReviewsForChat(session);
   const first = proposals[0];
   const firstScheduleMs = first?.schedule ? Date.parse(first.schedule.startAt) : Number.NaN;
   const nowMs = useNowAfter(Number.isFinite(firstScheduleMs) ? firstScheduleMs : null);
@@ -94,7 +113,8 @@ export function PlanProposalNotice({
     session.tasksSupported === true,
   );
   const blocked = evalFirst.blockReason !== null;
-  const heading = `${aCopy.review} · ${proposals.length}`;
+  const isWatchProposal = first.action === "track" || first.action === "createTracked";
+  const heading = `${isWatchProposal ? tCopy.reviewCheck : aCopy.review} · ${proposals.length}`;
   const summary = `${aCopy.actions[first.action]} · ${first.title}`;
 
   return (
@@ -134,6 +154,8 @@ interface ActivitySheetProps {
   readonly tasksSupported: boolean;
   readonly onChangeState: (next: ActivitySheetState | null) => void;
   readonly onEditIdentity: () => void;
+  readonly onOpenPreferences?: () => void;
+  readonly onOpenMemory?: () => void;
   readonly onClose: () => void;
 }
 
@@ -144,6 +166,8 @@ export function AssistantActivitySheet({
   tasksSupported,
   onChangeState,
   onEditIdentity,
+  onOpenPreferences,
+  onOpenMemory,
   onClose,
 }: ActivitySheetProps) {
   // Keep the active review mounted if task access changes mid-decision.
@@ -152,6 +176,9 @@ export function AssistantActivitySheet({
     : noTasksAtom;
   const progress = useAtomValue(tasksAtom);
   const onRetryTasks = useAtomRefresh(tasksAtom);
+  const canReadWorkOverview = useAtomValue(
+    projectEnvironment.pavraWorkOverview.permissionAtom(session.threadRef.environmentId),
+  );
   const tasks = tasksSupported && progress._tag === "Success" ? progress.value : noTasks;
   const tasksLoading = progress._tag === "Initial";
   const tasksFailed = progress._tag === "Failure";
@@ -159,6 +186,7 @@ export function AssistantActivitySheet({
   const aCopy = pavraActivityCopy(m);
   const wCopy = pavraWorkspaceCopy(m);
   const tCopy = pavraTaskCopy(m);
+  const trackCopy = pavraTrackingCopy(m);
   const theme = usePersonalChatTheme();
   const format = useMessageTimeFormatter();
   const [recentLimit, setRecentLimit] = useState(12);
@@ -175,12 +203,21 @@ export function AssistantActivitySheet({
   }, []);
 
   const data = activityForChat(session, tasks);
+  const hasTracking = session.workspace.tracking?.threadId === session.threadRef.threadId;
+  const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
+  const hasEnhancedStatus = hasTracking || hasResults;
+  const canViewMachines =
+    hasEnhancedStatus && tasksSupported && session.tasksSupported === true && canReadWorkOverview;
+  const allProposals = pendingReviewsForChat(session);
+  const watches = hasTracking ? upcomingWatches(session) : [];
+  const watchAlerts = watches.filter(({ watch }) => !watch.paused && Boolean(watch.alertAt));
+  const activeTaskCount = data.attention.length + data.running.length;
   const localStatus = chatActivityLabel(thread, m);
-  const hasScheduledProposal = data.proposals.some((item) => item.schedule !== undefined);
+  const hasScheduledProposal = allProposals.some((item) => item.schedule !== undefined);
   const side = session.workspace.chats.find((chat) => chat.threadId === session.threadRef.threadId);
   const activeProposal =
     state.proposalId !== null
-      ? (data.proposals.find((item) => item.id === state.proposalId) ?? null)
+      ? (allProposals.find((item) => item.id === state.proposalId) ?? null)
       : null;
   const activeScheduleMs = activeProposal?.schedule
     ? Date.parse(activeProposal.schedule.startAt)
@@ -189,9 +226,28 @@ export function AssistantActivitySheet({
   const deadlineNowMs = useNowAfter(Number.isFinite(activeScheduleMs) ? activeScheduleMs : null);
   const nowMs = Math.max(minuteNowMs, deadlineNowMs);
   const showingProposal = activeProposal !== null;
-  const sheetTitle = showingProposal ? aCopy.review : aCopy.status;
+  const rawTab: ActivitySheetTab = state.mode === "status" ? state.tab : "activity";
+  const tab: ActivitySheetTab = hasEnhancedStatus
+    ? resolveActivitySheetTab(rawTab, canViewMachines)
+    : rawTab === "upcoming"
+      ? "upcoming"
+      : "activity";
+  const sheetTitle = showingProposal
+    ? activeProposal.action === "track" || activeProposal.action === "createTracked"
+      ? trackCopy.reviewCheck
+      : aCopy.review
+    : tab === "machines"
+      ? trackCopy.machines
+      : tab === "profile"
+        ? trackCopy.profile
+        : aCopy.status;
 
-  const decideProposal = async (proposal: PavraPlanProposal, decision: "accept" | "dismiss") => {
+  const openGoal = (goal: AssistantGoal) => {
+    if (session.openGoal) session.openGoal(goal.id);
+    else session.edit({ type: "goal", goal });
+  };
+
+  const decideProposal = async (proposal: PavraPlanReview, decision: "accept" | "dismiss") => {
     if (inFlight.current) return;
     const evaluation = evaluatePlanProposal(
       proposal,
@@ -218,7 +274,7 @@ export function AssistantActivitySheet({
     if (mounted.current) setBusyDecision(null);
     if (!mounted.current || !ok) return;
     if (state.mode === "proposal") {
-      const next = data.proposals.find((item) => item.id !== proposal.id);
+      const next = allProposals.find((item) => item.id !== proposal.id);
       if (next) onChangeState({ mode: "status", tab: "activity", proposalId: null });
       else onClose();
     } else {
@@ -227,7 +283,6 @@ export function AssistantActivitySheet({
   };
 
   const busy = busyDecision !== null;
-  const tab: ActivitySheetTab = state.mode === "status" ? state.tab : "activity";
 
   return (
     <Sheet title={sheetTitle} dismissDisabled={busy} onClose={onClose}>
@@ -244,7 +299,7 @@ export function AssistantActivitySheet({
           <ProposalDetailView
             session={session}
             proposal={activeProposal}
-            allProposals={data.proposals}
+            allProposals={allProposals}
             archived={data.archived}
             tasksSupported={tasksSupported}
             tasks={tasks}
@@ -252,19 +307,53 @@ export function AssistantActivitySheet({
             nowMs={nowMs}
             busyDecision={busyDecision}
             showBack={state.mode === "status"}
-            onBack={() => onChangeState({ mode: "status", tab, proposalId: null })}
+            onBack={() => onChangeState({ mode: "status", tab: "activity", proposalId: null })}
             onSelectProposal={(proposalId) =>
               onChangeState(
                 state.mode === "proposal"
                   ? { mode: "proposal", proposalId }
-                  : { mode: "status", tab, proposalId },
+                  : { mode: "status", tab: "activity", proposalId },
               )
             }
             onDecide={(decision) => void decideProposal(activeProposal, decision)}
           />
+        ) : tab === "machines" && canViewMachines ? (
+          <View className="gap-4">
+            <Button
+              size="compact"
+              tone="text"
+              icon="arrow.left"
+              label={aCopy.status}
+              onPress={() => onChangeState({ mode: "status", tab: "activity", proposalId: null })}
+            />
+            <MachinesOverviewPanel
+              session={session}
+              tasks={tasks}
+              tasksFailed={tasksFailed}
+              onRetryTasks={onRetryTasks}
+            />
+          </View>
+        ) : tab === "profile" && hasEnhancedStatus ? (
+          <View className="gap-4">
+            <Button
+              size="compact"
+              tone="text"
+              icon="arrow.left"
+              label={aCopy.status}
+              onPress={() => onChangeState({ mode: "status", tab: "activity", proposalId: null })}
+            />
+            <IdentityPreferencesPanel
+              session={session}
+              sideTitle={side?.title ?? null}
+              archived={data.archived}
+              onEditIdentity={onEditIdentity}
+              onOpenPreferences={onOpenPreferences}
+              onOpenMemory={onOpenMemory}
+            />
+          </View>
         ) : (
           <>
-            <View className="gap-1.5">
+            <View className="gap-2.5">
               <View className="flex-row items-center gap-2.5">
                 <AssistantAvatar size={40} />
                 <View className="min-w-0 flex-1 gap-0.5">
@@ -301,6 +390,71 @@ export function AssistantActivitySheet({
                 </Pressable>
               </View>
               <Text className="text-xs text-foreground-muted">{aCopy.scope}</Text>
+
+              {hasEnhancedStatus ? (
+                <View className="flex-row flex-wrap items-center gap-2">
+                  {canViewMachines ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        activeTaskCount > 0
+                          ? `${trackCopy.machines} · ${activeTaskCount}`
+                          : trackCopy.machines
+                      }
+                      onPress={() =>
+                        onChangeState({ mode: "status", tab: "machines", proposalId: null })
+                      }
+                      className="min-h-11 flex-row items-center gap-2 rounded-full border px-3.5 py-2 active:opacity-70"
+                      style={{
+                        backgroundColor: theme.controlFill,
+                        borderColor: theme.controlBorder,
+                      }}
+                    >
+                      <SymbolView
+                        name="server.rack"
+                        size={16}
+                        tintColorClassName="accent-foreground-secondary"
+                      />
+                      <Text className="font-t3-medium text-sm text-foreground">
+                        {activeTaskCount > 0
+                          ? `${trackCopy.machines} · ${activeTaskCount}`
+                          : trackCopy.machines}
+                      </Text>
+                      <SymbolView
+                        name="chevron.right"
+                        size={12}
+                        tintColorClassName="accent-foreground-muted"
+                      />
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={trackCopy.profile}
+                    onPress={() =>
+                      onChangeState({ mode: "status", tab: "profile", proposalId: null })
+                    }
+                    className="min-h-11 flex-row items-center gap-2 rounded-full border px-3.5 py-2 active:opacity-70"
+                    style={{
+                      backgroundColor: theme.controlFill,
+                      borderColor: theme.controlBorder,
+                    }}
+                  >
+                    <SymbolView
+                      name="person.crop.circle"
+                      size={16}
+                      tintColorClassName="accent-foreground-secondary"
+                    />
+                    <Text className="font-t3-medium text-sm text-foreground">
+                      {trackCopy.profile}
+                    </Text>
+                    <SymbolView
+                      name="chevron.right"
+                      size={12}
+                      tintColorClassName="accent-foreground-muted"
+                    />
+                  </Pressable>
+                </View>
+              ) : null}
             </View>
 
             <View
@@ -312,8 +466,9 @@ export function AssistantActivitySheet({
                 const selected = tab === item;
                 const count =
                   item === "upcoming"
-                    ? data.upcoming.length
-                    : data.proposals.length +
+                    ? data.upcoming.length + watches.length
+                    : allProposals.length +
+                      watchAlerts.length +
                       data.attention.length +
                       data.running.length +
                       Number(!!localStatus);
@@ -375,10 +530,10 @@ export function AssistantActivitySheet({
                   </View>
                 ) : null}
 
-                {data.proposals.length > 0 ? (
+                {allProposals.length > 0 ? (
                   <View className="gap-2">
-                    <SectionHeader title={aCopy.proposals} count={data.proposals.length} />
-                    {data.proposals.map((proposal) => {
+                    <SectionHeader title={trackCopy.pending} count={allProposals.length} />
+                    {allProposals.map((proposal) => {
                       const evaluated = evaluatePlanProposal(
                         proposal,
                         session.workspace,
@@ -389,16 +544,12 @@ export function AssistantActivitySheet({
                       );
                       const blocked = evaluated.blockReason !== null;
                       const createdAt = format(proposal.createdAt);
+                      const actionText = aCopy.actions[proposal.action];
                       return (
                         <Pressable
                           key={proposal.id}
                           accessibilityRole="button"
-                          accessibilityLabel={[
-                            aCopy.actions[proposal.action],
-                            proposal.title,
-                            createdAt,
-                            aCopy.review,
-                          ]
+                          accessibilityLabel={[actionText, proposal.title, createdAt, aCopy.review]
                             .filter(Boolean)
                             .join(", ")}
                           onPress={() =>
@@ -429,7 +580,7 @@ export function AssistantActivitySheet({
                                   blocked ? "text-warning-foreground" : "text-foreground-secondary",
                                 )}
                               >
-                                {aCopy.actions[proposal.action]}
+                                {actionText}
                               </Text>
                               <Text className="text-2xs text-foreground-muted tabular-nums">
                                 {createdAt}
@@ -458,9 +609,24 @@ export function AssistantActivitySheet({
                   </View>
                 ) : null}
 
+                {watchAlerts.length > 0 ? (
+                  <View className="gap-1">
+                    <SectionHeader title={trackCopy.alerts} count={watchAlerts.length} />
+                    {watchAlerts.map(({ goal, watch }) => (
+                      <UpcomingWatchRow
+                        key={goal.id}
+                        session={session}
+                        goal={goal}
+                        watch={watch}
+                        onPress={() => openGoal(goal)}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+
                 {tasksSupported && data.attention.length > 0 ? (
                   <View className="gap-1">
-                    <SectionHeader title={aCopy.attention} count={data.attention.length} />
+                    <SectionHeader title={trackCopy.machineIssues} count={data.attention.length} />
                     {data.attention.map((task) => (
                       <ActivityTaskRow
                         key={task.id}
@@ -523,7 +689,7 @@ export function AssistantActivitySheet({
                                   null)
                                 : null
                             }
-                            onPress={() => session.edit({ type: "goal", goal: entry.goal })}
+                            onPress={() => openGoal(entry.goal)}
                           />
                         ),
                       )}
@@ -538,7 +704,8 @@ export function AssistantActivitySheet({
                 ) : null}
 
                 {!localStatus &&
-                data.proposals.length === 0 &&
+                allProposals.length === 0 &&
+                watchAlerts.length === 0 &&
                 data.attention.length === 0 &&
                 data.running.length === 0 &&
                 data.timeline.length === 0 &&
@@ -550,15 +717,43 @@ export function AssistantActivitySheet({
                 ) : null}
               </View>
             ) : (
-              <View className="gap-2">
-                {data.upcoming.length === 0 ? (
+              <View className="gap-4">
+                {data.upcoming.length === 0 && watches.length === 0 ? (
                   <Text className="py-6 text-center text-base leading-relaxed text-foreground-muted">
                     {aCopy.emptyUpcoming}
                   </Text>
                 ) : (
-                  data.upcoming.map((goal) => (
-                    <UpcomingGoalRow key={goal.id} session={session} goal={goal} />
-                  ))
+                  <>
+                    {data.upcoming.length > 0 ? (
+                      <View className="gap-1">
+                        {watches.length > 0 ? (
+                          <SectionHeader title={wCopy.due} count={data.upcoming.length} />
+                        ) : null}
+                        {data.upcoming.map((goal) => (
+                          <UpcomingGoalRow
+                            key={goal.id}
+                            session={session}
+                            goal={goal}
+                            onOpenGoal={() => openGoal(goal)}
+                          />
+                        ))}
+                      </View>
+                    ) : null}
+                    {watches.length > 0 ? (
+                      <View className="gap-1">
+                        <SectionHeader title={trackCopy.checks} count={watches.length} />
+                        {watches.map(({ goal, watch }) => (
+                          <UpcomingWatchRow
+                            key={goal.id}
+                            session={session}
+                            goal={goal}
+                            watch={watch}
+                            onPress={() => openGoal(goal)}
+                          />
+                        ))}
+                      </View>
+                    ) : null}
+                  </>
                 )}
               </View>
             )}
@@ -710,12 +905,15 @@ function GoalTimelineRow({
 function UpcomingGoalRow({
   session,
   goal,
+  onOpenGoal,
 }: {
   readonly session: AssistantSession;
   readonly goal: AssistantGoal;
+  readonly onOpenGoal: () => void;
 }) {
   const m = useMessages();
   const wCopy = pavraWorkspaceCopy(m);
+  const trackCopy = pavraTrackingCopy(m);
   const locale = useFormattingLocale();
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
@@ -761,8 +959,8 @@ function UpcomingGoalRow({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={[goal.title, reminder].filter(Boolean).join(", ")}
-          accessibilityHint={wCopy.editGoal}
-          onPress={() => session.edit({ type: "goal", goal })}
+          accessibilityHint={session.openGoal ? trackCopy.detail : wCopy.editGoal}
+          onPress={onOpenGoal}
           className="min-h-11 min-w-0 flex-1 gap-1 active:opacity-60"
         >
           <View className="flex-row items-center gap-2">
@@ -861,6 +1059,457 @@ function UpcomingGoalRow({
   );
 }
 
+function UpcomingWatchRow({
+  session,
+  goal,
+  watch,
+  onPress,
+}: {
+  readonly session: AssistantSession;
+  readonly goal: AssistantGoal;
+  readonly watch: PavraGoalWatch;
+  readonly onPress: () => void;
+}) {
+  const m = useMessages();
+  const wCopy = pavraWorkspaceCopy(m);
+  const trackCopy = pavraTrackingCopy(m);
+  const locale = useFormattingLocale();
+  const tracking = goalTrackingFor(session, goal.id);
+  const parent = goal.parentId
+    ? session.workspace.goals.find((item) => item.id === goal.parentId)
+    : null;
+  const space = !goal.parentId
+    ? session.workspace.spaces.find((item) => item.id === goal.spaceId)
+    : null;
+  const schedule = formatProposalSchedule(
+    { ...watch.schedule, startAt: watch.nextAt },
+    wCopy[watch.schedule.repeat],
+    locale,
+  );
+  const hasAlert = !watch.paused && Boolean(watch.alertAt);
+  const scheduleSummary = watch.paused
+    ? `${trackCopy.inactive} · ${schedule.repeatLabel} · ${watch.schedule.timeZone}`
+    : `${schedule.repeatLabel} · ${schedule.formattedTime} · ${watch.schedule.timeZone}`;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={[
+        goal.title,
+        hasAlert ? trackCopy.alerts : null,
+        tracking.latest ? trackCopy[tracking.latest.progress] : null,
+        scheduleSummary,
+      ]
+        .filter(Boolean)
+        .join(", ")}
+      accessibilityHint={trackCopy.detail}
+      onPress={onPress}
+      className="min-h-14 flex-row items-center gap-3 border-b border-border-subtle py-3 active:opacity-60"
+    >
+      <SymbolView
+        name={
+          hasAlert ? "exclamationmark.triangle" : watch.paused ? "pause" : "calendar.badge.clock"
+        }
+        size={17}
+        tintColorClassName={
+          hasAlert
+            ? "accent-warning-foreground"
+            : watch.paused
+              ? "accent-foreground-muted"
+              : "accent-foreground-secondary"
+        }
+      />
+      <View className="min-w-0 flex-1 gap-1">
+        <Text numberOfLines={2} className="font-t3-medium text-base text-foreground">
+          {goal.title}
+        </Text>
+        {parent || space ? (
+          <Text numberOfLines={1} className="text-xs text-foreground-muted">
+            {[parent?.title, space?.title].filter(Boolean).join(" · ")}
+          </Text>
+        ) : null}
+        {tracking.latest || hasAlert ? (
+          <View className="flex-row flex-wrap items-center gap-1.5">
+            {tracking.latest ? <GoalProgressBadge progress={tracking.latest.progress} /> : null}
+            {hasAlert ? (
+              <Text className="font-t3-medium text-xs text-warning-foreground">
+                {trackCopy.alerts}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+        <Text
+          className={cn(
+            "text-xs",
+            hasAlert
+              ? "font-t3-medium text-warning-foreground"
+              : watch.paused
+                ? "text-foreground-muted"
+                : "text-foreground-secondary",
+          )}
+        >
+          {scheduleSummary}
+        </Text>
+      </View>
+      <SymbolView name="chevron.right" size={13} tintColorClassName="accent-foreground-muted" />
+    </Pressable>
+  );
+}
+
+const MACHINE_BADGE_BG = {
+  local: "bg-subtle",
+  contacted: "bg-subtle",
+  unreachable: "bg-warning",
+  unknown: "bg-subtle",
+} as const satisfies Record<WorkMachine["state"], string>;
+
+const MACHINE_BADGE_DOT = {
+  local: "bg-foreground-secondary",
+  contacted: "bg-adaptive-emerald-600-400",
+  unreachable: "bg-warning-foreground",
+  unknown: "bg-foreground-muted",
+} as const satisfies Record<WorkMachine["state"], string>;
+
+const MACHINE_BADGE_TEXT = {
+  local: "text-foreground-secondary",
+  contacted: "text-adaptive-emerald-600-400",
+  unreachable: "text-warning-foreground",
+  unknown: "text-foreground-muted",
+} as const satisfies Record<WorkMachine["state"], string>;
+
+function MachinesOverviewPanel({
+  session,
+  tasks,
+  tasksFailed,
+  onRetryTasks,
+}: {
+  readonly session: AssistantSession;
+  readonly tasks: readonly PavraTaskSummary[];
+  readonly tasksFailed: boolean;
+  readonly onRetryTasks: () => void;
+}) {
+  const m = useMessages();
+  const aCopy = pavraActivityCopy(m);
+  const tCopy = pavraTaskCopy(m);
+  const trackCopy = pavraTrackingCopy(m);
+  const format = useMessageTimeFormatter();
+  const theme = usePersonalChatTheme();
+  const overviewAtom = projectEnvironment.pavraWorkOverviewAtom(session.threadRef);
+  const progress = useAtomValue(overviewAtom);
+  const refresh = useAtomRefresh(overviewAtom);
+
+  const overview =
+    progress._tag === "Success"
+      ? matchingWorkOverview(progress.value, session.threadRef.threadId)
+      : null;
+  const failed = progress._tag === "Failure" || (progress._tag === "Success" && overview === null);
+  const loading = progress._tag === "Initial" || progress.waiting === true;
+
+  const stateLabels: Record<WorkMachine["state"], string> = {
+    local: trackCopy.coordinator,
+    contacted: trackCopy.contacted,
+    unreachable: trackCopy.unreachable,
+    unknown: trackCopy.unknown,
+  };
+
+  const grouped = overview ? activeTasksByMachine(overview.machines, tasks) : null;
+
+  return (
+    <View className="gap-4">
+      <View className="flex-row flex-wrap items-start justify-between gap-2">
+        <Text className="min-w-0 flex-1 text-xs leading-relaxed text-foreground-secondary">
+          {trackCopy.machineHint}
+        </Text>
+        <Button
+          size="compact"
+          tone="secondary"
+          icon="arrow.clockwise"
+          label={trackCopy.refresh}
+          disabled={loading}
+          onPress={() => {
+            refresh();
+            if (tasksFailed) onRetryTasks();
+          }}
+        />
+      </View>
+
+      {tasksFailed ? (
+        <View
+          className="flex-row flex-wrap items-center gap-2 rounded-2xl border px-3.5 py-2.5"
+          style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+        >
+          <Text accessibilityRole="alert" className="min-w-0 flex-1 text-sm text-danger-foreground">
+            {tCopy.progressError}
+          </Text>
+          <Button size="compact" label={tCopy.retry} onPress={onRetryTasks} />
+        </View>
+      ) : null}
+
+      {failed ? (
+        <View
+          className="flex-row flex-wrap items-center gap-2 rounded-2xl border px-3.5 py-3"
+          style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+        >
+          <Text accessibilityRole="alert" className="min-w-0 flex-1 text-sm text-danger-foreground">
+            {trackCopy.loadError}
+          </Text>
+          <Button size="compact" label={trackCopy.retry} onPress={refresh} />
+        </View>
+      ) : !overview && loading ? (
+        <View className="items-center py-6">
+          <AppActivityIndicator />
+        </View>
+      ) : !grouped || grouped.groups.length === 0 ? (
+        <Text className="py-6 text-center text-sm leading-relaxed text-foreground-muted">
+          {trackCopy.idle}
+        </Text>
+      ) : (
+        <View className="gap-3">
+          {grouped.groups.map(({ machine, active, attentionCount }) => {
+            const runningCount = active.length - attentionCount;
+            const orderedActive = [
+              ...active.filter((task) => task.status === "waiting" || task.unreachable),
+              ...active.filter((task) => task.status !== "waiting" && !task.unreachable),
+            ];
+            return (
+              <View
+                key={machine.id}
+                className="gap-2.5 rounded-2xl border p-3.5"
+                style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+              >
+                <View className="flex-row items-start gap-2.5">
+                  <View className="pt-0.5">
+                    <SymbolView
+                      name={
+                        machine.state === "unreachable"
+                          ? "wifi.slash"
+                          : machine.state === "local"
+                            ? "desktopcomputer"
+                            : "server.rack"
+                      }
+                      size={18}
+                      tintColorClassName={
+                        machine.state === "unreachable"
+                          ? "accent-warning-foreground"
+                          : "accent-foreground-secondary"
+                      }
+                    />
+                  </View>
+                  <View className="min-w-0 flex-1 gap-1">
+                    <View className="flex-row flex-wrap items-center gap-2">
+                      <Text
+                        numberOfLines={1}
+                        className="min-w-0 shrink font-t3-semibold text-base text-foreground"
+                      >
+                        {machine.name}
+                      </Text>
+                      <View
+                        className={cn(
+                          "shrink-0 flex-row items-center gap-1.5 rounded-full px-2 py-0.5",
+                          MACHINE_BADGE_BG[machine.state],
+                        )}
+                      >
+                        <View
+                          className={cn(
+                            "h-1.5 w-1.5 shrink-0 rounded-full",
+                            MACHINE_BADGE_DOT[machine.state],
+                          )}
+                        />
+                        <Text
+                          className={cn("font-t3-bold text-2xs", MACHINE_BADGE_TEXT[machine.state])}
+                        >
+                          {stateLabels[machine.state]}
+                        </Text>
+                      </View>
+                    </View>
+                    <View className="flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+                      {machine.state !== "local" ? (
+                        <Text className="text-xs text-foreground-muted">
+                          {trackCopy.supervisor}
+                        </Text>
+                      ) : null}
+                      {machine.lastContactAt ? (
+                        <Text className="text-xs text-foreground-muted tabular-nums">
+                          {`${trackCopy.lastContact} · ${format(machine.lastContactAt)}`}
+                        </Text>
+                      ) : null}
+                      {attentionCount > 0 ? (
+                        <Text className="font-t3-medium text-xs text-warning-foreground tabular-nums">
+                          {`${aCopy.attention} · ${attentionCount}`}
+                        </Text>
+                      ) : null}
+                      {runningCount > 0 ? (
+                        <Text className="text-xs text-foreground-secondary tabular-nums">
+                          {`${aCopy.running} · ${runningCount}`}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </View>
+                </View>
+
+                {orderedActive.length === 0 ? (
+                  <Text className="text-xs text-foreground-muted">{trackCopy.idle}</Text>
+                ) : (
+                  <View className="border-t border-border-subtle pt-1">
+                    {orderedActive.map((task) => (
+                      <ActivityTaskRow
+                        key={task.id}
+                        task={task}
+                        time={task.updatedAt ? format(task.updatedAt) : null}
+                        onPress={() =>
+                          session.openSource({ kind: "task", taskId: task.id }, task.title)
+                        }
+                      />
+                    ))}
+                  </View>
+                )}
+              </View>
+            );
+          })}
+
+          {grouped.unassignedActive.length > 0 ? (
+            <View className="gap-1">
+              <SectionHeader title={tCopy.tasks} count={grouped.unassignedActive.length} />
+              {grouped.unassignedActive.map((task) => (
+                <ActivityTaskRow
+                  key={task.id}
+                  task={task}
+                  time={task.updatedAt ? format(task.updatedAt) : null}
+                  onPress={() => session.openSource({ kind: "task", taskId: task.id }, task.title)}
+                />
+              ))}
+            </View>
+          ) : null}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function IdentityPreferencesPanel({
+  session,
+  sideTitle,
+  archived,
+  onEditIdentity,
+  onOpenPreferences,
+  onOpenMemory,
+}: {
+  readonly session: AssistantSession;
+  readonly sideTitle: string | null;
+  readonly archived: boolean;
+  readonly onEditIdentity: () => void;
+  readonly onOpenPreferences?: () => void;
+  readonly onOpenMemory?: () => void;
+}) {
+  const m = useMessages();
+  const aCopy = pavraActivityCopy(m);
+  const jCopy = pavraJournalCopy(m);
+  const wCopy = pavraWorkspaceCopy(m);
+  const trackCopy = pavraTrackingCopy(m);
+  const theme = usePersonalChatTheme();
+  const preferencesPreview = !sideTitle ? session.workspace.preferences.trim() : "";
+
+  return (
+    <View className="gap-4">
+      <View
+        className="gap-3 rounded-2xl border p-4"
+        style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+      >
+        <View className="flex-row items-center gap-3">
+          <AssistantAvatar size={44} />
+          <View className="min-w-0 flex-1 gap-0.5">
+            <Text numberOfLines={1} className="font-t3-semibold text-base text-foreground">
+              {session.workspace.displayName}
+            </Text>
+            <View className="flex-row flex-wrap items-center gap-2">
+              <Text numberOfLines={1} className="min-w-0 shrink text-sm text-foreground-secondary">
+                {sideTitle ?? wCopy.main}
+              </Text>
+              {archived ? (
+                <View className="rounded-full bg-subtle px-2 py-0.5">
+                  <Text className="font-t3-medium text-2xs text-foreground-muted">
+                    {wCopy.archived}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+        </View>
+        {preferencesPreview ? (
+          <View className="gap-1 border-t border-border-subtle pt-2.5">
+            <Text className="font-t3-medium text-xs text-foreground-muted">
+              {wCopy.preferences}
+            </Text>
+            <Text numberOfLines={3} className="text-sm leading-relaxed text-foreground-secondary">
+              {preferencesPreview}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      <View className="gap-2">
+        <ProfileActionRow
+          icon="pencil"
+          title={sideTitle ? aCopy.manageChat : trackCopy.editIdentity}
+          subtitle={sideTitle ? wCopy.newChatHint : wCopy.preferencesHint}
+          onPress={onEditIdentity}
+        />
+        {session.journalSupported && onOpenPreferences ? (
+          <ProfileActionRow
+            icon="slider.horizontal.3"
+            title={trackCopy.preferences}
+            subtitle={jCopy.quietHint}
+            onPress={onOpenPreferences}
+          />
+        ) : null}
+        {session.journalSupported && onOpenMemory ? (
+          <ProfileActionRow
+            icon="brain"
+            title={trackCopy.memory}
+            subtitle={`${jCopy.notes} · ${jCopy.shared}`}
+            onPress={onOpenMemory}
+          />
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function ProfileActionRow({
+  icon,
+  title,
+  subtitle,
+  onPress,
+}: {
+  readonly icon: AppSymbolName;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly onPress: () => void;
+}) {
+  const theme = usePersonalChatTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={title}
+      accessibilityHint={subtitle}
+      onPress={onPress}
+      className="min-h-14 flex-row items-center gap-3 rounded-2xl border px-3.5 py-3 active:opacity-70"
+      style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+    >
+      <SymbolView name={icon} size={19} tintColorClassName="accent-foreground-secondary" />
+      <View className="min-w-0 flex-1 gap-0.5">
+        <Text numberOfLines={2} className="font-t3-medium text-base text-foreground">
+          {title}
+        </Text>
+        <Text numberOfLines={2} className="text-xs leading-relaxed text-foreground-muted">
+          {subtitle}
+        </Text>
+      </View>
+      <SymbolView name="chevron.right" size={13} tintColorClassName="accent-foreground-muted" />
+    </Pressable>
+  );
+}
+
 function ProposalDetailView({
   session,
   proposal,
@@ -877,8 +1526,8 @@ function ProposalDetailView({
   onDecide,
 }: {
   readonly session: AssistantSession;
-  readonly proposal: PavraPlanProposal;
-  readonly allProposals: readonly PavraPlanProposal[];
+  readonly proposal: PavraPlanReview;
+  readonly allProposals: readonly PavraPlanReview[];
   readonly archived: boolean;
   readonly tasksSupported: boolean;
   readonly tasks: readonly PavraTaskSummary[];
@@ -898,10 +1547,12 @@ function ProposalDetailView({
   const aCopy = pavraActivityCopy(m);
   const wCopy = pavraWorkspaceCopy(m);
   const tCopy = pavraTaskCopy(m);
+  const trackCopy = pavraTrackingCopy(m);
   const theme = usePersonalChatTheme();
   const locale = useFormattingLocale();
   const format = useMessageTimeFormatter();
   const busy = busyDecision !== null;
+  const isWatchProposal = proposal.action === "track" || proposal.action === "createTracked";
 
   const evalResult = evaluatePlanProposal(
     proposal,
@@ -913,6 +1564,14 @@ function ProposalDetailView({
   );
   const scheduleInfo = proposal.schedule
     ? formatProposalSchedule(proposal.schedule, wCopy[proposal.schedule.repeat], locale)
+    : null;
+  const previousWatch = evalResult.currentWatch;
+  const previousSchedule = previousWatch
+    ? formatProposalSchedule(
+        { ...previousWatch.schedule, startAt: previousWatch.nextAt },
+        wCopy[previousWatch.schedule.repeat],
+        locale,
+      )
     : null;
   const currentReminder =
     evalResult.currentGoal &&
@@ -939,9 +1598,11 @@ function ProposalDetailView({
     evalResult.parentGoal ||
     evalResult.space ||
     proposal.action === "create" ||
+    proposal.action === "createTracked" ||
     taskTitle ||
     currentReminder ||
-    scheduleInfo,
+    scheduleInfo ||
+    isWatchProposal,
   );
 
   return (
@@ -1082,7 +1743,9 @@ function ProposalDetailView({
             {evalResult.parentGoal ? (
               <MetaRow icon="list.bullet.indent" value={evalResult.parentGoal.title} />
             ) : null}
-            {evalResult.space || proposal.action === "create" ? (
+            {evalResult.space ||
+            proposal.action === "create" ||
+            proposal.action === "createTracked" ? (
               <MetaRow
                 icon="folder"
                 label={wCopy.spaces}
@@ -1099,11 +1762,40 @@ function ProposalDetailView({
                 value={currentReminder}
               />
             ) : null}
+            {previousWatch && previousSchedule ? (
+              <MetaRow
+                icon="clock"
+                label={trackCopy.currentSchedule}
+                value={[
+                  previousWatch.paused && trackCopy.inactive,
+                  previousSchedule.repeatLabel,
+                  previousSchedule.formattedTime,
+                  previousSchedule.timeZone,
+                  trackCopy.staleDays,
+                  staleDaysLabel(previousWatch.staleDays, trackCopy),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+            ) : null}
             {scheduleInfo ? (
               <MetaRow
                 icon="calendar.badge.clock"
-                label={wCopy.startAt}
+                label={
+                  previousWatch
+                    ? trackCopy.proposedSchedule
+                    : isWatchProposal
+                      ? trackCopy.next
+                      : wCopy.startAt
+                }
                 value={`${scheduleInfo.repeatLabel} · ${scheduleInfo.formattedTime} · ${scheduleInfo.timeZone}`}
+              />
+            ) : null}
+            {isWatchProposal ? (
+              <MetaRow
+                icon="clock"
+                label={trackCopy.staleDays}
+                value={staleDaysLabel(proposal.staleDays, trackCopy)}
               />
             ) : null}
           </View>
@@ -1111,6 +1803,17 @@ function ProposalDetailView({
       </View>
 
       <View className="gap-2">
+        {previousWatch ? (
+          <Text className="text-xs leading-relaxed text-warning-foreground">
+            {trackCopy.replaceWatch}
+          </Text>
+        ) : null}
+        {isWatchProposal ? (
+          <Text className="text-xs leading-relaxed text-foreground-secondary">
+            {trackCopy.checkHint}
+          </Text>
+        ) : null}
+
         {evalResult.hasReminderRisk ? (
           <View className="flex-row items-start gap-2.5 rounded-2xl bg-warning px-3.5 py-3">
             <View className="pt-0.5">
@@ -1134,7 +1837,7 @@ function ProposalDetailView({
 
         {evalResult.showSharedScope ? (
           <Text className="text-xs leading-relaxed text-foreground-secondary">
-            {aCopy.sharedHint}
+            {isWatchProposal ? trackCopy.shareGoal : aCopy.sharedHint}
           </Text>
         ) : null}
       </View>

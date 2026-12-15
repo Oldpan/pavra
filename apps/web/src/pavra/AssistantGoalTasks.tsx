@@ -157,7 +157,7 @@ export function GoalLinkedTasks({
     });
   };
   return (
-    <div className={cn("min-w-0", showHeading ? "grid gap-1.5" : "mt-1.5")}>
+    <div className={cn("min-w-0", showHeading ? "grid grid-cols-1 gap-1.5" : "mt-1.5")}>
       {showHeading && (
         <div className="text-xs font-medium text-muted-foreground">{acopy.linked}</div>
       )}

@@ -1,5 +1,11 @@
 import * as Schema from "effect/Schema";
-import { IsoDateTime, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  IsoDateTime,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "./baseSchemas.ts";
 import { PAVRA_ASSISTANT_THREAD_PREFIX, PavraTaskId } from "./pavraAssistant.ts";
 
 // Personal side chats share the assistant's model. A prefix never grants access to its workspace.
@@ -26,11 +32,48 @@ const messageSource = Schema.Struct({
   threadId: ThreadId,
   messageId: TrimmedNonEmptyString.check(Schema.isMaxLength(300)),
 });
-export const PavraSource = Schema.Union([
-  messageSource,
-  Schema.Struct({ kind: Schema.Literal("task"), taskId: PavraTaskId }),
-]);
+const taskSource = Schema.Struct({ kind: Schema.Literal("task"), taskId: PavraTaskId });
+export const PavraSource = Schema.Union([messageSource, taskSource]);
 export type PavraSource = typeof PavraSource.Type;
+
+// Personal deliverables reference a source in their own conversation. They do
+// not share excerpts like workspace bookmarks or grant access to project paths.
+const resultSource = Schema.Union([
+  Schema.Struct({ ...messageSource.fields, itemId: TurnItemId }),
+  taskSource,
+]);
+export const PavraWorkResult = Schema.Struct({
+  id: PavraTaskId,
+  source: resultSource,
+  attachmentId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(300))),
+  kind: Schema.Literals(["report", "message", "image", "data", "document"]),
+  title,
+  preview: Schema.String.check(Schema.isMaxLength(280)),
+  goalId: Schema.NullOr(id),
+  updatedAt: IsoDateTime,
+});
+export type PavraWorkResult = typeof PavraWorkResult.Type;
+export const PAVRA_RESULT_LIMIT = 100;
+export const PavraWorkResults = Schema.Struct({
+  threadId: ThreadId,
+  items: Schema.Array(PavraWorkResult).check(Schema.isMaxLength(PAVRA_RESULT_LIMIT)),
+});
+export type PavraWorkResults = typeof PavraWorkResults.Type;
+export const PavraResultChange = Schema.Union([
+  Schema.Struct({
+    action: Schema.Literal("saveResult"),
+    source: resultSource,
+    attachmentId: PavraWorkResult.fields.attachmentId,
+    goalId: Schema.NullOr(id),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("linkResult"),
+    id: PavraTaskId,
+    goalId: Schema.NullOr(id),
+  }),
+  Schema.Struct({ action: Schema.Literal("removeResult"), id: PavraTaskId }),
+]);
+export type PavraResultChange = typeof PavraResultChange.Type;
 export const PavraReaction = Schema.Literals(["👍", "❤️", "😂", "😮", "😢", "🙏"]);
 export type PavraReaction = typeof PavraReaction.Type;
 const space = { id, title, projectId: Schema.NullOr(ProjectId) };
@@ -42,6 +85,33 @@ export const PavraGoalSchedule = Schema.Struct({
   repeat: Schema.Literals(["once", "daily", "weekly"]),
 });
 export type PavraGoalSchedule = typeof PavraGoalSchedule.Type;
+const staleDays = Schema.Literals([1, 3, 7]);
+export const PavraGoalWatch = Schema.Struct({
+  goalId: id,
+  schedule: PavraGoalSchedule,
+  nextAt: IsoDateTime,
+  paused: Schema.Boolean,
+  staleDays,
+  alertAt: Schema.optionalKey(IsoDateTime),
+});
+export type PavraGoalWatch = typeof PavraGoalWatch.Type;
+
+// A check records the evidence available at the time, never a fabricated report.
+export const PavraGoalCheck = Schema.Struct({
+  goalId: id,
+  at: IsoDateTime,
+  scheduledFor: Schema.NullOr(IsoDateTime),
+  progress: Schema.Literals(["onTrack", "atRisk", "behind"]),
+  waiting: revision,
+  failed: revision,
+  stalled: revision,
+  openChildren: revision,
+  totalChildren: revision,
+  reminderDue: Schema.Boolean,
+});
+export type PavraGoalCheck = typeof PavraGoalCheck.Type;
+
+export const PAVRA_TRACKING_LIMITS = { watches: 32, checks: 96 } as const;
 export const PavraPlanAction = Schema.Literals([
   "create",
   "update",
@@ -72,6 +142,26 @@ export const PavraPlanProposal = Schema.Struct({
   stale: Schema.optionalKey(Schema.Literal(true)),
 });
 export type PavraPlanProposal = typeof PavraPlanProposal.Type;
+// Tracking proposals have a separate wire slot. A client that only understands
+// reminders must never offer to approve a background check as a normal reminder.
+export const PavraWatchProposal = Schema.Struct({
+  ...PavraPlanProposal.fields,
+  action: Schema.Literals(["track", "createTracked"]),
+  schedule: PavraGoalSchedule,
+  staleDays,
+});
+export type PavraWatchProposal = typeof PavraWatchProposal.Type;
+export const PavraPlanReview = Schema.Union([PavraPlanProposal, PavraWatchProposal]);
+export type PavraPlanReview = typeof PavraPlanReview.Type;
+const watchSuggestions = Schema.Array(PavraWatchProposal).check(Schema.isMaxLength(8));
+export const PavraGoalTracking = Schema.Struct({
+  threadId: ThreadId,
+  suggestions: Schema.optionalKey(watchSuggestions),
+  watches: Schema.Array(PavraGoalWatch).check(Schema.isMaxLength(PAVRA_TRACKING_LIMITS.watches)),
+  checks: Schema.Array(PavraGoalCheck).check(Schema.isMaxLength(PAVRA_TRACKING_LIMITS.checks)),
+});
+export type PavraGoalTracking = typeof PavraGoalTracking.Type;
+
 export const PavraGoalEvent = Schema.Struct({
   revision,
   goalId: id,
@@ -121,6 +211,8 @@ export const PavraWorkspace = Schema.Struct({
   revision,
   mainThreadId: ThreadId,
   goalTracking: Schema.optionalKey(Schema.Literal(true)),
+  tracking: Schema.optionalKey(PavraGoalTracking),
+  results: Schema.optionalKey(PavraWorkResults),
   activity: Schema.optionalKey(PavraActivity),
   displayName: name,
   preferences,
@@ -142,6 +234,7 @@ export const PavraWorkspace = Schema.Struct({
     Schema.Struct({
       ...goal,
       updatedAt: IsoDateTime,
+      suggested: Schema.optionalKey(Schema.Literal(true)),
       parentId: Schema.optionalKey(id),
       followUp: Schema.optionalKey(followUp),
       // Projected in other conversations instead of the owner and reminder details.
@@ -163,6 +256,17 @@ export const PavraWorkspaceFrame = Schema.Union([
   Schema.Struct({
     baseRevision: revision,
     revision,
+    results: Schema.optionalKey(
+      Schema.Struct({ threadId: ThreadId, items: rangeEdit(PavraWorkResults.fields.items) }),
+    ),
+    tracking: Schema.optionalKey(
+      Schema.Struct({
+        threadId: ThreadId,
+        suggestions: rangeEdit(watchSuggestions),
+        watches: rangeEdit(PavraGoalTracking.fields.watches),
+        checks: rangeEdit(PavraGoalTracking.fields.checks),
+      }),
+    ),
     activity: Schema.optionalKey(
       Schema.Struct({
         threadId: ThreadId,
@@ -183,6 +287,7 @@ export const PavraWorkspaceFrame = Schema.Union([
 export type PavraWorkspaceFrame = typeof PavraWorkspaceFrame.Type;
 
 export const PavraWorkspaceChange = Schema.Union([
+  PavraResultChange,
   Schema.Struct({
     action: Schema.Literal("rename"),
     displayName: name,
@@ -205,6 +310,17 @@ export const PavraWorkspaceChange = Schema.Union([
     response: Schema.Literals(["acknowledge", "snooze", "pause", "resume", "cancel"]),
   }),
   Schema.Struct({ action: Schema.Literal("removeGoal"), id }),
+  Schema.Struct({
+    action: Schema.Literal("setGoalWatch"),
+    goalId: id,
+    schedule: PavraGoalSchedule,
+    staleDays,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("controlGoalWatch"),
+    goalId: id,
+    response: Schema.Literals(["pause", "resume", "stop", "check", "acknowledge"]),
+  }),
   Schema.Struct({
     action: Schema.Literal("decidePlan"),
     proposalId: PavraTaskId,

@@ -56,6 +56,8 @@ import {
   PavraTaskDetails,
   PavraTaskId,
   PavraTaskSummary,
+  PavraWorkOverview,
+  PavraWorkQuery,
 } from "./pavraAssistant.ts";
 import { PavraWorkspaceFrame, PavraWorkspaceUpdate } from "./pavraWorkspace.ts";
 import {
@@ -550,6 +552,7 @@ export const WS_METHODS = {
   pavraUpdateSpacePage: "pavra.updateSpacePage",
   pavraSubscribeTasks: "pavra.subscribeTasks",
   pavraTaskDetails: "pavra.taskDetails",
+  pavraWorkOverview: "pavra.workOverview",
   pavraCancelTask: "pavra.cancelTask",
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
@@ -1891,6 +1894,11 @@ const WsPavraTaskDetailsRpc = Rpc.make(WS_METHODS.pavraTaskDetails, {
   success: PavraTaskDetails,
   error: PavraError,
 });
+const WsPavraWorkOverviewRpc = Rpc.make(WS_METHODS.pavraWorkOverview, {
+  payload: PavraWorkQuery,
+  success: PavraWorkOverview,
+  error: PavraError,
+});
 const WsPavraCancelTaskRpc = Rpc.make(WS_METHODS.pavraCancelTask, {
   payload: PavraTaskTarget,
   success: Schema.Void,
@@ -2962,6 +2970,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraUpdateSpacePageRpc,
   WsPavraSubscribeTasksRpc,
   WsPavraTaskDetailsRpc,
+  WsPavraWorkOverviewRpc,
   WsPavraCancelTaskRpc,
   WsProjectsEnsureScratchRpc,
   WsProjectsCreateNewRpc,

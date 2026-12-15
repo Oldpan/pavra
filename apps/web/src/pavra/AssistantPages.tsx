@@ -11,8 +11,9 @@ import {
 } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraTaskSummary } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react";
 import {
   ChevronRightIcon,
@@ -36,31 +37,42 @@ import { useThreadVisibleTurnItems } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { AssistantGoals } from "./AssistantGoals";
 import { GoalTaskLinkMenu } from "./AssistantGoalTasks";
+import { AssistantLibraryResults } from "./AssistantLibraryResults";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { AssistantJournalFeedPage, AssistantJournalLibrarySections } from "./AssistantJournal";
+
+export interface AssistantPageFocus {
+  readonly target: "feed-prefs" | "library-memory";
+  readonly token: number;
+}
+
+type LibrarySection = "files" | "media" | "results";
 
 interface Props {
   readonly session: AssistantSession;
   readonly tab: Exclude<AssistantTab, "chat">;
   readonly timestampFormat: TimestampFormat;
+  readonly pageFocus?: AssistantPageFocus | null;
 }
 const noTasks: readonly PavraTaskSummary[] = [];
 export function AssistantPages({
   tasksSupported,
   ...props
 }: Props & { readonly tasksSupported: boolean }) {
+  const focusKey = props.pageFocus ? `${props.pageFocus.target}:${props.pageFocus.token}` : "none";
   return tasksSupported ? (
     <WithTasks {...props} />
   ) : (
-    <TabContent key={props.tab} {...props} tasks={noTasks} />
+    <TabContent key={`${props.tab}:${focusKey}`} {...props} tasks={noTasks} />
   );
 }
 
 function WithTasks(props: Props) {
   const progress = useAtomValue(projectEnvironment.pavraTasksAtom(props.session.threadRef));
+  const focusKey = props.pageFocus ? `${props.pageFocus.target}:${props.pageFocus.token}` : "none";
   return (
     <TabContent
-      key={props.tab}
+      key={`${props.tab}:${focusKey}`}
       {...props}
       tasks={progress._tag === "Success" ? progress.value : noTasks}
     />
@@ -69,12 +81,15 @@ function WithTasks(props: Props) {
 
 function TabContent(props: Props & { readonly tasks: readonly PavraTaskSummary[] }) {
   if (props.session.journalSupported === true && (props.tab === "feed" || props.tab === "ideas")) {
+    const openPrefs = props.tab === "feed" && props.pageFocus?.target === "feed-prefs";
     return (
       <AssistantJournalFeedPage
         session={props.session}
         tab={props.tab}
         timestampFormat={props.timestampFormat}
         tasks={props.tasks}
+        initialPrefsOpen={openPrefs}
+        {...(openPrefs && props.pageFocus ? { focusToken: props.pageFocus.token } : {})}
         renderSaved={(item) => (
           <Activity
             key={sourceKey(item.source)}
@@ -94,24 +109,38 @@ function Pages({
   session,
   tab,
   timestampFormat,
+  pageFocus,
   tasks,
 }: Props & { readonly tasks: readonly PavraTaskSummary[] }) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const taskCopy = pavraTaskCopy(m);
+  const tcopy = pavraTrackingCopy(m);
   const { workspace, edit, openSource } = session;
-  const [media, setMedia] = useState(false);
+  const [section, setSection] = useState<LibrarySection>("files");
   const [limit, setLimit] = useState(12);
   const [savedOnly, setSavedOnly] = useState(false);
   const rows = useThreadVisibleTurnItems(tab === "goals" ? null : session.threadRef);
   const messages = assistantMessages(rows);
   const content = workspaceContent(session.threadRef.threadId, workspace, messages, tasks);
+  const hasResults = workspace.results?.threadId === session.threadRef.threadId;
+  const activeSection: LibrarySection = section === "results" && !hasResults ? "files" : section;
+  const sections: readonly LibrarySection[] = hasResults
+    ? ["files", "media", "results"]
+    : ["files", "media"];
+  const sectionLabels = {
+    files: copy.files,
+    media: copy.media,
+    results: tcopy.results,
+  } as const;
+  const openMemory = tab === "library" && pageFocus?.target === "library-memory";
   const entries =
     tab === "ideas"
       ? content.ideas
       : savedOnly
         ? content.feed.filter((item) => item.saved)
         : content.feed;
+  const media = activeSection === "media";
   const files = content.files.filter((file) => file.media === media);
   return (
     <section
@@ -119,12 +148,17 @@ function Pages({
       className="min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-gutter-both"
     >
       <div className="mx-auto w-full max-w-2xl px-5 pt-6 pb-10 sm:px-8 sm:pt-10">
-        <div className="mb-5 flex items-center justify-between gap-4">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-2xl font-semibold tracking-tight">{copy[tab]}</h2>
           {tab === "goals" && (
-            <Button size="sm" variant="outline" onClick={() => edit({ type: "goal" })}>
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label={copy.newGoal}
+              onClick={() => edit({ type: "goal" })}
+            >
               <PlusIcon />
-              {copy.newGoal}
+              <span className="hidden sm:inline">{copy.newGoal}</span>
             </Button>
           )}
           {tab === "feed" && (
@@ -193,77 +227,89 @@ function Pages({
             timestampFormat={timestampFormat}
           >
             <div className="mb-4 flex rounded-full bg-muted p-1">
-              {[false, true].map((value) => (
+              {sections.map((value) => (
                 <button
                   type="button"
-                  key={String(value)}
-                  aria-pressed={media === value}
-                  onClick={() => setMedia(value)}
+                  key={value}
+                  aria-pressed={activeSection === value}
+                  onClick={() => setSection(value)}
                   className={cn(
-                    "min-h-10 flex-1 cursor-pointer rounded-full text-sm font-medium",
-                    media === value ? "bg-background shadow-xs" : "text-muted-foreground",
+                    "min-h-10 min-w-0 flex-auto cursor-pointer truncate rounded-full px-1 text-sm font-medium",
+                    activeSection === value ? "bg-background shadow-xs" : "text-muted-foreground",
                   )}
                 >
-                  {value ? copy.media : copy.files}
+                  {sectionLabels[value]}
                 </button>
               ))}
             </div>
-            {!media && session.journalSupported === true && (
-              <AssistantJournalLibrarySections
+            {activeSection === "results" ? (
+              <AssistantLibraryResults
                 session={session}
+                messages={messages}
                 timestampFormat={timestampFormat}
               />
-            )}
-            {!media &&
-              workspace.spaces.map((space) => (
-                <div key={space.id} className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="flex min-h-16 min-w-0 flex-1 cursor-pointer items-center gap-4 rounded-xl py-2 text-start hover:bg-accent"
-                    onClick={() => session.openSpace(space.id)}
-                  >
-                    <FolderIcon className="size-6 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium">{space.title}</span>
-                      <span className="block text-xs text-muted-foreground">{copy.spaces}</span>
-                    </span>
-                  </button>
-                  <Button
-                    size="icon"
-                    variant="ghost-muted"
-                    aria-label={copy.editSpace + " · " + space.title}
-                    onClick={() => edit({ type: "space", space })}
-                  >
-                    <EllipsisIcon />
-                  </Button>
-                </div>
-              ))}
-            {files.slice(0, limit).map(({ attachment, source }) => (
-              <button
-                key={attachment.id}
-                type="button"
-                className="flex min-h-16 w-full cursor-pointer items-center gap-4 rounded-xl py-2 text-start hover:bg-accent"
-                onClick={() => openSource(source, attachment.name)}
-              >
-                {media ? (
-                  <ImageIcon className="size-6 shrink-0" />
-                ) : (
-                  <FileTextIcon className="size-6 shrink-0" />
+            ) : (
+              <>
+                {activeSection === "files" && session.journalSupported === true && (
+                  <AssistantJournalLibrarySections
+                    session={session}
+                    timestampFormat={timestampFormat}
+                    initialNotesOpen={openMemory}
+                    {...(openMemory && pageFocus ? { focusToken: pageFocus.token } : {})}
+                  />
                 )}
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">{attachment.name}</span>
-                  <span className="block text-xs text-muted-foreground">{copy.attach}</span>
-                </span>
-                <ChevronRightIcon className="size-4 text-muted-foreground" />
-              </button>
-            ))}
-            {files.length > limit && (
-              <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
-                {copy.more}
-              </Button>
-            )}
-            {files.length === 0 && (
-              <p className="mt-6 text-sm text-muted-foreground">{copy.emptyFiles}</p>
+                {activeSection === "files" &&
+                  workspace.spaces.map((space) => (
+                    <div key={space.id} className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        className="flex min-h-16 min-w-0 flex-1 cursor-pointer items-center gap-4 rounded-xl py-2 text-start hover:bg-accent"
+                        onClick={() => session.openSpace(space.id)}
+                      >
+                        <FolderIcon className="size-6 shrink-0 text-muted-foreground" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-medium">{space.title}</span>
+                          <span className="block text-xs text-muted-foreground">{copy.spaces}</span>
+                        </span>
+                      </button>
+                      <Button
+                        size="icon"
+                        variant="ghost-muted"
+                        aria-label={copy.editSpace + " · " + space.title}
+                        onClick={() => edit({ type: "space", space })}
+                      >
+                        <EllipsisIcon />
+                      </Button>
+                    </div>
+                  ))}
+                {files.slice(0, limit).map(({ attachment, source }) => (
+                  <button
+                    key={attachment.id}
+                    type="button"
+                    className="flex min-h-16 w-full cursor-pointer items-center gap-4 rounded-xl py-2 text-start hover:bg-accent"
+                    onClick={() => openSource(source, attachment.name)}
+                  >
+                    {media ? (
+                      <ImageIcon className="size-6 shrink-0" />
+                    ) : (
+                      <FileTextIcon className="size-6 shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium">{attachment.name}</span>
+                      <span className="block text-xs text-muted-foreground">{copy.attach}</span>
+                    </span>
+                    <ChevronRightIcon className="size-4 text-muted-foreground" />
+                  </button>
+                ))}
+                {files.length > limit && (
+                  <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
+                    {copy.more}
+                  </Button>
+                )}
+                {files.length === 0 && (
+                  <p className="mt-6 text-sm text-muted-foreground">{copy.emptyFiles}</p>
+                )}
+              </>
             )}
           </AssistantLibrarySearch>
         ) : (

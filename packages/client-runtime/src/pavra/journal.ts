@@ -61,7 +61,7 @@ export function parseClockTime(input: string): number | null {
   return match ? Number(match[1]) * 60 + Number(match[2]) : null;
 }
 
-function isQuiet(journal: PavraJournal, localMinutes: number) {
+export function isQuiet(journal: PavraJournal, localMinutes: number) {
   const { quietFrom, quietUntil } = journal.preferences;
   return quietFrom < quietUntil
     ? localMinutes >= quietFrom && localMinutes < quietUntil

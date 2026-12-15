@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
+import { visibleWatchAlert } from "@t3tools/client-runtime/pavra/tracking";
 import {
   Dialog,
   DialogHeader,
@@ -33,7 +34,7 @@ import {
   NewspaperIcon,
   SquareCheckBigIcon,
 } from "lucide-react";
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { openThreadFindOnQuery } from "~/components/chat/threadFindStore";
 import { Button } from "~/components/ui/button";
@@ -45,8 +46,9 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { AssistantActionsContext, AssistantSessionContext } from "./AssistantActions";
 import { AssistantActivityDialog } from "./AssistantActivity";
 import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
+import { AssistantGoalDetailDialog, WatchNotice } from "./AssistantGoalDetail";
 import { GoalNotice } from "./AssistantGoals";
-import { AssistantPages } from "./AssistantPages";
+import { AssistantPages, type AssistantPageFocus } from "./AssistantPages";
 import { PavraTaskBody, PavraTaskDialog } from "./PavraTaskProgress";
 import "./assistant.css";
 
@@ -73,6 +75,7 @@ const WorkspaceContext = createContext<{
   readonly session: AssistantSession;
   readonly tab: AssistantTab;
   readonly show: (tab: AssistantTab) => void;
+  readonly pageFocus: AssistantPageFocus | null;
   readonly tasksSupported: boolean;
   readonly timestampFormat: TimestampFormat;
 } | null>(null);
@@ -110,9 +113,17 @@ function PersonalWorkspace({
   );
   const threadKey = scopedThreadKey(threadRef);
   const [tab, show] = useState<AssistantTab>("chat");
+  const [pageFocus, setPageFocus] = useState<
+    (AssistantPageFocus & { readonly threadKey: string }) | null
+  >(null);
+  const focusTokenRef = useRef(0);
   const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
-  const [editor, edit] = useState<WorkspaceEditor | null>(null);
+  const [editor, setEditor] = useState<WorkspaceEditor | null>(null);
   const [activityThread, setActivityThread] = useState<string | null>(null);
+  const [goalDetail, setGoalDetail] = useState<{
+    readonly goalId: string;
+    readonly threadKey: string;
+  } | null>(null);
   const [selected, select] = useState<{
     id: string;
     confirm: boolean;
@@ -124,10 +135,53 @@ function PersonalWorkspace({
       ? progress.value
       : null;
   const hasActivity = workspace !== null && workspace.activity?.threadId === threadRef.threadId;
+  const hasTracking = workspace !== null && workspace.tracking?.threadId === threadRef.threadId;
   const activityOpen = hasActivity && activityThread === threadKey;
+  const activeGoalId =
+    hasTracking && goalDetail && goalDetail.threadKey === threadKey ? goalDetail.goalId : null;
+  const activePageFocus = pageFocus && pageFocus.threadKey === threadKey ? pageFocus : null;
   const activeSelected = selected && selected.threadKey === threadKey ? selected : null;
-  const openActivity = () => setActivityThread(threadKey);
+  const edit = (next: WorkspaceEditor | null) => {
+    if (next !== null) {
+      setGoalDetail(null);
+      setActivityThread(null);
+    }
+    setEditor(next);
+  };
+  const showTab = (next: AssistantTab) => {
+    setPageFocus(null);
+    show(next);
+  };
+  const openActivity = () => {
+    setDrawer(null);
+    setGoalDetail(null);
+    setEditor(null);
+    setActivityThread(threadKey);
+  };
   const closeActivity = () => setActivityThread(null);
+  const openGoal = (goalId: string) => {
+    setDrawer(null);
+    setActivityThread(null);
+    setEditor(null);
+    select(null);
+    setGoalDetail({ goalId, threadKey });
+  };
+  const openFeedPreferences = () => {
+    focusTokenRef.current += 1;
+    setDrawer(null);
+    setActivityThread(null);
+    setGoalDetail(null);
+    setPageFocus({ target: "feed-prefs", token: focusTokenRef.current, threadKey });
+    show("feed");
+  };
+  const openLibraryMemory = () => {
+    focusTokenRef.current += 1;
+    setDrawer(null);
+    setActivityThread(null);
+    setGoalDetail(null);
+    setPageFocus({ target: "library-memory", token: focusTokenRef.current, threadKey });
+    show("library");
+  };
   const save = async (change: PavraWorkspaceChange) => {
     if (!workspace) return false;
     const ok = await saveWorkspaceChange(
@@ -153,6 +207,8 @@ function PersonalWorkspace({
   const openChat = (id: ThreadId) => {
     setDrawer(null);
     setActivityThread(null);
+    setGoalDetail(null);
+    setPageFocus(null);
     show("chat");
     if (threadRef.threadId !== id) onOpenThread(id);
   };
@@ -162,17 +218,24 @@ function PersonalWorkspace({
         workspace,
         journalSupported: journalSupported === true && canUseJournal,
         tasksSupported: tasksSupported && canReadTasks,
+        ...(hasTracking ? { openGoal } : {}),
         save,
         edit,
         openChat,
-        openSpace: (spaceId) => setDrawer({ spaceId }),
+        openSpace: (spaceId) => {
+          setActivityThread(null);
+          setGoalDetail(null);
+          setDrawer({ spaceId });
+        },
         draft(text) {
-          flushSync(() => show("chat"));
+          flushSync(() => showTab("chat"));
           if (!onDraft(text)) toastManager.add({ type: "info", title: copy.draftBusy });
         },
         openSource(source, text) {
           if (source.kind === "task") {
             if (tasksSupported && canReadTasks) {
+              setActivityThread(null);
+              setGoalDetail(null);
               select({ id: source.taskId, confirm: false, threadKey, title: text });
             } else toastManager.add({ type: "info", title: copy.unavailable });
             return;
@@ -197,7 +260,7 @@ function PersonalWorkspace({
             );
         },
         discuss(entry) {
-          flushSync(() => show("chat"));
+          flushSync(() => showTab("chat"));
           if (!onDraft(discussionPrompt(copy, entry, workspace))) {
             toastManager.add({ type: "info", title: copy.draftBusy });
           }
@@ -208,8 +271,12 @@ function PersonalWorkspace({
     ? workspaceActions(
         threadRef.threadId,
         workspace,
-        () => setDrawer({ spaceId: null }),
-        () => show("library"),
+        () => {
+          setActivityThread(null);
+          setGoalDetail(null);
+          setDrawer({ spaceId: null });
+        },
+        () => showTab("library"),
         save,
         edit,
       )
@@ -228,7 +295,8 @@ function PersonalWorkspace({
               ? {
                   session,
                   tab,
-                  show,
+                  show: showTab,
+                  pageFocus: activePageFocus,
                   tasksSupported: tasksSupported && canReadTasks,
                   timestampFormat,
                 }
@@ -266,7 +334,18 @@ function PersonalWorkspace({
             tasksSupported={tasksSupported && canReadTasks}
             timestampFormat={timestampFormat}
             editIdentity={actions.editIdentity}
+            onOpenPreferences={openFeedPreferences}
+            onOpenMemory={openLibraryMemory}
             onClose={closeActivity}
+          />
+        )}
+        {session && activeGoalId && (
+          <AssistantGoalDetailDialog
+            key={`${threadKey}:${activeGoalId}`}
+            session={session}
+            goalId={activeGoalId}
+            timestampFormat={timestampFormat}
+            onClose={() => setGoalDetail(null)}
           />
         )}
         {session && editor && (
@@ -410,6 +489,10 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
   const localMinutes = now.getHours() * 60 + now.getMinutes();
   const goal = journal && visibleGoalReminder(workspace, journal, localMinutes);
   const item = !goal && journal && visibleReminder(journal, localMinutes);
+  const watchGoal =
+    !goal && !item && journal && workspace.tracking?.threadId === threadRef.threadId
+      ? visibleWatchAlert(session, journal, localMinutes)
+      : null;
   const acknowledge = async () => {
     if (!journal || !item || pending) return;
     setPending(true);
@@ -425,7 +508,7 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
     if (result._tag !== "Success")
       toastManager.add({ type: "error", title: pavraWorkspaceCopy(m).saveError });
   };
-  if (!spaceId && !item && !goal) return null;
+  if (!spaceId && !item && !goal && !watchGoal) return null;
   return (
     <div className="mx-auto flex w-full max-w-2xl shrink-0 items-center justify-center gap-2 px-3 pb-1">
       {spaceId && (
@@ -460,6 +543,7 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
           </Button>
         </>
       )}
+      {watchGoal && <WatchNotice key={watchGoal.id} session={session} goal={watchGoal} />}
     </div>
   );
 }
@@ -485,6 +569,7 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
             <AssistantPages
               tab={model.tab}
               session={model.session}
+              pageFocus={model.pageFocus}
               tasksSupported={model.tasksSupported}
               timestampFormat={model.timestampFormat}
             />

@@ -5,10 +5,13 @@ import * as Schema from "effect/Schema";
 import { IsoDateTime, ThreadId } from "./baseSchemas.ts";
 import {
   PAVRA_TASK_HISTORY_MAX,
+  PAVRA_WORK_REPORTS_PAGE_SIZE,
   PavraTaskDetails,
   PavraTaskId,
   PavraTaskStatus,
   PavraTaskSummary,
+  PavraWorkOverview,
+  PavraWorkQuery,
   type PavraTaskHistoryEntry,
 } from "./pavraAssistant.ts";
 
@@ -16,6 +19,8 @@ const taskId = "a".repeat(64);
 const machineId = "b".repeat(64);
 const decodeSummary = Schema.decodeUnknownExit(PavraTaskSummary);
 const decodeDetails = Schema.decodeUnknownExit(PavraTaskDetails);
+const decodeWorkQuery = Schema.decodeUnknownExit(PavraWorkQuery);
+const decodeWorkOverview = Schema.decodeUnknownExit(PavraWorkOverview);
 
 const makeHistory = (count: number): readonly PavraTaskHistoryEntry[] =>
   Array.from({ length: count }, (_, index) => ({
@@ -171,6 +176,122 @@ describe("Pavra task contracts", () => {
           updatedAt: null,
           unreachable: false,
           history: [{ status: "unreachable", at: "2026-12-15T00:00:00.000Z" }],
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("validates PavraWorkQuery and PavraWorkOverview bounds, machine states, and cursors", () => {
+    const threadId = ThreadId.make("pavra-assistant-main");
+    const firstPage = decodeWorkQuery({ threadId });
+    expect(Exit.isSuccess(firstPage)).toBe(true);
+    if (Exit.isSuccess(firstPage)) {
+      expect(firstPage.value).toEqual({ threadId });
+      expect("beforeTaskId" in firstPage.value).toBe(false);
+    }
+
+    const paged = decodeWorkQuery({ threadId, beforeTaskId: taskId });
+    expect(Exit.isSuccess(paged)).toBe(true);
+    if (Exit.isSuccess(paged)) {
+      expect(paged.value).toEqual({ threadId, beforeTaskId: taskId });
+    }
+
+    for (const badCursor of ["", "not-hex", "a".repeat(63), "A".repeat(64)]) {
+      expect(Exit.isFailure(decodeWorkQuery({ threadId, beforeTaskId: badCursor }))).toBe(true);
+    }
+
+    const makeReport = (index: number) => ({
+      id: index.toString(16).padStart(64, "0"),
+      machineId,
+      machineName: "Mac",
+      title: `Task ${index}`,
+      reportPreview: `Summary ${index}`,
+      status: "completed" as const,
+      updatedAt: `2026-12-15T00:00:${String(index).padStart(2, "0")}.000Z`,
+      unreachable: false,
+    });
+
+    const validOverview = decodeWorkOverview({
+      threadId,
+      machines: [
+        { id: "1".repeat(64), name: "Spark", state: "local", lastContactAt: null },
+        { id: "2".repeat(64), name: "Studio", state: "unknown", lastContactAt: null },
+        {
+          id: "3".repeat(64),
+          name: "Mac",
+          state: "contacted",
+          lastContactAt: "2026-12-15T00:00:10.000Z",
+        },
+        {
+          id: "4".repeat(64),
+          name: "Mini",
+          state: "unreachable",
+          lastContactAt: "2026-12-15T00:00:05.000Z",
+        },
+      ],
+      reports: Array.from({ length: PAVRA_WORK_REPORTS_PAGE_SIZE }, (_, index) =>
+        makeReport(index),
+      ),
+      nextBeforeTaskId: taskId,
+    });
+    expect(Exit.isSuccess(validOverview)).toBe(true);
+    if (Exit.isSuccess(validOverview)) {
+      expect(validOverview.value.machines).toHaveLength(4);
+      expect(validOverview.value.reports).toHaveLength(PAVRA_WORK_REPORTS_PAGE_SIZE);
+      expect(validOverview.value.nextBeforeTaskId).toBe(taskId);
+    }
+
+    expect(
+      Exit.isSuccess(
+        decodeWorkOverview({
+          threadId,
+          machines: [],
+          reports: [],
+          nextBeforeTaskId: null,
+        }),
+      ),
+    ).toBe(true);
+
+    // Reject unsupported machine states, oversized report pages, and invalid cursors/ids.
+    expect(
+      Exit.isFailure(
+        decodeWorkOverview({
+          threadId,
+          machines: [{ id: machineId, name: "Mac", state: "online", lastContactAt: null }],
+          reports: [],
+          nextBeforeTaskId: null,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeWorkOverview({
+          threadId,
+          machines: [{ id: "short", name: "Mac", state: "unknown", lastContactAt: null }],
+          reports: [],
+          nextBeforeTaskId: null,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeWorkOverview({
+          threadId,
+          machines: [],
+          reports: Array.from({ length: PAVRA_WORK_REPORTS_PAGE_SIZE + 1 }, (_, index) =>
+            makeReport(index),
+          ),
+          nextBeforeTaskId: null,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeWorkOverview({
+          threadId,
+          machines: [],
+          reports: [],
+          nextBeforeTaskId: "not-a-task-id",
         }),
       ),
     ).toBe(true);

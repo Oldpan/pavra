@@ -1,6 +1,7 @@
 import type {
   PavraGoalSchedule,
-  PavraPlanProposal,
+  PavraGoalWatch,
+  PavraPlanReview,
   PavraWorkspace,
   ThreadId,
 } from "@t3tools/contracts";
@@ -11,6 +12,7 @@ type ProposalBlockReason = "stale" | "expired" | "archived" | null;
 type ProposalDetailChange = "unchanged" | "added" | "updated" | "cleared";
 
 interface PlanProposalEvaluation {
+  readonly currentWatch: PavraGoalWatch | null;
   readonly currentGoal: AssistantGoal | null;
   readonly parentGoal: AssistantGoal | null;
   readonly space: AssistantSpace | null;
@@ -25,7 +27,7 @@ interface PlanProposalEvaluation {
 }
 
 function isProposalDependencyStale(
-  proposal: PavraPlanProposal,
+  proposal: PavraPlanReview,
   workspace: PavraWorkspace,
   threadId: ThreadId,
   currentGoal: AssistantGoal | null,
@@ -34,7 +36,12 @@ function isProposalDependencyStale(
 ): boolean {
   if (proposal.stale || workspace.activity?.threadId !== threadId) return true;
   if (proposal.spaceId && !space) return true;
-  if (proposal.action === "create") {
+  if (proposal.action === "track" || proposal.action === "createTracked") {
+    if (workspace.tracking?.threadId !== threadId || proposal.schedule.repeat === "once")
+      return true;
+    if (proposal.action === "track") return !currentGoal || currentGoal.completed;
+  }
+  if (proposal.action === "create" || proposal.action === "createTracked") {
     if (currentGoal !== null) return true;
     if (proposal.parentId !== undefined) {
       if (
@@ -106,7 +113,7 @@ function isProposalDependencyStale(
 }
 
 export function evaluatePlanProposal(
-  proposal: PavraPlanProposal,
+  proposal: PavraPlanReview,
   workspace: PavraWorkspace,
   threadId: ThreadId,
   archived: boolean,
@@ -128,7 +135,10 @@ export function evaluatePlanProposal(
     else if (proposal.detail === "") detailChange = "cleared";
     else if (currentGoal.detail === "") detailChange = "added";
     else detailChange = "updated";
-  } else if (proposal.action === "create" && proposal.detail) {
+  } else if (
+    (proposal.action === "create" || proposal.action === "createTracked") &&
+    proposal.detail
+  ) {
     detailChange = "added";
   }
 
@@ -145,6 +155,10 @@ export function evaluatePlanProposal(
   }
 
   return {
+    currentWatch:
+      proposal.action === "track" && workspace.tracking?.threadId === threadId
+        ? (workspace.tracking.watches.find((row) => row.goalId === proposal.goalId) ?? null)
+        : null,
     currentGoal,
     parentGoal,
     space,
@@ -158,7 +172,10 @@ export function evaluatePlanProposal(
       proposal.action === "linkTask" ||
       proposal.action === "unlinkTask" ||
       proposal.taskId !== undefined,
-    showSharedScope: proposal.action !== "linkTask" && proposal.action !== "unlinkTask",
+    showSharedScope:
+      proposal.action !== "track" &&
+      proposal.action !== "linkTask" &&
+      proposal.action !== "unlinkTask",
   };
 }
 

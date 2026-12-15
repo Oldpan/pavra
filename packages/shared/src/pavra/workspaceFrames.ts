@@ -1,6 +1,11 @@
 import {
   PAVRA_WORKSPACE_LIMITS,
   PAVRA_ACTIVITY_LIMITS,
+  PAVRA_TRACKING_LIMITS,
+  PAVRA_RESULT_LIMIT,
+  PavraGoalTracking,
+  PavraWatchProposal,
+  PavraWorkResults,
   PavraActivity,
   PavraWorkspace,
   type PavraWorkspaceFrame,
@@ -44,6 +49,27 @@ const diffProposals = difference(Schema.toEquivalence(PavraActivity.fields.propo
 const diffEvents = difference(Schema.toEquivalence(PavraActivity.fields.events.value));
 const diffLinks = difference(Schema.toEquivalence(PavraActivity.fields.links.value));
 
+const diffWatches = difference(Schema.toEquivalence(PavraGoalTracking.fields.watches.value));
+const diffChecks = difference(Schema.toEquivalence(PavraGoalTracking.fields.checks.value));
+const diffSuggestions = difference(Schema.toEquivalence(PavraWatchProposal));
+const diffResults = difference(Schema.toEquivalence(PavraWorkResults.fields.items.value));
+
+function trackingFrame(before: PavraGoalTracking, after: PavraGoalTracking) {
+  const watches = diffWatches(before.watches, after.watches);
+  const checks = diffChecks(before.checks, after.checks);
+  const suggestions = diffSuggestions(before.suggestions ?? [], after.suggestions ?? []);
+  return {
+    threadId: after.threadId,
+    ...(watches && { watches }),
+    ...(checks && { checks }),
+    ...(suggestions && { suggestions }),
+  };
+}
+function resultsFrame(before: PavraWorkResults, after: PavraWorkResults) {
+  const items = diffResults(before.items, after.items);
+  return { threadId: after.threadId, ...(items && { items }) };
+}
+
 function activityFrame(before: PavraActivity, after: PavraActivity) {
   const proposals = diffProposals(before.proposals, after.proposals);
   const events = diffEvents(before.events, after.events);
@@ -65,6 +91,9 @@ export function workspaceFrame(
     previous.mainThreadId !== next.mainThreadId ||
     previous.goalTracking !== next.goalTracking ||
     previous.activity?.threadId !== next.activity?.threadId ||
+    previous.tracking?.threadId !== next.tracking?.threadId ||
+    !!previous.tracking?.suggestions !== !!next.tracking?.suggestions ||
+    previous.results?.threadId !== next.results?.threadId ||
     next.revision <= previous.revision
   )
     return next;
@@ -78,6 +107,12 @@ export function workspaceFrame(
     revision: next.revision,
     ...(previous.displayName === next.displayName ? {} : { displayName: next.displayName }),
     ...(previous.preferences === next.preferences ? {} : { preferences: next.preferences }),
+    ...(next.tracking && previous.tracking
+      ? { tracking: trackingFrame(previous.tracking, next.tracking) }
+      : {}),
+    ...(next.results && previous.results
+      ? { results: resultsFrame(previous.results, next.results) }
+      : {}),
     ...(next.activity && previous.activity
       ? { activity: activityFrame(previous.activity, next.activity) }
       : {}),
@@ -103,10 +138,53 @@ export function applyWorkspaceFrame(
   previous: PavraWorkspace | null,
   frame: PavraWorkspaceFrame,
 ): PavraWorkspace | null {
-  if ("version" in frame) return frame;
+  if ("version" in frame) {
+    const owner = frame.activity?.threadId ?? frame.tracking?.threadId ?? frame.results?.threadId;
+    return [frame.activity, frame.tracking, frame.results].every(
+      (part) => !part || part.threadId === owner,
+    )
+      ? frame
+      : null;
+  }
   if (!previous || previous.revision !== frame.baseRevision || frame.revision <= frame.baseRevision)
     return null;
   if (frame.activity?.threadId !== previous.activity?.threadId) return null;
+  if (
+    frame.tracking?.threadId !== previous.tracking?.threadId ||
+    frame.results?.threadId !== previous.results?.threadId
+  )
+    return null;
+  let tracking = previous.tracking;
+  if (tracking && frame.tracking) {
+    const watches = applyRange(
+      tracking.watches,
+      frame.tracking.watches,
+      PAVRA_TRACKING_LIMITS.watches,
+    );
+    const checks = applyRange(tracking.checks, frame.tracking.checks, PAVRA_TRACKING_LIMITS.checks);
+    if (frame.tracking.suggestions && !tracking.suggestions) return null;
+    const suggestions =
+      tracking.suggestions &&
+      applyRange(tracking.suggestions, frame.tracking.suggestions, PAVRA_ACTIVITY_LIMITS.proposals);
+    if (!watches || !checks || suggestions === null) return null;
+    if (
+      watches !== tracking.watches ||
+      checks !== tracking.checks ||
+      suggestions !== tracking.suggestions
+    )
+      tracking = {
+        threadId: tracking.threadId,
+        watches,
+        checks,
+        ...(suggestions && { suggestions }),
+      };
+  }
+  let results = previous.results;
+  if (results && frame.results) {
+    const items = applyRange(results.items, frame.results.items, PAVRA_RESULT_LIMIT);
+    if (!items) return null;
+    if (items !== results.items) results = { threadId: results.threadId, items };
+  }
   let activity = previous.activity;
   if (activity && frame.activity) {
     const proposals = applyRange(
@@ -134,6 +212,8 @@ export function applyWorkspaceFrame(
     ...previous,
     revision: frame.revision,
     ...(activity && { activity }),
+    ...(tracking && { tracking }),
+    ...(results && { results }),
     displayName: frame.displayName ?? previous.displayName,
     preferences: frame.preferences ?? previous.preferences,
     reactions,

@@ -25,6 +25,8 @@ const PavraTaskAction = Schema.Literals([
 const PavraGoalAction = Schema.Literals([
   "list",
   "create",
+  "createTracked",
+  "track",
   "update",
   "complete",
   "reopen",
@@ -100,7 +102,7 @@ const planFields = {
   ),
   goalId: Schema.optional(
     PavraTaskIdField.annotate({
-      description: "Existing goal from list. Omit for list and create.",
+      description: "Existing goal from list. Omit for list, create and createTracked.",
     }),
   ),
   startAt: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
@@ -132,13 +134,16 @@ const PavraGoalTool = Tool.make(PAVRA_GOAL_TOOL_NAME, {
     "Goals are shared by all personal chats. Keep private text out of titles and details. " +
     "Use list (query, offset, 20 per page), create (title, optional detail, parentId or spaceId, taskId and schedule), " +
     "update (title or detail), complete, reopen, linkTask or unlinkTask. " +
+    "For progress checks use track (existing goalId) or createTracked (new title). Both require a daily or weekly schedule. Optional staleDays is 1, 3 (default) or 7. Only new issues are flagged here. " +
     reviewGuidance,
   parameters: Schema.Struct({
     action: PavraGoalAction,
+    staleDays: Schema.optional(Schema.Literals([1, 3, 7])),
     ...planFields,
     title: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(120)).annotate({
-        description: "Shared goal title (required for `create`, optional for `update`).",
+        description:
+          "Shared goal title (required for `create` or `createTracked`, optional for `update`).",
       }),
     ),
     detail: Schema.optional(
@@ -159,7 +164,7 @@ const PavraGoalTool = Tool.make(PAVRA_GOAL_TOOL_NAME, {
     taskId: Schema.optional(
       PavraTaskIdField.annotate({
         description:
-          "Task from this chat. Required for `linkTask` and `unlinkTask`, optional for `create`.",
+          "Task from this chat. Required for `linkTask` and `unlinkTask`, optional for `create` or `createTracked`.",
       }),
     ),
   }),

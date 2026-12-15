@@ -73,20 +73,25 @@ interface FeedProps {
   readonly tab: "feed" | "ideas";
   readonly timestampFormat: TimestampFormat;
   readonly tasks: readonly PavraTaskSummary[];
+  readonly initialPrefsOpen?: boolean;
+  readonly focusToken?: number;
   readonly renderSaved: (item: AssistantActivity) => ReactNode;
 }
 export function AssistantJournalFeedPage(props: FeedProps) {
-  const { session, tab } = props;
+  const { session, tab, focusToken } = props;
   const allowed = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
   );
-  return allowed ? <AuthorizedJournalFeedPage key={tab} {...props} /> : null;
+  return allowed ? (
+    <AuthorizedJournalFeedPage key={`${tab}:${focusToken ?? 0}`} {...props} />
+  ) : null;
 }
 function AuthorizedJournalFeedPage({
   session,
   tab,
   timestampFormat,
   tasks,
+  initialPrefsOpen = false,
   renderSaved,
 }: FeedProps) {
   const m = useMessages();
@@ -102,7 +107,7 @@ function AuthorizedJournalFeedPage({
   });
 
   const [savedOnly, setSavedOnly] = useState(false);
-  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(initialPrefsOpen);
   const [limit, setLimit] = useState(12);
   const [busy, setBusy] = useState(false);
   const inFlightRef = useRef(false);
@@ -433,9 +438,13 @@ export function JournalItemCard({
 export function AssistantJournalLibrarySections({
   session,
   timestampFormat,
+  initialNotesOpen = false,
+  focusToken,
 }: {
   readonly session: AssistantSession;
   readonly timestampFormat: TimestampFormat;
+  readonly initialNotesOpen?: boolean;
+  readonly focusToken?: number;
 }) {
   const allowed = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
@@ -443,9 +452,10 @@ export function AssistantJournalLibrarySections({
   if (!allowed) return null;
   return (
     <AuthorizedJournalLibrarySections
-      key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
+      key={`${session.threadRef.environmentId}:${session.threadRef.threadId}:${focusToken ?? 0}`}
       session={session}
       timestampFormat={timestampFormat}
+      initialNotesOpen={initialNotesOpen}
     />
   );
 }
@@ -453,9 +463,11 @@ export function AssistantJournalLibrarySections({
 function AuthorizedJournalLibrarySections({
   session,
   timestampFormat,
+  initialNotesOpen,
 }: {
   readonly session: AssistantSession;
   readonly timestampFormat: TimestampFormat;
+  readonly initialNotesOpen: boolean;
 }) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
@@ -508,6 +520,7 @@ function AuthorizedJournalLibrarySections({
       journal={journal}
       busy={busy}
       timestampFormat={timestampFormat}
+      initialNotesOpen={initialNotesOpen}
       onUpdate={submitUpdate}
     />
   );

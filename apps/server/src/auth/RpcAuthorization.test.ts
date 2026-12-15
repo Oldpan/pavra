@@ -149,6 +149,7 @@ it.effect(
         WS_METHODS.pavraUpdateSpacePage,
         WS_METHODS.pavraSubscribeTasks,
         WS_METHODS.pavraTaskDetails,
+        WS_METHODS.pavraWorkOverview,
         WS_METHODS.pavraCancelTask,
       ] as const;
       const group = WsRpcGroup.omit(
@@ -174,6 +175,7 @@ it.effect(
         [WS_METHODS.pavraUpdateSpacePage]: () => Effect.die("Unexpected page change"),
         [WS_METHODS.pavraSubscribeTasks]: () => Stream.die("Unexpected subscription"),
         [WS_METHODS.pavraTaskDetails]: () => Effect.die("Unexpected details read"),
+        [WS_METHODS.pavraWorkOverview]: () => Effect.die("Unexpected machine overview read"),
         [WS_METHODS.pavraCancelTask]: () => Effect.die("Unexpected cancellation"),
       });
       for (const missing of scopes) {
@@ -236,6 +238,11 @@ it.effect(
         expect(yield* client[WS_METHODS.pavraTaskDetails](target).pipe(Effect.flip)).toMatchObject(
           denied,
         );
+        expect(
+          yield* client[WS_METHODS.pavraWorkOverview]({ threadId: target.threadId }).pipe(
+            Effect.flip,
+          ),
+        ).toMatchObject(denied);
         expect(yield* client[WS_METHODS.pavraCancelTask](target).pipe(Effect.flip)).toMatchObject(
           denied,
         );

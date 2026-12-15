@@ -10,19 +10,29 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraGoalSchedule } from "@t3tools/contracts";
+import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
+import {
+  goalTrackingFor,
+  watchTimeFields,
+  watchTimeInstant,
+} from "@t3tools/client-runtime/pavra/tracking";
+import type { PavraGoalCheck, PavraGoalSchedule } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react";
 import {
+  ActivityIcon,
   BellIcon,
+  BotIcon,
   CheckSquare2Icon,
   ClockPlusIcon,
   EllipsisIcon,
   FolderIcon,
   SquareIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
@@ -30,6 +40,21 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
 import { GoalLinkedTasks } from "./AssistantGoalTasks";
+
+const PROGRESS_BADGE_VARIANT = {
+  onTrack: "success",
+  atRisk: "warning",
+  behind: "error",
+} as const satisfies Record<PavraGoalCheck["progress"], "success" | "warning" | "error">;
+
+export function GoalProgressBadge({ progress }: { readonly progress: PavraGoalCheck["progress"] }) {
+  const tcopy = pavraTrackingCopy(useMessages());
+  return (
+    <Badge size="sm" variant={PROGRESS_BADGE_VARIANT[progress]}>
+      {tcopy[progress]}
+    </Badge>
+  );
+}
 
 export function AssistantGoals({ session }: { readonly session: AssistantSession }) {
   const copy = pavraWorkspaceCopy(useMessages());
@@ -93,22 +118,44 @@ function GoalRow({
   readonly locked: boolean;
   readonly progress: string | null;
 }) {
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const tcopy = pavraTrackingCopy(m);
   const locale = useFormattingLocale();
   const [pending, setPending] = useState(false);
+  const inFlightRef = useRef(false);
   const actions = goalActions(session, goal);
+  const hasTracking = session.workspace.tracking?.threadId === session.threadRef.threadId;
+  const tracking = hasTracking ? goalTrackingFor(session, goal.id) : null;
+  const watch = tracking?.watch ?? null;
+  const latestCheck = goal.completed ? null : (tracking?.latest ?? null);
+  const nextWatchLabel =
+    watch && !watch.paused
+      ? formatProposalSchedule(
+          { ...watch.schedule, startAt: watch.nextAt },
+          copy[watch.schedule.repeat],
+          locale,
+        )
+      : null;
   const space = !goal.parentId && session.workspace.spaces.find((s) => s.id === goal.spaceId);
   const reminder = reminderLabel(goal, copy, locale);
   const reason = locked ? (goal.parentId ? copy.reopenParent : copy.finishChildren) : null;
   const source = goal.source;
+  const openGoal = () => {
+    if (session.openGoal) session.openGoal(goal.id);
+    else session.edit({ type: "goal", goal });
+  };
   const submit = async (action: (typeof actions)[number] | "toggle") => {
-    if (pending) return;
+    if (inFlightRef.current || pending) return;
+    inFlightRef.current = true;
     setPending(true);
     await Promise.resolve(
       action === "toggle"
         ? session.save(toggleGoal(goal))
         : applyGoalAction(session, goal, action, copy),
-    ).finally(() => setPending(false));
+    );
+    inFlightRef.current = false;
+    setPending(false);
   };
   return (
     <div className="flex items-start gap-2 py-2">
@@ -125,9 +172,10 @@ function GoalRow({
         <button
           type="button"
           className="block w-full cursor-pointer text-start wrap-anywhere"
-          onClick={() => session.edit({ type: "goal", goal })}
+          onClick={openGoal}
         >
           <span
+            dir="auto"
             className={cn(
               goal.parentId ? "text-sm" : "font-medium",
               goal.completed && "text-muted-foreground line-through",
@@ -136,15 +184,40 @@ function GoalRow({
             {goal.title}
           </span>
           {goal.detail && (
-            <span className="mt-1 line-clamp-3 text-sm/5 text-muted-foreground">{goal.detail}</span>
+            <span dir="auto" className="mt-1 line-clamp-3 text-sm/5 text-muted-foreground">
+              {goal.detail}
+            </span>
           )}
-          {(space || progress) && (
-            <span className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {(space || progress || goal.suggested) && (
+            <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
               {progress && <span className="tabular-nums">{progress}</span>}
               {space && (
                 <span className="inline-flex min-w-0 items-center gap-1">
-                  <FolderIcon className="size-3 shrink-0" />
+                  <FolderIcon aria-hidden className="size-3 shrink-0" />
                   <span className="truncate">{space.title}</span>
+                </span>
+              )}
+              {goal.suggested && (
+                <span className="inline-flex min-w-0 items-center gap-1 text-info-foreground">
+                  <BotIcon className="size-3.5 shrink-0" aria-hidden />
+                  <span className="wrap-anywhere">{tcopy.suggested}</span>
+                </span>
+              )}
+            </span>
+          )}
+          {(latestCheck || watch) && (
+            <span className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              {latestCheck && <GoalProgressBadge progress={latestCheck.progress} />}
+              {watch?.alertAt && !watch.paused && (
+                <span className="inline-flex items-center gap-1 font-medium text-warning-foreground">
+                  <ActivityIcon aria-hidden className="size-3 shrink-0" />
+                  {tcopy.alerts}
+                </span>
+              )}
+              {watch?.paused && <span className="text-muted-foreground">{tcopy.inactive}</span>}
+              {!latestCheck && !watch?.alertAt && nextWatchLabel && (
+                <span className="text-muted-foreground">
+                  {tcopy.next} · {nextWatchLabel.repeatLabel} · {nextWatchLabel.formattedTime}
                 </span>
               )}
             </span>
@@ -158,7 +231,7 @@ function GoalRow({
                   : "text-muted-foreground",
               )}
             >
-              <BellIcon className="size-3 shrink-0" />
+              <BellIcon aria-hidden className="size-3 shrink-0" />
               {reminder}
             </span>
           )}
@@ -188,6 +261,7 @@ function GoalRow({
           <EllipsisIcon />
         </MenuTrigger>
         <MenuPopup align="end">
+          {session.openGoal && <MenuItem onClick={openGoal}>{tcopy.detail}</MenuItem>}
           {actions.map((action) => (
             <MenuItem key={action} onClick={() => void submit(action)}>
               {copy[action]}
@@ -199,29 +273,85 @@ function GoalRow({
   );
 }
 
+const DEFAULT_REPEATS = ["once", "daily", "weekly"] as const;
+
+function WatchTimeFields({
+  schedule,
+  label,
+  invalid,
+  onChange,
+}: {
+  readonly schedule: PavraGoalSchedule;
+  readonly label: string;
+  readonly invalid: boolean;
+  readonly onChange: (value: PavraGoalSchedule) => void;
+}) {
+  const copy = pavraWorkspaceCopy(useMessages());
+  // A cleared field or a daylight saving gap must not erase the other half.
+  const [partial, setPartial] = useState<{ date: string; time: string } | null>(null);
+  const local = watchTimeFields(schedule);
+  const date = local ? local.slice(0, 10) : (partial?.date ?? "");
+  const time = local ? local.slice(11) : (partial?.time ?? "");
+  const change = (date: string, time: string) => {
+    const startAt = watchTimeInstant(date + "T" + time, schedule.timeZone);
+    setPartial(startAt ? null : { date, time });
+    onChange({ ...schedule, startAt });
+  };
+  return (
+    <div role="group" aria-label={label} className="@container grid min-w-0 grid-cols-1 gap-2">
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      <div className="grid min-w-0 grid-cols-1 gap-2 @min-[23rem]:grid-cols-2">
+        <Input
+          type="date"
+          aria-label={copy.date}
+          aria-invalid={invalid}
+          value={date}
+          onChange={(event) => change(event.currentTarget.value, time)}
+        />
+        <Input
+          type="time"
+          aria-label={copy.time}
+          aria-invalid={invalid}
+          value={time}
+          onChange={(event) => change(date, event.currentTarget.value)}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function GoalScheduleEditor({
   goal,
   schedule,
   onChange,
   invalid,
+  repeats = DEFAULT_REPEATS,
+  embedded = false,
+  timeLabel,
 }: {
   readonly goal: AssistantGoal | null;
   readonly schedule: PavraGoalSchedule | null;
   readonly onChange: (value: PavraGoalSchedule | null) => void;
   readonly invalid: boolean;
+  readonly repeats?: readonly PavraGoalSchedule["repeat"][];
+  readonly embedded?: boolean;
+  readonly timeLabel?: string;
 }) {
   const copy = pavraWorkspaceCopy(useMessages());
   const locale = useFormattingLocale();
   if (goal?.completed) return null;
-  const label = goal && reminderLabel(goal, copy, locale);
+  const label = !embedded && goal ? reminderLabel(goal, copy, locale) : null;
+  const fieldLabel = timeLabel ?? copy.startAt;
   return (
-    <div className="grid min-w-0 gap-2">
-      {!schedule && label && <p className="text-sm text-muted-foreground wrap-anywhere">{label}</p>}
-      {!goal?.followUpElsewhere && (
+    <div className="grid min-w-0 grid-cols-1 gap-2">
+      {!embedded && !schedule && label && (
+        <p className="text-sm text-muted-foreground wrap-anywhere">{label}</p>
+      )}
+      {!embedded && !goal?.followUpElsewhere && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           {schedule ? (
             <>
-              <span className="text-sm font-medium">{copy.startAt}</span>
+              <span className="text-sm font-medium">{fieldLabel}</span>
               <Button size="sm" variant="ghost-muted" onClick={() => onChange(null)}>
                 {copy.undoSchedule}
               </Button>
@@ -240,17 +370,26 @@ export function GoalScheduleEditor({
       )}
       {schedule && (
         <>
-          <Input
-            type="datetime-local"
-            aria-label={copy.startAt}
-            aria-invalid={invalid}
-            value={localGoalTime(schedule.startAt)}
-            onChange={(e) =>
-              onChange({ ...schedule, startAt: parseLocalGoalTime(e.currentTarget.value) })
-            }
-          />
+          {embedded ? (
+            <WatchTimeFields
+              label={fieldLabel}
+              schedule={schedule}
+              invalid={invalid}
+              onChange={onChange}
+            />
+          ) : (
+            <Input
+              type="datetime-local"
+              aria-label={fieldLabel}
+              aria-invalid={invalid}
+              value={localGoalTime(schedule.startAt)}
+              onChange={(e) =>
+                onChange({ ...schedule, startAt: parseLocalGoalTime(e.currentTarget.value) })
+              }
+            />
+          )}
           <div className="flex flex-wrap gap-1">
-            {(["once", "daily", "weekly"] as const).map((repeat) => (
+            {repeats.map((repeat) => (
               <Button
                 key={repeat}
                 variant={schedule.repeat === repeat ? "outline" : "ghost-muted"}
@@ -268,7 +407,8 @@ export function GoalScheduleEditor({
             </p>
           )}
           <p className="text-xs leading-relaxed text-muted-foreground">
-            {schedule.timeZone} · {copy.reminderHint}
+            {schedule.timeZone}
+            {!embedded && ` · ${copy.reminderHint}`}
           </p>
         </>
       )}
@@ -286,12 +426,14 @@ export function GoalNotice({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const [pending, setPending] = useState(false);
+  const inFlightRef = useRef(false);
   const respond = async (action: "snooze" | "acknowledge") => {
-    if (pending) return;
+    if (inFlightRef.current || pending) return;
+    inFlightRef.current = true;
     setPending(true);
-    await Promise.resolve(applyGoalAction(session, goal, action, copy)).finally(() =>
-      setPending(false),
-    );
+    await Promise.resolve(applyGoalAction(session, goal, action, copy));
+    inFlightRef.current = false;
+    setPending(false);
   };
   return (
     <div className="@container flex min-w-0 flex-1 items-center gap-1">
@@ -299,7 +441,10 @@ export function GoalNotice({
         type="button"
         className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2 text-start text-sm"
         aria-live="polite"
-        onClick={() => session.edit({ type: "goal", goal })}
+        onClick={() => {
+          if (session.openGoal) session.openGoal(goal.id);
+          else session.edit({ type: "goal", goal });
+        }}
       >
         <BellIcon className="size-4 shrink-0 text-warning-foreground" />
         <span className="truncate">

@@ -15,6 +15,7 @@ import {
 import type { PavraTaskSummary } from "@t3tools/contracts";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -36,12 +37,15 @@ import {
 import { AssistantAvatar } from "./AssistantAvatar";
 import { AssistantGoals } from "./AssistantGoals";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
+import { AssistantResults } from "./AssistantResults";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 interface Props {
   readonly session: AssistantSession;
   readonly tab: Exclude<AssistantTab, "chat">;
   readonly tasksSupported: boolean;
+  readonly openPreferencesNonce?: number;
+  readonly openMemoryNonce?: number;
 }
 const noTasks: readonly PavraTaskSummary[] = [];
 export function AssistantPages(props: Props) {
@@ -60,12 +64,28 @@ interface PageProps {
   readonly session: AssistantSession;
   readonly tasks: readonly PavraTaskSummary[];
   readonly tasksSupported: boolean;
+  readonly openPreferencesNonce?: number;
+  readonly openMemoryNonce?: number;
 }
-function Pages({ tab, session, tasks, tasksSupported }: PageProps & Pick<Props, "tab">) {
+function Pages({
+  tab,
+  session,
+  tasks,
+  tasksSupported,
+  openPreferencesNonce = 0,
+  openMemoryNonce = 0,
+}: PageProps & Pick<Props, "tab">) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [saved, setSaved] = useState(false);
   const format = useMessageTimeFormatter();
-  const [showPreferences, setShowPreferences] = useState(false);
+  const [showPreferences, setShowPreferences] = useState(
+    () => tab === "feed" && openPreferencesNonce > 0,
+  );
+  const [prevPreferencesNonce, setPrevPreferencesNonce] = useState(openPreferencesNonce);
+  if (prevPreferencesNonce !== openPreferencesNonce) {
+    setPrevPreferencesNonce(openPreferencesNonce);
+    if (tab === "feed" && openPreferencesNonce > 0) setShowPreferences(true);
+  }
   const foreground = usePersonalChatTheme().foreground;
   return (
     <ScrollView
@@ -134,6 +154,7 @@ function Pages({ tab, session, tasks, tasksSupported }: PageProps & Pick<Props, 
             tasks={tasks}
             tasksSupported={tasksSupported}
             saved={saved}
+            openMemoryNonce={openMemoryNonce}
           />
         )}
       </View>
@@ -316,8 +337,10 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
 function Content({
   session,
   tasks,
+  tasksSupported,
   tab,
   saved,
+  openMemoryNonce = 0,
 }: PageProps & {
   readonly tab: "feed" | "ideas" | "library";
   readonly saved: boolean;
@@ -336,7 +359,14 @@ function Content({
   if (tab === "library")
     return (
       <AssistantLibrarySearch session={session} messages={messages} tasks={tasks}>
-        <Library files={files} session={session} tasks={tasks} />
+        <Library
+          files={files}
+          messages={messages}
+          session={session}
+          tasks={tasks}
+          tasksSupported={tasksSupported}
+          openMemoryNonce={openMemoryNonce}
+        />
       </AssistantLibrarySearch>
     );
   const entries = tab === "ideas" ? ideas : saved ? feed.filter((item) => item.saved) : feed;
@@ -361,102 +391,147 @@ function Content({
   );
 }
 
+type LibrarySegment = "files" | "media" | "results";
+
 function Library({
   files,
+  messages,
   session,
   tasks,
+  tasksSupported,
+  openMemoryNonce,
 }: {
   readonly files: readonly AssistantFile[];
+  readonly messages: ReturnType<typeof assistantMessages>;
   readonly session: AssistantSession;
   readonly tasks: readonly PavraTaskSummary[];
+  readonly tasksSupported: boolean;
+  readonly openMemoryNonce: number;
 }) {
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const tCopy = pavraTrackingCopy(m);
   const theme = usePersonalChatTheme();
-  const [media, setMedia] = useState(false);
+  const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
+  const [segment, setSegment] = useState<LibrarySegment>("files");
+  const [prevMemoryNonce, setPrevMemoryNonce] = useState(openMemoryNonce);
   const [limit, setLimit] = useState(24);
-  const visible = files.filter((file) => file.media === media);
+  if (prevMemoryNonce !== openMemoryNonce) {
+    setPrevMemoryNonce(openMemoryNonce);
+    if (openMemoryNonce > 0) setSegment("files");
+  }
+  const activeSegment: LibrarySegment = segment === "results" && !hasResults ? "files" : segment;
+  const segments: readonly LibrarySegment[] = hasResults
+    ? ["files", "media", "results"]
+    : ["files", "media"];
+  const segmentLabels: Record<LibrarySegment, string> = {
+    files: copy.files,
+    media: copy.media,
+    results: tCopy.results,
+  };
+  const isMedia = activeSegment === "media";
+  const visible = files.filter((file) => file.media === isMedia);
   return (
     <>
       <View
+        accessibilityRole="tablist"
         className="mb-4 flex-row rounded-full p-1"
         style={{ backgroundColor: theme.controlFill }}
       >
-        {[false, true].map((value) => (
-          <Pressable
-            key={String(value)}
-            accessibilityRole="tab"
-            accessibilityState={{ selected: media === value }}
-            onPress={() => setMedia(value)}
-            className="min-h-12 flex-1 items-center justify-center rounded-full active:opacity-60"
-            style={{ backgroundColor: value === media ? theme.userBubble : "transparent" }}
-          >
-            <Text
-              className={cn(
-                "text-base",
-                value === media ? "font-t3-semibold" : "text-foreground-secondary",
-              )}
+        {segments.map((value) => {
+          const selected = activeSegment === value;
+          return (
+            <Pressable
+              key={value}
+              accessibilityRole="tab"
+              accessibilityState={{ selected }}
+              onPress={() => setSegment(value)}
+              className="min-h-12 flex-1 items-center justify-center rounded-full px-2 active:opacity-60"
+              style={{ backgroundColor: selected ? theme.userBubble : "transparent" }}
             >
-              {value ? copy.media : copy.files}
-            </Text>
-          </Pressable>
-        ))}
-      </View>
-      {!media && session.journalSupported === true ? (
-        <AssistantJournalLibrarySections session={session} tasks={tasks} />
-      ) : null}
-      {!media
-        ? session.workspace.spaces.map((space) => (
-            <View key={space.id} className="flex-row items-center">
-              <Pressable
-                accessibilityRole="button"
-                className="min-h-16 min-w-0 flex-1 flex-row items-center gap-4 py-2 active:opacity-60"
-                onPress={() => session.openSpace(space.id)}
+              <Text
+                numberOfLines={1}
+                className={cn(
+                  hasResults ? "text-sm" : "text-base",
+                  selected ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
+                )}
               >
-                <SymbolView
-                  name="folder"
-                  size={25}
-                  tintColorClassName="accent-foreground-secondary"
-                />
-                <View className="min-w-0 flex-1">
-                  <Text numberOfLines={1} className="font-t3-medium text-base">
-                    {space.title}
-                  </Text>
-                  <Text className="text-sm text-foreground-muted">{copy.spaces}</Text>
+                {segmentLabels[value]}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {activeSegment === "results" ? (
+        <AssistantResults session={session} messages={messages} tasksSupported={tasksSupported} />
+      ) : (
+        <>
+          {activeSegment === "files" && session.journalSupported === true ? (
+            <AssistantJournalLibrarySections
+              session={session}
+              tasks={tasks}
+              expandNotesNonce={openMemoryNonce}
+            />
+          ) : null}
+          {activeSegment === "files"
+            ? session.workspace.spaces.map((space) => (
+                <View key={space.id} className="flex-row items-center">
+                  <Pressable
+                    accessibilityRole="button"
+                    className="min-h-16 min-w-0 flex-1 flex-row items-center gap-4 py-2 active:opacity-60"
+                    onPress={() => session.openSpace(space.id)}
+                  >
+                    <SymbolView
+                      name="folder"
+                      size={25}
+                      tintColorClassName="accent-foreground-secondary"
+                    />
+                    <View className="min-w-0 flex-1">
+                      <Text numberOfLines={1} className="font-t3-medium text-base">
+                        {space.title}
+                      </Text>
+                      <Text className="text-sm text-foreground-muted">{copy.spaces}</Text>
+                    </View>
+                  </Pressable>
+                  <IconButton
+                    icon="ellipsis"
+                    label={copy.editSpace + " · " + space.title}
+                    onPress={() => session.edit({ type: "space", space })}
+                  />
                 </View>
-              </Pressable>
-              <IconButton
-                icon="ellipsis"
-                label={copy.editSpace + " · " + space.title}
-                onPress={() => session.edit({ type: "space", space })}
+              ))
+            : null}
+          {visible.slice(0, limit).map(({ attachment, source }) => (
+            <Pressable
+              key={attachment.id}
+              accessibilityRole="button"
+              className="min-h-16 flex-row items-center gap-4 py-2 active:opacity-60"
+              onPress={() => session.openSource(source, attachment.name)}
+            >
+              <SymbolView
+                name={isMedia ? "photo" : "doc.text"}
+                size={25}
+                tintColorClassName="accent-foreground-secondary"
               />
-            </View>
-          ))
-        : null}
-      {visible.slice(0, limit).map(({ attachment, source }) => (
-        <Pressable
-          key={attachment.id}
-          accessibilityRole="button"
-          className="min-h-16 flex-row items-center gap-4 py-2 active:opacity-60"
-          onPress={() => session.openSource(source, attachment.name)}
-        >
-          <SymbolView
-            name={media ? "photo" : "doc.text"}
-            size={25}
-            tintColorClassName="accent-foreground-secondary"
-          />
-          <View className="min-w-0 flex-1">
-            <Text numberOfLines={1} className="font-t3-medium text-base">
-              {attachment.name}
-            </Text>
-            <Text className="text-sm text-foreground-muted">{copy.attach}</Text>
-          </View>
-          <SymbolView name="chevron.right" size={14} tintColorClassName="accent-foreground-muted" />
-        </Pressable>
-      ))}
-      {!visible.length ? <Note>{copy.emptyFiles}</Note> : null}
-      {visible.length > limit ? (
-        <Button label={copy.more} tone="text" onPress={() => setLimit(limit + 24)} />
-      ) : null}
+              <View className="min-w-0 flex-1">
+                <Text numberOfLines={1} className="font-t3-medium text-base">
+                  {attachment.name}
+                </Text>
+                <Text className="text-sm text-foreground-muted">{copy.attach}</Text>
+              </View>
+              <SymbolView
+                name="chevron.right"
+                size={14}
+                tintColorClassName="accent-foreground-muted"
+              />
+            </Pressable>
+          ))}
+          {!visible.length ? <Note>{copy.emptyFiles}</Note> : null}
+          {visible.length > limit ? (
+            <Button label={copy.more} tone="text" onPress={() => setLimit(limit + 24)} />
+          ) : null}
+        </>
+      )}
     </>
   );
 }

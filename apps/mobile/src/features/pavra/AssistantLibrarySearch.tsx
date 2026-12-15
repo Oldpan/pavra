@@ -7,6 +7,7 @@ import {
 } from "@t3tools/client-runtime/pavra/journal";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraJournal } from "@t3tools/contracts";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -45,7 +46,7 @@ export function AssistantLibrarySearch({
           autoCapitalize="none"
           autoCorrect={false}
           autoComplete="off"
-          placeholder={copy.searchLibrary}
+          placeholder={copy.search}
           returnKeyType="search"
         />
         {text ? (
@@ -100,7 +101,13 @@ function Results(props: Props & { readonly query: string; readonly journal: Pavr
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const { notes, shared } = pavraJournalCopy(m);
-  const labels = { ...copy, notes, shared, tasks: pavraTaskCopy(m).tasks };
+  const labels = {
+    ...copy,
+    notes,
+    shared,
+    results: pavraTrackingCopy(m).results,
+    tasks: pavraTaskCopy(m).tasks,
+  };
   const format = useMessageTimeFormatter();
   const [filter, setFilter] = useState<LibraryHit["kind"] | "all">("all");
   const [limit, setLimit] = useState(12);

@@ -1,6 +1,6 @@
 import {
   PAVRA_ACTIVITY_LIMITS,
-  PavraPlanProposal,
+  PavraPlanReview,
   type PavraWorkspaceChange,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -8,12 +8,13 @@ import * as Schema from "effect/Schema";
 import { checkPlanInput, type PavraPlanInput } from "./PavraPlanning.ts";
 import { applyWorkspaceChange, type StoredWorkspace } from "./assistantWorkspace.ts";
 import { activityOf, changeTaskLink, planDependencies, type Pending } from "./goalActivity.ts";
+import { setGoalWatch } from "./goalChecks.ts";
 import { taskKey } from "./taskLedger.ts";
 
 type Outcome =
   | { readonly ok: true; readonly next: StoredWorkspace }
   | { readonly ok: false; readonly message: string };
-const validProposal = Schema.is(PavraPlanProposal);
+const validProposal = Schema.is(PavraPlanReview);
 
 export function listPlans(
   current: StoredWorkspace,
@@ -35,6 +36,12 @@ export function listPlans(
     total: rows.length,
     ...(offset + 20 < rows.length && { nextOffset: offset + 20 }),
     goals: rows.slice(offset, offset + 20).map((goal) => {
+      const watch = current.tracking?.watches.find(
+        (row) => row.threadId === threadId && row.goalId === goal.id,
+      );
+      const latest = current.tracking?.checks.find(
+        (row) => row.threadId === threadId && row.goalId === goal.id,
+      );
       const followUp = goal.followUp?.threadId === threadId ? goal.followUp : null;
       const taskIds = links?.filter((link) => link.goalId === goal.id).map((link) => link.taskId);
       return {
@@ -43,6 +50,17 @@ export function listPlans(
         parentId: goal.parentId,
         completed: goal.completed,
         spaceId: goal.spaceId,
+        ...(watch && {
+          progressChecks: {
+            nextAt: watch.nextAt,
+            repeat: watch.schedule.repeat,
+            timeZone: watch.schedule.timeZone,
+            paused: watch.paused,
+            staleDays: watch.staleDays,
+            latest: latest?.progress,
+            checkedAt: latest?.at,
+          },
+        }),
         ...(taskIds?.length && { taskIds }),
         ...(followUp && {
           reminder: {
@@ -60,11 +78,30 @@ export function listPlans(
 function applyProposal(
   current: StoredWorkspace,
   threadId: ThreadId,
-  plan: PavraPlanProposal,
+  plan: PavraPlanReview,
   now: string,
 ): Outcome {
   const { action, goalId: id, taskId, taskTitle } = plan;
   const goal = current.goals.find((row) => row.id === id);
+  if (plan.action === "track" || plan.action === "createTracked") {
+    let base = current;
+    if (plan.action === "createTracked") {
+      const { staleDays: _days, schedule: _schedule, ...create } = plan;
+      const result = applyProposal(current, threadId, { ...create, action: "create" }, now);
+      if (!result.ok) return result;
+      // Goal, optional task link, schedule and receipt are one workspace revision.
+      base = { ...result.next, revision: current.revision };
+    }
+    const result = setGoalWatch(
+      base,
+      threadId,
+      { action: "setGoalWatch", goalId: id, schedule: plan.schedule, staleDays: plan.staleDays },
+      now,
+    );
+    if (result.ok && !result.changed)
+      return { ok: false, message: "This check schedule is already in use." };
+    return result;
+  }
   if ((action === "create") === !!goal)
     return { ok: false, message: "The goal changed. Request a new suggestion." };
   if (action === "complete" && goal?.followUp && goal.followUp.threadId !== threadId) {
@@ -101,9 +138,18 @@ function applyProposal(
   const result = applyWorkspaceChange(current, change, now, threadId);
   if (!result.ok) return result;
   if (!result.changed) return { ok: false, message: "The goal already has this value." };
+  const next =
+    action === "create"
+      ? {
+          ...result.next,
+          goals: result.next.goals.map((row) =>
+            row.id === id ? { ...row, suggested: true as const } : row,
+          ),
+        }
+      : result.next;
   return taskId && taskTitle
-    ? changeTaskLink(result.next, threadId, { goalId: id, taskId, title: taskTitle }, true, now)
-    : result;
+    ? changeTaskLink(next, threadId, { goalId: id, taskId, title: taskTitle }, true, now)
+    : { ok: true, next };
 }
 
 export function proposePlan(
@@ -136,6 +182,7 @@ export function proposePlan(
       input.startAt,
       input.timeZone,
       input.repeat,
+      ...(action === "track" || action === "createTracked" ? [input.staleDays ?? 3] : []),
     ]),
   );
   const pending = planning.pending.find(
@@ -163,7 +210,7 @@ export function proposePlan(
       PAVRA_ACTIVITY_LIMITS.proposals
   )
     return { ok: false, message: "Review outstanding suggestions before adding another." };
-  const creating = action === "create";
+  const creating = action === "create" || action === "createTracked";
   const goal = current.goals.find((row) => row.id === goalId);
   if (!creating && !goal) return { ok: false, message: "Choose an existing goal." };
   const linking = action === "linkTask" || action === "unlinkTask";
@@ -199,6 +246,7 @@ export function proposePlan(
     ...(spaceId && { spaceId }),
     ...(taskId && { taskId, taskTitle }),
     ...(schedule && { schedule }),
+    ...((action === "track" || action === "createTracked") && { staleDays: input.staleDays ?? 3 }),
   };
   if (!validProposal(candidate))
     return {

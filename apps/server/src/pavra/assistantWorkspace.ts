@@ -18,7 +18,14 @@ import {
 } from "./assistantHome.ts";
 
 import { updateGoals, validGoalTree } from "./goalTracking.ts";
+import { StoredResults, validResults } from "./goalResults.ts";
 import { recordGoalChange, StoredActivity } from "./goalActivity.ts";
+import {
+  advanceChatWatchesAfterUnarchive,
+  pruneTrackingForGoalChange,
+  StoredTracking,
+  validTracking,
+} from "./goalChecks.ts";
 
 const MAX_WORKSPACE_BYTES = 4 * 1024 * 1024;
 
@@ -44,7 +51,9 @@ const StoredWorkspaceSchema = Schema.Struct({
   chats: PavraWorkspace.fields.chats,
   goals: PavraWorkspace.fields.goals,
   saved: PavraWorkspace.fields.saved,
+  results: Schema.optionalKey(StoredResults),
   planning: Schema.optionalKey(StoredActivity),
+  tracking: Schema.optionalKey(StoredTracking),
 });
 export type StoredWorkspace = typeof StoredWorkspaceSchema.Type;
 
@@ -134,7 +143,7 @@ function validateWorkspaceIntegrity(
     }
     chatIds.add(chat.threadId);
   }
-  if (!validGoalTree(workspace.goals)) {
+  if (!validGoalTree(workspace.goals) || !validTracking(workspace.tracking, workspace.goals)) {
     throw new AssistantFileError({
       message: "The assistant workspace contains invalid goal tracking data.",
     });
@@ -159,6 +168,11 @@ function validateWorkspaceIntegrity(
   ) {
     throw new AssistantFileError({
       message: "The assistant workspace contains duplicate reactions.",
+    });
+  }
+  if (workspace.results && !validResults(workspace.results, goalIds)) {
+    throw new AssistantFileError({
+      message: "The assistant workspace contains invalid private results.",
     });
   }
   const savedKeys = new Set<string>();
@@ -223,7 +237,19 @@ type WorkspaceChangeOutcome =
 
 export function applyWorkspaceChange(
   current: StoredWorkspace,
-  change: Exclude<PavraWorkspaceChange, { action: "decidePlan" | "goalTask" }>,
+  change: Exclude<
+    PavraWorkspaceChange,
+    {
+      action:
+        | "decidePlan"
+        | "goalTask"
+        | "setGoalWatch"
+        | "controlGoalWatch"
+        | "saveResult"
+        | "linkResult"
+        | "removeResult";
+    }
+  >,
   now: string,
   threadId: ThreadId,
 ): WorkspaceChangeOutcome {
@@ -332,16 +358,27 @@ export function applyWorkspaceChange(
       const result = updateGoals(current.goals, change, threadId, now);
       if (!result.ok) return result;
       if (result.goals === current.goals) return { ok: true, changed: false, next: current };
+      const withActivity = recordGoalChange(
+        current,
+        { ...current, revision: current.revision + 1, goals: result.goals },
+        threadId,
+        change,
+        now,
+      );
+      const tracking = pruneTrackingForGoalChange(withActivity.tracking, change);
       return {
         ok: true,
         changed: true,
-        next: recordGoalChange(
-          current,
-          { ...current, revision: current.revision + 1, goals: result.goals },
-          threadId,
-          change,
-          now,
-        ),
+        next: {
+          ...withActivity,
+          ...(tracking && { tracking }),
+          ...(change.action === "removeGoal" &&
+            withActivity.results && {
+              results: withActivity.results.map((row) =>
+                row.goalId === change.id ? { ...row, goalId: null } : row,
+              ),
+            }),
+        },
       };
     }
     case "react":
@@ -433,12 +470,17 @@ export function applyWorkspaceChange(
       ) {
         return { ok: true, changed: false, next: current };
       }
+      const tracking =
+        existing.archived && !change.archived
+          ? advanceChatWatchesAfterUnarchive(current.tracking, change.threadId, now)
+          : current.tracking;
       return {
         ok: true,
         changed: true,
         next: {
           ...current,
           revision: current.revision + 1,
+          ...(tracking ? { tracking } : {}),
           chats: current.chats.map((entry) =>
             entry.threadId === change.threadId
               ? {

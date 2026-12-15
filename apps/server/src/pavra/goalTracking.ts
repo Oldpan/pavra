@@ -23,12 +23,12 @@ type Result =
 
 const sameGoal = Schema.toEquivalence(PavraWorkspace.fields.goals.value);
 
-function validInstant(value: string) {
+export function validInstant(value: string) {
   const parsed = DateTime.make(value);
   return Option.isSome(parsed) && DateTime.formatIso(parsed.value) === value;
 }
 
-function validSchedule(schedule: PavraGoalSchedule) {
+export function validSchedule(schedule: PavraGoalSchedule) {
   return (
     validInstant(schedule.startAt) &&
     /^[A-Za-z][\w+./-]*$/.test(schedule.timeZone) &&
@@ -63,20 +63,26 @@ export function validGoalTree(goals: Goals) {
   });
 }
 
-// A snooze moves one occurrence, never the wall time of future repeats. Missed
-// occurrences coalesce into a single pending follow-up until the user responds.
-function nextRepeat(reminder: Reminder, now: string): Reminder | null {
-  const timeZone = reminder.timeZone;
-  const anchor = DateTime.toParts(DateTime.makeZonedUnsafe(reminder.startAt, { timeZone }));
+export function nextRepeatAt(schedule: PavraGoalSchedule, now: string): string | null {
+  if (schedule.repeat === "once") return null;
+  const timeZone = schedule.timeZone;
+  const anchor = DateTime.toParts(DateTime.makeZonedUnsafe(schedule.startAt, { timeZone }));
   const next = nextScheduledRunAt(
     {
       type: "fixed_time",
       timeOfDay: String(anchor.hour) + ":" + String(anchor.minute).padStart(2, "0"),
-      ...(reminder.repeat === "weekly" && { weekdays: [anchor.weekDay] }),
+      ...(schedule.repeat === "weekly" && { weekdays: [anchor.weekDay] }),
     },
     DateTime.makeZonedUnsafe(now, { timeZone }),
   );
-  return next ? { ...reminder, state: "scheduled", nextAt: DateTime.formatIso(next) } : null;
+  return next ? DateTime.formatIso(next) : null;
+}
+
+// A snooze moves one occurrence, never the wall time of future repeats. Missed
+// occurrences coalesce into a single pending follow-up until the user responds.
+function nextRepeat(reminder: Reminder, now: string): Reminder | null {
+  const nextAt = nextRepeatAt(reminder, now);
+  return nextAt ? { ...reminder, state: "scheduled", nextAt } : null;
 }
 
 function respond(
@@ -181,6 +187,7 @@ export function updateGoals(goals: Goals, change: Change, threadId: ThreadId, no
     detail,
     source,
     updatedAt: now,
+    ...(existing?.suggested && { suggested: true as const }),
     ...(parentId && { parentId }),
     ...(followUp && { followUp }),
   };

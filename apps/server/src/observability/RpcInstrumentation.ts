@@ -218,6 +218,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.pavraUpdateSpacePage]: "orchestration",
   [WS_METHODS.pavraSubscribeTasks]: "orchestration",
   [WS_METHODS.pavraTaskDetails]: "orchestration",
+  [WS_METHODS.pavraWorkOverview]: "orchestration",
   [WS_METHODS.pavraCancelTask]: "orchestration",
   [WS_METHODS.projectsEnsureScratch]: "orchestration",
   [WS_METHODS.projectsCreateNew]: "orchestration",

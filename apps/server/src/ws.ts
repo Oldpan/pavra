@@ -4071,6 +4071,10 @@ export const layerWsRpc = (
           startup
             .enqueueCommand(pavraTasks.details(threadId, taskId))
             .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraWorkOverview]: (input) =>
+          startup
+            .enqueueCommand(pavraTasks.overview(input))
+            .pipe(Effect.mapError(taskDispatchError)),
         [WS_METHODS.pavraCancelTask]: ({ threadId, taskId }) =>
           startup
             .enqueueCommand(pavraTasks.run(threadId, { action: "cancel", taskId }))

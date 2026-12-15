@@ -4,6 +4,8 @@ import {
   ThreadId,
   type PavraTaskDetails,
   type PavraTaskSummary,
+  type PavraWorkOverview,
+  type PavraWorkQuery,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -18,6 +20,7 @@ import * as Stream from "effect/Stream";
 import { ServerConfig } from "../config.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraDispatch, type PavraTaskInput } from "./PavraDispatch.ts";
+import { createMachineContactTracker, projectPersonalReportPage } from "./machineWork.ts";
 import { denied, makeNativeTasks } from "./nativeTasks.ts";
 import type { PavraNetwork } from "./network.ts";
 import { sendPeer } from "./peer.ts";
@@ -71,6 +74,9 @@ export class PavraTaskEngine extends Context.Service<
       threadId: ThreadId,
       taskId: string,
     ) => Effect.Effect<PavraTaskDetails, OrchestratorMcpFailure>;
+    readonly overview: (
+      input: PavraWorkQuery,
+    ) => Effect.Effect<PavraWorkOverview, OrchestratorMcpFailure>;
   }
 >()("t3/pavra/PavraTaskEngine") {}
 
@@ -155,6 +161,7 @@ export const make = Effect.gen(function* () {
       tick: Effect.void,
       subscribe: () => Stream.fail(denied("Bind this machine to a Pavra network first.")),
       details: Effect.fn("Pavra.unboundDetails")(() => offline),
+      overview: Effect.fn("Pavra.unboundOverview")(() => offline),
     });
   }
   const native = yield* makeNativeTasks;
@@ -165,6 +172,7 @@ export const make = Effect.gen(function* () {
   let revision = 0;
   const unreachableTasks = new Set<string>();
   const syncEpoch = new Map<string, number>();
+  const contacts = createMachineContactTracker();
   const changes = yield* PubSub.sliding<TaskSnapshot>(64);
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const publish = Effect.fnUntraced(function* (ledger: Ledger, retired?: ReadonlySet<ThreadId>) {
@@ -522,6 +530,34 @@ export const make = Effect.gen(function* () {
     return projectSupervisorDetails(task, localMachine, yield* native.workerLinks(task.workers));
   }, Effect.mapError(asFailure));
 
+  const overview = Effect.fn("Pavra.overview")(function* (input: PavraWorkQuery) {
+    if (network.role !== "coordinator") {
+      return yield* denied("Only the personal assistant can inspect Pavra work.");
+    }
+    const { role } = yield* resolveCaller(input.threadId);
+    if (role !== "personal") {
+      return yield* denied("Only the personal assistant can inspect Pavra work.");
+    }
+    return yield* locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        const page = projectPersonalReportPage(
+          ledger.outbox,
+          input.threadId,
+          machineNames,
+          input.beforeTaskId,
+        );
+        if (!page) return yield* badRequest("Unknown personal report cursor.");
+        return {
+          threadId: input.threadId,
+          machines: contacts.snapshot(input.threadId, network),
+          reports: page.reports,
+          nextBeforeTaskId: page.nextBeforeTaskId,
+        };
+      }),
+    );
+  }, Effect.mapError(asFailure));
+
   const advance = Effect.fn("Pavra.advance")(function* (id: string) {
     const { inbox, outbox } = yield* load;
     let task = inbox.find((t) => t.id === id);
@@ -681,6 +717,7 @@ export const make = Effect.gen(function* () {
         }
         if (!reply) {
           if (syncEpoch.get(id) !== epoch || terminal(current.status)) return;
+          if (remote) contacts.recordFailure(current.assistant, remote.id);
           if (!unreachableTasks.has(id)) {
             unreachableTasks.add(id);
             yield* publish(data);
@@ -688,6 +725,7 @@ export const make = Effect.gen(function* () {
           return;
         }
         if (syncEpoch.get(id) !== epoch && !terminal(reply.status)) return;
+        if (remote) contacts.recordSuccess(current.assistant, remote.id, yield* nowIso);
         const wasUnreachable = unreachableTasks.delete(id);
         const acceptReply =
           !terminal(current.status) &&
@@ -738,6 +776,7 @@ export const make = Effect.gen(function* () {
             return { ...row, returned: true };
           });
           yield* commit({ ...current, outbox }, retired);
+          contacts.retire(retired);
         }),
       );
     }
@@ -747,7 +786,7 @@ export const make = Effect.gen(function* () {
       { discard: true, concurrency: 4 },
     );
   }).pipe(Effect.ignore);
-  return PavraTaskEngine.of({ run, receive, tick, subscribe, details });
+  return PavraTaskEngine.of({ run, receive, tick, subscribe, details, overview });
 });
 
 export const layer = Layer.effect(

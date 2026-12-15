@@ -1,7 +1,13 @@
 import type { AssistantGoal } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraGoalTaskLink, PavraPlanProposal } from "@t3tools/contracts";
+import {
+  isPavraTaskSettled,
+  type PavraGoalTaskLink,
+  type PavraPlanReview,
+  type PavraTaskSummary,
+  type PavraWorkOverview,
+} from "@t3tools/contracts";
 
-export type ActivitySheetTab = "activity" | "upcoming";
+export type ActivitySheetTab = "activity" | "upcoming" | "machines" | "profile";
 
 export type ActivitySheetState =
   | {
@@ -14,8 +20,59 @@ export type ActivitySheetState =
       readonly proposalId: string;
     };
 
+export function resolveActivitySheetTab(
+  tab: ActivitySheetTab,
+  canShowMachines: boolean,
+): ActivitySheetTab {
+  return tab === "machines" && !canShowMachines ? "activity" : tab;
+}
+
+export type WorkMachine = PavraWorkOverview["machines"][number];
+
+export interface MachineTaskGroup {
+  readonly machine: WorkMachine;
+  readonly active: readonly PavraTaskSummary[];
+  readonly attentionCount: number;
+}
+
+export function activeTasksByMachine(
+  machines: readonly WorkMachine[],
+  tasks: readonly PavraTaskSummary[],
+): {
+  readonly groups: readonly MachineTaskGroup[];
+  readonly unassignedActive: readonly PavraTaskSummary[];
+  readonly totalActive: number;
+} {
+  const byMachine = new Map<string, PavraTaskSummary[]>();
+  const knownIds = new Set(machines.map((machine) => machine.id));
+  const unassignedActive: PavraTaskSummary[] = [];
+  let totalActive = 0;
+
+  for (const task of tasks) {
+    if (isPavraTaskSettled(task.status)) continue;
+    totalActive += 1;
+    if (knownIds.has(task.machineId)) {
+      const list = byMachine.get(task.machineId) ?? [];
+      list.push(task);
+      byMachine.set(task.machineId, list);
+    } else {
+      unassignedActive.push(task);
+    }
+  }
+
+  const groups = machines.map((machine) => {
+    const active = byMachine.get(machine.id) ?? [];
+    const attentionCount = active.filter(
+      (task) => task.status === "waiting" || task.unreachable,
+    ).length;
+    return { machine, active, attentionCount };
+  });
+
+  return { groups, unassignedActive, totalActive };
+}
+
 export function resolveProposalViewSelection(
-  proposals: readonly PavraPlanProposal[],
+  proposals: readonly PavraPlanReview[],
   state: ActivitySheetState,
 ): ActivitySheetState | null {
   if (state.mode === "proposal") {

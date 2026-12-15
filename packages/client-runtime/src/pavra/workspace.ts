@@ -4,15 +4,18 @@ import {
   isPavraSideChat,
   isPavraTaskSettled,
   type PavraGoalEvent,
+  type PavraPlanReview,
   PAVRA_SIDE_CHAT_PREFIX,
   ThreadId,
   type ChatAttachment,
+  type TurnItemId,
   type EnvironmentId,
   type OrchestrationV2ProjectedTurnItem,
   PavraReaction,
   type PavraGoalSchedule,
   type PavraSource,
   type PavraTaskSummary,
+  type PavraWorkResult,
   type PavraWorkspace,
   type PavraWorkspaceChange,
   type ProjectId,
@@ -20,6 +23,8 @@ import {
   type ServerConfig,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { isLocalWorkspaceMessage } from "@t3tools/shared/pavra/results";
+export { isLocalWorkspaceMessage };
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import type { M } from "gt-i18n";
 import { THREAD_STATUS_TEXT } from "../state/threadActivityAnnouncement.ts";
@@ -43,6 +48,7 @@ export interface AssistantSession {
   readonly threadRef: ScopedThreadRef;
   readonly journalSupported?: boolean;
   readonly tasksSupported?: boolean;
+  readonly openGoal?: (id: string) => void;
   /** Prefill this conversation without submitting or replacing existing drafts. */
   readonly draft?: (text: string) => void;
   readonly workspace: PavraWorkspace;
@@ -89,7 +95,22 @@ export function supportsAssistantWorkspace(
 export function workspaceMatchesThread(workspace: PavraWorkspace, threadId: ThreadId) {
   return (
     (!workspace.activity || workspace.activity.threadId === threadId) &&
+    (!workspace.tracking || workspace.tracking.threadId === threadId) &&
+    (!workspace.results || workspace.results.threadId === threadId) &&
     workspaceHasChat(workspace, threadId)
+  );
+}
+
+export function visibleResults(
+  session: Pick<AssistantSession, "threadRef" | "workspace" | "tasksSupported">,
+): readonly PavraWorkResult[] {
+  const {
+    workspace,
+    threadRef: { threadId },
+  } = session;
+  if (!workspace.results || !workspaceMatchesThread(workspace, threadId)) return [];
+  return workspace.results.items.filter(({ source }) =>
+    source.kind === "message" ? source.threadId === threadId : session.tasksSupported === true,
   );
 }
 
@@ -125,6 +146,21 @@ type TimelineEntry =
       readonly goal: AssistantGoal;
       readonly event: PavraGoalEvent;
     };
+
+export function pendingReviewsForChat(
+  session: Pick<AssistantSession, "workspace" | "threadRef">,
+): readonly PavraPlanReview[] {
+  const {
+    workspace,
+    threadRef: { threadId },
+  } = session;
+  if (!workspace.activity || !workspaceMatchesThread(workspace, threadId)) return [];
+  const checks = workspace.tracking?.suggestions;
+  if (!checks?.length) return workspace.activity.proposals;
+  return [...workspace.activity.proposals, ...checks].sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
+  );
+}
 
 export function activityForChat(session: AssistantSession, tasks: readonly PavraTaskSummary[]) {
   const {
@@ -312,40 +348,13 @@ export interface AssistantFile {
 }
 export interface AssistantMessage {
   readonly id: string;
+  readonly itemId?: TurnItemId;
   readonly text: string;
   readonly updatedAt: string;
   readonly role: "user" | "assistant";
   readonly attachments: readonly ChatAttachment[];
   readonly sourceThreadId: ThreadId;
   readonly streaming: boolean;
-}
-
-export function isLocalWorkspaceMessage(
-  row: OrchestrationV2ProjectedTurnItem | undefined,
-  threadId: string,
-) {
-  if (
-    row?.visibility !== "local" ||
-    row.sourceThreadId !== threadId ||
-    row.item.threadId !== threadId
-  )
-    return false;
-  const { item } = row;
-  if (item.type === "assistant_message")
-    return (
-      item.status === "completed" &&
-      !item.streaming &&
-      item.phase !== "commentary" &&
-      item.phase !== "partial_answer"
-    );
-  return (
-    item.type === "user_message" &&
-    item.status !== "cancelled" &&
-    !item.senderThreadId &&
-    !item.scheduledTaskId &&
-    !item.idleCompaction &&
-    !item.workflowScript
-  );
 }
 
 export function assistantMessages(
@@ -362,6 +371,7 @@ export function assistantMessages(
     const assistant = item.type === "assistant_message";
     messages.push({
       id: item.messageId,
+      itemId: row.sourceItemId,
       text: item.text,
       sourceThreadId,
       updatedAt: DateTime.formatIso(item.updatedAt),
@@ -526,6 +536,11 @@ function canReplayChange(
   )
     return false;
   switch (change.action) {
+    case "saveResult":
+    case "linkResult":
+    case "removeResult":
+    case "setGoalWatch":
+    case "controlGoalWatch":
     case "decidePlan":
     case "goalTask":
       return false;

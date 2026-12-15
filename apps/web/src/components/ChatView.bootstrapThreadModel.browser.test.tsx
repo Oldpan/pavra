@@ -31,6 +31,7 @@ import {
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { render } from "../../test/render";
+import { confirmSideChatTracking, retainSideChatReport } from "../../test/pavra/assistantTracking";
 
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
   const [actual, { fakeDriver }, Layer] = await Promise.all([
@@ -360,3 +361,12 @@ it("keeps a personal plan bound to its review card when the workspace changes", 
   );
   expect(dispatchedCommands().filter((command) => command.type !== "thread.visit")).toEqual([]);
 });
+
+it(
+  "confirms and edits recurring checks in a side chat without dispatching",
+  confirmSideChatTracking,
+);
+it(
+  "queries machines on demand and retains a past report in the originating chat",
+  retainSideChatReport,
+);

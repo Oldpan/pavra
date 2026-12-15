@@ -2,9 +2,16 @@ import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
+import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
+import {
+  goalTrackingFor,
+  watchTimeFields,
+  watchTimeInstant,
+} from "@t3tools/client-runtime/pavra/tracking";
 import {
   applyGoalAction,
   defaultGoalSchedule,
+  localGoalTime,
   goalActions,
   goalGroups,
   reminderLabel,
@@ -12,10 +19,16 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraGoalSchedule, PavraGoalTaskLink, PavraTaskSummary } from "@t3tools/contracts";
+import type {
+  PavraGoalCheck,
+  PavraGoalSchedule,
+  PavraGoalTaskLink,
+  PavraTaskSummary,
+} from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
@@ -23,6 +36,7 @@ import { Keyboard, Pressable, View } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { cn } from "../../lib/cn";
@@ -32,6 +46,46 @@ import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 const noTasks: readonly PavraTaskSummary[] = [];
 const noLinks: readonly PavraGoalTaskLink[] = [];
+const DEFAULT_SCHEDULE_REPEATS = [
+  "once",
+  "daily",
+  "weekly",
+] as const satisfies readonly PavraGoalSchedule["repeat"][];
+
+const PROGRESS_DOT_CLASS = {
+  onTrack: "bg-adaptive-emerald-600-400",
+  atRisk: "bg-warning-foreground",
+  behind: "bg-danger-foreground",
+} as const satisfies Record<PavraGoalCheck["progress"], string>;
+
+const PROGRESS_PILL_CLASS = {
+  onTrack: "bg-subtle",
+  atRisk: "bg-warning",
+  behind: "bg-danger",
+} as const satisfies Record<PavraGoalCheck["progress"], string>;
+
+const PROGRESS_TEXT_CLASS = {
+  onTrack: "text-adaptive-emerald-600-400",
+  atRisk: "text-warning-foreground",
+  behind: "text-danger-foreground",
+} as const satisfies Record<PavraGoalCheck["progress"], string>;
+
+export function GoalProgressBadge({ progress }: { readonly progress: PavraGoalCheck["progress"] }) {
+  const tCopy = pavraTrackingCopy(useMessages());
+  return (
+    <View
+      className={cn(
+        "shrink-0 flex-row items-center gap-1.5 rounded-full px-2 py-0.5",
+        PROGRESS_PILL_CLASS[progress],
+      )}
+    >
+      <View className={cn("h-1.5 w-1.5 shrink-0 rounded-full", PROGRESS_DOT_CLASS[progress])} />
+      <Text className={cn("font-t3-bold text-2xs", PROGRESS_TEXT_CLASS[progress])}>
+        {tCopy[progress]}
+      </Text>
+    </View>
+  );
+}
 
 export function AssistantGoals({
   session,
@@ -113,6 +167,7 @@ export function AssistantGoals({
 }
 
 const TASK_LINK_EVENT_PREFIX = "pavra-goal-task:";
+const GOAL_DETAIL_EVENT = "pavra-goal-detail";
 
 function GoalRow({
   session,
@@ -136,6 +191,7 @@ function GoalRow({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const aCopy = pavraActivityCopy(m);
+  const tCopy = pavraTrackingCopy(m);
   const locale = useFormattingLocale();
   const theme = usePersonalChatTheme();
   const [pending, setPending] = useState(false);
@@ -151,6 +207,18 @@ function GoalRow({
   }, []);
 
   const actions = goalActions(session, goal);
+  const hasTracking = session.workspace.tracking?.threadId === session.threadRef.threadId;
+  const tracking = hasTracking ? goalTrackingFor(session, goal.id) : null;
+  const watch = tracking?.watch ?? null;
+  const latestCheck = tracking?.latest ?? null;
+  const nextWatch =
+    watch && !watch.paused
+      ? formatProposalSchedule(
+          { ...watch.schedule, startAt: watch.nextAt },
+          copy[watch.schedule.repeat],
+          locale,
+        )
+      : null;
   const Check = goal.completed ? IconCheckbox : IconSquare;
   const space = !goal.parentId && session.workspace.spaces.find((item) => item.id === goal.spaceId);
   const reminder = reminderLabel(goal, copy, locale);
@@ -161,6 +229,11 @@ function GoalRow({
   const linkableTasks = canLinkTasks
     ? tasks.filter((task) => !archived || linkedIds.has(task.id))
     : noTasks;
+
+  const openGoal = () => {
+    if (session.openGoal) session.openGoal(goal.id);
+    else session.edit({ type: "goal", goal });
+  };
 
   const submit = async (action: (typeof actions)[number] | "toggle") => {
     if (inFlight.current) return;
@@ -191,7 +264,10 @@ function GoalRow({
       });
   };
 
-  const menuActions: MenuAction[] = actions.map((action) => ({ id: action, title: copy[action] }));
+  const menuActions: MenuAction[] = [
+    ...(session.openGoal ? [{ id: GOAL_DETAIL_EVENT, title: tCopy.detail }] : []),
+    ...actions.map((action) => ({ id: action, title: copy[action] })),
+  ];
   if (linkableTasks.length > 0) {
     menuActions.push({
       id: "pavra-goal-link-menu",
@@ -221,8 +297,9 @@ function GoalRow({
       <View className="min-w-0 flex-1">
         <Pressable
           accessibilityRole="button"
+          accessibilityHint={session.openGoal ? tCopy.detail : copy.editGoal}
           className="min-h-12 gap-1 py-2 active:opacity-60"
-          onPress={() => session.edit({ type: "goal", goal })}
+          onPress={openGoal}
         >
           <Text
             className={cn(
@@ -237,10 +314,51 @@ function GoalRow({
               {goal.detail}
             </Text>
           ) : null}
-          {space || progress ? (
-            <Text numberOfLines={2} className="text-xs text-foreground-muted">
-              {[progress, space && space.title].filter(Boolean).join(" · ")}
-            </Text>
+          {space || progress || goal.suggested ? (
+            <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+              {space || progress ? (
+                <Text numberOfLines={2} className="text-xs text-foreground-muted">
+                  {[progress, space && space.title].filter(Boolean).join(" · ")}
+                </Text>
+              ) : null}
+              {goal.suggested ? (
+                <View className="flex-row items-center gap-1 rounded-full bg-subtle px-2 py-0.5">
+                  <SymbolView
+                    name="star"
+                    size={11}
+                    tintColorClassName="accent-foreground-secondary"
+                  />
+                  <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                    {tCopy.suggested}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+          {latestCheck || watch ? (
+            <View className="mt-0.5 flex-row flex-wrap items-center gap-x-2 gap-y-1">
+              {latestCheck ? <GoalProgressBadge progress={latestCheck.progress} /> : null}
+              {watch?.alertAt && !watch.paused ? (
+                <View className="flex-row items-center gap-1">
+                  <SymbolView
+                    name="exclamationmark.triangle"
+                    size={12}
+                    tintColorClassName="accent-warning-foreground"
+                  />
+                  <Text className="font-t3-medium text-xs text-warning-foreground">
+                    {tCopy.alerts}
+                  </Text>
+                </View>
+              ) : null}
+              {watch?.paused ? (
+                <Text className="text-xs text-foreground-muted">{tCopy.inactive}</Text>
+              ) : null}
+              {!latestCheck && !watch?.alertAt && nextWatch ? (
+                <Text numberOfLines={2} className="text-xs text-foreground-muted">
+                  {`${tCopy.next} · ${nextWatch.repeatLabel} · ${nextWatch.formattedTime}`}
+                </Text>
+              ) : null}
+            </View>
           ) : null}
           {reminder ? (
             <Text
@@ -327,6 +445,10 @@ function GoalRow({
         accessibilityLabel={copy.goalActions + " · " + goal.title}
         actions={menuActions}
         onPressAction={({ nativeEvent: { event } }) => {
+          if (event === GOAL_DETAIL_EVENT) {
+            openGoal();
+            return;
+          }
           if (event.startsWith(TASK_LINK_EVENT_PREFIX)) {
             const taskId = event.slice(TASK_LINK_EVENT_PREFIX.length);
             if (linkableTasks.some((task) => task.id === taskId)) {
@@ -351,24 +473,32 @@ export function GoalScheduleEditor({
   schedule,
   onChange,
   invalid,
+  repeats = DEFAULT_SCHEDULE_REPEATS,
+  embedded = false,
+  timeLabel,
 }: {
   readonly goal: AssistantGoal | null;
   readonly schedule: PavraGoalSchedule | null;
   readonly onChange: (value: PavraGoalSchedule | null) => void;
   readonly invalid: boolean;
+  readonly repeats?: readonly PavraGoalSchedule["repeat"][];
+  readonly embedded?: boolean;
+  readonly timeLabel?: string;
 }) {
   const copy = pavraWorkspaceCopy(useMessages());
   const locale = useFormattingLocale();
   const [picker, setPicker] = useState<"date" | "time" | null>(null);
   if (goal?.completed) return null;
-  const label = goal && reminderLabel(goal, copy, locale);
-  const date = schedule && new Date(schedule.startAt);
+  const label = !embedded && goal ? reminderLabel(goal, copy, locale) : null;
+  const fieldLabel = timeLabel ?? copy.startAt;
+  // Android's picker uses the device zone. Show the schedule's wall clock instead.
+  const date = schedule && new Date(embedded ? watchTimeFields(schedule) : schedule.startAt);
   return (
     <View className="gap-2">
-      {!schedule && label ? (
+      {!embedded && !schedule && label ? (
         <Text className="text-sm text-foreground-secondary">{label}</Text>
       ) : null}
-      {!goal?.followUpElsewhere && !schedule ? (
+      {!embedded && !goal?.followUpElsewhere && !schedule ? (
         <Button
           label={goal?.followUp ? copy.reschedule : copy.schedule}
           icon="calendar.badge.clock"
@@ -381,16 +511,18 @@ export function GoalScheduleEditor({
       {schedule && date ? (
         <>
           <View className="flex-row flex-wrap items-center justify-between gap-2">
-            <Text className="font-t3-medium text-sm">{copy.startAt}</Text>
-            <Button
-              size="compact"
-              tone="text"
-              label={copy.undoSchedule}
-              onPress={() => {
-                setPicker(null);
-                onChange(null);
-              }}
-            />
+            <Text className="font-t3-medium text-sm">{fieldLabel}</Text>
+            {!embedded ? (
+              <Button
+                size="compact"
+                tone="text"
+                label={copy.undoSchedule}
+                onPress={() => {
+                  setPicker(null);
+                  onChange(null);
+                }}
+              />
+            ) : null}
           </View>
           {(["date", "time"] as const).map((part) => {
             const value = new Intl.DateTimeFormat(
@@ -422,6 +554,18 @@ export function GoalScheduleEditor({
               onDismiss={() => setPicker(null)}
               onValueChange={(_, selection) => {
                 setPicker(null);
+                if (embedded) {
+                  const current = watchTimeFields(schedule);
+                  const selected = localGoalTime(selection.toISOString());
+                  const fields =
+                    picker === "date"
+                      ? selected.slice(0, 10) + current.slice(10)
+                      : current.slice(0, 10) + selected.slice(10);
+                  const startAt = watchTimeInstant(fields, schedule.timeZone);
+                  if (startAt) onChange({ ...schedule, startAt });
+                  else Dialog.alert(copy.futureTime);
+                  return;
+                }
                 const next = new Date(schedule.startAt);
                 if (picker === "date")
                   next.setFullYear(
@@ -435,7 +579,7 @@ export function GoalScheduleEditor({
             />
           ) : null}
           <View className="flex-row flex-wrap gap-2">
-            {(["once", "daily", "weekly"] as const).map((repeat) => (
+            {repeats.map((repeat) => (
               <Pressable
                 key={repeat}
                 accessibilityRole="radio"
@@ -463,7 +607,8 @@ export function GoalScheduleEditor({
             </Text>
           ) : null}
           <Text className="text-sm text-foreground-secondary">
-            {schedule.timeZone} · {copy.reminderHint}
+            {schedule.timeZone}
+            {!embedded && ` · ${copy.reminderHint}`}
           </Text>
         </>
       ) : null}
@@ -481,12 +626,27 @@ export function GoalNotice({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const mounted = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async save completions after unmounting the notice.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const respond = async (action: "snooze" | "acknowledge") => {
-    if (pending) return;
+    if (inFlight.current || pending) return;
+    inFlight.current = true;
     setPending(true);
-    await Promise.resolve(applyGoalAction(session, goal, action, copy)).finally(() =>
-      setPending(false),
-    );
+    await Promise.resolve(applyGoalAction(session, goal, action, copy))
+      .catch(() => false)
+      .finally(() => {
+        inFlight.current = false;
+        if (mounted.current) setPending(false);
+      });
   };
   return (
     <View className="min-w-0 flex-1 flex-row items-center gap-1">
@@ -494,7 +654,10 @@ export function GoalNotice({
         accessibilityRole="button"
         accessibilityLiveRegion="polite"
         className="min-h-11 min-w-0 flex-1 flex-row items-center gap-1 active:opacity-60"
-        onPress={() => session.edit({ type: "goal", goal })}
+        onPress={() => {
+          if (session.openGoal) session.openGoal(goal.id);
+          else session.edit({ type: "goal", goal });
+        }}
       >
         <SymbolView name="bell.badge" size={15} tintColorClassName="accent-foreground-secondary" />
         <Text numberOfLines={2} className="min-w-0 flex-1 font-t3-medium text-sm">

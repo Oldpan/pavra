@@ -1,7 +1,7 @@
 import type {
   OrchestratorMcpFailure,
   PavraGoalSchedule,
-  PavraPlanAction,
+  PavraPlanReview,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -10,7 +10,8 @@ import type * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 export interface PavraPlanInput {
-  readonly action: "listGoals" | "listReminders" | PavraPlanAction;
+  readonly action: "listGoals" | "listReminders" | PavraPlanReview["action"];
+  readonly staleDays?: 1 | 3 | 7 | undefined;
   readonly requestId?: string | undefined;
   readonly goalId?: string | undefined;
   readonly title?: string | undefined;
@@ -47,6 +48,11 @@ export function checkPlanInput(input: PavraPlanInput): CheckedPlan {
     timeZone,
     repeat,
   } = input;
+  const tracking = action === "track" || action === "createTracked";
+  if (input.staleDays !== undefined && (!tracking || ![1, 3, 7].includes(input.staleDays)))
+    return invalid("Only track and createTracked accept staleDays (1, 3 or 7).");
+  if (tracking && repeat !== "daily" && repeat !== "weekly")
+    return invalid("Progress checks need a daily or weekly schedule.");
   if (action === "listGoals" || action === "listReminders") {
     return [
       requestId,
@@ -67,7 +73,7 @@ export function checkPlanInput(input: PavraPlanInput): CheckedPlan {
     return invalid("Use a stable requestId when retrying a suggestion.");
   if (input.query !== undefined || input.offset !== undefined)
     return invalid("query and offset are for list only.");
-  if (action === "create") {
+  if (action === "create" || action === "createTracked") {
     if (goalId !== undefined) return invalid("Omit goalId when creating a goal.");
     if (!title?.trim()) return invalid("Provide a title for the new goal.");
   } else {
@@ -82,7 +88,12 @@ export function checkPlanInput(input: PavraPlanInput): CheckedPlan {
   }
   const hasTime = startAt !== undefined || timeZone !== undefined || repeat !== undefined;
   if (!hasTime && action !== "setReminder") return { ok: true };
-  if ((action !== "create" && action !== "setReminder") || !startAt || !timeZone || !repeat)
+  if (
+    (!tracking && action !== "create" && action !== "setReminder") ||
+    !startAt ||
+    !timeZone ||
+    !repeat
+  )
     return invalid("For a new goal or reminder provide startAt, timeZone, and repeat together.");
 
   // Round-trip the local wall clock to reject dates that would otherwise roll over.

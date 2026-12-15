@@ -4,6 +4,8 @@ import { mFallback, msg, type M } from "gt-i18n";
 export function pavraActivityCopy(resolve: M = mFallback) {
   const actions = {
     create: resolve(msg("Create a goal")),
+    createTracked: resolve(msg("Create goal and check progress")),
+    track: resolve(msg("Track progress")),
     update: resolve(msg("Edit goal")),
     complete: resolve(msg("Mark as completed")),
     reopen: resolve(msg("Reopen goal")),

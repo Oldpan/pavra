@@ -3,7 +3,8 @@ import {
   type PavraActivity,
   PavraGoalEvent,
   PavraGoalTaskLink,
-  PavraPlanProposal,
+  PavraPlanReview,
+  type PavraWatchProposal,
   PavraTaskId,
   ThreadId,
   type PavraWorkspaceChange,
@@ -16,7 +17,7 @@ const request = { threadId: ThreadId, fingerprint: PavraTaskId };
 const Pending = Schema.Struct({
   ...request,
   before: PavraTaskId,
-  proposal: PavraPlanProposal,
+  proposal: PavraPlanReview,
 });
 export type Pending = typeof Pending.Type;
 
@@ -70,7 +71,7 @@ export function retainActivity(
 export function planDependencies(
   workspace: StoredWorkspace,
   threadId: ThreadId,
-  proposal: PavraPlanProposal,
+  proposal: PavraPlanReview,
 ) {
   const goal = workspace.goals.find((row) => row.id === proposal.goalId);
   const parent = workspace.goals.find((row) => row.id === (proposal.parentId ?? goal?.parentId));
@@ -84,25 +85,45 @@ export function planDependencies(
         row.taskId === proposal.taskId,
     );
   const chatSpace =
-    proposal.action === "create"
+    proposal.action === "create" || proposal.action === "createTracked"
       ? workspace.chats.find((chat) => chat.threadId === threadId)?.spaceId
       : undefined;
-  return taskKey(
-    JSON.stringify([goal, parent, space?.title, space?.generation, Boolean(linked), chatSpace]),
-  );
+  const dependencies: unknown[] = [
+    goal,
+    parent,
+    space?.title,
+    space?.generation,
+    Boolean(linked),
+    chatSpace,
+  ];
+  if (proposal.action === "track") {
+    // A scheduled check may advance nextAt while the user reviews a proposal.
+    // A changed schedule or pause state must invalidate the review.
+    const watch = workspace.tracking?.watches.find(
+      (row) => row.goalId === proposal.goalId && row.threadId === threadId,
+    );
+    dependencies.push(watch?.schedule, watch?.staleDays, watch?.paused);
+  }
+  return taskKey(JSON.stringify(dependencies));
 }
 
-export function projectActivity(workspace: StoredWorkspace, threadId: ThreadId): PavraActivity {
+export function projectActivity(workspace: StoredWorkspace, threadId: ThreadId) {
   const { pending, events, links } = activityOf(workspace);
-  return {
+  const proposals: PavraActivity["proposals"][number][] = [];
+  const suggestions: PavraWatchProposal[] = [];
+  for (const row of pending) {
+    if (row.threadId !== threadId) continue;
+    const { proposal, before } = row;
+    const value =
+      before === planDependencies(workspace, threadId, proposal)
+        ? proposal
+        : { ...proposal, stale: true as const };
+    if ("staleDays" in value) suggestions.push(value);
+    else proposals.push(value);
+  }
+  const activity: PavraActivity = {
     threadId,
-    proposals: pending
-      .filter((entry) => entry.threadId === threadId)
-      .map(({ proposal, before }) =>
-        before === planDependencies(workspace, threadId, proposal)
-          ? proposal
-          : { ...proposal, stale: true as const },
-      ),
+    proposals,
     events: events
       .filter((event) => event.threadId === threadId)
       .slice(0, PAVRA_ACTIVITY_LIMITS.events)
@@ -111,6 +132,7 @@ export function projectActivity(workspace: StoredWorkspace, threadId: ThreadId):
       .filter((link) => link.threadId === threadId)
       .map(({ threadId: _owner, ...link }) => link),
   };
+  return { activity, suggestions };
 }
 
 function recordGoalEvent(

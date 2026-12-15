@@ -894,7 +894,7 @@ describe("personal assistant workspace", () => {
     ]);
   });
 
-  it("does not replay an approval, a task link, or a plan an older server cannot store", async () => {
+  it("does not replay a decision, private change or plan an older server cannot store", async () => {
     const proposalId = "a".repeat(64);
     const goalId = "10000000-0000-4000-8000-000000000010";
     const current: PavraWorkspace = {
@@ -964,6 +964,12 @@ describe("personal assistant workspace", () => {
         write,
       ),
     ).toBe(false);
-    expect(attempts).toEqual([5, 5, 5]);
+    for (const change of [
+      { action: "controlGoalWatch", goalId, response: "stop" },
+      { action: "removeResult", id: "c".repeat(64) },
+    ] as const) {
+      expect(await saveWorkspaceChange(current, change, () => raced, write)).toBe(false);
+    }
+    expect(attempts).toEqual([5, 5, 5, 5, 5]);
   });
 });

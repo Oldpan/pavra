@@ -819,6 +819,38 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         },
       ]);
 
+      const checkSchedule = {
+        requestId: "track-1",
+        startAt: "2035-06-12T19:00:00+08:00",
+        timeZone: "Asia/Shanghai",
+        repeat: "daily",
+        staleDays: 3,
+      };
+      const tracked = yield* side.call(PAVRA_GOAL_TOOL_NAME, {
+        ...checkSchedule,
+        action: "createTracked",
+        title: "Android release",
+      });
+      expect(tracked.result?.structuredContent).toEqual({
+        message: `plan:${sideThreadId}:createTracked`,
+      });
+      const monitor = yield* assistantProxy.call("tool_call", {
+        name: PAVRA_GOAL_TOOL_NAME,
+        arguments: { ...checkSchedule, action: "track", goalId: "goal-1", repeat: "weekly" },
+      });
+      expect(monitor.result?.structuredContent).toEqual({
+        message: `plan:${assistantThreadId}:track`,
+      });
+      expect(planCalls.slice(-2)).toEqual([
+        {
+          callerThreadId: sideThreadId,
+          input: { ...checkSchedule, action: "createTracked", title: "Android release" },
+        },
+        {
+          callerThreadId: assistantThreadId,
+          input: { ...checkSchedule, action: "track", goalId: "goal-1", repeat: "weekly" },
+        },
+      ]);
       for (const forgedArgs of [
         { action: "machines", role: "supervisor" },
         { action: "machines", threadId: supervisorThreadId },
@@ -834,6 +866,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         { action: "list", callerThreadId: sideThreadId },
         { action: "list", environmentId: remoteEnv },
         { action: "create", requestId: "r-1", title: "X", confirm: true },
+        { ...checkSchedule, action: "track", goalId: "goal-1", confirm: true },
       ]) {
         const forged = yield* assistant.call(PAVRA_GOAL_TOOL_NAME, forgedArgs);
         expect(forged.error?.message).toContain("Unknown argument");
@@ -881,7 +914,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       }
 
       expect(dispatchCalls).toHaveLength(2);
-      expect(planCalls).toHaveLength(4);
+      expect(planCalls).toHaveLength(6);
       const sideNotify = yield* side.call(PAVRA_TASK_TOOL_NAME, {
         action: "notify",
         machineId: "mac-studio",
@@ -1166,6 +1199,17 @@ it.effect("rejects invalid callers and ambiguous plans before invoking planning 
       { action: "update", ...write, title: "Ship", spaceId: "other" },
       { action: "complete", ...write, taskId: "other" },
       { action: "linkTask", ...write },
+      { action: "track", ...write },
+      {
+        action: "track",
+        ...write,
+        startAt: "2035-01-01T15:00:00Z",
+        timeZone: "UTC",
+        repeat: "once",
+      },
+      { action: "createTracked", title: "new", requestId: "x" },
+      { action: "list", staleDays: 1 },
+      { action: "create", title: "new", requestId: "x", staleDays: 7 },
     ]) {
       const { result } = yield* invokeDirect(PAVRA_GOAL_TOOL_NAME, personal, input);
       expect(result).toMatchObject({ code: "invalid_request" });

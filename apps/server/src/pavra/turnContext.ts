@@ -42,6 +42,7 @@ function sharedIdentity({ displayName, preferences }: StoredWorkspace) {
 function planningGuidance(bound: boolean) {
   return [
     "Use pavra_goal to list or propose shared goal changes and pavra_reminder to list or propose follow-up reminders for existing goals in this chat (use pavra_goal create for a new goal with a reminder).",
+    "For recurring progress checks use pavra_goal track on an existing goal or createTracked with a new title. Choose daily or weekly. Checks only inspect recorded updates and flag new problems here. They never contact machines or start work.",
     "Every write requires a stable requestId on retries and only creates a pending proposal in this chat for the user to confirm. Never self-confirm or claim it is already saved or dispatched.",
     "Clarify ambiguous times first, then pass startAt with an offset or Z, an IANA timeZone, and repeat.",
     "Shared goals are visible across all personal assistant chats; reminders stay in this chat.",

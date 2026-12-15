@@ -1,4 +1,5 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { pendingReviewsForChat } from "@t3tools/client-runtime/pavra/workspace";
 import {
   canCancelPavraTask,
   pavraTaskStatusTone,
@@ -13,6 +14,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS, type TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { useGT, useMessages } from "gt-react";
@@ -152,12 +154,12 @@ function TaskRow({
           <PavraTaskIcon unreachable={task.unreachable} />
           <span
             dir="auto"
-            className="min-w-0 flex-1 truncate text-sm/5 font-medium text-foreground"
+            className="line-clamp-2 min-w-0 flex-1 text-sm/5 font-medium text-foreground wrap-anywhere @min-[22rem]:line-clamp-1"
           >
             {task.title}
           </span>
           <span className="flex max-w-[42%] items-center gap-0.5 text-xs text-muted-foreground">
-            <span className="truncate">{copy.view}</span>
+            <span className="hidden truncate @min-[22rem]:inline">{copy.view}</span>
             <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
           </span>
         </span>
@@ -612,13 +614,15 @@ export function PavraTaskProgress({
   );
   const actions = useAssistantActions();
   const session = useAssistantSession();
-  const acopy = pavraActivityCopy(useMessages());
+  const m = useMessages();
+  const acopy = pavraActivityCopy(m);
+  const tcopy = pavraTrackingCopy(m);
   const proposals =
     session &&
     hasSessionActivity(session) &&
     session.threadRef.threadId === props.threadRef.threadId &&
     session.threadRef.environmentId === props.threadRef.environmentId
-      ? session.workspace.activity?.proposals
+      ? pendingReviewsForChat(session)
       : undefined;
   const first = proposals?.[0];
   const review =
@@ -635,7 +639,7 @@ export function PavraTaskProgress({
         </ComposerBanner.Icon>
         <ComposerBanner.Content aria-live="polite" className="flex-wrap gap-x-2 py-1">
           <span className="font-medium text-foreground">
-            {acopy.review} · {proposals.length}
+            {"staleDays" in first ? tcopy.reviewCheck : acopy.review} · {proposals.length}
           </span>
           <span className="min-w-0 flex-[1_1_10rem] truncate text-muted-foreground">
             {acopy.actions[first.action]} · <bdi>{first.title}</bdi>

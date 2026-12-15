@@ -10,8 +10,10 @@ import {
   OrchestrationDispatchCommandError,
   OrchestratorMcpFailure,
   PAVRA_TASK_HISTORY_MAX,
+  PAVRA_WORK_REPORTS_PAGE_SIZE,
   PavraTaskDetails,
   PavraTaskSummary,
+  PavraWorkOverview,
   PAVRA_SIDE_CHAT_PREFIX,
   ProjectId,
   ProviderInstanceId,
@@ -51,6 +53,7 @@ import { type Inbox, type Outbox, taskKey } from "./taskLedger.ts";
 
 const decodeSummary = Schema.decodeUnknownSync(PavraTaskSummary);
 const decodeDetails = Schema.decodeUnknownSync(PavraTaskDetails);
+const decodeOverview = Schema.decodeUnknownSync(PavraWorkOverview);
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const isMcpFailure = Schema.is(OrchestratorMcpFailure);
@@ -601,6 +604,13 @@ it.effect("returns typed errors on subscribe and details when host is unbound", 
     if (Result.isFailure(detailsResult)) {
       expect(isMcpFailure(detailsResult.failure)).toBe(true);
       expect(detailsResult.failure.code).toBe("capability_denied");
+    }
+
+    const overviewResult = yield* harness.engine.overview({ threadId }).pipe(Effect.result);
+    expect(Result.isFailure(overviewResult)).toBe(true);
+    if (Result.isFailure(overviewResult)) {
+      expect(isMcpFailure(overviewResult.failure)).toBe(true);
+      expect(overviewResult.failure.code).toBe("capability_denied");
     }
   }),
 );
@@ -2392,6 +2402,630 @@ it.effect(
           ThreadId.make("pavra-assistant-impostor"),
         ]) {
           expect(yield* Effect.isFailure(restarted.details(unauthorized, evictedId))).toBe(true);
+        }
+      }),
+    ),
+);
+
+it.effect(
+  "serves per-conversation work overview with real sync reachability, privacy isolation, archived read-only access, and restart reset",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const localProject = ProjectId.make("proj-local-secret");
+        const macSecret = "44".repeat(32);
+        const miniSecret = "55".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [localProject],
+          members: [
+            { name: "Mac", secretHex: macSecret },
+            { name: "Mini", secretHex: miniSecret },
+          ],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const mini = coordinatorNetwork.members[1]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [{ id: localProject, title: "Secret Repo", deletedAt: null, archivedAt: null }],
+        });
+        const member = yield* makeHarness({ network: memberNetwork });
+        const personal = coordinator.personalBinding!;
+        const supervisor = coordinator.supervisorBinding!;
+        const sideChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}33333333-3333-4333-8333-333333333333`,
+        );
+        const spaceChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}44444444-4444-4444-8444-444444444444`,
+        );
+        const deletedSide = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}55555555-5555-4555-8555-555555555555`,
+        );
+        const sideEntry = coordinator.registerSideChat(
+          sideChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-33333333`),
+        );
+        coordinator.registerSideChat(
+          spaceChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-44444444`),
+        );
+        const deletedEntry = coordinator.registerSideChat(
+          deletedSide,
+          ProjectId.make(`pavra-home-side-${personal.id}-55555555`),
+        );
+        deletedEntry.deleted = true;
+
+        // Member hosts, supervisors, ordinary threads, impostors, and deleted side chats are denied.
+        for (const call of [
+          member.engine.overview({ threadId: member.supervisorBinding!.threadId }),
+          member.engine.overview({ threadId: personal.threadId }),
+          coordinator.engine.overview({ threadId: supervisor.threadId }),
+          coordinator.engine.overview({ threadId: ThreadId.make("ordinary-thread") }),
+          coordinator.engine.overview({ threadId: ThreadId.make("pavra-assistant-impostor") }),
+          coordinator.engine.overview({
+            threadId: ThreadId.make(
+              `${PAVRA_SIDE_CHAT_PREFIX}99999999-9999-4999-8999-999999999999`,
+            ),
+          }),
+          coordinator.engine.overview({ threadId: deletedSide }),
+        ]) {
+          const outcome = yield* Effect.result(call);
+          expect(Result.isFailure(outcome)).toBe(true);
+          if (Result.isFailure(outcome)) {
+            expect(isMcpFailure(outcome.failure)).toBe(true);
+            expect(outcome.failure.code).toBe("capability_denied");
+          }
+        }
+
+        let peerCalls = 0;
+        let macMode: "working" | "offline" | "completed" = "working";
+        coordinator.setPeerSender((peer, body) =>
+          Effect.gen(function* () {
+            peerCalls += 1;
+            const req = decodeJson(body) as { readonly id: string };
+            if (peer.id === mini.id || macMode === "offline") {
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Supervisor offline.",
+              });
+            }
+            return encodeJson({
+              id: req.id,
+              status: macMode,
+              ...(macMode === "completed"
+                ? { result: "Mac build ready\nDetailed private log output" }
+                : {}),
+            });
+          }),
+        );
+
+        // Fresh coordinator: overview triggers zero network calls and reports local + unknown members with zero secrets.
+        const initialMain = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(peerCalls).toBe(0);
+        expect(initialMain).toEqual({
+          threadId: personal.threadId,
+          machines: [
+            { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
+            { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
+            { id: mini.id, name: "Mini", state: "unknown", lastContactAt: null },
+          ],
+          reports: [],
+          nextBeforeTaskId: null,
+        });
+        const initialJson = JSON.stringify(initialMain);
+        for (const secret of [
+          mac.token,
+          mac.origin,
+          mini.token,
+          mini.origin,
+          coordinatorNetwork.relayUrl,
+          coordinatorNetwork.registrationKey,
+          localProject,
+        ]) {
+          expect(initialJson).not.toContain(secret);
+        }
+
+        // Queue tasks to local Spark, Mac, and Mini: before tick, no remote machine has been contacted yet.
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: coordinatorNetwork.id,
+          requestId: "local-work",
+          text: "Audit local repo\nPrivate local details",
+        });
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "mac-work",
+          text: "Build Mac client\nPrivate mac prompt",
+        });
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: mini.id,
+          requestId: "mini-work",
+          text: "Check Mini host",
+        });
+        const localTaskId = taskKey(coordinatorNetwork.id, personal.id, "local-work");
+        const macTaskId = taskKey(coordinatorNetwork.id, personal.id, "mac-work");
+
+        const beforeTick = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(beforeTick.machines.map((m) => [m.name, m.state, m.lastContactAt])).toEqual([
+          ["Spark", "local", null],
+          ["Mac", "unknown", null],
+          ["Mini", "unknown", null],
+        ]);
+        expect(peerCalls).toBe(0);
+
+        const mainSub = yield* startSubscriber(coordinator.engine, personal.threadId);
+
+        // T1: Mac succeeds (working), Mini fails before any success, local Spark accepts locally.
+        yield* TestClock.adjust(Duration.seconds(10));
+        yield* coordinator.engine.tick;
+        const t1 = "1970-01-01T00:00:10.000Z";
+        const afterT1 = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(afterT1.machines).toEqual([
+          { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
+          { id: mac.id, name: "Mac", state: "contacted", lastContactAt: t1 },
+          { id: mini.id, name: "Mini", state: "unreachable", lastContactAt: null },
+        ]);
+        expect(afterT1.reports).toEqual([]);
+
+        // Side chat and space chat remain completely isolated from main chat's observed contact state.
+        for (const isolatedThread of [sideChat, spaceChat]) {
+          const isolated = decodeOverview(
+            yield* coordinator.engine.overview({ threadId: isolatedThread }),
+          );
+          expect(isolated.machines).toEqual([
+            { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
+            { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
+            { id: mini.id, name: "Mini", state: "unknown", lastContactAt: null },
+          ]);
+          expect(isolated.reports).toEqual([]);
+        }
+
+        // Complete local Spark task via local supervisor with a worker thread so we can verify worker redaction.
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.run(supervisor.threadId, {
+          action: "assign",
+          taskId: localTaskId,
+          projectId: localProject,
+          requestId: "w-local",
+          text: "Inspect local workspace",
+        });
+        const localWorkerId = ThreadId.make("pavra-worker-" + taskKey(localTaskId, "w-local"));
+        coordinator.setRunStatus(
+          localWorkerId,
+          taskKey(localTaskId, "w-local"),
+          "completed",
+          "Worker raw log",
+        );
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.run(supervisor.threadId, {
+          action: "report",
+          taskId: localTaskId,
+          text: "Local audit clean\nFull private supervisor report",
+        });
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* coordinator.engine.tick;
+        const tLocalSync = "1970-01-01T00:00:15.000Z";
+        // Drain pending subscription batches before steady-state poll check.
+        while ((yield* mainSub.pending) > 0) {
+          yield* mainSub.take;
+        }
+        // Also deliver the local terminal report so only Mac (working) and Mini (offline) remain active.
+        yield* coordinator.engine.tick;
+        while ((yield* mainSub.pending) > 0) {
+          yield* mainSub.take;
+        }
+
+        // T2: steady-state poll on Mac (status unchanged) refreshes lastContactAt in memory without rewriting ledger or spamming subscribers.
+        const inodeBeforeSteady = yield* coordinator.ledgerInode();
+        yield* TestClock.adjust(Duration.seconds(5));
+        const t2 = "1970-01-01T00:00:20.000Z";
+        yield* coordinator.engine.tick;
+        expect(yield* coordinator.ledgerInode()).toBe(inodeBeforeSteady);
+        expect(yield* mainSub.pending).toBe(0);
+        const afterT2 = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(afterT2.machines[1]).toEqual({
+          id: mac.id,
+          name: "Mac",
+          state: "contacted",
+          lastContactAt: t2,
+        });
+        expect(afterT2.reports).toHaveLength(1);
+        expect(afterT2.reports[0]!.id).toBe(localTaskId);
+        expect(afterT2.reports[0]!.reportPreview).toBe("Local audit clean");
+        expect(afterT2.reports[0]!.updatedAt).toBe(tLocalSync);
+        expect("text" in afterT2.reports[0]!).toBe(false);
+        expect("result" in afterT2.reports[0]!).toBe(false);
+        expect("workers" in afterT2.reports[0]!).toBe(false);
+        expect(JSON.stringify(afterT2)).not.toContain(localWorkerId);
+        expect(JSON.stringify(afterT2)).not.toContain("Full private supervisor report");
+
+        // T3: Mac disconnects -> state becomes unreachable while preserving T2 as lastContactAt.
+        macMode = "offline";
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* coordinator.engine.tick;
+        const afterDisconnect = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(afterDisconnect.machines[1]).toEqual({
+          id: mac.id,
+          name: "Mac",
+          state: "unreachable",
+          lastContactAt: t2,
+        });
+
+        // T4: Mac recovers and completes -> state returns to contacted at T4 and report appears newest first.
+        macMode = "completed";
+        yield* TestClock.adjust(Duration.seconds(5));
+        const t4 = "1970-01-01T00:00:30.000Z";
+        yield* coordinator.engine.tick;
+        const afterRecover = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(afterRecover.machines[1]).toEqual({
+          id: mac.id,
+          name: "Mac",
+          state: "contacted",
+          lastContactAt: t4,
+        });
+        expect(afterRecover.reports.map((item) => item.id)).toEqual([macTaskId, localTaskId]);
+        expect(afterRecover.reports[0]!.reportPreview).toBe("Mac build ready");
+        expect(JSON.stringify(afterRecover)).not.toContain("Detailed private log output");
+
+        // T5: local delivery tick for completed Mac task does not contact Mac or advance Mac's lastContactAt.
+        const peerCallsBeforeDelivery = peerCalls;
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* coordinator.engine.tick;
+        // Only Mini's still-pending task calls peerSender (1 call); Mac is already terminal and delivered locally.
+        expect(peerCalls).toBe(peerCallsBeforeDelivery + 1);
+        const afterDelivery = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(afterDelivery.machines[1]).toEqual({
+          id: mac.id,
+          name: "Mac",
+          state: "contacted",
+          lastContactAt: t4,
+        });
+
+        // Details remains the on-demand path for full request/report and never exposes local workers to personal chats.
+        const localDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, localTaskId),
+        );
+        expect(localDetails.result).toBe("Local audit clean\nFull private supervisor report");
+        expect(localDetails.workers).toEqual([]);
+
+        // Archived personal main and side chats retain read-only overview access with zero peer calls or disk writes.
+        coordinator.personalArchived = true;
+        sideEntry.archived = true;
+        const callsBeforeArchivedRead = peerCalls;
+        const inodeBeforeArchivedRead = yield* coordinator.ledgerInode();
+        const archivedMain = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        const archivedSide = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: sideChat }),
+        );
+        expect(archivedMain.reports.map((item) => item.id)).toEqual([macTaskId, localTaskId]);
+        expect(archivedSide.machines[1]).toEqual({
+          id: mac.id,
+          name: "Mac",
+          state: "unknown",
+          lastContactAt: null,
+        });
+        expect(peerCalls).toBe(callsBeforeArchivedRead);
+        expect(yield* coordinator.ledgerInode()).toBe(inodeBeforeArchivedRead);
+
+        // Restart resets in-memory contact state to unknown without fabricating timestamps from persisted reports.
+        yield* mainSub.stop;
+        coordinator.personalArchived = false;
+        const restarted = yield* coordinator.recreateEngine();
+        const inodeAfterRestart = yield* coordinator.ledgerInode();
+        const afterRestart = decodeOverview(
+          yield* restarted.overview({ threadId: personal.threadId }),
+        );
+        expect(yield* coordinator.ledgerInode()).toBe(inodeAfterRestart);
+        expect(afterRestart.machines).toEqual([
+          { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
+          { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
+          { id: mini.id, name: "Mini", state: "unknown", lastContactAt: null },
+        ]);
+        expect(afterRestart.reports.map((item) => item.id)).toEqual([macTaskId, localTaskId]);
+      }),
+    ),
+);
+
+it.effect(
+  "paginates v1 and timestamped reports stably beyond 8 items and rejects cross-chat or retired cursors",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const network = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          members: [{ name: "Mac", secretHex: "66".repeat(32) }],
+        });
+        const mac = network.members[0]!;
+        const harness = yield* makeHarness({ network });
+        const personal = harness.personalBinding!;
+        const supervisor = harness.supervisorBinding!;
+        const sideA = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}66666666-6666-4666-8666-666666666666`,
+        );
+        const sideB = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}77777777-7777-4777-8777-777777777777`,
+        );
+        const oldMain = ThreadId.make("pavra-assistant-replaced-main");
+        harness.registerSideChat(sideA, ProjectId.make(`pavra-home-side-${personal.id}-66666666`));
+        harness.registerSideChat(sideB, ProjectId.make(`pavra-home-side-${personal.id}-77777777`));
+
+        const unlinkedMachineId = taskKey("removed-member");
+        // 30 legacy v1 rows with no updatedAt/history + 2 tied-timestamp rows + 18 distinct-timestamp rows = 50 reports for sideA.
+        const v1Rows: Outbox[] = Array.from({ length: 30 }, (_, index) => ({
+          id: taskKey("sideA-v1", String(index)),
+          text: `Legacy v1 task ${index}\nPrivate body ${index}`,
+          machineId: index === 0 ? unlinkedMachineId : mac.id,
+          status: "completed",
+          assistant: sideA,
+          attempted: true,
+          returned: true,
+          result: `Legacy summary ${index}\nFull private output ${index}`,
+        }));
+        const tiedFirst: Outbox = {
+          id: taskKey("sideA-tied-1"),
+          text: "Tied task 1",
+          machineId: mac.id,
+          status: "completed",
+          assistant: sideA,
+          attempted: true,
+          returned: true,
+          result: "Tied summary 1",
+          updatedAt: "2026-12-15T00:00:10.000Z",
+        };
+        const tiedSecond: Outbox = {
+          id: taskKey("sideA-tied-2"),
+          text: "Tied task 2",
+          machineId: mac.id,
+          status: "failed",
+          assistant: sideA,
+          attempted: true,
+          returned: true,
+          result: "Tied summary 2",
+          updatedAt: "2026-12-15T00:00:10.000Z",
+        };
+        const timedRows: Outbox[] = Array.from({ length: 18 }, (_, index) => ({
+          id: taskKey("sideA-timed", String(index)),
+          text: `Timed task ${index}`,
+          machineId: mac.id,
+          status: "completed",
+          assistant: sideA,
+          attempted: true,
+          returned: true,
+          result: `Timed summary ${index}`,
+          updatedAt: `2026-12-15T00:01:${String(index).padStart(2, "0")}.000Z`,
+          history: [
+            { status: "completed", at: `2026-12-15T00:01:${String(index).padStart(2, "0")}.000Z` },
+          ],
+        }));
+        const activeSideA: Outbox = {
+          id: taskKey("sideA-active"),
+          text: "Still working",
+          machineId: mac.id,
+          status: "working",
+          assistant: sideA,
+          attempted: true,
+          returned: false,
+          updatedAt: "2026-12-15T00:05:00.000Z",
+        };
+        const cancelledNoResult: Outbox = {
+          id: taskKey("sideA-cancelled"),
+          text: "Cancelled task",
+          machineId: mac.id,
+          status: "cancelled",
+          assistant: sideA,
+          attempted: false,
+          returned: true,
+          updatedAt: "2026-12-15T00:04:00.000Z",
+        };
+        const sideBReport: Outbox = {
+          id: taskKey("sideB-report"),
+          text: "Side B secret",
+          machineId: mac.id,
+          status: "completed",
+          assistant: sideB,
+          attempted: true,
+          returned: true,
+          result: "Side B result",
+          updatedAt: "2026-12-15T00:03:00.000Z",
+        };
+        const mainReport: Outbox = {
+          id: taskKey("main-report"),
+          text: "Main chat report",
+          machineId: mac.id,
+          status: "completed",
+          assistant: personal.threadId,
+          attempted: true,
+          returned: true,
+          result: "Main result",
+          updatedAt: "2026-12-15T00:03:30.000Z",
+        };
+        const legacyMainReport: Outbox = {
+          id: taskKey("old-main-report"),
+          text: "Replaced main secret",
+          machineId: mac.id,
+          status: "completed",
+          assistant: oldMain,
+          attempted: true,
+          returned: true,
+          result: "Old main result",
+          updatedAt: "2026-12-15T00:03:45.000Z",
+        };
+
+        yield* harness.writeRawLedger({
+          version: 1,
+          machineId: network.id,
+          inbox: [],
+          outbox: [
+            ...v1Rows,
+            tiedFirst,
+            tiedSecond,
+            ...timedRows,
+            activeSideA,
+            cancelledNoResult,
+            sideBReport,
+            mainReport,
+            legacyMainReport,
+          ],
+        });
+        const inodeBefore = yield* harness.ledgerInode();
+
+        const expectedSideAOrder = [
+          ...timedRows.slice().reverse(),
+          tiedSecond,
+          tiedFirst,
+          ...v1Rows.slice().reverse(),
+        ].map((row) => row.id);
+        expect(expectedSideAOrder).toHaveLength(50);
+
+        // Existing subscribe behavior stays capped at active + 8 newest terminal rows.
+        const subSnap = yield* harness.engine
+          .subscribe(sideA)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        expect(subSnap).toHaveLength(9);
+
+        // Page 1 of overview does not rewrite the v1 ledger or invent timestamps/contact times.
+        const page1 = decodeOverview(yield* harness.engine.overview({ threadId: sideA }));
+        expect(yield* harness.ledgerInode()).toBe(inodeBefore);
+        expect(page1.machines).toEqual([
+          { id: network.id, name: "Spark", state: "local", lastContactAt: null },
+          { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
+        ]);
+        expect(page1.reports).toHaveLength(PAVRA_WORK_REPORTS_PAGE_SIZE);
+        expect(page1.reports.map((item) => item.id)).toEqual(expectedSideAOrder.slice(0, 24));
+        expect(page1.nextBeforeTaskId).toBe(expectedSideAOrder[23]);
+
+        // Add a brand-new completed report to sideA between page 1 and page 2: page 2 stays anchored cleanly.
+        harness.setPeerSender((_peer, body) =>
+          Effect.sync(() => {
+            const req = decodeJson(body) as { readonly id: string };
+            if (req.id === activeSideA.id) {
+              return encodeJson({ id: req.id, status: "working" });
+            }
+            return encodeJson({
+              id: req.id,
+              status: "completed",
+              result: "Arrived while paginating",
+            });
+          }),
+        );
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-12-15T00:10:00.000Z")),
+        );
+        yield* harness.engine.run(sideA, {
+          action: "notify",
+          machineId: mac.id,
+          requestId: "mid-scroll",
+          text: "Mid-scroll task",
+        });
+        yield* harness.engine.tick;
+
+        const page2 = decodeOverview(
+          yield* harness.engine.overview({
+            threadId: sideA,
+            beforeTaskId: page1.nextBeforeTaskId!,
+          }),
+        );
+        expect(page2.reports).toHaveLength(PAVRA_WORK_REPORTS_PAGE_SIZE);
+        expect(page2.reports.map((item) => item.id)).toEqual(expectedSideAOrder.slice(24, 48));
+        expect(page2.nextBeforeTaskId).toBe(expectedSideAOrder[47]);
+
+        const page3 = decodeOverview(
+          yield* harness.engine.overview({
+            threadId: sideA,
+            beforeTaskId: page2.nextBeforeTaskId!,
+          }),
+        );
+        expect(page3.reports).toHaveLength(2);
+        expect(page3.reports.map((item) => item.id)).toEqual(expectedSideAOrder.slice(48));
+        expect(page3.nextBeforeTaskId).toBeNull();
+        // Oldest v1 row preserves null updatedAt, omits history, and shows null machineName for unlinked host.
+        const oldest = page3.reports.at(-1)!;
+        expect(oldest.id).toBe(v1Rows[0]!.id);
+        expect(oldest.updatedAt).toBeNull();
+        expect("history" in oldest).toBe(false);
+        expect(oldest.machineName).toBeNull();
+        expect(oldest.reportPreview).toBe("Legacy summary 0");
+        expect(JSON.stringify(page3)).not.toContain("Full private output 0");
+
+        // Owner can still fetch full details of an evicted page-3 v1 report on demand; others cannot.
+        const oldestDetails = decodeDetails(yield* harness.engine.details(sideA, oldest.id));
+        expect(oldestDetails.result).toBe("Legacy summary 0\nFull private output 0");
+        expect(oldestDetails.workers).toEqual([]);
+        for (const foreignCaller of [personal.threadId, sideB, supervisor.threadId]) {
+          expect(yield* Effect.isFailure(harness.engine.details(foreignCaller, oldest.id))).toBe(
+            true,
+          );
+        }
+
+        // Cross-chat, legacy-chat, non-report, unknown, and empty cursors are all rejected with invalid_request.
+        for (const badQuery of [
+          { threadId: personal.threadId, beforeTaskId: page1.nextBeforeTaskId! },
+          { threadId: sideA, beforeTaskId: sideBReport.id },
+          { threadId: sideA, beforeTaskId: mainReport.id },
+          { threadId: sideA, beforeTaskId: legacyMainReport.id },
+          { threadId: sideA, beforeTaskId: activeSideA.id },
+          { threadId: sideA, beforeTaskId: cancelledNoResult.id },
+          { threadId: sideA, beforeTaskId: taskKey("nonexistent") },
+          { threadId: sideA, beforeTaskId: "" },
+        ]) {
+          const outcome = yield* Effect.result(harness.engine.overview(badQuery));
+          expect(Result.isFailure(outcome)).toBe(true);
+          if (Result.isFailure(outcome)) {
+            expect(isMcpFailure(outcome.failure)).toBe(true);
+            expect(outcome.failure.code).toBe("invalid_request");
+          }
+        }
+
+        // Replacing the main personal thread revokes the old main thread and rejects its cursor on the new main thread.
+        const replacedMainThread = ThreadId.make("pavra-assistant-new-main");
+        harness.personalBinding = {
+          ...personal,
+          threadId: replacedMainThread,
+        };
+        const oldMainDenied = yield* Effect.result(
+          harness.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(Result.isFailure(oldMainDenied)).toBe(true);
+        if (Result.isFailure(oldMainDenied)) {
+          expect(oldMainDenied.failure.code).toBe("capability_denied");
+        }
+        const newMainOverview = decodeOverview(
+          yield* harness.engine.overview({ threadId: replacedMainThread }),
+        );
+        expect(newMainOverview.reports).toEqual([]);
+        const oldCursorOnNewMain = yield* Effect.result(
+          harness.engine.overview({ threadId: replacedMainThread, beforeTaskId: mainReport.id }),
+        );
+        expect(Result.isFailure(oldCursorOnNewMain)).toBe(true);
+        if (Result.isFailure(oldCursorOnNewMain)) {
+          expect(oldCursorOnNewMain.failure.code).toBe("invalid_request");
         }
       }),
     ),

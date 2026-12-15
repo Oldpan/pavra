@@ -7,8 +7,8 @@ Use this checkout’s client and server, fresh test profiles and free loopback p
 ## Development
 
 - **Start** with `git status -sb` and `git fetch origin`. Preserve local changes. Base work on `origin/pavra/main`. Small fixes can land directly on `pavra/main`. Branch per feature or parallel task. Reserve `main` for [upstream sync](docs/operations/pavra.md#verification-and-upstream-sync).
-- **Spark** leads development, including backend, assistant and cross-machine tasks. Prefix dev, build and test commands with `.pavra-next/run`.
-- **Mac** handles Electron development, review and Android builds.
+- **Mac** leads day-to-day development across the backend, personal assistant, cross-machine features, Web, Electron and Android. Keep the main development session, Git work, reviews, builds and verification on Mac while it is available.
+- **Spark** remains the personal assistant host. From Mac, use an authorized remote connection to run Linux and cross-machine checks on Spark at the same commit. Prefix dev, build and test commands on Spark with `.pavra-next/run`. Keep runtime roles, private data and signing keys on their existing machines.
 - Maintain **English and Chinese** for new Pavra copy. Preserve existing translations and leave GT's generated English defaults for other locales.
 - **Before pushing**, run focused tests and `vp run check:changed <base-sha>`. Use GitHub noreply for author and committer. Sync code via GitHub. Hand off the branch, exact SHA, results and gaps.
 

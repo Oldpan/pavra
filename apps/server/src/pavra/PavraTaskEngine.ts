@@ -20,6 +20,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ServerConfig } from "../config.ts";
+import type { Binding } from "./assistantHome.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraDispatch, type PavraTaskInput } from "./PavraDispatch.ts";
 import { createMachineContactTracker, projectPersonalReportPage } from "./machineWork.ts";
@@ -88,6 +89,11 @@ export class PavraTaskEngine extends Context.Service<
       threadId: ThreadId,
       taskId: string,
     ) => Effect.Effect<PavraTaskDetails, OrchestratorMcpFailure>;
+    /** Internal recovery only. Never creates a task or contacts a member. */
+    readonly findRoutineTask: (
+      threadId: ThreadId,
+      requestId: string,
+    ) => Effect.Effect<Pick<PavraTaskSummary, "id" | "status"> | null, OrchestratorMcpFailure>;
     readonly overview: (
       input: PavraWorkQuery,
     ) => Effect.Effect<PavraWorkOverview, OrchestratorMcpFailure>;
@@ -194,6 +200,16 @@ function listTasks(rows: readonly (Inbox | Outbox)[], caller: ThreadId) {
   );
 }
 
+function notificationId(ledger: Ledger, binding: Binding, caller: ThreadId, requestId: string) {
+  // Preserve v1 retries without letting a replacement main chat adopt its
+  // predecessor's task. Recovery must use the very same key as dispatch.
+  const legacy = taskKey(ledger.machineId, binding.id, requestId);
+  return caller === binding.threadId &&
+    !ledger.outbox.some((task) => task.id === legacy && task.assistant !== caller)
+    ? legacy
+    : taskKey(ledger.machineId, binding.id, caller, requestId);
+}
+
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const assistant = yield* PavraAssistant;
@@ -207,6 +223,7 @@ export const make = Effect.gen(function* () {
       tick: Effect.void,
       subscribe: () => Stream.fail(denied("Bind this machine to a Pavra network first.")),
       details: Effect.fn("Pavra.unboundDetails")(() => offline),
+      findRoutineTask: Effect.fn("Pavra.unboundRoutineTask")(() => offline),
       overview: Effect.fn("Pavra.unboundOverview")(() => offline),
       readDelivery: Effect.fn("Pavra.unboundReadDelivery")(() => offline),
     });
@@ -633,14 +650,7 @@ export const make = Effect.gen(function* () {
                 "Select a bound member machine and supply a requestId and task text.",
               );
             const requestedRoutine = input.routine === true;
-            // Preserve v1 retries, but a replaced main chat may choose a request id
-            // that its predecessor already used. Never return that task to the new chat.
-            const legacy = taskKey(network.id, binding.id, input.requestId);
-            const id =
-              caller === binding.threadId &&
-              !ledger.outbox.some((t) => t.id === legacy && t.assistant !== caller)
-                ? legacy
-                : taskKey(network.id, binding.id, caller, input.requestId);
+            const id = notificationId(ledger, binding, caller, input.requestId);
             const existing = ledger.outbox.find((t) => t.id === id);
             if (existing) {
               if (
@@ -775,6 +785,21 @@ export const make = Effect.gen(function* () {
     const task = ledger.inbox.find((t) => t.id === taskId && t.supervisor === caller);
     if (!task) return yield* badRequest("Unknown supervisor task.");
     return projectSupervisorDetails(task, localMachine, yield* native.workerLinks(task.workers));
+  }, Effect.mapError(asFailure));
+
+  const findRoutineTask = Effect.fn("Pavra.findRoutineTask")(function* (
+    caller: ThreadId,
+    requestId: string,
+  ) {
+    const { role, binding } = yield* resolveCaller(caller);
+    if (role !== "personal")
+      return yield* denied("Only a personal chat can recover its scheduled tasks.");
+    const ledger = yield* locked(load);
+    const id = notificationId(ledger, binding, caller, requestId);
+    const row = ledger.outbox.find(
+      (task) => task.id === id && task.assistant === caller && task.routine === true,
+    );
+    return row ? { id: row.id, status: row.status } : null;
   }, Effect.mapError(asFailure));
 
   const overview = Effect.fn("Pavra.overview")(function* (input: PavraWorkQuery) {
@@ -1140,7 +1165,16 @@ export const make = Effect.gen(function* () {
       { discard: true, concurrency: 4 },
     );
   }).pipe(Effect.ignore);
-  return PavraTaskEngine.of({ run, receive, tick, subscribe, details, overview, readDelivery });
+  return PavraTaskEngine.of({
+    run,
+    receive,
+    tick,
+    subscribe,
+    details,
+    findRoutineTask,
+    overview,
+    readDelivery,
+  });
 });
 
 export const layer = Layer.effect(

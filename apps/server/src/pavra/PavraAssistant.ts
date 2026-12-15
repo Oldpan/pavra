@@ -1059,11 +1059,7 @@ export const make = Effect.gen(function* () {
         change.projectId !== null &&
         current.spaces.find((space) => space.id === change.id)?.projectId !== change.projectId
       ) {
-        if (
-          isPavraAssistantProject(change.projectId) ||
-          change.projectId === binding.projectId ||
-          change.projectId === supervisor?.projectId
-        ) {
+        if (isPavraAssistantProject(change.projectId) || change.projectId === binding.projectId) {
           return yield* failed("Choose a local non-assistant project for this space.");
         }
         const targetProject = yield* projects.getById(change.projectId);

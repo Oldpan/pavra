@@ -204,6 +204,7 @@ function makeHarness(options: {
   const tasksById = new Map<string, FakeEngineTask>();
   let nextRunFailure: OrchestratorMcpFailure | null = null;
   let nextDetailsFailure: OrchestratorMcpFailure | null = null;
+  let lookupUnavailable = false;
   let onNotifyHook: (() => Effect.Effect<void>) | null = null;
 
   const assistant: PavraAssistant["Service"] = {
@@ -321,6 +322,18 @@ function makeHarness(options: {
     receive: () => Effect.die("unused in routine tests"),
     tick: Effect.void,
     subscribe: () => Stream.die("unused in routine tests"),
+    findRoutineTask: (threadId, requestId) =>
+      Effect.suspend(() => {
+        if (lookupUnavailable)
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Task ledger unavailable",
+            }),
+          );
+        const task = tasksByKey.get(`${threadId}\0${requestId}`);
+        return Effect.succeed(task ? { id: task.id, status: task.status } : null);
+      }),
     details: (threadId, taskId) =>
       Effect.suspend(() => {
         detailsCalls.push({ threadId, taskId });
@@ -405,6 +418,9 @@ function makeHarness(options: {
     },
     failNextDetails(error: OrchestratorMcpFailure) {
       nextDetailsFailure = error;
+    },
+    setLookupUnavailable(value: boolean) {
+      lookupUnavailable = value;
     },
     setOnNotifyHook(hook: (() => Effect.Effect<void>) | null) {
       onNotifyHook = hook;
@@ -1931,6 +1947,104 @@ describe("PavraRoutines service", () => {
         });
         expect(dismissedRevoked.proposals).toEqual([]);
       }),
+  );
+
+  it.effect.each(["pause", "save", "pause with unreadable ledger"] as const)(
+    "preserves a submitted task when %s wins the restart race before the scheduler recovers",
+    (action) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const stateDir = yield* Effect.promise(makeTempStateDir);
+          const h = makeHarness({ stateDir });
+          const threadId = SIDE_THREAD;
+          const schedule = {
+            startAt: "2026-12-11T01:00:00.000Z",
+            repeat: "daily" as const,
+            timeZone: "UTC",
+          };
+          yield* TestClock.setTime(Date.parse("2026-12-11T00:55:00.000Z"));
+          const start = yield* h.buildRoutinesWithManualScheduler();
+          const change = {
+            action: "save" as const,
+            id: ROUTINE_1,
+            machineId: MAC_ID,
+            text: "Original checks",
+            schedule,
+            confirmed: true as const,
+          };
+          const saved = yield* start.service.update({ threadId, revision: 0, change });
+          // Crash after the engine committed the task but before the scheduler
+          // could replace its intent with the task ID.
+          const directory = routinesPaths(stateDir, BINDING_ID).directory;
+          h.setOnNotifyHook(() => Effect.promise(() => NodeFSP.chmod(directory, 0o500)));
+          yield* TestClock.setTime(Date.parse(schedule.startAt));
+          yield* start.registered[0]!.run.pipe(
+            Effect.ensuring(Effect.promise(() => NodeFSP.chmod(directory, 0o700))),
+          );
+          const firstId = [...h.tasksById.keys()][0]!;
+          expect(h.runCalls).toHaveLength(1);
+          expect(
+            (yield* Effect.promise(() => routinesStore(stateDir).read({ id: BINDING_ID })))
+              .routines[0]?.pendingDispatch,
+          ).toBeDefined();
+          const { service, registered } = yield* h.buildRoutinesWithManualScheduler();
+          yield* TestClock.adjust("1 minute");
+          const interruptedLookup = action === "pause with unreadable ledger";
+          h.setLookupUnavailable(interruptedLookup);
+          const edited = yield* service.update({
+            threadId,
+            revision: saved.revision,
+            change:
+              action !== "save"
+                ? { action: "pause", id: ROUTINE_1 }
+                : {
+                    ...change,
+                    text: "Updated checks",
+                    schedule: { ...schedule, startAt: "2026-12-12T02:00:00.000Z" },
+                  },
+          });
+          expect(edited.revision).toBe(saved.revision + 1);
+          expect(edited.items[0]!.paused).toBe(action !== "save");
+          const enabled =
+            action !== "save"
+              ? yield* service.update({
+                  threadId,
+                  revision: edited.revision,
+                  change: { action: "resume", id: ROUTINE_1 },
+                })
+              : edited;
+          expect(h.runCalls).toHaveLength(1);
+          yield* TestClock.setTime(Date.parse(enabled.items[0]!.nextAt));
+          yield* registered[0]!.run;
+          expect(h.runCalls).toHaveLength(1);
+          expect(h.tasksById.size).toBe(1);
+          if (interruptedLookup) {
+            const blocked = Option.getOrThrow(yield* firstSnapshot(service, threadId)).items[0]!;
+            expect(blocked.runs.map((run) => run.outcome)).toEqual(["failed"]);
+            h.setLookupUnavailable(false);
+            yield* TestClock.setTime(Date.parse(blocked.nextAt));
+            yield* registered[0]!.run;
+            expect(h.runCalls).toHaveLength(1);
+          } else {
+            expect(edited.items[0]!.runs).toEqual([
+              { at: schedule.startAt, outcome: "submitted", taskId: firstId },
+            ]);
+          }
+          const skipped = Option.getOrThrow(yield* firstSnapshot(service, threadId)).items[0]!;
+          expect(skipped.runs.map((run) => run.outcome)).toEqual([
+            "skipped",
+            interruptedLookup ? "failed" : "submitted",
+          ]);
+          h.setTaskStatus(firstId, "completed");
+          yield* TestClock.setTime(Date.parse(skipped.nextAt));
+          yield* registered[0]!.run;
+          expect(h.runCalls).toHaveLength(2);
+          expect(h.runCalls[1]?.input.text).toBe(
+            action === "save" ? "Updated checks" : change.text,
+          );
+          expect(h.runCalls[1]?.threadId).toBe(threadId);
+        }),
+      ),
   );
 
   it.effect(

@@ -58,6 +58,8 @@ import type { AgentRole, Binding } from "./assistantHome.ts";
 import { directDelivery } from "./directDelivery.ts";
 import { makeNativeTasks } from "./nativeTasks.ts";
 import { parseNetwork, type PavraNetwork } from "./network.ts";
+import { markPendingDispatch, routineDispatchRequestId } from "./routinesLogic.ts";
+import { routinesStore } from "./routinesStore.ts";
 import { PAVRA_OUTPUT_DIR_NAME, encodeBase64, sha256Hex } from "./taskDelivery.ts";
 import { PAVRA_TASK_DELIVERY_CHUNK_BYTES, type Inbox, type Outbox, taskKey } from "./taskLedger.ts";
 
@@ -706,6 +708,7 @@ it.effect("returns typed errors on subscribe and details when host is unbound", 
     const harness = yield* makeHarness({ network: null });
     const threadId = ThreadId.make("pavra-assistant-unbound");
     const taskId = taskKey("unbound", "1");
+    expect(yield* Effect.isFailure(harness.engine.findRoutineTask(threadId, "missing"))).toBe(true);
 
     const subResult = yield* harness.engine.subscribe(threadId).pipe(Stream.runHead, Effect.result);
     expect(Result.isFailure(subResult)).toBe(true);
@@ -4275,6 +4278,99 @@ it.effect(
 );
 
 it.effect(
+  "keeps the first member's real pending task when a recovered main-chat schedule switches members",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const network = buildNetwork({
+          role: "coordinator",
+          name: "Host",
+          members: [
+            { name: "First", secretHex: "51".repeat(32) },
+            { name: "Second", secretHex: "52".repeat(32) },
+          ],
+        });
+        const host = yield* makeHarness({ network });
+        const binding = host.personalBinding!;
+        const { threadId } = binding;
+        const start = (engine: typeof host.engine) =>
+          PavraRoutines.make.pipe(
+            Effect.provideService(ServerConfig, host.serverConfig),
+            Effect.provideService(PavraAssistant, host.assistantService),
+            Effect.provideService(PavraTaskEngine.PavraTaskEngine, engine),
+          );
+        const store = routinesStore(host.serverConfig.stateDir);
+        yield* TestClock.setTime(Date.parse("2026-12-10T12:00:00.000Z"));
+        const initial = yield* start(host.engine);
+        const schedule = {
+          startAt: "2026-12-10T13:00:00.000Z",
+          repeat: "daily" as const,
+          timeZone: "UTC",
+        };
+        const change = {
+          action: "save" as const,
+          id: "00000000-0000-4000-8000-000000000087",
+          machineId: network.members[0]!.id,
+          text: "Original check",
+          schedule,
+          confirmed: true as const,
+        };
+        const confirmed = yield* initial.update({ threadId, revision: 0, change });
+        const requestId = routineDispatchRequestId(
+          binding.id,
+          threadId,
+          change.id,
+          schedule.startAt,
+        );
+        const request = { machineId: change.machineId, text: change.text, requestId };
+        yield* TestClock.setTime(Date.parse(schedule.startAt));
+        // Recover from the two exact durable files left after dispatch, before
+        // the second schedule write. No member connection is needed to enqueue.
+        yield* Effect.promise(async () =>
+          store.write(
+            binding,
+            markPendingDispatch(await store.read(binding), threadId, change.id, {
+              ...request,
+              startedAt: schedule.startAt,
+              slotAt: schedule.startAt,
+            }),
+          ),
+        );
+        yield* host.engine.run(threadId, { ...request, action: "notify", routine: true });
+        const restarted = yield* host.recreateEngine();
+        const prior = yield* restarted.findRoutineTask(threadId, requestId);
+        expect(prior?.id).toBe(taskKey(network.id, binding.id, requestId));
+        const changed = yield* (yield* start(restarted)).update({
+          threadId,
+          revision: confirmed.revision,
+          change: {
+            ...change,
+            machineId: network.members[1]!.id,
+            text: "New check",
+            schedule: { ...schedule, startAt: "2026-12-11T14:00:00.000Z" },
+          },
+        });
+        expect(changed.items[0]?.runs[0]?.taskId).toBe(prior!.id);
+        yield* TestClock.setTime(Date.parse(changed.items[0]!.nextAt));
+        yield* Effect.gen(function* () {
+          const live = yield* start(yield* host.recreateEngine());
+          const after = Option.getOrThrow(
+            yield* live.subscribe(threadId).pipe(
+              Stream.filter((snapshot) => snapshot.items[0]!.runs.length >= 2),
+              Stream.runHead,
+            ),
+          );
+          expect(after.items[0]!.runs.map((run) => run.outcome)).toEqual(["skipped", "submitted"]);
+        }).pipe(Effect.provide(Scheduler.layer));
+        expect(yield* host.readRawLedger()).toMatchObject({
+          outbox: [{ id: prior!.id, machineId: change.machineId, text: change.text }],
+        });
+        expect(host.sentMessages).toEqual([]);
+      }),
+    ),
+);
+
+it.effect(
   "handles internal routine tasks without triggering extra personal agent turns while preserving ownership, idempotency, restart persistence, and manual dispatch",
   () =>
     Effect.scoped(
@@ -4416,6 +4512,22 @@ it.effect(
           (yield* coordinator.engine.run(sideChat, routineNotifyInput)).message,
         ) as { readonly taskId: string };
         expect(retried.taskId).toBe(routineTaskId);
+        const beforeLookup = yield* coordinator.ledgerInode();
+        expect(yield* coordinator.engine.findRoutineTask(sideChat, "nightly-1")).toEqual({
+          id: routineTaskId,
+          status: "pending",
+        });
+        expect(
+          yield* coordinator.engine.findRoutineTask(personal.threadId, "nightly-1"),
+        ).toBeNull();
+        expect(yield* coordinator.engine.findRoutineTask(sideChat, "never-dispatched")).toBeNull();
+        expect(
+          yield* Effect.isFailure(
+            member.engine.findRoutineTask(member.supervisorBinding!.threadId, "nightly-1"),
+          ),
+        ).toBe(true);
+        expect(yield* coordinator.ledgerInode()).toBe(beforeLookup);
+        expect(member.sentMessages).toEqual([]);
 
         // Duplicate requestId MUST NOT flip routine true -> undefined!
         const flipToManual = yield* Effect.result(
@@ -4440,6 +4552,7 @@ it.effect(
             text: "Manual check",
           })).message,
         ) as { readonly taskId: string };
+        expect(yield* coordinator.engine.findRoutineTask(personal.threadId, "manual-1")).toBeNull();
         const flipToRoutine = yield* Effect.result(
           coordinator.engine.run(personal.threadId, {
             action: "notify",
@@ -4525,6 +4638,10 @@ it.effect(
         const routineDetails = decodeDetails(yield* restarted.details(sideChat, routineTaskId));
         expect(routineDetails.status).toBe("completed");
         expect(routineDetails.result).toBe("Nightly passed");
+        expect(yield* restarted.findRoutineTask(sideChat, "nightly-1")).toEqual({
+          id: routineTaskId,
+          status: "completed",
+        });
         expect(routineDetails.deliveries).toHaveLength(1);
         expect("routine" in routineDetails).toBe(false);
         const routineOverview = decodeOverview(yield* restarted.overview({ threadId: sideChat }));

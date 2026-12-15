@@ -255,10 +255,36 @@ export const make = Effect.gen(function* () {
     if (!outcome.ok) {
       return yield* failed(outcome.message);
     }
+    let next = outcome.next;
     if (outcome.changed) {
-      yield* commitStore(caller.binding, outcome.next, nowMs);
+      const { change, threadId } = input;
+      if (change.action === "save" || change.action === "pause") {
+        // An edit can win the startup race after the task ledger committed
+        // but before the scheduler recorded the result. Never replay notify
+        // on an edit. Preserve the accepted run in the same revision.
+        const matches = (row: StoredRoutines["routines"][number]) =>
+          row.threadId === threadId && row.id === change.id;
+        const pending = stored.routines.find(matches)?.pendingDispatch;
+        if (pending) {
+          // A temporarily unreadable task ledger must not prevent pausing.
+          // lastDispatchedRequestId lets the next slot check again.
+          const accepted = yield* engine
+            .findRoutineTask(threadId, pending.requestId)
+            .pipe(Effect.orElseSucceed(() => null));
+          const edited = next.routines.find(matches);
+          if (accepted && edited) {
+            const { routines } = completeRoutineRun(next, threadId, change.id, {
+              run: { at: pending.startedAt, taskId: accepted.id, outcome: "submitted" },
+              nextAt: edited.nextAt,
+              activeTaskId: accepted.id,
+            });
+            next = { ...next, routines };
+          }
+        }
+      }
+      yield* commitStore(caller.binding, next, nowMs);
     }
-    return projectSnapshot(outcome.next, input.threadId, machines);
+    return projectSnapshot(next, input.threadId, machines);
   }, lock);
 
   const propose = Effect.fn("PavraRoutines.propose")(function* (
@@ -448,11 +474,18 @@ export const make = Effect.gen(function* () {
 
           let intent = live.pendingDispatch;
           if (intent === undefined) {
-            if (live.activeTaskId !== undefined) {
-              const detailsResult = yield* engine
-                .details(live.threadId, live.activeTaskId)
-                .pipe(Effect.result);
-              if (Result.isFailure(detailsResult)) {
+            // A previous edit, archive or disconnection may have interrupted
+            // recovery. Check the original request before allowing new work.
+            const detailsResult =
+              live.activeTaskId !== undefined
+                ? yield* Effect.result(engine.details(live.threadId, live.activeTaskId))
+                : live.lastDispatchedRequestId !== undefined
+                  ? yield* Effect.result(
+                      engine.findRoutineTask(live.threadId, live.lastDispatchedRequestId),
+                    )
+                  : null;
+            if (detailsResult) {
+              if (detailsResult._tag === "Failure") {
                 const updated = completeRoutineRun(current, live.threadId, live.id, {
                   run: { at: nowIso, taskId: null, outcome: "failed" },
                   nextAt,
@@ -466,10 +499,14 @@ export const make = Effect.gen(function* () {
                 current = updated;
                 continue;
               }
-              const status = detailsResult.success.status;
-              if (status === undefined || !isPavraTaskSettled(status)) {
+              const previousTask = detailsResult.success;
+              if (
+                previousTask &&
+                (previousTask.status === undefined || !isPavraTaskSettled(previousTask.status))
+              ) {
                 const updated = completeRoutineRun(current, live.threadId, live.id, {
                   run: { at: nowIso, taskId: null, outcome: "skipped" },
+                  activeTaskId: previousTask.id,
                   nextAt,
                   machineName: machine.name,
                 });

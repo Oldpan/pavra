@@ -645,7 +645,7 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
           )}
           <nav
             aria-label={model.session.workspace.displayName}
-            className="mx-auto flex w-full max-w-lg shrink-0 items-center justify-around gap-1 px-3 pt-1"
+            className="@container mx-auto grid w-full max-w-lg shrink-0 grid-cols-5 items-center gap-1 px-3 pt-1"
             style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
           >
             {assistantTabs.map((tab) => {
@@ -658,27 +658,27 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
                   aria-label={copy[tab]}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "flex min-h-11 min-w-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
+                    "flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
                     active
-                      ? "font-medium text-foreground sm:bg-foreground/8"
+                      ? "font-medium text-foreground @min-[28rem]:bg-foreground/8"
                       : "text-muted-foreground",
                   )}
                   onClick={() => model.show(tab)}
                 >
                   <span
                     className={cn(
-                      "inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full sm:size-auto",
-                      active && "max-sm:bg-foreground/10",
+                      "inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full @min-[28rem]:size-auto",
+                      active && "@max-[28rem]:bg-foreground/10",
                     )}
                   >
                     <Icon
                       aria-hidden
-                      className="size-5.5 sm:size-4.5"
+                      className="size-5.5 @min-[28rem]:size-4.5"
                       strokeWidth={active ? 2.6 : 1.8}
                       fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
                     />
                   </span>
-                  <span className="hidden sm:inline">
+                  <span className="hidden @min-[28rem]:inline">
                     {tab === "feed"
                       ? gt({ context: "short label for the assistant activity feed" })`Feed`
                       : copy[tab]}

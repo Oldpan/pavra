@@ -510,8 +510,9 @@ function AssistantWorkSheetBody({
   const canCreateAny = canReadOverview && (canDispatchTask || canUpdateRoutine);
 
   return (
-    <Sheet title={sheetTitle} dismissDisabled={busy} onClose={onClose}>
+    <Sheet title={sheetTitle} dismissDisabled={busy} onClose={onClose} androidInitiallyExpanded>
       <SheetScrollView
+        key={view.kind === "proposal" ? `proposal:${view.proposalId}` : view.kind}
         keyboardShouldPersistTaps="handled"
         automaticallyAdjustKeyboardInsets
         contentContainerStyle={{

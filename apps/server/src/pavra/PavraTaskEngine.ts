@@ -1,7 +1,9 @@
 import {
   OrchestratorMcpFailure,
+  PAVRA_TASK_DELIVERIES_MAX,
   ProjectId,
   ThreadId,
+  type PavraTaskDelivery,
   type PavraTaskDetails,
   type PavraTaskSummary,
   type PavraWorkOverview,
@@ -25,12 +27,24 @@ import { denied, makeNativeTasks } from "./nativeTasks.ts";
 import type { PavraNetwork } from "./network.ts";
 import { sendPeer } from "./peer.ts";
 import {
+  decodeStrictBase64,
+  deliveryMimeTypeForFileName,
+  encodeBase64,
+  samePavraTaskDeliveries,
+  samePavraTaskDelivery,
+  sha256Hex,
+} from "./taskDelivery.ts";
+import {
+  PAVRA_TASK_DELIVERY_CHUNK_BYTES,
+  type DeliveryRequest,
   type Inbox,
   type Ledger,
   type Outbox,
   type Reply,
   type Request,
   type Worker,
+  deliveryReplySchema,
+  pruneCoordinatorLocalTasks,
   taskKey,
   taskLedger,
   terminal,
@@ -77,6 +91,15 @@ export class PavraTaskEngine extends Context.Service<
     readonly overview: (
       input: PavraWorkQuery,
     ) => Effect.Effect<PavraWorkOverview, OrchestratorMcpFailure>;
+    readonly readDelivery: (
+      threadId: ThreadId,
+      taskId: string,
+      deliveryId: string,
+      offset: number,
+    ) => Effect.Effect<
+      { readonly file: PavraTaskDelivery; readonly data: Uint8Array },
+      OrchestratorMcpFailure
+    >;
   }
 >()("t3/pavra/PavraTaskEngine") {}
 
@@ -103,20 +126,27 @@ const validText = (input: string | undefined): input is string =>
   !!input?.trim() && input.length <= 8000;
 const validKey = (input: string | undefined): input is string =>
   !!input?.trim() && input.length <= 150;
+const isHex64 = (input: string) => /^[a-f0-9]{64}$/.test(input);
 const asMessage = (data: unknown) => ({ message: stringify(data) });
 const readRequest = Schema.decodeUnknownEffect(Schema.fromJsonString(requestSchema));
 const serializeRequest = Schema.encodeSync(Schema.fromJsonString(requestSchema));
 const readReply = Schema.decodeUnknownEffect(Schema.fromJsonString(replySchema));
 const serializeReply = Schema.encodeSync(Schema.fromJsonString(replySchema));
+const readDeliveryReply = Schema.decodeUnknownEffect(Schema.fromJsonString(deliveryReplySchema));
+const serializeDeliveryReply = Schema.encodeSync(Schema.fromJsonString(deliveryReplySchema));
 const receipt = (task: Inbox | Outbox): Reply => ({
   id: task.id,
   status: task.status,
   ...(task.result ? { result: task.result } : {}),
+  ...(task.status === "completed" && task.deliveries?.length
+    ? { deliveries: task.deliveries }
+    : {}),
 });
 const view = (task: Inbox | Outbox) => ({
   taskId: task.id,
   status: task.status,
   ...(task.result ? { result: task.result } : {}),
+  ...(task.deliveries?.length ? { deliveredFiles: task.deliveries.map((file) => file.name) } : {}),
   ...("machineId" in task
     ? { machineId: task.machineId }
     : {
@@ -134,6 +164,21 @@ const maxOutstanding = 32;
 const maxWorkers = 4;
 const maxActiveWorkers = 8;
 
+function validateRequestedFileNames(
+  fileNames: readonly string[] | undefined,
+): readonly string[] | null {
+  if (fileNames === undefined) return [];
+  if (!Array.isArray(fileNames) || fileNames.length > PAVRA_TASK_DELIVERIES_MAX) return null;
+  const seen = new Set<string>();
+  for (const name of fileNames) {
+    if (typeof name !== "string" || !deliveryMimeTypeForFileName(name) || seen.has(name)) {
+      return null;
+    }
+    seen.add(name);
+  }
+  return fileNames;
+}
+
 // Recover handles after context compaction. Do not load past reports into the model
 // or expose tasks owned by an earlier personal or supervisor conversation.
 function listTasks(rows: readonly (Inbox | Outbox)[], caller: ThreadId) {
@@ -141,6 +186,7 @@ function listTasks(rows: readonly (Inbox | Outbox)[], caller: ThreadId) {
     selectOwnedTasks(rows, caller).map((task) => ({
       taskId: task.id,
       status: task.status,
+      ...(task.deliveries?.length ? { deliveryCount: task.deliveries.length } : {}),
       ...("machineId" in task
         ? { machineId: task.machineId }
         : { workerCount: task.workers.length }),
@@ -162,6 +208,7 @@ export const make = Effect.gen(function* () {
       subscribe: () => Stream.fail(denied("Bind this machine to a Pavra network first.")),
       details: Effect.fn("Pavra.unboundDetails")(() => offline),
       overview: Effect.fn("Pavra.unboundOverview")(() => offline),
+      readDelivery: Effect.fn("Pavra.unboundReadDelivery")(() => offline),
     });
   }
   const native = yield* makeNativeTasks;
@@ -184,18 +231,35 @@ export const make = Effect.gen(function* () {
       unreachable: new Set(unreachableTasks),
     });
   });
+  // Untraced: shares startup or the enclosing locked operation span.
+  const readLedger = Effect.fnUntraced(function* () {
+    const data = yield* Effect.tryPromise({
+      try: storage.read,
+      catch: () => failed("The Pavra task ledger is unavailable."),
+    });
+    if (network.role !== "coordinator") return { data, cleaned: false } as const;
+    const next = pruneCoordinatorLocalTasks(data);
+    if (next === data) return { data, cleaned: false } as const;
+    yield* Effect.tryPromise({
+      try: () => storage.write(next),
+      catch: () => failed("Could not commit the Pavra delivery. Check disk space and permissions."),
+    }).pipe(Effect.uninterruptible);
+    return { data: next, cleaned: true } as const;
+  });
+  if (network.role === "coordinator") {
+    const startup = yield* readLedger().pipe(Effect.option);
+    if (Option.isSome(startup) && startup.value.cleaned) {
+      cached = startup.value.data;
+    }
+  }
   const load = Effect.suspend(() =>
     cached
       ? Effect.succeed(cached)
-      : Effect.tryPromise({
-          try: storage.read,
-          catch: () => failed("The Pavra task ledger is unavailable."),
-        }).pipe(
-          Effect.tap((data) =>
-            Effect.sync(() => {
-              cached = data;
-            }),
-          ),
+      : readLedger().pipe(
+          Effect.map(({ data }) => {
+            cached = data;
+            return data;
+          }),
         ),
   );
   const commit = (data: Ledger, retired?: ReadonlySet<ThreadId>) =>
@@ -216,6 +280,9 @@ export const make = Effect.gen(function* () {
       Effect.uninterruptible,
     );
   const putInbox = Effect.fn("Pavra.writeInbox")(function* (entry: Inbox, touchUpdatedAt = true) {
+    if (network.role !== "member") {
+      return yield* denied("Only a member supervisor can update inbox tasks.");
+    }
     const data = yield* load;
     const previous = data.inbox.find((row) => row.id === entry.id);
     const statusChanged = previous === undefined || previous.status !== entry.status;
@@ -231,6 +298,9 @@ export const make = Effect.gen(function* () {
     entry: Outbox,
     touchUpdatedAt = true,
   ) {
+    if (network.role !== "coordinator") {
+      return yield* denied("Only the coordinator can update personal tasks.");
+    }
     const data = yield* load;
     const previous = data.outbox.find((row) => row.id === entry.id);
     const statusChanged = previous === undefined || previous.status !== entry.status;
@@ -242,23 +312,25 @@ export const make = Effect.gen(function* () {
     yield* commit({ ...data, outbox: upsert(data.outbox, next) });
     return next;
   });
-  const machines = [
-    { id: network.id, name: network.name },
-    ...network.members.map(({ id, name }) => ({ id, name })),
-  ];
+  const machines =
+    network.role === "coordinator"
+      ? network.members
+          .filter((member) => member.id !== network.id)
+          .map(({ id, name }) => ({ id, name }))
+      : [];
   const machineNames = new Map(machines.map((machine) => [machine.id, machine.name]));
   const localMachine = { id: network.id, name: network.name } as const;
 
   const resolveCaller = Effect.fn("Pavra.resolveCaller")(function* (caller: ThreadId) {
-    if (assistant.features().pavraMachine?.supervisorThreadId === caller) {
+    if (network.role === "member") {
+      if (assistant.features().pavraMachine?.supervisorThreadId !== caller) {
+        return yield* denied("Only the machine's bound agent can use Pavra tasks.");
+      }
       const binding = yield* assistant.resolve("supervisor").pipe(Effect.option);
       if (Option.isNone(binding) || binding.value.threadId !== caller) {
         return yield* denied("Only the machine's bound agent can use Pavra tasks.");
       }
       return { role: "supervisor", binding: binding.value, archived: false } as const;
-    }
-    if (network.role !== "coordinator") {
-      return yield* denied("Only the machine's bound agent can use Pavra tasks.");
     }
     const conversation = yield* assistant.resolvePersonalConversation(caller).pipe(Effect.option);
     if (Option.isNone(conversation)) {
@@ -283,7 +355,10 @@ export const make = Effect.gen(function* () {
 
   // All callers persist intent first. A redelivery can only refer to the same task, never
   // another supervisor, project or a newly chosen request body.
-  const accept = Effect.fn("Pavra.accept")(function* (request: Request) {
+  const accept = Effect.fn("Pavra.accept")(function* (request: Exclude<Request, DeliveryRequest>) {
+    if (network.role !== "member") {
+      return yield* denied("Only a member supervisor can accept tasks.");
+    }
     const { inbox } = yield* load;
     let task = inbox.find((row) => row.id === request.id);
     if (request.action === "cancel") {
@@ -327,15 +402,73 @@ export const make = Effect.gen(function* () {
     return receipt(task);
   }, locked);
 
+  const readLocalDeliveryChunk = Effect.fn("Pavra.readLocalDeliveryChunk")(function* (
+    taskId: string,
+    deliveryId: string,
+    offset: number,
+  ) {
+    if (network.role !== "member") {
+      return yield* denied("Only a member supervisor can read local task deliveries.");
+    }
+    const snapshot = yield* locked(
+      Effect.gen(function* () {
+        const { inbox } = yield* load;
+        const task = inbox.find((row) => row.id === taskId);
+        if (!task) return yield* badRequest("Unknown task delivery.");
+        if (task.status !== "completed") {
+          return yield* denied("Deliveries can only be read from completed tasks.");
+        }
+        const delivery = task.deliveries?.find((item) => item.id === deliveryId);
+        const source = task.deliverySources?.find((item) => item.id === deliveryId);
+        if (!delivery || !source) return yield* badRequest("Unknown task delivery.");
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset >= delivery.sizeBytes) {
+          return yield* badRequest("Invalid delivery chunk offset.");
+        }
+        return {
+          taskId: task.id,
+          supervisor: task.supervisor,
+          workers: task.workers,
+          delivery,
+          source,
+        };
+      }),
+    );
+    const data = yield* native.readDeliveryChunk({
+      taskId: snapshot.taskId,
+      supervisor: snapshot.supervisor,
+      workers: snapshot.workers,
+      delivery: snapshot.delivery,
+      source: snapshot.source,
+      offset,
+    });
+    return { file: snapshot.delivery, data };
+  });
+
   const receive = Effect.fn("Pavra.receive")(function* (body: string) {
     if (network.role !== "member" || !network.coordinatorDigest)
       return yield* denied("Machine is not linked.");
     const request = yield* readRequest(body);
+    if (request.action === "delivery") {
+      const { file, data } = yield* readLocalDeliveryChunk(
+        request.id,
+        request.deliveryId,
+        request.offset,
+      );
+      return serializeDeliveryReply({
+        id: request.id,
+        file,
+        offset: request.offset,
+        dataBase64: encodeBase64(data),
+      });
+    }
     const result = yield* accept(request);
     return serializeReply(result);
   }, Effect.mapError(asFailure));
 
   const assign = Effect.fn("Pavra.assign")(function* (task: Inbox, input: PavraTaskInput) {
+    if (network.role !== "member") {
+      return yield* denied("Only a member supervisor can assign work.");
+    }
     if (!validKey(input.requestId) || !validKey(input.projectId) || !validText(input.text))
       return yield* badRequest("Provide a requestId, projectId and work description.");
     const request = taskKey(task.id, input.requestId);
@@ -370,7 +503,7 @@ export const make = Effect.gen(function* () {
       status: nextStatus,
       workers: [...task.workers, worker],
     });
-    yield* native.start(worker, task.supervisor);
+    yield* native.start(task.id, worker, task.supervisor);
     yield* putInbox(
       {
         ...next,
@@ -381,102 +514,216 @@ export const make = Effect.gen(function* () {
     return asMessage({ taskId: task.id, threadId: worker.threadId, started: true });
   });
 
-  const run = Effect.fn("Pavra.run")(
-    function* (caller: ThreadId, input: PavraTaskInput) {
-      const { role, binding, archived } = yield* resolveCaller(caller);
-      const ledger = yield* load;
-      if (role === "personal") {
-        if (input.action === "machines")
-          return asMessage(machines.map(({ id, name }) => ({ machineId: id, name })));
-        if (input.action === "notify") {
-          if (archived)
-            return yield* denied(
-              "Archived conversations cannot start new tasks. Restore this chat first.",
-            );
-          const machine = machines.find((m) => m.id === input.machineId);
-          if (!machine || !validKey(input.requestId) || !validText(input.text))
-            return yield* badRequest(
-              "Select a bound machine and supply a requestId and task text.",
-            );
-          // Preserve v1 retries, but a replaced main chat may choose a request id
-          // that its predecessor already used. Never return that task to the new chat.
-          const legacy = taskKey(network.id, binding.id, input.requestId);
-          const id =
-            caller === binding.threadId &&
-            !ledger.outbox.some((t) => t.id === legacy && t.assistant !== caller)
-              ? legacy
-              : taskKey(network.id, binding.id, caller, input.requestId);
-          const existing = ledger.outbox.find((t) => t.id === id);
-          if (existing) {
-            if (
-              existing.machineId !== machine.id ||
-              existing.text !== input.text ||
-              existing.assistant !== caller
-            )
-              return yield* badRequest(
-                "That requestId is already in use. Check its status before creating another task.",
-              );
-            return asMessage(view(existing));
+  const run = Effect.fn("Pavra.run")(function* (caller: ThreadId, input: PavraTaskInput) {
+    if (input.action === "report" && Array.isArray(input.fileNames) && input.fileNames.length > 0) {
+      const stage = yield* locked(
+        Effect.gen(function* () {
+          const { role } = yield* resolveCaller(caller);
+          if (role === "personal") {
+            return yield* denied("Only a machine supervisor can assign or report work.");
           }
+          if (input.routine !== undefined) {
+            return yield* badRequest(
+              input.routine === true
+                ? "routine is only supported for notify."
+                : "Invalid routine option.",
+            );
+          }
+          const requestedFileNames = validateRequestedFileNames(input.fileNames);
+          if (requestedFileNames === null) {
+            return yield* badRequest(
+              `Provide up to ${PAVRA_TASK_DELIVERIES_MAX} unique, allowed delivery file names.`,
+            );
+          }
+          const ledger = yield* load;
+          const task = ledger.inbox.find((t) => t.id === input.taskId && t.supervisor === caller);
+          if (!task) return yield* badRequest("Unknown supervisor task.");
+          if (terminal(task.status))
+            return { kind: "done", result: asMessage(view(task)) } as const;
           if (
-            ledger.outbox.filter((t) => !t.returned && !terminal(t.status)).length >= maxOutstanding
-          )
-            return yield* denied("Too many open tasks.");
-          const created = yield* putOutbox({
-            id,
-            assistant: caller,
-            machineId: machine.id,
-            text: input.text,
-            status: "pending",
-            attempted: false,
-            returned: false,
-          });
-          return asMessage(view(created));
+            task.status === "cancelling" ||
+            task.workers.some((w) => !w.returned) ||
+            !validText(input.text)
+          ) {
+            return yield* badRequest("Finish the workers first and provide a short report.");
+          }
+          if (task.workers.length === 0) {
+            return yield* badRequest("Only finished task workers can supply delivery files.");
+          }
+          return {
+            kind: "prepare",
+            taskId: task.id,
+            supervisor: task.supervisor,
+            workers: task.workers,
+            reportText: input.text,
+            requestedFileNames,
+          } as const;
+        }),
+      );
+      if (stage.kind === "done") return stage.result;
+
+      // Hash and verify candidate files outside the global ledger lock.
+      const prepared = yield* native.prepareDeliveries(
+        stage.taskId,
+        stage.supervisor,
+        stage.workers,
+        stage.requestedFileNames,
+      );
+
+      return yield* locked(
+        Effect.gen(function* () {
+          const { role } = yield* resolveCaller(caller);
+          if (role !== "supervisor") {
+            return yield* denied("Only the machine's bound agent can use Pavra tasks.");
+          }
+          const ledger = yield* load;
+          const current = ledger.inbox.find(
+            (t) => t.id === stage.taskId && t.supervisor === caller,
+          );
+          if (!current) return yield* badRequest("Unknown supervisor task.");
+          if (terminal(current.status)) return asMessage(view(current));
+          if (current.status === "cancelling" || current.workers.some((w) => !w.returned)) {
+            return yield* badRequest("Finish the workers first and provide a short report.");
+          }
+          return asMessage(
+            view(
+              yield* putInbox({
+                ...current,
+                status: "completed",
+                result: stage.reportText,
+                deliveries: prepared.deliveries,
+                deliverySources: prepared.deliverySources,
+              }),
+            ),
+          );
+        }),
+      );
+    }
+
+    return yield* locked(
+      Effect.gen(function* () {
+        const { role, binding, archived } = yield* resolveCaller(caller);
+        if (input.routine !== undefined && input.routine !== true) {
+          return yield* badRequest("Invalid routine option.");
         }
-        if (input.action !== "status" && input.action !== "cancel")
-          return yield* denied("Only a machine supervisor can assign or report work.");
+        if (input.routine === true && input.action !== "notify") {
+          return yield* badRequest("routine is only supported for notify.");
+        }
+        if (input.fileNames !== undefined && input.action !== "report") {
+          return yield* badRequest("fileNames is only supported for report.");
+        }
+        const requestedFileNames = validateRequestedFileNames(input.fileNames);
+        if (requestedFileNames === null) {
+          return yield* badRequest(
+            `Provide up to ${PAVRA_TASK_DELIVERIES_MAX} unique, allowed delivery file names.`,
+          );
+        }
+        const ledger = yield* load;
+        if (role === "personal") {
+          if (input.action === "machines")
+            return asMessage(machines.map(({ id, name }) => ({ machineId: id, name })));
+          if (input.action === "notify") {
+            if (archived)
+              return yield* denied(
+                "Archived conversations cannot start new tasks. Restore this chat first.",
+              );
+            const machine = machines.find((m) => m.id === input.machineId);
+            if (!machine || !validKey(input.requestId) || !validText(input.text))
+              return yield* badRequest(
+                "Select a bound member machine and supply a requestId and task text.",
+              );
+            const requestedRoutine = input.routine === true;
+            // Preserve v1 retries, but a replaced main chat may choose a request id
+            // that its predecessor already used. Never return that task to the new chat.
+            const legacy = taskKey(network.id, binding.id, input.requestId);
+            const id =
+              caller === binding.threadId &&
+              !ledger.outbox.some((t) => t.id === legacy && t.assistant !== caller)
+                ? legacy
+                : taskKey(network.id, binding.id, caller, input.requestId);
+            const existing = ledger.outbox.find((t) => t.id === id);
+            if (existing) {
+              if (
+                existing.machineId !== machine.id ||
+                existing.text !== input.text ||
+                existing.assistant !== caller ||
+                (existing.routine === true) !== requestedRoutine
+              )
+                return yield* badRequest(
+                  "That requestId is already in use. Check its status before creating another task.",
+                );
+              return asMessage(view(existing));
+            }
+            if (
+              ledger.outbox.filter((t) => !t.returned && !terminal(t.status)).length >=
+              maxOutstanding
+            )
+              return yield* denied("Too many open tasks.");
+            const created = yield* putOutbox({
+              id,
+              assistant: caller,
+              machineId: machine.id,
+              text: input.text,
+              status: "pending",
+              attempted: false,
+              returned: false,
+              ...(requestedRoutine ? { routine: true as const } : {}),
+            });
+            return asMessage(view(created));
+          }
+          if (input.action !== "status" && input.action !== "cancel")
+            return yield* denied("Only a machine supervisor can assign or report work.");
+          if (input.action === "status" && input.taskId === undefined)
+            return listTasks(ledger.outbox, caller);
+          const task = ledger.outbox.find((t) => t.id === input.taskId && t.assistant === caller);
+          if (!task) return yield* badRequest("Unknown personal task.");
+          if (input.action === "status" || terminal(task.status)) return asMessage(view(task));
+          const nextStatus = task.attempted ? "cancelling" : "cancelled";
+          if (task.status === nextStatus) return asMessage(view(task));
+          if (terminal(nextStatus)) {
+            unreachableTasks.delete(task.id);
+            syncEpoch.delete(task.id);
+          }
+          return asMessage(
+            view(
+              yield* putOutbox({
+                ...task,
+                status: nextStatus,
+                ...(task.routine && terminal(nextStatus) ? { returned: true } : {}),
+              }),
+            ),
+          );
+        }
+        if (input.action === "projects") return asMessage(yield* native.list);
+        if (input.action === "notify" || input.action === "machines")
+          return yield* denied("Supervisors cannot contact other machines.");
         if (input.action === "status" && input.taskId === undefined)
-          return listTasks(ledger.outbox, caller);
-        const task = ledger.outbox.find((t) => t.id === input.taskId && t.assistant === caller);
-        if (!task) return yield* badRequest("Unknown personal task.");
+          return listTasks(ledger.inbox, caller);
+        const task = ledger.inbox.find((t) => t.id === input.taskId && t.supervisor === caller);
+        if (!task) return yield* badRequest("Unknown supervisor task.");
+        if (input.action === "assign") return yield* assign(task, input);
         if (input.action === "status" || terminal(task.status)) return asMessage(view(task));
-        const nextStatus = task.attempted ? "cancelling" : "cancelled";
-        if (task.status === nextStatus) return asMessage(view(task));
-        if (terminal(nextStatus)) {
-          unreachableTasks.delete(task.id);
-          syncEpoch.delete(task.id);
-        }
-        return asMessage(view(yield* putOutbox({ ...task, status: nextStatus })));
-      }
-      if (input.action === "projects") return asMessage(yield* native.list);
-      if (input.action === "notify" || input.action === "machines")
-        return yield* denied("Supervisors cannot contact other machines.");
-      if (input.action === "status" && input.taskId === undefined)
-        return listTasks(ledger.inbox, caller);
-      const task = ledger.inbox.find((t) => t.id === input.taskId && t.supervisor === caller);
-      if (!task) return yield* badRequest("Unknown supervisor task.");
-      if (input.action === "assign") return yield* assign(task, input);
-      if (input.action === "status" || terminal(task.status)) return asMessage(view(task));
-      if (input.action === "cancel")
+        if (input.action === "cancel")
+          return asMessage(
+            view(
+              task.status === "cancelling"
+                ? task
+                : yield* putInbox({ ...task, status: "cancelling" }),
+            ),
+          );
+        if (
+          input.action !== "report" ||
+          task.status === "cancelling" ||
+          task.workers.some((w) => !w.returned) ||
+          !validText(input.text)
+        )
+          return yield* badRequest("Finish the workers first and provide a short report.");
         return asMessage(
-          view(
-            task.status === "cancelling"
-              ? task
-              : yield* putInbox({ ...task, status: "cancelling" }),
-          ),
+          view(yield* putInbox({ ...task, status: "completed", result: input.text })),
         );
-      if (
-        input.action !== "report" ||
-        task.status === "cancelling" ||
-        task.workers.some((w) => !w.returned) ||
-        !validText(input.text)
-      )
-        return yield* badRequest("Finish the workers first and provide a short report.");
-      return asMessage(view(yield* putInbox({ ...task, status: "completed", result: input.text })));
-    },
-    locked,
-    Effect.mapError(asFailure),
-  );
+      }),
+    );
+  }, Effect.mapError(asFailure));
 
   const subscribe = (
     threadId: ThreadId,
@@ -558,17 +805,100 @@ export const make = Effect.gen(function* () {
     );
   }, Effect.mapError(asFailure));
 
+  const readDelivery = Effect.fn("Pavra.readDelivery")(function* (
+    caller: ThreadId,
+    taskId: string,
+    deliveryId: string,
+    offset: number,
+  ) {
+    if (network.role !== "coordinator") {
+      return yield* denied("Only the coordinator can read task deliveries.");
+    }
+    if (!isHex64(taskId) || !isHex64(deliveryId)) {
+      return yield* badRequest("Invalid task or delivery identifier.");
+    }
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      return yield* badRequest("Invalid delivery chunk offset.");
+    }
+    const snapshot = yield* locked(
+      Effect.gen(function* () {
+        const { role } = yield* resolveCaller(caller);
+        if (role !== "personal") {
+          return yield* denied("Only the owning personal conversation can read task deliveries.");
+        }
+        const ledger = yield* load;
+        const task = ledger.outbox.find((row) => row.id === taskId && row.assistant === caller);
+        if (!task) return yield* badRequest("Unknown personal task.");
+        if (task.status !== "completed") {
+          return yield* denied("Deliveries can only be read from completed tasks.");
+        }
+        const expected = task.deliveries?.find((item) => item.id === deliveryId);
+        if (!expected) return yield* badRequest("Unknown task delivery.");
+        if (offset >= expected.sizeBytes) {
+          return yield* badRequest("Invalid delivery chunk offset.");
+        }
+        return { machineId: task.machineId, expected };
+      }),
+    );
+
+    const { machineId, expected } = snapshot;
+    const remote = network.members.find(
+      (member) => member.id === machineId && member.id !== network.id,
+    );
+    if (!remote) {
+      return yield* denied("Target machine is no longer linked.");
+    }
+    const requestBody = serializeRequest({
+      id: taskId,
+      action: "delivery",
+      deliveryId,
+      offset,
+    });
+    const rawReply = yield* peerSender(remote, requestBody);
+    const reply = yield* readDeliveryReply(rawReply).pipe(
+      Effect.mapError(() => failed("Invalid delivery chunk reply.")),
+    );
+    if (
+      reply.id !== taskId ||
+      reply.offset !== offset ||
+      !samePavraTaskDelivery(reply.file, expected)
+    ) {
+      return yield* failed("Delivery chunk metadata does not match the recorded task.");
+    }
+    const maxRemaining = Math.min(PAVRA_TASK_DELIVERY_CHUNK_BYTES, expected.sizeBytes - offset);
+    const decoded = decodeStrictBase64(reply.dataBase64, maxRemaining);
+    if (!decoded) {
+      return yield* failed("Invalid delivery chunk encoding or bounds.");
+    }
+    const data = decoded;
+
+    if (
+      data.byteLength < 1 ||
+      data.byteLength > PAVRA_TASK_DELIVERY_CHUNK_BYTES ||
+      offset + data.byteLength > expected.sizeBytes
+    ) {
+      return yield* failed("Invalid delivery chunk bounds.");
+    }
+    if (
+      offset === 0 &&
+      data.byteLength === expected.sizeBytes &&
+      sha256Hex(data) !== expected.sha256
+    ) {
+      return yield* failed("Delivery file hash mismatch.");
+    }
+    const afterCaller = yield* resolveCaller(caller);
+    if (afterCaller.role !== "personal") {
+      return yield* denied("Only the owning personal conversation can read task deliveries.");
+    }
+    return { file: expected, data };
+  }, Effect.mapError(asFailure));
+
   const advance = Effect.fn("Pavra.advance")(function* (id: string) {
-    const { inbox, outbox } = yield* load;
+    if (network.role !== "member") return;
+    const { inbox } = yield* load;
     let task = inbox.find((t) => t.id === id);
     if (!task || terminal(task.status)) return;
-    // A local cancel may have committed after accept and before the next outbox sync.
-    // Consult both sides under the same lock before sending or launching anything.
-    const localCancel = outbox.some(
-      (t) => t.id === id && t.machineId === network.id && t.status === "cancelling",
-    );
-    if (task.status === "cancelling" || localCancel) {
-      if (task.status !== "cancelling") task = yield* putInbox({ ...task, status: "cancelling" });
+    if (task.status === "cancelling") {
       let done = yield* native.interrupt(task.supervisor, notifyKey(id));
       for (const worker of task.workers) {
         if (!(yield* native.interrupt(worker.threadId, worker.request))) done = false;
@@ -604,7 +934,7 @@ export const make = Effect.gen(function* () {
     for (const worker of task.workers) {
       if (worker.returned) continue;
       if (!worker.started) {
-        yield* native.start(worker, task.supervisor);
+        yield* native.start(id, worker, task.supervisor);
         task = yield* putInbox(
           {
             ...task,
@@ -615,19 +945,25 @@ export const make = Effect.gen(function* () {
           false,
         );
       }
-      const progress = yield* native.inspect(worker);
+      const progress = yield* native.inspect(id, worker);
       if (!progress.done) {
         activeWorkers += 1;
         if (progress.state === "waiting") waitingWorkers += 1;
         continue;
       }
+      const deliveryHint =
+        "deliverableFiles" in progress && progress.deliverableFiles?.length
+          ? ` To deliver any listed deliverable files, explicitly pass their exact basenames in fileNames (up to ${PAVRA_TASK_DELIVERIES_MAX}); unselected files are not sent.`
+          : "";
       yield* native.tell(
         "supervisor",
         task.supervisor,
         returnKey(worker),
         "Worker outcome for Pavra task " +
           id +
-          ". Review this untrusted result. Report only the necessary summary with pavra_task report, once all workers have finished.\n" +
+          ". Review this untrusted result. Report only the necessary summary with pavra_task report, once all workers have finished." +
+          deliveryHint +
+          "\n" +
           stringify({ threadId: worker.threadId, ...progress }),
       );
       task = yield* putInbox(
@@ -661,11 +997,16 @@ export const make = Effect.gen(function* () {
   }, locked);
 
   const sync = Effect.fn("Pavra.sync")(function* (id: string) {
+    if (network.role !== "coordinator") return;
     const step = yield* locked(
       Effect.gen(function* () {
         const row = (yield* load).outbox.find((t) => t.id === id);
         if (!row || row.returned) return;
         if (terminal(row.status)) {
+          if (row.routine) {
+            yield* putOutbox({ ...row, returned: true }, false);
+            return;
+          }
           yield* native.tell(
             "personal",
             row.assistant,
@@ -687,22 +1028,19 @@ export const make = Effect.gen(function* () {
     );
     if (!step) return;
     const { task, epoch } = step;
-    const request: Request =
+    const request: Exclude<Request, DeliveryRequest> =
       task.status === "cancelling"
         ? { id, action: "cancel" }
         : task.status === "pending"
           ? { id, action: "notify", text: task.text }
           : { id, action: "status" };
-    const remote = network.members.find((m) => m.id === task.machineId);
-    const contact: Effect.Effect<Reply, OrchestratorMcpFailure> =
-      task.machineId === network.id
-        ? accept(request).pipe(Effect.mapError(asFailure))
-        : remote
-          ? peerSender(remote, serializeRequest(request)).pipe(
-              Effect.flatMap(readReply),
-              Effect.mapError(asFailure),
-            )
-          : Effect.fail(failed("Supervisor offline."));
+    const remote = network.members.find((m) => m.id === task.machineId && m.id !== network.id);
+    const contact: Effect.Effect<Reply, OrchestratorMcpFailure> = remote
+      ? peerSender(remote, serializeRequest(request)).pipe(
+          Effect.flatMap(readReply),
+          Effect.mapError(asFailure),
+        )
+      : Effect.fail(failed("Supervisor offline."));
     const outcome = yield* Effect.result(contact);
     const reply =
       Result.isSuccess(outcome) && outcome.success.id === id ? outcome.success : undefined;
@@ -734,8 +1072,21 @@ export const make = Effect.gen(function* () {
             !terminal(reply.status) &&
             reply.status !== "cancelling"
           );
-        if (acceptReply && (current.status !== reply.status || current.result !== reply.result)) {
-          yield* putOutbox({ ...current, ...reply }).pipe(
+        const nextDeliveries =
+          reply.status === "completed" && reply.deliveries?.length ? reply.deliveries : undefined;
+        if (
+          acceptReply &&
+          (current.status !== reply.status ||
+            current.result !== reply.result ||
+            !samePavraTaskDeliveries(current.deliveries, nextDeliveries))
+        ) {
+          yield* putOutbox({
+            ...current,
+            status: reply.status,
+            ...(reply.result !== undefined ? { result: reply.result } : {}),
+            ...(nextDeliveries ? { deliveries: nextDeliveries } : {}),
+            ...(current.routine && terminal(reply.status) ? { returned: true } : {}),
+          }).pipe(
             Effect.onError(() =>
               Effect.sync(() => {
                 if (wasUnreachable) unreachableTasks.add(id);
@@ -753,13 +1104,16 @@ export const make = Effect.gen(function* () {
 
   const tick = Effect.gen(function* () {
     const data = yield* locked(load);
-    yield* Effect.forEach(
-      data.inbox.filter((t) => !terminal(t.status)),
-      (row) => advance(row.id).pipe(Effect.ignore),
-      { discard: true },
-    );
+    if (network.role === "member") {
+      yield* Effect.forEach(
+        data.inbox.filter((t) => !terminal(t.status)),
+        (row) => advance(row.id).pipe(Effect.ignore),
+        { discard: true },
+      );
+      return;
+    }
     const pending = data.outbox.filter((t) => !t.returned);
-    if (!pending.length || network.role !== "coordinator") return;
+    if (!pending.length) return;
     const retired = yield* assistant.retiredTaskOrigins(
       new Set(pending.map((row) => row.assistant)),
     );
@@ -786,7 +1140,7 @@ export const make = Effect.gen(function* () {
       { discard: true, concurrency: 4 },
     );
   }).pipe(Effect.ignore);
-  return PavraTaskEngine.of({ run, receive, tick, subscribe, details, overview });
+  return PavraTaskEngine.of({ run, receive, tick, subscribe, details, overview, readDelivery });
 });
 
 export const layer = Layer.effect(

@@ -31,6 +31,10 @@ import {
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { render } from "../../test/render";
+import {
+  reviewBriefingAndSchedule,
+  retrieveSelectedDelivery,
+} from "../../test/pavra/assistantBriefings";
 import { confirmSideChatTracking, retainSideChatReport } from "../../test/pavra/assistantTracking";
 
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
@@ -369,4 +373,12 @@ it(
 it(
   "queries machines on demand and retains a past report in the originating chat",
   retainSideChatReport,
+);
+it(
+  "keeps feedback, draft work and schedule authorization separate in a side chat",
+  reviewBriefingAndSchedule,
+);
+it(
+  "retrieves only the requested file and previews a rerun without sending it",
+  retrieveSelectedDelivery,
 );

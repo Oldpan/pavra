@@ -29,7 +29,6 @@ import type { WorktreeSetupSnapshot } from "@t3tools/contracts";
 import { deriveTimelineMinimapItems } from "./timelineMinimapItems";
 import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
-  PAVRA_SUPERVISOR_THREAD_PREFIX,
   type AssistantCitation,
   type EnvironmentId,
   type MessageId,
@@ -40,6 +39,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
+import { isPavraMemberSupervisor } from "@t3tools/client-runtime/pavra/taskProgress";
 import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
 import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
 import { observeResize } from "~/lib/observeResize";
@@ -1751,14 +1751,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
                     <T>Ask Pavra to plan your day or remember a preference.</T>
                   </EmptyDescription>
                 </EmptyHeader>
-              ) : citationThreadRef?.threadId.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX) ? (
+              ) : isPavraMemberSupervisor(citationThreadRef?.threadId, serverConfig) ? (
                 <EmptyHeader>
                   <EmptyTitle>
                     <T>Machine supervisor</T>
                   </EmptyTitle>
                   <EmptyDescription>
                     {serverConfig?.pavraMachine?.name &&
-                    citationThreadRef.environmentId === activeThreadEnvironmentId ? (
+                    citationThreadRef?.environmentId === activeThreadEnvironmentId ? (
                       gt`Ask the supervisor on ${{ machine: serverConfig.pavraMachine.name }} to coordinate work on this machine.`
                     ) : (
                       <T>Ask this machine's supervisor to coordinate work on this machine.</T>

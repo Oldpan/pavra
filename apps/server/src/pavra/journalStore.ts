@@ -14,13 +14,15 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { sideChatThreadId, type StoredWorkspace } from "./assistantWorkspace.ts";
+import { projectBriefing, validStoredBriefing } from "./briefing.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const id = Schema.String.check(Schema.isUUID());
 const token = PavraJournal.fields.revision;
 const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const metadata = { version: Schema.Literal(1), bindingId: id, sequence: count };
-const { notes, shared, topics, preferences, feed, ideas, reminders } = PavraJournal.fields;
+const { notes, shared, topics, preferences, feed, ideas, reminders, briefing } =
+  PavraJournal.fields;
 
 const Conversation = Schema.Struct({
   ...metadata,
@@ -31,6 +33,7 @@ const Conversation = Schema.Struct({
   feed,
   ideas,
   reminders,
+  briefing,
   // Cursors are private. Reopening the app, regenerating a digest, or unpausing must
   // not resurrect a forgotten note or an acknowledged item.
   processedAt: Schema.NullOr(IsoDateTime),
@@ -158,7 +161,8 @@ export function conversationFile(stateDir: string, binding: Binding, threadId: T
           );
         }
         return source.kind !== "message" || source.threadId === threadId || reason === "saved";
-      }),
+      }) &&
+      validStoredBriefing(data),
   );
 }
 
@@ -281,5 +285,6 @@ export function journalView(local: Conversation, common: Shared): PavraJournal {
     feed: local.feed,
     ideas: local.ideas,
     reminders: local.reminders,
+    briefing: projectBriefing(local),
   };
 }

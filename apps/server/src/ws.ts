@@ -292,6 +292,8 @@ import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
+import { PavraRoutines } from "./pavra/PavraRoutines.ts";
+import { PavraDeliveries } from "./pavra/PavraDeliveries.ts";
 import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
 import { mutateProjectWithClone } from "./project/ProjectMutation.ts";
@@ -487,12 +489,14 @@ const withLateConfigDiscovery = <E, R>(
 
   // A reconnect can beat supervisor provisioning, which runs after the socket starts listening.
   const latePavra =
-    boundPavra && (!config.pavraMachine || config.pavraAssistantModelSettings?.projectId === null)
+    boundPavra &&
+    ((!config.pavraMachine && !config.pavraHost) ||
+      config.pavraAssistantModelSettings?.projectId === null)
       ? Stream.fromEffect(boundPavra).pipe(
           Stream.filter(
             (features) =>
-              features.pavraMachine !== undefined &&
-              (!config.pavraMachine ||
+              (features.pavraMachine !== undefined || features.pavraHost !== undefined) &&
+              ((!config.pavraMachine && !config.pavraHost) ||
                 features.pavraAssistantModelSettings?.projectId !==
                   config.pavraAssistantModelSettings?.projectId),
           ),
@@ -2073,6 +2077,8 @@ export const layerWsRpc = (
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const pavraAssistant = yield* PavraAssistant;
       const journal = yield* PavraJournalService;
+      const routines = yield* PavraRoutines;
+      const deliveries = yield* PavraDeliveries;
       const pavraTasks = yield* PavraTaskEngine.PavraTaskEngine;
       const taskDispatchError = ({ message }: { readonly message: string }) =>
         new OrchestrationDispatchCommandError({ message });
@@ -2639,6 +2645,9 @@ export const layerWsRpc = (
             secretProviders: featureFlags.secretProviders,
             tanstackSource: featureFlags.tanstackSource,
           },
+          ...(pavraAssistant.network?.role === "member"
+            ? { pavraMemberId: pavraAssistant.network.id }
+            : {}),
           ...(canUsePavra ? pavraAssistant.features() : {}),
           ...Option.match(scratchWorkspaceRoot, {
             onNone: () => ({}),
@@ -4049,6 +4058,33 @@ export const layerWsRpc = (
           startup
             .enqueueCommand(pavraAssistant.updateWorkspace(input))
             .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeRoutines]: ({ threadId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(routines.subscribe(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraUpdateRoutine]: (input) =>
+          startup.enqueueCommand(routines.update(input)).pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraDispatchTask]: ({ threadId, machineId, text, requestId }) =>
+          startup
+            .enqueueCommand(
+              pavraTasks.run(threadId, { action: "notify", machineId, text, requestId }),
+            )
+            .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraAuthorizeDelivery]: (input) =>
+          startup.awaitCommandReady.pipe(
+            Effect.andThen(deliveries.authorize(input)),
+            Effect.mapError(taskDispatchError),
+          ),
+        [WS_METHODS.pavraReadMemberDelivery]: (input) =>
+          startup.awaitCommandReady.pipe(
+            Effect.andThen(deliveries.readMember(input)),
+            Effect.mapError(taskDispatchError),
+          ),
+        [WS_METHODS.pavraFetchDelivery]: (input) =>
+          startup.awaitCommandReady.pipe(
+            Effect.andThen(deliveries.fetch(input)),
+            Effect.mapError(taskDispatchError),
+          ),
         [WS_METHODS.pavraSubscribeJournal]: ({ threadId }) =>
           Stream.unwrap(
             startup.awaitCommandReady.pipe(Effect.as(journal.subscribe(threadId))),

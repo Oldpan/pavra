@@ -143,6 +143,12 @@ it.effect(
       const methods = [
         WS_METHODS.pavraSubscribeWorkspace,
         WS_METHODS.pavraUpdateWorkspace,
+        WS_METHODS.pavraSubscribeRoutines,
+        WS_METHODS.pavraUpdateRoutine,
+        WS_METHODS.pavraDispatchTask,
+        WS_METHODS.pavraFetchDelivery,
+        WS_METHODS.pavraAuthorizeDelivery,
+        WS_METHODS.pavraReadMemberDelivery,
         WS_METHODS.pavraSubscribeJournal,
         WS_METHODS.pavraUpdateJournal,
         WS_METHODS.pavraSubscribeSpacePage,
@@ -169,6 +175,12 @@ it.effect(
       const handlers = group.toLayer({
         [WS_METHODS.pavraSubscribeWorkspace]: () => Stream.die("Unexpected workspace read"),
         [WS_METHODS.pavraUpdateWorkspace]: () => Effect.die("Unexpected workspace update"),
+        [WS_METHODS.pavraSubscribeRoutines]: () => Stream.die("Unexpected schedule read"),
+        [WS_METHODS.pavraUpdateRoutine]: () => Effect.die("Unexpected schedule change"),
+        [WS_METHODS.pavraDispatchTask]: () => Effect.die("Unexpected task"),
+        [WS_METHODS.pavraFetchDelivery]: () => Effect.die("Unexpected file request"),
+        [WS_METHODS.pavraAuthorizeDelivery]: () => Effect.die("Unexpected file request"),
+        [WS_METHODS.pavraReadMemberDelivery]: () => Effect.die("Unexpected file request"),
         [WS_METHODS.pavraSubscribeJournal]: () => Stream.die("Unexpected journal read"),
         [WS_METHODS.pavraUpdateJournal]: () => Effect.die("Unexpected journal change"),
         [WS_METHODS.pavraSubscribeSpacePage]: () => Stream.die("Unexpected page read"),
@@ -190,6 +202,55 @@ it.effect(
         const denied = { _tag: "EnvironmentAuthorizationError", requiredPermission: missing };
         const page = { threadId, spaceId: "784aad16-6837-43f4-8fe2-832127c55db7" };
         const revision = "2".repeat(64);
+        expect(
+          yield* client[WS_METHODS.pavraSubscribeRoutines]({ threadId }).pipe(
+            Stream.runCollect,
+            Effect.flip,
+          ),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraUpdateRoutine]({
+            threadId,
+            revision: 0,
+            change: { action: "pause", id: page.spaceId },
+          }).pipe(Effect.flip),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraDispatchTask]({
+            threadId,
+            requestId: page.spaceId,
+            confirmed: true,
+            machineId: target.taskId,
+            text: "run tests",
+          }).pipe(Effect.flip),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraAuthorizeDelivery]({
+            ...target,
+            deliveryId: "a".repeat(64),
+          }).pipe(Effect.flip),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraReadMemberDelivery]({
+            ticket: {
+              scope: revision,
+              machineId: revision,
+              taskId: target.taskId,
+              deliveryId: revision,
+              sha256: revision,
+              expiresAt: 1,
+              signature: revision,
+            },
+            offset: 0,
+          }).pipe(Effect.flip),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraFetchDelivery]({
+            ...target,
+            deliveryId: "a".repeat(64),
+            offset: 0,
+          }).pipe(Effect.flip),
+        ).toMatchObject(denied);
         expect(
           yield* client[WS_METHODS.pavraSubscribeJournal]({ threadId }).pipe(
             Stream.runCollect,

@@ -5,7 +5,10 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
   IsoDateTime,
+  PAVRA_TASK_DELIVERIES_MAX,
+  PAVRA_TASK_DELIVERY_MAX_BYTES,
   PAVRA_TASK_HISTORY_MAX,
+  PavraTaskDelivery,
   PavraTaskHistoryEntry,
   PavraTaskId,
   PavraTaskStatus,
@@ -15,10 +18,48 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
+export const PAVRA_TASK_DELIVERY_CHUNK_BYTES = 512 * 1024;
+const PAVRA_TASK_DELIVERY_MAX_CHUNK_BASE64_CHARS =
+  Math.ceil(PAVRA_TASK_DELIVERY_CHUNK_BYTES / 3) * 4;
+const PAVRA_TASK_DELIVERY_MAX_BLOCKS = Math.ceil(
+  PAVRA_TASK_DELIVERY_MAX_BYTES / PAVRA_TASK_DELIVERY_CHUNK_BYTES,
+);
+
 const taskText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8000));
 const taskHistory = Schema.Array(PavraTaskHistoryEntry).check(
   Schema.isMaxLength(PAVRA_TASK_HISTORY_MAX),
 );
+const taskDeliveries = Schema.Array(PavraTaskDelivery).check(
+  Schema.isMaxLength(PAVRA_TASK_DELIVERIES_MAX),
+  Schema.makeFilter((items: readonly PavraTaskDelivery[]) => {
+    const ids = new Set<string>();
+    const names = new Set<string>();
+    for (const item of items) {
+      if (ids.has(item.id) || names.has(item.name)) {
+        return "Task deliveries must have unique ids and names.";
+      }
+      ids.add(item.id);
+      names.add(item.name);
+    }
+    return undefined;
+  }),
+);
+const DeliverySource = Schema.Struct({
+  id: PavraTaskId,
+  workerRequest: PavraTaskId,
+  kind: Schema.Literals(["output", "attachment"]),
+  attachmentId: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)),
+  ),
+  dev: Schema.String.check(Schema.isPattern(/^\d+$/)),
+  ino: Schema.String.check(Schema.isPattern(/^\d+$/)),
+  mtimeNs: Schema.String.check(Schema.isPattern(/^-?\d+$/)),
+  ctimeNs: Schema.String.check(Schema.isPattern(/^-?\d+$/)),
+  blockSha256s: Schema.optionalKey(
+    Schema.Array(PavraTaskId).check(Schema.isMaxLength(PAVRA_TASK_DELIVERY_MAX_BLOCKS)),
+  ),
+});
+export type DeliverySource = typeof DeliverySource.Type;
 const Worker = Schema.Struct({
   request: PavraTaskId,
   threadId: ThreadId,
@@ -35,6 +76,10 @@ const Inbox = Schema.Struct({
   supervisor: ThreadId,
   notified: Schema.Boolean,
   result: Schema.optionalKey(taskText),
+  deliveries: Schema.optionalKey(taskDeliveries),
+  deliverySources: Schema.optionalKey(
+    Schema.Array(DeliverySource).check(Schema.isMaxLength(PAVRA_TASK_DELIVERIES_MAX)),
+  ),
   updatedAt: Schema.optionalKey(IsoDateTime),
   history: Schema.optionalKey(taskHistory),
   workers: Schema.Array(Worker),
@@ -48,7 +93,9 @@ const Outbox = Schema.Struct({
   assistant: ThreadId,
   attempted: Schema.Boolean,
   returned: Schema.Boolean,
+  routine: Schema.optionalKey(Schema.Literal(true)),
   result: Schema.optionalKey(taskText),
+  deliveries: Schema.optionalKey(taskDeliveries),
   updatedAt: Schema.optionalKey(IsoDateTime),
   history: Schema.optionalKey(taskHistory),
 });
@@ -60,18 +107,42 @@ const Ledger = Schema.Struct({
   outbox: Schema.Array(Outbox),
 });
 export type Ledger = typeof Ledger.Type;
-export const requestSchema = Schema.Struct({
+export const deliveryRequestSchema = Schema.Struct({
   id: PavraTaskId,
-  action: Schema.Literals(["notify", "status", "cancel"]),
-  text: Schema.optionalKey(taskText),
+  action: Schema.Literal("delivery"),
+  deliveryId: PavraTaskId,
+  offset: Schema.Int.check(
+    Schema.isBetween({ minimum: 0, maximum: PAVRA_TASK_DELIVERY_MAX_BYTES - 1 }),
+  ),
 });
+export type DeliveryRequest = typeof deliveryRequestSchema.Type;
+export const requestSchema = Schema.Union([
+  Schema.Struct({
+    id: PavraTaskId,
+    action: Schema.Literals(["notify", "status", "cancel"]),
+    text: Schema.optionalKey(taskText),
+  }),
+  deliveryRequestSchema,
+]);
 export type Request = typeof requestSchema.Type;
 export const replySchema = Schema.Struct({
   id: PavraTaskId,
   status: PavraTaskStatus,
   result: Schema.optionalKey(taskText),
+  deliveries: Schema.optionalKey(taskDeliveries),
 });
 export type Reply = typeof replySchema.Type;
+export const deliveryReplySchema = Schema.Struct({
+  id: PavraTaskId,
+  file: PavraTaskDelivery,
+  offset: Schema.Int.check(
+    Schema.isBetween({ minimum: 0, maximum: PAVRA_TASK_DELIVERY_MAX_BYTES - 1 }),
+  ),
+  dataBase64: Schema.String.check(
+    Schema.isMinLength(4),
+    Schema.isMaxLength(PAVRA_TASK_DELIVERY_MAX_CHUNK_BASE64_CHARS),
+  ),
+});
 
 export const terminal = isPavraTaskSettled;
 export function taskKey(...parts: readonly string[]) {
@@ -81,6 +152,12 @@ export function upsert<T extends { readonly id: string }>(rows: readonly T[], en
   return rows.some((r) => r.id === entry.id)
     ? rows.map((r) => (r.id === entry.id ? entry : r))
     : [...rows, entry];
+}
+
+export function pruneCoordinatorLocalTasks(ledger: Ledger): Ledger {
+  const outbox = ledger.outbox.filter((row) => row.machineId !== ledger.machineId);
+  if (ledger.inbox.length === 0 && outbox.length === ledger.outbox.length) return ledger;
+  return { ...ledger, inbox: [], outbox };
 }
 
 function recordTaskHistory(

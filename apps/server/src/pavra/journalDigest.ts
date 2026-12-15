@@ -10,6 +10,7 @@ import type { AssistantDigest } from "@t3tools/provider-core/server/textGenerati
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import type { StoredWorkspace } from "./assistantWorkspace.ts";
+import { pruneBriefing } from "./briefing.ts";
 import { mergeItems, shorten } from "./journalChanges.ts";
 import type { Conversation } from "./journalStore.ts";
 import type { SpaceReply } from "./spacePage.ts";
@@ -302,6 +303,7 @@ export function appendDigests(
   pairs: readonly Exchange[],
   generated: ReadonlyMap<Exchange, AssistantDigest> | undefined,
   through: string,
+  now?: string,
 ): Conversation {
   const notes: PavraJournalNote[] = [];
   const feed: PavraJournalItem[] = [];
@@ -351,7 +353,10 @@ export function appendDigests(
       });
   }
   const seen = new Set<string>();
-  const combined = mergeItems(feed, local.feed, local.ignored, 24);
+  const nowMs = Date.parse(now ?? through);
+  const briefing = pruneBriefing(local.briefing, { nowMs });
+  const mergeOpts = { briefing, topics: local.topics, nowMs };
+  const combined = mergeItems(feed, local.feed, local.ignored, 24, undefined, mergeOpts);
   return {
     ...local,
     sequence: local.sequence + 1,
@@ -364,8 +369,12 @@ export function appendDigests(
       })
       .slice(0, 40),
     feed: combined,
-    ideas: mergeItems(ideas, local.ideas, local.ignored, 12),
+    ideas: mergeItems(ideas, local.ideas, local.ignored, 12, undefined, {
+      ...mergeOpts,
+      dedupeIdeas: true,
+    }),
     reminders: local.reminders.filter((id) => combined.some((item) => item.id === id)),
+    ...(briefing !== undefined ? { briefing } : {}),
   };
 }
 
@@ -373,6 +382,7 @@ export function reconcileSources(
   local: Conversation,
   workspace: Pick<StoredWorkspace, "saved">,
   owned: readonly PavraTaskSummary[],
+  nowMs?: number,
 ): Conversation {
   const feed: PavraJournalItem[] = [];
   const ideas: PavraJournalItem[] = [];
@@ -427,6 +437,20 @@ export function reconcileSources(
       detail: task.reportPreview ?? "",
     };
     feed.push(item);
+    if (task.status === "completed" && task.recurringCandidate && local.preferences.autoBriefs) {
+      ideas.push({
+        ...item,
+        id: taskKey("repeat", task.id),
+        reason: "followUp",
+        title: /[\u3400-\u9fff]/u.test(task.title)
+          ? "把这项工作设为周期任务？"
+          : "Make this a recurring task?",
+        detail: /[\u3400-\u9fff]/u.test(task.title)
+          ? item.title + "。你已手动完成至少三次。打开原任务，核对指令和时间后再授权。"
+          : item.title +
+            ". You’ve completed this manually at least three times. Open the original task to review its instructions and schedule.",
+      });
+    }
     if (important) {
       if (local.preferences.importantReminders && !local.acknowledged.includes(id)) alerts.add(id);
       if (local.preferences.autoBriefs)
@@ -445,8 +469,16 @@ export function reconcileSources(
     }
   }
   const keep = (item: PavraJournalItem) => item.reason !== "saved" && item.source.kind !== "task";
-  const nextFeed = mergeItems(feed, local.feed.filter(keep), local.ignored, 24, alerts);
-  const nextIdeas = mergeItems(ideas, local.ideas.filter(keep), local.ignored, 12);
+  const mergeOpts = {
+    briefing: local.briefing,
+    topics: local.topics,
+    ...(nowMs !== undefined ? { nowMs } : {}),
+  };
+  const nextFeed = mergeItems(feed, local.feed.filter(keep), local.ignored, 24, alerts, mergeOpts);
+  const nextIdeas = mergeItems(ideas, local.ideas.filter(keep), local.ignored, 12, undefined, {
+    ...mergeOpts,
+    dedupeIdeas: true,
+  });
   const reminders = nextFeed.filter((row) => alerts.has(row.id)).map((row) => row.id);
   if (
     sameKeys(nextFeed, local.feed) &&

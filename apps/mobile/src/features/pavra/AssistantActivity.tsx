@@ -1,3 +1,5 @@
+import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
+import { AssistantWorkNotice } from "./AssistantWorkNotice";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import {
@@ -19,6 +21,8 @@ import type {
   PavraGoalEvent,
   PavraGoalWatch,
   PavraPlanReview,
+  PavraRoutine,
+  PavraRoutineProposal,
   PavraTaskSummary,
 } from "@t3tools/contracts";
 import type { ThreadListStatusInput } from "@t3tools/client-runtime/state/thread-status";
@@ -27,6 +31,7 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
+import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
@@ -54,11 +59,21 @@ import {
 import { AssistantAvatar } from "./AssistantAvatar";
 import { GoalProgressBadge } from "./AssistantGoals";
 import { matchingWorkOverview } from "./AssistantResults.logic";
+import { RoutineOutcomeBadge } from "./AssistantRoutineViews";
+import {
+  formatRoutineSchedule,
+  isValidFutureRoutineSchedule,
+  matchingRoutinesSnapshot,
+  sortRoutines,
+} from "./AssistantWork.logic";
 import { PavraTaskStatusBadge } from "./PavraTaskProgressCard";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
+const idleRoutinesAtom = Atom.make(AsyncResult.initial<never, never>());
+const noRoutineItems: readonly PavraRoutine[] = [];
+const noRoutineProposals: readonly PavraRoutineProposal[] = [];
 
 function goalEventIcon(action: PavraGoalEvent["action"]): {
   readonly name: AppSymbolName;
@@ -176,17 +191,37 @@ export function AssistantActivitySheet({
     : noTasksAtom;
   const progress = useAtomValue(tasksAtom);
   const onRetryTasks = useAtomRefresh(tasksAtom);
+  const openWork = session.routinesSupported === true ? session.openWork : undefined;
+  const routinesEnabled = openWork !== undefined;
+  const routinesAtom = routinesEnabled
+    ? projectEnvironment.pavraRoutinesAtom(session.threadRef)
+    : idleRoutinesAtom;
+  const routinesProgress = useAtomValue(routinesAtom);
+  const onRetryRoutines = useAtomRefresh(routinesAtom);
   const canReadWorkOverview = useAtomValue(
     projectEnvironment.pavraWorkOverview.permissionAtom(session.threadRef.environmentId),
   );
   const tasks = tasksSupported && progress._tag === "Success" ? progress.value : noTasks;
   const tasksLoading = progress._tag === "Initial";
   const tasksFailed = progress._tag === "Failure";
+  const routinesSnapshot =
+    routinesEnabled && routinesProgress._tag === "Success"
+      ? matchingRoutinesSnapshot(routinesProgress.value, session.threadRef.threadId)
+      : null;
+  const routinesLoading = routinesEnabled && routinesProgress._tag === "Initial";
+  const routinesFailed =
+    routinesEnabled &&
+    (routinesProgress._tag === "Failure" ||
+      (routinesProgress._tag === "Success" && routinesSnapshot === null));
+  const routineItems = routinesSnapshot ? sortRoutines(routinesSnapshot.items) : noRoutineItems;
+  const failures = routineFailures(routinesSnapshot, session.threadRef.threadId);
+  const routineProposals = routinesSnapshot ? routinesSnapshot.proposals : noRoutineProposals;
   const m = useMessages();
   const aCopy = pavraActivityCopy(m);
   const wCopy = pavraWorkspaceCopy(m);
   const tCopy = pavraTaskCopy(m);
   const trackCopy = pavraTrackingCopy(m);
+  const workCopy = pavraWorkCopy(m);
   const theme = usePersonalChatTheme();
   const format = useMessageTimeFormatter();
   const [recentLimit, setRecentLimit] = useState(12);
@@ -213,7 +248,8 @@ export function AssistantActivitySheet({
   const watchAlerts = watches.filter(({ watch }) => !watch.paused && Boolean(watch.alertAt));
   const activeTaskCount = data.attention.length + data.running.length;
   const localStatus = chatActivityLabel(thread, m);
-  const hasScheduledProposal = allProposals.some((item) => item.schedule !== undefined);
+  const hasScheduledProposal =
+    allProposals.some((item) => item.schedule !== undefined) || routineProposals.length > 0;
   const side = session.workspace.chats.find((chat) => chat.threadId === session.threadRef.threadId);
   const activeProposal =
     state.proposalId !== null
@@ -466,8 +502,13 @@ export function AssistantActivitySheet({
                 const selected = tab === item;
                 const count =
                   item === "upcoming"
-                    ? data.upcoming.length + watches.length
+                    ? data.upcoming.length +
+                      watches.length +
+                      routineItems.length +
+                      routineProposals.length
                     : allProposals.length +
+                      routineProposals.length +
+                      failures.length +
                       watchAlerts.length +
                       data.attention.length +
                       data.running.length +
@@ -527,6 +568,33 @@ export function AssistantActivitySheet({
                 {tasksLoading ? (
                   <View className="items-center py-2">
                     <AppActivityIndicator />
+                  </View>
+                ) : null}
+
+                {routinesSnapshot &&
+                  failures.map((issue) => (
+                    <AssistantWorkNotice
+                      key={issue.routine.id + issue.at}
+                      session={session}
+                      revision={routinesSnapshot.revision}
+                      issue={issue}
+                    />
+                  ))}
+                {routinesEnabled && routineProposals.length > 0 ? (
+                  <View className="gap-2">
+                    <SectionHeader title={workCopy.proposals} count={routineProposals.length} />
+                    {routineProposals.map((proposal) => (
+                      <RoutineProposalCompactRow
+                        key={proposal.id}
+                        proposal={proposal}
+                        archived={data.archived}
+                        nowMs={nowMs}
+                        onPress={() => {
+                          Keyboard.dismiss();
+                          openWork({ text: "", proposalId: proposal.id });
+                        }}
+                      />
+                    ))}
                   </View>
                 ) : null}
 
@@ -705,6 +773,8 @@ export function AssistantActivitySheet({
 
                 {!localStatus &&
                 allProposals.length === 0 &&
+                routineProposals.length === 0 &&
+                failures.length === 0 &&
                 watchAlerts.length === 0 &&
                 data.attention.length === 0 &&
                 data.running.length === 0 &&
@@ -718,7 +788,7 @@ export function AssistantActivitySheet({
               </View>
             ) : (
               <View className="gap-4">
-                {data.upcoming.length === 0 && watches.length === 0 ? (
+                {data.upcoming.length === 0 && watches.length === 0 && !routinesEnabled ? (
                   <Text className="py-6 text-center text-base leading-relaxed text-foreground-muted">
                     {aCopy.emptyUpcoming}
                   </Text>
@@ -726,7 +796,7 @@ export function AssistantActivitySheet({
                   <>
                     {data.upcoming.length > 0 ? (
                       <View className="gap-1">
-                        {watches.length > 0 ? (
+                        {watches.length > 0 || routinesEnabled ? (
                           <SectionHeader title={wCopy.due} count={data.upcoming.length} />
                         ) : null}
                         {data.upcoming.map((goal) => (
@@ -751,6 +821,97 @@ export function AssistantActivitySheet({
                             onPress={() => openGoal(goal)}
                           />
                         ))}
+                      </View>
+                    ) : null}
+                    {routinesEnabled ? (
+                      <View className="gap-2.5">
+                        <SectionHeader
+                          title={workCopy.routines}
+                          count={routineItems.length + routineProposals.length}
+                        />
+                        <View className="flex-row flex-wrap items-center gap-2">
+                          <Button
+                            size="compact"
+                            tone="contrast"
+                            icon="plus"
+                            label={workCopy.newWork}
+                            disabled={data.archived}
+                            onPress={() => {
+                              Keyboard.dismiss();
+                              openWork({ text: "" });
+                            }}
+                          />
+                          <Button
+                            size="compact"
+                            tone="secondary"
+                            icon="clock"
+                            label={
+                              routineItems.some((item) => item.runs.length > 0)
+                                ? workCopy.history
+                                : workCopy.viewWork
+                            }
+                            onPress={() => {
+                              Keyboard.dismiss();
+                              openWork();
+                            }}
+                          />
+                        </View>
+                        {routinesFailed ? (
+                          <View
+                            className="flex-row flex-wrap items-center gap-2 rounded-2xl border px-3.5 py-2.5"
+                            style={{
+                              backgroundColor: theme.controlFill,
+                              borderColor: theme.controlBorder,
+                            }}
+                          >
+                            <Text
+                              accessibilityRole="alert"
+                              className="min-w-0 flex-1 text-sm text-danger-foreground"
+                            >
+                              {workCopy.error}
+                            </Text>
+                            <Button
+                              size="compact"
+                              label={workCopy.retry}
+                              onPress={onRetryRoutines}
+                            />
+                          </View>
+                        ) : routinesLoading &&
+                          routineItems.length === 0 &&
+                          routineProposals.length === 0 ? (
+                          <View className="items-center py-2">
+                            <AppActivityIndicator />
+                          </View>
+                        ) : routineProposals.length === 0 && routineItems.length === 0 ? (
+                          <Text className="text-sm leading-relaxed text-foreground-muted">
+                            {workCopy.empty}
+                          </Text>
+                        ) : (
+                          <View className="gap-2">
+                            {routineProposals.map((proposal) => (
+                              <RoutineProposalCompactRow
+                                key={proposal.id}
+                                proposal={proposal}
+                                archived={data.archived}
+                                nowMs={nowMs}
+                                onPress={() => {
+                                  Keyboard.dismiss();
+                                  openWork({ text: "", proposalId: proposal.id });
+                                }}
+                              />
+                            ))}
+                            {routineItems.map((routine) => (
+                              <UpcomingRoutineRow
+                                key={routine.id}
+                                routine={routine}
+                                onPress={() => {
+                                  Keyboard.dismiss();
+                                  openWork({ text: "", routineId: routine.id });
+                                }}
+                              />
+                            ))}
+                          </View>
+                        )}
                       </View>
                     ) : null}
                   </>
@@ -1212,7 +1373,12 @@ function MachinesOverviewPanel({
     unknown: trackCopy.unknown,
   };
 
-  const grouped = overview ? activeTasksByMachine(overview.machines, tasks) : null;
+  const grouped = overview
+    ? activeTasksByMachine(
+        overview.machines.filter((machine) => machine.state !== "local"),
+        tasks,
+      )
+    : null;
 
   return (
     <View className="gap-4">
@@ -1883,5 +2049,196 @@ function MetaRow({
         <Text className="text-sm leading-snug text-foreground">{value}</Text>
       </View>
     </View>
+  );
+}
+
+function RoutineProposalCompactRow({
+  proposal,
+  archived,
+  nowMs,
+  onPress,
+}: {
+  readonly proposal: PavraRoutineProposal;
+  readonly archived: boolean;
+  readonly nowMs: number;
+  readonly onPress: () => void;
+}) {
+  const m = useMessages();
+  const workCopy = pavraWorkCopy(m);
+  const wCopy = pavraWorkspaceCopy(m);
+  const locale = useFormattingLocale();
+  const format = useMessageTimeFormatter();
+  const theme = usePersonalChatTheme();
+
+  const expired = !isValidFutureRoutineSchedule(proposal.schedule, nowMs);
+  const blocked = archived || expired;
+  const schedule = formatRoutineSchedule(
+    proposal.schedule,
+    workCopy[proposal.schedule.repeat],
+    locale,
+  );
+  const createdAt = format(proposal.createdAt);
+  const meta = `${proposal.machineName} · ${schedule.repeatLabel} · ${schedule.formattedTime} · ${schedule.timeZone}`;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={[
+        workCopy.waiting,
+        proposal.machineName,
+        proposal.text,
+        schedule.repeatLabel,
+        schedule.formattedTime,
+        createdAt,
+      ]
+        .filter(Boolean)
+        .join(", ")}
+      accessibilityHint={workCopy.reviewSchedule}
+      onPress={onPress}
+      className="min-h-14 flex-row items-center gap-3 rounded-2xl border px-3.5 py-3 active:opacity-70"
+      style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+    >
+      <SymbolView
+        name={blocked ? "exclamationmark.triangle" : "calendar.badge.clock"}
+        size={19}
+        tintColorClassName={blocked ? "accent-warning-foreground" : "accent-primary-text"}
+      />
+      <View className="min-w-0 flex-1 gap-1">
+        <View className="flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+          <Text
+            className={cn(
+              "min-w-0 shrink font-t3-medium text-xs",
+              blocked ? "text-warning-foreground" : "text-primary-text",
+            )}
+          >
+            {workCopy.waiting}
+          </Text>
+          <Text className="text-2xs text-foreground-muted tabular-nums">{createdAt}</Text>
+        </View>
+        <Text numberOfLines={2} className="font-t3-medium text-base text-foreground">
+          {proposal.text}
+        </Text>
+        <Text numberOfLines={2} className="text-xs text-foreground-secondary">
+          {meta}
+        </Text>
+        {blocked ? (
+          <Text numberOfLines={2} className="text-xs text-warning-foreground">
+            {archived ? workCopy.archived : wCopy.futureTime}
+          </Text>
+        ) : null}
+      </View>
+      <SymbolView name="chevron.right" size={13} tintColorClassName="accent-foreground-muted" />
+    </Pressable>
+  );
+}
+
+function UpcomingRoutineRow({
+  routine,
+  onPress,
+}: {
+  readonly routine: PavraRoutine;
+  readonly onPress: () => void;
+}) {
+  const m = useMessages();
+  const workCopy = pavraWorkCopy(m);
+  const locale = useFormattingLocale();
+  const format = useMessageTimeFormatter();
+
+  const schedule = formatRoutineSchedule(
+    routine.schedule,
+    workCopy[routine.schedule.repeat],
+    locale,
+    routine.nextAt,
+  );
+  const latestRun = routine.runs[0] ?? null;
+  const failedLatest = latestRun?.outcome === "failed";
+  const scheduleSummary = routine.paused
+    ? `${workCopy.paused} · ${schedule.repeatLabel} · ${routine.schedule.timeZone}`
+    : `${schedule.repeatLabel} · ${schedule.formattedTime} · ${routine.schedule.timeZone}`;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={[
+        routine.machineName,
+        routine.paused ? workCopy.paused : schedule.repeatLabel,
+        routine.text,
+        scheduleSummary,
+        latestRun ? workCopy[latestRun.outcome] : null,
+      ]
+        .filter(Boolean)
+        .join(", ")}
+      accessibilityHint={workCopy.viewWork}
+      onPress={onPress}
+      className="min-h-14 flex-row items-center gap-3 border-b border-border-subtle py-3 active:opacity-60"
+    >
+      <SymbolView
+        name={
+          routine.paused
+            ? "pause"
+            : failedLatest
+              ? "exclamationmark.triangle"
+              : "calendar.badge.clock"
+        }
+        size={17}
+        tintColorClassName={
+          routine.paused
+            ? "accent-foreground-muted"
+            : failedLatest
+              ? "accent-warning-foreground"
+              : "accent-foreground-secondary"
+        }
+      />
+      <View className="min-w-0 flex-1 gap-1">
+        <View className="flex-row flex-wrap items-center gap-1.5">
+          <Text
+            numberOfLines={1}
+            className="min-w-0 shrink font-t3-medium text-xs text-foreground-secondary"
+          >
+            {routine.machineName}
+          </Text>
+          <View className="rounded-full bg-subtle px-2 py-0.5">
+            <Text
+              className={cn(
+                "font-t3-bold text-2xs",
+                routine.paused ? "text-foreground-muted" : "text-foreground-secondary",
+              )}
+            >
+              {routine.paused ? workCopy.paused : schedule.repeatLabel}
+            </Text>
+          </View>
+        </View>
+        <Text
+          numberOfLines={2}
+          className={cn(
+            "font-t3-medium text-base",
+            routine.paused ? "text-foreground-secondary" : "text-foreground",
+          )}
+        >
+          {routine.text}
+        </Text>
+        <Text
+          numberOfLines={2}
+          className={cn(
+            "text-xs",
+            routine.paused ? "text-foreground-muted" : "text-foreground-secondary",
+          )}
+        >
+          {scheduleSummary}
+        </Text>
+        {latestRun ? (
+          <View className="flex-row flex-wrap items-center gap-1.5 pt-0.5">
+            <RoutineOutcomeBadge outcome={latestRun.outcome} />
+            <Text className="text-2xs text-foreground-muted tabular-nums">
+              {format(latestRun.at)}
+            </Text>
+            <Text className="text-2xs text-foreground-muted tabular-nums">
+              {`${workCopy.history} · ${routine.runs.length}`}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+      <SymbolView name="chevron.right" size={13} tintColorClassName="accent-foreground-muted" />
+    </Pressable>
   );
 }

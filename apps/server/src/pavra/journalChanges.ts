@@ -7,6 +7,13 @@ import {
   type PavraJournalItem,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import {
+  activeLaterIds,
+  applyBriefChange,
+  mergeBriefItems,
+  pruneBriefing,
+  type MergeBriefOptions,
+} from "./briefing.ts";
 import type { Conversation, Shared } from "./journalStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
@@ -70,11 +77,13 @@ export function changeJournal(
       const keep = (row: PavraJournalItem) => row.id !== change.itemId;
       if (!visible.feed.some((row) => !keep(row)) && !visible.ideas.some((row) => !keep(row)))
         return null;
+      const briefing = pruneBriefing(local.briefing, { removeItemIds: new Set([change.itemId]) });
       return update({
         feed: local.feed.filter(keep),
         ideas: local.ideas.filter(keep),
         reminders: local.reminders.filter((id) => id !== change.itemId),
         ignored: mark(local.ignored, change.itemId),
+        ...(briefing !== undefined ? { briefing } : {}),
       });
     }
     case "acknowledge":
@@ -117,6 +126,13 @@ export function changeJournal(
       if (change.action === "enableTopic" && topic.enabled === change.enabled) return unchanged;
       const enabled = change.action === "enableTopic" && change.enabled;
       const keep = withoutNews(change.id);
+      const removedIds = new Set(
+        [...local.feed, ...local.ideas].filter((row) => !keep(row)).map((row) => row.id),
+      );
+      const briefing = pruneBriefing(local.briefing, {
+        removeItemIds: removedIds,
+        ...(enabled ? {} : { removeTopicId: change.id }),
+      });
       return update({
         topics:
           change.action === "removeTopic"
@@ -132,7 +148,16 @@ export function changeJournal(
             : local.refresh.filter((id) => id !== topic.id),
         feed: local.feed.filter(keep),
         ideas: local.ideas.filter(keep),
+        ...(briefing !== undefined ? { briefing } : {}),
       });
+    }
+    case "briefFocus":
+    case "briefRead":
+    case "briefFeedback": {
+      const next = applyBriefChange(local, visible, change, now);
+      if (next === null) return null;
+      if (next === "unchanged") return unchanged;
+      return { local: next, common };
     }
   }
 }
@@ -153,19 +178,9 @@ export function mergeItems(
   ignored: readonly string[],
   limit: number,
   priority?: ReadonlySet<string>,
+  options?: MergeBriefOptions,
 ): readonly PavraJournalItem[] {
-  const seen = new Set(ignored);
-  const rows = [...incoming, ...existing].filter(({ id }) => {
-    if (seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
-  return rows
-    .sort((a, b) => {
-      if (priority && priority.has(a.id) !== priority.has(b.id)) return priority.has(a.id) ? -1 : 1;
-      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-    })
-    .slice(0, limit);
+  return mergeBriefItems(incoming, existing, ignored, limit, priority, options);
 }
 
 interface Article {
@@ -220,24 +235,45 @@ export function finishTopic(
         },
       ]
     : [];
-  const keep = rows.length ? withoutNews(topicId) : () => true;
+  const nowMs = Date.parse(now);
+  const snoozed = activeLaterIds(local.briefing, nowMs);
+  const keep = rows.length
+    ? (item: PavraJournalItem) => withoutNews(topicId)(item) || snoozed.has(item.id)
+    : () => true;
   // Repeated search results must not replace a written brief with a bare headline.
   const retain = (incoming: readonly PavraJournalItem[], previous: readonly PavraJournalItem[]) =>
     incoming.map(
       (item) =>
         previous.find((old) => old.id === item.id && old.updatedAt === item.updatedAt) ?? item,
     );
-  const nextFeed = mergeItems(retain(feed, local.feed), local.feed.filter(keep), local.ignored, 24);
+  const briefing = pruneBriefing(local.briefing, { nowMs });
+  const mergeOpts = { briefing, topics: local.topics, nowMs };
+  const nextFeed = mergeItems(
+    retain(feed, local.feed),
+    local.feed.filter(keep),
+    local.ignored,
+    24,
+    undefined,
+    mergeOpts,
+  );
   return {
     ...local,
     sequence: local.sequence + 1,
     feed: nextFeed,
-    ideas: mergeItems(retain(ideas, local.ideas), local.ideas.filter(keep), local.ignored, 12),
+    ideas: mergeItems(
+      retain(ideas, local.ideas),
+      local.ideas.filter(keep),
+      local.ignored,
+      12,
+      undefined,
+      { ...mergeOpts, dedupeIdeas: true },
+    ),
     reminders: local.reminders.filter((id) => nextFeed.some((row) => row.id === id)),
     topics: local.topics.map((row) =>
       row.id === topicId ? { ...row, lastCheckedAt: now, failed: articles === null } : row,
     ),
     refresh: local.refresh.filter((id) => id !== topicId),
+    ...(briefing !== undefined ? { briefing } : {}),
   };
 }
 

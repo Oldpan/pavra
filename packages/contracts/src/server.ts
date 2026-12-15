@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { PavraTaskId } from "./pavraAssistant.ts";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
 import {
   type EnvironmentMachineKind,
@@ -1150,11 +1151,30 @@ export const ServerConfig = Schema.Struct({
   pavraAssistantModelSettings: Schema.optionalKey(
     Schema.Struct({ projectId: Schema.NullOr(ProjectId) }),
   ),
+  // Hosts have no supervisor thread. Keep the legacy member record intact
+  // so existing clients can still decode the rest of the configuration.
+  // Public Noise identity only. Clients must recognize a paired but denied
+  // member and must not offer the assistant-host route to bypass that denial.
+  pavraMemberId: Schema.optionalKey(PavraTaskId),
+  pavraHost: Schema.optionalKey(
+    Schema.Struct({
+      role: Schema.Literal("coordinator"),
+      id: PavraTaskId,
+      name: TrimmedNonEmptyString,
+      relayOrigin: Schema.optionalKey(TrimmedNonEmptyString),
+      taskProgress: Schema.optionalKey(Schema.Literal(true)),
+      sideChatTasks: Schema.optionalKey(Schema.Literal(true)),
+      routines: Schema.optionalKey(Schema.Literal(true)),
+      deliveries: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ),
   pavraMachine: Schema.optionalKey(
     Schema.Struct({
       role: Schema.Literals(["coordinator", "member"]),
       name: TrimmedNonEmptyString,
       supervisorThreadId: ThreadId,
+      id: Schema.optionalKey(PavraTaskId),
+      directDeliveries: Schema.optionalKey(Schema.Literal(true)),
       relayOrigin: Schema.optionalKey(TrimmedNonEmptyString),
       taskProgress: Schema.optionalKey(Schema.Literal(true)),
       sideChatTasks: Schema.optionalKey(Schema.Literal(true)),

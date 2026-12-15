@@ -1,0 +1,248 @@
+import {
+  activeFeedbackKind,
+  buildBriefSignal,
+  dedupeBriefIdeas,
+  parseBriefFocusTerms,
+  rankBriefItems,
+  type PavraBriefFeedbackKind,
+  type PavraBriefSignal,
+  type PavraJournal,
+  type PavraJournalItem,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+
+export interface BriefingView {
+  readonly feed: readonly PavraJournalItem[];
+  readonly ideas: readonly PavraJournalItem[];
+  readonly unread: ReadonlySet<string>;
+  readonly later: readonly PavraJournalItem[];
+  readonly hidden: readonly PavraJournalItem[];
+  readonly focused: ReadonlySet<string>;
+  readonly reduced: ReadonlySet<string>;
+}
+
+const EMPTY_SET: ReadonlySet<string> = new Set();
+const EMPTY_VIEW: BriefingView = {
+  feed: [],
+  ideas: [],
+  unread: EMPTY_SET,
+  later: [],
+  hidden: [],
+  focused: EMPTY_SET,
+  reduced: EMPTY_SET,
+};
+
+function validItems(
+  items: readonly PavraJournalItem[],
+  threadId: ThreadId,
+  enabledTopics: ReadonlyMap<string, string>,
+): readonly PavraJournalItem[] {
+  const seen = new Set<string>();
+  const out: PavraJournalItem[] = [];
+  for (const item of items) {
+    if (seen.has(item.id)) continue;
+    if (item.source.kind === "message") {
+      if (item.source.threadId !== threadId && item.reason !== "saved") continue;
+    } else if (item.source.kind === "news") {
+      if (
+        !enabledTopics.has(item.source.topicId) ||
+        pavraNewsUrl(item.source.url) !== item.source.url
+      )
+        continue;
+    }
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
+export function briefingForChat(
+  journal: PavraJournal | null,
+  nowMs: number = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+  expectedThreadId?: ThreadId,
+): BriefingView {
+  if (!journal || (expectedThreadId !== undefined && journal.threadId !== expectedThreadId)) {
+    return EMPTY_VIEW;
+  }
+
+  const now = Number.isFinite(nowMs) ? nowMs : DateTime.toEpochMillis(DateTime.nowUnsafe());
+  const enabledTopics = new Map<string, string>();
+  for (const topic of journal.topics) {
+    if (topic.enabled) enabledTopics.set(topic.id, topic.query);
+  }
+
+  const validFeed = validItems(journal.feed, journal.threadId, enabledTopics);
+  const validIdeas = validItems(journal.ideas, journal.threadId, enabledTopics);
+  const reminderIds = new Set(journal.reminders);
+
+  const briefing = journal.briefing;
+  if (!briefing) {
+    const rankedFeed = rankBriefItems({
+      items: validFeed,
+      focusTerms: [],
+      signals: [],
+      topicQueries: enabledTopics,
+      reminderIds,
+    });
+    const rankedIdeas = rankBriefItems({
+      items: validIdeas,
+      focusTerms: [],
+      signals: [],
+      topicQueries: enabledTopics,
+    });
+    return {
+      feed: rankedFeed.items,
+      ideas: dedupeBriefIdeas(rankedIdeas.items),
+      unread: EMPTY_SET,
+      later: [],
+      hidden: [],
+      focused: EMPTY_SET,
+      reduced: EMPTY_SET,
+    };
+  }
+
+  const feedbackMap = new Map<
+    string,
+    {
+      readonly kind: PavraBriefFeedbackKind;
+      readonly until: string | null;
+      readonly updatedAt?: string;
+    }
+  >();
+  for (const entry of briefing.feedback) {
+    if (feedbackMap.has(entry.itemId)) continue;
+    const kind = activeFeedbackKind(entry, now);
+    if (kind === null) continue;
+    feedbackMap.set(entry.itemId, {
+      kind,
+      until: entry.until,
+      ...(entry.updatedAt !== undefined ? { updatedAt: entry.updatedAt } : {}),
+    });
+  }
+
+  const allById = new Map<string, PavraJournalItem>();
+  for (const item of validFeed) allById.set(item.id, item);
+  for (const item of validIdeas) {
+    if (!allById.has(item.id)) allById.set(item.id, item);
+  }
+
+  const signals: PavraBriefSignal[] = [];
+  const signalIds = new Set<string>();
+  for (const signal of briefing.signals ?? []) {
+    if (
+      signal.sourceKind === "news" &&
+      (signal.topicId === undefined || !enabledTopics.has(signal.topicId))
+    )
+      continue;
+    if (signalIds.has(signal.itemId)) continue;
+    signalIds.add(signal.itemId);
+    signals.push(signal);
+  }
+  // Support minimal snapshots that populate feedback without precomputed server signals.
+  for (const [itemId, fb] of feedbackMap) {
+    if ((fb.kind !== "irrelevant" && fb.kind !== "repetitive") || signalIds.has(itemId)) continue;
+    const sourceItem = allById.get(itemId);
+    if (!sourceItem) continue;
+    const topicQuery =
+      sourceItem.source.kind === "news" ? enabledTopics.get(sourceItem.source.topicId) : undefined;
+    signalIds.add(itemId);
+    signals.push(
+      buildBriefSignal(sourceItem, fb.kind, fb.updatedAt ?? sourceItem.updatedAt, topicQuery),
+    );
+  }
+
+  const activeFeed: PavraJournalItem[] = [];
+  const activeIdeas: PavraJournalItem[] = [];
+  const laterSeen = new Set<string>();
+  const hiddenSeen = new Set<string>();
+  const laterRows: {
+    readonly item: PavraJournalItem;
+    readonly untilMs: number;
+    readonly updatedMs: number;
+  }[] = [];
+  const hiddenRows: {
+    readonly item: PavraJournalItem;
+    readonly feedbackMs: number;
+    readonly updatedMs: number;
+  }[] = [];
+
+  const classify = (item: PavraJournalItem, activeBucket: PavraJournalItem[]) => {
+    const fb = feedbackMap.get(item.id);
+    if (!fb) {
+      activeBucket.push(item);
+      return;
+    }
+    const updatedMs = Date.parse(item.updatedAt) || 0;
+    if (fb.kind === "later") {
+      if (laterSeen.has(item.id)) return;
+      laterSeen.add(item.id);
+      laterRows.push({ item, untilMs: fb.until ? Date.parse(fb.until) || 0 : 0, updatedMs });
+      return;
+    }
+    if (hiddenSeen.has(item.id)) return;
+    hiddenSeen.add(item.id);
+    hiddenRows.push({
+      item,
+      feedbackMs: fb.updatedAt ? Date.parse(fb.updatedAt) || updatedMs : updatedMs,
+      updatedMs,
+    });
+  };
+
+  for (const item of validFeed) classify(item, activeFeed);
+  for (const item of validIdeas) classify(item, activeIdeas);
+
+  laterRows.sort(
+    (a, b) =>
+      a.untilMs - b.untilMs || b.updatedMs - a.updatedMs || a.item.id.localeCompare(b.item.id),
+  );
+  hiddenRows.sort(
+    (a, b) =>
+      b.feedbackMs - a.feedbackMs ||
+      b.updatedMs - a.updatedMs ||
+      a.item.id.localeCompare(b.item.id),
+  );
+
+  const focusTerms = parseBriefFocusTerms(briefing.focus);
+  const rankedFeed = rankBriefItems({
+    items: activeFeed,
+    focusTerms,
+    signals,
+    topicQueries: enabledTopics,
+    reminderIds,
+  });
+  const rankedIdeasRaw = rankBriefItems({
+    items: activeIdeas,
+    focusTerms,
+    signals,
+    topicQueries: enabledTopics,
+  });
+  const dedupedIdeas = dedupeBriefIdeas(rankedIdeasRaw.items);
+
+  const readSet = new Set(briefing.read);
+  const unread = new Set<string>();
+  const focused = new Set<string>();
+  const reduced = new Set<string>();
+
+  for (const item of rankedFeed.items) {
+    if (!readSet.has(item.id)) unread.add(item.id);
+    if (rankedFeed.focused.has(item.id)) focused.add(item.id);
+    if (rankedFeed.reduced.has(item.id)) reduced.add(item.id);
+  }
+  for (const item of dedupedIdeas) {
+    if (!readSet.has(item.id)) unread.add(item.id);
+    if (rankedIdeasRaw.focused.has(item.id)) focused.add(item.id);
+    if (rankedIdeasRaw.reduced.has(item.id)) reduced.add(item.id);
+  }
+
+  return {
+    feed: rankedFeed.items,
+    ideas: dedupedIdeas,
+    unread,
+    later: laterRows.map((row) => row.item),
+    hidden: hiddenRows.map((row) => row.item),
+    focused,
+    reduced,
+  };
+}

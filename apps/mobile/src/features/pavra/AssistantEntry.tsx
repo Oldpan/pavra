@@ -123,7 +123,10 @@ export function AssistantEntry(props: {
       "supervisor",
     );
     if (!result) return;
-    if (!isExpectedRoleThread("supervisor", result.threadId)) {
+    if (
+      !isExpectedRoleThread("supervisor", result.threadId) ||
+      result.threadId !== supervisor.supervisorThreadId
+    ) {
       Dialog.alert(gt`Could not open machine supervisor`);
       return;
     }
@@ -172,7 +175,11 @@ export function AssistantEntry(props: {
   }
 
   const singleCoordinator =
-    resolved.personalTargets.length === 1 ? resolved.personalTargets[0] : null;
+    resolved.coordinators.length === 1 && resolved.personalTargets.length === 1
+      ? resolved.personalTargets[0]
+      : null;
+  const showCoordinatorMenu =
+    resolved.coordinators.length > 1 && resolved.personalTargets.length > 0;
   const singleSupervisor =
     resolved.visibleSupervisors.length === 1 ? resolved.visibleSupervisors[0] : null;
   const connectedSupervisorCount = resolved.visibleSupervisors.filter(
@@ -191,13 +198,15 @@ export function AssistantEntry(props: {
           disabled={busy}
           onPress={() => void openPersonal(singleCoordinator.environmentId)}
         />
-      ) : resolved.personalTargets.length > 1 ? (
+      ) : showCoordinatorMenu ? (
         <Menu
           accessibilityLabel={personalLabel}
           accessibilityRole="button"
-          actions={resolved.personalTargets.map((entry) => ({
+          actions={resolved.coordinators.map((entry) => ({
             id: entry.environmentId,
             title: entry.label,
+            subtitle: entry.connected ? undefined : gt`Offline`,
+            attributes: entry.connected ? undefined : { disabled: true },
           }))}
           onPressAction={({ nativeEvent }) => {
             const selected = resolved.personalTargets.find(

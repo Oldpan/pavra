@@ -40,8 +40,40 @@
   [data-chat-column]:has(> [data-chat-header] [data-pavra-personal-header]) {
     --workspace-topbar-height: max(88px, 5.5rem);
   }
+  [data-pavra-personal-header] > :is(:first-child, :last-child) > button {
+    width: 3rem;
+    height: 3rem;
+    background-color: color-mix(in srgb, var(--foreground) 9%, var(--background));
+  }
+  .dark [data-pavra-personal-header] > :is(:first-child, :last-child) > button {
+    background-color: color-mix(in srgb, var(--foreground) 19%, var(--background));
+  }
+  [data-pavra-personal-header] > :is(:first-child, :last-child) > button > svg {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+  @media (height >= 640px) {
+    [data-chat-column]:has(
+      > [data-chat-header] [data-pavra-personal-header]:not([data-pavra-reading])
+    ) {
+      --workspace-topbar-height: max(116px, 7.25rem);
+    }
+    [data-pavra-personal-header]:not([data-pavra-reading]) > :is(:first-child, :last-child) {
+      align-self: start;
+    }
+  }
+  @media (height < 640px) {
+    [data-pavra-personal-header] [data-pavra-assistant-avatar] {
+      max-height: 3rem;
+      max-width: 3rem;
+    }
+  }
   [data-chat-column] [data-chat-header]:has([data-pavra-personal-header]) {
     padding-inline-start: max(env(safe-area-inset-left), 1rem);
     padding-inline-end: max(env(safe-area-inset-right), 1rem);
   }
+}
+
+[data-chat-column]:has(> [data-chat-header] [data-pavra-reading]) {
+  --workspace-topbar-height: max(64px, 4rem);
 }

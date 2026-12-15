@@ -21,6 +21,9 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import {
   activityForChat,
+  assistantAttention,
+  routineForReview,
+  routineFailures,
   assistantMessages,
   applyGoalAction,
   canScheduleGoal,
@@ -85,6 +88,137 @@ const task: PavraTaskSummary = {
   reportPreview: "All checks passed",
   unreachable: false,
 };
+
+it("counts unresolved decisions in this chat once and clears a dispatch alert on acknowledgment", () => {
+  const schedule = { startAt: updatedAt, timeZone: "UTC", repeat: "weekly" } as const;
+  const routine = {
+    id: spaceId,
+    machineName: "Mac",
+    machineId: task.machineId,
+    text: "test",
+    schedule,
+    nextAt: updatedAt,
+    paused: true,
+    runs: [{ at: updatedAt, taskId: null, outcome: "failed" as const }],
+  };
+  const schedules = {
+    threadId: side,
+    revision: 1,
+    items: [routine],
+    proposals: [{ ...routine, id: task.id, createdAt: updatedAt }],
+  };
+  const session = {
+    threadRef: { environmentId: EnvironmentId.make("host"), threadId: side },
+    tasksSupported: true,
+    routinesSupported: true,
+    workspace: {
+      ...workspace,
+      activity: { threadId: side, proposals: [], links: [], events: [] },
+      tracking: {
+        threadId: side,
+        checks: [],
+        watches: [
+          {
+            schedule,
+            goalId: spaceId,
+            nextAt: updatedAt,
+            staleDays: 3 as const,
+            paused: false,
+            alertAt: updatedAt,
+          },
+        ],
+      },
+      goals: [
+        {
+          id: spaceId,
+          title: "Release",
+          spaceId,
+          detail: "",
+          updatedAt,
+          completed: false,
+          source: null,
+          followUp: { ...schedule, threadId: side, state: "due" as const, nextAt: updatedAt },
+        },
+      ],
+    },
+  };
+  const tasks = [
+    task,
+    { ...task, id: "e".repeat(64), status: "waiting" as const, unreachable: true },
+  ];
+  const enabled = { ...session, openWork: () => {} };
+  expect(routineForReview(enabled, schedules)).toBe(schedules.proposals[0]);
+  expect(routineForReview(session, schedules)).toBeNull();
+  expect(routineForReview(enabled, { ...schedules, threadId: main })).toBeNull();
+  expect(
+    routineForReview(
+      {
+        ...enabled,
+        workspace: {
+          ...enabled.workspace,
+          chats: workspace.chats.map((chat) => ({ ...chat, archived: true })),
+        },
+      },
+      schedules,
+    ),
+  ).toBeNull();
+  expect(
+    routineForReview(
+      {
+        ...enabled,
+        workspace: {
+          ...enabled.workspace,
+          activity: {
+            ...enabled.workspace.activity,
+            proposals: [
+              {
+                id: task.id,
+                action: "update",
+                createdAt: updatedAt,
+                goalId: spaceId,
+                title: "Check",
+              },
+            ],
+          },
+        },
+      },
+      schedules,
+    ),
+  ).toBeNull();
+  expect(assistantAttention(session, tasks, schedules)).toBe(4);
+  expect(assistantAttention(session, tasks, { ...schedules, threadId: main })).toBe(2);
+  expect(assistantAttention({ ...session, tasksSupported: false }, tasks, schedules)).toBe(1);
+  expect(
+    assistantAttention(
+      { ...session, threadRef: { ...session.threadRef, threadId: main } },
+      tasks,
+      schedules,
+    ),
+  ).toBe(0);
+  expect(
+    assistantAttention(
+      {
+        ...session,
+        workspace: {
+          ...session.workspace,
+          chats: workspace.chats.map((c) => ({ ...c, archived: true })),
+        },
+      },
+      tasks,
+      schedules,
+    ),
+  ).toBe(0);
+  expect(routineFailures(schedules, side)).toHaveLength(1);
+  for (const latest of [
+    { at: updatedAt, taskId: null, outcome: "failed" as const, acknowledged: true as const },
+    { at: updatedAt, taskId: task.id, outcome: "submitted" as const },
+    { at: updatedAt, taskId: null, outcome: "skipped" as const },
+  ]) {
+    const fresh = { ...schedules, items: [{ ...routine, runs: [latest, ...routine.runs] }] };
+    expect(routineFailures(fresh, side)).toEqual([]);
+    expect(assistantAttention(session, tasks, fresh)).toBe(3);
+  }
+});
 
 describe("Pavra journal presentation", () => {
   const item: PavraJournalItem = {

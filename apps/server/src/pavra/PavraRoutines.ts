@@ -1,0 +1,584 @@
+import {
+  OrchestrationDispatchCommandError,
+  type PavraRoutineProposal,
+  PavraRoutineSpec,
+  PavraRoutineUpdate,
+  type PavraRoutinesSnapshot,
+  PavraTaskId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  isPavraTaskSettled,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import { ServerConfig } from "../config.ts";
+import * as DueHint from "../scheduling/DueHint.ts";
+import { Scheduler } from "../scheduling/Scheduler.ts";
+import { type Binding, isAssistantFileError } from "./assistantHome.ts";
+import { nextRepeatAt } from "./goalTracking.ts";
+import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraTaskEngine } from "./PavraTaskEngine.ts";
+import {
+  applyRoutineChange,
+  boundMachinesOf,
+  chatRevision,
+  completeRoutineRun,
+  markPendingDispatch,
+  nextDueRoutineAt,
+  projectSnapshot,
+  proposeRoutine,
+  pruneCoordinatorSelfTargets,
+  pruneRetiredRoutines,
+  routineDispatchRequestId,
+  sameRoutinesSnapshot,
+} from "./routinesLogic.ts";
+import { routinesStore, type StoredRoutines } from "./routinesStore.ts";
+
+type Failure = OrchestrationDispatchCommandError;
+
+export class PavraRoutines extends Context.Service<
+  PavraRoutines,
+  {
+    readonly subscribe: (threadId: ThreadId) => Stream.Stream<PavraRoutinesSnapshot, Failure>;
+    readonly update: (input: PavraRoutineUpdate) => Effect.Effect<PavraRoutinesSnapshot, Failure>;
+    readonly propose: (
+      threadId: ThreadId,
+      input: PavraRoutineSpec & { readonly requestId: string },
+    ) => Effect.Effect<PavraRoutineProposal, Failure>;
+  }
+>()("t3/pavra/PavraRoutines") {}
+
+interface RoutinesBroadcast {
+  readonly seq: number;
+  readonly bindingId: string;
+  readonly stored: StoredRoutines;
+}
+
+const MAX_DUE_ROUTINES_PER_TICK = 32;
+const FAILURE_BACKOFF_MS = 60_000;
+
+const ProposeInputSchema = Schema.Struct({
+  ...PavraRoutineSpec.fields,
+  requestId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+});
+
+const NotifyReplySchema = Schema.fromJsonString(
+  Schema.Struct({
+    taskId: PavraTaskId,
+  }),
+);
+
+const decodeThreadId = Schema.decodeUnknownEffect(ThreadId);
+const decodeUpdate = Schema.decodeUnknownEffect(PavraRoutineUpdate, {
+  errors: "first",
+  onExcessProperty: "error",
+});
+const decodeProposeInput = Schema.decodeUnknownEffect(ProposeInputSchema, {
+  errors: "first",
+  onExcessProperty: "error",
+});
+const decodeNotifyReply = Schema.decodeUnknownEffect(NotifyReplySchema);
+
+const failed = (message: string) => new OrchestrationDispatchCommandError({ message });
+const coordinatorOnly = () => failed("Routines are only available on the coordinator.");
+const conflict = () =>
+  failed("Routines changed on another device. Review the latest state and try again.");
+
+const files = <A>(load: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: load,
+    catch: (cause) =>
+      failed(
+        isAssistantFileError(cause)
+          ? cause.message
+          : "Pavra could not access private routine files. Check permissions and try again.",
+      ),
+  });
+
+export const make = Effect.gen(function* () {
+  const { stateDir } = yield* ServerConfig;
+  const assistant = yield* PavraAssistant;
+  const engine = yield* PavraTaskEngine;
+  const store = routinesStore(stateDir);
+  const serial = yield* Semaphore.make(1);
+  const lock = serial.withPermits(1);
+  const dueHint = DueHint.make();
+  const changes = yield* PubSub.sliding<RoutinesBroadcast>(64);
+  let broadcastSeq = 0;
+
+  // Untraced: shares the enclosing subscribe, update, or propose span.
+  const resolve = Effect.fnUntraced(function* (threadId: ThreadId) {
+    if (assistant.network?.role !== "coordinator") {
+      return yield* coordinatorOnly();
+    }
+    return yield* assistant.resolvePersonalConversation(threadId);
+  });
+
+  const coordinatorIdOf = () =>
+    assistant.network?.role === "coordinator" ? assistant.network.id : undefined;
+
+  const readStore = (binding: Pick<Binding, "id">) => files(() => store.read(binding));
+  const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) => {
+    const coordinatorId = coordinatorIdOf();
+    return Effect.uninterruptible(
+      files(() =>
+        store.write(
+          binding,
+          next,
+          coordinatorId !== undefined ? { forbiddenMachineId: coordinatorId } : undefined,
+        ),
+      ),
+    );
+  };
+
+  // Untraced: broadcast helper inside already-traced commit paths.
+  const publish = Effect.fnUntraced(function* (
+    binding: Pick<Binding, "id">,
+    stored: StoredRoutines,
+    nowMs: number,
+  ) {
+    yield* dueHint.invalidate;
+    yield* dueHint.record(yield* dueHint.version, nextDueRoutineAt(stored), nowMs);
+    broadcastSeq += 1;
+    yield* PubSub.publish(changes, {
+      seq: broadcastSeq,
+      bindingId: binding.id,
+      stored,
+    });
+  });
+
+  const commitStore = (binding: Pick<Binding, "id">, next: StoredRoutines, nowMs: number) =>
+    Effect.uninterruptible(
+      writeStoreOnly(binding, next).pipe(Effect.andThen(publish(binding, next, nowMs))),
+    );
+
+  // Untraced: shares the enclosing subscribe, update, propose, or scheduler span.
+  const loadStore = Effect.fnUntraced(function* (binding: Pick<Binding, "id">, nowMs?: number) {
+    const raw = yield* readStore(binding);
+    const coordinatorId = coordinatorIdOf();
+    if (coordinatorId === undefined) return raw;
+    const cleaned = pruneCoordinatorSelfTargets(raw, coordinatorId);
+    if (cleaned === raw) return raw;
+    const ts = nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    yield* commitStore(binding, cleaned, ts);
+    return cleaned;
+  });
+
+  const subscribe = (threadId: ThreadId): Stream.Stream<PavraRoutinesSnapshot, Failure> =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        if (assistant.network?.role !== "coordinator") {
+          return yield* coordinatorOnly();
+        }
+        const validatedThreadId = yield* decodeThreadId(threadId).pipe(
+          Effect.mapError(() => failed("Invalid conversation identifier.")),
+        );
+        // Subscribe before reading so a concurrent commit cannot be missed.
+        const subscription = yield* PubSub.subscribe(changes);
+        const initial = yield* lock(
+          Effect.gen(function* () {
+            const { binding } = yield* resolve(validatedThreadId);
+            const stored = yield* loadStore(binding);
+            return {
+              seq: broadcastSeq,
+              snapshot: projectSnapshot(
+                stored,
+                validatedThreadId,
+                boundMachinesOf(assistant.network),
+              ),
+            };
+          }),
+        );
+        let lastSeq = initial.seq;
+        let lastSnapshot = initial.snapshot;
+        const live = Stream.fromSubscription(subscription).pipe(
+          Stream.filter((event) => event.seq > lastSeq),
+          Stream.mapEffect(
+            // Untraced: per-broadcast re-projection for active subscribers.
+            Effect.fnUntraced(function* (event) {
+              const next = yield* lock(
+                Effect.gen(function* () {
+                  const { binding } = yield* resolve(validatedThreadId);
+                  const stored =
+                    event.bindingId === binding.id ? event.stored : yield* loadStore(binding);
+                  return projectSnapshot(
+                    stored,
+                    validatedThreadId,
+                    boundMachinesOf(assistant.network),
+                  );
+                }),
+              );
+              lastSeq = event.seq;
+              if (sameRoutinesSnapshot(lastSnapshot, next)) return null;
+              lastSnapshot = next;
+              return next;
+            }),
+          ),
+          Stream.filter((value): value is PavraRoutinesSnapshot => value !== null),
+        );
+        return Stream.concat(Stream.make(lastSnapshot), live);
+      }),
+    );
+
+  const update = Effect.fn("PavraRoutines.update")(function* (rawInput: PavraRoutineUpdate) {
+    if (assistant.network?.role !== "coordinator") {
+      return yield* coordinatorOnly();
+    }
+    const input = yield* decodeUpdate(rawInput).pipe(
+      Effect.mapError(() => failed("Invalid routine update.")),
+    );
+    const caller = yield* resolve(input.threadId);
+    const now = yield* DateTime.now;
+    const nowIso = DateTime.formatIso(now);
+    const nowMs = DateTime.toEpochMillis(now);
+    const stored = yield* loadStore(caller.binding, nowMs);
+    if (input.revision !== chatRevision(stored, input.threadId)) {
+      return yield* conflict();
+    }
+    const machines = boundMachinesOf(assistant.network);
+    const outcome = applyRoutineChange(
+      stored,
+      input.threadId,
+      input.change,
+      caller.archived,
+      machines,
+      nowIso,
+    );
+    if (!outcome.ok) {
+      return yield* failed(outcome.message);
+    }
+    if (outcome.changed) {
+      yield* commitStore(caller.binding, outcome.next, nowMs);
+    }
+    return projectSnapshot(outcome.next, input.threadId, machines);
+  }, lock);
+
+  const propose = Effect.fn("PavraRoutines.propose")(function* (
+    rawThreadId: ThreadId,
+    rawInput: PavraRoutineSpec & { readonly requestId: string },
+  ) {
+    if (assistant.network?.role !== "coordinator") {
+      return yield* coordinatorOnly();
+    }
+    const threadId = yield* decodeThreadId(rawThreadId).pipe(
+      Effect.mapError(() => failed("Invalid conversation identifier.")),
+    );
+    const input = yield* decodeProposeInput(rawInput).pipe(
+      Effect.mapError(() => failed("Invalid routine suggestion.")),
+    );
+    const caller = yield* resolve(threadId);
+    if (caller.archived) {
+      return yield* failed("Restore this conversation before suggesting a routine.");
+    }
+    const now = yield* DateTime.now;
+    const nowIso = DateTime.formatIso(now);
+    const nowMs = DateTime.toEpochMillis(now);
+    const stored = yield* loadStore(caller.binding, nowMs);
+    const machines = boundMachinesOf(assistant.network);
+    const outcome = proposeRoutine(stored, threadId, input, machines, nowIso);
+    if (!outcome.ok) {
+      return yield* failed(outcome.message);
+    }
+    if (outcome.changed) {
+      yield* commitStore(caller.binding, outcome.next, nowMs);
+    }
+    return outcome.proposal;
+  }, lock);
+
+  const runDueRoutines = Effect.gen(function* () {
+    if (assistant.network?.role !== "coordinator") return;
+    const preNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (yield* dueHint.isIdle(preNowMs)) return;
+
+    yield* lock(
+      Effect.gen(function* () {
+        if (assistant.network?.role !== "coordinator") return;
+        const now = yield* DateTime.now;
+        const nowMs = DateTime.toEpochMillis(now);
+        const nowIso = DateTime.formatIso(now);
+        if (yield* dueHint.isIdle(nowMs)) return;
+
+        const binding = yield* assistant.resolve("personal").pipe(Effect.option);
+        if (Option.isNone(binding)) {
+          yield* dueHint.record(yield* dueHint.version, Infinity, nowMs);
+          return;
+        }
+        const readResult = yield* loadStore(binding.value, nowMs).pipe(Effect.result);
+        if (Result.isFailure(readResult)) {
+          yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
+          return;
+        }
+        let current = readResult.success;
+        const firstDueAt = nextDueRoutineAt(current);
+        if (firstDueAt > nowMs) {
+          yield* dueHint.record(yield* dueHint.version, firstDueAt, nowMs);
+          return;
+        }
+
+        const due = current.routines.filter(
+          (row) => !row.paused && (row.pendingDispatch !== undefined || row.nextAt <= nowIso),
+        );
+        if (due.length === 0) {
+          yield* dueHint.record(yield* dueHint.version, nextDueRoutineAt(current), nowMs);
+          return;
+        }
+
+        // Retired chats stop permanently and never fall back to the main chat.
+        const retired = yield* assistant
+          .retiredTaskOrigins(new Set(due.map((row) => row.threadId)))
+          .pipe(Effect.option);
+        if (Option.isSome(retired) && retired.value.size > 0) {
+          const pruned = pruneRetiredRoutines(current, retired.value);
+          if (pruned !== current) {
+            const committed = yield* commitStore(binding.value, pruned, nowMs).pipe(Effect.result);
+            if (Result.isFailure(committed)) {
+              yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
+              return;
+            }
+            current = pruned;
+          }
+        }
+
+        const machines = boundMachinesOf(assistant.network);
+        const dueRoutines = current.routines.filter(
+          (row) => !row.paused && (row.pendingDispatch !== undefined || row.nextAt <= nowIso),
+        );
+        const candidates = [
+          ...dueRoutines.filter((row) => row.pendingDispatch !== undefined),
+          ...dueRoutines.filter((row) => row.pendingDispatch === undefined),
+        ].slice(0, MAX_DUE_ROUTINES_PER_TICK);
+
+        let writeFailed = false;
+        for (const candidate of candidates) {
+          const live = current.routines.find(
+            (row) => row.threadId === candidate.threadId && row.id === candidate.id,
+          );
+          if (!live || live.paused) continue;
+          if (live.pendingDispatch === undefined && live.nextAt > nowIso) continue;
+
+          const pendingRequestId = live.pendingDispatch?.requestId;
+          const slotFloor =
+            live.pendingDispatch !== undefined && live.pendingDispatch.slotAt > nowIso
+              ? live.pendingDispatch.slotAt
+              : nowIso;
+          const nextAt = nextRepeatAt(live.schedule, slotFloor);
+          if (!nextAt) {
+            const updated = completeRoutineRun(current, live.threadId, live.id, {
+              run: { at: nowIso, taskId: null, outcome: "failed" },
+              nextAt: live.nextAt,
+              paused: true,
+              ...(pendingRequestId !== undefined
+                ? { lastDispatchedRequestId: pendingRequestId }
+                : {}),
+            });
+            const saved = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+            if (Result.isFailure(saved)) {
+              writeFailed = true;
+              break;
+            }
+            current = updated;
+            continue;
+          }
+
+          const convResult = yield* assistant
+            .resolvePersonalConversation(live.threadId)
+            .pipe(Effect.result);
+          if (Result.isFailure(convResult) || convResult.success.binding.id !== binding.value.id) {
+            const updated = completeRoutineRun(current, live.threadId, live.id, {
+              run: { at: nowIso, taskId: null, outcome: "failed" },
+              nextAt,
+              ...(pendingRequestId !== undefined
+                ? { lastDispatchedRequestId: pendingRequestId }
+                : {}),
+            });
+            const saved = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+            if (Result.isFailure(saved)) {
+              writeFailed = true;
+              break;
+            }
+            current = updated;
+            continue;
+          }
+
+          if (convResult.success.archived) {
+            const updated = completeRoutineRun(current, live.threadId, live.id, {
+              run: { at: nowIso, taskId: null, outcome: "skipped" },
+              nextAt,
+              ...(pendingRequestId !== undefined
+                ? { lastDispatchedRequestId: pendingRequestId }
+                : {}),
+            });
+            const saved = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+            if (Result.isFailure(saved)) {
+              writeFailed = true;
+              break;
+            }
+            current = updated;
+            continue;
+          }
+
+          const targetMachineId = live.pendingDispatch?.machineId ?? live.machineId;
+          const machine = machines.get(targetMachineId);
+          if (!machine) {
+            // Member revocation stops further dispatches until the user updates the target.
+            const updated = completeRoutineRun(current, live.threadId, live.id, {
+              run: { at: nowIso, taskId: null, outcome: "failed" },
+              nextAt,
+              paused: true,
+              ...(pendingRequestId !== undefined
+                ? { lastDispatchedRequestId: pendingRequestId }
+                : {}),
+            });
+            const saved = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+            if (Result.isFailure(saved)) {
+              writeFailed = true;
+              break;
+            }
+            current = updated;
+            continue;
+          }
+
+          let intent = live.pendingDispatch;
+          if (intent === undefined) {
+            if (live.activeTaskId !== undefined) {
+              const detailsResult = yield* engine
+                .details(live.threadId, live.activeTaskId)
+                .pipe(Effect.result);
+              if (Result.isFailure(detailsResult)) {
+                const updated = completeRoutineRun(current, live.threadId, live.id, {
+                  run: { at: nowIso, taskId: null, outcome: "failed" },
+                  nextAt,
+                  machineName: machine.name,
+                });
+                const saved = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+                if (Result.isFailure(saved)) {
+                  writeFailed = true;
+                  break;
+                }
+                current = updated;
+                continue;
+              }
+              const status = detailsResult.success.status;
+              if (status === undefined || !isPavraTaskSettled(status)) {
+                const updated = completeRoutineRun(current, live.threadId, live.id, {
+                  run: { at: nowIso, taskId: null, outcome: "skipped" },
+                  nextAt,
+                  machineName: machine.name,
+                });
+                const saved = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+                if (Result.isFailure(saved)) {
+                  writeFailed = true;
+                  break;
+                }
+                current = updated;
+                continue;
+              }
+            }
+
+            const slotAt = live.nextAt;
+            const requestId = routineDispatchRequestId(
+              binding.value.id,
+              live.threadId,
+              live.id,
+              slotAt,
+            );
+            if (live.lastDispatchedRequestId === requestId) {
+              const updated = completeRoutineRun(current, live.threadId, live.id, {
+                run: { at: nowIso, taskId: null, outcome: "skipped" },
+                nextAt,
+                machineName: machine.name,
+              });
+              const saved = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+              if (Result.isFailure(saved)) {
+                writeFailed = true;
+                break;
+              }
+              current = updated;
+              continue;
+            }
+
+            // Persist the slot intent before dispatching so crash recovery reuses the exact key.
+            intent = {
+              slotAt,
+              requestId,
+              machineId: live.machineId,
+              text: live.text,
+              startedAt: nowIso,
+            };
+            const withPending = markPendingDispatch(current, live.threadId, live.id, intent);
+            const persistedIntent = yield* writeStoreOnly(binding.value, withPending).pipe(
+              Effect.result,
+            );
+            if (Result.isFailure(persistedIntent)) {
+              writeFailed = true;
+              break;
+            }
+            current = withPending;
+          }
+
+          const runResult = yield* engine
+            .run(live.threadId, {
+              action: "notify",
+              machineId: intent.machineId,
+              requestId: intent.requestId,
+              text: intent.text,
+              routine: true,
+            })
+            .pipe(Effect.result);
+          const decodedTaskId = Result.isSuccess(runResult)
+            ? yield* decodeNotifyReply(runResult.success.message).pipe(
+                Effect.map((reply) => reply.taskId),
+                Effect.option,
+              )
+            : Option.none<string>();
+
+          const updated = Option.isSome(decodedTaskId)
+            ? completeRoutineRun(current, live.threadId, live.id, {
+                run: { at: nowIso, taskId: decodedTaskId.value, outcome: "submitted" },
+                nextAt,
+                machineName: machine.name,
+                activeTaskId: decodedTaskId.value,
+                lastDispatchedRequestId: intent.requestId,
+              })
+            : completeRoutineRun(current, live.threadId, live.id, {
+                run: { at: nowIso, taskId: null, outcome: "failed" },
+                nextAt,
+                machineName: machine.name,
+                activeTaskId: null,
+                lastDispatchedRequestId: intent.requestId,
+              });
+
+          const committed = yield* commitStore(binding.value, updated, nowMs).pipe(Effect.result);
+          if (Result.isFailure(committed)) {
+            writeFailed = true;
+            break;
+          }
+          current = updated;
+        }
+
+        if (writeFailed) {
+          yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
+        } else {
+          yield* dueHint.record(yield* dueHint.version, nextDueRoutineAt(current), nowMs);
+        }
+      }),
+    );
+  });
+
+  const scheduler = yield* Effect.serviceOption(Scheduler);
+  if (assistant.network?.role === "coordinator" && Option.isSome(scheduler)) {
+    yield* scheduler.value.register("pavra.routines", runDueRoutines);
+  }
+
+  return PavraRoutines.of({ subscribe, update, propose });
+});
+
+export const layer = Layer.effect(PavraRoutines, make);

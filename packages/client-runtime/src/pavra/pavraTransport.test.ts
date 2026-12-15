@@ -795,6 +795,28 @@ describe("React Native compatibility, chunked randomBytes, and global installer"
     expect(() => defaultPavraRandomBytes(32)).toThrow(/unavailable/i);
   });
 
+  it("reads form data once when a native Response lacks a usable parser", async () => {
+    vi.stubGlobal(
+      "Response",
+      class {
+        async formData() {
+          return undefined;
+        }
+      },
+    );
+    const response = createPavraResponse({
+      status: 200,
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      url: "https://host.pavra.invalid/fields",
+      body: new TextEncoder().encode("file=build.log&file=report.txt&note=%E5%B7%B2%E8%AF%BB"),
+    });
+    const form = await response.formData();
+    expect(form.getAll("file")).toEqual(["build.log", "report.txt"]);
+    expect(form.getAll("note")).toEqual(["已读"]);
+    expect(response.bodyUsed).toBe(true);
+    await expect(response.formData()).rejects.toThrow(/already been consumed/);
+  });
+
   it("provides working Response body.getReader() and WebSocket events when RN lacks ReadableStream/Event constructors", async () => {
     vi.stubGlobal("ReadableStream", undefined);
     vi.stubGlobal("Response", undefined);

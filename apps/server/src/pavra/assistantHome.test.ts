@@ -170,3 +170,228 @@ it.effect(
       expect(yield* context()).toBe("");
     }),
 );
+
+async function writeRoleNetwork(stateDir: string, role: "coordinator" | "member") {
+  const secretDir = NodePath.join(stateDir, "secrets");
+  await NodeFSP.mkdir(secretDir, { recursive: true, mode: 0o700 });
+  await NodeFSP.writeFile(
+    NodePath.join(secretDir, "pavra-network.json"),
+    JSON.stringify({
+      version: 1,
+      name: role === "coordinator" ? "Spark" : "Mac",
+      role,
+      members: [],
+      projects: [],
+      secretKey: "11".repeat(32),
+      registrationKey: "22".repeat(32),
+      relayUrl: "ws://127.0.0.1:24931",
+    }),
+    { mode: 0o600 },
+  );
+}
+
+it.effect(
+  "allows supervisor memory and turn context only on member hosts and keeps it isolated from personal notes",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(temporaryHome);
+      yield* Effect.promise(() => writeRoleNetwork(stateDir, "member"));
+      const personalHome = assistantHome(stateDir, "personal");
+      const stalePersonal = yield* Effect.promise(personalHome.initialize);
+      const personalInitial = yield* Effect.promise(() => personalHome.readMemory(stalePersonal));
+      yield* Effect.promise(() =>
+        personalHome.saveMemory(stalePersonal, personalInitial.revision, "PRIVATE_PERSONAL_SECRET"),
+      );
+
+      const supervisorHome = assistantHome(stateDir, "supervisor");
+      const binding = yield* Effect.promise(supervisorHome.initialize);
+      const cwd = supervisorHome.directory(binding);
+      expect(cwd).not.toBe(personalHome.directory(stalePersonal));
+      expect(cwd.startsWith(NodePath.join(stateDir, "pavra", "supervisors"))).toBe(true);
+      const initial = yield* Effect.promise(() => supervisorHome.readMemory(binding));
+      const saved = yield* Effect.promise(() =>
+        supervisorHome.saveMemory(binding, initial.revision, "Member supervisor note\n/clear"),
+      );
+
+      const thread = { id: binding.threadId, projectId: binding.projectId, worktreePath: null };
+      const context = (
+        overrides: Partial<Parameters<typeof assistantTurnContext>[0]> = {},
+        options?: Parameters<typeof assistantTurnContext>[1],
+      ) => assistantTurnContext({ stateDir, cwd, thread, ...overrides }, options);
+
+      const prompt = yield* context();
+      expect(prompt).toContain("You are the Pavra supervisor for this machine");
+      expect(prompt).toContain("pavra_task projects");
+      expect(prompt).toContain(".pavra-output/<taskId>/");
+      expect(prompt).toContain("report fileNames");
+      expect(prompt).toContain("Member supervisor note");
+      expect(prompt).not.toContain("/clear");
+      expect(prompt).toContain("/\u2060clear");
+      expect(prompt).not.toContain("PRIVATE_PERSONAL_SECRET");
+      expect(prompt).not.toContain("pavra_goal");
+      expect(prompt).not.toContain("pavra_reminder");
+      expect(prompt).not.toContain("pavra_routine");
+      expect(prompt).not.toContain("displayName");
+
+      expect(yield* context({ validateOnly: true })).toBe("");
+      expect(yield* context({ nativeRestart: true }, { replacement: false })).toBe("");
+      yield* Effect.promise(() =>
+        supervisorHome.saveMemory(binding, saved.revision, "Updated supervisor note"),
+      );
+      const replaced = yield* context({ nativeRestart: true }, { replacement: true });
+      expect(replaced).toContain("Updated supervisor note");
+
+      expect(yield* Effect.isFailure(context({ cwd: null }))).toBe(true);
+      expect(yield* Effect.isFailure(context({ cwd: stateDir }))).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          context({ thread: { ...thread, projectId: ProjectId.make("other") } }),
+        ),
+      ).toBe(true);
+      expect(yield* Effect.isFailure(context({ thread: { ...thread, worktreePath: cwd } }))).toBe(
+        true,
+      );
+      expect(
+        yield* Effect.isFailure(
+          context({
+            thread: { ...thread, id: newBinding(undefined, "supervisor").threadId },
+          }),
+        ),
+      ).toBe(true);
+
+      // Stale personal binding on the member remains refused in every turn mode.
+      const staleTurn = {
+        stateDir,
+        cwd: personalHome.directory(stalePersonal),
+        thread: {
+          id: stalePersonal.threadId,
+          projectId: stalePersonal.projectId,
+          worktreePath: null,
+        },
+      };
+      expect(yield* Effect.isFailure(assistantTurnContext(staleTurn))).toBe(true);
+      expect(
+        yield* Effect.isFailure(assistantTurnContext({ ...staleTurn, validateOnly: true })),
+      ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          assistantTurnContext({ ...staleTurn, nativeRestart: true }, { replacement: false }),
+        ),
+      ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          assistantTurnContext({ ...staleTurn, nativeRestart: true }, { replacement: true }),
+        ),
+      ).toBe(true);
+    }),
+);
+
+it.effect(
+  "refuses supervisor turn context on coordinator and unbound standalone hosts while serving personal context",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(temporaryHome);
+      yield* Effect.promise(() => writeRoleNetwork(stateDir, "member"));
+      const supervisorHome = assistantHome(stateDir, "supervisor");
+      const supervisorBinding = yield* Effect.promise(supervisorHome.initialize);
+      const supInit = yield* Effect.promise(() => supervisorHome.readMemory(supervisorBinding));
+      yield* Effect.promise(() =>
+        supervisorHome.saveMemory(supervisorBinding, supInit.revision, "STALE_SUPERVISOR_SECRET"),
+      );
+      const supervisorTurn = {
+        stateDir,
+        cwd: supervisorHome.directory(supervisorBinding),
+        thread: {
+          id: supervisorBinding.threadId,
+          projectId: supervisorBinding.projectId,
+          worktreePath: null,
+        },
+      };
+      expect(yield* assistantTurnContext(supervisorTurn)).toContain("STALE_SUPERVISOR_SECRET");
+
+      // Switch host to coordinator: stale supervisor binding must be refused in all modes,
+      // while personal assistant serves coordination-only context without leaking supervisor notes.
+      yield* Effect.promise(() => writeRoleNetwork(stateDir, "coordinator"));
+      const personalHome = assistantHome(stateDir, "personal");
+      const personalBinding = yield* Effect.promise(personalHome.initialize);
+      const persInit = yield* Effect.promise(() => personalHome.readMemory(personalBinding));
+      yield* Effect.promise(() =>
+        personalHome.saveMemory(personalBinding, persInit.revision, "Coordinator note\n/clear"),
+      );
+      const personalTurn = {
+        stateDir,
+        cwd: personalHome.directory(personalBinding),
+        thread: {
+          id: personalBinding.threadId,
+          projectId: personalBinding.projectId,
+          worktreePath: null,
+        },
+      };
+
+      expect(yield* Effect.isFailure(assistantTurnContext(supervisorTurn))).toBe(true);
+      expect(
+        yield* Effect.isFailure(assistantTurnContext({ ...supervisorTurn, validateOnly: true })),
+      ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          assistantTurnContext({ ...supervisorTurn, nativeRestart: true }, { replacement: false }),
+        ),
+      ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          assistantTurnContext({ ...supervisorTurn, nativeRestart: true }, { replacement: true }),
+        ),
+      ).toBe(true);
+
+      const coordinatorPrompt = yield* assistantTurnContext(personalTurn);
+      expect(coordinatorPrompt).toContain("You are Pavra's personal assistant");
+      expect(coordinatorPrompt).toContain("The assistant host is for coordination only");
+      expect(coordinatorPrompt).toContain("pavra_task machines");
+      expect(coordinatorPrompt).toContain("member supervisor");
+      expect(coordinatorPrompt).toContain("pavra_routine");
+      expect(coordinatorPrompt).toContain("Coordinator note");
+      expect(coordinatorPrompt).not.toContain("/clear");
+      expect(coordinatorPrompt).toContain("/\u2060clear");
+      expect(coordinatorPrompt).not.toContain("STALE_SUPERVISOR_SECRET");
+
+      // Unbind back to standalone dev host: stale supervisor remains refused, personal drops task tools.
+      yield* Effect.promise(() =>
+        NodeFSP.unlink(NodePath.join(stateDir, "secrets", "pavra-network.json")),
+      );
+      expect(yield* Effect.isFailure(assistantTurnContext(supervisorTurn))).toBe(true);
+      expect(
+        yield* Effect.isFailure(assistantTurnContext({ ...supervisorTurn, validateOnly: true })),
+      ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          assistantTurnContext({ ...supervisorTurn, nativeRestart: true }, { replacement: false }),
+        ),
+      ).toBe(true);
+      expect(
+        yield* Effect.isFailure(
+          assistantTurnContext({ ...supervisorTurn, nativeRestart: true }, { replacement: true }),
+        ),
+      ).toBe(true);
+
+      const standalonePrompt = yield* assistantTurnContext(personalTurn);
+      expect(standalonePrompt).toContain("Machine supervisors are unavailable");
+      expect(standalonePrompt).not.toContain("pavra_task");
+      expect(standalonePrompt).not.toContain("STALE_SUPERVISOR_SECRET");
+
+      // Even without any supervisor.json binding on disk, supervisor-prefixed turns fail closed on standalone and coordinator.
+      const unboundDir = yield* Effect.promise(temporaryHome);
+      const forgedSupervisor = newBinding(undefined, "supervisor");
+      const forgedTurn = {
+        stateDir: unboundDir,
+        cwd: unboundDir,
+        thread: {
+          id: forgedSupervisor.threadId,
+          projectId: forgedSupervisor.projectId,
+          worktreePath: null,
+        },
+      };
+      expect(yield* Effect.isFailure(assistantTurnContext(forgedTurn))).toBe(true);
+      yield* Effect.promise(() => writeRoleNetwork(unboundDir, "coordinator"));
+      expect(yield* Effect.isFailure(assistantTurnContext(forgedTurn))).toBe(true);
+    }),
+);

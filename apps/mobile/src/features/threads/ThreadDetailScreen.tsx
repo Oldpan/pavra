@@ -94,12 +94,14 @@ import {
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import {
   AuthOrchestrationOperateScope,
-  isPavraAgentThread,
   isPavraPersonalThread,
   isPavraSideChat,
   isProviderNativeSubagentThread,
 } from "@t3tools/contracts";
-import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
+import {
+  isPavraMemberSupervisor,
+  isPavraTaskProgressSupported,
+} from "@t3tools/client-runtime/pavra/taskProgress";
 import { needsMobileAssistantSetup } from "../../lib/modelOptions";
 import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
 import { Button } from "../../components/ui/Button";
@@ -577,10 +579,7 @@ function ThreadDetailBody(
   const selectedThreadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
   const isPersonalAssistant = !props.draftMode && isPavraPersonalThread(props.selectedThread.id);
   const isMachineSupervisor =
-    !props.draftMode &&
-    !isPersonalAssistant &&
-    (props.serverConfig?.pavraMachine?.supervisorThreadId === props.selectedThread.id ||
-      isPavraAgentThread(props.selectedThread.id));
+    !props.draftMode && isPavraMemberSupervisor(props.selectedThread.id, props.serverConfig);
   const assistantName = useContext(AssistantNameContext);
   const assistantCopy =
     isPersonalAssistant || isMachineSupervisor

@@ -1,4 +1,11 @@
-import { OrchestratorMcpFailure, TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  OrchestratorMcpFailure,
+  TrimmedNonEmptyString,
+  PAVRA_TASK_DELIVERIES_MAX,
+  PavraTaskDeliveryName,
+  PavraRoutineSpec,
+  PavraRoutineSchedule,
+} from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
 
@@ -9,6 +16,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
 } from "../../pavraPolicy.ts";
 
@@ -50,7 +58,7 @@ const PavraTaskIdField = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   description:
-    "Pavra role-scoped task dispatch. Caller identity is verified server-side from the calling local thread; never creates a supervisor. Personal assistant (main or side chat): `machines` (list allowed machines), `notify` (`machineId`, `requestId`, `text`: necessary task text only; never conversation history, spaces, private memory, or project permissions). Supervisor: `projects` (list local projects), `assign` (`taskId`, `projectId`, `requestId`, `text`), `report` (`taskId`, `text`). Both roles: `status` (optional `taskId`), `cancel` (`taskId`). Reuse `requestId` when retrying the same intent; use a new `requestId` for a new intent.",
+    "Pavra role-scoped task dispatch. Caller identity is verified server-side from the calling local thread; never creates a supervisor. Personal assistant (main or side chat): `machines` (list allowed machines), `notify` (`machineId`, `requestId`, `text`: necessary task text only; never conversation history, spaces, private memory, or project permissions). Supervisor: `projects` (list local projects), `assign` (`taskId`, `projectId`, `requestId`, `text`), `report` (`taskId`, `text`, optional `fileNames` from the assigned worker). Both roles: `status` (optional `taskId`), `cancel` (`taskId`). Reuse `requestId` when retrying the same intent; use a new `requestId` for a new intent.",
   parameters: Schema.Struct({
     action: PavraTaskAction,
     machineId: Schema.optional(
@@ -73,6 +81,14 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
       PavraTaskIdField.annotate({
         description: "Local project id from `projects` (for `assign`).",
       }),
+    ),
+    fileNames: Schema.optional(
+      Schema.Array(PavraTaskDeliveryName)
+        .check(Schema.isMinLength(1), Schema.isMaxLength(PAVRA_TASK_DELIVERIES_MAX))
+        .annotate({
+          description:
+            "Only on report. Up to six requested basenames from the completed worker's .pavra-output/<taskId>/ folder. No paths. The user selects which to retrieve.",
+        }),
     ),
     text: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(120_000)).annotate({
@@ -190,4 +206,36 @@ const PavraReminderTool = Tool.make(PAVRA_REMINDER_TOOL_NAME, {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
 
-export const PavraToolkit = Toolkit.make(PavraTaskTool, PavraGoalTool, PavraReminderTool);
+const PavraRoutineTool = Tool.make(PAVRA_ROUTINE_TOOL_NAME, {
+  description:
+    "Propose recurring machine work for the user to authorize here. This never runs or confirms work. " +
+    "Use a machineId from pavra_task machines, stable requestId, minimal task text, future startAt with offset or Z, IANA timeZone and daily or weekly repeat. " +
+    "Clarify ambiguous times. For a reminder use pavra_reminder. For a read-only progress check use pavra_goal track.",
+  parameters: Schema.Struct({
+    requestId: PavraTaskIdField,
+    machineId: PavraRoutineSpec.fields.machineId,
+    text: PavraRoutineSpec.fields.text,
+    startAt: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+    timeZone: PavraRoutineSchedule.fields.timeZone,
+    repeat: PavraRoutineSchedule.fields.repeat,
+  }),
+  success: Schema.Struct({ message: Schema.String }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    PavraPlanning.PavraRoutineProposals,
+  ],
+})
+  .annotate(Tool.Title, "Propose recurring machine work")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
+
+export const PavraToolkit = Toolkit.make(
+  PavraTaskTool,
+  PavraGoalTool,
+  PavraReminderTool,
+  PavraRoutineTool,
+);

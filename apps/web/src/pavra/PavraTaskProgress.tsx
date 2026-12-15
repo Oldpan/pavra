@@ -1,5 +1,10 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
-import { pendingReviewsForChat } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  readTaskDetailsMachineId,
+  resolveTaskMachineId,
+} from "@t3tools/client-runtime/pavra/deliveryRoute";
+import { pendingReviewsForChat, routineForReview } from "@t3tools/client-runtime/pavra/workspace";
+import { useChatRoutines } from "./useAssistantAttention";
 import {
   canCancelPavraTask,
   pavraTaskStatusTone,
@@ -17,14 +22,17 @@ import { DEFAULT_CLIENT_SETTINGS, type TimestampFormat } from "@t3tools/contract
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { useGT, useMessages } from "gt-react";
 import {
   ChevronDownIcon,
+  CalendarClockIcon,
   ChevronRightIcon,
   ClipboardCheckIcon,
   ChevronUpIcon,
   ExternalLinkIcon,
   MonitorIcon,
+  PaperclipIcon,
   WifiOffIcon,
 } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
@@ -45,6 +53,13 @@ import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useAssistantActions, useAssistantSession } from "./AssistantActions";
+import { AssistantDeliveriesSection, AssistantTaskFollowUp } from "./AssistantDeliveries";
+import {
+  canDisplayDeliveries,
+  canDisplayDeliveryCount,
+  matchesAssistantThread,
+  resolveFollowUpWork,
+} from "./AssistantDeliveries.logic";
 import { GoalTaskLinkMenu, hasSessionActivity } from "./AssistantGoalTasks";
 
 type Props = {
@@ -133,21 +148,30 @@ export function PavraTaskMetadata({
 function TaskRow({
   task,
   timestampFormat,
+  showDeliveryCount,
   onView,
   toggle,
 }: {
   readonly task: PavraTaskSummary;
   readonly timestampFormat: TimestampFormat;
+  readonly showDeliveryCount?: boolean;
   readonly onView: () => void;
   readonly toggle?: ReactNode;
 }) {
-  const copy = pavraTaskCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraTaskCopy(m);
+  const wcopy = pavraWorkCopy(m);
+  const deliveryCount = showDeliveryCount && task.deliveryCount ? task.deliveryCount : 0;
   return (
     <li className="flex min-w-0 items-center gap-1 pe-1">
       <button
         type="button"
         onClick={onView}
-        aria-label={copy.view + " · " + task.title}
+        aria-label={
+          deliveryCount > 0
+            ? `${copy.view} · ${task.title} · ${wcopy.fileCount} ${deliveryCount}`
+            : copy.view + " · " + task.title
+        }
         className="flex min-h-11 min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-xl px-2 py-1.5 text-start hover:bg-foreground/5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
         <span className="flex w-full min-w-0 items-center gap-2">
@@ -163,7 +187,15 @@ function TaskRow({
             <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
           </span>
         </span>
-        <PavraTaskMetadata task={task} timestampFormat={timestampFormat} className="w-full ps-6" />
+        <span className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 ps-6 text-xs text-muted-foreground">
+          <PavraTaskMetadata task={task} timestampFormat={timestampFormat} className="w-auto" />
+          {deliveryCount > 0 && (
+            <span aria-hidden className="inline-flex shrink-0 items-center gap-0.5 tabular-nums">
+              <PaperclipIcon className="size-3 shrink-0" />
+              <span>{deliveryCount}</span>
+            </span>
+          )}
+        </span>
         {task.unreachable && (
           <span className="ps-6 text-xs text-warning-foreground">{copy.unreachable}</span>
         )}
@@ -176,17 +208,21 @@ function TaskRow({
 function SettledSummaryRow({
   task,
   timestampFormat,
+  showDeliveryCount,
   onView,
   toggle,
 }: {
   readonly task: PavraTaskSummary;
   readonly timestampFormat: TimestampFormat;
+  readonly showDeliveryCount?: boolean;
   readonly onView: () => void;
   readonly toggle?: ReactNode;
 }) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
+  const wcopy = pavraWorkCopy(m);
   const machineName = task.machineName ?? copy.unknownMachine;
+  const deliveryCount = showDeliveryCount && task.deliveryCount ? task.deliveryCount : 0;
   return (
     <li className="px-2.5 py-1.5">
       <div className="flex min-w-0 items-center gap-2">
@@ -202,6 +238,18 @@ function SettledSummaryRow({
           </SharedTooltipTrigger>
           <ComposerBanner.Separator />
           <PavraTaskStatusBadge status={task.status} />
+          {deliveryCount > 0 && (
+            <>
+              <ComposerBanner.Separator />
+              <span
+                className="inline-flex shrink-0 items-center gap-0.5 tabular-nums"
+                aria-label={`${wcopy.fileCount}: ${deliveryCount}`}
+              >
+                <PaperclipIcon aria-hidden className="size-3 shrink-0" />
+                <span aria-hidden>{deliveryCount}</span>
+              </span>
+            </>
+          )}
           {task.updatedAt && (
             <>
               <ComposerBanner.Separator />
@@ -245,21 +293,24 @@ export function PavraTaskBody({
   task,
   timestampFormat,
   onOpenThread,
+  onClose,
 }: Pick<Props, "threadRef" | "onOpenThread"> & {
   readonly task: PavraTaskSummary | string;
   readonly timestampFormat?: TimestampFormat;
+  readonly onClose?: () => void;
 }) {
   const m = useMessages();
   const gt = useGT();
   const copy = pavraTaskCopy(m);
   const acopy = pavraActivityCopy(m);
   const session = useAssistantSession();
-  const matchingSession =
-    session &&
-    session.threadRef.environmentId === threadRef.environmentId &&
-    session.threadRef.threadId === threadRef.threadId
-      ? session
-      : null;
+  const matchingSession = matchesAssistantThread(session, threadRef) ? session : null;
+  const canFetchDelivery = useAtomValue(
+    projectEnvironment.pavraFetchDelivery.permissionAtom(threadRef.environmentId),
+  );
+  const canAuthorizeDelivery = useAtomValue(
+    projectEnvironment.pavraAuthorizeDelivery.permissionAtom(threadRef.environmentId),
+  );
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(threadRef, task);
   const result = useAtomValue(detailsAtom);
   const retry = useAtomRefresh(detailsAtom);
@@ -276,6 +327,25 @@ export function PavraTaskBody({
       </div>
     );
   const snapshot = resolveTaskSnapshot(task, details);
+  const taskId = typeof task === "string" ? task : task.id;
+  const resolvedMachine = resolveTaskMachineId({
+    summaryMachineId: typeof task === "string" ? undefined : task.machineId,
+    detailsMachineId: readTaskDetailsMachineId(details),
+  });
+  const machineId = resolvedMachine.ok ? (resolvedMachine.machineId ?? undefined) : undefined;
+  const showDeliveries = canDisplayDeliveries({
+    session: matchingSession,
+    threadRef,
+    hasPermission: canFetchDelivery && canAuthorizeDelivery,
+    deliveries: details.deliveries,
+  });
+  const followUp = resolveFollowUpWork({
+    session: matchingSession,
+    threadRef,
+    status: snapshot.status,
+    text: details.text,
+    machineId,
+  });
   const showSourceMeta =
     typeof task === "string" && (snapshot.status || snapshot.hasMachineName || snapshot.updatedAt);
   return (
@@ -322,6 +392,16 @@ export function PavraTaskBody({
           </p>
         </section>
       )}
+      {showDeliveries && details.deliveries && (
+        <AssistantDeliveriesSection
+          key={`files:${threadRef.environmentId}:${threadRef.threadId}:${taskId}`}
+          threadRef={threadRef}
+          taskId={taskId}
+          machineId={resolvedMachine.machineId}
+          machineIdMismatch={!resolvedMachine.ok}
+          deliveries={details.deliveries}
+        />
+      )}
       <section>
         <h3 className="mb-1 text-xs font-medium text-muted-foreground">{copy.request}</h3>
         <p dir="auto" className="text-sm/6 whitespace-pre-wrap wrap-anywhere">
@@ -331,9 +411,16 @@ export function PavraTaskBody({
       {matchingSession && (
         <GoalTaskLinkMenu
           session={matchingSession}
-          taskId={typeof task === "string" ? task : task.id}
+          taskId={taskId}
           taskTitle={typeof task === "string" ? details.text.slice(0, 120) : task.title}
           variant="button"
+        />
+      )}
+      {followUp && (
+        <AssistantTaskFollowUp
+          key={`follow-up:${threadRef.environmentId}:${threadRef.threadId}:${taskId}`}
+          followUp={followUp}
+          {...(onClose ? { onClose } : {})}
         />
       )}
       {snapshot.history.length > 0 && (
@@ -462,6 +549,7 @@ export function PavraTaskDialog({
               threadRef={threadRef}
               task={task}
               timestampFormat={timestampFormat}
+              onClose={() => select(null)}
               onOpenThread={(id) => {
                 select(null);
                 onOpenThread(id);
@@ -517,9 +605,17 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
   const tasksAtom = projectEnvironment.pavraTasksAtom(props.threadRef);
   const progress = useAtomValue(tasksAtom);
   const retry = useAtomRefresh(tasksAtom);
+  const session = useAssistantSession();
   const canCancel = useAtomValue(
     projectEnvironment.pavraCancelTask.permissionAtom(props.threadRef.environmentId),
   );
+  const canFetchDelivery = useAtomValue(
+    projectEnvironment.pavraFetchDelivery.permissionAtom(props.threadRef.environmentId),
+  );
+  const canAuthorizeDelivery = useAtomValue(
+    projectEnvironment.pavraAuthorizeDelivery.permissionAtom(props.threadRef.environmentId),
+  );
+  const canReadDeliveries = canFetchDelivery && canAuthorizeDelivery;
   const [expanded, setExpanded] = useState(false);
   const [selection, select] = useState<Selection | null>(null);
   if (progress._tag === "Failure")
@@ -558,9 +654,11 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
         }
         label={toggleLabel}
       >
-        <span aria-hidden className="tabular-nums">
-          {tasks.length}
-        </span>
+        {!review && (
+          <span aria-hidden className="tabular-nums">
+            {tasks.length}
+          </span>
+        )}
         {isExpanded ? <ChevronDownIcon aria-hidden /> : <ChevronUpIcon aria-hidden />}
       </SharedTooltipTrigger>
     ) : null;
@@ -575,6 +673,12 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
             <SettledSummaryRow
               task={primary}
               timestampFormat={props.timestampFormat}
+              showDeliveryCount={canDisplayDeliveryCount({
+                session,
+                threadRef: props.threadRef,
+                hasPermission: canReadDeliveries,
+                deliveryCount: primary.deliveryCount,
+              })}
               onView={() => select({ id: primary.id, confirm: false })}
               toggle={toggle}
             />
@@ -584,6 +688,12 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
                 key={task.id}
                 task={task}
                 timestampFormat={props.timestampFormat}
+                showDeliveryCount={canDisplayDeliveryCount({
+                  session,
+                  threadRef: props.threadRef,
+                  hasPermission: canReadDeliveries,
+                  deliveryCount: task.deliveryCount,
+                })}
                 onView={() => select({ id: task.id, confirm: false })}
                 toggle={index === 0 ? toggle : undefined}
               />
@@ -617,13 +727,16 @@ export function PavraTaskProgress({
   const m = useMessages();
   const acopy = pavraActivityCopy(m);
   const tcopy = pavraTrackingCopy(m);
-  const proposals =
+  const active =
     session &&
     hasSessionActivity(session) &&
     session.threadRef.threadId === props.threadRef.threadId &&
     session.threadRef.environmentId === props.threadRef.environmentId
-      ? pendingReviewsForChat(session)
-      : undefined;
+      ? session
+      : null;
+  const proposals = active ? pendingReviewsForChat(active) : undefined;
+  const routine = routineForReview(active, useChatRoutines(active));
+  const work = pavraWorkCopy(m);
   const first = proposals?.[0];
   const review =
     first && proposals && actions?.openActivity ? (
@@ -643,6 +756,29 @@ export function PavraTaskProgress({
           </span>
           <span className="min-w-0 flex-[1_1_10rem] truncate text-muted-foreground">
             {acopy.actions[first.action]} · <bdi>{first.title}</bdi>
+          </span>
+        </ComposerBanner.Content>
+        <ComposerBanner.Actions>
+          <ChevronRightIcon className="size-4 text-muted-foreground" aria-hidden />
+        </ComposerBanner.Actions>
+      </ComposerBanner.Row>
+    ) : routine && active?.openWork ? (
+      <ComposerBanner.Row
+        className="min-h-11 gap-x-2 px-2"
+        render={
+          <button
+            type="button"
+            onClick={() => active.openWork?.({ text: "", proposalId: routine.id })}
+          />
+        }
+      >
+        <ComposerBanner.Icon>
+          <CalendarClockIcon className="text-primary" aria-hidden />
+        </ComposerBanner.Icon>
+        <ComposerBanner.Content className="flex-wrap gap-x-2 py-1">
+          <span className="font-medium text-foreground">{work.reviewSchedule}</span>
+          <span className="min-w-0 flex-1 basis-28 truncate text-muted-foreground">
+            {work[routine.schedule.repeat]} · <bdi>{routine.machineName}</bdi>
           </span>
         </ComposerBanner.Content>
         <ComposerBanner.Actions>

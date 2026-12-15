@@ -11,7 +11,14 @@ import {
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import { createMachineContactTracker, projectPersonalReportPage } from "./machineWork.ts";
-import { type Inbox, type Outbox, taskKey, withTaskTransition } from "./taskLedger.ts";
+import {
+  type Inbox,
+  type Ledger,
+  type Outbox,
+  pruneCoordinatorLocalTasks,
+  taskKey,
+  withTaskTransition,
+} from "./taskLedger.ts";
 import {
   projectPersonalDetails,
   projectPersonalSummaries,
@@ -29,11 +36,8 @@ const macId = taskKey("machine", "mac");
 const personalThread = ThreadId.make("pavra-assistant-main");
 const otherPersonalThread = ThreadId.make("pavra-assistant-side-other");
 const supervisorThread = ThreadId.make("pavra-supervisor-main");
-const machineNames = new Map<string, string>([
-  [sparkId, "Spark"],
-  [macId, "Mac"],
-]);
-const localMachine = { id: sparkId, name: "Spark" } as const;
+const machineNames = new Map<string, string>([[macId, "Mac"]]);
+const memberMachine = { id: macId, name: "Mac" } as const;
 
 const ts = (second: number) => `2026-12-15T00:00:${String(second).padStart(2, "0")}.000Z`;
 
@@ -59,6 +63,29 @@ function makeInbox(overrides: Partial<Inbox> & { readonly id: string }): Inbox {
     ...overrides,
   };
 }
+
+it("suggests only the latest of three identical manual successes for one member and owner", () => {
+  const reports = [1, 2, 3].map((i) =>
+    makeOutbox({ id: taskKey(String(i)), status: "completed", updatedAt: ts(i) }),
+  );
+  const latest = reports[2]!;
+  const candidates = (rows: readonly Outbox[]) =>
+    projectPersonalSummaries(rows, personalThread, machineNames, new Set())
+      .filter((item) => item.recurringCandidate)
+      .map((item) => item.id);
+  expect(candidates(reports)).toEqual([latest.id]);
+  for (const patch of [
+    { status: "failed" as const },
+    { text: "Run build checks\nSomething else" },
+    { machineId: sparkId },
+    { assistant: otherPersonalThread },
+    { routine: true as const },
+  ])
+    expect(candidates([...reports.slice(0, 2), { ...latest, ...patch }])).toEqual([]);
+  expect(candidates([...reports, { ...latest, id: taskKey("scheduled"), routine: true }])).toEqual(
+    [],
+  );
+});
 
 describe("taskLedger transitions and taskProgress projections", () => {
   it("records only real status transitions oldest-to-newest, caps at 12, and never guesses legacy v1 history", () => {
@@ -174,11 +201,12 @@ describe("taskLedger transitions and taskProgress projections", () => {
       }
     }
 
-    // Evicted older terminal task still renders machineName, status, updatedAt, and history via details.
+    // Evicted older terminal task still renders machineId, machineName, status, updatedAt, and history via details.
     const evicted = completedRows[0]!;
     const personalDetails = decodeDetails(projectPersonalDetails(evicted, machineNames));
     expect(personalDetails).toEqual({
       id: evicted.id,
+      machineId: macId,
       machineName: "Mac",
       status: "completed",
       updatedAt: ts(1),
@@ -191,16 +219,18 @@ describe("taskLedger transitions and taskProgress projections", () => {
       workers: [],
     });
 
-    // Unlinked machine and legacy v1 row omit unknown history and return null metadata cleanly.
+    // Unlinked machine and legacy v1 row preserve machineId, omit unknown history, and return null metadata cleanly.
+    const removedHostId = taskKey("removed-host");
     const unlinkedLegacy = makeOutbox({
       id: taskKey("unlinked-legacy"),
-      machineId: taskKey("removed-host"),
+      machineId: removedHostId,
       status: "failed",
       result: "Lost host",
     });
     const unlinkedDetails = decodeDetails(projectPersonalDetails(unlinkedLegacy, machineNames));
     expect(unlinkedDetails).toEqual({
       id: unlinkedLegacy.id,
+      machineId: removedHostId,
       machineName: null,
       status: "failed",
       updatedAt: null,
@@ -210,7 +240,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
     });
     expect("history" in unlinkedDetails).toBe(false);
 
-    // Supervisor summaries and details stay scoped to the local machine and project only authorized worker links in details.
+    // Supervisor summaries and details stay scoped to the member machine and project only authorized worker links in details.
     const workerThread = ThreadId.make("pavra-worker-" + taskKey("sup", "w1"));
     const inboxRow = makeInbox({
       id: taskKey("sup-1"),
@@ -232,7 +262,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
         },
       ],
     });
-    const supSummaries = projectSupervisorSummaries([inboxRow], supervisorThread, localMachine);
+    const supSummaries = projectSupervisorSummaries([inboxRow], supervisorThread, memberMachine);
     expect(supSummaries).toHaveLength(1);
     expect("workers" in supSummaries[0]!).toBe(false);
     expect(supSummaries[0]!.history).toEqual([
@@ -241,13 +271,13 @@ describe("taskLedger transitions and taskProgress projections", () => {
     ]);
 
     const supDetails = decodeDetails(
-      projectSupervisorDetails(inboxRow, localMachine, [
+      projectSupervisorDetails(inboxRow, memberMachine, [
         { threadId: workerThread, title: "Worker" },
       ]),
     );
     expect(supDetails).toEqual({
       id: inboxRow.id,
-      machineName: "Spark",
+      machineName: "Mac",
       status: "working",
       updatedAt: ts(10),
       history: [
@@ -258,6 +288,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
       result: null,
       workers: [{ threadId: workerThread, title: "Worker" }],
     });
+    expect("machineId" in supDetails).toBe(false);
   });
 
   it("deduplicates task summaries across history presence, length, status, and timestamp changes", () => {
@@ -356,9 +387,9 @@ describe("taskLedger transitions and taskProgress projections", () => {
     };
 
     const tracker = createMachineContactTracker();
+    expect(tracker.snapshot(personalThread, { members: [] })).toEqual([]);
     const initialMain = tracker.snapshot(personalThread, network);
     expect(initialMain).toEqual([
-      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
       { id: macId, name: "Mac", state: "unknown", lastContactAt: null },
       { id: miniId, name: "Mini", state: "unknown", lastContactAt: null },
     ]);
@@ -370,21 +401,19 @@ describe("taskLedger transitions and taskProgress projections", () => {
     tracker.recordFailure(personalThread, miniId);
     tracker.recordSuccess(personalThread, macId, ts(10));
     expect(tracker.snapshot(personalThread, network)).toEqual([
-      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
       { id: macId, name: "Mac", state: "contacted", lastContactAt: ts(10) },
       { id: miniId, name: "Mini", state: "unreachable", lastContactAt: null },
     ]);
 
     // Other conversations never inherit contact state.
     expect(tracker.snapshot(otherPersonalThread, network)).toEqual([
-      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
       { id: macId, name: "Mac", state: "unknown", lastContactAt: null },
       { id: miniId, name: "Mini", state: "unknown", lastContactAt: null },
     ]);
 
     tracker.recordFailure(personalThread, macId);
     tracker.recordFailure(personalThread, macId);
-    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
+    expect(tracker.snapshot(personalThread, network)[0]).toEqual({
       id: macId,
       name: "Mac",
       state: "unreachable",
@@ -392,7 +421,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
     });
 
     tracker.recordSuccess(personalThread, macId, ts(25));
-    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
+    expect(tracker.snapshot(personalThread, network)[0]).toEqual({
       id: macId,
       name: "Mac",
       state: "contacted",
@@ -402,13 +431,13 @@ describe("taskLedger transitions and taskProgress projections", () => {
     // Retiring personalThread clears its memory while leaving otherPersonalThread intact.
     tracker.recordSuccess(otherPersonalThread, miniId, ts(30));
     tracker.retire(new Set([personalThread]));
-    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
+    expect(tracker.snapshot(personalThread, network)[0]).toEqual({
       id: macId,
       name: "Mac",
       state: "unknown",
       lastContactAt: null,
     });
-    expect(tracker.snapshot(otherPersonalThread, network)[2]).toEqual({
+    expect(tracker.snapshot(otherPersonalThread, network)[1]).toEqual({
       id: miniId,
       name: "Mini",
       state: "contacted",
@@ -539,7 +568,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
     // Every projected page decodes cleanly as PavraWorkOverview and strips full payloads.
     const overview = decodeOverview({
       threadId: personalThread,
-      machines: [{ id: sparkId, name: "Spark", state: "local", lastContactAt: null }],
+      machines: [{ id: macId, name: "Mac", state: "contacted", lastContactAt: ts(10) }],
       reports: page1!.reports,
       nextBeforeTaskId: page1!.nextBeforeTaskId,
     });
@@ -582,5 +611,135 @@ describe("taskLedger transitions and taskProgress projections", () => {
         projectPersonalReportPage(outboxWithNew, personalThread, machineNames, invalidCursor),
       ).toBeNull();
     }
+  });
+
+  it("projects deliveryCount on summaries, bounded deliveries on details, and deduplicates summary changes without leaking sources", () => {
+    const id = taskKey("delivery-proj");
+    const deliveries = [
+      {
+        id: taskKey("d1"),
+        name: "report.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 2048,
+        sha256: taskKey("h1"),
+      },
+      {
+        id: taskKey("d2"),
+        name: "pavra-arm64.apk",
+        mimeType: "application/vnd.android.package-archive",
+        sizeBytes: 1_048_576,
+        sha256: taskKey("h2"),
+      },
+    ];
+    const withoutFiles = makeOutbox({
+      id,
+      status: "completed",
+      attempted: true,
+      returned: true,
+      result: "Done",
+      updatedAt: ts(10),
+    });
+    const withFiles = makeOutbox({
+      id,
+      status: "completed",
+      attempted: true,
+      returned: true,
+      result: "Done",
+      deliveries,
+      updatedAt: ts(10),
+    });
+    const sumNone = projectPersonalSummaries(
+      [withoutFiles],
+      personalThread,
+      machineNames,
+      new Set(),
+    );
+    const sumWith = projectPersonalSummaries([withFiles], personalThread, machineNames, new Set());
+    expect("deliveryCount" in sumNone[0]!).toBe(false);
+    expect(sumWith[0]!.deliveryCount).toBe(2);
+    expect("deliveries" in sumWith[0]!).toBe(false);
+    expect(JSON.stringify(sumWith[0]!)).not.toContain("report.pdf");
+    expect(sameTaskSummaries(sumNone, sumWith)).toBe(false);
+    expect(sameTaskSummaries(sumWith, [...sumWith])).toBe(true);
+
+    const personalDetails = decodeDetails(projectPersonalDetails(withFiles, machineNames));
+    expect(personalDetails.machineId).toBe(macId);
+    expect(personalDetails.deliveries).toEqual(deliveries);
+    expect("deliveries" in decodeDetails(projectPersonalDetails(withoutFiles, machineNames))).toBe(
+      false,
+    );
+
+    const inboxWithSource = makeInbox({
+      id,
+      status: "completed",
+      notified: true,
+      result: "Done",
+      deliveries,
+      deliverySources: [
+        {
+          id: deliveries[0]!.id,
+          workerRequest: taskKey("w-req"),
+          kind: "output",
+          dev: "1",
+          ino: "2",
+          mtimeNs: "3",
+          ctimeNs: "4",
+        },
+      ],
+      updatedAt: ts(10),
+    });
+    const supSummary = projectSupervisorSummaries(
+      [inboxWithSource],
+      supervisorThread,
+      memberMachine,
+    );
+    expect(supSummary[0]!.deliveryCount).toBe(2);
+    expect(JSON.stringify(supSummary[0]!)).not.toContain("deliverySources");
+    const supDetails = decodeDetails(projectSupervisorDetails(inboxWithSource, memberMachine, []));
+    expect(supDetails.deliveries).toEqual(deliveries);
+    expect("deliverySources" in supDetails).toBe(false);
+  });
+
+  it("prunes only coordinator-local inbox and self-targeted outbox rows while keeping member tasks intact", () => {
+    const removedMemberId = taskKey("machine", "removed");
+    const memberRow = makeOutbox({
+      id: taskKey("member-row"),
+      machineId: macId,
+      status: "completed",
+      attempted: true,
+      returned: true,
+      result: "Mac result",
+      updatedAt: ts(5),
+      history: [{ status: "completed", at: ts(5) }],
+    });
+    const unlinkedRow = makeOutbox({
+      id: taskKey("unlinked-row"),
+      machineId: removedMemberId,
+      status: "completed",
+      attempted: true,
+      returned: true,
+      result: "Old member result",
+    });
+    const cleanLedger: Ledger = {
+      version: 1,
+      machineId: sparkId,
+      inbox: [],
+      outbox: [memberRow, unlinkedRow],
+    };
+    expect(pruneCoordinatorLocalTasks(cleanLedger)).toBe(cleanLedger);
+
+    const dirtyLedger: Ledger = {
+      version: 1,
+      machineId: sparkId,
+      inbox: [makeInbox({ id: taskKey("stale-local-inbox"), status: "working" })],
+      outbox: [
+        makeOutbox({ id: taskKey("stale-self-outbox"), machineId: sparkId, status: "pending" }),
+        memberRow,
+        unlinkedRow,
+      ],
+    };
+    const pruned = pruneCoordinatorLocalTasks(dirtyLedger);
+    expect(pruned).not.toBe(dirtyLedger);
+    expect(pruned).toEqual(cleanLedger);
   });
 });

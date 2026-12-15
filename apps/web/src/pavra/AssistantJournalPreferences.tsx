@@ -19,6 +19,7 @@ import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { cn } from "~/lib/utils";
+import { AssistantBriefFocus } from "./AssistantBriefFocus";
 
 export interface JournalPreferencesDraft {
   readonly baseRevision: string;
@@ -283,6 +284,15 @@ export function AssistantJournalPreferences({
               {copy.save}
             </Button>
           </div>
+        )}
+
+        {journal.briefing !== undefined && (
+          <AssistantBriefFocus
+            key={journal.threadId}
+            journal={journal}
+            busy={busy}
+            onUpdate={onUpdate}
+          />
         )}
 
         <div className="border-t border-border/70 pt-4">

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import {
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
 } from "./pavraPolicy.ts";
 
@@ -19,6 +20,7 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   PAVRA_TASK_TOOL_NAME,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_ROUTINE_TOOL_NAME,
   TOOL_SEARCH,
 ]);
 

@@ -47,7 +47,7 @@ function planningGuidance(bound: boolean) {
     "Clarify ambiguous times first, then pass startAt with an offset or Z, an IANA timeZone, and repeat.",
     "Shared goals are visible across all personal assistant chats; reminders stay in this chat.",
     bound
-      ? "Goals and reminders never trigger or cancel machine work; actual machine dispatch uses pavra_task only."
+      ? "Goals and reminders never trigger or cancel machine work. Use pavra_task notify for a one-time request. For recurring work use pavra_routine only to propose the exact instructions for one bound machine. It requires separate user authorization and may use agent quota each run. Do not dispatch a trial run."
       : "Goals and reminders never start agents or dispatch machine work.",
   ].join(" ");
 }
@@ -102,12 +102,23 @@ export function assistantTurnContext(
   { replacement = false }: { readonly replacement?: boolean } = {},
 ) {
   const side = isPavraSideChat(thread.id);
-  if (!isPavraAgentThread(thread.id) || (!side && (cwd === null || thread.worktreePath !== null))) {
+  const supervisor = thread.id.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX);
+  if (
+    !isPavraAgentThread(thread.id) ||
+    (!supervisor && !side && (cwd === null || thread.worktreePath !== null))
+  ) {
     return Effect.succeed("");
   }
   return Effect.tryPromise({
     try: async () => {
-      const supervisor = thread.id.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX);
+      if (
+        supervisor &&
+        (cwd === null ||
+          thread.worktreePath !== null ||
+          (await readNetwork(stateDir))?.role !== "member")
+      ) {
+        throw new AssistantFileError({ message: "Only a member machine runs a supervisor." });
+      }
       const home = assistantHome(stateDir, supervisor ? "supervisor" : "personal");
       const binding = await home.readBinding();
       if (side) {
@@ -136,31 +147,37 @@ export function assistantTurnContext(
               : "You are the user's personal assistant in an archived independent side chat. Answer in the user's language. Only use this chat's working folder. This chat is archived, so do not start new machine tasks or propose goal or reminder changes; use pavra_task status or cancel only for existing tasks from this chat."
             : !network
               ? "You are the user's personal assistant in an independent side chat. Answer in the user's language. Only use this chat's working folder. This machine is not bound. Machine supervisors are unavailable."
-              : "You are the user's personal assistant in an independent side chat. Answer in the user's language. Only use this chat's working folder. For machine work use pavra_task machines and notify an existing supervisor with its machineId, a stable requestId and only the necessary task text, never conversation history, spaces, private memory, or project permissions. Never create a supervisor or launch workers yourself. Use status to check progress and cancel only when requested for tasks from this chat. If no supervisor is available, tell the user.",
+              : "You are the user's personal assistant in an independent side chat. Answer in the user's language. Only use this chat's working folder. The assistant host is for coordination only. For machine work use pavra_task machines and notify an existing member supervisor with its machineId, a stable requestId and only the necessary task text, never conversation history, spaces, private memory, or project permissions. Never create a supervisor or launch workers yourself. Use status to check progress and cancel only when requested for tasks from this chat. If no supervisor is available, tell the user.",
           await personalContext(stateDir, binding, thread.id, workspace, {
             bound: Boolean(network),
             archived: chat.archived,
           }),
         ].join("\n");
       }
-      if (!cwd || binding?.threadId !== thread.id || binding.projectId !== thread.projectId)
+      if (
+        !cwd ||
+        binding?.threadId !== thread.id ||
+        binding.projectId !== thread.projectId ||
+        (await NodeFSP.realpath(cwd)) !== (await NodeFSP.realpath(home.directory(binding)))
+      ) {
+        if (supervisor)
+          throw new AssistantFileError({ message: "The machine supervisor is not active." });
         return "";
-      if ((await NodeFSP.realpath(cwd)) !== (await NodeFSP.realpath(home.directory(binding))))
-        return "";
+      }
       // A standalone installation can subsequently be bound as a member. Its old
       // personal thread still exists in history, but must not resume with those notes.
-      const network = await readNetwork(stateDir);
-      if (supervisor ? !network : network?.role === "member") {
+      const network = supervisor ? null : await readNetwork(stateDir);
+      if (network?.role === "member") {
         throw new AssistantFileError({ message: "This role is not active on this machine." });
       }
       if (validateOnly || (nativeRestart && !replacement)) return "";
       const { content } = await home.readMemory(binding);
       return [
         supervisor
-          ? "You are the Pavra supervisor for this machine. Answer in the user's language. For a notified task use pavra_task projects, then assign with its taskId, projectId, a stable requestId and task text. Only assign work to this machine's authorized projects. Follow the user's permission limits. Use status to inspect work and report with taskId and a short result when done. Never create a supervisor or forward tasks to another machine."
+          ? "You are the Pavra supervisor for this machine. Answer in the user's language. For a notified task use pavra_task projects, then assign with its taskId, projectId, a stable requestId and task text. Only assign work to this machine's authorized projects. For requested file deliveries, ask the worker to place up to six final files in .pavra-output/<taskId>/ under its project. After it completes, include only their basenames in report fileNames. Never include credentials or private paths. Follow the user's permission limits. Use status to inspect work and report with taskId and a short result when done. Never create a supervisor or forward tasks to another machine."
           : !network
             ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. This machine is not bound. Machine supervisors are unavailable."
-            : "You are Pavra's personal assistant. Answer in the user's language and follow their current request. For machine work use pavra_task machines and notify an existing supervisor with its machineId, a stable requestId and only the necessary task text. Never create a supervisor or launch workers yourself. Use status to check progress and cancel only when requested. If no supervisor is available, tell the user.",
+            : "You are Pavra's personal assistant. Answer in the user's language and follow their current request. The assistant host is for coordination only. For machine work use pavra_task machines and notify an existing member supervisor with its machineId, a stable requestId and only the necessary task text. Never create a supervisor or launch workers yourself. Use status to check progress and cancel only when requested. If no supervisor is available, tell the user.",
         ...(supervisor
           ? []
           : [

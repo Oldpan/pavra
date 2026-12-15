@@ -23,7 +23,7 @@ import { McpSignIn } from "../mcpApps/McpSignIn.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
 import { WorkspaceFolders } from "../workspace/WorkspaceFolders.ts";
 import { PavraDispatch } from "../pavra/PavraDispatch.ts";
-import { PavraPlanning } from "../pavra/PavraPlanning.ts";
+import { PavraPlanning, PavraRoutineProposals } from "../pavra/PavraPlanning.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
@@ -70,6 +70,7 @@ import budget from "./agentContextBudget.json" with { type: "json" };
 const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PavraDispatch)({}),
   Layer.mock(PavraPlanning)({}),
+  Layer.mock(PavraRoutineProposals)({}),
   Layer.mock(AnalyticsService)({}),
   Layer.mock(AssetSigner)({}),
   Layer.mock(DeviceService)({}),

@@ -4,6 +4,7 @@ import type {
   PavraPlanReview,
   ThreadId,
 } from "@t3tools/contracts";
+import type { PavraRoutines } from "./PavraRoutines.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import type * as Effect from "effect/Effect";
@@ -96,6 +97,14 @@ export function checkPlanInput(input: PavraPlanInput): CheckedPlan {
   )
     return invalid("For a new goal or reminder provide startAt, timeZone, and repeat together.");
 
+  return checkSchedule(startAt, timeZone, repeat);
+}
+
+export function checkSchedule(
+  startAt: string,
+  timeZone: string,
+  repeat: PavraGoalSchedule["repeat"],
+): CheckedPlan {
   // Round-trip the local wall clock to reject dates that would otherwise roll over.
   const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?(Z|[+-]\d\d:\d\d)$/.exec(
     startAt,
@@ -131,3 +140,10 @@ export class PavraPlanning extends Context.Service<
     ) => Effect.Effect<{ readonly message: string }, OrchestratorMcpFailure>;
   }
 >()("t3/pavra/PavraPlanning") {}
+
+// Restrict the MCP environment to proposals. Only authenticated UI clients
+// can decide a proposal or grant recurring work.
+export class PavraRoutineProposals extends Context.Service<
+  PavraRoutineProposals,
+  Pick<PavraRoutines["Service"], "propose">
+>()("t3/pavra/PavraPlanning/PavraRoutineProposals") {}

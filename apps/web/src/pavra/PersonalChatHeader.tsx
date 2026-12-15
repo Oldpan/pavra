@@ -1,9 +1,10 @@
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react";
-import { EllipsisIcon, MenuIcon, SearchIcon } from "lucide-react";
+import { EllipsisIcon, EqualIcon, SearchIcon } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
 
+import { useAssistantAttention } from "./useAssistantAttention";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -41,6 +42,8 @@ export function PersonalChatHeader({
   const m = useMessages();
   const displayName = actions.displayName.trim() || PAVRA.name;
   const copy = pavraWorkspaceCopy(m);
+  const attention = useAssistantAttention();
+  const attentionLabel = attention ? gt`Needs review (${{ count: attention }})` : undefined;
   const activityCopy = pavraActivityCopy(m);
   const trimmedTitle = actions.chatTitle ?? "";
   const showSideChatTitle = trimmedTitle.length > 0;
@@ -50,12 +53,26 @@ export function PersonalChatHeader({
     : showSideChatTitle
       ? copy.editChat
       : copy.rename;
+  const badge = attention > 0 && (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "absolute grid place-items-center rounded-full bg-primary px-1 font-semibold text-primary-foreground tabular-nums ring-2 ring-background",
+        actions.compactHeader
+          ? "-end-1.5 -top-1.5 min-h-4 min-w-4 text-2xs"
+          : "-end-2 -top-0.5 min-h-5 min-w-5 text-xs",
+      )}
+    >
+      {attention > 99 ? "99+" : attention}
+    </span>
+  );
   const onAvatarClick = actions.openActivity ?? actions.editIdentity;
 
   return (
     <div
       data-pavra-personal-header="true"
-      className="grid min-w-0 flex-1 grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] items-center gap-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] sm:gap-2"
+      data-pavra-reading={actions.compactHeader || undefined}
+      className="grid min-w-0 flex-1 grid-cols-[3rem_minmax(0,1fr)_3rem] items-center gap-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] sm:gap-2"
       onContextMenu={onHeaderContextMenu}
     >
       <div className="flex min-w-0 shrink-0 items-center justify-start">
@@ -64,7 +81,7 @@ export function PersonalChatHeader({
             <Button
               type="button"
               size="icon-sm-pill"
-              variant="outline"
+              variant="secondary"
               aria-label={drawerLabel}
               onClick={actions.openDrawer}
             />
@@ -72,43 +89,72 @@ export function PersonalChatHeader({
           label={drawerLabel}
           side="bottom"
         >
-          <MenuIcon aria-hidden="true" />
+          <EqualIcon aria-hidden="true" />
         </SharedTooltipTrigger>
       </div>
 
       <div className="flex min-w-0 items-center justify-center">
-        <SharedTooltipTrigger
-          render={
-            <button
-              type="button"
-              aria-label={avatarLabel + " · " + (trimmedTitle || displayName)}
-              onClick={onAvatarClick}
-              className="group inline-flex min-h-11 max-w-full min-w-0 cursor-pointer flex-col items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            />
-          }
-          label={avatarLabel}
-          side="bottom"
+        <button
+          type="button"
+          aria-label={avatarLabel + " · " + (trimmedTitle || displayName)}
+          aria-description={attentionLabel}
+          onClick={onAvatarClick}
+          className={cn(
+            "group inline-flex min-h-11 max-w-full min-w-0 cursor-pointer items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            actions.compactHeader ? "gap-1.5" : "flex-col",
+          )}
         >
-          <AssistantAvatar className="size-13 rounded-2xl sm:size-12 sm:rounded-xl" />
-          <span className="relative -mt-0.5 flex max-w-full min-w-0 items-baseline gap-1 rounded-full bg-secondary ring-2 ring-background px-3 py-0.5 text-sm leading-5 font-semibold group-hover:bg-accent dark:bg-white/15 dark:group-hover:bg-white/20">
-            <span className={cn("min-w-0 truncate", showSideChatTitle && "max-w-[55%] shrink-0")}>
+          <span className="relative shrink-0">
+            <AssistantAvatar
+              className={
+                actions.compactHeader
+                  ? "size-8 rounded-lg"
+                  : "size-15 rounded-2xl sm:size-12 sm:rounded-xl"
+              }
+            />
+            {!actions.compactHeader && badge}
+          </span>
+          <span
+            className={cn(
+              "relative flex max-w-full min-w-0 items-baseline gap-1 rounded-full bg-secondary ring-2 ring-background px-3 py-1 text-base leading-5 font-semibold sm:py-0.5 sm:text-sm group-hover:bg-accent dark:bg-white/15 dark:group-hover:bg-white/20",
+              actions.compactHeader ? "px-2 text-sm" : "-mt-0.5",
+              actions.compactHeader && attention > 0 && "pe-4",
+            )}
+          >
+            <span
+              className={cn(
+                "min-w-0 truncate",
+                showSideChatTitle && "max-w-[55%] shrink-0",
+                actions.compactHeader && "max-[360px]:max-w-full",
+              )}
+            >
               {displayName}
             </span>
             {showSideChatTitle ? (
               <>
-                <span aria-hidden className="shrink-0 opacity-50">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "shrink-0 opacity-50",
+                    actions.compactHeader && "max-[360px]:hidden",
+                  )}
+                >
                   ·
                 </span>
                 <span
                   dir={textDirection(trimmedTitle)}
-                  className="min-w-0 truncate text-xs font-normal text-foreground/75"
+                  className={cn(
+                    "min-w-0 truncate text-xs font-normal text-foreground/75",
+                    actions.compactHeader && "max-[360px]:hidden",
+                  )}
                 >
                   {trimmedTitle}
                 </span>
               </>
             ) : null}
+            {actions.compactHeader && badge}
           </span>
-        </SharedTooltipTrigger>
+        </button>
       </div>
 
       <div
@@ -143,7 +189,7 @@ export function PersonalChatHeader({
               ref={actionMenuButtonRef}
               type="button"
               size="icon-sm-pill"
-              variant="outline"
+              variant="secondary"
               aria-label={gt`Thread actions for ${{ title: activeThreadTitle }}`}
               aria-haspopup="menu"
               onClick={onOpenActionMenu}

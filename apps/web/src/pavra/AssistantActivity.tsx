@@ -1,3 +1,5 @@
+import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
+import { AssistantWorkNotice } from "./AssistantWorkNotice";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import {
@@ -14,11 +16,15 @@ import {
   reminderLabel,
   type AssistantGoal,
   type AssistantSession,
+  type WorkDraft,
 } from "@t3tools/client-runtime/pavra/workspace";
 import type {
   PavraGoalEvent,
   PavraGoalWatch,
   PavraPlanReview,
+  PavraRoutine,
+  PavraRoutineProposal,
+  PavraRoutinesSnapshot,
   PavraTaskSummary,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -26,21 +32,26 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
+import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useGT, useMessages } from "gt-react";
 import {
   ActivityIcon,
   BellIcon,
+  CalendarClockIcon,
   CheckSquare2Icon,
   ChevronLeftIcon,
   ChevronRightIcon,
   EllipsisIcon,
   FolderIcon,
+  HistoryIcon,
   Link2Icon,
   MonitorIcon,
   NotebookTextIcon,
   PencilIcon,
+  PlusIcon,
+  RepeatIcon,
   ServerIcon,
   SlidersHorizontalIcon,
   SquareCheckBigIcon,
@@ -48,6 +59,7 @@ import {
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
   Dialog,
@@ -69,10 +81,22 @@ import { AssistantAvatar } from "./AssistantAvatar";
 import { GoalProgressBadge } from "./AssistantGoals";
 import { GoalTaskLinkMenu, hasSessionActivity } from "./AssistantGoalTasks";
 import { AssistantMachinesView } from "./AssistantMachines";
+import {
+  formatRoutineSchedule,
+  keyedRoutineRuns,
+  sortRoutineProposals,
+  sortRoutines,
+} from "./AssistantRoutineModel";
+import { RoutineRunOutcomeBadge } from "./AssistantRoutineViews";
 import { PavraTaskIcon, PavraTaskMetadata } from "./PavraTaskProgress";
 
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
+const noRoutinesAtom: Atom.Atom<AsyncResult.AsyncResult<PavraRoutinesSnapshot, never>> = Atom.make(
+  AsyncResult.initial(),
+);
+const noRoutines: readonly PavraRoutine[] = [];
+const noRoutineProposals: readonly PavraRoutineProposal[] = [];
 
 type ActivityTab = "activity" | "upcoming";
 type ActivityPage = "machines" | "profile";
@@ -110,16 +134,37 @@ function ActivityDialogView({
   const canReadWorkOverview = useAtomValue(
     projectEnvironment.pavraWorkOverview.permissionAtom(session.threadRef.environmentId),
   );
+  const routinesEnabled =
+    session.routinesSupported === true && typeof session.openWork === "function";
+  const routinesAtom = routinesEnabled
+    ? projectEnvironment.pavraRoutinesAtom(session.threadRef)
+    : noRoutinesAtom;
+  const routinesProgress = useAtomValue(routinesAtom);
+  const onRetryRoutines = useAtomRefresh(routinesAtom);
+  const routinesSnapshot =
+    routinesEnabled &&
+    routinesProgress._tag === "Success" &&
+    routinesProgress.value.threadId === session.threadRef.threadId
+      ? routinesProgress.value
+      : null;
+  const routinesError = routinesEnabled && routinesProgress._tag === "Failure";
+  const routines = routinesSnapshot ? sortRoutines(routinesSnapshot.items) : noRoutines;
+  const failures = routineFailures(routinesSnapshot, session.threadRef.threadId);
+  const routineProposals = routinesSnapshot
+    ? sortRoutineProposals(routinesSnapshot.proposals)
+    : noRoutineProposals;
   const tasks = tasksSupported && progress._tag === "Success" ? progress.value : noTasks;
   const tasksError = progress._tag === "Failure";
   const m = useMessages();
   const gt = useGT();
+  const locale = useFormattingLocale();
   const localStatus = chatActivityLabel(useThreadShell(session.threadRef), m);
   const copy = pavraWorkspaceCopy(m);
   const acopy = pavraActivityCopy(m);
   const jcopy = pavraJournalCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);
+  const wcopy = pavraWorkCopy(m);
   const idPrefix = useId();
   const [tab, setTab] = useState<ActivityTab>("activity");
   const [page, setPage] = useState<ActivityPage | null>(null);
@@ -166,14 +211,19 @@ function ActivityDialogView({
   const activeProposal = proposals[activeProposalIndex];
   const activityCount =
     proposals.length +
+    routineProposals.length +
+    failures.length +
     attention.length +
     running.length +
     watchAlerts.length +
     Number(!!localStatus);
-  const upcomingCount = upcoming.length + watches.length;
+  const upcomingCount =
+    upcoming.length + watches.length + routines.length + routineProposals.length;
   const emptyActivity =
     !localStatus &&
     proposals.length === 0 &&
+    routineProposals.length === 0 &&
+    failures.length === 0 &&
     watchAlerts.length === 0 &&
     attention.length === 0 &&
     running.length === 0 &&
@@ -218,6 +268,12 @@ function ActivityDialogView({
     onClose();
     if (session.openGoal) session.openGoal(goal.id);
     else session.edit({ type: "goal", goal });
+  };
+
+  const openWork = (draft?: WorkDraft) => {
+    if (!session.openWork) return;
+    onClose();
+    session.openWork(draft);
   };
 
   const stepProposal = (delta: -1 | 1) => {
@@ -515,6 +571,64 @@ function ActivityDialogView({
                 </section>
               )}
 
+              {routinesSnapshot &&
+                failures.map((issue) => (
+                  <AssistantWorkNotice
+                    key={issue.routine.id + issue.at}
+                    session={session}
+                    revision={routinesSnapshot.revision}
+                    issue={issue}
+                  />
+                ))}
+              {routinesEnabled && routineProposals.length > 0 && routineProposals[0] && (
+                <section aria-label={wcopy.proposals} className="flex min-w-0 flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <h3 className="text-xs font-medium text-warning-foreground">
+                        {wcopy.proposals}
+                      </h3>
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {routineProposals.length}
+                      </span>
+                    </div>
+                    {routineProposals.length > 1 && (
+                      <Button size="xs" variant="ghost-muted" onClick={() => openWork()}>
+                        {wcopy.viewWork}
+                      </Button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openWork({ text: "", proposalId: routineProposals[0]!.id })}
+                    className="flex min-h-11 w-full min-w-0 cursor-pointer items-start gap-2 rounded-2xl border border-warning/30 bg-warning/6 p-3 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <CalendarClockIcon
+                      aria-hidden
+                      className="mt-0.5 size-4 shrink-0 text-warning-foreground"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                        <span className="font-medium text-warning-foreground">{wcopy.waiting}</span>
+                        <span dir="auto" className="truncate">
+                          {routineProposals[0].machineName}
+                        </span>
+                        <span>{wcopy[routineProposals[0].schedule.repeat]}</span>
+                      </span>
+                      <span
+                        dir="auto"
+                        className="mt-0.5 line-clamp-2 block text-sm/5 font-medium text-foreground wrap-anywhere"
+                      >
+                        {routineProposals[0].text}
+                      </span>
+                    </span>
+                    <ChevronRightIcon
+                      aria-hidden
+                      className="mt-1 size-4 shrink-0 text-muted-foreground"
+                    />
+                  </button>
+                </section>
+              )}
+
               {watchAlerts.length > 0 && (
                 <section aria-label={tcopy.alerts} className="flex min-w-0 flex-col gap-2">
                   <div className="flex items-center gap-1.5">
@@ -658,7 +772,7 @@ function ActivityDialogView({
               aria-labelledby={upcomingTabId}
               className="flex min-w-0 flex-col gap-4"
             >
-              {upcoming.length === 0 && watches.length === 0 ? (
+              {!routinesEnabled && upcoming.length === 0 && watches.length === 0 ? (
                 <p className="py-6 text-center text-sm text-muted-foreground">
                   {acopy.emptyUpcoming}
                 </p>
@@ -697,6 +811,196 @@ function ActivityDialogView({
                           />
                         ))}
                       </ul>
+                    </section>
+                  )}
+                  {routinesEnabled && (
+                    <section
+                      aria-label={wcopy.routines}
+                      className={cn(
+                        "flex min-w-0 flex-col gap-2.5",
+                        (upcoming.length > 0 || watches.length > 0) &&
+                          "border-t border-border pt-4",
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <h3 className="text-xs font-medium text-muted-foreground">
+                            {wcopy.routines}
+                          </h3>
+                          {routines.length > 0 && (
+                            <span className="text-xs tabular-nums text-muted-foreground">
+                              {routines.length}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={archived}
+                            onClick={() => openWork({ text: "" })}
+                          >
+                            <PlusIcon aria-hidden />
+                            {wcopy.newWork}
+                          </Button>
+                          <Button size="xs" variant="ghost-muted" onClick={() => openWork()}>
+                            <HistoryIcon aria-hidden />
+                            {routines.length > 0 ? wcopy.history : wcopy.viewWork}
+                          </Button>
+                        </div>
+                      </div>
+
+                      {routinesError && (
+                        <div
+                          role="alert"
+                          className="flex flex-wrap items-center gap-2 rounded-xl border border-border/80 bg-muted/25 px-3 py-2 text-xs"
+                        >
+                          <span className="min-w-0 flex-1">{wcopy.error}</span>
+                          <Button size="xs" variant="outline" onClick={onRetryRoutines}>
+                            {wcopy.retry}
+                          </Button>
+                        </div>
+                      )}
+
+                      {routineProposals.length > 0 && (
+                        <div className="flex min-w-0 flex-col gap-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <h4 className="text-xs font-medium text-warning-foreground">
+                              {wcopy.proposals}
+                            </h4>
+                            <span className="text-xs tabular-nums text-muted-foreground">
+                              {routineProposals.length}
+                            </span>
+                          </div>
+                          <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                            {routineProposals.map((proposal) => {
+                              const formatted = formatRoutineSchedule(
+                                proposal.schedule,
+                                proposal.schedule.startAt,
+                                wcopy,
+                                locale,
+                              );
+                              return (
+                                <li
+                                  key={proposal.id}
+                                  className="rounded-xl border border-warning/30 bg-warning/6 p-1"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => openWork({ text: "", proposalId: proposal.id })}
+                                    className="flex min-h-10 w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg p-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                  >
+                                    <CalendarClockIcon
+                                      aria-hidden
+                                      className="mt-0.5 size-4 shrink-0 text-warning-foreground"
+                                    />
+                                    <span className="min-w-0 flex-1">
+                                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                        <span className="min-w-0 text-xs font-medium text-warning-foreground wrap-anywhere">
+                                          {wcopy.waiting}
+                                        </span>
+                                        <span
+                                          dir="auto"
+                                          className="truncate text-xs text-muted-foreground"
+                                        >
+                                          {proposal.machineName}
+                                        </span>
+                                      </span>
+                                      <span
+                                        dir="auto"
+                                        className="mt-0.5 line-clamp-2 block text-sm/5 font-medium text-foreground wrap-anywhere"
+                                      >
+                                        {proposal.text}
+                                      </span>
+                                      <span className="mt-0.5 block text-xs text-muted-foreground wrap-anywhere">
+                                        {formatted.repeatLabel} · {formatted.formattedTime} ·{" "}
+                                        {formatted.timeZone}
+                                      </span>
+                                    </span>
+                                    <ChevronRightIcon
+                                      aria-hidden
+                                      className="mt-1 size-4 shrink-0 text-muted-foreground"
+                                    />
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      )}
+
+                      {routines.length > 0 ? (
+                        <ul className="m-0 flex list-none flex-col divide-y divide-border p-0">
+                          {routines.map((routine) => {
+                            const formatted = formatRoutineSchedule(
+                              routine.schedule,
+                              routine.nextAt,
+                              wcopy,
+                              locale,
+                            );
+                            const latestRun = keyedRoutineRuns(routine.runs)[0]?.run ?? null;
+                            return (
+                              <li key={routine.id} className="py-2 first:pt-0 last:pb-0">
+                                <button
+                                  type="button"
+                                  onClick={() => openWork({ text: "", routineId: routine.id })}
+                                  className="flex min-h-10 w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg p-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                >
+                                  <RepeatIcon
+                                    aria-hidden
+                                    className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                                  />
+                                  <span className="min-w-0 flex-1">
+                                    <span
+                                      dir="auto"
+                                      className="line-clamp-2 block text-sm/5 font-medium text-foreground wrap-anywhere"
+                                    >
+                                      {routine.text}
+                                    </span>
+                                    <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                                      <span dir="auto" className="truncate">
+                                        {routine.machineName}
+                                      </span>
+                                      {routine.paused ? (
+                                        <Badge size="sm" variant="secondary">
+                                          {wcopy.paused}
+                                        </Badge>
+                                      ) : (
+                                        <span className="wrap-anywhere">
+                                          {formatted.repeatLabel} · {formatted.formattedTime} ·{" "}
+                                          {formatted.timeZone}
+                                        </span>
+                                      )}
+                                    </span>
+                                    {latestRun && (
+                                      <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                                        <RoutineRunOutcomeBadge outcome={latestRun.outcome} />
+                                        <TimelineRowTimestamp
+                                          alwaysVisible
+                                          className="me-0"
+                                          createdAt={latestRun.at}
+                                          timestampFormat={timestampFormat}
+                                        />
+                                      </span>
+                                    )}
+                                  </span>
+                                  <ChevronRightIcon
+                                    aria-hidden
+                                    className="mt-1 size-4 shrink-0 text-muted-foreground"
+                                  />
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : (
+                        routineProposals.length === 0 &&
+                        !routinesError && (
+                          <p className="py-3 text-center text-xs text-muted-foreground">
+                            {wcopy.empty}
+                          </p>
+                        )
+                      )}
                     </section>
                   )}
                 </>

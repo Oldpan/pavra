@@ -121,7 +121,8 @@ export const make = Effect.gen(function* () {
               workspace.mainThreadId === caller.binding.threadId
                 ? workspace
                 : yield* files(() => store.read(caller.binding));
-            return journalView(reconcileSources(local, current, owned), common);
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            return journalView(reconcileSources(local, current, owned, nowMs), common);
           }),
         ),
       ),
@@ -138,21 +139,29 @@ export const make = Effect.gen(function* () {
     );
     const { caller, localFile, commonFile, local, common } = yield* read(threadId);
     if (revision !== journalView(local, common).revision) return yield* conflict();
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
     let visible = local;
-    if (change.action === "acknowledge" || change.action === "dismiss") {
+    if (
+      change.action === "acknowledge" ||
+      change.action === "dismiss" ||
+      change.action === "briefRead" ||
+      change.action === "briefFeedback"
+    ) {
       const owned = yield* Stream.runHead(progress(threadId));
       const stored = yield* files(() => store.read(caller.binding));
       visible = reconcileSources(
         local,
         stored,
         Option.getOrElse(owned, () => emptyTasks),
+        nowMs,
       );
     }
     const next = changeJournal(
       local,
       common,
       change,
-      DateTime.formatIso(yield* DateTime.now),
+      DateTime.formatIso(now),
       yield* random.uuidV4(),
       visible,
     );

@@ -4,8 +4,12 @@ import * as Schema from "effect/Schema";
 
 import { IsoDateTime, ThreadId } from "./baseSchemas.ts";
 import {
+  PAVRA_TASK_DELIVERIES_MAX,
+  PAVRA_TASK_DELIVERY_MAX_BYTES,
   PAVRA_TASK_HISTORY_MAX,
   PAVRA_WORK_REPORTS_PAGE_SIZE,
+  PavraTaskDelivery,
+  PavraTaskDeliveryName,
   PavraTaskDetails,
   PavraTaskId,
   PavraTaskStatus,
@@ -17,10 +21,22 @@ import {
 
 const taskId = "a".repeat(64);
 const machineId = "b".repeat(64);
+const deliveryId = "c".repeat(64);
+const deliverySha256 = "d".repeat(64);
+const decodeDelivery = Schema.decodeUnknownExit(PavraTaskDelivery);
+const decodeDeliveryName = Schema.decodeUnknownExit(PavraTaskDeliveryName);
 const decodeSummary = Schema.decodeUnknownExit(PavraTaskSummary);
 const decodeDetails = Schema.decodeUnknownExit(PavraTaskDetails);
 const decodeWorkQuery = Schema.decodeUnknownExit(PavraWorkQuery);
 const decodeWorkOverview = Schema.decodeUnknownExit(PavraWorkOverview);
+
+const makeDelivery = (index: number): PavraTaskDelivery => ({
+  id: index.toString(16).padStart(64, "0"),
+  name: `report-${index}.pdf`,
+  mimeType: "application/pdf",
+  sizeBytes: 1024 + index,
+  sha256: (index + 100).toString(16).padStart(64, "0"),
+});
 
 const makeHistory = (count: number): readonly PavraTaskHistoryEntry[] =>
   Array.from({ length: count }, (_, index) => ({
@@ -57,6 +73,7 @@ describe("Pavra task contracts", () => {
     expect(Exit.isSuccess(decodedDetails)).toBe(true);
     if (Exit.isSuccess(decodedDetails)) {
       expect(decodedDetails.value).toEqual(legacyDetails);
+      expect("machineId" in decodedDetails.value).toBe(false);
       expect("machineName" in decodedDetails.value).toBe(false);
       expect("status" in decodedDetails.value).toBe(false);
       expect("updatedAt" in decodedDetails.value).toBe(false);
@@ -85,6 +102,7 @@ describe("Pavra task contracts", () => {
         Schema.decodeUnknownExit(olderSummarySchema)({
           ...legacySummary,
           history: makeHistory(2),
+          deliveryCount: 2,
         }),
       ),
     ).toBe(true);
@@ -92,10 +110,144 @@ describe("Pavra task contracts", () => {
       Exit.isSuccess(
         Schema.decodeUnknownExit(olderDetailsSchema)({
           ...legacyDetails,
+          machineId,
           machineName: "Mac",
           status: "working",
           updatedAt: "2026-12-15T00:00:01.000Z",
           history: makeHistory(2),
+          deliveries: [makeDelivery(1)],
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("validates PavraTaskDelivery fields, bounds, and safe basenames", () => {
+    const valid = decodeDelivery({
+      id: deliveryId,
+      name: "测试报告 (1).pdf",
+      mimeType: "application/vnd.android.package-archive",
+      sizeBytes: PAVRA_TASK_DELIVERY_MAX_BYTES,
+      sha256: deliverySha256,
+    });
+    expect(Exit.isSuccess(valid)).toBe(true);
+
+    for (const validName of [
+      "report.pdf",
+      "pavra-arm64.apk",
+      "logs.tar.gz",
+      "Screenshot 2026-12-15 at 10.30.00.png",
+      "构建报告.zip",
+    ]) {
+      expect(Exit.isSuccess(decodeDeliveryName(validName))).toBe(true);
+    }
+
+    for (const badName of [
+      "",
+      " ",
+      " report.pdf",
+      "report.pdf ",
+      "report.pdf.",
+      ".",
+      "..",
+      ".env",
+      "../secret.txt",
+      "sub/report.pdf",
+      "sub\\report.pdf",
+      "C:report.pdf",
+      "bad\0.txt",
+      "bad\n.txt",
+      "spoof\u202Efdp.png",
+      "bad*.txt",
+      "a".repeat(256),
+    ]) {
+      expect(Exit.isFailure(decodeDeliveryName(badName))).toBe(true);
+    }
+
+    const maxDeliveries = Array.from({ length: PAVRA_TASK_DELIVERIES_MAX }, (_, index) =>
+      makeDelivery(index + 1),
+    );
+    const overDeliveries = Array.from({ length: PAVRA_TASK_DELIVERIES_MAX + 1 }, (_, index) =>
+      makeDelivery(index + 1),
+    );
+
+    const summaryWithDeliveries = decodeSummary({
+      id: taskId,
+      machineId,
+      machineName: "Mac",
+      title: "Build APK",
+      status: "completed",
+      updatedAt: "2026-12-15T00:00:11.000Z",
+      unreachable: false,
+      deliveryCount: PAVRA_TASK_DELIVERIES_MAX,
+    });
+    expect(Exit.isSuccess(summaryWithDeliveries)).toBe(true);
+    if (Exit.isSuccess(summaryWithDeliveries)) {
+      expect(summaryWithDeliveries.value.deliveryCount).toBe(PAVRA_TASK_DELIVERIES_MAX);
+    }
+
+    const detailsWithDeliveries = decodeDetails({
+      id: taskId,
+      status: "completed",
+      text: "Build APK",
+      result: "Built",
+      workers: [],
+      deliveries: maxDeliveries,
+    });
+    expect(Exit.isSuccess(detailsWithDeliveries)).toBe(true);
+    if (Exit.isSuccess(detailsWithDeliveries)) {
+      expect(detailsWithDeliveries.value.deliveries).toEqual(maxDeliveries);
+    }
+
+    // Reject out-of-range counts, sizes, invalid hashes, and malformed MIME types.
+    for (const badDelivery of [
+      { ...makeDelivery(1), id: "short" },
+      { ...makeDelivery(1), sha256: "D".repeat(64) },
+      { ...makeDelivery(1), sizeBytes: 0 },
+      { ...makeDelivery(1), sizeBytes: PAVRA_TASK_DELIVERY_MAX_BYTES + 1 },
+      { ...makeDelivery(1), sizeBytes: 12.5 },
+      { ...makeDelivery(1), mimeType: "text/plain; charset=utf-8" },
+      { ...makeDelivery(1), mimeType: "IMAGE/PNG" },
+      { ...makeDelivery(1), mimeType: "not-a-mime" },
+      { ...makeDelivery(1), name: "../escape.txt" },
+    ]) {
+      expect(Exit.isFailure(decodeDelivery(badDelivery))).toBe(true);
+    }
+    expect(
+      Exit.isFailure(
+        decodeSummary({
+          id: taskId,
+          machineId,
+          machineName: "Mac",
+          title: "Overflow",
+          status: "completed",
+          updatedAt: null,
+          unreachable: false,
+          deliveryCount: PAVRA_TASK_DELIVERIES_MAX + 1,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeSummary({
+          id: taskId,
+          machineId,
+          machineName: "Mac",
+          title: "Negative",
+          status: "completed",
+          updatedAt: null,
+          unreachable: false,
+          deliveryCount: -1,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeDetails({
+          id: taskId,
+          text: "Overflow",
+          result: "Done",
+          workers: [],
+          deliveries: overDeliveries,
         }),
       ),
     ).toBe(true);
@@ -122,6 +274,7 @@ describe("Pavra task contracts", () => {
 
     const validDetails = decodeDetails({
       id: taskId,
+      machineId,
       machineName: null,
       status: "completed",
       updatedAt: null,
@@ -132,10 +285,25 @@ describe("Pavra task contracts", () => {
     });
     expect(Exit.isSuccess(validDetails)).toBe(true);
     if (Exit.isSuccess(validDetails)) {
+      expect(validDetails.value.machineId).toBe(machineId);
       expect(validDetails.value.machineName).toBeNull();
       expect(validDetails.value.status).toBe("completed");
       expect(validDetails.value.updatedAt).toBeNull();
       expect(validDetails.value.history).toEqual(maxHistory);
+    }
+
+    for (const badMachineId of ["", "short", "B".repeat(64)]) {
+      expect(
+        Exit.isFailure(
+          decodeDetails({
+            id: taskId,
+            machineId: badMachineId,
+            text: "Bad machineId",
+            result: null,
+            workers: [],
+          }),
+        ),
+      ).toBe(true);
     }
 
     expect(

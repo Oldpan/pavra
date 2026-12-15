@@ -3,6 +3,7 @@ import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
+import * as Effect from "effect/Effect";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -67,6 +68,9 @@ import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as PavraAssistant from "../pavra/PavraAssistant.ts";
 import * as PavraJournalService from "../pavra/PavraJournalService.ts";
+import * as PavraRoutines from "../pavra/PavraRoutines.ts";
+import { PavraRoutineProposals } from "../pavra/PavraPlanning.ts";
+import * as PavraDeliveries from "../pavra/PavraDeliveries.ts";
 import * as PavraTaskEngine from "../pavra/PavraTaskEngine.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -428,7 +432,16 @@ export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
 
 export const layerProduction = Layer.mergeAll(
-  PavraJournalService.layer.pipe(
+  Layer.mergeAll(
+    PavraJournalService.layer,
+    Layer.effect(
+      PavraRoutineProposals,
+      Effect.map(PavraRoutines.PavraRoutines, ({ propose }) =>
+        PavraRoutineProposals.of({ propose }),
+      ),
+    ).pipe(Layer.provideMerge(PavraRoutines.layer)),
+    PavraDeliveries.layer,
+  ).pipe(
     Layer.provideMerge(PavraTaskEngine.layer),
     Layer.provideMerge(PavraAssistant.layer),
     Layer.provide(Layer.merge(layerThreadLaunchProvided, layerThreadManagementProvided)),

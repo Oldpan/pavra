@@ -1,6 +1,10 @@
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { useIsFocused } from "@react-navigation/native";
 import {
+  readTaskDetailsMachineId,
+  resolveTaskMachineId,
+} from "@t3tools/client-runtime/pavra/deliveryRoute";
+import {
   canCancelPavraTask,
   canConfirmPavraTaskCancellation,
   isPavraTaskProgressSupported,
@@ -16,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
@@ -40,6 +45,13 @@ import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import { useOpenLinkedThread } from "../threads/useOpenLinkedThread";
 import { useAssistantSession } from "./AssistantActions";
 import { linkedGoalsForTask, unlinkedGoalsForTask } from "./AssistantActivity.logic";
+import { AssistantDeliveriesSection, AssistantTaskFollowUp } from "./AssistantDeliveries";
+import {
+  canDisplayDeliveries,
+  canDisplayDeliveryCount,
+  matchesAssistantThread,
+  resolveFollowUpWork,
+} from "./AssistantDeliveries.logic";
 
 const STATUS_DOT_CLASS = {
   working: "bg-adaptive-sky-600-400",
@@ -88,7 +100,10 @@ export function PavraTaskStatusBadge(props: {
 
 export function PavraTaskProgressCard(
   props: ScopedThreadRef & {
-    readonly serverConfig: Pick<ServerConfig, "pavraMachine" | "pavraAssistant"> | null;
+    readonly serverConfig: Pick<
+      ServerConfig,
+      "pavraMachine" | "pavraHost" | "pavraAssistant"
+    > | null;
   },
 ) {
   const binding = useAssistantSession();
@@ -148,6 +163,18 @@ function TaskPermissionGate({ threadRef, review }: TaskListProps) {
 function TaskList({ threadRef, review }: TaskListProps) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
+  const wcopy = pavraWorkCopy(m);
+  const assistant = useAssistantSession();
+  const matchingSession = matchesAssistantThread(assistant?.session ?? null, threadRef)
+    ? assistant!.session
+    : null;
+  const canFetchDelivery = useAtomValue(
+    projectEnvironment.pavraFetchDelivery.permissionAtom(threadRef.environmentId),
+  );
+  const canAuthorizeDelivery = useAtomValue(
+    projectEnvironment.pavraAuthorizeDelivery.permissionAtom(threadRef.environmentId),
+  );
+  const canReadDeliveries = canFetchDelivery && canAuthorizeDelivery;
   const tasksAtom = projectEnvironment.pavraTasksAtom(threadRef);
   const progress = useAtomValue(tasksAtom);
   const retry = useAtomRefresh(tasksAtom);
@@ -183,6 +210,14 @@ function TaskList({ threadRef, review }: TaskListProps) {
     const latestStatus = pavraTaskStatusLabel(latest.status, m);
     const latestTone = pavraTaskStatusTone(latest.status);
     const latestTime = latest.updatedAt ? formatTime(latest.updatedAt) : null;
+    const latestDeliveryCount = canDisplayDeliveryCount({
+      session: matchingSession,
+      threadRef,
+      hasPermission: canReadDeliveries,
+      deliveryCount: latest.deliveryCount,
+    })
+      ? latest.deliveryCount!
+      : 0;
     return (
       <>
         <TaskPanel review={review}>
@@ -193,6 +228,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
                 copy.more,
                 latestMachine,
                 latestStatus,
+                latestDeliveryCount > 0 ? `${wcopy.fileCount} ${latestDeliveryCount}` : null,
                 latestTime,
                 tasks.length > 1 ? String(tasks.length) : null,
               ]
@@ -218,6 +254,17 @@ function TaskList({ threadRef, review }: TaskListProps) {
               >
                 {latestStatus}
               </Text>
+              {latestDeliveryCount > 0 ? (
+                <View className="shrink-0 flex-row items-center gap-0.5">
+                  <SymbolView name="doc" size={11} tintColorClassName="accent-icon-muted" />
+                  <Text
+                    numberOfLines={1}
+                    className="shrink-0 text-2xs text-foreground-muted tabular-nums"
+                  >
+                    {latestDeliveryCount}
+                  </Text>
+                </View>
+              ) : null}
               {latestTime ? (
                 <Text
                   numberOfLines={1}
@@ -226,7 +273,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
                   {latestTime}
                 </Text>
               ) : null}
-              {tasks.length > 1 ? (
+              {!review && tasks.length > 1 ? (
                 <Text
                   numberOfLines={1}
                   className="shrink-0 text-2xs text-foreground-muted tabular-nums"
@@ -238,7 +285,14 @@ function TaskList({ threadRef, review }: TaskListProps) {
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={[copy.view, latestMachine, latestStatus, latestTime, latest.title]
+              accessibilityLabel={[
+                copy.view,
+                latestMachine,
+                latestStatus,
+                latestDeliveryCount > 0 ? `${wcopy.fileCount} ${latestDeliveryCount}` : null,
+                latestTime,
+                latest.title,
+              ]
                 .filter(Boolean)
                 .join(", ")}
               hitSlop={4}
@@ -265,11 +319,20 @@ function TaskList({ threadRef, review }: TaskListProps) {
     );
   }
 
-  const showHeader = tasks.length > 1 || (allFinished && expanded);
+  const compactToggle = !!review && !expanded && tasks.length > 1;
+  const showHeader = !compactToggle && (tasks.length > 1 || (allFinished && expanded));
   const rows = (expanded ? tasks : tasks.slice(0, 1)).map((task, index) => {
     const machineName = task.machineName ?? copy.unknownMachine;
     const status = pavraTaskStatusLabel(task.status, m);
     const time = task.updatedAt ? formatTime(task.updatedAt) : null;
+    const deliveryCount = canDisplayDeliveryCount({
+      session: matchingSession,
+      threadRef,
+      hasPermission: canReadDeliveries,
+      deliveryCount: task.deliveryCount,
+    })
+      ? task.deliveryCount!
+      : 0;
     return (
       <Pressable
         key={task.id}
@@ -278,6 +341,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
           copy.view,
           machineName,
           status,
+          deliveryCount > 0 ? `${wcopy.fileCount} ${deliveryCount}` : null,
           time,
           task.title,
           task.unreachable ? copy.unreachable : null,
@@ -297,9 +361,14 @@ function TaskList({ threadRef, review }: TaskListProps) {
           >
             {task.title}
           </Text>
-          <Text numberOfLines={1} className="max-w-[40%] font-t3-medium text-xs text-primary-text">
-            {copy.view}
-          </Text>
+          {!compactToggle && (
+            <Text
+              numberOfLines={1}
+              className="max-w-[40%] font-t3-medium text-xs text-primary-text"
+            >
+              {copy.view}
+            </Text>
+          )}
           <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
         </View>
         <View className="flex-row flex-wrap items-center gap-1.5">
@@ -311,6 +380,12 @@ function TaskList({ threadRef, review }: TaskListProps) {
             {machineName}
           </Text>
           <PavraTaskStatusBadge status={task.status} label={status} />
+          {deliveryCount > 0 ? (
+            <View className="shrink-0 flex-row items-center gap-0.5">
+              <SymbolView name="doc" size={11} tintColorClassName="accent-icon-muted" />
+              <Text className="text-2xs text-foreground-muted tabular-nums">{deliveryCount}</Text>
+            </View>
+          ) : null}
           {time ? (
             <Text className="text-2xs text-foreground-muted tabular-nums">{time}</Text>
           ) : null}
@@ -350,7 +425,20 @@ function TaskList({ threadRef, review }: TaskListProps) {
             />
           </Pressable>
         ) : null}
-        {expanded && tasks.length > 1 ? (
+        {compactToggle ? (
+          <View className="flex-row items-center">
+            <View className="min-w-0 flex-1">{rows}</View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copy.more}
+              accessibilityState={{ expanded: false }}
+              onPress={() => setExpanded(true)}
+              className="size-11 items-center justify-center border-l border-border-subtle active:opacity-70"
+            >
+              <SymbolView name="chevron.up" size={14} tintColorClassName="accent-icon-muted" />
+            </Pressable>
+          </View>
+        ) : expanded && tasks.length > 1 ? (
           <ScrollView
             style={{ maxHeight: 196 }}
             nestedScrollEnabled
@@ -408,6 +496,32 @@ export function PavraTaskSheet({
     threadRef.environmentId,
   );
   const canCancel = useAtomValue(cancelPermission);
+  const canFetchDelivery = useAtomValue(
+    projectEnvironment.pavraFetchDelivery.permissionAtom(threadRef.environmentId),
+  );
+  const canAuthorizeDelivery = useAtomValue(
+    projectEnvironment.pavraAuthorizeDelivery.permissionAtom(threadRef.environmentId),
+  );
+  const matchingSession = matchesAssistantThread(assistant?.session ?? null, threadRef)
+    ? assistant!.session
+    : null;
+  const resolvedMachine = resolveTaskMachineId({
+    summaryMachineId: task?.machineId,
+    detailsMachineId: readTaskDetailsMachineId(details),
+  });
+  const showDeliveries = canDisplayDeliveries({
+    session: matchingSession,
+    threadRef,
+    hasPermission: canFetchDelivery && canAuthorizeDelivery,
+    deliveries: details?.deliveries,
+  });
+  const followUp = resolveFollowUpWork({
+    session: matchingSession,
+    threadRef,
+    status: snapshot.status,
+    text: details?.text,
+    machineId: resolvedMachine.ok ? (resolvedMachine.machineId ?? undefined) : undefined,
+  });
   const cancelSent = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -549,6 +663,16 @@ export function PavraTaskSheet({
             </Text>
           </ListSection>
         ) : null}
+        {showDeliveries && details?.deliveries ? (
+          <AssistantDeliveriesSection
+            key={`files:${threadRef.environmentId}:${threadRef.threadId}:${snapshot.taskId}`}
+            threadRef={threadRef}
+            taskId={snapshot.taskId}
+            machineId={resolvedMachine.machineId}
+            machineIdMismatch={!resolvedMachine.ok}
+            deliveries={details.deliveries}
+          />
+        ) : null}
         <ListSection title={copy.request}>
           <View className="gap-3 px-4 py-3">
             {details?.text || task?.title || fallbackTitle ? (
@@ -572,6 +696,13 @@ export function PavraTaskSheet({
             ) : null}
           </View>
         </ListSection>
+        {followUp ? (
+          <AssistantTaskFollowUp
+            key={`follow-up:${threadRef.environmentId}:${threadRef.threadId}:${snapshot.taskId}`}
+            followUp={followUp}
+            onClose={onClose}
+          />
+        ) : null}
         {snapshot.history.length > 0 ? (
           <ListSection title={activityCopy.history}>
             <View className="px-4 py-2">

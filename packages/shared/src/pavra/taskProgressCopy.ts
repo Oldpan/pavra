@@ -26,7 +26,7 @@ export function pavraTaskCopy(resolve: M = mFallback) {
     cancelWarning: resolve(
       msg("The machine may still be working. Cancelling won't undo actions already taken."),
     ),
-    report: resolve(msg("Supervisor report")),
+    report: resolve(msg("Task report")),
     request: resolve(msg("Task request")),
     unreachable: resolve(msg("Can't reach the machine. Showing the last known status.")),
     unknownMachine: resolve(msg("Unknown machine")),

@@ -124,6 +124,11 @@ export function createProjectEnvironmentAtoms<R, E>(
         ),
       ),
   });
+  const pavraRoutines = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:routines",
+    tag: WS_METHODS.pavraSubscribeRoutines,
+    idleTtlMs: 0,
+  });
   const pavraJournal = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:pavra:journal",
     tag: WS_METHODS.pavraSubscribeJournal,
@@ -325,6 +330,28 @@ export function createProjectEnvironmentAtoms<R, E>(
       tag: WS_METHODS.pavraUpdateWorkspace,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    pavraRoutinesAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
+      pavraRoutines({ environmentId, input: { threadId } }),
+    pavraUpdateRoutine: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:update-routine",
+      tag: WS_METHODS.pavraUpdateRoutine,
+    }),
+    pavraDispatchTask: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:dispatch-task",
+      tag: WS_METHODS.pavraDispatchTask,
+    }),
+    pavraAuthorizeDelivery: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:authorize-delivery",
+      tag: WS_METHODS.pavraAuthorizeDelivery,
+    }),
+    pavraReadMemberDelivery: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:read-member-delivery",
+      tag: WS_METHODS.pavraReadMemberDelivery,
+    }),
+    pavraFetchDelivery: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:fetch-delivery",
+      tag: WS_METHODS.pavraFetchDelivery,
     }),
     pavraJournalAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
       pavraJournal({ environmentId, input: { threadId } }),

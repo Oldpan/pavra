@@ -1,0 +1,979 @@
+import type { MenuAction } from "@react-native-menu/menu";
+import IconBulb from "@tabler/icons-react-native/IconBulb";
+import IconHeart from "@tabler/icons-react-native/IconHeart";
+import {
+  journalDraft,
+  journalGoal,
+  journalItemToActivity,
+  type BriefingView,
+} from "@t3tools/client-runtime/pavra/journal";
+import { saveChange, type AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  PAVRA_BRIEF_FOCUS_CHARS,
+  type PavraBriefFeedbackActionKind,
+  type PavraBriefFeedbackKind,
+  type PavraJournal,
+  type PavraJournalChange,
+  type PavraJournalItem,
+  type PavraTaskSummary,
+} from "@t3tools/contracts";
+import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useMessages } from "gt-react-native";
+import { useState } from "react";
+import { Pressable, View } from "react-native";
+
+import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import { Menu } from "../../components/ui/Menu";
+import { cn } from "../../lib/cn";
+import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { AssistantAvatar } from "./AssistantAvatar";
+import {
+  BRIEF_FILTERS,
+  activeItemFeedback,
+  briefWhySignals,
+  buildBriefFocusChange,
+  buildBriefMenuActions,
+  createBriefFocusDraft,
+  evaluateBriefFocusDraft,
+  ideaMachineWorkDraft,
+  ideaSpaceDraftTitle,
+  isBriefItemUnread,
+  reloadBriefFocusDraft,
+  safeNewsExternalUrl,
+  type BriefFilter,
+  type BriefFocusDraft,
+  type BriefSummary,
+  type BriefTabBuckets,
+} from "./AssistantBrief.logic";
+import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+export function briefSourceDisplayLabel(
+  source: PavraJournalItem["source"],
+  session: AssistantSession,
+  tasks: readonly PavraTaskSummary[],
+  messages: ReturnType<typeof useMessages>,
+) {
+  const copy = pavraWorkspaceCopy(messages);
+  const taskCopy = pavraTaskCopy(messages);
+  if (source.kind === "news") return source.publisher;
+  if (source.kind === "task") {
+    const task = tasks.find((item) => item.id === source.taskId);
+    return task
+      ? `${task.machineName ?? taskCopy.unknownMachine} · ${pavraTaskStatusLabel(task.status, messages)}`
+      : taskCopy.tasks;
+  }
+  return source.threadId === session.workspace.mainThreadId
+    ? session.workspace.displayName
+    : (session.workspace.chats.find((chat) => chat.threadId === source.threadId)?.title ??
+        copy.savedExcerpt);
+}
+
+export function openBriefItemSource(
+  item: PavraJournalItem,
+  session: AssistantSession,
+  unavailableLabel: string,
+) {
+  const { source } = item;
+  if (source.kind === "news") {
+    const safeUrl = safeNewsExternalUrl(source);
+    if (!safeUrl) {
+      Dialog.alert(unavailableLabel);
+      return;
+    }
+    void tryOpenExternalUrl(safeUrl, "external-link").then((opened) => {
+      if (!opened) Dialog.alert(unavailableLabel);
+    });
+    return;
+  }
+  session.openSource(source, item.detail || item.title);
+}
+
+function feedbackKindLabel(
+  kind: PavraBriefFeedbackKind,
+  bCopy: ReturnType<typeof pavraBriefingCopy>,
+) {
+  switch (kind) {
+    case "later":
+      return bCopy.later;
+    case "hide":
+      return bCopy.hidden;
+    case "irrelevant":
+      return bCopy.irrelevant;
+    case "repetitive":
+      return bCopy.repetitive;
+  }
+}
+
+function BriefIconAction({
+  icon,
+  label,
+  disabled = false,
+  tintClassName = "accent-foreground-secondary",
+  onPress,
+}: {
+  readonly icon: AppSymbolName;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly tintClassName?: string;
+  readonly onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      hitSlop={4}
+      className={cn(
+        "h-11 w-10 items-center justify-center active:opacity-60",
+        disabled && "opacity-40",
+      )}
+    >
+      <SymbolView name={icon} size={20} tintColorClassName={tintClassName} />
+    </Pressable>
+  );
+}
+
+function BriefActionPill({
+  icon,
+  label,
+  disabled = false,
+  onPress,
+}: {
+  readonly icon: AppSymbolName;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly onPress: () => void;
+}) {
+  const theme = usePersonalChatTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      hitSlop={4}
+      className={cn(
+        "min-h-10 max-w-full flex-row items-center gap-1.5 rounded-full border px-3 py-1.5 active:opacity-70",
+        disabled && "opacity-40",
+      )}
+      style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+    >
+      <SymbolView name={icon} size={15} tintColorClassName="accent-foreground-secondary" />
+      <Text className="min-w-0 shrink font-t3-medium text-xs text-foreground">{label}</Text>
+    </Pressable>
+  );
+}
+
+export function BriefChangesSummary({
+  summary,
+  session,
+  tasks,
+  busy,
+  busyKey,
+  onOpenSource,
+  onMarkItemRead,
+  onMarkAllRead,
+}: {
+  readonly summary: BriefSummary;
+  readonly session: AssistantSession;
+  readonly tasks: readonly PavraTaskSummary[];
+  readonly busy: boolean;
+  readonly busyKey: string | null;
+  readonly onOpenSource: (item: PavraJournalItem) => void;
+  readonly onMarkItemRead: (itemId: string) => void;
+  readonly onMarkAllRead: (itemIds: readonly string[]) => void;
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const bCopy = pavraBriefingCopy(messages);
+  const theme = usePersonalChatTheme();
+
+  const [expanded, setExpanded] = useState(false);
+  if (summary.unreadTotal === 0) {
+    if (!summary.hasAnyItems) return null;
+    return (
+      <View className="mb-2.5 flex-row items-center gap-2 py-1">
+        <SymbolView
+          name="checkmark.circle"
+          size={16}
+          tintColorClassName="accent-foreground-muted"
+        />
+        <Text className="min-w-0 flex-1 text-sm text-foreground-muted">{bCopy.upToDate}</Text>
+      </View>
+    );
+  }
+
+  const hasHighlights = summary.highlights.length > 0;
+  const counts = [
+    summary.unreadFeedCount > 0 ? `${copy.feed} ${summary.unreadFeedCount}` : null,
+    summary.unreadIdeasCount > 0 ? `${copy.ideas} ${summary.unreadIdeasCount}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const headerContent = (
+    <View className="flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+      <View className="flex-row items-center gap-1">
+        <Text className="min-w-0 shrink font-t3-medium text-sm text-foreground">
+          {bCopy.changes}
+        </Text>
+        {hasHighlights ? (
+          <SymbolView
+            name={expanded ? "chevron.up" : "chevron.down"}
+            size={12}
+            tintColorClassName="accent-foreground-secondary"
+          />
+        ) : null}
+      </View>
+      {counts ? <Text className="text-xs text-foreground-muted tabular-nums">{counts}</Text> : null}
+    </View>
+  );
+
+  return (
+    <View className="mb-2 gap-2 border-b pb-2" style={{ borderColor: theme.controlBorder }}>
+      <View className="flex-row flex-wrap items-center justify-between gap-2">
+        {hasHighlights ? (
+          <Pressable
+            onPress={() => setExpanded(!expanded)}
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            className="min-h-11 min-w-0 flex-1 justify-center active:opacity-60"
+          >
+            {headerContent}
+          </Pressable>
+        ) : (
+          <View className="min-h-11 min-w-0 flex-1 justify-center">{headerContent}</View>
+        )}
+        <BriefIconAction
+          icon="checkmark.circle"
+          label={bCopy.markAllRead}
+          disabled={busy || busyKey === "briefRead:all"}
+          onPress={() => onMarkAllRead(summary.unreadIds)}
+        />
+      </View>
+
+      {expanded && hasHighlights ? (
+        <View className="gap-1">
+          {summary.highlights.map((highlight) => {
+            const { item } = highlight;
+            const isNews = item.source.kind === "news";
+            const trustedNews = !isNews || safeNewsExternalUrl(item.source) !== null;
+            const sourceLabel = briefSourceDisplayLabel(item.source, session, tasks, messages);
+            const tag = highlight.urgent
+              ? bCopy.important
+              : highlight.focused
+                ? bCopy.focused
+                : highlight.tab === "ideas"
+                  ? copy.ideas
+                  : null;
+            const dotClassName =
+              item.reason === "failed"
+                ? "bg-danger-foreground"
+                : highlight.urgent
+                  ? "bg-warning-foreground"
+                  : "bg-primary";
+            return (
+              <View key={item.id} className="flex-row items-start gap-1">
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityHint={copy.source}
+                  disabled={!trustedNews}
+                  onPress={() => onOpenSource(item)}
+                  className={cn(
+                    "min-h-11 min-w-0 flex-1 flex-row items-start gap-2.5 py-1 active:opacity-60",
+                    !trustedNews && "opacity-50",
+                  )}
+                >
+                  <View className={cn("mt-1.5 h-2 w-2 rounded-full", dotClassName)} />
+                  <View className="min-w-0 flex-1 gap-0.5">
+                    <Text
+                      numberOfLines={2}
+                      className="font-t3-medium text-sm leading-snug text-foreground"
+                    >
+                      {item.title}
+                    </Text>
+                    <Text numberOfLines={2} className="text-xs text-foreground-muted">
+                      {[tag, sourceLabel].filter(Boolean).join(" · ")}
+                    </Text>
+                  </View>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`${bCopy.markRead} · ${item.title}`}
+                  accessibilityState={{ disabled: busy }}
+                  disabled={busy}
+                  onPress={() => onMarkItemRead(item.id)}
+                  hitSlop={4}
+                  className={cn(
+                    "h-10 w-10 items-center justify-center active:opacity-60",
+                    busy && "opacity-40",
+                  )}
+                >
+                  <SymbolView
+                    name="checkmark.circle"
+                    size={18}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                </Pressable>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+export function BriefIdeasUnreadBar({
+  unreadIds,
+  busy,
+  busyKey,
+  onMarkAllRead,
+}: {
+  readonly unreadIds: readonly string[];
+  readonly busy: boolean;
+  readonly busyKey: string | null;
+  readonly onMarkAllRead: (itemIds: readonly string[]) => void;
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const bCopy = pavraBriefingCopy(messages);
+  const theme = usePersonalChatTheme();
+  if (!unreadIds.length) return null;
+  return (
+    <View
+      className="mb-2 flex-row flex-wrap items-center justify-between gap-2 border-b pb-2"
+      style={{ borderColor: theme.controlBorder }}
+    >
+      <View className="min-h-10 min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+        <Text className="min-w-0 shrink font-t3-medium text-sm text-foreground">
+          {bCopy.changes}
+        </Text>
+        <Text className="text-xs text-foreground-muted tabular-nums">
+          {`${copy.ideas} ${unreadIds.length}`}
+        </Text>
+      </View>
+      <BriefIconAction
+        icon="checkmark.circle"
+        label={bCopy.markAllRead}
+        disabled={busy || busyKey === "briefRead:all"}
+        onPress={() => onMarkAllRead(unreadIds)}
+      />
+    </View>
+  );
+}
+
+export function BriefFilterStrip({
+  filter,
+  buckets,
+  onChange,
+}: {
+  readonly filter: BriefFilter;
+  readonly buckets: BriefTabBuckets;
+  readonly onChange: (next: BriefFilter) => void;
+}) {
+  const bCopy = pavraBriefingCopy(useMessages());
+  const theme = usePersonalChatTheme();
+  const labels: Record<BriefFilter, string> = {
+    all: bCopy.all,
+    unread: bCopy.unread,
+    later: bCopy.later,
+    hidden: bCopy.hidden,
+  };
+  const counts: Record<BriefFilter, number> = {
+    all: buckets.all.length,
+    unread: buckets.unread.length,
+    later: buckets.later.length,
+    hidden: buckets.hidden.length,
+  };
+
+  return (
+    <View className="mb-1.5 flex-row flex-wrap items-center gap-1">
+      {BRIEF_FILTERS.map((key) => {
+        const selected = filter === key;
+        const count = counts[key];
+        if (!selected && count === 0 && (key === "later" || key === "hidden")) return null;
+        const showCount = (key === "later" || key === "hidden") && count > 0;
+        const label = labels[key];
+        return (
+          <Pressable
+            key={key}
+            accessibilityRole="button"
+            accessibilityLabel={showCount ? `${label} (${count})` : label}
+            accessibilityState={{ selected }}
+            hitSlop={4}
+            onPress={() => onChange(key)}
+            className={cn(
+              "min-h-9 max-w-full flex-row items-center gap-1.5 rounded-lg border px-2.5 py-1.5 active:opacity-70",
+              !selected && "border-transparent",
+            )}
+            style={
+              selected
+                ? { backgroundColor: theme.controlFill, borderColor: theme.controlBorder }
+                : undefined
+            }
+          >
+            <Text
+              className={cn(
+                "min-w-0 shrink text-xs",
+                selected
+                  ? "font-t3-semibold text-foreground"
+                  : "font-t3-medium text-foreground-muted",
+              )}
+            >
+              {label}
+            </Text>
+            {showCount ? (
+              <Text
+                className={cn(
+                  "text-xs tabular-nums",
+                  selected ? "font-t3-semibold text-foreground-secondary" : "text-foreground-muted",
+                )}
+              >
+                {count}
+              </Text>
+            ) : null}
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+export function BriefItemRow({
+  item,
+  journal,
+  view,
+  filter,
+  nowMs,
+  saved,
+  ideas,
+  session,
+  tasks,
+  busy,
+  whyExpanded,
+  time,
+  formatTime,
+  onToggleWhy,
+  onSetRead,
+  onFeedback,
+}: {
+  readonly item: PavraJournalItem;
+  readonly journal: PavraJournal;
+  readonly view: BriefingView;
+  readonly filter: BriefFilter;
+  readonly nowMs: number;
+  readonly saved: boolean;
+  readonly ideas: boolean;
+  readonly session: AssistantSession;
+  readonly tasks: readonly PavraTaskSummary[];
+  readonly busy: boolean;
+  readonly whyExpanded: boolean;
+  readonly time: string | null;
+  readonly formatTime: (iso: string) => string;
+  readonly onToggleWhy: () => void;
+  readonly onSetRead: (read: boolean) => void;
+  readonly onFeedback: (kind: PavraBriefFeedbackActionKind) => void;
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
+  const bCopy = pavraBriefingCopy(messages);
+  const theme = usePersonalChatTheme();
+
+  const { source } = item;
+  const isNews = source.kind === "news";
+  const trustedNews = !isNews || safeNewsExternalUrl(source) !== null;
+  const activity = journalItemToActivity(item, saved);
+  const canSave = activity !== null;
+  const canDiscuss = Boolean(session.draft || activity);
+  const label = briefSourceDisplayLabel(source, session, tasks, messages);
+  const reasonLabel = jCopy[item.reason];
+
+  const isUnread = isBriefItemUnread(journal, view, item.id);
+  const activeFeedback = activeItemFeedback(journal.briefing, item.id, nowMs);
+  const why = briefWhySignals(journal, view, item, nowMs);
+  const inRecoveryView = filter === "later" || filter === "hidden";
+  const workDraft = ideas && session.openWork ? ideaMachineWorkDraft(item) : null;
+  const canReviewWork =
+    ideas &&
+    Boolean(session.openWork) &&
+    ((item.reason === "followUp" && source.kind === "task") || workDraft !== null);
+
+  const openSource = () => openBriefItemSource(item, session, copy.unavailable);
+
+  const toggleSave = () => {
+    if (activity) void session.save(saveChange(activity.source, activity.text, saved));
+  };
+
+  const discuss = () => {
+    if (session.draft) {
+      session.draft(journalDraft(copy.discussPrompt, item));
+      return;
+    }
+    if (activity) session.discuss(activity);
+  };
+
+  const createGoal = () => session.edit(journalGoal(item, saved));
+  const createSpace = () => session.edit({ type: "space", draftTitle: ideaSpaceDraftTitle(item) });
+  const sendToMachine = () => {
+    if (!session.openWork) return;
+    if (item.reason === "followUp" && source.kind === "task") {
+      openSource();
+      return;
+    }
+    if (workDraft) session.openWork({ text: workDraft });
+  };
+
+  const menuActions: MenuAction[] = buildBriefMenuActions({
+    ideas,
+    canReviewWork,
+    isUnread,
+    whyExpanded,
+    activeFeedback,
+    busy,
+    labels: {
+      newGoal: copy.newGoal,
+      createSpace: bCopy.createSpace,
+      sendToMachine: bCopy.sendToMachine,
+      why: bCopy.why,
+      markRead: bCopy.markRead,
+      markUnread: bCopy.markUnread,
+      undo: bCopy.undo,
+      later: bCopy.later,
+      irrelevant: bCopy.irrelevant,
+      repetitive: bCopy.repetitive,
+      hide: bCopy.hide,
+    },
+  }).map((spec) => ({
+    id: spec.id,
+    title: spec.title,
+    image: spec.image,
+    ...(spec.checked ? { state: "on" as const } : {}),
+    ...(spec.disabled || spec.destructive
+      ? {
+          attributes: {
+            ...(spec.disabled ? { disabled: true } : {}),
+            ...(spec.destructive ? { destructive: true } : {}),
+          },
+        }
+      : {}),
+  }));
+
+  const handleMenuAction = (event: string) => {
+    if (event === "createGoal") {
+      createGoal();
+      return;
+    }
+    if (event === "createSpace") {
+      createSpace();
+      return;
+    }
+    if (event === "sendToMachine") {
+      sendToMachine();
+      return;
+    }
+    if (event === "why") {
+      onToggleWhy();
+      return;
+    }
+    if (busy) return;
+    if (event === "markRead") {
+      onSetRead(true);
+      return;
+    }
+    if (event === "markUnread") {
+      onSetRead(false);
+      return;
+    }
+    if (
+      event === "undo" ||
+      event === "later" ||
+      event === "irrelevant" ||
+      event === "repetitive" ||
+      event === "hide"
+    ) {
+      onFeedback(event);
+    }
+  };
+
+  const statusTag = activeFeedback
+    ? { text: feedbackKindLabel(activeFeedback.kind, bCopy), tone: "text-foreground-muted" }
+    : why.reminder || why.urgent
+      ? {
+          text: bCopy.important,
+          tone: item.reason === "failed" ? "text-danger-foreground" : "text-warning-foreground",
+        }
+      : why.focused
+        ? { text: bCopy.focused, tone: "text-primary-text" }
+        : why.reduced
+          ? { text: bCopy.reduced, tone: "text-foreground-muted" }
+          : null;
+
+  const whyDetails: { readonly key: string; readonly text: string }[] = [];
+  const sourceContext = [
+    reasonLabel,
+    label,
+    why.topicQuery && why.topicQuery.toLowerCase() !== label.toLowerCase() ? why.topicQuery : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  if (sourceContext) whyDetails.push({ key: "source", text: sourceContext });
+  if (why.reminder || why.urgent) whyDetails.push({ key: "important", text: bCopy.important });
+  if (why.focused) {
+    whyDetails.push({
+      key: "focused",
+      text:
+        why.matchedFocusTerms.length > 0
+          ? `${bCopy.focused}: ${why.matchedFocusTerms.join(", ")}`
+          : bCopy.focused,
+    });
+  }
+  if (why.reduced) whyDetails.push({ key: "reduced", text: bCopy.reduced });
+  if (why.feedbackKind) {
+    const fbText = feedbackKindLabel(why.feedbackKind, bCopy);
+    const untilText = why.feedbackUntil ? formatTime(why.feedbackUntil) : null;
+    whyDetails.push({ key: "feedback", text: untilText ? `${fbText} · ${untilText}` : fbText });
+  }
+
+  return (
+    <View className="border-b border-border-subtle pt-4 pb-2.5">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={isUnread ? `${item.title} · ${bCopy.unread}` : item.title}
+        accessibilityHint={copy.source}
+        disabled={!trustedNews}
+        onPress={openSource}
+        className="flex-row items-start gap-2 active:opacity-60"
+      >
+        {isUnread && !inRecoveryView ? (
+          <View className="mt-2 h-2 w-2 shrink-0 rounded-full bg-primary" />
+        ) : null}
+        <Text
+          className={cn(
+            "min-w-0 flex-1 leading-snug",
+            ideas ? "text-lg" : "text-base",
+            isUnread && !inRecoveryView
+              ? "font-t3-semibold text-foreground"
+              : "font-t3-medium text-foreground",
+          )}
+          numberOfLines={3}
+          textBreakStrategy="balanced"
+        >
+          {item.title}
+        </Text>
+      </Pressable>
+
+      <View className="mt-1.5 flex-row flex-wrap items-center gap-x-1.5 gap-y-1">
+        <View className="max-w-full flex-row items-center gap-1.5">
+          {isNews ? (
+            <SymbolView name="globe" size={14} tintColorClassName="accent-foreground-muted" />
+          ) : source.kind === "task" ? (
+            <SymbolView name="server.rack" size={14} tintColorClassName="accent-foreground-muted" />
+          ) : ideas ? (
+            <IconBulb color={theme.secondary} size={15} />
+          ) : (
+            <AssistantAvatar size={20} />
+          )}
+          <Text
+            numberOfLines={2}
+            className="min-w-0 shrink text-xs font-t3-medium text-foreground-secondary"
+          >
+            {label}
+          </Text>
+        </View>
+        {time ? (
+          <>
+            <Text accessible={false} className="text-xs text-foreground-muted">
+              ·
+            </Text>
+            <Text className="text-xs text-foreground-muted tabular-nums">{time}</Text>
+          </>
+        ) : null}
+        {statusTag ? (
+          <Text className={cn("text-xs font-t3-medium", statusTag.tone)}>{statusTag.text}</Text>
+        ) : null}
+      </View>
+
+      {whyExpanded ? (
+        <View
+          className="mt-2 gap-1 border-l-2 py-0.5 pl-2.5"
+          style={{ borderColor: theme.controlBorder }}
+        >
+          <View className="flex-row items-center justify-between gap-2">
+            <Text className="min-w-0 flex-1 font-t3-semibold text-xs text-foreground-secondary">
+              {bCopy.why}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copy.close}
+              hitSlop={8}
+              onPress={onToggleWhy}
+              className="h-7 w-7 items-center justify-center active:opacity-60"
+            >
+              <SymbolView name="xmark" size={14} tintColorClassName="accent-foreground-muted" />
+            </Pressable>
+          </View>
+          {whyDetails.map((entry) => (
+            <Text key={entry.key} className="text-xs leading-relaxed text-foreground-muted">
+              {entry.text}
+            </Text>
+          ))}
+          {trustedNews ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={copy.source}
+              onPress={openSource}
+              hitSlop={6}
+              className="mt-0.5 flex-row items-center gap-1 self-start py-0.5 active:opacity-60"
+            >
+              {isNews ? (
+                <SymbolView name="safari" size={13} tintColorClassName="accent-foreground-muted" />
+              ) : null}
+              <Text className="font-t3-medium text-xs text-foreground-secondary">
+                {copy.source}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {item.detail.trim() ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityHint={copy.source}
+          disabled={!trustedNews}
+          onPress={openSource}
+          className="mt-1.5 active:opacity-60"
+        >
+          <Text
+            className="text-base leading-relaxed text-foreground-secondary"
+            numberOfLines={ideas ? 4 : 6}
+          >
+            {item.detail}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      <View className="mt-1.5 flex-row flex-wrap items-center gap-x-1 gap-y-1">
+        {inRecoveryView ? (
+          <>
+            <View className="mr-auto flex-row flex-wrap items-center gap-1.5">
+              <BriefActionPill
+                icon="arrow.uturn.backward"
+                label={bCopy.undo}
+                disabled={busy}
+                onPress={() => onFeedback("undo")}
+              />
+              {filter === "later" ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={copy.discuss}
+                  disabled={!canDiscuss}
+                  onPress={discuss}
+                  hitSlop={4}
+                  className={cn(
+                    "min-h-10 flex-row items-center gap-1.5 px-2 active:opacity-60",
+                    !canDiscuss && "opacity-40",
+                  )}
+                >
+                  <SymbolView name="bubble.left" size={18} tintColorClassName="accent-foreground" />
+                  <Text className="font-t3-medium text-xs text-foreground">{copy.discuss}</Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <Menu
+              accessibilityLabel={`${bCopy.feedback} · ${item.title}`}
+              title={bCopy.feedback}
+              actions={menuActions}
+              onPressAction={({ nativeEvent: { event } }) => handleMenuAction(event)}
+            >
+              <View className="h-11 w-10 items-center justify-center">
+                <SymbolView
+                  name="ellipsis"
+                  size={20}
+                  tintColorClassName="accent-foreground-secondary"
+                />
+              </View>
+            </Menu>
+          </>
+        ) : (
+          <>
+            <View className="mr-auto flex-row flex-wrap items-center gap-1">
+              {canSave ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: saved }}
+                  accessibilityLabel={saved ? copy.unlike : copy.like}
+                  onPress={toggleSave}
+                  hitSlop={4}
+                  className="h-11 w-10 items-center justify-center active:opacity-60"
+                >
+                  <IconHeart
+                    color={theme.foreground}
+                    fill={saved ? theme.foreground : "none"}
+                    size={20}
+                  />
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={copy.discuss}
+                disabled={!canDiscuss}
+                onPress={discuss}
+                hitSlop={4}
+                className={cn(
+                  "min-h-11 flex-row items-center gap-1.5 px-1.5 active:opacity-60",
+                  !canDiscuss && "opacity-40",
+                )}
+              >
+                <SymbolView name="bubble.left" size={19} tintColorClassName="accent-foreground" />
+                <Text className="font-t3-medium text-sm text-foreground">{copy.discuss}</Text>
+              </Pressable>
+            </View>
+
+            <Menu
+              accessibilityLabel={`${bCopy.feedback} · ${item.title}`}
+              title={bCopy.feedback}
+              actions={menuActions}
+              onPressAction={({ nativeEvent: { event } }) => handleMenuAction(event)}
+            >
+              <View className="h-11 w-10 items-center justify-center">
+                <SymbolView
+                  name="ellipsis"
+                  size={20}
+                  tintColorClassName="accent-foreground-secondary"
+                />
+              </View>
+            </Menu>
+          </>
+        )}
+      </View>
+    </View>
+  );
+}
+
+export function BriefFocusPreferencesSection({
+  journal,
+  busy,
+  busyKey,
+  onRun,
+}: {
+  readonly journal: PavraJournal;
+  readonly busy: boolean;
+  readonly busyKey: string | null;
+  readonly onRun: (
+    key: string,
+    revision: string,
+    change: PavraJournalChange,
+  ) => Promise<"ok" | "failed" | "aborted">;
+}) {
+  const messages = useMessages();
+  const copy = pavraWorkspaceCopy(messages);
+  const jCopy = pavraJournalCopy(messages);
+  const bCopy = pavraBriefingCopy(messages);
+  const [draft, setDraft] = useState<BriefFocusDraft | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+
+  if (!journal.briefing) return null;
+
+  const evaluation = evaluateBriefFocusDraft(draft, journal);
+  const value = draft?.text ?? journal.briefing.focus;
+
+  const updateText = (text: string) => {
+    setSaveFailed(false);
+    setDraft((current) => {
+      const base = current ?? createBriefFocusDraft(journal);
+      return base ? { ...base, text } : null;
+    });
+  };
+
+  const save = async () => {
+    if (!draft) return;
+    const change = buildBriefFocusChange(evaluation);
+    if (!change) return;
+    setSaveFailed(false);
+    const status = await onRun("briefFocus", draft.baseRevision, change);
+    if (status === "ok") setDraft(null);
+    else if (status === "failed") setSaveFailed(true);
+  };
+
+  return (
+    <View className="gap-2 border-t border-border-subtle pt-3">
+      <View className="flex-row flex-wrap items-baseline justify-between gap-2">
+        <Text accessibilityRole="header" className="min-w-0 shrink font-t3-semibold text-sm">
+          {bCopy.focus}
+        </Text>
+        <Text
+          className={cn(
+            "text-xs tabular-nums",
+            draft && !evaluation.valid ? "text-danger-foreground" : "text-foreground-muted",
+          )}
+        >
+          {`${evaluation.length}/${PAVRA_BRIEF_FOCUS_CHARS}`}
+        </Text>
+      </View>
+      <Text className="text-xs leading-relaxed text-foreground-muted">{bCopy.focusHint}</Text>
+      <AppTextInput
+        accessibilityLabel={bCopy.focus}
+        placeholder={bCopy.focus}
+        value={value}
+        multiline
+        maxLength={PAVRA_BRIEF_FOCUS_CHARS}
+        textAlignVertical="top"
+        editable={!busy}
+        onChangeText={updateText}
+        className="min-h-20 px-3 py-2 text-sm"
+      />
+      {evaluation.conflict ? (
+        <View className="flex-row flex-wrap items-center gap-2">
+          <Button
+            size="compact"
+            label={copy.reload}
+            onPress={() => {
+              setDraft((current) => (current ? reloadBriefFocusDraft(current, journal) : null));
+              setSaveFailed(false);
+            }}
+          />
+          <Text accessibilityRole="alert" className="min-w-0 flex-1 text-xs text-danger-foreground">
+            {jCopy.conflict}
+          </Text>
+        </View>
+      ) : saveFailed ? (
+        <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+          {copy.saveError}
+        </Text>
+      ) : null}
+      {draft && (evaluation.dirty || saveFailed) ? (
+        <View className="flex-row flex-wrap justify-end gap-2">
+          <Button
+            size="compact"
+            label={bCopy.cancel}
+            disabled={busy}
+            onPress={() => {
+              setDraft(null);
+              setSaveFailed(false);
+            }}
+          />
+          <Button
+            size="compact"
+            tone="contrast"
+            label={bCopy.save}
+            loading={busyKey === "briefFocus"}
+            disabled={busy || !evaluation.valid || evaluation.conflict || !evaluation.dirty}
+            onPress={() => void save()}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+}

@@ -6,9 +6,11 @@ import { WebSocket } from "ws";
 import { createClientHandshake, type PavraCipher } from "@t3tools/shared/pavra/noise";
 import { createPavraCodec } from "@t3tools/shared/pavra/relay";
 import type { PavraNetwork } from "./network.ts";
+import { PAVRA_PEER_DELIVERY_MAX_REPLY_BYTES, isPeerDeliveryRequest } from "./taskDelivery.ts";
 
 export function sendPeer(peer: PavraNetwork["members"][number], body: string, signal: AbortSignal) {
   return new Promise<string>((resolve, reject) => {
+    const delivery = isPeerDeliveryRequest(body);
     const handshake = createClientHandshake(peer.endpoint.publicKey, NodeCrypto.randomBytes);
     const socket = new WebSocket(peer.endpoint.connectUrl, {
       handshakeTimeout: 10_000,
@@ -19,7 +21,7 @@ export function sendPeer(peer: PavraNetwork["members"][number], body: string, si
     let cipher: PavraCipher | undefined;
     let codec: ReturnType<typeof createPavraCodec> | undefined;
     let done = false;
-    const timeout = NodeTimers.setTimeout(() => finish(), 20_000);
+    const timeout = NodeTimers.setTimeout(() => finish(), delivery ? 30_000 : 20_000);
     const abort = () => finish();
     function finish(result?: string) {
       if (done) return;
@@ -39,13 +41,18 @@ export function sendPeer(peer: PavraNetwork["members"][number], body: string, si
       try {
         if (!codec) {
           cipher = handshake.finish(frame);
-          codec = createPavraCodec(cipher, () => 65536);
+          codec = createPavraCodec(cipher, () =>
+            delivery ? PAVRA_PEER_DELIVERY_MAX_REPLY_BYTES : 65536,
+          );
           for (const encrypted of codec.encode({ type: "peer", token: peer.token, body }))
             socket.send(encrypted);
           return;
         }
         const reply = codec.push(frame);
-        if (reply) finish(reply.type === "peerResult" ? reply.body : undefined);
+        if (reply) {
+          if (delivery) finish(reply.type === "text" ? reply.data : undefined);
+          else finish(reply.type === "peerResult" ? reply.body : undefined);
+        }
       } catch {
         finish();
       }

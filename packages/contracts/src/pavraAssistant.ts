@@ -67,16 +67,46 @@ export function isPavraTaskSettled(status: PavraTaskStatus) {
 }
 
 export const PAVRA_TASK_HISTORY_MAX = 12;
+export const PAVRA_TASK_DELIVERIES_MAX = 6;
+export const PAVRA_TASK_DELIVERY_MAX_BYTES = 256 * 1024 * 1024;
 export const PavraTaskHistoryEntry = Schema.Struct({
   status: PavraTaskStatus,
   at: IsoDateTime,
 });
 export type PavraTaskHistoryEntry = typeof PavraTaskHistoryEntry.Type;
 
+export const PavraTaskDeliveryName = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(255),
+  Schema.isPattern(
+    /^(?!\.)(?!\s)(?!.*\s$)(?!.*\.$)[^\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF/\\:*?"<>|]+$/u,
+  ),
+);
+
+const taskDeliveryMimeType = Schema.String.check(
+  Schema.isMinLength(3),
+  Schema.isMaxLength(100),
+  Schema.isPattern(/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/),
+);
+
+export const PavraTaskDelivery = Schema.Struct({
+  id: PavraTaskId,
+  name: PavraTaskDeliveryName,
+  mimeType: taskDeliveryMimeType,
+  sizeBytes: Schema.Int.check(
+    Schema.isBetween({ minimum: 1, maximum: PAVRA_TASK_DELIVERY_MAX_BYTES }),
+  ),
+  sha256: PavraTaskId,
+});
+export type PavraTaskDelivery = typeof PavraTaskDelivery.Type;
+
 const taskTitle = Schema.String.check(Schema.isMaxLength(120));
 const taskText = Schema.String.check(Schema.isMaxLength(8_000));
 const taskHistory = Schema.Array(PavraTaskHistoryEntry).check(
   Schema.isMaxLength(PAVRA_TASK_HISTORY_MAX),
+);
+const taskDeliveries = Schema.Array(PavraTaskDelivery).check(
+  Schema.isMaxLength(PAVRA_TASK_DELIVERIES_MAX),
 );
 export const PavraTaskSummary = Schema.Struct({
   id: PavraTaskId,
@@ -89,6 +119,11 @@ export const PavraTaskSummary = Schema.Struct({
   unreachable: Schema.Boolean,
   // Oldest to newest status transitions recorded by the serving host.
   history: Schema.optionalKey(taskHistory),
+  // One recent report can suggest review. The full instruction stays in details.
+  recurringCandidate: Schema.optionalKey(Schema.Literal(true)),
+  deliveryCount: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: PAVRA_TASK_DELIVERIES_MAX })),
+  ),
 });
 export type PavraTaskSummary = typeof PavraTaskSummary.Type;
 
@@ -97,6 +132,7 @@ export type PavraTaskSummary = typeof PavraTaskSummary.Type;
 // the recent summary list render status and history without breaking older clients.
 export const PavraTaskDetails = Schema.Struct({
   id: PavraTaskId,
+  machineId: Schema.optionalKey(PavraTaskId),
   machineName: Schema.optionalKey(Schema.NullOr(Schema.String)),
   status: Schema.optionalKey(PavraTaskStatus),
   updatedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
@@ -104,6 +140,7 @@ export const PavraTaskDetails = Schema.Struct({
   text: taskText,
   result: Schema.NullOr(taskText),
   workers: Schema.Array(Schema.Struct({ threadId: ThreadId, title: taskTitle })),
+  deliveries: Schema.optionalKey(taskDeliveries),
 });
 export type PavraTaskDetails = typeof PavraTaskDetails.Type;
 

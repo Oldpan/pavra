@@ -1,3 +1,9 @@
+import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
+import { isQuiet } from "@t3tools/client-runtime/pavra/journal";
+import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
+import { useChatRoutines } from "./useAssistantAttention";
+import { AssistantWorkNotice } from "./AssistantWorkNotice";
+import { AssistantWorkSheet } from "./AssistantWork";
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { StackActions, useIsFocused, useNavigation } from "@react-navigation/native";
 import IconMessageCircle from "@tabler/icons-react-native/IconMessageCircle";
@@ -12,6 +18,7 @@ import {
   assistantTabs,
   saveWorkspaceChange,
   pendingReviewsForChat,
+  routineForReview,
   discussionPrompt,
   workspaceActions,
   workspaceHasChat,
@@ -19,6 +26,7 @@ import {
   type AssistantGoal,
   type AssistantSession,
   type AssistantTab,
+  type WorkDraft,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
 import {
@@ -104,7 +112,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const navigation = useNavigation();
   const keyboard = useKeyboardState((state) => state.isVisible);
   const insets = useSafeAreaInsets();
-  const { surface, foreground, timestampColor } = usePersonalChatTheme();
+  const { surface, foreground, timestampColor, controlFill } = usePersonalChatTheme();
   const { environmentId, selectedThread } = screen;
   const threadId = selectedThread.id;
   const threadRef: ScopedThreadRef = { environmentId, threadId };
@@ -116,6 +124,19 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const canReadTasks = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(environmentId),
   );
+  const canSchedule = useAtomValue(
+    projectEnvironment.pavraUpdateRoutine.permissionAtom(environmentId),
+  );
+  const canDispatch = useAtomValue(
+    projectEnvironment.pavraDispatchTask.permissionAtom(environmentId),
+  );
+  const canSeeMachines = useAtomValue(
+    projectEnvironment.pavraWorkOverview.permissionAtom(environmentId),
+  );
+  const canRetrieve = useAtomValue(
+    projectEnvironment.pavraFetchDelivery.permissionAtom(environmentId),
+  );
+  const [work, setWork] = useState<{ readonly draft: WorkDraft | null } | null>(null);
   const canUseJournal = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId),
   );
@@ -152,6 +173,24 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setPrevHasActivity(hasActivity);
     if (!hasActivity) setActivitySheet(null);
   }
+  const canWork =
+    screen.serverConfig?.pavraHost?.routines === true &&
+    hasActivity &&
+    tasksSupported &&
+    canReadTasks &&
+    canSchedule &&
+    canDispatch &&
+    canSeeMachines;
+  if (work && !canWork) setWork(null);
+  const openWork = (draft?: WorkDraft) => {
+    Keyboard.dismiss();
+    edit(null);
+    setSelectedTask(null);
+    setActivitySheet(null);
+    setSelectedGoalId(null);
+    setDrawer(null);
+    setWork({ draft: draft ?? null });
+  };
   const activeGoalId =
     hasTracking &&
     selectedGoalId !== null &&
@@ -182,6 +221,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     tab !== "chat" &&
       !drawer &&
       !editor &&
+      !work &&
       !selectedTask &&
       !activeGoalId &&
       !resolvedActivitySheet,
@@ -213,6 +253,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     return ok && navigation.isFocused();
   };
   const openChat = (id: ThreadId) => {
+    setWork(null);
     setDrawer(null);
     edit(null);
     setSelectedTask(null);
@@ -245,6 +286,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     baseActions && hasActivity
       ? {
           ...baseActions,
+          compactHeader: tab !== "chat",
           openActivity: () => {
             Keyboard.dismiss();
             setDrawer(null);
@@ -259,6 +301,12 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     ? {
         threadRef,
         workspace,
+        deliveriesSupported:
+          screen.serverConfig?.pavraHost?.deliveries === true &&
+          tasksSupported &&
+          canReadTasks &&
+          canRetrieve,
+        ...(canWork ? { routinesSupported: true, openWork } : {}),
         journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
         tasksSupported,
         ...(hasTracking
@@ -289,6 +337,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         },
         openSource(source, query) {
           if (source.kind === "task") {
+            setWork(null);
             if (tasksSupported) {
               Keyboard.dismiss();
               setSelectedTask({ id: source.taskId, ...(query ? { title: query } : {}) });
@@ -319,13 +368,11 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     : null;
   const reading = session !== null && tab !== "chat";
   const showTabs = session !== null && (!keyboard || reading);
+  const routine = routineForReview(session, useChatRoutines(session));
+  const workCopy = pavraWorkCopy(useMessages());
+  const canReview = session && focused && !keyboard && tab === "chat" && hasActivity;
   const review =
-    session &&
-    focused &&
-    !keyboard &&
-    tab === "chat" &&
-    hasActivity &&
-    pendingProposals.length > 0 ? (
+    canReview && pendingProposals.length > 0 ? (
       <PlanProposalNotice
         session={session}
         onOpenProposal={(proposalId) => {
@@ -336,6 +383,28 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           setActivitySheet({ mode: "proposal", proposalId });
         }}
       />
+    ) : canReview && routine ? (
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => session.openWork?.({ text: "", proposalId: routine.id })}
+        className="min-h-11 flex-row items-center gap-2 px-3 py-1.5 active:opacity-70"
+      >
+        <SymbolView
+          name="calendar.badge.clock"
+          size={16}
+          tintColorClassName="accent-primary-text"
+        />
+        <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+          <Text className="font-t3-medium text-sm text-foreground">{workCopy.reviewSchedule}</Text>
+          <Text
+            numberOfLines={1}
+            className="min-w-0 flex-1 basis-28 text-xs text-foreground-secondary"
+          >
+            {workCopy[routine.schedule.repeat]} · {routine.machineName}
+          </Text>
+        </View>
+        <SymbolView name="chevron.right" size={11} tintColorClassName="accent-icon-muted" />
+      </Pressable>
     ) : null;
   const sessionBinding = session ? { session, tasksSupported, review } : null;
   return (
@@ -414,12 +483,17 @@ function PersonalWorkspace({ header, children, screen }: Props) {
                     className="min-h-[52px] flex-1 items-center justify-center active:opacity-60"
                     onPress={() => show(name)}
                   >
-                    <Icon
-                      size={25}
-                      color={color}
-                      strokeWidth={selected ? 2.45 : 1.9}
-                      fill={selected && (name === "chat" || name === "ideas") ? color : "none"}
-                    />
+                    <View
+                      className="h-8 w-14 max-w-full items-center justify-center rounded-full"
+                      style={{ backgroundColor: selected ? controlFill : undefined }}
+                    >
+                      <Icon
+                        size={25}
+                        color={color}
+                        strokeWidth={selected ? 2.45 : 1.9}
+                        fill={selected && (name === "chat" || name === "ideas") ? color : "none"}
+                      />
+                    </View>
                   </Pressable>
                 );
               })}
@@ -438,7 +512,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
             }}
           />
         ) : null}
-        {session && focused && editor ? (
+        {session && focused && work && canWork ? (
+          <AssistantWorkSheet session={session} draft={work.draft} onClose={() => setWork(null)} />
+        ) : session && focused && editor ? (
           <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
         ) : session && focused && selectedTask && tasksSupported ? (
           <WorkspaceTaskSheet
@@ -542,6 +618,12 @@ function JournalNotice({
   const labels = pavraJournalCopy(m);
   const navigation = useNavigation();
   const { threadRef, workspace } = session;
+  const routines = useChatRoutines(session);
+  const failed = routineFailures(routines, threadRef.threadId)[0];
+  const pendingSchedule = routines?.proposals[0];
+  const archived = workspace.chats.some(
+    (row) => row.threadId === threadRef.threadId && row.archived,
+  );
   const progress = useAtomValue(projectEnvironment.pavraJournalAtom(threadRef));
   const update = useAtomCommand(projectEnvironment.pavraUpdateJournal, { reportFailure: false });
   const journal =
@@ -553,7 +635,8 @@ function JournalNotice({
     workspace.tracking.watches.some((watch) => !watch.paused && watch.alertAt !== undefined);
   const now = new Date(
     useNowMinuteMs(
-      !!journal?.reminders.length ||
+      !!failed ||
+        !!journal?.reminders.length ||
         workspace.goals.some((row) => row.followUp?.state === "due") ||
         hasWatchAlert,
     ),
@@ -564,8 +647,14 @@ function JournalNotice({
   )?.spaceId;
   const localMinutes = now.getHours() * 60 + now.getMinutes();
   const goal = journal && visibleGoalReminder(workspace, journal, localMinutes);
-  const watchAlert = !goal && journal && visibleWatchAlert(session, journal, localMinutes);
-  const item = !goal && !watchAlert && journal && visibleReminder(journal, localMinutes);
+  const item =
+    !goal && journal && visibleReminder(journal, localMinutes, now.getTime(), threadRef.threadId);
+  const watchAlert = !goal && !item && journal && visibleWatchAlert(session, journal, localMinutes);
+  const quiet = !journal || isQuiet(journal, localMinutes);
+  const available =
+    !archived && !goal && !item && !watchAlert && !pendingReviewsForChat(session).length;
+  const issue =
+    available && !pendingSchedule && !quiet && journal?.preferences.importantReminders && failed;
   const acknowledge = async () => {
     if (!journal || !item || pending) return;
     setPending(true);
@@ -581,12 +670,20 @@ function JournalNotice({
     if (result._tag !== "Success" && navigation.isFocused())
       Dialog.alert(pavraWorkspaceCopy(m).saveError);
   };
-  if (!spaceId && !item && !goal && !watchAlert) return null;
+  if (!issue && !spaceId && !item && !goal && !watchAlert) return null;
   return (
     <View className="flex-row items-center justify-center gap-2 px-4 pb-1">
       {spaceId ? (
         <Button size="compact" label={labels.page} onPress={() => session.openSpace(spaceId)} />
       ) : null}
+      {routines && issue && (
+        <AssistantWorkNotice
+          session={session}
+          revision={routines.revision}
+          issue={issue}
+          key={issue.routine.id + issue.at}
+        />
+      )}
       {goal ? <GoalNotice key={goal.id} session={session} goal={goal} /> : null}
       {watchAlert ? (
         <WatchAlertNotice key={watchAlert.id} session={session} goal={watchAlert} />

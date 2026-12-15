@@ -15,8 +15,6 @@ import {
 type PavraWorkMachine = PavraWorkOverview["machines"][number];
 
 interface WorkMachineDirectory {
-  readonly id: string;
-  readonly name: string;
   readonly members: readonly { readonly id: string; readonly name: string }[];
 }
 
@@ -70,23 +68,15 @@ export function createMachineContactTracker(): MachineContactTracker {
     },
     snapshot(threadId, network) {
       const observed = byConversation.get(threadId);
-      return [
-        {
-          id: network.id,
-          name: network.name,
-          state: "local",
-          lastContactAt: null,
-        },
-        ...network.members.map((member): PavraWorkMachine => {
-          const record = observed?.get(member.id);
-          return {
-            id: member.id,
-            name: member.name,
-            state: record?.state ?? "unknown",
-            lastContactAt: record?.lastContactAt ?? null,
-          };
-        }),
-      ];
+      return network.members.map((member): PavraWorkMachine => {
+        const record = observed?.get(member.id);
+        return {
+          id: member.id,
+          name: member.name,
+          state: record?.state ?? "unknown",
+          lastContactAt: record?.lastContactAt ?? null,
+        };
+      });
     },
   };
 }

@@ -10,6 +10,8 @@
     "./pavra/tracking": "./src/pavra/tracking.ts",
     "./pavra/workspace": "./src/pavra/workspace.ts",
     "./pavra/journal": "./src/pavra/journal.ts",
+    "./pavra/deliveryAccess": "./src/pavra/deliveryAccess.ts",
+    "./pavra/deliveryRoute": "./src/pavra/deliveryRoute.ts",
     "./mobile-terminal-input": "./src/mobileTerminalInput.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./welcome-motion": "./src/welcomeMotion.ts",

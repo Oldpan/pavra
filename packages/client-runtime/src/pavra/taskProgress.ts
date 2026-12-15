@@ -1,6 +1,7 @@
 import {
   isPavraPersonalThread,
   isPavraSideChat,
+  PAVRA_SUPERVISOR_THREAD_PREFIX,
   type PavraTaskDetails,
   type PavraTaskStatus,
   type PavraTaskSummary,
@@ -8,18 +9,42 @@ import {
 } from "@t3tools/contracts";
 import type { AsyncResult } from "effect/reactivity";
 
+// An old coordinator can still advertise its retired supervisor. A thread ID
+// alone isn't sufficient to identify a member, including on restored routes.
+export function isPavraMemberSupervisor(
+  threadId: string | undefined,
+  config: Pick<ServerConfig, "pavraHost" | "pavraMachine"> | null | undefined,
+) {
+  return (
+    !!threadId &&
+    threadId.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX) &&
+    !config?.pavraHost &&
+    config?.pavraMachine?.role === "member" &&
+    config.pavraMachine.supervisorThreadId === threadId
+  );
+}
+
 export function isPavraTaskProgressSupported(input: {
   readonly threadId: string;
-  readonly serverConfig: Pick<ServerConfig, "pavraMachine" | "pavraAssistant"> | null | undefined;
+  readonly serverConfig:
+    | Pick<ServerConfig, "pavraAssistant" | "pavraHost" | "pavraMachine">
+    | null
+    | undefined;
 }): boolean {
-  const machine = input.serverConfig?.pavraMachine;
-  if (!machine?.taskProgress) return false;
-  return (
-    machine.supervisorThreadId === input.threadId ||
-    (machine.role === "coordinator" &&
-      input.serverConfig?.pavraAssistant === true &&
+  const config = input.serverConfig;
+  if (!config) return false;
+  const host =
+    config.pavraHost ?? (config.pavraMachine?.role === "coordinator" ? config.pavraMachine : null);
+  if (host) {
+    return (
+      host.taskProgress === true &&
+      config.pavraAssistant === true &&
       isPavraPersonalThread(input.threadId) &&
-      (!isPavraSideChat(input.threadId) || machine.sideChatTasks === true))
+      (!isPavraSideChat(input.threadId) || host.sideChatTasks === true)
+    );
+  }
+  return (
+    config.pavraMachine?.taskProgress === true && isPavraMemberSupervisor(input.threadId, config)
   );
 }
 

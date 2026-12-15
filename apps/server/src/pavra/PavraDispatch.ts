@@ -9,6 +9,9 @@ export interface PavraTaskInput {
   readonly taskId?: string | undefined;
   readonly projectId?: string | undefined;
   readonly text?: string | undefined;
+  readonly fileNames?: readonly string[] | undefined;
+  /** Internal only, supplied by coordinator scheduling services. Never pass from model input. */
+  readonly routine?: true | undefined;
 }
 
 export class PavraDispatch extends Context.Service<

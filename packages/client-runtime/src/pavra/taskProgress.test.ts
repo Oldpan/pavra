@@ -3,93 +3,211 @@ import {
   PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   ThreadId,
-  type PavraTaskSummary,
   type PavraTaskDetails,
+  type PavraTaskSummary,
   type ServerConfig,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { isPavraTaskProgressSupported, resolveTaskSnapshot } from "./taskProgress.ts";
+import {
+  isPavraMemberSupervisor,
+  isPavraTaskProgressSupported,
+  resolveTaskSnapshot,
+} from "./taskProgress.ts";
 
+const HOST_ID = "a".repeat(64);
+const MEMBER_ID = "b".repeat(64);
 const mainThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}main-1`);
 const sideThreadId = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}11111111-1111-4111-8111-111111111111`);
-const supervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}spark`);
+const coordinatorSupervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}spark`);
+const memberSupervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}mac`);
+const otherSupervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}linux`);
 const ordinaryThreadId = ThreadId.make("thread-ordinary");
 
-type TaskProgressServerConfig = Pick<ServerConfig, "pavraMachine" | "pavraAssistant">;
+type TaskProgressServerConfig = Pick<ServerConfig, "pavraAssistant" | "pavraHost" | "pavraMachine">;
 
-const oldCoordinatorConfig: TaskProgressServerConfig = {
+const newCoordinatorConfig: TaskProgressServerConfig = {
+  pavraAssistant: true,
+  pavraHost: {
+    role: "coordinator",
+    id: HOST_ID,
+    name: "Spark",
+    taskProgress: true,
+    sideChatTasks: true,
+    routines: true,
+    deliveries: true,
+  },
+};
+
+const legacyCoordinatorConfig: TaskProgressServerConfig = {
   pavraAssistant: true,
   pavraMachine: {
     role: "coordinator",
     name: "Spark",
-    supervisorThreadId,
+    supervisorThreadId: coordinatorSupervisorThreadId,
     taskProgress: true,
   },
 };
 
-const newCoordinatorMachine = {
-  role: "coordinator" as const,
-  name: "Spark",
-  supervisorThreadId,
-  taskProgress: true as const,
-  sideChatTasks: true as const,
-};
-
-const newCoordinatorConfig: TaskProgressServerConfig = {
+const legacyCoordinatorWithSideChatsConfig: TaskProgressServerConfig = {
   pavraAssistant: true,
-  pavraMachine: newCoordinatorMachine,
+  pavraMachine: {
+    role: "coordinator",
+    name: "Spark",
+    supervisorThreadId: coordinatorSupervisorThreadId,
+    taskProgress: true,
+    sideChatTasks: true,
+  },
 };
 
-const memberConfig: TaskProgressServerConfig = {
+const newMemberConfig: TaskProgressServerConfig = {
+  pavraMachine: {
+    role: "member",
+    id: MEMBER_ID,
+    name: "Mac",
+    supervisorThreadId: memberSupervisorThreadId,
+    taskProgress: true,
+    directDeliveries: true,
+  },
+};
+
+const legacyMemberConfig: TaskProgressServerConfig = {
   pavraMachine: {
     role: "member",
     name: "Mac",
-    supervisorThreadId,
+    supervisorThreadId: memberSupervisorThreadId,
     taskProgress: true,
   },
 };
 
+it("only shows supervisor UI on the exact member route even when restoring older sessions", () => {
+  expect(isPavraMemberSupervisor(memberSupervisorThreadId, legacyMemberConfig)).toBe(true);
+  expect(isPavraMemberSupervisor(memberSupervisorThreadId, newMemberConfig)).toBe(true);
+  expect(isPavraMemberSupervisor(memberSupervisorThreadId, null)).toBe(false);
+  expect(isPavraMemberSupervisor(otherSupervisorThreadId, newMemberConfig)).toBe(false);
+  expect(isPavraMemberSupervisor(coordinatorSupervisorThreadId, legacyCoordinatorConfig)).toBe(
+    false,
+  );
+  expect(
+    isPavraMemberSupervisor(memberSupervisorThreadId, {
+      ...newCoordinatorConfig,
+      ...newMemberConfig,
+    }),
+  ).toBe(false);
+  expect(
+    isPavraMemberSupervisor(ordinaryThreadId, {
+      pavraMachine: { role: "member", name: "Mac", supervisorThreadId: ordinaryThreadId },
+    }),
+  ).toBe(false);
+});
+
 describe("isPavraTaskProgressSupported", () => {
-  it("keeps side chat tasks off on old coordinator hosts while preserving main and supervisor", () => {
+  it("supports personal and advertised side chats on new pavraHost coordinators without supervisor entries", () => {
     expect(
       isPavraTaskProgressSupported({
         threadId: mainThreadId,
-        serverConfig: oldCoordinatorConfig,
-      }),
-    ).toBe(true);
-    expect(
-      isPavraTaskProgressSupported({
-        threadId: supervisorThreadId,
-        serverConfig: oldCoordinatorConfig,
+        serverConfig: newCoordinatorConfig,
       }),
     ).toBe(true);
     expect(
       isPavraTaskProgressSupported({
         threadId: sideThreadId,
-        serverConfig: oldCoordinatorConfig,
+        serverConfig: newCoordinatorConfig,
+      }),
+    ).toBe(true);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: coordinatorSupervisorThreadId,
+        serverConfig: newCoordinatorConfig,
       }),
     ).toBe(false);
     expect(
       isPavraTaskProgressSupported({
         threadId: ordinaryThreadId,
-        serverConfig: oldCoordinatorConfig,
+        serverConfig: newCoordinatorConfig,
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: sideThreadId,
+        serverConfig: {
+          pavraAssistant: true,
+          pavraHost: {
+            role: "coordinator",
+            id: HOST_ID,
+            name: "Spark",
+            taskProgress: true,
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: mainThreadId,
+        serverConfig: {
+          pavraAssistant: true,
+          pavraHost: {
+            role: "coordinator",
+            id: HOST_ID,
+            name: "Spark",
+            sideChatTasks: true,
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: mainThreadId,
+        serverConfig: {
+          pavraHost: newCoordinatorConfig.pavraHost!,
+        },
       }),
     ).toBe(false);
   });
 
-  it("enables side chat task progress only when coordinator advertises sideChatTasks and taskProgress", () => {
-    expect(
-      isPavraTaskProgressSupported({
-        threadId: sideThreadId,
-        serverConfig: newCoordinatorConfig,
-      }),
-    ).toBe(true);
+  it("treats legacy coordinator hosts as assistant hosts only and blocks their local supervisor thread", () => {
     expect(
       isPavraTaskProgressSupported({
         threadId: mainThreadId,
-        serverConfig: newCoordinatorConfig,
+        serverConfig: legacyCoordinatorConfig,
       }),
     ).toBe(true);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: sideThreadId,
+        serverConfig: legacyCoordinatorConfig,
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: coordinatorSupervisorThreadId,
+        serverConfig: legacyCoordinatorConfig,
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: ordinaryThreadId,
+        serverConfig: legacyCoordinatorConfig,
+      }),
+    ).toBe(false);
+
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: mainThreadId,
+        serverConfig: legacyCoordinatorWithSideChatsConfig,
+      }),
+    ).toBe(true);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: sideThreadId,
+        serverConfig: legacyCoordinatorWithSideChatsConfig,
+      }),
+    ).toBe(true);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: coordinatorSupervisorThreadId,
+        serverConfig: legacyCoordinatorWithSideChatsConfig,
+      }),
+    ).toBe(false);
     expect(
       isPavraTaskProgressSupported({
         threadId: sideThreadId,
@@ -98,7 +216,7 @@ describe("isPavraTaskProgressSupported", () => {
           pavraMachine: {
             role: "coordinator",
             name: "Spark",
-            supervisorThreadId,
+            supervisorThreadId: coordinatorSupervisorThreadId,
             sideChatTasks: true,
           },
         },
@@ -108,23 +226,76 @@ describe("isPavraTaskProgressSupported", () => {
       isPavraTaskProgressSupported({
         threadId: sideThreadId,
         serverConfig: {
-          pavraMachine: newCoordinatorMachine,
+          pavraMachine: legacyCoordinatorWithSideChatsConfig.pavraMachine!,
         },
       }),
     ).toBe(false);
   });
 
-  it("denies personal and side chats on member and unbound hosts", () => {
+  it("keeps pavraHost authoritative over any stray pavraMachine metadata on the same server", () => {
+    const hybridConfig: TaskProgressServerConfig = {
+      pavraAssistant: true,
+      pavraHost: newCoordinatorConfig.pavraHost!,
+      pavraMachine: newMemberConfig.pavraMachine!,
+    };
     expect(
       isPavraTaskProgressSupported({
-        threadId: supervisorThreadId,
-        serverConfig: memberConfig,
+        threadId: mainThreadId,
+        serverConfig: hybridConfig,
       }),
     ).toBe(true);
     expect(
       isPavraTaskProgressSupported({
-        threadId: mainThreadId,
-        serverConfig: memberConfig,
+        threadId: memberSupervisorThreadId,
+        serverConfig: hybridConfig,
+      }),
+    ).toBe(false);
+  });
+
+  it("allows only the member's own supervisor thread on new and legacy members and denies personal, ordinary and unbound threads", () => {
+    for (const memberConfig of [newMemberConfig, legacyMemberConfig]) {
+      expect(
+        isPavraTaskProgressSupported({
+          threadId: memberSupervisorThreadId,
+          serverConfig: memberConfig,
+        }),
+      ).toBe(true);
+      expect(
+        isPavraTaskProgressSupported({
+          threadId: otherSupervisorThreadId,
+          serverConfig: memberConfig,
+        }),
+      ).toBe(false);
+      expect(
+        isPavraTaskProgressSupported({
+          threadId: mainThreadId,
+          serverConfig: memberConfig,
+        }),
+      ).toBe(false);
+      expect(
+        isPavraTaskProgressSupported({
+          threadId: sideThreadId,
+          serverConfig: memberConfig,
+        }),
+      ).toBe(false);
+      expect(
+        isPavraTaskProgressSupported({
+          threadId: ordinaryThreadId,
+          serverConfig: memberConfig,
+        }),
+      ).toBe(false);
+    }
+
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: memberSupervisorThreadId,
+        serverConfig: {
+          pavraMachine: {
+            role: "member",
+            name: "Mac",
+            supervisorThreadId: memberSupervisorThreadId,
+          },
+        },
       }),
     ).toBe(false);
     expect(
@@ -135,11 +306,17 @@ describe("isPavraTaskProgressSupported", () => {
           pavraMachine: {
             role: "member",
             name: "Mac",
-            supervisorThreadId,
+            supervisorThreadId: memberSupervisorThreadId,
             taskProgress: true,
             sideChatTasks: true,
           },
         },
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: mainThreadId,
+        serverConfig: { pavraAssistant: true },
       }),
     ).toBe(false);
     expect(
@@ -150,8 +327,20 @@ describe("isPavraTaskProgressSupported", () => {
     ).toBe(false);
     expect(
       isPavraTaskProgressSupported({
+        threadId: ordinaryThreadId,
+        serverConfig: {},
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
         threadId: sideThreadId,
         serverConfig: null,
+      }),
+    ).toBe(false);
+    expect(
+      isPavraTaskProgressSupported({
+        threadId: mainThreadId,
+        serverConfig: undefined,
       }),
     ).toBe(false);
   });

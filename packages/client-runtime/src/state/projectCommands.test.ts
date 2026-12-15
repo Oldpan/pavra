@@ -72,6 +72,11 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     session: yield* SubscriptionRef.make(
       Option.some({
         client: {
+          [WS_METHODS.pavraSubscribeRoutines]: ({ threadId }: { threadId: ThreadId }) =>
+            Stream.concat(
+              Stream.make({ threadId, revision: 0, items: [], proposals: [] }),
+              Stream.never,
+            ),
           [WS_METHODS.pavraSubscribeTasks]: () =>
             Stream.concat(Stream.make([workingTask]), Stream.never),
           [WS_METHODS.pavraWorkOverview]: ({
@@ -191,6 +196,45 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   };
 });
 
+it.effect("isolates schedules and requires assistant permissions for both ends of a delivery", () =>
+  Effect.gen(function* () {
+    const { registry, commands } = yield* makeHarness();
+    const saved = yield* AtomRegistry.getResult(registry, sessions(ENVIRONMENT_ID));
+    const permissions = [
+      commands.pavraDispatchTask,
+      commands.pavraUpdateRoutine,
+      commands.pavraFetchDelivery,
+      commands.pavraAuthorizeDelivery,
+      commands.pavraReadMemberDelivery,
+    ].map((cmd) => cmd.permissionAtom(ENVIRONMENT_ID));
+    expect(permissions.every((p) => !registry.get(p))).toBe(true);
+    registry.set(
+      sessions(ENVIRONMENT_ID),
+      AsyncResult.success({
+        ...saved,
+        scopes: AuthStandardClientScopes,
+        permissions: AuthStandardClientScopes,
+      }),
+    );
+    expect(permissions.every((p) => registry.get(p))).toBe(true);
+    const main = { environmentId: ENVIRONMENT_ID, threadId: ThreadId.make("pavra-assistant-main") };
+    const side = { ...main, threadId: ThreadId.make("pavra-assistant-side-one") };
+    const first = commands.pavraRoutinesAtom(main);
+    expect(first).toBe(commands.pavraRoutinesAtom(main));
+    expect(first).not.toBe(
+      commands.pavraRoutinesAtom({ ...main, environmentId: EnvironmentId.make("elsewhere") }),
+    );
+    expect(first).not.toBe(commands.pavraRoutinesAtom(side));
+    for (const ref of [main, side]) {
+      const atom = commands.pavraRoutinesAtom(ref);
+      const unmount = registry.mount(atom);
+      expect((yield* AtomRegistry.getResult(registry, atom)).threadId).toBe(ref.threadId);
+      unmount();
+    }
+    registry.set(sessions(ENVIRONMENT_ID), AsyncResult.success(saved));
+    expect(permissions.every((p) => !registry.get(p))).toBe(true);
+  }),
+);
 it.effect("keys report pages by the original chat and cursor and refuses stale responses", () =>
   Effect.gen(function* () {
     const { registry, commands } = yield* makeHarness();

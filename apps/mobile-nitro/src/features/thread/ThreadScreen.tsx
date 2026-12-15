@@ -45,10 +45,12 @@ import {
   type WorkRowCopyCoordinator,
   threadFeedRunIsUnsettled,
 } from "@t3tools/client-runtime/work-log/thread-feed";
-import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
+import {
+  isPavraMemberSupervisor,
+  isPavraTaskProgressSupported,
+} from "@t3tools/client-runtime/pavra/taskProgress";
 import {
   AuthOrchestrationOperateScope,
-  isPavraAgentThread,
   isPavraPersonalThread,
   isProviderNativeSubagentThread,
   type RunId,
@@ -1510,9 +1512,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       : null;
 
   const isPersonalAssistant = isPavraPersonalThread(threadId);
-  const isMachineSupervisor =
-    !isPersonalAssistant &&
-    (serverConfig?.pavraMachine?.supervisorThreadId === threadId || isPavraAgentThread(threadId));
+  const isMachineSupervisor = isPavraMemberSupervisor(threadId, serverConfig);
   const setupRequired = needsAssistantSetup(threadId, serverConfig, projectId);
   const showPersonalWelcome =
     isPersonalAssistant &&

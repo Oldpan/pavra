@@ -11,6 +11,7 @@ import type { McpInvocationScope } from "./McpInvocationContext.ts";
 export const PAVRA_TASK_TOOL_NAME = "pavra_task";
 export const PAVRA_GOAL_TOOL_NAME = "pavra_goal";
 export const PAVRA_REMINDER_TOOL_NAME = "pavra_reminder";
+export const PAVRA_ROUTINE_TOOL_NAME = "pavra_routine";
 
 /**
  * T3 orchestration, cross-machine, and thread-lifecycle tools that Pavra personal assistant and

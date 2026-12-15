@@ -92,7 +92,9 @@ function invokeEventListener(
   }
 }
 
-export class PavraWebSocket implements WebSocket, Socket.WebSocketLike {
+// React Native adds ping() to the ambient WebSocket interface. Control frames
+// belong to the underlying connection, outside this browser-compatible stream.
+export class PavraWebSocket implements Omit<WebSocket, "ping">, Socket.WebSocketLike {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
   static readonly CLOSING = 2;

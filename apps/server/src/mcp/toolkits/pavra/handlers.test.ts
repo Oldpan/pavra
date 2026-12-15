@@ -41,6 +41,7 @@ import {
   PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
 } from "../../pavraPolicy.ts";
 import { threadNotFound } from "../../threadAccess.ts";
@@ -303,6 +304,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         readonly callerThreadId: ThreadId;
         readonly input: PavraPlanning.PavraPlanInput;
       }> = [];
+      const routineCalls: Array<{ threadId: ThreadId; startAt: string }> = [];
       const executed: Array<string> = [];
       const forwarded: Array<string> = [];
 
@@ -366,6 +368,20 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
                 }),
             }),
           ),
+        ),
+        Layer.provide(
+          Layer.succeed(PavraPlanning.PavraRoutineProposals, {
+            propose: (threadId, input) =>
+              Effect.sync(() => {
+                routineCalls.push({ threadId, startAt: input.schedule.startAt });
+                return {
+                  ...input,
+                  id: "d".repeat(64),
+                  machineName: "Test machine",
+                  createdAt: "2030-01-01T00:00:00.000Z",
+                };
+              }),
+          }),
         ),
         Layer.provide(
           Layer.succeed(
@@ -534,6 +550,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(supervisorNames).toContain(PAVRA_TASK_TOOL_NAME);
       expect(supervisorNames).not.toContain(PAVRA_GOAL_TOOL_NAME);
       expect(supervisorNames).not.toContain(PAVRA_REMINDER_TOOL_NAME);
+      expect(supervisorNames).not.toContain(PAVRA_ROUTINE_TOOL_NAME);
 
       const pavraTool = assistantTools.find((tool) => tool.name === PAVRA_TASK_TOOL_NAME);
       expect(pavraTool?.description).toContain("machines");
@@ -548,6 +565,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       const properties = Object.keys(pavraTool?.inputSchema?.properties ?? {}).sort();
       expect(properties).toEqual([
         "action",
+        "fileNames",
         "machineId",
         "projectId",
         "requestId",
@@ -558,12 +576,14 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect((yield* assistantDeferred.listTools).map((t) => t.name).sort()).toEqual([
         PAVRA_GOAL_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
+        PAVRA_ROUTINE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
         "tool_search",
       ]);
       expect((yield* assistantProxy.listTools).map((t) => t.name).sort()).toEqual([
         PAVRA_GOAL_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
+        PAVRA_ROUTINE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
         "tool_call",
         "tool_search",
@@ -584,6 +604,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(personalPavraSearch.tools.map((t) => t.name).sort()).toEqual([
         PAVRA_GOAL_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
+        PAVRA_ROUTINE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
       ]);
       for (const match of personalPavraSearch.tools) {
@@ -655,6 +676,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(supervisorRemindSearch.tools.map((t) => t.name)).not.toContain("schedule_task");
 
       const devNames = (yield* dev.listTools).map((tool) => tool.name);
+      expect(devNames).not.toContain(PAVRA_ROUTINE_TOOL_NAME);
       expect(devNames).not.toContain(PAVRA_TASK_TOOL_NAME);
       expect(devNames).not.toContain(PAVRA_GOAL_TOOL_NAME);
       expect(devNames).not.toContain(PAVRA_REMINDER_TOOL_NAME);
@@ -681,6 +703,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         expect(names).not.toContain(PAVRA_TASK_TOOL_NAME);
         expect(names).not.toContain(PAVRA_GOAL_TOOL_NAME);
         expect(names).not.toContain(PAVRA_REMINDER_TOOL_NAME);
+        expect(names).not.toContain(PAVRA_ROUTINE_TOOL_NAME);
       }
 
       const notifyRes = yield* assistant.call(PAVRA_TASK_TOOL_NAME, {
@@ -925,6 +948,61 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         message: `ok:${sideThreadId}:notify`,
       });
       expect(dispatchCalls.at(-1)?.callerThreadId).toBe(sideThreadId);
+      const routine = {
+        requestId: "daily-regression",
+        machineId: "a".repeat(64),
+        text: "Run the approved test suite",
+        startAt: "2031-04-06T21:30:00+08:00",
+        timeZone: "Asia/Shanghai",
+        repeat: "daily",
+      };
+      const beforeProposing = dispatchCalls.length;
+      for (const scope of [supervisor, dev, peer, subagent, outside]) {
+        const result = yield* scope.call(PAVRA_ROUTINE_TOOL_NAME, routine);
+        expect(result.result?.structuredContent).not.toMatchObject({
+          message: expect.stringContaining("awaiting user authorization"),
+        });
+      }
+      for (const invalid of [
+        { repeat: "once" },
+        { startAt: "2031-04-06T21:30+01:00" },
+        { startAt: "2031-02-30T10:00Z" },
+      ]) {
+        yield* assistant.call(PAVRA_ROUTINE_TOOL_NAME, { ...routine, ...invalid });
+      }
+      expect(routineCalls).toEqual([]);
+      const proposed = yield* assistantProxy.call("tool_call", {
+        name: PAVRA_ROUTINE_TOOL_NAME,
+        arguments: routine,
+      });
+      expect(proposed.result?.isError).not.toBe(true);
+      expect(routineCalls).toEqual([
+        { threadId: assistantThreadId, startAt: "2031-04-06T13:30:00.000Z" },
+      ]);
+      yield* assistant.call(PAVRA_TASK_TOOL_NAME, {
+        action: "notify",
+        machineId: routine.machineId,
+        requestId: "req-file",
+        text: "test",
+        fileNames: ["test.log"],
+      });
+      yield* supervisor.call(PAVRA_TASK_TOOL_NAME, {
+        action: "report",
+        taskId: "task-42",
+        text: "verified",
+        fileNames: ["../test.log"],
+      });
+      expect(dispatchCalls).toHaveLength(beforeProposing);
+      yield* supervisor.call(PAVRA_TASK_TOOL_NAME, {
+        action: "report",
+        taskId: "task-42",
+        text: "verified",
+        fileNames: ["test.log"],
+      });
+      expect(dispatchCalls.at(-1)).toMatchObject({
+        callerThreadId: supervisorThreadId,
+        input: { action: "report", fileNames: ["test.log"] },
+      });
 
       const proxyBlocked = yield* supervisorProxy.call("tool_call", {
         name: "delegate_task",
@@ -978,6 +1056,9 @@ it.effect(
             },
           }),
         ),
+        Layer.succeed(PavraPlanning.PavraRoutineProposals, {
+          propose: () => Effect.die("Unexpected routine proposal"),
+        }),
         Layer.succeed(
           PavraPlanning.PavraPlanning,
           PavraPlanning.PavraPlanning.of({ run: () => Effect.die("unused") }),
@@ -1099,6 +1180,9 @@ it.effect("rejects invalid callers and ambiguous plans before invoking planning 
         PavraDispatch.PavraDispatch,
         PavraDispatch.PavraDispatch.of({ run: () => Effect.die("unused") }),
       ),
+      Layer.succeed(PavraPlanning.PavraRoutineProposals, {
+        propose: () => Effect.die("Unexpected routine proposal"),
+      }),
       Layer.succeed(
         PavraPlanning.PavraPlanning,
         PavraPlanning.PavraPlanning.of({
@@ -1463,22 +1547,25 @@ it.effect(
           }),
         ).toBe("");
 
-        // Coordinator mode adds pavra_task distinction to personal chats while leaving supervisor untouched.
+        // The host owns the personal role. A pre-existing supervisor may only run on a member.
         const secretsDir = path.join(stateDir, "secrets");
         yield* fs.makeDirectory(secretsDir, { recursive: true });
-        yield* fs.writeFileString(
-          path.join(secretsDir, "pavra-network.json"),
-          JSON.stringify({
-            version: 1,
-            name: "Spark",
-            role: "coordinator",
-            members: [],
-            projects: [],
-            secretKey: "11".repeat(32),
-            registrationKey: "22".repeat(32),
-            relayUrl: "ws://127.0.0.1:24931",
-          }),
-        );
+        const configure = (role: "coordinator" | "member") =>
+          fs.writeFileString(
+            path.join(secretsDir, "pavra-network.json"),
+            JSON.stringify({
+              version: 1,
+              name: "Test machine",
+              role,
+              members: [],
+              projects: [],
+              secretKey: "11".repeat(32),
+              registrationKey: "22".repeat(32),
+              relayUrl: "ws://127.0.0.1:24931",
+            }),
+            { mode: 0o600 },
+          );
+        yield* configure("coordinator");
         for (const boundPersonal of [
           yield* assistantTurnContext(mainTurn),
           yield* assistantTurnContext(activeSideTurn),
@@ -1494,7 +1581,7 @@ it.effect(
         );
         expect(archivedBound).not.toContain(PAVRA_GOAL_TOOL_NAME);
 
-        const supervisorContext = yield* assistantTurnContext({
+        const supervisorTurn = {
           stateDir,
           cwd: supervisorHome.directory(supervisorBinding),
           thread: {
@@ -1502,7 +1589,11 @@ it.effect(
             projectId: supervisorBinding.projectId,
             worktreePath: null,
           },
-        });
+        };
+        expect(yield* Effect.isFailure(assistantTurnContext(supervisorTurn))).toBe(true);
+        yield* configure("member");
+        expect(yield* Effect.isFailure(assistantTurnContext(mainTurn))).toBe(true);
+        const supervisorContext = yield* assistantTurnContext(supervisorTurn);
         expect(supervisorContext).toContain(PAVRA_TASK_TOOL_NAME);
         expect(supervisorContext).not.toContain(PAVRA_GOAL_TOOL_NAME);
         expect(supervisorContext).not.toContain(PAVRA_REMINDER_TOOL_NAME);

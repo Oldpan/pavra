@@ -8,13 +8,27 @@ import {
   type PavraWorkspace,
 } from "@t3tools/contracts";
 import { clipped, sourceKey, type AssistantActivity, type WorkspaceEditor } from "./workspace.ts";
+import * as DateTime from "effect/DateTime";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
-export {
-  searchLibrary,
-  openLibraryHit,
+import { briefingForChat } from "./briefing.ts";
+import {
+  searchLibrary as searchLibraryBase,
   type LibraryHit,
   type LibrarySearchInput,
 } from "./librarySearch.ts";
+export { briefingForChat, type BriefingView } from "./briefing.ts";
+export { openLibraryHit, type LibraryHit, type LibrarySearchInput } from "./librarySearch.ts";
+
+export function searchLibrary(
+  input: LibrarySearchInput,
+  journal: PavraJournal | null,
+  rawQuery: string,
+  nowMs: number = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+): LibraryHit[] {
+  if (!journal) return searchLibraryBase(input, null, rawQuery);
+  const view = briefingForChat(journal, nowMs, input.session.threadRef.threadId);
+  return searchLibraryBase(input, { ...journal, feed: view.feed, ideas: view.ideas }, rawQuery);
+}
 
 type JournalEntry =
   | { readonly kind: "journal"; readonly item: PavraJournalItem; readonly saved: boolean }
@@ -27,14 +41,18 @@ export function journalEntries(
   tab: "feed" | "ideas",
   savedOnly: boolean,
   saved: PavraWorkspace["saved"],
+  nowMs: number = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+  expectedThreadId?: ThreadId,
 ): readonly JournalEntry[] {
-  if (!journal) return [];
+  if (!journal || (expectedThreadId !== undefined && journal.threadId !== expectedThreadId))
+    return [];
   if (tab === "feed" && savedOnly)
     return [...saved]
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
       .map((entry) => ({ kind: "saved", item: { ...entry, saved: true } }));
   const keys = new Set(saved.map((entry) => sourceKey(entry.source)));
-  return journal[tab].map((item) => ({
+  const items = briefingForChat(journal, nowMs, expectedThreadId)[tab];
+  return items.map((item) => ({
     kind: "journal",
     item,
     saved: item.source.kind !== "news" && keys.has(sourceKey(item.source)),
@@ -68,14 +86,21 @@ export function isQuiet(journal: PavraJournal, localMinutes: number) {
     : quietFrom > quietUntil && (localMinutes >= quietFrom || localMinutes < quietUntil);
 }
 
-export function visibleReminder(journal: PavraJournal, localMinutes: number) {
+export function visibleReminder(
+  journal: PavraJournal,
+  localMinutes: number,
+  nowMs: number = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+  expectedThreadId?: ThreadId,
+) {
   if (
+    (expectedThreadId !== undefined && journal.threadId !== expectedThreadId) ||
     !journal.preferences.importantReminders ||
     !journal.reminders.length ||
     isQuiet(journal, localMinutes)
   )
     return null;
-  return journal.feed.find((item) => journal.reminders.includes(item.id)) ?? null;
+  const view = briefingForChat(journal, nowMs, expectedThreadId);
+  return view.feed.find((item) => journal.reminders.includes(item.id)) ?? null;
 }
 
 // Explicit follow-ups respect quiet hours independently of the optional machine alerts.

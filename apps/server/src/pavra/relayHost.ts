@@ -8,6 +8,7 @@ import { createPavraCodec, PAVRA_MAX_BODY, type PavraPacket } from "@t3tools/sha
 import type { PavraNetwork } from "./network.ts";
 import { registrationKey, signChallenge } from "./registration.ts";
 import { type Destination, httpBridge, socketBridge, validateRoute } from "./relayBridge.ts";
+import { PAVRA_PEER_DELIVERY_MAX_REPLY_BYTES, isPeerDeliveryRequest } from "./taskDelivery.ts";
 
 interface HostOptions {
   readonly network: PavraNetwork;
@@ -110,8 +111,17 @@ function openChannel({ network, destination, receivePeer }: HostOptions, write: 
       sameToken(packet.token, network.coordinatorDigest)
     ) {
       state = "busy";
+      const delivery = isPeerDeliveryRequest(packet.body);
       void receivePeer(packet.body).then((body) => {
-        send({ type: "peerResult", body });
+        if (delivery) {
+          if (Buffer.byteLength(body, "utf8") > PAVRA_PEER_DELIVERY_MAX_REPLY_BYTES) {
+            fail();
+            return;
+          }
+          send({ type: "text", data: body });
+        } else {
+          send({ type: "peerResult", body });
+        }
         finish();
       }, fail);
     } else finish();

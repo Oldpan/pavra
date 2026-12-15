@@ -41,15 +41,17 @@ Device proofs (DPoP) bind the session to the client. The app refuses unsigned pa
 
 ## Personal assistant and machine supervisors
 
-The reference setup uses Spark as coordinator and Mac as a member. Both machines run a supervisor. Only the coordinator owns the personal assistant. Changing projects or selecting a different machine leaves the personal conversation on Spark. When the coordinator is offline, reconnect it to continue. A standalone, unbound development profile can still use the local assistant.
+Configure one assistant host (`coordinator`) and any number of execution machines (`member`). In the reference setup Spark hosts the assistant and a Mac runs a supervisor. The machine name and operating system do not determine its role. Each runs a T3 daemon. The host keeps the personal identity, conversations, memory and schedules. Only members run supervisors and accept assignments. To work in a project on the host, open its ordinary T3 thread. A project link in a space never grants execution rights.
 
-- Ask the personal assistant in the main chat, a side chat or a space chat to contact a machine. Spark uses `pavra_task` to find an existing supervisor. The request carries a task ID and task text. Chat history, memory, workspace links and project permissions stay on Spark. Include only details the supervisor needs in the task text.
+When the host goes offline, reconnect it to continue. Another computer does not assume its identity, copy its data or inherit its schedules. A standalone, unbound development profile can still use the local assistant.
+
+- Ask the personal assistant in the main chat, a side chat or a space chat to contact a machine. The host uses `pavra_task` to find an existing supervisor. The request carries a task ID and task text. Chat history, memory, workspace links and project permissions stay on the host. Include only details the supervisor needs in the task text.
 - Open **Machine supervisors** to speak to a particular machine. Its supervisor can assign a received task to an authorized local project. Work starts in a native project thread with approval required. Model selection and approvals belong to the machine running that thread.
 - Ask about progress or request cancellation from the assistant or the responsible supervisor. Review pending approvals on the machine doing the work.
 
 ### Work with one assistant across conversations
 
-On Android (React Native), web and desktop, select the frog avatar to see **Activity** and **Upcoming** for the current chat. **Activity** brings together suggestions, work that needs attention, running tasks and recent changes. **Upcoming** shows due, scheduled and paused reminders. Switch chats to see the work that belongs to another conversation.
+On Android (React Native), web and desktop, select the frog avatar to see **Activity** and **Upcoming** for the current chat. **Activity** brings together suggestions, work that needs attention, running tasks and recent changes. **Upcoming** shows reminders, read-only progress checks and authorized recurring work. Switch chats to see the work that belongs to another conversation.
 
 In the main chat, select the avatar and choose **Name and preferences** to rename the assistant or edit **Shared preferences**. In a side chat, choose **Manage this chat**. On older hosts the avatar opens these settings directly. Save only what you want the assistant to use in every chat. Clear the field and save to stop including those preferences in future turns. The main chat's private memory stays in the main chat.
 
@@ -58,6 +60,8 @@ Open the assistant menu to create a space or a side chat. Each chat starts with 
 Open **Space page** to edit a private page or ask the dedicated **Space chat** to suggest changes. Only this editor chat receives the saved page automatically. Review its proposal and save a version to accept it. Headings, checklists and groups of single-choice options are native controls. HTML, scripts and URLs remain text. Preview controls edit the draft. Changes to a saved page and confirmed restores create new versions. The latest 12 versions are kept. Deleting a space removes its page and history, detaches the editor and keeps the chats, goals and project.
 
 **Activity feed** shows updates from this chat, saved excerpts, machine reports and any topics you enabled. **Ideas** offers separate follow-ups. Check the source before acting. Open **Activity preferences** in the feed to change background processing for this chat. The coordinator works without an open client. Updates are silent. If you turn on important reminders, waiting or failed tasks can appear in their originating chat outside your device's quiet hours. Acknowledgment syncs across devices. These reminders do not send push notifications.
+
+Expand **Since your last read** to review recent changes. Marking updates as read leaves important reminders pending. **Read later** brings an item back after 24 hours. Open **Hidden** to undo feedback. **Not interested** and **Too repetitive** also reduce similar updates. Local focus keywords change the ranking within that chat. They never start an internet search. Use the **…** menu on an idea to see why it appeared or to prepare a goal, space or machine task. You can edit the draft or leave without submitting it.
 
 New topics start offline. Enable each one separately to send its keywords to Google News about every six hours. Refresh requests have a 15-minute cooldown. A separate model request can summarize fresh public headlines using the publisher and date. Check the linked article for details. Turning off a topic removes its items and stops future searches. Pausing updates also pauses searches.
 
@@ -87,9 +91,25 @@ Enter a keyword in **Library** and filter the results by source. The client sear
 
 Under **Library** → **Results**, choose **Save result** beside an assistant reply, an attachment or a machine report. Use **Older reports** to look beyond the recent task list. Saving keeps a reference and a short preview in this chat. Linking it to a shared goal does not share the source. **Open source** takes you back to the original. **Discuss** prepares a draft for you to review. Removing the result leaves the original intact.
 
+### Authorize a recurring machine task
+
+In the chat where you want the reports, select the avatar, choose **Upcoming** and select **New machine task**. Choose a bound member, enter the exact instructions, then select **Daily** or **Weekly**. You can also ask the assistant to propose a schedule and select **Review schedule** above the composer. Check the machine, instructions, first run, time zone and frequency before selecting **Authorize recurring work**. Saving a changed schedule requires another confirmation. **Run once now** sends only the reviewed task.
+
+Each run can use the member's agent quota. Project approvals remain on that member. The scheduler keeps at most one run of a schedule in flight and coalesces missed slots after downtime. An offline member can leave work pending until it reconnects. Open **Run history** in the original chat for the most recent 12 attempts. **Sent to machine** means the host accepted the dispatch. Open the task for its execution status. Successful results stay in the task history and feed. Enable important reminders for issue notices outside quiet hours.
+
+Pause, resume or stop the schedule in **Upcoming**. Stopping future runs leaves dispatched work intact. Request cancellation on an individual task if necessary. An archived chat skips scheduled work. Losing a member binding pauses affected work at dispatch time. The host never substitutes a different machine.
+
+### Retrieve a delivered file
+
+Files stay on the execution machine. The member supervisor can attach up to six named outputs to a completed task. The worker can supply a file attachment from its own run or place the file in `.pavra-output/<taskId>/` at the authorized project root. Use the exact task ID. Only explicitly reported names enter the manifest. Empty files, unsupported formats and files larger than 256 MiB are rejected.
+
+Open the task from its original chat or **Library** → **Results**. Select an individual file. A paired and authorized client reads from the member's daemon using a short-lived authorization for that file. Denied access blocks retrieval. If this client is unpaired or disconnected from the member, choose **Retrieve via assistant** to transfer the selected file through the host without retaining a host copy. The member still needs to be reachable by the host. Each client verifies the file against the original SHA-256 digest before preview or save. Saving a result in the library retains a reference.
+
+Choose **Save a 24h host copy** only when you want the assistant host to keep the selected file. Copies are private to the original conversation and expire after at most 24 hours. They may be evicted earlier for space. A temporary copy does not attach the file to an agent turn or install a package.
+
 ### Follow a machine task
 
-Open the assistant avatar and choose **My machines** to see the coordinator, its members and the active tasks in this chat. **Contacted** records a successful exchange in this chat since the coordinator last started. It does not guarantee the machine is still online. Refreshing reads the coordinator's records without probing the machines. Approve work on the machine where it runs. Choose **Identity and preferences** to manage the chat, activity settings or assistant memory.
+Open the assistant avatar and choose **My machines** to see member supervisors and the active tasks in this chat. **Contacted** records a successful exchange in this chat since the coordinator last started. It does not guarantee the machine is still online. Refreshing reads the coordinator's records without probing the machines. Approve work on the machine where it runs. Choose **Identity and preferences** to manage the chat, activity settings or assistant memory.
 
 On a bound host, the originating conversation and the responsible supervisor each show the most recently updated active task above the composer. Other personal chats cannot query, cancel or receive it. Archiving a chat suspends new requests and defers delivery to that chat until it reopens. A deleted chat's result is never rerouted to the main chat. Expand the list for active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
 
@@ -140,7 +160,7 @@ node apps/server/dist/pavra-machine.mjs link --home "$PAVRA_HOME" --grant "$PRIV
 Create `PRIVATE_DIR` with mode 0700. The invitation authorizes delivery of tasks. Keep the file owner-only, remove both copies after linking, and never put it in the repository. Generating a new invitation replaces the previous member authorization.
 
 - Use `show --home "$PAVRA_HOME"` on each host to check its role, project grants and machine links. Put only each public `id` and `registrationPublicKey` in the [relay host table](../../infra/pavra-relay/README.md). Keep the private binding in `userdata/secrets/pavra-network.json` on its original machine. A copied identity cannot register twice.
-- Grant project access separately on each machine. Run `projects --home "$PAVRA_HOME" --project "$PROJECT_ID"` with the local project ID, repeating `--project` for every permitted project. Each call replaces the list. Omitting all projects clears it. The explicit wildcard `--project '*'` includes current and future active projects added to that server. Assistant homes, deleted projects and archived projects stay excluded.
+- Grant project access separately on each member. The coordinator ignores legacy local grants. Run `projects --home "$PAVRA_HOME" --project "$PROJECT_ID"` with the local project ID, repeating `--project` for every permitted project. Each call replaces the list. Omitting all projects clears it. The explicit wildcard `--project '*'` includes current and future active projects added to that server. Assistant homes, deleted projects and archived projects stay excluded.
 - To disconnect a member, run `revoke --home "$PAVRA_HOME"` on the member and `revoke --home "$PAVRA_HOME" --machine "$MEMBER_ID"` on the coordinator. Remove the public entry from the relay and reload it to block the host itself. Revoke individual device sessions separately.
 - Start a standalone host with `node apps/server/dist/bin.mjs serve --host 127.0.0.1 --no-browser --base-dir "$PAVRA_HOME"` in a dedicated working directory. The desktop launcher already runs its own backend. Supervisor provisioning happens at startup. Restart the affected Pavra host after changing its binding.
 
@@ -191,6 +211,7 @@ Test a fresh install and an update over the previous signed APK. Create a draft 
 
 ## Current limits
 
+- Upgrade the host, members and clients together to use direct delivery. Older clients can still decode the personal assistant on a new host but may lack machine progress or schedules. Updated clients recognize a legacy coordinator without exposing its former supervisor. On upgrade, the coordinator drops old self-targeted task and schedule records. Member tasks are preserved. No task is reassigned and no T3 project is deleted.
 - Older hosts keep the conversation-based feed and workspace. Clients request journal and space data only when advertised. Subgoals and reminders require a host with goal tracking. Older clients show a flat list of goals. Side-chat tasks need coordinator support. Verify both directions before upgrading a mixed fleet.
 
 - Progress checks and saved results need an updated host and client. Each chat can have 32 check schedules and keeps up to 96 recent checks and 100 saved results. The assistant can hold 512 saved results across chats. Machine reports load in pages of up to 24 on a coordinator that supports the overview.

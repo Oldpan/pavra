@@ -23,6 +23,11 @@ import { WS_METHODS } from "./rpc.ts";
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraAssistant]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraUpdateWorkspace]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraUpdateRoutine]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraDispatchTask]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraFetchDelivery]: AuthOrchestrationReadScope,
+  [WS_METHODS.pavraAuthorizeDelivery]: AuthOrchestrationReadScope,
+  [WS_METHODS.pavraReadMemberDelivery]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraUpdateJournal]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraUpdateSpacePage]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraTaskDetails]: AuthOrchestrationReadScope,
@@ -142,6 +147,12 @@ export function clientRpcRequiredScopes(
   if (
     method === WS_METHODS.pavraSubscribeWorkspace ||
     method === WS_METHODS.pavraUpdateWorkspace ||
+    method === WS_METHODS.pavraSubscribeRoutines ||
+    method === WS_METHODS.pavraUpdateRoutine ||
+    method === WS_METHODS.pavraDispatchTask ||
+    method === WS_METHODS.pavraFetchDelivery ||
+    method === WS_METHODS.pavraAuthorizeDelivery ||
+    method === WS_METHODS.pavraReadMemberDelivery ||
     method === WS_METHODS.pavraSubscribeJournal ||
     method === WS_METHODS.pavraUpdateJournal ||
     method === WS_METHODS.pavraSubscribeSpacePage ||

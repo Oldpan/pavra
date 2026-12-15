@@ -9,24 +9,28 @@ import { m, type MessageResolver } from "../i18n/messages";
 const PAVRA_RELAY_ENDPOINT_ID_PREFIX = "pavra-relay:";
 export const PAVRA_RELAY_DEFAULT_PREFERENCE_KEY = "pavra-relay:https";
 
-type PavraMachineServerConfig = Pick<ServerConfig, "pavraMachine"> | null | undefined;
+type PavraBoundServerConfig = Pick<ServerConfig, "pavraHost" | "pavraMachine"> | null | undefined;
 
 /**
- * Upstream T3 Connect and hosted app prompts do not apply to a bound Pavra machine.
+ * Upstream T3 Connect and hosted app prompts do not apply to a bound Pavra host or machine.
  * Unbound machines keep the original behavior unchanged.
  */
-export function shouldHideUpstreamHostedGuidance(serverConfig: PavraMachineServerConfig): boolean {
-  return serverConfig?.pavraMachine !== undefined;
+export function shouldHideUpstreamHostedGuidance(serverConfig: PavraBoundServerConfig): boolean {
+  return serverConfig?.pavraHost !== undefined || serverConfig?.pavraMachine !== undefined;
 }
 
 /**
- * Returns the machine's canonical synthetic `https://<encodedHost>.pavra.invalid` origin.
+ * Returns the bound host or machine's canonical synthetic `https://<encodedHost>.pavra.invalid` origin.
  * Rejects real relay/tunnel domains (such as cpolar), non-HTTPS URLs, and malformed origins.
  */
 export function resolvePavraMachineRelayOrigin(
-  serverConfig: PavraMachineServerConfig,
+  serverConfig: PavraBoundServerConfig,
 ): string | null {
-  const raw = serverConfig?.pavraMachine?.relayOrigin?.trim();
+  const raw = (
+    serverConfig?.pavraHost !== undefined
+      ? serverConfig.pavraHost.relayOrigin
+      : serverConfig?.pavraMachine?.relayOrigin
+  )?.trim();
   if (!raw) return null;
 
   let url: URL;
@@ -68,7 +72,7 @@ export function isPavraRelayEndpoint(
 }
 
 export function createPavraRelayAdvertisedEndpoint(
-  serverConfig: PavraMachineServerConfig,
+  serverConfig: PavraBoundServerConfig,
   resolve: MessageResolver = m,
 ): AdvertisedEndpoint | null {
   const relayOrigin = resolvePavraMachineRelayOrigin(serverConfig);

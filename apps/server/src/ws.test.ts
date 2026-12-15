@@ -202,6 +202,8 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
+import { PavraRoutines } from "./pavra/PavraRoutines.ts";
+import { PavraDeliveries } from "./pavra/PavraDeliveries.ts";
 import { parseNetwork } from "./pavra/network.ts";
 import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
@@ -1703,6 +1705,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(TerminalManager.TerminalManager)({}),
   Layer.mock(PavraTaskEngine.PavraTaskEngine)({}),
   Layer.mock(PavraJournalService)({}),
+  Layer.mock(PavraRoutines)({}),
+  Layer.mock(PavraDeliveries)({}),
   Layer.mock(PavraAssistant)({
     network: null,
     provision: Effect.void,
@@ -2301,13 +2305,13 @@ it.effect(
     ),
 );
 
-const checkLateBindings = (authorized: boolean) =>
+const checkLateBindings = (authorized: boolean, role: "legacy" | "host" | "member" = "legacy") =>
   Effect.gen(function* () {
     const gitAnswers = yield* Deferred.make<void>();
     const commandReady = yield* Deferred.make<void>();
     const machine = {
-      role: "coordinator",
-      name: "Spark",
+      role: role === "member" ? "member" : "coordinator",
+      name: "Test computer",
       supervisorThreadId: ThreadId.make("pavra-supervisor-test"),
       taskProgress: true,
     } as const;
@@ -2325,6 +2329,16 @@ const checkLateBindings = (authorized: boolean) =>
         projects: [],
       }),
     );
+    const host = {
+      role: "coordinator",
+      name: machine.name,
+      id: network.id,
+      taskProgress: true,
+      deliveries: true,
+      routines: true,
+    } as const;
+    const binding =
+      role === "member" ? { ...machine, id: network.id, directDeliveries: true as const } : machine;
     const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
     const configRpcServices = Layer.mergeAll(
       layerUnusedConfigRpcServices,
@@ -2334,9 +2348,11 @@ const checkLateBindings = (authorized: boolean) =>
       Layer.mock(PavraAssistant)({
         network,
         features: () => ({
-          pavraAssistant: true,
-          pavraAssistantModelSettings: { projectId: provisioned ? projectId : null },
-          ...(provisioned ? { pavraMachine: machine } : {}),
+          ...(role !== "member" && {
+            pavraAssistant: true as const,
+            pavraAssistantModelSettings: { projectId: provisioned ? projectId : null },
+          }),
+          ...(role === "host" ? { pavraHost: host } : provisioned ? { pavraMachine: binding } : {}),
         }),
       }),
       Layer.mock(ExternalLauncher.ExternalLauncher)({
@@ -2422,24 +2438,37 @@ const checkLateBindings = (authorized: boolean) =>
     if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial snapshot");
     assert.isUndefined(snapshot.config.scratchWorkspaceRoot);
     assert.isUndefined(snapshot.config.pavraMachine);
-    assert.equal(snapshot.config.pavraAssistant, authorized ? true : undefined);
+    const expectedAssistant = authorized && role !== "member" ? true : undefined;
+    const expectedHost = authorized && role === "host" ? host : undefined;
+    const expectedMemberId = role === "member" ? network.id : undefined;
+    const expectedMachine = authorized && role !== "host" ? binding : undefined;
+    assert.equal(snapshot.config.pavraAssistant, expectedAssistant);
+    assert.deepEqual(snapshot.config.pavraHost, expectedHost);
+    assert.equal(snapshot.config.pavraMemberId, expectedMemberId);
     yield* server.write(0, { _tag: "Ack", requestId });
 
     provisioned = true;
     yield* Deferred.succeed(commandReady, undefined);
     if (authorized) {
       const bound = yield* Queue.take(responses);
-      if (bound.type !== "snapshot") return yield* Effect.die("Expected the supervisor binding");
-      assert.deepEqual(bound.config.pavraMachine, machine);
-      assert.equal(bound.config.pavraAssistantModelSettings?.projectId, projectId);
+      if (bound.type !== "snapshot") return yield* Effect.die("Expected a role binding");
+      assert.deepEqual(bound.config.pavraHost, expectedHost);
+      assert.deepEqual(bound.config.pavraMachine, expectedMachine);
+      assert.equal(bound.config.pavraMemberId, expectedMemberId);
+      assert.equal(
+        bound.config.pavraAssistantModelSettings?.projectId,
+        role === "member" ? undefined : projectId,
+      );
       yield* server.write(0, { _tag: "Ack", requestId });
     }
     yield* Deferred.succeed(gitAnswers, undefined);
     const recovered = yield* Queue.take(responses);
     if (recovered.type !== "snapshot") return yield* Effect.die("Expected a config snapshot");
     assert.equal(recovered.config.scratchWorkspaceRoot, "/t3/scratch");
-    assert.deepEqual(recovered.config.pavraMachine, authorized ? machine : undefined);
-    assert.equal(recovered.config.pavraAssistant, authorized ? true : undefined);
+    assert.deepEqual(recovered.config.pavraMachine, expectedMachine);
+    assert.deepEqual(recovered.config.pavraHost, expectedHost);
+    assert.equal(recovered.config.pavraMemberId, expectedMemberId);
+    assert.equal(recovered.config.pavraAssistant, expectedAssistant);
 
     yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
   }).pipe(
@@ -2458,6 +2487,15 @@ it.effect("late Pavra and scratch bindings survive the initial config snapshot",
 
 it.effect("late discovery keeps the Pavra binding private without filesystem access", () =>
   checkLateBindings(false),
+);
+
+it.effect.each(["host", "member"] as const)(
+  "refreshes the Pavra %s role and preserves it through scratch discovery",
+  (role) => checkLateBindings(true, role),
+);
+it.effect.each(["host", "member"] as const)(
+  "withholds the Pavra %s capabilities without hiding a paired member's public ID",
+  (role) => checkLateBindings(false, role),
 );
 
 it.effect("access changes made while the snapshot loads reach the client after it", () =>

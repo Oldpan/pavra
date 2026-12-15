@@ -55,7 +55,10 @@ export function parseNetwork(contents: string) {
     names.add(label);
     return { ...member, id: machineId, endpoint };
   });
-  return { ...config, id, secretKey, members, origin, relayUrl: route.relayUrl };
+  // Older profiles could name local projects on a coordinator. Such entries
+  // confer no authority on the personal assistant, even after a host upgrade.
+  const projects = config.role === "member" ? config.projects : [];
+  return { ...config, projects, id, secretKey, members, origin, relayUrl: route.relayUrl };
 }
 export type PavraNetwork = ReturnType<typeof parseNetwork>;
 

@@ -59,6 +59,16 @@ import {
   PavraWorkOverview,
   PavraWorkQuery,
 } from "./pavraAssistant.ts";
+import { PavraRoutineUpdate, PavraRoutinesSnapshot } from "./pavraRoutines.ts";
+import {
+  PavraDispatchTask,
+  PavraFetchDelivery,
+  PavraDeliveryChunk,
+  PavraReadMemberDelivery,
+  PavraMemberDeliveryChunk,
+  PavraDeliveryTicket,
+  PavraAuthorizeDelivery,
+} from "./pavraWork.ts";
 import { PavraWorkspaceFrame, PavraWorkspaceUpdate } from "./pavraWorkspace.ts";
 import {
   PavraJournal,
@@ -546,6 +556,12 @@ export const WS_METHODS = {
   pavraAssistant: "pavra.assistant",
   pavraSubscribeWorkspace: "pavra.subscribeWorkspace",
   pavraUpdateWorkspace: "pavra.updateWorkspace",
+  pavraSubscribeRoutines: "pavra.subscribeRoutines",
+  pavraUpdateRoutine: "pavra.updateRoutine",
+  pavraDispatchTask: "pavra.dispatchTask",
+  pavraFetchDelivery: "pavra.fetchDelivery",
+  pavraAuthorizeDelivery: "pavra.authorizeDelivery",
+  pavraReadMemberDelivery: "pavra.readMemberDelivery",
   pavraSubscribeJournal: "pavra.subscribeJournal",
   pavraUpdateJournal: "pavra.updateJournal",
   pavraSubscribeSpacePage: "pavra.subscribeSpacePage",
@@ -1861,6 +1877,37 @@ const WsPavraUpdateWorkspaceRpc = Rpc.make(WS_METHODS.pavraUpdateWorkspace, {
   success: Schema.Void,
   error: PavraError,
 });
+const WsPavraSubscribeRoutinesRpc = Rpc.make(WS_METHODS.pavraSubscribeRoutines, {
+  payload: Schema.Struct({ threadId: ThreadId }),
+  success: PavraRoutinesSnapshot,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraUpdateRoutineRpc = Rpc.make(WS_METHODS.pavraUpdateRoutine, {
+  payload: PavraRoutineUpdate,
+  success: PavraRoutinesSnapshot,
+  error: PavraError,
+});
+const WsPavraDispatchTaskRpc = Rpc.make(WS_METHODS.pavraDispatchTask, {
+  payload: PavraDispatchTask,
+  success: Schema.Void,
+  error: PavraError,
+});
+const WsPavraAuthorizeDeliveryRpc = Rpc.make(WS_METHODS.pavraAuthorizeDelivery, {
+  payload: PavraAuthorizeDelivery,
+  success: PavraDeliveryTicket,
+  error: PavraError,
+});
+const WsPavraReadMemberDeliveryRpc = Rpc.make(WS_METHODS.pavraReadMemberDelivery, {
+  payload: PavraReadMemberDelivery,
+  success: PavraMemberDeliveryChunk,
+  error: PavraError,
+});
+const WsPavraFetchDeliveryRpc = Rpc.make(WS_METHODS.pavraFetchDelivery, {
+  payload: PavraFetchDelivery,
+  success: PavraDeliveryChunk,
+  error: PavraError,
+});
 const WsPavraSubscribeJournalRpc = Rpc.make(WS_METHODS.pavraSubscribeJournal, {
   payload: Schema.Struct({ threadId: ThreadId }),
   success: PavraJournal,
@@ -2964,6 +3011,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraAssistantRpc,
   WsPavraSubscribeWorkspaceRpc,
   WsPavraUpdateWorkspaceRpc,
+  WsPavraSubscribeRoutinesRpc,
+  WsPavraUpdateRoutineRpc,
+  WsPavraDispatchTaskRpc,
+  WsPavraFetchDeliveryRpc,
+  WsPavraAuthorizeDeliveryRpc,
+  WsPavraReadMemberDeliveryRpc,
   WsPavraSubscribeJournalRpc,
   WsPavraUpdateJournalRpc,
   WsPavraSubscribeSpacePageRpc,

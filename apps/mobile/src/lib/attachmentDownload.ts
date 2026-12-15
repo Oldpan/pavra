@@ -343,6 +343,50 @@ export async function writeGeneratedAttachmentFile(input: {
   }
 }
 
+export async function writeStreamedAttachmentFile(input: {
+  readonly attachment: AttachmentFileMetadata;
+  readonly signal: AbortSignal;
+  readonly writeTo: (write: (chunk: Uint8Array) => Promise<void>) => Promise<void>;
+}): Promise<AttachmentPreviewFile | null> {
+  if (input.signal.aborted) return null;
+  const { FileMode } = await import("expo-file-system");
+  if (input.signal.aborted) return null;
+  const cached = await createCachedAttachmentFile(input.attachment);
+  let handle: ReturnType<File["open"]> | null = null;
+  let completed = false;
+  try {
+    if (input.signal.aborted) return null;
+    cached.file.create({ overwrite: true });
+    handle = cached.file.open(FileMode.WriteOnly);
+    const activeHandle = handle;
+    await input.writeTo(async (chunk) => {
+      if (input.signal.aborted) {
+        throw new Error("The file transfer was cancelled.");
+      }
+      await activeHandle.writeBytes(chunk);
+    });
+    if (input.signal.aborted) return null;
+    activeHandle.close();
+    handle = null;
+    completed = true;
+    return cached.preview;
+  } catch (error) {
+    if (input.signal.aborted) return null;
+    throw error;
+  } finally {
+    if (handle !== null) {
+      try {
+        handle.close();
+      } catch {
+        // Close failures should not mask the original transfer error or prevent cleanup.
+      }
+    }
+    if (!completed) {
+      cached.preview.dispose();
+    }
+  }
+}
+
 export async function shareGeneratedAttachment(input: {
   readonly bytes: Uint8Array;
   readonly attachment: AttachmentFileMetadata;

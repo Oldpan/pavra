@@ -2,6 +2,7 @@ import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connect
 import { canCreateProjectInEnvironment } from "@t3tools/client-runtime/operations/projects";
 import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
+  isPavraPersonalThread,
   isPavraSideChat,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   type EnvironmentId,
@@ -14,11 +15,13 @@ import {
 
 export type PavraAgentRole = "personal" | "supervisor";
 
+type PavraTargetServerConfig = Pick<ServerConfig, "pavraAssistant" | "pavraHost" | "pavraMachine">;
+
 export interface PavraEnvironmentCandidate {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly connection: { readonly phase: EnvironmentConnectionPhase };
-  readonly serverConfig: Pick<ServerConfig, "pavraAssistant" | "pavraMachine"> | null;
+  readonly serverConfig: PavraTargetServerConfig | null;
 }
 
 export interface PavraPersonalTarget {
@@ -30,7 +33,7 @@ export interface PavraPersonalTarget {
 export interface PavraSupervisorTarget {
   readonly environmentId: EnvironmentId;
   readonly machineName: string;
-  readonly machineRole: "coordinator" | "member";
+  readonly machineRole: "member";
   readonly supervisorThreadId: ThreadId;
   readonly connected: boolean;
 }
@@ -55,51 +58,73 @@ export interface ResolvePavraTargetsInput {
   readonly selectedEnvironmentId: EnvironmentId | null;
 }
 
+function resolveCoordinatorHost(
+  config: PavraTargetServerConfig | null,
+): { readonly name: string } | null {
+  if (!config) return null;
+  if (config.pavraHost !== undefined) return config.pavraHost;
+  if (config.pavraMachine?.role === "coordinator") return config.pavraMachine;
+  return null;
+}
+
+function resolveMemberMachine(config: PavraTargetServerConfig | null) {
+  if (!config || config.pavraHost !== undefined) return null;
+  return config.pavraMachine?.role === "member" ? config.pavraMachine : null;
+}
+
 export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPavraTargets {
   const activePersonalRoute =
     input.route?.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
     !isPavraSideChat(input.route.threadId)
       ? input.route
       : null;
+  const activePersonalEnvironmentId =
+    input.route && isPavraPersonalThread(input.route.threadId) ? input.route.environmentId : null;
 
   const boundEntries = input.environments.filter(
-    (entry) => entry.serverConfig?.pavraMachine !== undefined,
+    (entry) =>
+      resolveCoordinatorHost(entry.serverConfig) !== null ||
+      resolveMemberMachine(entry.serverConfig) !== null,
   );
 
   if (boundEntries.length > 0) {
-    const coordinatorSupervisors: Array<PavraSupervisorTarget> = [];
-    const memberSupervisors: Array<PavraSupervisorTarget> = [];
-    const coordinators: Array<PavraPersonalTarget> = [];
-    let offlineCoordinatorName: string | null = null;
+    const supervisors: Array<PavraSupervisorTarget> = [];
+    const allCoordinators: Array<{
+      readonly environmentId: EnvironmentId;
+      readonly label: string;
+      readonly ready: boolean;
+    }> = [];
+    const connectedCoordinators: Array<PavraPersonalTarget> = [];
+    let firstOfflineCoordinatorName: string | null = null;
 
     for (const entry of boundEntries) {
-      const machine = entry.serverConfig?.pavraMachine;
-      if (!machine) continue;
       const connected = canCreateProjectInEnvironment(entry.connection.phase);
-      const supervisor: PavraSupervisorTarget = {
-        environmentId: entry.environmentId,
-        machineName: machine.name,
-        machineRole: machine.role,
-        supervisorThreadId: machine.supervisorThreadId,
-        connected,
-      };
-      if (machine.role === "coordinator") {
-        coordinatorSupervisors.push(supervisor);
-        if (connected && entry.serverConfig?.pavraAssistant === true) {
-          coordinators.push({
+      const host = resolveCoordinatorHost(entry.serverConfig);
+      if (host !== null) {
+        const ready = connected && entry.serverConfig?.pavraAssistant === true;
+        allCoordinators.push({ environmentId: entry.environmentId, label: host.name, ready });
+        if (ready) {
+          connectedCoordinators.push({
             environmentId: entry.environmentId,
-            label: machine.name,
+            label: host.name,
             role: "coordinator",
           });
-        } else if (offlineCoordinatorName === null) {
-          offlineCoordinatorName = machine.name;
+        } else if (firstOfflineCoordinatorName === null) {
+          firstOfflineCoordinatorName = host.name;
         }
-      } else {
-        memberSupervisors.push(supervisor);
+        continue;
       }
+      const member = resolveMemberMachine(entry.serverConfig);
+      if (member === null) continue;
+      supervisors.push({
+        environmentId: entry.environmentId,
+        machineName: member.name,
+        machineRole: "member",
+        supervisorThreadId: member.supervisorThreadId,
+        connected,
+      });
     }
 
-    const supervisors = [...coordinatorSupervisors, ...memberSupervisors];
     const connectedSupervisors = supervisors.filter((entry) => entry.connected);
     const activeSupervisor = input.route
       ? (supervisors.find(
@@ -111,23 +136,45 @@ export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPa
 
     // A bound topology always prefers its unique coordinator and never falls back to another host.
     let personalTarget: PavraPersonalTarget | null = null;
-    if (coordinators.length === 1) {
-      personalTarget = coordinators[0] ?? null;
-    } else if (coordinators.length > 1) {
+    let coordinatorOffline = connectedCoordinators.length === 0;
+    let offlineCoordinatorName: string | null = coordinatorOffline
+      ? firstOfflineCoordinatorName
+      : null;
+
+    if (allCoordinators.length === 1) {
+      personalTarget = connectedCoordinators[0] ?? null;
+    } else if (allCoordinators.length > 1) {
+      const coordinatorIds = new Set(allCoordinators.map((entry) => entry.environmentId));
+      const selectedCoordinatorId =
+        input.selectedEnvironmentId !== null && coordinatorIds.has(input.selectedEnvironmentId)
+          ? input.selectedEnvironmentId
+          : null;
+      const activeCoordinatorId =
+        activePersonalEnvironmentId !== null && coordinatorIds.has(activePersonalEnvironmentId)
+          ? activePersonalEnvironmentId
+          : null;
       const requested =
         input.requestedEnvironmentId ??
-        input.selectedEnvironmentId ??
-        activePersonalRoute?.environmentId ??
+        selectedCoordinatorId ??
+        activeCoordinatorId ??
         input.primaryEnvironmentId;
-      personalTarget = coordinators.find((entry) => entry.environmentId === requested) ?? null;
+      personalTarget =
+        connectedCoordinators.find((entry) => entry.environmentId === requested) ?? null;
+      const requestedOffline =
+        allCoordinators.find((entry) => !entry.ready && entry.environmentId === requested) ?? null;
+      coordinatorOffline = connectedCoordinators.length === 0 || requestedOffline !== null;
+      offlineCoordinatorName =
+        connectedCoordinators.length === 0
+          ? (requestedOffline?.label ?? firstOfflineCoordinatorName)
+          : (requestedOffline?.label ?? null);
     }
 
     return {
       mode: "bound",
       personalTarget,
-      personalTargets: coordinators,
-      coordinatorOffline: coordinators.length === 0,
-      offlineCoordinatorName: coordinators.length === 0 ? offlineCoordinatorName : null,
+      personalTargets: connectedCoordinators,
+      coordinatorOffline,
+      offlineCoordinatorName,
       supervisors,
       connectedSupervisors,
       activePersonalRoute,
@@ -151,7 +198,7 @@ export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPa
   const requested =
     input.requestedEnvironmentId ??
     input.selectedEnvironmentId ??
-    activePersonalRoute?.environmentId ??
+    activePersonalEnvironmentId ??
     input.primaryEnvironmentId;
   const personalTarget =
     requested == null && standaloneTargets.length === 1
@@ -229,7 +276,7 @@ export function buildMemorySaveRequest(input: {
 export function isExpectedRoleThread(role: PavraAgentRole, threadId: ThreadId): boolean {
   return role === "supervisor"
     ? threadId.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX)
-    : threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX);
+    : threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) && !isPavraSideChat(threadId);
 }
 
 export function doesMemorySnapshotMatchTarget(input: {

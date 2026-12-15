@@ -616,6 +616,27 @@ function createCompatResponse(options: {
     }
   }
 
+  async function readFormData() {
+    const bytes = consumeBytes();
+    if (typeof Response === "function") {
+      try {
+        const parsed = await new Response(bytes, { headers }).formData();
+        if (isFormDataLike(parsed)) return parsed;
+      } catch {
+        // Fall through to URL-encoded fallback when native Response cannot parse FormData.
+      }
+    }
+    if (typeof FormData !== "function") {
+      throw new TypeError("FormData is unavailable in this runtime.");
+    }
+    const form = new FormData();
+    const params = new URLSearchParams(decodeUtf8(bytes));
+    params.forEach((value, key) => {
+      form.append(key, value);
+    });
+    return form;
+  }
+
   const response: Response = {
     headers,
     ok: options.status >= 200 && options.status < 300,
@@ -641,25 +662,9 @@ function createCompatResponse(options: {
       }
       return new Blob([bytes.buffer], { type: headers.get("content-type") ?? "" });
     },
-    async formData() {
-      const bytes = consumeBytes();
-      if (typeof Response === "function") {
-        try {
-          return await new Response(bytes, { headers }).formData();
-        } catch {
-          // Fall through to URL-encoded fallback when native Response cannot parse FormData.
-        }
-      }
-      if (typeof FormData !== "function") {
-        throw new TypeError("FormData is unavailable in this runtime.");
-      }
-      const form = new FormData();
-      const params = new URLSearchParams(decodeUtf8(bytes));
-      params.forEach((value, key) => {
-        form.append(key, value);
-      });
-      return form;
-    },
+    // Expo and lib.dom declare different overloads. At runtime the response
+    // and fallback both return the current platform's FormData instance.
+    formData: readFormData as Response["formData"],
     async text() {
       return decodeUtf8(consumeBytes());
     },

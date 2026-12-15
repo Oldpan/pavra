@@ -1,5 +1,6 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
+  briefingForChat,
   journalDraft,
   journalEntries,
   journalGoal,
@@ -7,20 +8,24 @@ import {
 } from "@t3tools/client-runtime/pavra/journal";
 import {
   saveChange,
+  sourceKey,
   type AssistantActivity,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type {
-  PavraJournalChange,
-  PavraJournalItem,
-  PavraTaskSummary,
-  PavraWorkspace,
+import {
+  PAVRA_BRIEF_READ_BATCH_MAX,
+  isUrgentBriefItem,
+  type PavraBriefFeedbackActionKind,
+  type PavraJournalChange,
+  type PavraJournalItem,
+  type PavraTaskSummary,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import { useGT, useMessages } from "gt-react";
 import {
   ExternalLinkIcon,
@@ -34,39 +39,31 @@ import {
   SlidersHorizontalIcon,
   XIcon,
 } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useContext, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Button } from "~/components/ui/button";
+import { useNowMinute } from "~/hooks/useNowMinute";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { AssistantAvatar } from "./AssistantAvatar";
+import { AssistantBriefItem } from "./AssistantBriefItem";
+import {
+  AssistantBriefFilters,
+  AssistantBriefSummary,
+  activeFeedbackMap,
+  buildBriefChangeSummary,
+  canSubmitJournalUpdate,
+  journalSourceLabel,
+  selectBriefViewItems,
+  type BriefFilter,
+  type BriefHighlight,
+} from "./AssistantBriefSummary";
 import { AssistantJournalMemory } from "./AssistantJournalMemory";
 import { AssistantJournalPreferences } from "./AssistantJournalPreferences";
 
-export function journalSourceLabel(
-  item: PavraJournalItem,
-  workspace: PavraWorkspace,
-  tasks: readonly PavraTaskSummary[],
-  labels: {
-    readonly savedExcerpt: string;
-    readonly unknownMachine: string;
-    readonly tasks: string;
-    readonly taskStatus: (status: PavraTaskSummary["status"]) => string;
-  },
-): string {
-  const { source } = item;
-  if (source.kind === "news") return source.publisher;
-  if (source.kind === "task") {
-    const task = tasks.find((row) => row.id === source.taskId);
-    if (!task) return labels.tasks;
-    return `${task.machineName ?? labels.unknownMachine} · ${labels.taskStatus(task.status)}`;
-  }
-  if (source.threadId === workspace.mainThreadId) return workspace.displayName;
-  return (
-    workspace.chats.find((chat) => chat.threadId === source.threadId)?.title ?? labels.savedExcerpt
-  );
-}
+export { journalSourceLabel };
 
 interface FeedProps {
   readonly session: AssistantSession;
@@ -83,9 +80,13 @@ export function AssistantJournalFeedPage(props: FeedProps) {
     projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
   );
   return allowed ? (
-    <AuthorizedJournalFeedPage key={`${tab}:${focusToken ?? 0}`} {...props} />
+    <AuthorizedJournalFeedPage
+      key={`${session.threadRef.environmentId}:${session.threadRef.threadId}:${tab}:${focusToken ?? 0}`}
+      {...props}
+    />
   ) : null;
 }
+
 function AuthorizedJournalFeedPage({
   session,
   tab,
@@ -98,34 +99,63 @@ function AuthorizedJournalFeedPage({
   const gt = useGT();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const bcopy = pavraBriefingCopy(m);
 
+  const registry = useContext(RegistryContext);
+  const permissionAtom = projectEnvironment.pavraUpdateJournal.permissionAtom(
+    session.threadRef.environmentId,
+  );
+  const canUpdate = useAtomValue(permissionAtom);
   const journalAtom = projectEnvironment.pavraJournalAtom(session.threadRef);
   const progress = useAtomValue(journalAtom);
   const retry = useAtomRefresh(journalAtom);
   const updateJournal = useAtomCommand(projectEnvironment.pavraUpdateJournal, {
     reportFailure: false,
   });
+  const nowMs = Date.parse(useNowMinute() + ":00Z");
 
   const [savedOnly, setSavedOnly] = useState(false);
+  const [filter, setFilter] = useState<BriefFilter>("all");
   const [prefsOpen, setPrefsOpen] = useState(initialPrefsOpen);
   const [limit, setLimit] = useState(12);
   const [busy, setBusy] = useState(false);
   const inFlightRef = useRef(false);
-  const [dismissFailed, setDismissFailed] = useState(false);
+  const sectionRef = useRef<HTMLElement>(null);
+  const [actionFailed, setActionFailed] = useState(false);
 
   const journal =
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
 
+  const briefing = journal?.briefing;
+  const briefingEnabled = journal !== null && briefing !== undefined;
+
   const submitUpdate = async (revision: string, change: PavraJournalChange) => {
-    if (inFlightRef.current || busy) return false;
+    const latestProgress = registry.get(journalAtom);
+    const latestJournal =
+      latestProgress._tag === "Success" &&
+      latestProgress.value.threadId === session.threadRef.threadId
+        ? latestProgress.value
+        : null;
+    if (
+      !canSubmitJournalUpdate({
+        allowed: canUpdate && registry.get(permissionAtom),
+        journal: latestJournal,
+        expectedThreadId: session.threadRef.threadId,
+        expectedRevision: revision,
+        busy: inFlightRef.current || busy,
+      })
+    ) {
+      return false;
+    }
     inFlightRef.current = true;
     setBusy(true);
     const outcome = await updateJournal({
       environmentId: session.threadRef.environmentId,
       input: { threadId: session.threadRef.threadId, revision, change },
     });
+    if (!sectionRef.current?.isConnected || !registry.get(permissionAtom)) return false;
     inFlightRef.current = false;
     setBusy(false);
     return outcome._tag === "Success";
@@ -133,40 +163,194 @@ function AuthorizedJournalFeedPage({
 
   const dismissItem = async (itemId: string) => {
     if (!journal || busy) return;
-    setDismissFailed(false);
+    setActionFailed(false);
     const ok = await submitUpdate(journal.revision, { action: "dismiss", itemId });
-    if (!ok) setDismissFailed(true);
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
   };
 
-  const items = journalEntries(journal, tab, savedOnly, session.workspace.saved);
+  const markRead = async (itemId: string, read: boolean) => {
+    if (!journal || !briefingEnabled || busy) return;
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "briefRead",
+      itemIds: [itemId],
+      read,
+    });
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const markAllRead = async (itemIds: readonly string[]) => {
+    if (!journal || !briefingEnabled || busy) return;
+    const batch = Array.from(new Set(itemIds)).slice(0, PAVRA_BRIEF_READ_BATCH_MAX);
+    if (!batch.length) return;
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "briefRead",
+      itemIds: batch,
+      read: true,
+    });
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const sendFeedback = async (itemId: string, kind: PavraBriefFeedbackActionKind) => {
+    if (!journal || !briefingEnabled || busy) return;
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "briefFeedback",
+      itemId,
+      kind,
+    });
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const legacyItems = !briefingEnabled
+    ? journalEntries(
+        journal,
+        tab,
+        savedOnly,
+        session.workspace.saved,
+        nowMs,
+        session.threadRef.threadId,
+      )
+    : [];
+
+  const brief = briefingEnabled
+    ? briefingForChat(journal, nowMs, session.threadRef.threadId)
+    : null;
+  const activeFilter: BriefFilter = tab === "feed" ? filter : filter === "saved" ? "all" : filter;
+  const feedbackMap = briefingEnabled ? activeFeedbackMap(journal, nowMs) : null;
+  const summary =
+    briefingEnabled && brief ? buildBriefChangeSummary(journal, brief, tab, nowMs) : null;
+
+  const activeAllItems =
+    briefingEnabled && brief
+      ? selectBriefViewItems({ journal, brief, tab, filter: "all", nowMs })
+      : [];
+  const unreadItems =
+    briefingEnabled && brief
+      ? selectBriefViewItems({ journal, brief, tab, filter: "unread", nowMs })
+      : [];
+  const laterItems =
+    briefingEnabled && brief
+      ? selectBriefViewItems({ journal, brief, tab, filter: "later", nowMs })
+      : [];
+  const hiddenItems =
+    briefingEnabled && brief
+      ? selectBriefViewItems({ journal, brief, tab, filter: "hidden", nowMs })
+      : [];
+  const briefSavedEntries =
+    briefingEnabled && tab === "feed" && activeFilter === "saved"
+      ? journalEntries(
+          journal,
+          "feed",
+          true,
+          session.workspace.saved,
+          nowMs,
+          session.threadRef.threadId,
+        )
+      : [];
+
+  const briefItems =
+    activeFilter === "unread"
+      ? unreadItems
+      : activeFilter === "later"
+        ? laterItems
+        : activeFilter === "hidden"
+          ? hiddenItems
+          : activeAllItems;
+
+  const savedKeys = new Set(session.workspace.saved.map((entry) => sourceKey(entry.source)));
+  const reminderIds = new Set(journal?.reminders ?? []);
+  const readIds = new Set(briefing?.read ?? []);
+  const feedIds = new Set(journal?.feed.map((item) => item.id) ?? []);
+  const ideaIds = new Set(journal?.ideas.map((item) => item.id) ?? []);
+  const enabledTopics = new Map(
+    (journal?.topics ?? [])
+      .filter((topic) => topic.enabled)
+      .map((topic) => [topic.id, topic.query]),
+  );
+
+  const selectFilter = (next: BriefFilter) => {
+    setActionFailed(false);
+    setFilter(next);
+    setLimit(12);
+  };
+
+  const selectHighlight = (highlight: BriefHighlight) => {
+    if (highlight.originTab !== tab) {
+      if (highlight.item.source.kind !== "news") {
+        session.openSource(highlight.item.source, highlight.item.detail || highlight.item.title);
+      }
+      return;
+    }
+    const targetList = activeFilter === "unread" ? unreadItems : activeAllItems;
+    const index = targetList.findIndex((item) => item.id === highlight.item.id);
+    const needsSwitch = activeFilter !== "all" && activeFilter !== "unread";
+    const needsExpand = index >= limit;
+    if (needsSwitch || needsExpand) {
+      flushSync(() => {
+        if (needsSwitch) setFilter("all");
+        if (needsExpand) setLimit(index + 4);
+      });
+    }
+    const element = sectionRef.current?.ownerDocument.getElementById(
+      `brief-item-${highlight.item.id}`,
+    );
+    if (element) {
+      element.scrollIntoView({ block: "nearest" });
+      element.focus();
+    }
+  };
+
+  const briefEmptyCopy =
+    activeFilter === "unread"
+      ? bcopy.upToDate
+      : activeFilter === "later" || activeFilter === "hidden"
+        ? bcopy.empty
+        : tab === "ideas"
+          ? copy.emptyIdeas
+          : copy.emptyFeed;
+
   return (
     <section
+      ref={sectionRef}
       aria-label={copy[tab]}
       className="min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-gutter-both"
     >
-      <div className="mx-auto w-full max-w-2xl px-5 pt-6 pb-10 sm:px-8 sm:pt-10">
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+      <div className="mx-auto w-full max-w-2xl px-4 pt-5 pb-10 sm:px-8 sm:pt-10">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-2xl font-semibold tracking-tight">{copy[tab]}</h2>
           {tab === "feed" && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                size="sm"
-                variant={savedOnly ? "secondary" : "ghost-muted"}
-                aria-pressed={savedOnly}
-                onClick={() => setSavedOnly(!savedOnly)}
-              >
-                <HeartIcon fill={savedOnly ? "currentColor" : "none"} />
-                {copy.saved}
-              </Button>
-              {journal && (
+              {!briefingEnabled && (
                 <Button
                   size="sm"
+                  variant={savedOnly ? "secondary" : "ghost-muted"}
+                  aria-pressed={savedOnly}
+                  onClick={() => setSavedOnly(!savedOnly)}
+                >
+                  <HeartIcon fill={savedOnly ? "currentColor" : "none"} />
+                  {copy.saved}
+                </Button>
+              )}
+              {journal && (
+                <Button
+                  size="sm-multiline"
                   variant={prefsOpen ? "secondary" : "ghost-muted"}
+                  aria-label={jcopy.settings}
                   aria-expanded={prefsOpen}
                   onClick={() => setPrefsOpen(!prefsOpen)}
                 >
                   <SlidersHorizontalIcon aria-hidden />
-                  {jcopy.settings}
+                  <span className="hidden sm:inline">{jcopy.settings}</span>
                 </Button>
               )}
             </div>
@@ -191,6 +375,7 @@ function AuthorizedJournalFeedPage({
           <>
             {tab === "feed" && prefsOpen && (
               <AssistantJournalPreferences
+                key={journal.threadId}
                 journal={journal}
                 busy={busy}
                 timestampFormat={timestampFormat}
@@ -198,44 +383,154 @@ function AuthorizedJournalFeedPage({
               />
             )}
 
-            {dismissFailed && (
-              <p role="alert" className="mb-4 text-sm text-destructive-foreground">
-                {copy.saveError}
-              </p>
-            )}
-
-            {items.length === 0 ? (
-              <p className="my-8 text-muted-foreground">
-                {tab === "ideas" || savedOnly ? copy.emptyIdeas : copy.emptyFeed}
-              </p>
-            ) : (
-              <div className="divide-y divide-border">
-                {items
-                  .slice(0, limit)
-                  .map((entry) =>
-                    entry.kind === "saved" ? (
-                      renderSaved(entry.item)
-                    ) : (
-                      <JournalItemCard
-                        key={entry.item.id}
-                        item={entry.item}
-                        session={session}
-                        ideas={tab === "ideas"}
-                        saved={entry.saved}
-                        tasks={tasks}
-                        timestampFormat={timestampFormat}
-                        busy={busy}
-                        onDismiss={(itemId) => void dismissItem(itemId)}
-                      />
-                    ),
-                  )}
+            {actionFailed && (
+              <div
+                role="alert"
+                className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/8 px-3 py-2 text-xs text-destructive-foreground"
+              >
+                <span className="min-w-0 flex-1">{copy.saveError}</span>
+                <Button
+                  size="xs-multiline"
+                  variant="outline"
+                  onClick={() => {
+                    setActionFailed(false);
+                    retry();
+                  }}
+                >
+                  {copy.reload}
+                </Button>
               </div>
             )}
 
-            {items.length > limit && (
-              <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
-                {copy.more}
-              </Button>
+            {briefingEnabled && brief && summary && feedbackMap ? (
+              <>
+                {activeFilter !== "saved" && (
+                  <AssistantBriefSummary
+                    summary={summary}
+                    tab={tab}
+                    hasActiveItems={activeAllItems.length > 0}
+                    busy={busy}
+                    onMarkAllRead={(ids) => void markAllRead(ids)}
+                    onSelectHighlight={selectHighlight}
+                  />
+                )}
+
+                <AssistantBriefFilters
+                  tab={tab}
+                  filter={activeFilter}
+                  unreadCount={unreadItems.length}
+                  laterCount={laterItems.length}
+                  hiddenCount={hiddenItems.length}
+                  onSelect={selectFilter}
+                />
+
+                {activeFilter === "saved" ? (
+                  briefSavedEntries.length === 0 ? (
+                    <p className="my-8 text-muted-foreground">{copy.emptyIdeas}</p>
+                  ) : (
+                    <>
+                      <p className="mb-2 text-xs text-muted-foreground">{bcopy.allSaved}</p>
+                      <div className="divide-y divide-border">
+                        {briefSavedEntries
+                          .slice(0, limit)
+                          .map((entry) =>
+                            entry.kind === "saved" ? renderSaved(entry.item) : null,
+                          )}
+                      </div>
+                      {briefSavedEntries.length > limit && (
+                        <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
+                          {copy.more}
+                        </Button>
+                      )}
+                    </>
+                  )
+                ) : briefItems.length === 0 ? (
+                  <p className="my-8 text-muted-foreground">{briefEmptyCopy}</p>
+                ) : (
+                  <>
+                    <div className="divide-y divide-border">
+                      {briefItems.slice(0, limit).map((item) => {
+                        const activeFeedback = feedbackMap.get(item.id) ?? null;
+                        const itemIsIdea =
+                          tab === "ideas" || (!feedIds.has(item.id) && ideaIds.has(item.id));
+                        const itemUnread =
+                          activeFeedback === null
+                            ? brief.unread.has(item.id)
+                            : !readIds.has(item.id);
+                        const itemSaved =
+                          item.source.kind !== "news" && savedKeys.has(sourceKey(item.source));
+                        const topicQuery =
+                          item.source.kind === "news"
+                            ? enabledTopics.get(item.source.topicId)
+                            : undefined;
+                        return (
+                          <AssistantBriefItem
+                            key={item.id}
+                            item={item}
+                            session={session}
+                            ideas={itemIsIdea}
+                            saved={itemSaved}
+                            unread={itemUnread}
+                            important={reminderIds.has(item.id) || isUrgentBriefItem(item)}
+                            focused={brief.focused.has(item.id)}
+                            reduced={brief.reduced.has(item.id)}
+                            activeFeedback={activeFeedback}
+                            focusText={briefing.focus}
+                            {...(topicQuery !== undefined ? { topicQuery } : {})}
+                            tasks={tasks}
+                            timestampFormat={timestampFormat}
+                            busy={busy}
+                            onMarkRead={(id, read) => void markRead(id, read)}
+                            onFeedback={(id, kind) => void sendFeedback(id, kind)}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    {briefItems.length > limit && (
+                      <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
+                        {copy.more}
+                      </Button>
+                    )}
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                {legacyItems.length === 0 ? (
+                  <p className="my-8 text-muted-foreground">
+                    {tab === "ideas" || savedOnly ? copy.emptyIdeas : copy.emptyFeed}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-border">
+                    {legacyItems
+                      .slice(0, limit)
+                      .map((entry) =>
+                        entry.kind === "saved" ? (
+                          renderSaved(entry.item)
+                        ) : (
+                          <JournalItemCard
+                            key={entry.item.id}
+                            item={entry.item}
+                            session={session}
+                            ideas={tab === "ideas"}
+                            saved={entry.saved}
+                            tasks={tasks}
+                            timestampFormat={timestampFormat}
+                            busy={busy}
+                            onDismiss={(itemId) => void dismissItem(itemId)}
+                          />
+                        ),
+                      )}
+                  </div>
+                )}
+
+                {legacyItems.length > limit && (
+                  <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
+                    {copy.more}
+                  </Button>
+                )}
+              </>
             )}
           </>
         )}
@@ -471,6 +766,11 @@ function AuthorizedJournalLibrarySections({
 }) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
+  const registry = useContext(RegistryContext);
+  const permissionAtom = projectEnvironment.pavraUpdateJournal.permissionAtom(
+    session.threadRef.environmentId,
+  );
+  const canUpdate = useAtomValue(permissionAtom);
   const journalAtom = projectEnvironment.pavraJournalAtom(session.threadRef);
   const progress = useAtomValue(journalAtom);
   const retry = useAtomRefresh(journalAtom);
@@ -486,13 +786,30 @@ function AuthorizedJournalLibrarySections({
       : null;
 
   const submitUpdate = async (revision: string, change: PavraJournalChange) => {
-    if (inFlightRef.current || busy) return false;
+    const latestProgress = registry.get(journalAtom);
+    const latestJournal =
+      latestProgress._tag === "Success" &&
+      latestProgress.value.threadId === session.threadRef.threadId
+        ? latestProgress.value
+        : null;
+    if (
+      !canSubmitJournalUpdate({
+        allowed: canUpdate && registry.get(permissionAtom),
+        journal: latestJournal,
+        expectedThreadId: session.threadRef.threadId,
+        expectedRevision: revision,
+        busy: inFlightRef.current || busy,
+      })
+    ) {
+      return false;
+    }
     inFlightRef.current = true;
     setBusy(true);
     const outcome = await updateJournal({
       environmentId: session.threadRef.environmentId,
       input: { threadId: session.threadRef.threadId, revision, change },
     });
+    if (!registry.get(permissionAtom)) return false;
     inFlightRef.current = false;
     setBusy(false);
     return outcome._tag === "Success";

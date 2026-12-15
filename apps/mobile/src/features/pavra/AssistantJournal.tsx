@@ -1,9 +1,10 @@
 import { PAVRA_SUMMARY_CHARS, PAVRA_TOPIC_CHARS, PAVRA_TOPICS_MAX } from "@t3tools/contracts";
-import { pavraTopicQuery, pavraNewsUrl } from "@t3tools/shared/pavra/news";
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { pavraTopicQuery } from "@t3tools/shared/pavra/news";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
 import {
+  briefingForChat,
   clockTime,
   journalDraft,
   journalItemToActivity,
@@ -13,10 +14,12 @@ import {
 } from "@t3tools/client-runtime/pavra/journal";
 import {
   saveChange,
+  sourceKey,
   type AssistantActivity,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
 import type {
+  PavraBriefFeedbackActionKind,
   PavraJournal,
   PavraJournalChange,
   PavraJournalItem,
@@ -24,30 +27,50 @@ import type {
   PavraJournalPreferences,
   PavraSource,
   PavraTaskSummary,
+  ThreadId,
 } from "@t3tools/contracts";
+import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
-import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
+import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import * as Dialog from "../../components/ui/Dialog";
 import { Notice } from "../../components/ui/Notice";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import { useNowMinuteMs } from "../../lib/clock";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import { AssistantAvatar } from "./AssistantAvatar";
+import {
+  BriefChangesSummary,
+  BriefFilterStrip,
+  BriefFocusPreferencesSection,
+  BriefIdeasUnreadBar,
+  BriefItemRow,
+  briefSourceDisplayLabel,
+  openBriefItemSource,
+} from "./AssistantBrief";
+import {
+  briefTabBuckets,
+  buildBriefFeedbackChange,
+  buildBriefReadChange,
+  buildBriefSummary,
+  canRetryJournalAction,
+  hasActiveLaterFeedback,
+  isBriefingEnabled,
+  safeNewsExternalUrl,
+  type BriefFilter,
+} from "./AssistantBrief.logic";
 import {
   buildQuietHoursPreferences,
   createQuietHoursDraft,
@@ -63,6 +86,7 @@ import {
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 function useJournalMutation(session: AssistantSession) {
+  const registry = useContext(RegistryContext);
   const canUpdate = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(session.threadRef.environmentId),
   );
@@ -70,63 +94,74 @@ function useJournalMutation(session: AssistantSession) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const inFlight = useRef(false);
   const mounted = useRef(false);
+  const activeTarget = useRef({
+    environmentId: session.threadRef.environmentId,
+    threadId: session.threadRef.threadId,
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async RPC completions after switching chats or unmounting.
   useEffect(() => {
     mounted.current = true;
+    activeTarget.current = {
+      environmentId: session.threadRef.environmentId,
+      threadId: session.threadRef.threadId,
+    };
     return () => {
       mounted.current = false;
     };
-  }, []);
+  }, [session.threadRef.environmentId, session.threadRef.threadId]);
 
   const run = async (
     key: string,
     revision: string,
     change: PavraJournalChange,
   ): Promise<"ok" | "failed" | "aborted"> => {
-    if (!canUpdate || inFlight.current) return "aborted";
+    const { environmentId, threadId } = session.threadRef;
+    const permitted =
+      canUpdate &&
+      registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId));
+    if (
+      !permitted ||
+      !mounted.current ||
+      inFlight.current ||
+      activeTarget.current.environmentId !== environmentId ||
+      activeTarget.current.threadId !== threadId
+    ) {
+      return "aborted";
+    }
     inFlight.current = true;
     setBusyKey(key);
     let outcome: Awaited<ReturnType<typeof update>>;
     try {
       outcome = await update({
-        environmentId: session.threadRef.environmentId,
-        input: { threadId: session.threadRef.threadId, revision, change },
+        environmentId,
+        input: { threadId, revision, change },
       });
     } catch {
       inFlight.current = false;
-      if (!mounted.current) return "aborted";
+      if (
+        !mounted.current ||
+        activeTarget.current.environmentId !== environmentId ||
+        activeTarget.current.threadId !== threadId
+      ) {
+        return "aborted";
+      }
       setBusyKey(null);
       return "failed";
     }
     inFlight.current = false;
-    if (!mounted.current) return "aborted";
+    if (
+      !mounted.current ||
+      activeTarget.current.environmentId !== environmentId ||
+      activeTarget.current.threadId !== threadId
+    ) {
+      return "aborted";
+    }
     setBusyKey(null);
     return outcome._tag === "Success" ? "ok" : "failed";
   };
 
   return { canUpdate, busy: busyKey !== null, busyKey, run };
-}
-
-function sourceDisplayLabel(
-  source: PavraJournalItem["source"],
-  session: AssistantSession,
-  tasks: readonly PavraTaskSummary[],
-  messages: ReturnType<typeof useMessages>,
-) {
-  const copy = pavraWorkspaceCopy(messages);
-  const taskCopy = pavraTaskCopy(messages);
-  if (source.kind === "news") return source.publisher;
-  if (source.kind === "task") {
-    const task = tasks.find((item) => item.id === source.taskId);
-    return task
-      ? `${task.machineName ?? taskCopy.unknownMachine} · ${pavraTaskStatusLabel(task.status, messages)}`
-      : taskCopy.tasks;
-  }
-  return source.threadId === session.workspace.mainThreadId
-    ? session.workspace.displayName
-    : (session.workspace.chats.find((chat) => chat.threadId === source.threadId)?.title ??
-        copy.savedExcerpt);
 }
 
 function IconAction({
@@ -199,11 +234,23 @@ interface FeedProps {
   readonly showPreferences: boolean;
   readonly renderSaved: (entry: AssistantActivity) => ReactNode;
 }
+interface FailedStreamAction {
+  readonly key: string;
+  readonly revision: string;
+  readonly threadId: ThreadId;
+  readonly change: PavraJournalChange;
+}
+
 export function AssistantJournalStream(props: FeedProps) {
   const canUpdate = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(props.session.threadRef.environmentId),
   );
-  return canUpdate ? <JournalStreamInner key={props.tab} {...props} /> : null;
+  return canUpdate ? (
+    <JournalStreamInner
+      key={`${props.session.threadRef.environmentId}:${props.session.threadRef.threadId}:${props.tab}`}
+      {...props}
+    />
+  ) : null;
 }
 function JournalStreamInner({
   session,
@@ -216,34 +263,93 @@ function JournalStreamInner({
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
   const jCopy = pavraJournalCopy(messages);
+  const bCopy = pavraBriefingCopy(messages);
   const taskCopy = pavraTaskCopy(messages);
   const format = useMessageTimeFormatter();
   const journalAtom = projectEnvironment.pavraJournalAtom(session.threadRef);
   const state = useAtomValue(journalAtom);
   const retryLoad = useAtomRefresh(journalAtom);
   const mutation = useJournalMutation(session);
+  const [filter, setFilter] = useState<BriefFilter>("all");
   const [limit, setLimit] = useState(12);
-  const [failedDismiss, setFailedDismiss] = useState<{
-    readonly itemId: string;
-    readonly revision: string;
-  } | null>(null);
+  const [expandedWhyIds, setExpandedWhyIds] = useState<readonly string[]>([]);
+  const [failedAction, setFailedAction] = useState<FailedStreamAction | null>(null);
 
   const journal =
     state._tag === "Success"
       ? matchingJournalForThread(state.value, session.threadRef.threadId)
       : null;
-  const entries = journalEntries(journal, tab, saved, session.workspace.saved);
-  const dismissItem = async (itemId: string, revision: string) => {
-    setFailedDismiss(null);
-    const status = await mutation.run(`dismiss:${itemId}`, revision, {
-      action: "dismiss",
-      itemId,
-    });
-    if (status === "failed") setFailedDismiss({ itemId, revision });
+  const briefingEnabled = isBriefingEnabled(journal);
+  const nowMs = useNowMinuteMs(hasActiveLaterFeedback(journal));
+  const showSavedOnly = tab === "feed" && saved;
+
+  const submitStreamAction = async (key: string, revision: string, change: PavraJournalChange) => {
+    setFailedAction(null);
+    const status = await mutation.run(key, revision, change);
+    if (status === "failed") {
+      setFailedAction({
+        key,
+        revision,
+        threadId: session.threadRef.threadId,
+        change,
+      });
+    }
   };
 
-  const dismissConflict =
-    failedDismiss !== null && journal !== null && journal.revision !== failedDismiss.revision;
+  const dismissItem = (itemId: string, revision: string) =>
+    void submitStreamAction(`dismiss:${itemId}`, revision, { action: "dismiss", itemId });
+
+  const setItemRead = (itemId: string, read: boolean) => {
+    if (!journal) return;
+    const change = buildBriefReadChange([itemId], read);
+    if (change) void submitStreamAction(`briefRead:${itemId}`, journal.revision, change);
+  };
+
+  const markAllRead = (itemIds: readonly string[]) => {
+    if (!journal) return;
+    const change = buildBriefReadChange(itemIds, true);
+    if (change) void submitStreamAction("briefRead:all", journal.revision, change);
+  };
+
+  const sendFeedback = (itemId: string, kind: PavraBriefFeedbackActionKind) => {
+    if (!journal) return;
+    void submitStreamAction(
+      `briefFeedback:${itemId}:${kind}`,
+      journal.revision,
+      buildBriefFeedbackChange(itemId, kind),
+    );
+  };
+
+  const toggleWhy = (itemId: string) => {
+    setExpandedWhyIds((current) =>
+      current.includes(itemId) ? current.filter((id) => id !== itemId) : [...current, itemId],
+    );
+  };
+
+  const retryState = canRetryJournalAction(failedAction, journal, mutation.canUpdate);
+  const savedKeys = new Set(session.workspace.saved.map((entry) => sourceKey(entry.source)));
+  const briefingView =
+    briefingEnabled && !showSavedOnly
+      ? briefingForChat(journal, nowMs, session.threadRef.threadId)
+      : null;
+  const buckets =
+    briefingEnabled && briefingView ? briefTabBuckets(journal, briefingView, tab, nowMs) : null;
+  const summary =
+    briefingEnabled && briefingView && tab === "feed"
+      ? buildBriefSummary(journal, briefingView, nowMs)
+      : null;
+  const activeBriefItems = buckets ? buckets[filter] : null;
+  const entries =
+    !briefingEnabled || showSavedOnly
+      ? journalEntries(
+          journal,
+          tab,
+          saved,
+          session.workspace.saved,
+          nowMs,
+          session.threadRef.threadId,
+        )
+      : [];
 
   return (
     <>
@@ -263,21 +369,27 @@ function JournalStreamInner({
           format={format}
         />
       ) : null}
-      {failedDismiss ? (
+      {!showSavedOnly && failedAction && retryState !== "unavailable" ? (
         <View className="mb-3 gap-2">
           <Notice
             tone="danger"
             icon="exclamationmark.triangle"
-            message={dismissConflict ? jCopy.conflict : copy.saveError}
-            onDismiss={() => setFailedDismiss(null)}
+            message={retryState === "conflict" ? jCopy.conflict : copy.saveError}
+            onDismiss={() => setFailedAction(null)}
           />
-          {!dismissConflict && journal ? (
+          {retryState === "ready" ? (
             <Button
               size="compact"
               label={taskCopy.retry}
-              loading={mutation.busyKey === `dismiss:${failedDismiss.itemId}`}
+              loading={mutation.busyKey === failedAction.key}
               disabled={mutation.busy}
-              onPress={() => void dismissItem(failedDismiss.itemId, failedDismiss.revision)}
+              onPress={() =>
+                void submitStreamAction(
+                  failedAction.key,
+                  failedAction.revision,
+                  failedAction.change,
+                )
+              }
             />
           ) : null}
         </View>
@@ -286,8 +398,84 @@ function JournalStreamInner({
         <View className="items-center py-8">
           <AppActivityIndicator />
         </View>
+      ) : briefingEnabled && briefingView && buckets && activeBriefItems ? (
+        <>
+          {summary ? (
+            <BriefChangesSummary
+              summary={summary}
+              session={session}
+              tasks={tasks}
+              busy={mutation.busy}
+              busyKey={mutation.busyKey}
+              onOpenSource={(item) => openBriefItemSource(item, session, copy.unavailable)}
+              onMarkItemRead={(itemId) => setItemRead(itemId, true)}
+              onMarkAllRead={markAllRead}
+            />
+          ) : null}
+          {tab === "ideas" ? (
+            <BriefIdeasUnreadBar
+              unreadIds={buckets.unread.map((item) => item.id)}
+              busy={mutation.busy}
+              busyKey={mutation.busyKey}
+              onMarkAllRead={markAllRead}
+            />
+          ) : null}
+          <BriefFilterStrip
+            filter={filter}
+            buckets={buckets}
+            onChange={(next) => {
+              setFilter(next);
+              setLimit(12);
+            }}
+          />
+          {!activeBriefItems.length ? (
+            <View className="my-5 gap-2">
+              <Text className="text-base leading-relaxed text-foreground-muted">
+                {filter === "unread"
+                  ? bCopy.upToDate
+                  : filter === "later" || filter === "hidden"
+                    ? bCopy.empty
+                    : tab === "ideas"
+                      ? copy.emptyIdeas
+                      : copy.emptyFeed}
+              </Text>
+              {filter === "all" && tab === "feed" ? (
+                <Text className="text-sm leading-relaxed text-foreground-muted">
+                  {jCopy.quietHint}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+          {activeBriefItems.slice(0, limit).map((item) => (
+            <BriefItemRow
+              key={item.id}
+              item={item}
+              journal={journal}
+              view={briefingView}
+              filter={filter}
+              nowMs={nowMs}
+              saved={item.source.kind !== "news" && savedKeys.has(sourceKey(item.source))}
+              ideas={tab === "ideas"}
+              session={session}
+              tasks={tasks}
+              busy={mutation.busy}
+              whyExpanded={expandedWhyIds.includes(item.id)}
+              time={format(item.source.kind === "news" ? item.source.publishedAt : item.updatedAt)}
+              formatTime={format}
+              onToggleWhy={() => toggleWhy(item.id)}
+              onSetRead={(read) => setItemRead(item.id, read)}
+              onFeedback={(kind) => sendFeedback(item.id, kind)}
+            />
+          ))}
+          {activeBriefItems.length > limit ? (
+            <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 12)} />
+          ) : null}
+        </>
       ) : (
         <>
+          {briefingEnabled && showSavedOnly && entries.length > 0 ? (
+            <Text className="mb-1 text-xs text-foreground-muted">{bCopy.allSaved}</Text>
+          ) : null}
           {!entries.length ? (
             <View className="my-5 gap-2">
               <Text className="text-base leading-relaxed text-foreground-muted">
@@ -312,7 +500,7 @@ function JournalStreamInner({
                   session={session}
                   tasks={tasks}
                   busy={mutation.busy}
-                  onDismiss={() => void dismissItem(entry.item.id, journal.revision)}
+                  onDismiss={() => dismissItem(entry.item.id, journal.revision)}
                   time={format(
                     entry.item.source.kind === "news"
                       ? entry.item.source.publishedAt
@@ -357,8 +545,8 @@ function JournalItemCard({
   const theme = usePersonalChatTheme();
   const source = item.source;
   const isNews = source.kind === "news";
-  const trustedNews = isNews && pavraNewsUrl(source.url) !== null;
-  const label = sourceDisplayLabel(source, session, tasks, messages);
+  const trustedNews = !isNews || safeNewsExternalUrl(source) !== null;
+  const label = briefSourceDisplayLabel(source, session, tasks, messages);
   const reasonLabel = jCopy[item.reason];
   const reasonTone =
     item.reason === "failed"
@@ -367,19 +555,7 @@ function JournalItemCard({
         ? "text-warning-foreground"
         : "text-foreground-secondary";
 
-  const openSource = () => {
-    if (source.kind === "news") {
-      if (!trustedNews) {
-        Dialog.alert(copy.unavailable);
-        return;
-      }
-      void tryOpenExternalUrl(source.url, "external-link").then((opened) => {
-        if (!opened) Dialog.alert(copy.unavailable);
-      });
-      return;
-    }
-    session.openSource(source, item.detail || item.title);
-  };
+  const openSource = () => openBriefItemSource(item, session, copy.unavailable);
 
   const toggleSave = () => {
     if (source.kind === "news") return;
@@ -733,6 +909,15 @@ function JournalPreferencesPanel({
         ) : null}
       </View>
 
+      {journal.briefing !== undefined ? (
+        <BriefFocusPreferencesSection
+          journal={journal}
+          busy={mutation.busy}
+          busyKey={mutation.busyKey}
+          onRun={mutation.run}
+        />
+      ) : null}
+
       <View className="gap-2 border-t border-border-subtle pt-3">
         <Text accessibilityRole="header" className="font-t3-semibold text-sm">
           {jCopy.topics}
@@ -1051,7 +1236,7 @@ function JournalLibraryInner({
                   {note.summary}
                 </Text>
                 <Text className="text-xs text-foreground-muted tabular-nums">
-                  {sourceDisplayLabel(noteSource, session, tasks, messages)} ·{" "}
+                  {briefSourceDisplayLabel(noteSource, session, tasks, messages)} ·{" "}
                   {format(note.updatedAt)}
                 </Text>
                 {isConfirming ? (

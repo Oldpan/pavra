@@ -13,6 +13,7 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
   pavraTaskAccessDenied,
 } from "../../pavraPolicy.ts";
@@ -85,6 +86,15 @@ const handlers = {
         threadDeniedMessage:
           "pavra_task is only available to Pavra personal assistant and supervisor threads.",
       });
+      if (
+        input.fileNames !== undefined &&
+        (input.action !== "report" || isPavraPersonalThread(caller.id))
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Only supervisors can include files in a task report.",
+        });
+      }
       const dispatch = yield* PavraDispatch.PavraDispatch;
       return yield* dispatch.run(caller.id, {
         action: input.action,
@@ -93,7 +103,42 @@ const handlers = {
         ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
         ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
         ...(input.text === undefined ? {} : { text: input.text }),
+        ...(input.fileNames === undefined ? {} : { fileNames: input.fileNames }),
       });
+    }),
+  ),
+  pavra_routine: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const caller = yield* requirePavraCaller({
+        toolName: PAVRA_ROUTINE_TOOL_NAME,
+        allowed: isPavraPersonalThread,
+        roleLabel: "personal assistant",
+        threadDeniedMessage: "Only personal assistant chats can propose recurring work.",
+      });
+      const checked = PavraPlanning.checkSchedule(input.startAt, input.timeZone, input.repeat);
+      if (!checked.ok || !checked.schedule)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: checked.ok ? "Choose a valid schedule." : checked.message,
+        });
+      const service = yield* PavraPlanning.PavraRoutineProposals;
+      yield* service
+        .propose(caller.id, {
+          requestId: input.requestId,
+          machineId: input.machineId,
+          text: input.text,
+          schedule: { ...checked.schedule, repeat: input.repeat },
+        })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+          ),
+        );
+      return {
+        message:
+          "The schedule is awaiting user authorization in this chat. No work has been dispatched.",
+      };
     }),
   ),
   pavra_goal: McpToolAccess.actsAsCaller((input) =>

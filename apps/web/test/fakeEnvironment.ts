@@ -623,7 +623,10 @@ export function installFakeEnvironment(
     readonly providers?: ReadonlyArray<unknown>;
     readonly assistant?:
       | boolean
-      | Pick<ServerConfig, "pavraWorkspace" | "pavraJournal" | "pavraMachine">;
+      | Pick<
+          ServerConfig,
+          "pavraWorkspace" | "pavraJournal" | "pavraMachine" | "pavraHost" | "pavraMemberId"
+        >;
     readonly settings?: Record<string, unknown>;
     readonly scratchWorkspaceRoot?: string;
   },

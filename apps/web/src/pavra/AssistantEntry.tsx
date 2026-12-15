@@ -303,7 +303,10 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
       "supervisor",
     );
     if (!snapshot) return;
-    if (!isExpectedRoleThread("supervisor", snapshot.threadId)) {
+    if (
+      !isExpectedRoleThread("supervisor", snapshot.threadId) ||
+      snapshot.threadId !== supervisor.supervisorThreadId
+    ) {
       toastManager.add({ type: "error", title: gt`Could not open machine supervisor` });
       return;
     }
@@ -462,7 +465,8 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
       ? resolved.personalTargets.length > 1 ||
         (resolved.personalTargets.length > 0 &&
           (!resolved.personalTarget || environments.length > 1))
-      : resolved.personalTargets.length > 1;
+      : resolved.personalTargets.length > 1 ||
+        (resolved.personalTargets.length > 0 && resolved.personalTarget === null);
   const showPersonalRow =
     resolved.mode === "bound" || resolved.personalTarget !== null || pickPersonalMachine;
   const showSupervisorsRow = resolved.mode === "bound" && resolved.supervisors.length > 0;

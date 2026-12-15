@@ -64,6 +64,7 @@ function change() {
   checkPavraProfile(home, action === "init");
   checkPavraDirectory(dir);
   if (action === "init") {
+    if (options.role !== "member" && options.project?.length) throw new Error(usage);
     if (!options.name || !options.relay || !options.role) throw new Error(usage);
     const fresh = {
       version: 1,
@@ -83,7 +84,7 @@ function change() {
   const config = parseNetwork(original);
   if (action === "init" || action === "show") return config;
   const next = JSON.parse(original);
-  if (action === "projects") {
+  if (action === "projects" && config.role === "member") {
     next.projects = options.project ?? [];
   } else if (
     action === "invite" &&
@@ -151,7 +152,7 @@ try {
 } catch {
   // A schema failure may carry raw input, including private keys.
   process.stderr.write(
-    "Pavra could not apply that machine configuration. Verify the role, relay address, unique names, private grant and profile permissions. Existing identities cannot be overwritten.\n",
+    "Pavra could not apply that machine configuration. Only members accept project grants. Verify the role, relay address, unique names, private grant and profile permissions. Existing identities cannot be overwritten.\n",
   );
   process.exitCode = 1;
 }

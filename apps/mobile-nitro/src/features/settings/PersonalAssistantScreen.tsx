@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { isAtomCommandInterrupted, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type { ServerConfig } from "@t3tools/contracts";
 import { assistantModelDescription } from "@t3tools/shared/pavra/assistantModelCopy";
 import {
   assistantModelScopes,
@@ -20,14 +21,35 @@ import { openAssistantModelPicker } from "../modelPicker/ModelPicker.tsx";
 import { ActionRow, Note, SettingsPage } from "./controls.tsx";
 import { type SettingsTarget, settingsTargetsAtom } from "./EnvironmentPicker.tsx";
 
+type PavraSettingsServerConfig =
+  | Pick<ServerConfig, "pavraHost" | "pavraMachine">
+  | null
+  | undefined;
+
+function isBoundPavraServer(config: PavraSettingsServerConfig): boolean {
+  return config?.pavraHost !== undefined || config?.pavraMachine !== undefined;
+}
+
+function isPavraCoordinatorServer(config: PavraSettingsServerConfig): boolean {
+  return config?.pavraHost !== undefined || config?.pavraMachine?.role === "coordinator";
+}
+
+function pavraAssistantHostName(config: PavraSettingsServerConfig, fallback: string): string {
+  return (
+    config?.pavraHost?.name ??
+    (config?.pavraMachine?.role === "coordinator" ? config.pavraMachine.name : undefined) ??
+    fallback
+  );
+}
+
 export function PersonalAssistantScreen() {
   const m = useMessages();
   const bound = useAtomValue(environmentPresentations.presentationsAtom, (map) =>
-    Array.from(map.values()).some((entry) => entry.serverConfig?.pavraMachine !== undefined),
+    Array.from(map.values()).some((entry) => isBoundPavraServer(entry.serverConfig)),
   );
   const targets = useAtomValue(settingsTargetsAtom).filter(
     ({ serverConfig }) =>
-      serverConfig.pavraAssistant && (!bound || serverConfig.pavraMachine?.role === "coordinator"),
+      serverConfig.pavraAssistant === true && (!bound || isPavraCoordinatorServer(serverConfig)),
   );
   return (
     <SettingsPage>
@@ -62,7 +84,7 @@ function AssistantSection({ target }: { readonly target: SettingsTarget }) {
     m,
   );
   return (
-    <GroupedSection title={config?.pavraMachine?.name ?? target.label}>
+    <GroupedSection title={pavraAssistantHostName(config, target.label)}>
       <GroupedRow
         title={m(msg("Model"))}
         detail={current?.model.name ?? saved?.model ?? m(msg("Choose a model"))}

@@ -83,6 +83,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
   const active = new Map<ThreadId, Deferred.Deferred<void>>();
   const requests = yield* Queue.sliding<void>(1);
   const invalidate = Effect.fnUntraced(function* (id: ThreadId, change: PavraJournalChange) {
+    if (
+      change.action === "briefFocus" ||
+      change.action === "briefRead" ||
+      change.action === "briefFeedback"
+    )
+      return;
     dirty.add(id);
     if (
       change.action === "preferences" ||
@@ -230,7 +236,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           const digests = batch
             ? batch.match(yield* input.writer.write(binding.projectId, batch.prompt))
             : undefined;
-          if (!(yield* commit(true, (local) => appendDigests(local, fresh, digests, through))))
+          const finishedAt = DateTime.formatIso(yield* DateTime.now);
+          if (
+            !(yield* commit(true, (local) =>
+              appendDigests(local, fresh, digests, through, finishedAt),
+            ))
+          )
             return;
         }
         scheduled.set(id, { key, at: nextWake });

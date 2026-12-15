@@ -1,6 +1,9 @@
 import {
+  PAVRA_TASK_DELIVERIES_MAX,
+  PAVRA_ROUTINE_TEXT_MAX,
   PAVRA_TASK_HISTORY_MAX,
   type OrchestrationV2Run,
+  type PavraTaskDelivery,
   type PavraTaskDetails,
   type PavraTaskHistoryEntry,
   PavraTaskSummary,
@@ -84,12 +87,28 @@ function projectTaskHistory(
   return history.slice(-PAVRA_TASK_HISTORY_MAX).map(({ status, at }) => ({ status, at }));
 }
 
+function projectTaskDeliveries(
+  deliveries: readonly PavraTaskDelivery[] | undefined,
+): readonly PavraTaskDelivery[] | undefined {
+  if (!deliveries?.length) return undefined;
+  return deliveries
+    .slice(0, PAVRA_TASK_DELIVERIES_MAX)
+    .map(({ id, name, mimeType, sizeBytes, sha256 }) => ({
+      id,
+      name,
+      mimeType,
+      sizeBytes,
+      sha256,
+    }));
+}
+
 export function projectPersonalSummary(
   row: Outbox,
   machineNames: ReadonlyMap<string, string>,
   unreachable: ReadonlySet<string>,
 ): PavraTaskSummary {
   const history = projectTaskHistory(row.history);
+  const deliveryCount = row.deliveries?.length;
   return {
     id: row.id,
     machineId: row.machineId,
@@ -102,6 +121,7 @@ export function projectPersonalSummary(
     updatedAt: row.updatedAt ?? null,
     unreachable: !terminal(row.status) && unreachable.has(row.id),
     ...(history ? { history } : {}),
+    ...(deliveryCount ? { deliveryCount } : {}),
   };
 }
 
@@ -111,9 +131,33 @@ export function projectPersonalSummaries(
   machineNames: ReadonlyMap<string, string>,
   unreachable: ReadonlySet<string>,
 ): readonly PavraTaskSummary[] {
-  return selectOwnedTasks(rows, caller).map((row) =>
-    projectPersonalSummary(row, machineNames, unreachable),
-  );
+  const selected = selectOwnedTasks(rows, caller);
+  // Compare the original text within the recent window, never the truncated
+  // title. Scheduled runs must not generate recommendations about themselves.
+  const seen = new Set<string>();
+  const settled = selected.filter((row) => row.status === "completed" && !!row.updatedAt);
+  return selected.map((row) => {
+    const summary = projectPersonalSummary(row, machineNames, unreachable);
+    if (
+      !row.updatedAt ||
+      row.status !== "completed" ||
+      row.routine ||
+      !summary.machineName ||
+      row.text.length > PAVRA_ROUTINE_TEXT_MAX ||
+      !row.text.trim()
+    )
+      return summary;
+    const key = row.machineId + "\u0000" + row.text;
+    if (seen.has(key)) return summary;
+    seen.add(key);
+    const matches = (other: Outbox) => other.machineId === row.machineId && other.text === row.text;
+    if (
+      selected.some((other) => other.routine && matches(other)) ||
+      settled.filter(matches).length < 3
+    )
+      return summary;
+    return { ...summary, recurringCandidate: true as const };
+  });
 }
 
 export function projectSupervisorSummaries(
@@ -123,6 +167,7 @@ export function projectSupervisorSummaries(
 ): readonly PavraTaskSummary[] {
   return selectOwnedTasks(rows, caller).map((row) => {
     const history = projectTaskHistory(row.history);
+    const deliveryCount = row.deliveries?.length;
     return {
       id: row.id,
       machineId: localMachine.id,
@@ -132,6 +177,7 @@ export function projectSupervisorSummaries(
       updatedAt: row.updatedAt ?? null,
       unreachable: false,
       ...(history ? { history } : {}),
+      ...(deliveryCount ? { deliveryCount } : {}),
     };
   });
 }
@@ -141,8 +187,10 @@ export function projectPersonalDetails(
   machineNames: ReadonlyMap<string, string>,
 ): PavraTaskDetails {
   const history = projectTaskHistory(task.history);
+  const deliveries = projectTaskDeliveries(task.deliveries);
   return {
     id: task.id,
+    machineId: task.machineId,
     machineName: machineNames.get(task.machineId) ?? null,
     status: task.status,
     updatedAt: task.updatedAt ?? null,
@@ -150,6 +198,7 @@ export function projectPersonalDetails(
     text: task.text,
     result: task.result ?? null,
     workers: [],
+    ...(deliveries ? { deliveries } : {}),
   };
 }
 
@@ -159,6 +208,7 @@ export function projectSupervisorDetails(
   workers: PavraTaskDetails["workers"],
 ): PavraTaskDetails {
   const history = projectTaskHistory(task.history);
+  const deliveries = projectTaskDeliveries(task.deliveries);
   return {
     id: task.id,
     machineName: localMachine.name,
@@ -168,6 +218,7 @@ export function projectSupervisorDetails(
     text: task.text,
     result: task.result ?? null,
     workers,
+    ...(deliveries ? { deliveries } : {}),
   };
 }
 

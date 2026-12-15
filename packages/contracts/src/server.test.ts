@@ -15,6 +15,7 @@ import {
   expandCompactServerConfig,
   expandProviderModelCapabilities,
   resolveEnvironmentMachineKind,
+  ServerConfig,
   ServerConfigProviderStatusDeltasPayload,
   ServerConfigStreamEvent,
   ServerProvider,
@@ -39,7 +40,11 @@ import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 const decodeServerProviders = Schema.decodeUnknownSync(ServerProviders);
 const decodeUsageLimitSourceSnapshots = Schema.decodeSync(UsageLimitSourceSnapshots);
+const serverConfigJson = Schema.toCodecJson(ServerConfig);
+const encodeServerConfigJson = Schema.encodeSync(serverConfigJson);
+const decodeServerConfigJson = Schema.decodeUnknownSync(serverConfigJson);
 const serverConfigStreamEventJson = Schema.toCodecJson(ServerConfigStreamEvent);
+const encodeServerConfigStreamEvent = Schema.encodeSync(serverConfigStreamEventJson);
 const decodeServerConfigStreamEvent = Schema.decodeUnknownSync(serverConfigStreamEventJson);
 const serverSettingsJson = Schema.toCodecJson(ServerSettings);
 const encodeServerSettingsJson = Schema.encodeSync(serverSettingsJson);
@@ -991,5 +996,270 @@ describe("sparse ServerSettings wire encoding", () => {
         },
       }),
     ).toThrow();
+  });
+
+  it("round-trips pavraHost coordinators, pavraMachine members with id/directDeliveries, and legacy wire compatibility", () => {
+    const coordinatorId = "a".repeat(64);
+    const memberId = "b".repeat(64);
+    const baseConfig = {
+      environment: {
+        environmentId: "env-1",
+        label: "Env",
+        platform: { os: "linux" as const, arch: "x64" as const },
+        serverVersion: "1.0.0",
+        capabilities: { repositoryIdentity: true },
+      },
+      auth: {
+        policy: "loopback-browser" as const,
+        bootstrapMethods: [] as const,
+        sessionMethods: ["browser-session-cookie" as const],
+        sessionCookieName: "t3_session",
+      },
+      cwd: "/tmp",
+      keybindingsConfigPath: "/tmp/keybindings.json",
+      keybindings: [] as const,
+      issues: [] as const,
+      providers: [] as const,
+      availableEditors: [] as const,
+      observability: {
+        logsDirectoryPath: "/tmp/logs",
+        localTracingEnabled: false,
+        otlpTracesEnabled: false,
+        otlpMetricsEnabled: false,
+        otlpLogsEnabled: false,
+      },
+    };
+    const fullSettings = encodeServerSettingsJson(DEFAULT_SERVER_SETTINGS);
+
+    // Schema representing an older client before pavraHost, pavraMemberId, and member id/directDeliveries.
+    const LegacyClientServerConfig = Schema.Struct({
+      cwd: Schema.String,
+      pavraAssistant: Schema.optionalKey(Schema.Literal(true)),
+      pavraWorkspace: Schema.optionalKey(Schema.Literal(true)),
+      pavraJournal: Schema.optionalKey(Schema.Literal(true)),
+      pavraMachine: Schema.optionalKey(
+        Schema.Struct({
+          role: Schema.Literals(["coordinator", "member"]),
+          name: Schema.String,
+          supervisorThreadId: Schema.String,
+          relayOrigin: Schema.optionalKey(Schema.String),
+          taskProgress: Schema.optionalKey(Schema.Literal(true)),
+          sideChatTasks: Schema.optionalKey(Schema.Literal(true)),
+        }),
+      ),
+    });
+    const decodeLegacyClient = Schema.decodeUnknownSync(LegacyClientServerConfig);
+
+    // 1. New coordinator publishes pavraHost and never pavraMachine; both new and legacy clients decode it.
+    const coordinatorWire = {
+      ...baseConfig,
+      settings: fullSettings,
+      pavraAssistant: true as const,
+      pavraWorkspace: true as const,
+      pavraJournal: true as const,
+      pavraHost: {
+        role: "coordinator" as const,
+        id: coordinatorId,
+        name: "Spark",
+        relayOrigin: "https://spark.pavra.invalid",
+        taskProgress: true as const,
+        sideChatTasks: true as const,
+        routines: true as const,
+        deliveries: true as const,
+      },
+    };
+    const decodedCoordinator = decodeServerConfigJson(coordinatorWire);
+    expect(decodedCoordinator.pavraHost).toEqual(coordinatorWire.pavraHost);
+    expect(decodedCoordinator.pavraMachine).toBeUndefined();
+    expect(decodedCoordinator.pavraMemberId).toBeUndefined();
+    expect(decodeServerConfigJson(encodeServerConfigJson(decodedCoordinator))).toEqual(
+      decodedCoordinator,
+    );
+
+    const coordinatorCompactEvent = decodeServerConfigStreamEvent({
+      version: 1,
+      type: "compactSnapshot",
+      config: {
+        ...baseConfig,
+        sparseSettings: {},
+        pavraAssistant: true,
+        pavraWorkspace: true,
+        pavraJournal: true,
+        pavraHost: coordinatorWire.pavraHost,
+      },
+    });
+    expect(coordinatorCompactEvent.type).toBe("compactSnapshot");
+    if (coordinatorCompactEvent.type === "compactSnapshot") {
+      const expanded = expandCompactServerConfig(coordinatorCompactEvent.config);
+      expect(expanded.pavraHost).toEqual(coordinatorWire.pavraHost);
+      expect(expanded.pavraMachine).toBeUndefined();
+      const roundTripped = decodeServerConfigStreamEvent(
+        JSON.parse(JSON.stringify(encodeServerConfigStreamEvent(coordinatorCompactEvent))),
+      );
+      expect(roundTripped).toEqual(coordinatorCompactEvent);
+    }
+
+    // Minimal pavraHost (optional flags omitted) also decodes cleanly.
+    const minimalCoordinator = decodeServerConfigJson({
+      ...baseConfig,
+      settings: fullSettings,
+      pavraAssistant: true,
+      pavraHost: {
+        role: "coordinator",
+        id: coordinatorId,
+        name: "Spark",
+      },
+    });
+    expect(minimalCoordinator.pavraHost).toEqual({
+      role: "coordinator",
+      id: coordinatorId,
+      name: "Spark",
+    });
+
+    // Legacy client drops unknown pavraHost without failing and keeps assistant flags.
+    const legacyDecodedCoordinator = decodeLegacyClient(
+      JSON.parse(JSON.stringify(encodeServerConfigJson(decodedCoordinator))),
+    );
+    expect(legacyDecodedCoordinator).toEqual({
+      cwd: "/tmp",
+      pavraAssistant: true,
+      pavraWorkspace: true,
+      pavraJournal: true,
+    });
+    expect(legacyDecodedCoordinator.pavraMachine).toBeUndefined();
+
+    // 2. New member publishes pavraMachine with id + directDeliveries (and pavraMemberId) and no pavraHost.
+    const memberWire = {
+      ...baseConfig,
+      settings: fullSettings,
+      pavraMemberId: memberId,
+      pavraMachine: {
+        role: "member" as const,
+        id: memberId,
+        name: "Mac",
+        supervisorThreadId: "pavra-supervisor-mac",
+        relayOrigin: "https://mac.pavra.invalid",
+        taskProgress: true as const,
+        directDeliveries: true as const,
+      },
+    };
+    const decodedMember = decodeServerConfigJson(memberWire);
+    expect(decodedMember.pavraHost).toBeUndefined();
+    expect(decodedMember.pavraMemberId).toBe(memberId);
+    expect(decodedMember.pavraMachine).toEqual(memberWire.pavraMachine);
+    expect(decodeServerConfigJson(encodeServerConfigJson(decodedMember))).toEqual(decodedMember);
+
+    const memberCompactEvent = decodeServerConfigStreamEvent({
+      version: 1,
+      type: "compactSnapshot",
+      config: {
+        ...baseConfig,
+        sparseSettings: {},
+        pavraMemberId: memberId,
+        pavraMachine: memberWire.pavraMachine,
+      },
+    });
+    expect(memberCompactEvent.type).toBe("compactSnapshot");
+    if (memberCompactEvent.type === "compactSnapshot") {
+      const expanded = expandCompactServerConfig(memberCompactEvent.config);
+      expect(expanded.pavraHost).toBeUndefined();
+      expect(expanded.pavraMemberId).toBe(memberId);
+      expect(expanded.pavraMachine).toEqual(memberWire.pavraMachine);
+    }
+
+    // Member paired without Pavra capability can still advertise public pavraMemberId alone.
+    const restrictedMember = decodeServerConfigJson({
+      ...baseConfig,
+      settings: fullSettings,
+      pavraMemberId: memberId,
+    });
+    expect(restrictedMember.pavraMemberId).toBe(memberId);
+    expect(restrictedMember.pavraMachine).toBeUndefined();
+    expect(restrictedMember.pavraHost).toBeUndefined();
+
+    // Legacy client decodes new member config by ignoring unknown id/directDeliveries/pavraMemberId fields.
+    const legacyDecodedMember = decodeLegacyClient(
+      JSON.parse(JSON.stringify(encodeServerConfigJson(decodedMember))),
+    );
+    expect(legacyDecodedMember).toEqual({
+      cwd: "/tmp",
+      pavraMachine: {
+        role: "member",
+        name: "Mac",
+        supervisorThreadId: "pavra-supervisor-mac",
+        relayOrigin: "https://mac.pavra.invalid",
+        taskProgress: true,
+      },
+    });
+
+    // 3. New client still decodes legacy member and legacy coordinator pavraMachine configs.
+    const legacyMemberOnWire = decodeServerConfigJson({
+      ...baseConfig,
+      settings: fullSettings,
+      pavraMachine: {
+        role: "member",
+        name: "Old Mac",
+        supervisorThreadId: "pavra-supervisor-old-mac",
+        taskProgress: true,
+      },
+    });
+    expect(legacyMemberOnWire.pavraHost).toBeUndefined();
+    expect(legacyMemberOnWire.pavraMemberId).toBeUndefined();
+    expect(legacyMemberOnWire.pavraMachine).toEqual({
+      role: "member",
+      name: "Old Mac",
+      supervisorThreadId: "pavra-supervisor-old-mac",
+      taskProgress: true,
+    });
+
+    const legacyCoordinatorOnWire = decodeServerConfigJson({
+      ...baseConfig,
+      settings: fullSettings,
+      pavraAssistant: true,
+      pavraWorkspace: true,
+      pavraMachine: {
+        role: "coordinator",
+        name: "Old Spark",
+        supervisorThreadId: "pavra-supervisor-old-spark",
+        taskProgress: true,
+        sideChatTasks: true,
+      },
+    });
+    expect(legacyCoordinatorOnWire.pavraHost).toBeUndefined();
+    expect(legacyCoordinatorOnWire.pavraMachine?.role).toBe("coordinator");
+    expect(legacyCoordinatorOnWire.pavraMachine?.id).toBeUndefined();
+    expect(legacyCoordinatorOnWire.pavraMachine?.directDeliveries).toBeUndefined();
+
+    // 4. Standalone unbound host carries neither pavraHost nor pavraMachine nor pavraMemberId.
+    const standalone = decodeServerConfigJson({
+      ...baseConfig,
+      settings: fullSettings,
+      pavraAssistant: true,
+      pavraWorkspace: true,
+      pavraJournal: true,
+    });
+    expect(standalone.pavraAssistant).toBe(true);
+    expect(standalone.pavraHost).toBeUndefined();
+    expect(standalone.pavraMachine).toBeUndefined();
+    expect(standalone.pavraMemberId).toBeUndefined();
+
+    // 5. Invalid pavraHost / pavraMachine / pavraMemberId shapes are rejected.
+    const invalidConfigs: ReadonlyArray<Record<string, unknown>> = [
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, role: "member" } },
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, id: "not-hex-64" } },
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, id: "A".repeat(64) } },
+      { ...coordinatorWire, pavraHost: { role: "coordinator", name: "Spark" } },
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, name: "   " } },
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, taskProgress: false } },
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, sideChatTasks: false } },
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, routines: false } },
+      { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, deliveries: false } },
+      { ...memberWire, pavraMachine: { ...memberWire.pavraMachine, id: "bad-id" } },
+      { ...memberWire, pavraMachine: { ...memberWire.pavraMachine, directDeliveries: false } },
+      { ...memberWire, pavraMemberId: "bad-member-id" },
+    ];
+    for (const invalid of invalidConfigs) {
+      expect(() => decodeServerConfigJson(invalid)).toThrow();
+    }
   });
 });

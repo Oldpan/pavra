@@ -24,6 +24,7 @@ import { InspectorCloseContext } from "../layout/inspector-bar-store";
 import { useSidebarToggle } from "../layout/useSidebarToggle";
 
 import { useAssistantActions } from "./AssistantActions";
+import { useAssistantAttention } from "./useAssistantAttention";
 import { AssistantAvatar } from "./AssistantAvatar";
 import type { MobilePavraThreadMemoryTarget } from "./assistantTargets.logic";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
@@ -56,10 +57,11 @@ export function PersonalAssistantHeader(props: {
   const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
+  const attention = useAssistantAttention();
   const activityCopy = pavraActivityCopy(m);
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardState((state) => state.isVisible);
-  const { height } = useWindowDimensions();
+  const { height, width, fontScale } = useWindowDimensions();
   const toolbar = useToolbarLayout();
   const personalTheme = usePersonalChatTheme();
   const { layout } = useAdaptiveWorkspaceLayout();
@@ -71,11 +73,28 @@ export function PersonalAssistantHeader(props: {
   }
 
   const displayName = actions.displayName.trim() || props.fallbackTitle.trim() || PAVRA.name;
-  const circleSize = Math.round(40 * scale);
+  const circleSize = Math.round((keyboard || height < 640 ? 40 : 48) * scale);
   const slotSize = Math.max(44, circleSize + 4);
   const iconSize = Math.round(19 * scale);
-  const compact = keyboard || height < 560;
-  const brandSize = compact ? Math.round(32 * scale) : Math.round(52 * scale);
+  const compact = keyboard || height < 560 || actions.compactHeader === true;
+  const showChatTitle =
+    actions.chatTitle &&
+    (!compact || (actions.compactHeader === true && width >= 360 && fontScale <= 1.2));
+  const badge = attention > 0 && (
+    <View
+      className="absolute -right-2 -top-1.5 min-h-5 min-w-5 items-center justify-center rounded-full border-2 bg-foreground px-1"
+      style={{ borderColor: personalTheme.header }}
+    >
+      <Text
+        className="text-xs font-semibold"
+        style={{ color: personalTheme.header }}
+        maxFontSizeMultiplier={1.3}
+      >
+        {attention > 99 ? "99+" : attention}
+      </Text>
+    </View>
+  );
+  const brandSize = compact ? Math.round(32 * scale) : Math.round(60 * scale);
 
   const developerSubactions: MenuAction[] = [];
   if (props.gitMenu && props.gitMenu.items.length > 0) {
@@ -205,8 +224,8 @@ export function PersonalAssistantHeader(props: {
       <View
         style={{
           backgroundColor: personalTheme.header,
-          paddingTop: toolbar.paddingTop,
-          paddingBottom: toolbar.paddingBottom,
+          paddingTop: toolbar.paddingTop + (compact ? 0 : 6),
+          paddingBottom: toolbar.paddingBottom + (compact ? 0 : 8),
           paddingLeft: Math.max(14, insets.left),
           paddingRight: Math.max(14, insets.right),
         }}
@@ -217,7 +236,11 @@ export function PersonalAssistantHeader(props: {
         >
           <View
             className="items-start justify-center"
-            style={{ width: slotSize, height: slotSize }}
+            style={{
+              width: slotSize,
+              height: slotSize,
+              alignSelf: compact ? "center" : "flex-start",
+            }}
           >
             <Pressable
               accessibilityRole="button"
@@ -253,6 +276,9 @@ export function PersonalAssistantHeader(props: {
               accessibilityLabel={
                 actions.chatTitle ? displayName + " · " + actions.chatTitle : displayName
               }
+              accessibilityValue={
+                attention ? { text: gt`Needs review (${{ count: attention }})` } : undefined
+              }
               accessibilityHint={
                 actions.openActivity
                   ? activityCopy.status
@@ -269,12 +295,16 @@ export function PersonalAssistantHeader(props: {
                 gap: compact ? 6 : 0,
               }}
             >
-              <AssistantAvatar size={brandSize} />
+              <View>
+                <AssistantAvatar size={brandSize} />
+                {!compact && badge}
+              </View>
               <View
                 className="max-w-full shrink flex-row items-center justify-center rounded-full px-3"
                 style={{
                   backgroundColor: personalTheme.controlFill,
                   marginTop: compact ? 0 : -2,
+                  paddingEnd: compact && attention > 0 ? 16 : 12,
                   paddingTop: 4,
                   paddingBottom: 4,
                 }}
@@ -283,15 +313,11 @@ export function PersonalAssistantHeader(props: {
                   numberOfLines={1}
                   textRole="footnote"
                   className="font-t3-semibold text-foreground"
-                  style={
-                    actions.chatTitle && !compact
-                      ? { maxWidth: "55%", flexShrink: 0 }
-                      : { flexShrink: 1 }
-                  }
+                  style={showChatTitle ? { maxWidth: "55%", flexShrink: 0 } : { flexShrink: 1 }}
                 >
                   {displayName}
                 </Text>
-                {actions.chatTitle && !compact ? (
+                {showChatTitle ? (
                   <Text
                     numberOfLines={1}
                     textRole="footnote"
@@ -300,11 +326,19 @@ export function PersonalAssistantHeader(props: {
                     {" · " + actions.chatTitle}
                   </Text>
                 ) : null}
+                {compact && badge}
               </View>
             </Pressable>
           </View>
 
-          <View className="items-end justify-center" style={{ width: slotSize, height: slotSize }}>
+          <View
+            className="items-end justify-center"
+            style={{
+              width: slotSize,
+              height: slotSize,
+              alignSelf: compact ? "center" : "flex-start",
+            }}
+          >
             <Menu
               accessibilityLabel={gt`More actions`}
               actions={menuActions}

@@ -55,7 +55,6 @@ import {
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   isPavraPersonalThread,
-  PAVRA_SUPERVISOR_THREAD_PREFIX,
   clampManagedRuntimeMode,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -461,6 +460,7 @@ export interface ChatComposerHandle {
 }
 
 export interface ChatComposerProps {
+  isMachineSupervisor?: boolean;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -4412,7 +4412,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     routeKind === "server"
       ? personal
         ? pavraAssistantUiCopy(m, assistantActions?.displayName).placeholder
-        : routeThreadRef.threadId.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX)
+        : props.isMachineSupervisor
           ? pavraAssistantUiCopy(m).supervisorPlaceholder
           : null
       : null;

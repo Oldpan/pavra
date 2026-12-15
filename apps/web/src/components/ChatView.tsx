@@ -116,7 +116,10 @@ import {
   resolveIdleCompaction,
   RuntimeMode,
 } from "@t3tools/contracts";
-import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
+import {
+  isPavraMemberSupervisor,
+  isPavraTaskProgressSupported,
+} from "@t3tools/client-runtime/pavra/taskProgress";
 import { supportsAssistantWorkspace } from "@t3tools/client-runtime/pavra/workspace";
 import { needsAssistantSetup } from "@t3tools/shared/pavra/assistantModel";
 import { PavraTaskProgress } from "~/pavra/PavraTaskProgress";
@@ -4481,6 +4484,10 @@ export default function ChatView(props: ChatViewProps) {
                             ) : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
+                                isMachineSupervisor={isPavraMemberSupervisor(
+                                  routeThreadRef.threadId,
+                                  serverConfig,
+                                )}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
                                 supportsMultipleModels={
@@ -4964,6 +4971,8 @@ export default function ChatView(props: ChatViewProps) {
           threadRef={activeThreadRef}
           tasksSupported={pavraTaskProgressSupported}
           journalSupported={serverConfig?.pavraJournal === true}
+          routinesSupported={serverConfig?.pavraHost?.routines === true}
+          deliveriesSupported={serverConfig?.pavraHost?.deliveries === true}
           timestampFormat={timestampFormat}
           onOpenThread={onOpenRelatedThreadStable}
           onDraft={insertPersonalAssistantStarterStable}

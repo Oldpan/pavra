@@ -1,3 +1,8 @@
+import { routineFailures, pendingReviewsForChat } from "@t3tools/client-runtime/pavra/workspace";
+import { isQuiet } from "@t3tools/client-runtime/pavra/journal";
+import { useChatRoutines } from "./useAssistantAttention";
+import { AssistantWorkNotice } from "./AssistantWorkNotice";
+import { AssistantWorkDialog } from "./AssistantWork";
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
@@ -18,6 +23,7 @@ import {
   workspaceMatchesThread,
   type AssistantSession,
   type AssistantTab,
+  type WorkDraft,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraWorkspaceChange, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
@@ -56,6 +62,8 @@ interface Props {
   readonly threadRef: ScopedThreadRef;
   readonly tasksSupported: boolean;
   readonly journalSupported?: boolean;
+  readonly routinesSupported?: boolean;
+  readonly deliveriesSupported?: boolean;
   readonly timestampFormat: TimestampFormat;
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly onDraft: (prompt: string) => boolean;
@@ -93,6 +101,8 @@ function PersonalWorkspace({
   children,
   tasksSupported,
   journalSupported,
+  routinesSupported,
+  deliveriesSupported,
   timestampFormat,
   onDraft,
   onRevealMessage,
@@ -108,6 +118,19 @@ function PersonalWorkspace({
   const canReadTasks = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(threadRef.environmentId),
   );
+  const canSchedule = useAtomValue(
+    projectEnvironment.pavraUpdateRoutine.permissionAtom(threadRef.environmentId),
+  );
+  const canDispatch = useAtomValue(
+    projectEnvironment.pavraDispatchTask.permissionAtom(threadRef.environmentId),
+  );
+  const canSeeMachines = useAtomValue(
+    projectEnvironment.pavraWorkOverview.permissionAtom(threadRef.environmentId),
+  );
+  const canRetrieve = useAtomValue(
+    projectEnvironment.pavraFetchDelivery.permissionAtom(threadRef.environmentId),
+  );
+  const [work, setWork] = useState<{ readonly draft: WorkDraft | null } | null>(null);
   const canUseJournal = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId),
   );
@@ -137,6 +160,23 @@ function PersonalWorkspace({
   const hasActivity = workspace !== null && workspace.activity?.threadId === threadRef.threadId;
   const hasTracking = workspace !== null && workspace.tracking?.threadId === threadRef.threadId;
   const activityOpen = hasActivity && activityThread === threadKey;
+  const canWork =
+    routinesSupported === true &&
+    hasActivity &&
+    tasksSupported &&
+    canReadTasks &&
+    canSchedule &&
+    canDispatch &&
+    canSeeMachines;
+  if (work && !canWork) setWork(null);
+  const openWork = (draft?: WorkDraft) => {
+    setEditor(null);
+    select(null);
+    setActivityThread(null);
+    setGoalDetail(null);
+    setDrawer(null);
+    setWork({ draft: draft ?? null });
+  };
   const activeGoalId =
     hasTracking && goalDetail && goalDetail.threadKey === threadKey ? goalDetail.goalId : null;
   const activePageFocus = pageFocus && pageFocus.threadKey === threadKey ? pageFocus : null;
@@ -205,6 +245,7 @@ function PersonalWorkspace({
     return ok;
   };
   const openChat = (id: ThreadId) => {
+    setWork(null);
     setDrawer(null);
     setActivityThread(null);
     setGoalDetail(null);
@@ -216,6 +257,9 @@ function PersonalWorkspace({
     ? {
         threadRef,
         workspace,
+        deliveriesSupported:
+          deliveriesSupported === true && tasksSupported && canReadTasks && canRetrieve,
+        ...(canWork ? { routinesSupported: true, openWork } : {}),
         journalSupported: journalSupported === true && canUseJournal,
         tasksSupported: tasksSupported && canReadTasks,
         ...(hasTracking ? { openGoal } : {}),
@@ -233,6 +277,7 @@ function PersonalWorkspace({
         },
         openSource(source, text) {
           if (source.kind === "task") {
+            setWork(null);
             if (tasksSupported && canReadTasks) {
               setActivityThread(null);
               setGoalDetail(null);
@@ -283,7 +328,7 @@ function PersonalWorkspace({
     : null;
   const actions = baseActions
     ? hasActivity
-      ? { ...baseActions, openActivity }
+      ? { ...baseActions, openActivity, compactHeader: tab !== "chat" }
       : baseActions
     : null;
   return (
@@ -316,6 +361,9 @@ function PersonalWorkspace({
             </div>
           )}
         </WorkspaceContext>
+        {session && canWork && work && (
+          <AssistantWorkDialog session={session} draft={work.draft} onClose={() => setWork(null)} />
+        )}
         {session && drawer && (
           <AssistantDrawer
             initialSpaceId={drawer.spaceId}
@@ -475,6 +523,12 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
   const m = useMessages();
   const labels = pavraJournalCopy(m);
   const { threadRef, workspace } = session;
+  const routines = useChatRoutines(session);
+  const failed = routineFailures(routines, threadRef.threadId)[0];
+  const pendingSchedule = routines?.proposals[0];
+  const archived = workspace.chats.some(
+    (row) => row.threadId === threadRef.threadId && row.archived,
+  );
   const progress = useAtomValue(projectEnvironment.pavraJournalAtom(threadRef));
   const update = useAtomCommand(projectEnvironment.pavraUpdateJournal, { reportFailure: false });
   const now = new Date(useNowMinute() + ":00Z");
@@ -488,11 +542,17 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
       : null;
   const localMinutes = now.getHours() * 60 + now.getMinutes();
   const goal = journal && visibleGoalReminder(workspace, journal, localMinutes);
-  const item = !goal && journal && visibleReminder(journal, localMinutes);
+  const item =
+    !goal && journal && visibleReminder(journal, localMinutes, now.getTime(), threadRef.threadId);
   const watchGoal =
     !goal && !item && journal && workspace.tracking?.threadId === threadRef.threadId
       ? visibleWatchAlert(session, journal, localMinutes)
       : null;
+  const quiet = !journal || isQuiet(journal, localMinutes);
+  const available =
+    !archived && !goal && !item && !watchGoal && !pendingReviewsForChat(session).length;
+  const issue =
+    available && !pendingSchedule && !quiet && journal?.preferences.importantReminders && failed;
   const acknowledge = async () => {
     if (!journal || !item || pending) return;
     setPending(true);
@@ -508,7 +568,7 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
     if (result._tag !== "Success")
       toastManager.add({ type: "error", title: pavraWorkspaceCopy(m).saveError });
   };
-  if (!spaceId && !item && !goal && !watchGoal) return null;
+  if (!issue && !spaceId && !item && !goal && !watchGoal) return null;
   return (
     <div className="mx-auto flex w-full max-w-2xl shrink-0 items-center justify-center gap-2 px-3 pb-1">
       {spaceId && (
@@ -516,6 +576,14 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
           <PanelsTopLeftIcon />
           {labels.page}
         </Button>
+      )}
+      {routines && issue && (
+        <AssistantWorkNotice
+          session={session}
+          revision={routines.revision}
+          issue={issue}
+          key={issue.routine.id + issue.at}
+        />
       )}
       {goal && <GoalNotice key={goal.id} session={session} goal={goal} />}
       {item && (
@@ -589,17 +657,26 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
                   aria-label={copy[tab]}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "flex min-h-11 min-w-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:bg-accent",
-                    active ? "font-medium text-foreground" : "text-muted-foreground",
+                    "flex min-h-11 min-w-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
+                    active
+                      ? "font-medium text-foreground sm:bg-foreground/8"
+                      : "text-muted-foreground",
                   )}
                   onClick={() => model.show(tab)}
                 >
-                  <Icon
-                    aria-hidden
-                    className="size-5.5 sm:size-4.5"
-                    strokeWidth={active ? 2.6 : 1.8}
-                    fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
-                  />
+                  <span
+                    className={cn(
+                      "inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full sm:size-auto",
+                      active && "max-sm:bg-foreground/10",
+                    )}
+                  >
+                    <Icon
+                      aria-hidden
+                      className="size-5.5 sm:size-4.5"
+                      strokeWidth={active ? 2.6 : 1.8}
+                      fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
+                    />
+                  </span>
                   <span className="hidden sm:inline">{copy[tab]}</span>
                 </button>
               );

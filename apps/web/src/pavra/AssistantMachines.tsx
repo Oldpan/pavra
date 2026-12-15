@@ -55,6 +55,7 @@ export function AssistantMachinesView({
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
+  const members = overview?.machines.filter((machine) => machine.state !== "local") ?? [];
   const threadMismatch =
     progress._tag === "Success" && progress.value.threadId !== session.threadRef.threadId;
   const loading = progress._tag === "Initial" || progress.waiting;
@@ -107,13 +108,13 @@ export function AssistantMachinesView({
         <p role="status" className="py-6 text-center text-sm text-muted-foreground">
           {gt`Loading…`}
         </p>
-      ) : !overview || overview.machines.length === 0 ? (
+      ) : members.length === 0 ? (
         <p className="py-6 text-center text-sm text-muted-foreground">
           {gt`No machines are available for this chat.`}
         </p>
       ) : (
         <ul className="m-0 flex list-none flex-col divide-y divide-border p-0">
-          {overview.machines.map((machine) => {
+          {members.map((machine) => {
             const activeTasks = tasks.filter(
               (task) => task.machineId === machine.id && !isPavraTaskSettled(task.status),
             );

@@ -65,7 +65,7 @@ import {
   type StoredWorkspace,
 } from "./assistantWorkspace.ts";
 
-import { type Outbox, taskLedger } from "./taskLedger.ts";
+import { type Outbox, pruneCoordinatorLocalTasks, taskLedger } from "./taskLedger.ts";
 import { changeResults, projectResults } from "./goalResults.ts";
 import { summarizeTaskTitle } from "./taskProgress.ts";
 import { changeTaskLink, projectActivity, recordDueGoals, retainActivity } from "./goalActivity.ts";
@@ -92,6 +92,7 @@ export class PavraAssistant extends Context.Service<
     readonly provision: Effect.Effect<void, OrchestrationDispatchCommandError>;
     readonly features: () => Pick<
       ClientServerConfig,
+      | "pavraHost"
       | "pavraMachine"
       | "pavraAssistant"
       | "pavraWorkspace"
@@ -412,6 +413,9 @@ export const make = Effect.gen(function* () {
     if (role === "personal" && network?.role === "member") {
       return yield* failed("Open the personal assistant on the coordinator.");
     }
+    if (role === "supervisor" && network?.role !== "member") {
+      return yield* failed("Only a member machine can run a supervisor.");
+    }
     const home = assistantHome(config.stateDir, role);
     const binding = yield* files(home.readBinding);
     if (
@@ -479,7 +483,7 @@ export const make = Effect.gen(function* () {
   const readLedgerOutbox = Effect.fnUntraced(function* () {
     if (network?.role !== "coordinator") return [] as readonly Outbox[];
     const ledger = yield* files(() => taskLedger(config.secretsDir, network.id).read());
-    return ledger.outbox;
+    return pruneCoordinatorLocalTasks(ledger).outbox;
   });
 
   // No provider turn, push notification, or machine dispatch. Due reminders and
@@ -666,11 +670,10 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     taskId: string,
   ) {
-    if (network?.role === "coordinator") {
-      const ledger = yield* files(() => taskLedger(config.secretsDir, network.id).read());
-      const row = ledger.outbox.find((task) => task.id === taskId && task.assistant === threadId);
-      if (row) return row;
-    }
+    const row = (yield* readLedgerOutbox()).find(
+      (task) => task.id === taskId && task.assistant === threadId,
+    );
+    if (row) return row;
     return yield* failed("That task does not belong to this conversation.");
   });
 
@@ -1224,8 +1227,10 @@ export const make = Effect.gen(function* () {
 
   // Startup precedes client writes. A legacy thread's creation model alone is only a placeholder.
   const provision = Effect.gen(function* () {
-    if (network) supervisor = yield* open("supervisor", network.name + " · Supervisor");
-    if (network?.role === "member") return;
+    if (network?.role === "member") {
+      supervisor = yield* open("supervisor", network.name + " · Supervisor");
+      return;
+    }
     const binding = yield* resolve("personal").pipe(Effect.option);
     if (Option.isNone(binding)) return;
     personalProjectId = binding.value.projectId;
@@ -1302,18 +1307,32 @@ export const make = Effect.gen(function* () {
             pavraJournal: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
           }),
-      ...(network && supervisor
+      ...(network?.role === "coordinator"
         ? {
-            pavraMachine: {
-              role: network.role,
+            pavraHost: {
+              role: "coordinator" as const,
+              id: network.id,
               name: network.name,
-              supervisorThreadId: supervisor.threadId,
               relayOrigin: network.origin,
               taskProgress: true as const,
-              ...(network.role === "coordinator" ? { sideChatTasks: true as const } : {}),
+              sideChatTasks: true as const,
+              routines: true as const,
+              deliveries: true as const,
             },
           }
-        : {}),
+        : network?.role === "member" && supervisor
+          ? {
+              pavraMachine: {
+                role: "member" as const,
+                id: network.id,
+                name: network.name,
+                supervisorThreadId: supervisor.threadId,
+                relayOrigin: network.origin,
+                taskProgress: true as const,
+                directDeliveries: true as const,
+              },
+            }
+          : {}),
     }),
   });
 });

@@ -5,10 +5,12 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
   MessageId,
   OrchestrationDispatchCommandError,
   OrchestratorMcpFailure,
+  PAVRA_TASK_DELIVERIES_MAX,
   PAVRA_TASK_HISTORY_MAX,
   PAVRA_WORK_REPORTS_PAGE_SIZE,
   PavraTaskDetails,
@@ -19,9 +21,11 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  type ChatAttachment,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
+  type PavraTaskDelivery,
   type PavraTaskStatus,
   type Project,
 } from "@t3tools/contracts";
@@ -39,17 +43,23 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { layerEmpty as layerEmptyProviders } from "../provider/ProviderRegistry.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
+import * as PavraRoutines from "./PavraRoutines.ts";
 import * as PavraTaskEngine from "./PavraTaskEngine.ts";
 import type { AgentRole, Binding } from "./assistantHome.ts";
+import { directDelivery } from "./directDelivery.ts";
+import { makeNativeTasks } from "./nativeTasks.ts";
 import { parseNetwork, type PavraNetwork } from "./network.ts";
-import { type Inbox, type Outbox, taskKey } from "./taskLedger.ts";
+import { PAVRA_OUTPUT_DIR_NAME, encodeBase64, sha256Hex } from "./taskDelivery.ts";
+import { PAVRA_TASK_DELIVERY_CHUNK_BYTES, type Inbox, type Outbox, taskKey } from "./taskLedger.ts";
 
 const decodeSummary = Schema.decodeUnknownSync(PavraTaskSummary);
 const decodeDetails = Schema.decodeUnknownSync(PavraTaskDetails);
@@ -96,6 +106,7 @@ function buildNetwork(options: {
 interface FakeProject {
   readonly id: ProjectId;
   readonly title: string;
+  readonly workspaceRoot?: string;
   deletedAt: string | null;
   archivedAt: string | null;
 }
@@ -115,7 +126,7 @@ function makeFakeProject(project: FakeProject): Project {
   return {
     id: project.id,
     title: project.title,
-    workspaceRoot: `/tmp/${project.id}`,
+    workspaceRoot: project.workspaceRoot ?? `/tmp/${project.id}`,
     defaultModelSelection: null,
     scripts: [],
     createdAt: now,
@@ -196,6 +207,7 @@ interface HarnessOptions {
   readonly network: PavraNetwork | null;
   readonly personalBinding?: Binding | null;
   readonly supervisorBinding?: Binding | null;
+  readonly legacyCoordinatorSupervisorFeature?: boolean;
   readonly projects?: readonly FakeProject[];
   readonly peerSender?: PavraTaskEngine.PavraPeerSender;
   readonly onSendToThread?: (input: {
@@ -203,6 +215,7 @@ interface HarnessOptions {
     readonly messageId: MessageId;
     readonly text: string;
   }) => Effect.Effect<void>;
+  readonly onGetProject?: (projectId: ProjectId) => Effect.Effect<void>;
 }
 
 const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
@@ -233,10 +246,10 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
           }
         : null;
 
-  const supervisorBinding: Binding | null =
+  let supervisorBinding: Binding | null =
     options.supervisorBinding !== undefined
       ? options.supervisorBinding
-      : options.network
+      : options.network?.role === "member"
         ? {
             version: 1,
             launched: true,
@@ -308,18 +321,49 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
   const assistantService = PavraAssistant.of({
     network: options.network,
     provision: Effect.void,
-    features: () =>
-      options.network && supervisorBinding
+    features: () => {
+      if (!options.network) return {};
+      if (options.network.role === "coordinator") {
+        return {
+          pavraHost: {
+            role: "coordinator" as const,
+            id: options.network.id,
+            name: options.network.name,
+            relayOrigin: options.network.origin,
+            taskProgress: true as const,
+            sideChatTasks: true as const,
+            routines: true as const,
+            deliveries: true as const,
+          },
+          ...(options.legacyCoordinatorSupervisorFeature && supervisorBinding
+            ? {
+                pavraMachine: {
+                  role: "coordinator" as const,
+                  id: options.network.id,
+                  name: options.network.name,
+                  supervisorThreadId: supervisorBinding.threadId,
+                  relayOrigin: options.network.origin,
+                  taskProgress: true as const,
+                  sideChatTasks: true as const,
+                },
+              }
+            : {}),
+        };
+      }
+      return supervisorBinding
         ? {
             pavraMachine: {
+              role: "member" as const,
+              id: options.network.id,
               name: options.network.name,
-              role: options.network.role,
               supervisorThreadId: supervisorBinding.threadId,
-              taskProgress: true,
-              ...(options.network.role === "coordinator" ? { sideChatTasks: true as const } : {}),
+              relayOrigin: options.network.origin,
+              taskProgress: true as const,
+              directDeliveries: true as const,
             },
           }
-        : {},
+        : {};
+    },
     request: () => Effect.die("unused in PavraTaskEngine test"),
     plan: () => Effect.die("unused in PavraTaskEngine test"),
     subscribeWorkspace: () => Stream.die("unused in PavraTaskEngine test"),
@@ -338,7 +382,13 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
       ),
     resolve: (role: AgentRole) => {
       const binding = role === "personal" ? personalBinding : supervisorBinding;
-      if (!binding || (role === "personal" && options.network?.role === "member")) {
+      if (
+        !binding ||
+        (role === "personal" && options.network?.role === "member") ||
+        (role === "supervisor" &&
+          options.network?.role !== "member" &&
+          !options.legacyCoordinatorSupervisorFeature)
+      ) {
         return Effect.fail(
           new OrchestrationDispatchCommandError({
             message: "This machine has no active binding for that role.",
@@ -386,9 +436,18 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     },
   });
 
-  const projectService: Pick<ProjectService["Service"], "getById"> = {
+  const projectService: Pick<ProjectService["Service"], "getById" | "listShells"> = {
+    listShells: () =>
+      Effect.sync(() =>
+        [...projectMap.values()]
+          .filter((project) => project.deletedAt === null)
+          .map((project) => makeFakeProject(project)),
+      ),
     getById: (projectId: ProjectId) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        if (options.onGetProject) {
+          yield* options.onGetProject(projectId);
+        }
         const project = projectMap.get(projectId);
         return project && project.deletedAt === null
           ? Option.some(makeFakeProject(project))
@@ -456,16 +515,30 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
       }),
   } as unknown as ThreadManagementService["Service"];
 
+  const launchedWorkers: Array<{
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+    readonly runtimeMode: string;
+    readonly initialMessageText: string;
+  }> = [];
+
   const launchService = {
     launch: (input: {
       readonly commandId: CommandId;
       readonly projectId: ProjectId;
       readonly threadId: ThreadId;
       readonly title: string;
+      readonly runtimeMode: string;
       readonly initialMessage?: { readonly messageId: MessageId; readonly text: string };
     }) =>
       Effect.sync(() => {
         receipts.add(input.commandId);
+        launchedWorkers.push({
+          threadId: input.threadId,
+          projectId: input.projectId,
+          runtimeMode: input.runtimeMode,
+          initialMessageText: input.initialMessage?.text ?? "",
+        });
         const thread = ensureThread(input.threadId, input.projectId, input.title);
         if (input.initialMessage) {
           thread.runs.push(
@@ -495,12 +568,27 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
 
   return {
     engine,
+    assistantService,
+    serverConfig,
+    root,
+    secretsDir: serverConfig.secretsDir,
+    ledgerPath,
+    attachmentsDir: serverConfig.attachmentsDir,
+    launchedWorkers,
+    threads: threadMap,
     get personalBinding() {
       return personalBinding;
     },
     set personalBinding(next: Binding | null) {
       personalBinding = next;
       if (next) ensureThread(next.threadId, next.projectId, "Personal assistant");
+    },
+    get supervisorBinding() {
+      return supervisorBinding;
+    },
+    set supervisorBinding(next: Binding | null) {
+      supervisorBinding = next;
+      if (next) ensureThread(next.threadId, next.projectId, "Supervisor");
     },
     set personalArchived(next: boolean) {
       personalArchived = next;
@@ -513,7 +601,6 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     },
     sideChats,
     sentMessages,
-    supervisorBinding,
     projects: projectMap,
     ensureThread,
     setPeerSender(next: PavraTaskEngine.PavraPeerSender) {
@@ -524,12 +611,14 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     readRawLedger: () =>
       Effect.promise(async () => decodeJson(await NodeFSP.readFile(ledgerPath, "utf8"))),
     recreateEngine: () => PavraTaskEngine.make.pipe(Effect.provide(layer)),
+    makeNative: () => makeNativeTasks.pipe(Effect.provide(layer)),
     ledgerInode: () => Effect.promise(async () => (await NodeFSP.stat(ledgerPath)).ino),
     setRunStatus(
       threadId: ThreadId,
       messageKey: string,
       status: OrchestrationV2Run["status"],
       replyText?: string,
+      attachments: readonly ChatAttachment[] = [],
     ) {
       const thread = threadMap.get(threadId);
       if (!thread) throw new Error(`Missing thread ${threadId}`);
@@ -547,7 +636,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
           nodeId: null,
           role: "assistant",
           text: replyText,
-          attachments: [],
+          attachments: [...attachments],
           streaming: false,
           createdBy: "agent",
           creationSource: "provider",
@@ -555,6 +644,32 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
           updatedAt: now,
         });
       }
+    },
+    addFollowUpRun(
+      threadId: ThreadId,
+      replyText: string,
+      attachments: readonly ChatAttachment[] = [],
+    ) {
+      const thread = threadMap.get(threadId);
+      if (!thread) throw new Error(`Missing thread ${threadId}`);
+      const now = DateTime.makeUnsafe("2026-12-13T00:00:00.000Z");
+      const userMsgId = MessageId.make(`followup-user-${thread.runs.length + 1}`);
+      const run = makeFakeRun(threadId, userMsgId, thread.runs.length + 1, "completed");
+      thread.runs.push(run);
+      thread.messages.push({
+        id: MessageId.make(`followup-reply-${run.id}`),
+        threadId,
+        runId: run.id,
+        nodeId: null,
+        role: "assistant",
+        text: replyText,
+        attachments: [...attachments],
+        streaming: false,
+        createdBy: "agent",
+        creationSource: "provider",
+        createdAt: now,
+        updatedAt: now,
+      });
     },
   };
 });
@@ -620,13 +735,20 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("proj-alpha");
-      const network = buildNetwork({
+      const macSecret = "33".repeat(32);
+      const coordinatorNetwork = buildNetwork({
         role: "coordinator",
         name: "Spark",
-        projects: [projectId],
-        members: [{ name: "Mac", secretHex: "33".repeat(32) }],
+        members: [{ name: "Mac", secretHex: macSecret }],
       });
-      const mac = network.members[0]!;
+      const mac = coordinatorNetwork.members[0]!;
+      const memberNetwork = buildNetwork({
+        role: "member",
+        name: "Mac",
+        secretHex: macSecret,
+        projects: [projectId],
+        coordinatorDigest: "44".repeat(32),
+      });
       const customSupervisorBinding: Binding = {
         version: 1,
         launched: true,
@@ -635,20 +757,23 @@ it.effect(
         // Intentionally omit the pavra-supervisor- prefix to verify binding, not prefix, decides access.
         threadId: ThreadId.make("bound-supervisor-without-prefix"),
       };
-      const harness = yield* makeHarness({
-        network,
+      const member = yield* makeHarness({
+        network: memberNetwork,
         supervisorBinding: customSupervisorBinding,
         projects: [{ id: projectId, title: "Alpha", deletedAt: null, archivedAt: null }],
       });
-      const personal = harness.personalBinding!;
-      const supervisor = harness.supervisorBinding!;
+      const coordinator = yield* makeHarness({
+        network: coordinatorNetwork,
+        peerSender: (_peer, body) => member.engine.receive(body),
+      });
+      const personal = coordinator.personalBinding!;
+      const supervisor = member.supervisorBinding!;
       const oldPersonal = ThreadId.make("pavra-assistant-legacy");
       const oldSupervisor = ThreadId.make("pavra-supervisor-legacy");
-      const localTaskId = taskKey(network.id, personal.id, "local-1");
-      const remoteTaskId = taskKey(network.id, personal.id, "remote-1");
+      const remoteTaskId = taskKey(coordinatorNetwork.id, personal.id, "remote-1");
       const unlinkedMachineId = taskKey("removed-member");
-      const unlinkedTaskId = taskKey(network.id, personal.id, "unlinked-1");
-      const legacyOutboxId = taskKey(network.id, "old-id", "legacy-out");
+      const unlinkedTaskId = taskKey(coordinatorNetwork.id, personal.id, "unlinked-1");
+      const legacyOutboxId = taskKey(coordinatorNetwork.id, "old-id", "legacy-out");
       const legacyInboxId = taskKey("legacy-in");
 
       const initialOutbox: Outbox[] = [
@@ -672,7 +797,7 @@ it.effect(
           returned: false,
         },
       ];
-      const initialInbox: Inbox[] = [
+      const initialMemberInbox: Inbox[] = [
         {
           id: legacyInboxId,
           text: "Old supervisor conversation task",
@@ -682,67 +807,80 @@ it.effect(
           workers: [],
         },
       ];
-      yield* harness.writeRawLedger({
+      yield* coordinator.writeRawLedger({
         version: 1,
-        machineId: network.id,
-        inbox: initialInbox,
+        machineId: coordinatorNetwork.id,
+        inbox: [],
         outbox: initialOutbox,
       });
+      yield* member.writeRawLedger({
+        version: 1,
+        machineId: memberNetwork.id,
+        inbox: initialMemberInbox,
+        outbox: [],
+      });
 
-      // Spoofed prefixes, ordinary threads, and old conversation IDs are rejected.
+      // Coordinator exposes only bound members and refuses dispatching to itself or running supervisor actions.
+      const machinesList = decodeJson(
+        (yield* coordinator.engine.run(personal.threadId, { action: "machines" })).message,
+      );
+      expect(machinesList).toEqual([{ machineId: mac.id, name: "Mac" }]);
+      const selfNotify = yield* Effect.result(
+        coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: coordinatorNetwork.id,
+          requestId: "local-forbidden",
+          text: "Audit local repo",
+        }),
+      );
+      expect(Result.isFailure(selfNotify)).toBe(true);
+      if (Result.isFailure(selfNotify)) expect(selfNotify.failure.code).toBe("invalid_request");
+
+      // Spoofed prefixes, ordinary threads, supervisor threads, and old conversation IDs are rejected on coordinator.
       for (const unauthorized of [
         ThreadId.make("ordinary-thread"),
         ThreadId.make("pavra-assistant-impostor"),
         ThreadId.make("pavra-supervisor-impostor"),
+        supervisor.threadId,
         oldPersonal,
         oldSupervisor,
       ]) {
-        const sub = yield* harness.engine
+        const sub = yield* coordinator.engine
           .subscribe(unauthorized)
           .pipe(Stream.runHead, Effect.result);
         expect(Result.isFailure(sub)).toBe(true);
         if (Result.isFailure(sub)) expect(sub.failure.code).toBe("capability_denied");
 
-        const detail = yield* harness.engine.details(unauthorized, localTaskId).pipe(Effect.result);
+        const detail = yield* coordinator.engine
+          .details(unauthorized, remoteTaskId)
+          .pipe(Effect.result);
         expect(Result.isFailure(detail)).toBe(true);
         if (Result.isFailure(detail)) expect(detail.failure.code).toBe("capability_denied");
       }
 
-      // Create one local task (on Spark) and one remote task (on Mac), then deliver local task & assign a worker.
-      yield* harness.engine.run(personal.threadId, {
-        action: "notify",
-        machineId: network.id,
-        requestId: "local-1",
-        text: "Audit local repo\nInclude details",
-      });
-      yield* harness.engine.run(personal.threadId, {
+      // Create a cross-machine task to Mac, sync across peer receive, and assign a worker on Mac's supervisor.
+      yield* coordinator.engine.run(personal.threadId, {
         action: "notify",
         machineId: mac.id,
         requestId: "remote-1",
-        text: "Build Mac release",
+        text: "Build Mac release\nInclude details",
       });
-      harness.setPeerSender((_peer, body) =>
-        Effect.sync(() => {
-          const parsed = decodeJson(body) as { readonly id: string };
-          return encodeJson({ id: parsed.id, status: "received" });
-        }),
-      );
-      yield* harness.engine.tick;
-      yield* harness.engine.tick;
-      yield* harness.engine.run(supervisor.threadId, {
+      yield* coordinator.engine.tick; // notify -> Mac receive
+      yield* member.engine.tick; // notify Mac supervisor
+      yield* member.engine.run(supervisor.threadId, {
         action: "assign",
-        taskId: localTaskId,
+        taskId: remoteTaskId,
         requestId: "w1",
         projectId,
         text: "Run unit checks",
       });
+      yield* coordinator.engine.tick; // sync working status back to coordinator
 
-      const personalSnap = yield* harness.engine
+      const personalSnap = yield* coordinator.engine
         .subscribe(personal.threadId)
         .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
       expect(personalSnap.map((item) => [item.id, item.machineName])).toEqual([
         [remoteTaskId, "Mac"],
-        [localTaskId, "Spark"],
         [unlinkedTaskId, null],
       ]);
       expect(personalSnap.find((item) => item.id === unlinkedTaskId)?.reportPreview).toBe(
@@ -751,38 +889,41 @@ it.effect(
       expect(personalSnap.some((item) => item.id === legacyOutboxId)).toBe(false);
       expect(personalSnap.some((item) => item.id === legacyInboxId)).toBe(false);
 
-      const supervisorSnap = yield* harness.engine
+      const supervisorSnap = yield* member.engine
         .subscribe(supervisor.threadId)
         .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
       expect(supervisorSnap).toHaveLength(1);
-      expect(supervisorSnap[0]!.id).toBe(localTaskId);
-      expect(supervisorSnap[0]!.machineId).toBe(network.id);
-      expect(supervisorSnap[0]!.machineName).toBe("Spark");
+      expect(supervisorSnap[0]!.id).toBe(remoteTaskId);
+      expect(supervisorSnap[0]!.machineId).toBe(memberNetwork.id);
+      expect(supervisorSnap[0]!.machineName).toBe("Mac");
       expect(supervisorSnap[0]!.unreachable).toBe(false);
       expect(supervisorSnap[0]?.reportPreview).toBeUndefined();
 
-      // Personal details never expose local worker links even when the target is this coordinator.
+      // Personal details always include machineId and never expose member worker links.
       const personalDetails = decodeDetails(
-        yield* harness.engine.details(personal.threadId, localTaskId),
+        yield* coordinator.engine.details(personal.threadId, remoteTaskId),
       );
       expect(personalDetails).toEqual({
-        id: localTaskId,
-        machineName: "Spark",
-        status: "received",
+        id: remoteTaskId,
+        machineId: mac.id,
+        machineName: "Mac",
+        status: "working",
         updatedAt: "1970-01-01T00:00:00.000Z",
         history: [
           { status: "pending", at: "1970-01-01T00:00:00.000Z" },
           { status: "received", at: "1970-01-01T00:00:00.000Z" },
+          { status: "working", at: "1970-01-01T00:00:00.000Z" },
         ],
-        text: "Audit local repo\nInclude details",
+        text: "Build Mac release\nInclude details",
         result: null,
         workers: [],
       });
       const unlinkedDetails = decodeDetails(
-        yield* harness.engine.details(personal.threadId, unlinkedTaskId),
+        yield* coordinator.engine.details(personal.threadId, unlinkedTaskId),
       );
       expect(unlinkedDetails).toEqual({
         id: unlinkedTaskId,
+        machineId: unlinkedMachineId,
         machineName: null,
         status: "completed",
         updatedAt: null,
@@ -791,53 +932,48 @@ it.effect(
         workers: [],
       });
       expect("history" in unlinkedDetails).toBe(false);
-      // Supervisor details expose started authorized local worker links.
+      // Member supervisor details expose started authorized local worker links and omit machineId.
       const supervisorDetails = decodeDetails(
-        yield* harness.engine.details(supervisor.threadId, localTaskId),
+        yield* member.engine.details(supervisor.threadId, remoteTaskId),
       );
-      expect(supervisorDetails.machineName).toBe("Spark");
+      expect("machineId" in supervisorDetails).toBe(false);
+      expect(supervisorDetails.machineName).toBe("Mac");
       expect(supervisorDetails.status).toBe("working");
       expect(supervisorDetails.history).toEqual([
         { status: "received", at: "1970-01-01T00:00:00.000Z" },
         { status: "working", at: "1970-01-01T00:00:00.000Z" },
       ]);
-      expect(supervisorDetails.text).toBe("Audit local repo\nInclude details");
+      expect(supervisorDetails.text).toBe("Build Mac release\nInclude details");
       expect(supervisorDetails.workers).toHaveLength(1);
       expect(supervisorDetails.workers[0]!.threadId).toBe(
-        ThreadId.make("pavra-worker-" + taskKey(localTaskId, "w1")),
+        ThreadId.make("pavra-worker-" + taskKey(remoteTaskId, "w1")),
       );
 
       // Cross-role and legacy task detail lookups fail.
       expect(
-        yield* Effect.isFailure(harness.engine.details(supervisor.threadId, remoteTaskId)),
+        yield* Effect.isFailure(member.engine.details(supervisor.threadId, unlinkedTaskId)),
       ).toBe(true);
       expect(
-        yield* Effect.isFailure(harness.engine.details(personal.threadId, legacyOutboxId)),
+        yield* Effect.isFailure(coordinator.engine.details(personal.threadId, legacyOutboxId)),
       ).toBe(true);
       expect(
-        yield* Effect.isFailure(harness.engine.details(supervisor.threadId, legacyInboxId)),
+        yield* Effect.isFailure(member.engine.details(supervisor.threadId, legacyInboxId)),
       ).toBe(true);
 
-      // Member host rejects personal threads even with pavra-assistant- prefix.
-      const memberNet = buildNetwork({
-        role: "member",
-        name: "Mac",
-        secretHex: "33".repeat(32),
-        coordinatorDigest: "44".repeat(32),
-      });
-      const memberHarness = yield* makeHarness({
-        network: memberNet,
+      // Member host rejects personal threads even with pavra-assistant- prefix or a stale personal binding.
+      const memberWithStalePersonal = yield* makeHarness({
+        network: memberNetwork,
         personalBinding: personal,
       });
-      const memberPersonalSub = yield* memberHarness.engine
+      const memberPersonalSub = yield* memberWithStalePersonal.engine
         .subscribe(personal.threadId)
         .pipe(Stream.runHead, Effect.result);
       expect(Result.isFailure(memberPersonalSub)).toBe(true);
       if (Result.isFailure(memberPersonalSub)) {
         expect(memberPersonalSub.failure.code).toBe("capability_denied");
       }
-      const memberSupervisorSub = yield* memberHarness.engine
-        .subscribe(memberHarness.supervisorBinding!.threadId)
+      const memberSupervisorSub = yield* memberWithStalePersonal.engine
+        .subscribe(memberWithStalePersonal.supervisorBinding!.threadId)
         .pipe(Stream.runHead);
       expect(Option.getOrThrow(memberSupervisorSub)).toEqual([]);
     }),
@@ -852,8 +988,10 @@ it.effect(
       const revokedProject = ProjectId.make("proj-revoked");
       const otherProject = ProjectId.make("proj-other");
       const network = buildNetwork({
-        role: "coordinator",
-        name: "Spark",
+        role: "member",
+        name: "Mac",
+        secretHex: "33".repeat(32),
+        coordinatorDigest: "44".repeat(32),
         projects: [authorizedProject, archivedProject, otherProject],
       });
       const now = "2026-12-13T00:00:00.000Z";
@@ -1096,6 +1234,7 @@ it.effect(
       );
       expect(evictedV1Details).toEqual({
         id: terminalIds[0],
+        machineId: mac.id,
         machineName: "Mac",
         status: "completed",
         updatedAt: null,
@@ -1388,36 +1527,49 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const projectId = ProjectId.make("proj-multi");
-        const network = buildNetwork({
+        const macSecret = "33".repeat(32);
+        const coordinatorNetwork = buildNetwork({
           role: "coordinator",
           name: "Spark",
-          projects: [projectId],
+          members: [{ name: "Mac", secretHex: macSecret }],
         });
-        const harness = yield* makeHarness({
-          network,
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [projectId],
+          coordinatorDigest: "44".repeat(32),
+        });
+        const member = yield* makeHarness({
+          network: memberNetwork,
           projects: [{ id: projectId, title: "Multi", deletedAt: null, archivedAt: null }],
         });
-        const personal = harness.personalBinding!;
-        const supervisor = harness.supervisorBinding!;
-        const supSub = yield* startSubscriber(harness.engine, supervisor.threadId);
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const supervisor = member.supervisorBinding!;
+        const supSub = yield* startSubscriber(member.engine, supervisor.threadId);
         expect(supSub.initial).toEqual([]);
 
-        yield* harness.engine.run(personal.threadId, {
+        yield* coordinator.engine.run(personal.threadId, {
           action: "notify",
-          machineId: network.id,
+          machineId: mac.id,
           requestId: "multi-1",
           text: "Coordinate two workers",
         });
-        const taskId = taskKey(network.id, personal.id, "multi-1");
-        yield* harness.engine.tick;
+        const taskId = taskKey(coordinatorNetwork.id, personal.id, "multi-1");
+        yield* coordinator.engine.tick;
         const receivedSnap = yield* supSub.take;
         expect(receivedSnap[0]!.status).toBe("received");
 
         // Notify supervisor (notified=true, same status) -> no duplicate snapshot.
-        yield* harness.engine.tick;
+        yield* member.engine.tick;
         expect(yield* supSub.pending).toBe(0);
 
-        yield* harness.engine.run(supervisor.threadId, {
+        yield* member.engine.run(supervisor.threadId, {
           action: "assign",
           taskId,
           requestId: "w1",
@@ -1429,7 +1581,7 @@ it.effect(
         const workingSnap = yield* supSub.take;
         expect(workingSnap[0]!.status).toBe("working");
 
-        yield* harness.engine.run(supervisor.threadId, {
+        yield* member.engine.run(supervisor.threadId, {
           action: "assign",
           taskId,
           requestId: "w2",
@@ -1442,25 +1594,25 @@ it.effect(
         if ((yield* supSub.pending) > 0) yield* supSub.take;
 
         // Put w1 into waiting while w2 stays running -> must settle to waiting once without oscillating.
-        harness.setRunStatus(w1Thread, w1Req, "waiting");
-        harness.setRunStatus(w2Thread, w2Req, "running");
+        member.setRunStatus(w1Thread, w1Req, "waiting");
+        member.setRunStatus(w2Thread, w2Req, "running");
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
+        yield* member.engine.tick;
         const waitingSnap = yield* supSub.take;
         expect(waitingSnap[0]!.status).toBe("waiting");
-        const stableInode = yield* harness.ledgerInode();
+        const stableInode = yield* member.ledgerInode();
 
         // Repeated ticks must not oscillate waiting <-> working or rewrite disk.
         for (let i = 0; i < 3; i += 1) {
           yield* TestClock.adjust(Duration.seconds(4));
-          yield* harness.engine.tick;
+          yield* member.engine.tick;
         }
-        expect(yield* harness.ledgerInode()).toBe(stableInode);
+        expect(yield* member.ledgerInode()).toBe(stableInode);
         expect(yield* supSub.pending).toBe(0);
 
         // Assigning a third worker while w1 is still waiting keeps status at waiting (no flicker).
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.run(supervisor.threadId, {
+        yield* member.engine.run(supervisor.threadId, {
           action: "assign",
           taskId,
           requestId: "w3",
@@ -1471,57 +1623,57 @@ it.effect(
         const w3Thread = ThreadId.make("pavra-worker-" + w3Req);
         const afterAssignWhileWaiting = yield* supSub.take;
         expect(afterAssignWhileWaiting[0]!.status).toBe("waiting");
-        const afterW3Inode = yield* harness.ledgerInode();
+        const afterW3Inode = yield* member.ledgerInode();
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
-        expect(yield* harness.ledgerInode()).toBe(afterW3Inode);
+        yield* member.engine.tick;
+        expect(yield* member.ledgerInode()).toBe(afterW3Inode);
         expect(yield* supSub.pending).toBe(0);
 
         // When w1 resumes running, status transitions cleanly back to working.
-        harness.setRunStatus(w1Thread, w1Req, "running");
-        harness.setRunStatus(w3Thread, w3Req, "completed", "Worker 3 done");
+        member.setRunStatus(w1Thread, w1Req, "running");
+        member.setRunStatus(w3Thread, w3Req, "completed", "Worker 3 done");
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
-        harness.setRunStatus(supervisor.threadId, "worker-result-" + w3Req, "completed");
+        yield* member.engine.tick;
+        member.setRunStatus(supervisor.threadId, "worker-result-" + w3Req, "completed");
         const resumedSnap = yield* supSub.take;
         expect(resumedSnap[0]!.status).toBe("working");
 
         // Out-of-order return: w2 finishes first and its supervisor run completes; w1 finishes second and its supervisor run is still running.
-        harness.setRunStatus(w2Thread, w2Req, "completed", "Worker 2 done");
+        member.setRunStatus(w2Thread, w2Req, "completed", "Worker 2 done");
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
-        harness.setRunStatus(supervisor.threadId, "worker-result-" + w2Req, "completed");
+        yield* member.engine.tick;
+        member.setRunStatus(supervisor.threadId, "worker-result-" + w2Req, "completed");
 
-        harness.setRunStatus(w1Thread, w1Req, "completed", "Worker 1 done");
+        member.setRunStatus(w1Thread, w1Req, "completed", "Worker 1 done");
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
+        yield* member.engine.tick;
         // Supervisor run for w1's return is still running -> task must stay working, not flip prematurely to waiting.
         expect(yield* supSub.pending).toBe(0);
 
         // Once w1's supervisor turn completes without calling report (e.g. awaiting user follow-up, not approval), status becomes waiting.
-        harness.setRunStatus(supervisor.threadId, "worker-result-" + w1Req, "completed");
+        member.setRunStatus(supervisor.threadId, "worker-result-" + w1Req, "completed");
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
+        yield* member.engine.tick;
         const followUpWaiting = yield* supSub.take;
         expect(followUpWaiting[0]!.status).toBe("waiting");
-        const waitingInode = yield* harness.ledgerInode();
+        const waitingInode = yield* member.ledgerInode();
 
         // Next idle tick does not rewrite disk or emit duplicates.
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
-        expect(yield* harness.ledgerInode()).toBe(waitingInode);
+        yield* member.engine.tick;
+        expect(yield* member.ledgerInode()).toBe(waitingInode);
         expect(yield* supSub.pending).toBe(0);
 
         // If the supervisor run resumes active work, task recovers from waiting -> working.
-        harness.setRunStatus(supervisor.threadId, "worker-result-" + w1Req, "running");
+        member.setRunStatus(supervisor.threadId, "worker-result-" + w1Req, "running");
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.tick;
+        yield* member.engine.tick;
         const backToWorking = yield* supSub.take;
         expect(backToWorking[0]!.status).toBe("working");
 
         // Reporting completes the task.
         yield* TestClock.adjust(Duration.seconds(4));
-        yield* harness.engine.run(supervisor.threadId, {
+        yield* member.engine.run(supervisor.threadId, {
           action: "report",
           taskId,
           text: "Combined summary",
@@ -1537,9 +1689,19 @@ it.effect(
           "working",
           "completed",
         ]);
-        const supDetails = yield* harness.engine.details(supervisor.threadId, taskId);
+        const supDetails = yield* member.engine.details(supervisor.threadId, taskId);
         expect(supDetails.result).toBe("Combined summary");
         expect(supDetails.history).toEqual(doneSnap[0]!.history);
+
+        // Coordinator syncs completed report with machineId and no local worker links.
+        yield* coordinator.engine.tick;
+        const coordDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, taskId),
+        );
+        expect(coordDetails.machineId).toBe(mac.id);
+        expect(coordDetails.status).toBe("completed");
+        expect(coordDetails.result).toBe("Combined summary");
+        expect(coordDetails.workers).toEqual([]);
         yield* supSub.stop;
       }),
     ),
@@ -1550,18 +1712,25 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const network = buildNetwork({
+        const macSecret = "33".repeat(32);
+        const coordinatorNetwork = buildNetwork({
           role: "coordinator",
           name: "Spark",
-          members: [{ name: "Mac", secretHex: "33".repeat(32) }],
+          members: [{ name: "Mac", secretHex: macSecret }],
         });
-        const mac = network.members[0]!;
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          coordinatorDigest: "44".repeat(32),
+        });
         const enterTell = yield* Deferred.make<void>();
         const releaseTell = yield* Deferred.make<void>();
         let gateNextTell = false;
 
-        const harness = yield* makeHarness({
-          network,
+        const member = yield* makeHarness({
+          network: memberNetwork,
           onSendToThread: () =>
             gateNextTell
               ? Deferred.succeed(enterTell, undefined).pipe(
@@ -1569,26 +1738,30 @@ it.effect(
                 )
               : Effect.void,
         });
-        const personal = harness.personalBinding!;
-        const supervisor = harness.supervisorBinding!;
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const supervisor = member.supervisorBinding!;
 
-        // Hold the engine lock inside advance (during native.tell) while subscribe registers its PubSub subscription and waits on the lock.
-        yield* harness.engine.run(personal.threadId, {
+        // Hold the member engine lock inside advance (during native.tell) while subscribe registers its PubSub subscription and waits on the lock.
+        yield* coordinator.engine.run(personal.threadId, {
           action: "notify",
-          machineId: network.id,
+          machineId: mac.id,
           requestId: "window-1",
           text: "Window race test",
         });
-        const windowTaskId = taskKey(network.id, personal.id, "window-1");
-        yield* harness.engine.tick;
+        const windowTaskId = taskKey(coordinatorNetwork.id, personal.id, "window-1");
+        yield* coordinator.engine.tick;
 
         gateNextTell = true;
-        const blockedTick = yield* Effect.forkChild(harness.engine.tick);
+        const blockedTick = yield* Effect.forkChild(member.engine.tick);
         yield* Deferred.await(enterTell);
 
         // Start subscribing while the lock is held; queue a real change immediately after releasing the lock.
         const supSubFiber = yield* Effect.forkChild(
-          startSubscriber(harness.engine, supervisor.threadId),
+          startSubscriber(member.engine, supervisor.threadId),
         );
         yield* Deferred.succeed(releaseTell, undefined);
         yield* Fiber.join(blockedTick);
@@ -1599,18 +1772,18 @@ it.effect(
         expect(yield* supSub.pending).toBe(0);
 
         // Back-to-back mutations on the personal stream arrive in exact order without waiting for tick.
-        const personalSub = yield* startSubscriber(harness.engine, personal.threadId);
+        const personalSub = yield* startSubscriber(coordinator.engine, personal.threadId);
         expect(personalSub.initial.map((item) => item.id)).toEqual([windowTaskId]);
         yield* TestClock.adjust(Duration.seconds(1));
-        yield* harness.engine.run(personal.threadId, {
+        yield* coordinator.engine.run(personal.threadId, {
           action: "notify",
           machineId: mac.id,
           requestId: "burst-1",
           text: "Burst task",
         });
-        const burstId = taskKey(network.id, personal.id, "burst-1");
+        const burstId = taskKey(coordinatorNetwork.id, personal.id, "burst-1");
         yield* TestClock.adjust(Duration.seconds(1));
-        yield* harness.engine.run(personal.threadId, { action: "cancel", taskId: burstId });
+        yield* coordinator.engine.run(personal.threadId, { action: "cancel", taskId: burstId });
         const afterNotify = yield* personalSub.take;
         const afterCancel = yield* personalSub.take;
         expect(afterNotify.find((item) => item.id === burstId)?.status).toBe("pending");
@@ -1621,8 +1794,8 @@ it.effect(
           ...personal,
           threadId: ThreadId.make("pavra-assistant-rotated"),
         };
-        harness.personalBinding = rotatedBinding;
-        yield* harness.engine.run(rotatedBinding.threadId, {
+        coordinator.personalBinding = rotatedBinding;
+        yield* coordinator.engine.run(rotatedBinding.threadId, {
           action: "notify",
           machineId: mac.id,
           requestId: "burst-1",
@@ -1631,12 +1804,12 @@ it.effect(
         // Old personal subscriber does not see new conversation's task (summaries unchanged for old threadId).
         expect(yield* personalSub.pending).toBe(0);
         // Trigger a change on the old conversation's task (windowTaskId) -> old stream fails with capability_denied.
-        yield* harness.engine.run(supervisor.threadId, {
+        yield* member.engine.run(supervisor.threadId, {
           action: "report",
           taskId: windowTaskId,
           text: "Completed after rotation",
         });
-        yield* harness.engine.tick;
+        yield* coordinator.engine.tick;
         const streamFailure = yield* personalSub.failure;
         expect(isMcpFailure(streamFailure)).toBe(true);
         expect(streamFailure.code).toBe("capability_denied");
@@ -1652,20 +1825,33 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const projectId = ProjectId.make("proj-local-auth");
-        const network = buildNetwork({
+        const projectId = ProjectId.make("proj-mac-auth");
+        const macSecret = "33".repeat(32);
+        const miniSecret = "55".repeat(32);
+        const coordinatorNetwork = buildNetwork({
           role: "coordinator",
           name: "Spark",
+          members: [
+            { name: "Mac", secretHex: macSecret },
+            { name: "Mini", secretHex: miniSecret },
+          ],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const mini = coordinatorNetwork.members[1]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
           projects: [projectId],
-          members: [{ name: "Mac", secretHex: "33".repeat(32) }],
+          coordinatorDigest: "44".repeat(32),
         });
-        const mac = network.members[0]!;
-        const harness = yield* makeHarness({
-          network,
-          projects: [{ id: projectId, title: "Local Auth", deletedAt: null, archivedAt: null }],
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          projects: [{ id: projectId, title: "Mac Auth", deletedAt: null, archivedAt: null }],
         });
-        const personal = harness.personalBinding!;
-        const supervisor = harness.supervisorBinding!;
+        const coordinator = yield* makeHarness({ network: coordinatorNetwork });
+        const personal = coordinator.personalBinding!;
+        const supervisor = member.supervisorBinding!;
         const sideA = ThreadId.make(
           `${PAVRA_SIDE_CHAT_PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
         );
@@ -1674,65 +1860,77 @@ it.effect(
         );
         const sideAProject = ProjectId.make(`pavra-home-side-${personal.id}-aaaaaaaa`);
         const sideBProject = ProjectId.make(`pavra-home-side-${personal.id}-bbbbbbbb`);
-        harness.registerSideChat(sideA, sideAProject);
-        harness.registerSideChat(sideB, sideBProject);
+        coordinator.registerSideChat(sideA, sideAProject);
+        coordinator.registerSideChat(sideB, sideBProject);
 
-        const mainSub = yield* startSubscriber(harness.engine, personal.threadId);
-        const sideASub = yield* startSubscriber(harness.engine, sideA);
-        const sideBSub = yield* startSubscriber(harness.engine, sideB);
+        const mainSub = yield* startSubscriber(coordinator.engine, personal.threadId);
+        const sideASub = yield* startSubscriber(coordinator.engine, sideA);
+        const sideBSub = yield* startSubscriber(coordinator.engine, sideB);
+
+        // Side chats also cannot dispatch to the coordinator itself.
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(sideA, {
+              action: "notify",
+              machineId: coordinatorNetwork.id,
+              requestId: "forbid-self",
+              text: "Must fail on coordinator",
+            }),
+          ),
+        ).toBe(true);
 
         // Main chat and two side chats all use the same requestId without collision or existence leak.
-        yield* harness.engine.run(personal.threadId, {
+        yield* coordinator.engine.run(personal.threadId, {
           action: "notify",
           machineId: mac.id,
           requestId: "shared-req",
           text: "Main chat work",
         });
-        yield* harness.engine.run(sideA, {
+        yield* coordinator.engine.run(sideA, {
           action: "notify",
-          machineId: network.id,
+          machineId: mac.id,
           requestId: "shared-req",
-          text: "Side A local work",
+          text: "Side A Mac work",
         });
-        yield* harness.engine.run(sideB, {
+        yield* coordinator.engine.run(sideB, {
           action: "notify",
           machineId: mac.id,
           requestId: "shared-req",
           text: "Side B remote work",
         });
 
-        const mainTaskId = taskKey(network.id, personal.id, "shared-req");
-        const sideATaskId = taskKey(network.id, personal.id, sideA, "shared-req");
-        const sideBTaskId = taskKey(network.id, personal.id, sideB, "shared-req");
+        const mainTaskId = taskKey(coordinatorNetwork.id, personal.id, "shared-req");
+        const sideATaskId = taskKey(coordinatorNetwork.id, personal.id, sideA, "shared-req");
+        const sideBTaskId = taskKey(coordinatorNetwork.id, personal.id, sideB, "shared-req");
         expect(new Set([mainTaskId, sideATaskId, sideBTaskId]).size).toBe(3);
 
         // Duplicate retry with same requestId/machine/text on sideA deduplicates; conflicting body fails.
-        const retryRes = yield* harness.engine.run(sideA, {
+        const retryRes = yield* coordinator.engine.run(sideA, {
           action: "notify",
-          machineId: network.id,
+          machineId: mac.id,
           requestId: "shared-req",
-          text: "Side A local work",
+          text: "Side A Mac work",
         });
         expect(decodeJson(retryRes.message)).toMatchObject({ taskId: sideATaskId });
         expect(
           yield* Effect.isFailure(
-            harness.engine.run(sideA, {
+            coordinator.engine.run(sideA, {
               action: "notify",
-              machineId: network.id,
+              machineId: mac.id,
               requestId: "shared-req",
               text: "Different side A work",
             }),
           ),
         ).toBe(true);
 
-        // Side chats can dispatch remote tasks too; verify peer payload contains only id, action and text.
-        yield* harness.engine.run(sideA, {
+        // Side chats can dispatch to multiple members; verify peer payload contains only id, action and text.
+        yield* coordinator.engine.run(sideA, {
           action: "notify",
-          machineId: mac.id,
+          machineId: mini.id,
           requestId: "side-a-remote",
-          text: "Build Mac artifact",
+          text: "Build Mini artifact",
         });
-        const sideARemoteId = taskKey(network.id, personal.id, sideA, "side-a-remote");
+        const sideARemoteId = taskKey(coordinatorNetwork.id, personal.id, sideA, "side-a-remote");
 
         // Each subscriber sees strictly its own tasks.
         expect((yield* mainSub.take).map((item) => item.id)).toEqual([mainTaskId]);
@@ -1753,22 +1951,24 @@ it.effect(
         ] as const) {
           expect(
             yield* Effect.isFailure(
-              harness.engine.run(caller, { action: "status", taskId: foreignTask }),
+              coordinator.engine.run(caller, { action: "status", taskId: foreignTask }),
             ),
           ).toBe(true);
           expect(
             yield* Effect.isFailure(
-              harness.engine.run(caller, { action: "cancel", taskId: foreignTask }),
+              coordinator.engine.run(caller, { action: "cancel", taskId: foreignTask }),
             ),
           ).toBe(true);
-          expect(yield* Effect.isFailure(harness.engine.details(caller, foreignTask))).toBe(true);
+          expect(yield* Effect.isFailure(coordinator.engine.details(caller, foreignTask))).toBe(
+            true,
+          );
         }
-        expect(yield* Effect.isFailure(harness.engine.run(sideA, { action: "projects" }))).toBe(
+        expect(yield* Effect.isFailure(coordinator.engine.run(sideA, { action: "projects" }))).toBe(
           true,
         );
         expect(
           yield* Effect.isFailure(
-            harness.engine.run(sideA, {
+            coordinator.engine.run(sideA, {
               action: "assign",
               taskId: sideATaskId,
               projectId,
@@ -1779,7 +1979,7 @@ it.effect(
         ).toBe(true);
         expect(
           yield* Effect.isFailure(
-            harness.engine.run(sideA, {
+            coordinator.engine.run(sideA, {
               action: "report",
               taskId: sideATaskId,
               text: "Unauthorized report",
@@ -1788,62 +1988,71 @@ it.effect(
         ).toBe(true);
 
         // Pre-attempt cancel from sideB stops immediately without affecting sideA or main.
-        yield* harness.engine.run(sideB, { action: "cancel", taskId: sideBTaskId });
+        yield* coordinator.engine.run(sideB, { action: "cancel", taskId: sideBTaskId });
         expect((yield* sideBSub.take).find((item) => item.id === sideBTaskId)?.status).toBe(
           "cancelled",
         );
 
         const peerBodies: Array<Record<string, unknown>> = [];
-        let remoteDone = false;
-        harness.setPeerSender((_peer, body) =>
-          Effect.sync(() => {
-            const parsed = decodeJson(body) as Record<string, unknown>;
-            peerBodies.push(parsed);
-            if (parsed.id === sideARemoteId && remoteDone) {
-              return encodeJson({ id: parsed.id, status: "completed", result: "Mac build ready" });
+        let miniDone = false;
+        coordinator.setPeerSender((peer, body) => {
+          const parsed = decodeJson(body) as Record<string, unknown>;
+          peerBodies.push(parsed);
+          if (peer.id === mac.id) {
+            return member.engine.receive(body);
+          }
+          return Effect.sync(() => {
+            if (parsed.id === sideARemoteId && miniDone) {
+              return encodeJson({
+                id: parsed.id,
+                status: "completed",
+                result: "Mini build ready",
+              });
             }
             return encodeJson({ id: parsed.id, status: "working" });
-          }),
-        );
+          });
+        });
 
-        // Tick delivers sideA local task to supervisor and sends sideA remote task to Mac.
-        yield* harness.engine.tick;
-        yield* harness.engine.tick;
+        // Tick delivers sideA tasks to Mac member and Mini member.
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
         const sideAPeerNotify = peerBodies.find(
           (body) => body.id === sideARemoteId && body.action === "notify",
         );
         expect(sideAPeerNotify).toEqual({
           id: sideARemoteId,
           action: "notify",
-          text: "Build Mac artifact",
+          text: "Build Mini artifact",
         });
 
-        // Local supervisor assigns work in its authorized project, and sideA details never expose local worker links.
-        yield* harness.engine.run(supervisor.threadId, {
+        // Mac supervisor assigns work in its authorized project, and sideA details expose machineId without member worker links.
+        yield* member.engine.run(supervisor.threadId, {
           action: "assign",
           taskId: sideATaskId,
           projectId,
-          requestId: "w-local",
-          text: "Check local tests",
+          requestId: "w-mac",
+          text: "Check Mac tests",
         });
-        expect(decodeDetails(yield* harness.engine.details(sideA, sideATaskId)).workers).toEqual(
-          [],
+        const sideAMacDetails = decodeDetails(
+          yield* coordinator.engine.details(sideA, sideATaskId),
         );
-        const workerReq = taskKey(sideATaskId, "w-local");
+        expect(sideAMacDetails.machineId).toBe(mac.id);
+        expect(sideAMacDetails.workers).toEqual([]);
+        const workerReq = taskKey(sideATaskId, "w-mac");
         const workerThread = ThreadId.make("pavra-worker-" + workerReq);
-        harness.setRunStatus(workerThread, workerReq, "completed", "Tests green");
-        yield* harness.engine.tick;
-        yield* harness.engine.run(supervisor.threadId, {
+        member.setRunStatus(workerThread, workerReq, "completed", "Tests green");
+        yield* member.engine.tick;
+        yield* member.engine.run(supervisor.threadId, {
           action: "report",
           taskId: sideATaskId,
-          text: "Local checks succeeded",
+          text: "Mac checks succeeded",
         });
-        remoteDone = true;
-        yield* harness.engine.tick;
-        yield* harness.engine.tick;
+        miniDone = true;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
 
         // Reports for sideA's tasks go ONLY to sideA with sideA's projectId; main chat receives neither.
-        const sideAReports = harness.sentMessages.filter(
+        const sideAReports = coordinator.sentMessages.filter(
           (msg) =>
             msg.messageId === MessageId.make("pavra-message-result-" + sideATaskId) ||
             msg.messageId === MessageId.make("pavra-message-result-" + sideARemoteId),
@@ -1851,20 +2060,22 @@ it.effect(
         expect(sideAReports).toHaveLength(2);
         expect(sideAReports.every((msg) => msg.threadId === sideA)).toBe(true);
         expect(sideAReports.every((msg) => msg.projectId === sideAProject)).toBe(true);
-        expect(harness.sentMessages.some((msg) => msg.threadId === personal.threadId)).toBe(false);
+        expect(coordinator.sentMessages.some((msg) => msg.threadId === personal.threadId)).toBe(
+          false,
+        );
         expect(
-          harness.sentMessages.some(
+          coordinator.sentMessages.some(
             (msg) =>
               msg.threadId === sideB &&
               msg.messageId !== MessageId.make("pavra-message-result-" + sideBTaskId),
           ),
         ).toBe(false);
 
-        expect((yield* harness.engine.details(sideA, sideATaskId)).result).toBe(
-          "Local checks succeeded",
+        expect((yield* coordinator.engine.details(sideA, sideATaskId)).result).toBe(
+          "Mac checks succeeded",
         );
-        expect((yield* harness.engine.details(sideA, sideARemoteId)).result).toBe(
-          "Mac build ready",
+        expect((yield* coordinator.engine.details(sideA, sideARemoteId)).result).toBe(
+          "Mini build ready",
         );
 
         yield* mainSub.stop;
@@ -2061,7 +2272,6 @@ it.effect(
           projects: [{ id: projectId, title: "Mac App", deletedAt: null, archivedAt: null }],
         });
         const personal = coordinator.personalBinding!;
-        const localSupervisor = coordinator.supervisorBinding!;
         const memberSupervisor = member.supervisorBinding!;
 
         // 1. Retried notify after a dropped reply records once on member and once on coordinator.
@@ -2315,6 +2525,7 @@ it.effect(
           yield* restarted.details(personal.threadId, cappedId),
         );
         expect(restartedDetails.history).toEqual(expectedCapped);
+        expect(restartedDetails.machineId).toBe(mac.id);
         expect(restartedDetails.machineName).toBe("Mac");
         expect(restartedDetails.status).toBe("completed");
         expect(restartedDetails.updatedAt).toBe(expectedCapped.at(-1)?.at);
@@ -2384,6 +2595,7 @@ it.effect(
         const evictedId = sideTaskIds[0]!;
         expect(sideSnap.some((item) => item.id === evictedId)).toBe(false);
         const evictedDetails = decodeDetails(yield* restarted.details(sideA, evictedId));
+        expect(evictedDetails.machineId).toBe(mac.id);
         expect(evictedDetails.machineName).toBe("Mac");
         expect(evictedDetails.status).toBe("completed");
         expect(evictedDetails.updatedAt).toBe(evictedDetails.history?.at(-1)?.at);
@@ -2398,7 +2610,7 @@ it.effect(
         for (const unauthorized of [
           personal.threadId,
           sideB,
-          localSupervisor.threadId,
+          memberSupervisor.threadId,
           ThreadId.make("pavra-assistant-impostor"),
         ]) {
           expect(yield* Effect.isFailure(restarted.details(unauthorized, evictedId))).toBe(true);
@@ -2412,13 +2624,12 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const localProject = ProjectId.make("proj-local-secret");
+        const macProject = ProjectId.make("proj-mac-secret");
         const macSecret = "44".repeat(32);
         const miniSecret = "55".repeat(32);
         const coordinatorNetwork = buildNetwork({
           role: "coordinator",
           name: "Spark",
-          projects: [localProject],
           members: [
             { name: "Mac", secretHex: macSecret },
             { name: "Mini", secretHex: miniSecret },
@@ -2430,16 +2641,19 @@ it.effect(
           role: "member",
           name: "Mac",
           secretHex: macSecret,
+          projects: [macProject],
           coordinatorDigest: coordinatorNetwork.id,
         });
 
         const coordinator = yield* makeHarness({
           network: coordinatorNetwork,
-          projects: [{ id: localProject, title: "Secret Repo", deletedAt: null, archivedAt: null }],
         });
-        const member = yield* makeHarness({ network: memberNetwork });
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          projects: [{ id: macProject, title: "Secret Repo", deletedAt: null, archivedAt: null }],
+        });
         const personal = coordinator.personalBinding!;
-        const supervisor = coordinator.supervisorBinding!;
+        const supervisor = member.supervisorBinding!;
         const sideChat = ThreadId.make(
           `${PAVRA_SIDE_CHAT_PREFIX}33333333-3333-4333-8333-333333333333`,
         );
@@ -2465,7 +2679,7 @@ it.effect(
 
         // Member hosts, supervisors, ordinary threads, impostors, and deleted side chats are denied.
         for (const call of [
-          member.engine.overview({ threadId: member.supervisorBinding!.threadId }),
+          member.engine.overview({ threadId: supervisor.threadId }),
           member.engine.overview({ threadId: personal.threadId }),
           coordinator.engine.overview({ threadId: supervisor.threadId }),
           coordinator.engine.overview({ threadId: ThreadId.make("ordinary-thread") }),
@@ -2486,12 +2700,22 @@ it.effect(
         }
 
         let peerCalls = 0;
-        let macMode: "working" | "offline" | "completed" = "working";
+        let macOnline = true;
+        let miniMode: "offline" | "completed" = "offline";
         coordinator.setPeerSender((peer, body) =>
           Effect.gen(function* () {
             peerCalls += 1;
             const req = decodeJson(body) as { readonly id: string };
-            if (peer.id === mini.id || macMode === "offline") {
+            if (peer.id === mac.id) {
+              if (!macOnline) {
+                return yield* new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: "Supervisor offline.",
+                });
+              }
+              return yield* member.engine.receive(body);
+            }
+            if (miniMode === "offline") {
               return yield* new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "Supervisor offline.",
@@ -2499,15 +2723,13 @@ it.effect(
             }
             return encodeJson({
               id: req.id,
-              status: macMode,
-              ...(macMode === "completed"
-                ? { result: "Mac build ready\nDetailed private log output" }
-                : {}),
+              status: "completed",
+              result: "Mini build ready\nDetailed private log output",
             });
           }),
         );
 
-        // Fresh coordinator: overview triggers zero network calls and reports local + unknown members with zero secrets.
+        // Fresh coordinator: overview triggers zero network calls and lists only bound members with zero secrets.
         const initialMain = decodeOverview(
           yield* coordinator.engine.overview({ threadId: personal.threadId }),
         );
@@ -2515,7 +2737,6 @@ it.effect(
         expect(initialMain).toEqual({
           threadId: personal.threadId,
           machines: [
-            { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
             { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
             { id: mini.id, name: "Mini", state: "unknown", lastContactAt: null },
           ],
@@ -2524,23 +2745,24 @@ it.effect(
         });
         const initialJson = JSON.stringify(initialMain);
         for (const secret of [
+          coordinatorNetwork.id,
           mac.token,
           mac.origin,
           mini.token,
           mini.origin,
           coordinatorNetwork.relayUrl,
           coordinatorNetwork.registrationKey,
-          localProject,
+          macProject,
         ]) {
           expect(initialJson).not.toContain(secret);
         }
 
-        // Queue tasks to local Spark, Mac, and Mini: before tick, no remote machine has been contacted yet.
+        // Queue tasks to Mac (two tasks: one completes via real member worker, one stays active) and Mini (offline): before tick, no member has been contacted.
         yield* coordinator.engine.run(personal.threadId, {
           action: "notify",
-          machineId: coordinatorNetwork.id,
-          requestId: "local-work",
-          text: "Audit local repo\nPrivate local details",
+          machineId: mac.id,
+          requestId: "mac-audit",
+          text: "Audit Mac repo\nPrivate mac details",
         });
         yield* coordinator.engine.run(personal.threadId, {
           action: "notify",
@@ -2554,14 +2776,13 @@ it.effect(
           requestId: "mini-work",
           text: "Check Mini host",
         });
-        const localTaskId = taskKey(coordinatorNetwork.id, personal.id, "local-work");
-        const macTaskId = taskKey(coordinatorNetwork.id, personal.id, "mac-work");
+        const macAuditTaskId = taskKey(coordinatorNetwork.id, personal.id, "mac-audit");
+        const macWorkTaskId = taskKey(coordinatorNetwork.id, personal.id, "mac-work");
 
         const beforeTick = decodeOverview(
           yield* coordinator.engine.overview({ threadId: personal.threadId }),
         );
         expect(beforeTick.machines.map((m) => [m.name, m.state, m.lastContactAt])).toEqual([
-          ["Spark", "local", null],
           ["Mac", "unknown", null],
           ["Mini", "unknown", null],
         ]);
@@ -2569,7 +2790,7 @@ it.effect(
 
         const mainSub = yield* startSubscriber(coordinator.engine, personal.threadId);
 
-        // T1: Mac succeeds (working), Mini fails before any success, local Spark accepts locally.
+        // T1: Mac succeeds (received), Mini fails before any success.
         yield* TestClock.adjust(Duration.seconds(10));
         yield* coordinator.engine.tick;
         const t1 = "1970-01-01T00:00:10.000Z";
@@ -2577,7 +2798,6 @@ it.effect(
           yield* coordinator.engine.overview({ threadId: personal.threadId }),
         );
         expect(afterT1.machines).toEqual([
-          { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
           { id: mac.id, name: "Mac", state: "contacted", lastContactAt: t1 },
           { id: mini.id, name: "Mini", state: "unreachable", lastContactAt: null },
         ]);
@@ -2589,43 +2809,42 @@ it.effect(
             yield* coordinator.engine.overview({ threadId: isolatedThread }),
           );
           expect(isolated.machines).toEqual([
-            { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
             { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
             { id: mini.id, name: "Mini", state: "unknown", lastContactAt: null },
           ]);
           expect(isolated.reports).toEqual([]);
         }
 
-        // Complete local Spark task via local supervisor with a worker thread so we can verify worker redaction.
-        yield* coordinator.engine.tick;
-        yield* coordinator.engine.run(supervisor.threadId, {
+        // Complete macAuditTaskId via real Mac member supervisor with a worker thread so we verify worker redaction.
+        yield* member.engine.tick;
+        yield* member.engine.run(supervisor.threadId, {
           action: "assign",
-          taskId: localTaskId,
-          projectId: localProject,
-          requestId: "w-local",
-          text: "Inspect local workspace",
+          taskId: macAuditTaskId,
+          projectId: macProject,
+          requestId: "w-mac",
+          text: "Inspect Mac workspace",
         });
-        const localWorkerId = ThreadId.make("pavra-worker-" + taskKey(localTaskId, "w-local"));
-        coordinator.setRunStatus(
-          localWorkerId,
-          taskKey(localTaskId, "w-local"),
+        const macWorkerId = ThreadId.make("pavra-worker-" + taskKey(macAuditTaskId, "w-mac"));
+        member.setRunStatus(
+          macWorkerId,
+          taskKey(macAuditTaskId, "w-mac"),
           "completed",
           "Worker raw log",
         );
-        yield* coordinator.engine.tick;
-        yield* coordinator.engine.run(supervisor.threadId, {
+        yield* member.engine.tick;
+        yield* member.engine.run(supervisor.threadId, {
           action: "report",
-          taskId: localTaskId,
-          text: "Local audit clean\nFull private supervisor report",
+          taskId: macAuditTaskId,
+          text: "Mac audit clean\nFull private supervisor report",
         });
         yield* TestClock.adjust(Duration.seconds(5));
         yield* coordinator.engine.tick;
-        const tLocalSync = "1970-01-01T00:00:15.000Z";
+        const tAuditSync = "1970-01-01T00:00:15.000Z";
         // Drain pending subscription batches before steady-state poll check.
         while ((yield* mainSub.pending) > 0) {
           yield* mainSub.take;
         }
-        // Also deliver the local terminal report so only Mac (working) and Mini (offline) remain active.
+        // Deliver the terminal audit report so only mac-work (active on Mac) and mini-work (offline) remain open.
         yield* coordinator.engine.tick;
         while ((yield* mainSub.pending) > 0) {
           yield* mainSub.take;
@@ -2641,51 +2860,59 @@ it.effect(
         const afterT2 = decodeOverview(
           yield* coordinator.engine.overview({ threadId: personal.threadId }),
         );
-        expect(afterT2.machines[1]).toEqual({
+        expect(afterT2.machines[0]).toEqual({
           id: mac.id,
           name: "Mac",
           state: "contacted",
           lastContactAt: t2,
         });
         expect(afterT2.reports).toHaveLength(1);
-        expect(afterT2.reports[0]!.id).toBe(localTaskId);
-        expect(afterT2.reports[0]!.reportPreview).toBe("Local audit clean");
-        expect(afterT2.reports[0]!.updatedAt).toBe(tLocalSync);
+        expect(afterT2.reports[0]!.id).toBe(macAuditTaskId);
+        expect(afterT2.reports[0]!.reportPreview).toBe("Mac audit clean");
+        expect(afterT2.reports[0]!.updatedAt).toBe(tAuditSync);
         expect("text" in afterT2.reports[0]!).toBe(false);
         expect("result" in afterT2.reports[0]!).toBe(false);
         expect("workers" in afterT2.reports[0]!).toBe(false);
-        expect(JSON.stringify(afterT2)).not.toContain(localWorkerId);
+        expect(JSON.stringify(afterT2)).not.toContain(macWorkerId);
         expect(JSON.stringify(afterT2)).not.toContain("Full private supervisor report");
 
         // T3: Mac disconnects -> state becomes unreachable while preserving T2 as lastContactAt.
-        macMode = "offline";
+        macOnline = false;
         yield* TestClock.adjust(Duration.seconds(5));
         yield* coordinator.engine.tick;
         const afterDisconnect = decodeOverview(
           yield* coordinator.engine.overview({ threadId: personal.threadId }),
         );
-        expect(afterDisconnect.machines[1]).toEqual({
+        expect(afterDisconnect.machines[0]).toEqual({
           id: mac.id,
           name: "Mac",
           state: "unreachable",
           lastContactAt: t2,
         });
 
-        // T4: Mac recovers and completes -> state returns to contacted at T4 and report appears newest first.
-        macMode = "completed";
+        // T4: Mac recovers and completes mac-work -> state returns to contacted at T4 and report appears newest first.
+        macOnline = true;
+        yield* member.engine.run(supervisor.threadId, {
+          action: "report",
+          taskId: macWorkTaskId,
+          text: "Mac build ready\nDetailed private log output",
+        });
         yield* TestClock.adjust(Duration.seconds(5));
         const t4 = "1970-01-01T00:00:30.000Z";
         yield* coordinator.engine.tick;
         const afterRecover = decodeOverview(
           yield* coordinator.engine.overview({ threadId: personal.threadId }),
         );
-        expect(afterRecover.machines[1]).toEqual({
+        expect(afterRecover.machines[0]).toEqual({
           id: mac.id,
           name: "Mac",
           state: "contacted",
           lastContactAt: t4,
         });
-        expect(afterRecover.reports.map((item) => item.id)).toEqual([macTaskId, localTaskId]);
+        expect(afterRecover.reports.map((item) => item.id)).toEqual([
+          macWorkTaskId,
+          macAuditTaskId,
+        ]);
         expect(afterRecover.reports[0]!.reportPreview).toBe("Mac build ready");
         expect(JSON.stringify(afterRecover)).not.toContain("Detailed private log output");
 
@@ -2693,24 +2920,25 @@ it.effect(
         const peerCallsBeforeDelivery = peerCalls;
         yield* TestClock.adjust(Duration.seconds(5));
         yield* coordinator.engine.tick;
-        // Only Mini's still-pending task calls peerSender (1 call); Mac is already terminal and delivered locally.
+        // Only Mini's still-pending task calls peerSender (1 call); Mac tasks are already terminal and delivered locally.
         expect(peerCalls).toBe(peerCallsBeforeDelivery + 1);
         const afterDelivery = decodeOverview(
           yield* coordinator.engine.overview({ threadId: personal.threadId }),
         );
-        expect(afterDelivery.machines[1]).toEqual({
+        expect(afterDelivery.machines[0]).toEqual({
           id: mac.id,
           name: "Mac",
           state: "contacted",
           lastContactAt: t4,
         });
 
-        // Details remains the on-demand path for full request/report and never exposes local workers to personal chats.
-        const localDetails = decodeDetails(
-          yield* coordinator.engine.details(personal.threadId, localTaskId),
+        // Details remains the on-demand path for full request/report with machineId and never exposes member workers to personal chats.
+        const auditDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, macAuditTaskId),
         );
-        expect(localDetails.result).toBe("Local audit clean\nFull private supervisor report");
-        expect(localDetails.workers).toEqual([]);
+        expect(auditDetails.machineId).toBe(mac.id);
+        expect(auditDetails.result).toBe("Mac audit clean\nFull private supervisor report");
+        expect(auditDetails.workers).toEqual([]);
 
         // Archived personal main and side chats retain read-only overview access with zero peer calls or disk writes.
         coordinator.personalArchived = true;
@@ -2723,8 +2951,11 @@ it.effect(
         const archivedSide = decodeOverview(
           yield* coordinator.engine.overview({ threadId: sideChat }),
         );
-        expect(archivedMain.reports.map((item) => item.id)).toEqual([macTaskId, localTaskId]);
-        expect(archivedSide.machines[1]).toEqual({
+        expect(archivedMain.reports.map((item) => item.id)).toEqual([
+          macWorkTaskId,
+          macAuditTaskId,
+        ]);
+        expect(archivedSide.machines[0]).toEqual({
           id: mac.id,
           name: "Mac",
           state: "unknown",
@@ -2743,11 +2974,14 @@ it.effect(
         );
         expect(yield* coordinator.ledgerInode()).toBe(inodeAfterRestart);
         expect(afterRestart.machines).toEqual([
-          { id: coordinatorNetwork.id, name: "Spark", state: "local", lastContactAt: null },
           { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
           { id: mini.id, name: "Mini", state: "unknown", lastContactAt: null },
         ]);
-        expect(afterRestart.reports.map((item) => item.id)).toEqual([macTaskId, localTaskId]);
+        expect(afterRestart.reports.map((item) => item.id)).toEqual([
+          macWorkTaskId,
+          macAuditTaskId,
+        ]);
+        miniMode = "completed";
       }),
     ),
 );
@@ -2765,7 +2999,7 @@ it.effect(
         const mac = network.members[0]!;
         const harness = yield* makeHarness({ network });
         const personal = harness.personalBinding!;
-        const supervisor = harness.supervisorBinding!;
+        const spoofedSupervisor = ThreadId.make("pavra-supervisor-current");
         const sideA = ThreadId.make(
           `${PAVRA_SIDE_CHAT_PREFIX}66666666-6666-4666-8666-666666666666`,
         );
@@ -2914,7 +3148,6 @@ it.effect(
         const page1 = decodeOverview(yield* harness.engine.overview({ threadId: sideA }));
         expect(yield* harness.ledgerInode()).toBe(inodeBefore);
         expect(page1.machines).toEqual([
-          { id: network.id, name: "Spark", state: "local", lastContactAt: null },
           { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
         ]);
         expect(page1.reports).toHaveLength(PAVRA_WORK_REPORTS_PAGE_SIZE);
@@ -2976,9 +3209,11 @@ it.effect(
 
         // Owner can still fetch full details of an evicted page-3 v1 report on demand; others cannot.
         const oldestDetails = decodeDetails(yield* harness.engine.details(sideA, oldest.id));
+        expect(oldestDetails.machineId).toBe(unlinkedMachineId);
+        expect(oldestDetails.machineName).toBeNull();
         expect(oldestDetails.result).toBe("Legacy summary 0\nFull private output 0");
         expect(oldestDetails.workers).toEqual([]);
-        for (const foreignCaller of [personal.threadId, sideB, supervisor.threadId]) {
+        for (const foreignCaller of [personal.threadId, sideB, spoofedSupervisor]) {
           expect(yield* Effect.isFailure(harness.engine.details(foreignCaller, oldest.id))).toBe(
             true,
           );
@@ -3027,6 +3262,1743 @@ it.effect(
         if (Result.isFailure(oldCursorOnNewMain)) {
           expect(oldCursorOnNewMain.failure.code).toBe("invalid_request");
         }
+      }),
+    ),
+);
+
+const readAllDelivery = Effect.fn("PavraTaskEngineTest.readAllDelivery")(function* (
+  engine: PavraTaskEngine.PavraTaskEngine["Service"],
+  threadId: ThreadId,
+  taskId: string,
+  deliveryId: string,
+) {
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  let file!: PavraTaskDelivery;
+  while (true) {
+    const part = yield* engine.readDelivery(threadId, taskId, deliveryId, offset);
+    file = part.file;
+    expect(part.data.byteLength).toBeGreaterThan(0);
+    expect(part.data.byteLength).toBeLessThanOrEqual(PAVRA_TASK_DELIVERY_CHUNK_BYTES);
+    chunks.push(part.data);
+    offset += part.data.byteLength;
+    if (offset >= file.sizeBytes) break;
+  }
+  const combined = new Uint8Array(file.sizeBytes);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+  expect(sha256Hex(combined)).toBe(file.sha256);
+  return { file, bytes: combined, chunkCount: chunks.length };
+});
+
+it.effect(
+  "delivers selected output files and original worker attachments across coordinator and member hosts with multi-chunk streaming, minimal metadata, and restart persistence",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const docsProjId = ProjectId.make("proj-mac-docs");
+        const appProjId = ProjectId.make("proj-mac");
+        const macSecretHex = "44".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const macMember = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          projects: [docsProjId, appProjId],
+          coordinatorDigest: "a".repeat(64),
+        });
+
+        const workspaces = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-ws-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const docsWorkspace = NodePath.join(workspaces, "mac-docs");
+        const appWorkspace = NodePath.join(workspaces, "mac-proj");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(docsWorkspace, { recursive: true });
+          await NodeFSP.mkdir(appWorkspace, { recursive: true });
+        });
+
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          projects: [
+            {
+              id: docsProjId,
+              title: "Mac Docs",
+              workspaceRoot: docsWorkspace,
+              deletedAt: null,
+              archivedAt: null,
+            },
+            {
+              id: appProjId,
+              title: "Mac App",
+              workspaceRoot: appWorkspace,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const remoteSupervisor = member.supervisorBinding!;
+        const spaceChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}88888888-8888-4888-8888-888888888888`,
+        );
+        coordinator.registerSideChat(
+          spaceChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-88888888`),
+        );
+
+        // Cross-machine delivery from a space/side chat covering output files + original worker attachment + follow-up exclusion.
+        const spaceNotify = decodeJson(
+          (yield* coordinator.engine.run(spaceChat, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "space-files-1",
+            text: "Generate report and screenshot on Mac",
+          })).message,
+        ) as { readonly taskId: string };
+        const spaceTaskId = spaceNotify.taskId;
+        yield* coordinator.engine.tick; // sync notify -> Mac receive
+        yield* member.engine.tick; // advance notifies Mac supervisor
+
+        const spaceAssign = decodeJson(
+          (yield* member.engine.run(remoteSupervisor.threadId, {
+            action: "assign",
+            taskId: spaceTaskId,
+            projectId: docsProjId,
+            requestId: "w-space-1",
+            text: "Build docs report",
+          })).message,
+        ) as { readonly threadId: ThreadId };
+        const spaceWorkerReq = taskKey(spaceTaskId, "w-space-1");
+
+        // Worker launch prompt explains .pavra-output/<taskId>/<basename> and does not auto-create it.
+        const spaceLaunch = member.launchedWorkers.find(
+          (item) => item.threadId === spaceAssign.threadId,
+        )!;
+        expect(spaceLaunch.runtimeMode).toBe("approval-required");
+        expect(spaceLaunch.initialMessageText).toContain(
+          `${PAVRA_OUTPUT_DIR_NAME}/${spaceTaskId}/`,
+        );
+        expect(
+          yield* Effect.promise(() =>
+            NodeFSP.stat(NodePath.join(docsWorkspace, PAVRA_OUTPUT_DIR_NAME)).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        ).toBe(false);
+
+        const docsOutDir = NodePath.join(docsWorkspace, PAVRA_OUTPUT_DIR_NAME, spaceTaskId);
+        const pdfBytes = Buffer.from("%PDF-1.7\nMember report bytes\n");
+        const unselectedBytes = Buffer.from("should not be sent");
+        const attBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+        const attId = ChatAttachmentId.make(createAttachmentId(spaceAssign.threadId)!);
+        const origAttachment: ChatAttachment = {
+          type: "image",
+          id: attId,
+          name: "chart.png",
+          mimeType: "image/png",
+          sizeBytes: attBytes.byteLength,
+        };
+        const followUpAttId = ChatAttachmentId.make(createAttachmentId(spaceAssign.threadId)!);
+        const followUpAttachment: ChatAttachment = {
+          type: "image",
+          id: followUpAttId,
+          name: "followup-only.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+        };
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(docsOutDir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(docsOutDir, "report.pdf"), pdfBytes);
+          await NodeFSP.writeFile(NodePath.join(docsOutDir, "unselected.log"), unselectedBytes);
+          await NodeFSP.writeFile(
+            resolveAttachmentPath({
+              attachmentsDir: member.attachmentsDir,
+              attachment: origAttachment,
+            })!,
+            attBytes,
+          );
+          await NodeFSP.writeFile(
+            resolveAttachmentPath({
+              attachmentsDir: member.attachmentsDir,
+              attachment: followUpAttachment,
+            })!,
+            Buffer.from([1, 2, 3, 4]),
+          );
+        });
+
+        member.setRunStatus(spaceAssign.threadId, spaceWorkerReq, "completed", "Docs done", [
+          origAttachment,
+        ]);
+        // Follow-up chat attachment in the same worker thread MUST be ignored.
+        member.addFollowUpRun(spaceAssign.threadId, "Follow-up reply", [followUpAttachment]);
+
+        yield* member.engine.tick;
+        const spaceWorkerNotice = member.sentMessages.find(
+          (m) => m.messageId === MessageId.make("pavra-message-worker-result-" + spaceWorkerReq),
+        )!;
+        expect(spaceWorkerNotice.text).toContain(
+          '"deliverableFiles":["chart.png","report.pdf","unselected.log"]',
+        );
+        expect(spaceWorkerNotice.text).not.toContain("followup-only.png");
+        expect(spaceWorkerNotice.text).not.toContain(docsWorkspace);
+
+        // Selecting a follow-up chat attachment MUST fail.
+        expect(
+          yield* Effect.isFailure(
+            member.engine.run(remoteSupervisor.threadId, {
+              action: "report",
+              taskId: spaceTaskId,
+              text: "Try follow-up",
+              fileNames: ["followup-only.png"],
+            }),
+          ),
+        ).toBe(true);
+
+        // Select report.pdf + chart.png; leave unselected.log out.
+        yield* member.engine.run(remoteSupervisor.threadId, {
+          action: "report",
+          taskId: spaceTaskId,
+          text: "Docs report ready",
+          fileNames: ["report.pdf", "chart.png"],
+        });
+        yield* coordinator.engine.tick; // sync completed + deliveries to Outbox
+        yield* coordinator.engine.tick; // notify personal spaceChat
+
+        const spaceDetails = decodeDetails(
+          yield* coordinator.engine.details(spaceChat, spaceTaskId),
+        );
+        expect(spaceDetails.machineId).toBe(macMember.id);
+        expect(spaceDetails.workers).toEqual([]);
+        expect(spaceDetails.deliveries?.map((d) => d.name)).toEqual(["report.pdf", "chart.png"]);
+        expect(spaceDetails.deliveries?.map((d) => d.mimeType)).toEqual([
+          "application/pdf",
+          "image/png",
+        ]);
+        const readSpacePdf = yield* readAllDelivery(
+          coordinator.engine,
+          spaceChat,
+          spaceTaskId,
+          spaceDetails.deliveries![0]!.id,
+        );
+        expect(Buffer.from(readSpacePdf.bytes)).toEqual(pdfBytes);
+        const readSpacePng = yield* readAllDelivery(
+          coordinator.engine,
+          spaceChat,
+          spaceTaskId,
+          spaceDetails.deliveries![1]!.id,
+        );
+        expect(Buffer.from(readSpacePng.bytes)).toEqual(attBytes);
+
+        // Direct verified delivery request to member.engine.receive works, while coordinator.engine.receive denies it.
+        const directDeliveryReq = encodeJson({
+          id: spaceTaskId,
+          action: "delivery",
+          deliveryId: spaceDetails.deliveries![0]!.id,
+          offset: 0,
+        });
+        const directReply = decodeJson(yield* member.engine.receive(directDeliveryReq)) as {
+          readonly id: string;
+          readonly offset: number;
+          readonly dataBase64: string;
+        };
+        expect(directReply.id).toBe(spaceTaskId);
+        expect(directReply.offset).toBe(0);
+        expect(Buffer.from(directReply.dataBase64, "base64")).toEqual(pdfBytes);
+        const coordReceiveDenied = yield* Effect.result(
+          coordinator.engine.receive(directDeliveryReq),
+        );
+        expect(Result.isFailure(coordReceiveDenied)).toBe(true);
+        if (Result.isFailure(coordReceiveDenied)) {
+          expect(coordReceiveDenied.failure.code).toBe("capability_denied");
+        }
+
+        // Remote multi-chunk roundtrip (5 file types: png, html, pdf, zip, >1MiB apk).
+        const mainSub = yield* startSubscriber(coordinator.engine, personal.threadId);
+        const remoteNotify = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "remote-build-1",
+            text: "Build Android APK and test report on Mac",
+          })).message,
+        ) as { readonly taskId: string };
+        const remoteTaskId = remoteNotify.taskId;
+
+        yield* coordinator.engine.tick; // notify -> Mac
+        yield* member.engine.tick; // notify Mac supervisor
+        const remoteAssign = decodeJson(
+          (yield* member.engine.run(remoteSupervisor.threadId, {
+            action: "assign",
+            taskId: remoteTaskId,
+            projectId: appProjId,
+            requestId: "w-mac-1",
+            text: "Assemble APK and reports",
+          })).message,
+        ) as { readonly threadId: ThreadId };
+        const remoteWorkerReq = taskKey(remoteTaskId, "w-mac-1");
+
+        const macOutDir = NodePath.join(appWorkspace, PAVRA_OUTPUT_DIR_NAME, remoteTaskId);
+        const apkBytes = Uint8Array.from(
+          { length: PAVRA_TASK_DELIVERY_CHUNK_BYTES * 2 + 17_321 },
+          (_, i) => (i * 73 + 19) & 0xff,
+        );
+        const remoteFiles: ReadonlyArray<readonly [string, Uint8Array, string]> = [
+          ["preview.png", Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 9, 8, 7]), "image/png"],
+          [
+            "test-report.html",
+            new TextEncoder().encode("<html><body>all passed</body></html>"),
+            "text/html",
+          ],
+          ["notes.pdf", new TextEncoder().encode("%PDF-1.7\nRelease notes"), "application/pdf"],
+          ["logs.zip", Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 1, 2, 3]), "application/zip"],
+          ["pavra-arm64.apk", apkBytes, "application/vnd.android.package-archive"],
+        ];
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(macOutDir, { recursive: true });
+          for (const [name, data] of remoteFiles) {
+            await NodeFSP.writeFile(NodePath.join(macOutDir, name), data);
+          }
+          await NodeFSP.writeFile(NodePath.join(macOutDir, "extra-unselected.txt"), "skip me");
+        });
+        member.setRunStatus(remoteAssign.threadId, remoteWorkerReq, "completed", "Built APK");
+        yield* member.engine.tick;
+
+        yield* member.engine.run(remoteSupervisor.threadId, {
+          action: "report",
+          taskId: remoteTaskId,
+          text: "Mac build succeeded",
+          fileNames: remoteFiles.map(([name]) => name),
+        });
+        yield* coordinator.engine.tick; // sync completed + deliveries from Mac
+        yield* coordinator.engine.tick; // deliver personal completion update
+
+        // Verify subscribe, overview, details, model status, personal notice, and ledger minimize metadata.
+        const subSnap = yield* coordinator.engine
+          .subscribe(personal.threadId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        const remoteSummary = subSnap.find((item) => item.id === remoteTaskId)!;
+        expect(remoteSummary.deliveryCount).toBe(5);
+        expect(JSON.stringify(remoteSummary)).not.toContain("pavra-arm64.apk");
+        expect(JSON.stringify(remoteSummary)).not.toContain(appWorkspace);
+        expect(JSON.stringify(remoteSummary)).not.toContain(appProjId);
+        expect(JSON.stringify(remoteSummary)).not.toContain(remoteAssign.threadId);
+
+        const overview = decodeOverview(
+          yield* coordinator.engine.overview({ threadId: personal.threadId }),
+        );
+        expect(overview.reports[0]!.deliveryCount).toBe(5);
+        expect(JSON.stringify(overview)).not.toContain("pavra-arm64.apk");
+
+        const statusView = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "status",
+            taskId: remoteTaskId,
+          })).message,
+        ) as { readonly deliveredFiles?: readonly string[] };
+        expect(statusView.deliveredFiles).toEqual(remoteFiles.map(([name]) => name));
+        expect(JSON.stringify(statusView)).not.toContain(appWorkspace);
+        expect(JSON.stringify(statusView)).not.toContain(appProjId);
+        expect(JSON.stringify(statusView)).not.toContain(remoteAssign.threadId);
+
+        const personalNotice = coordinator.sentMessages.find(
+          (m) => m.messageId === MessageId.make("pavra-message-result-" + remoteTaskId),
+        )!;
+        expect(personalNotice.text).toContain('"deliveredFiles"');
+        expect(personalNotice.text).toContain("pavra-arm64.apk");
+        expect(personalNotice.text).not.toContain("extra-unselected.txt");
+        expect(personalNotice.text).not.toContain(appWorkspace);
+        expect(personalNotice.text).not.toContain(appProjId);
+        expect(personalNotice.text).not.toContain(remoteAssign.threadId);
+        expect(personalNotice.text).not.toContain(encodeBase64(apkBytes.subarray(0, 64)));
+
+        const rawLedger = (yield* coordinator.readRawLedger()) as {
+          readonly inbox: unknown;
+          readonly outbox: unknown;
+        };
+        expect(rawLedger.inbox).toEqual([]);
+        expect(JSON.stringify(rawLedger)).not.toContain(docsWorkspace);
+        expect(JSON.stringify(rawLedger)).not.toContain(appWorkspace);
+        const rawOutbox = JSON.stringify(rawLedger.outbox);
+        expect(rawOutbox).not.toContain("deliverySources");
+        expect(rawOutbox).not.toContain(appProjId);
+        expect(rawOutbox).not.toContain(docsProjId);
+        expect(rawOutbox).not.toContain(remoteAssign.threadId);
+        expect(rawOutbox).not.toContain(spaceAssign.threadId);
+
+        const remoteDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, remoteTaskId),
+        );
+        expect(remoteDetails.machineId).toBe(macMember.id);
+        expect(remoteDetails.deliveries).toHaveLength(5);
+        for (const [index, [name, expectedBytes, expectedMime]] of remoteFiles.entries()) {
+          const entry = remoteDetails.deliveries![index]!;
+          expect(entry.name).toBe(name);
+          expect(entry.mimeType).toBe(expectedMime);
+          expect(entry.sizeBytes).toBe(expectedBytes.byteLength);
+          expect(entry.sha256).toBe(sha256Hex(expectedBytes));
+          const read = yield* readAllDelivery(
+            coordinator.engine,
+            personal.threadId,
+            remoteTaskId,
+            entry.id,
+          );
+          expect(read.bytes).toEqual(expectedBytes);
+          if (name === "pavra-arm64.apk") {
+            expect(read.chunkCount).toBe(3);
+          }
+        }
+
+        // Unaligned offset mid-block still verifies block hash and returns exact tail of block.
+        const apkDelivery = remoteDetails.deliveries![4]!;
+        const unalignedOffset = 12345;
+        const unalignedChunk = yield* coordinator.engine.readDelivery(
+          personal.threadId,
+          remoteTaskId,
+          apkDelivery.id,
+          unalignedOffset,
+        );
+        expect(unalignedChunk.data).toEqual(
+          apkBytes.subarray(unalignedOffset, PAVRA_TASK_DELIVERY_CHUNK_BYTES),
+        );
+
+        // Restart both coordinator and member: readDelivery continues working from the v1 ledger.
+        yield* mainSub.stop;
+        const restartedMember = yield* member.recreateEngine();
+        coordinator.setPeerSender((_peer, body) => restartedMember.receive(body));
+        const restartedCoordinator = yield* coordinator.recreateEngine();
+
+        const afterRestartRemote = yield* readAllDelivery(
+          restartedCoordinator,
+          personal.threadId,
+          remoteTaskId,
+          apkDelivery.id,
+        );
+        expect(afterRestartRemote.bytes).toEqual(apkBytes);
+
+        const afterRestartSpace = yield* readAllDelivery(
+          restartedCoordinator,
+          spaceChat,
+          spaceTaskId,
+          spaceDetails.deliveries![0]!.id,
+        );
+        expect(Buffer.from(afterRestartSpace.bytes)).toEqual(pdfBytes);
+      }),
+    ),
+);
+
+it.effect(
+  "enforces strict authorization, revocation, tampering, and file-change rejection on readDelivery and report",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projId = ProjectId.make("proj-auth");
+        const macSecretHex = "55".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [projId],
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const macMember = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          projects: [projId],
+          coordinatorDigest: "b".repeat(64),
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-auth-ws-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          projects: [
+            {
+              id: projId,
+              title: "Auth Proj",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: projId,
+              title: "Auth Proj",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const unbound = yield* makeHarness({ network: null });
+        const personal = coordinator.personalBinding!;
+        const sideChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}99999999-9999-4999-8999-999999999999`,
+        );
+        coordinator.registerSideChat(
+          sideChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-99999999`),
+        );
+
+        // Dispatch a task to Mac and complete with report.txt.
+        const notify = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "auth-1",
+            text: "Produce report.txt",
+          })).message,
+        ) as { readonly taskId: string };
+        const taskId = notify.taskId;
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
+
+        // Report with fileNames before any worker exists MUST fail.
+        expect(
+          yield* Effect.isFailure(
+            member.engine.run(member.supervisorBinding!.threadId, {
+              action: "report",
+              taskId,
+              text: "No workers",
+              fileNames: ["report.txt"],
+            }),
+          ),
+        ).toBe(true);
+
+        // fileNames on non-report actions MUST fail.
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "status",
+              taskId,
+              fileNames: ["report.txt"],
+            }),
+          ),
+        ).toBe(true);
+
+        const assigned = decodeJson(
+          (yield* member.engine.run(member.supervisorBinding!.threadId, {
+            action: "assign",
+            taskId,
+            projectId: projId,
+            requestId: "w1",
+            text: "Write report",
+          })).message,
+        ) as { readonly threadId: ThreadId };
+        const workerReq = taskKey(taskId, "w1");
+        const outDir = NodePath.join(wsRoot, PAVRA_OUTPUT_DIR_NAME, taskId);
+        const filePath = NodePath.join(outDir, "report.txt");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(outDir, { recursive: true });
+          await NodeFSP.writeFile(filePath, "ORIGINAL-CONTENT");
+        });
+        member.setRunStatus(assigned.threadId, workerReq, "completed", "Done");
+        yield* member.engine.tick;
+
+        // Reject > 6 files, duplicate names, and traversal names.
+        expect(
+          yield* Effect.isFailure(
+            member.engine.run(member.supervisorBinding!.threadId, {
+              action: "report",
+              taskId,
+              text: "Too many",
+              fileNames: Array.from(
+                { length: PAVRA_TASK_DELIVERIES_MAX + 1 },
+                (_, i) => `f${i}.txt`,
+              ),
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            member.engine.run(member.supervisorBinding!.threadId, {
+              action: "report",
+              taskId,
+              text: "Dup",
+              fileNames: ["report.txt", "report.txt"],
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            member.engine.run(member.supervisorBinding!.threadId, {
+              action: "report",
+              taskId,
+              text: "Traversal",
+              fileNames: ["../report.txt"],
+            }),
+          ),
+        ).toBe(true);
+
+        // Valid report succeeds.
+        yield* member.engine.run(member.supervisorBinding!.threadId, {
+          action: "report",
+          taskId,
+          text: "Completed",
+          fileNames: ["report.txt"],
+        });
+        yield* coordinator.engine.tick;
+
+        const details = decodeDetails(yield* coordinator.engine.details(personal.threadId, taskId));
+        const delivery = details.deliveries![0]!;
+
+        // Unauthorized callers & invalid offsets MUST be denied/rejected.
+        for (const call of [
+          unbound.engine.readDelivery(personal.threadId, taskId, delivery.id, 0),
+          member.engine.readDelivery(member.supervisorBinding!.threadId, taskId, delivery.id, 0),
+          coordinator.engine.readDelivery(
+            ThreadId.make("pavra-supervisor-current"),
+            taskId,
+            delivery.id,
+            0,
+          ),
+          coordinator.engine.readDelivery(sideChat, taskId, delivery.id, 0),
+          coordinator.engine.readDelivery(personal.threadId, taskId, taskKey("wrong"), 0),
+          coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, -1),
+          coordinator.engine.readDelivery(
+            personal.threadId,
+            taskId,
+            delivery.id,
+            delivery.sizeBytes,
+          ),
+          coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, 1.5),
+        ]) {
+          expect(yield* Effect.isFailure(call)).toBe(true);
+        }
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.receive(
+              encodeJson({ id: taskId, action: "delivery", deliveryId: delivery.id, offset: 0 }),
+            ),
+          ),
+        ).toBe(true);
+
+        // Tampered remote peer responses (bad base64, wrong hash, mismatched metadata) MUST fail.
+        coordinator.setPeerSender(() =>
+          Effect.succeed(
+            encodeJson({
+              id: taskId,
+              file: delivery,
+              offset: 0,
+              dataBase64: encodeBase64(Buffer.from("TAMPERED-CONTENT")),
+            }),
+          ),
+        );
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, 0),
+          ),
+        ).toBe(true);
+
+        coordinator.setPeerSender(() =>
+          Effect.succeed(
+            encodeJson({
+              id: taskId,
+              file: { ...delivery, name: "other.txt" },
+              offset: 0,
+              dataBase64: encodeBase64(Buffer.from("ORIGINAL-CONTENT")),
+            }),
+          ),
+        );
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, 0),
+          ),
+        ).toBe(true);
+
+        // Restore real peer forwarding and verify baseline read works.
+        coordinator.setPeerSender((_peer, body) => member.engine.receive(body));
+        const ok = yield* coordinator.engine.readDelivery(
+          personal.threadId,
+          taskId,
+          delivery.id,
+          0,
+        );
+        expect(Buffer.from(ok.data).toString("utf8")).toBe("ORIGINAL-CONTENT");
+
+        // Archiving the project revokes readDelivery; unarchiving restores it.
+        member.projects.get(projId)!.archivedAt = "2026-12-15T00:00:00.000Z";
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, 0),
+          ),
+        ).toBe(true);
+        member.projects.get(projId)!.archivedAt = null;
+
+        // Rotating supervisor binding revokes readDelivery; restoring re-allows it.
+        const origSup = member.supervisorBinding!;
+        member.supervisorBinding = { ...origSup, threadId: ThreadId.make("pavra-supervisor-new") };
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, 0),
+          ),
+        ).toBe(true);
+        member.supervisorBinding = origSup;
+
+        // Deleting worker thread revokes readDelivery; restoring re-allows it.
+        const workerThread = member.threads.get(assigned.threadId)!;
+        workerThread.deletedAt = DateTime.makeUnsafe("2026-12-15T00:00:00.000Z");
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, 0),
+          ),
+        ).toBe(true);
+        workerThread.deletedAt = null;
+
+        // Replacing or modifying the file on disk rejects readDelivery.
+        yield* Effect.promise(() => NodeFSP.writeFile(filePath, "MODIFIED-CONTENT"));
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.readDelivery(personal.threadId, taskId, delivery.id, 0),
+          ),
+        ).toBe(true);
+      }),
+    ),
+);
+
+it.effect(
+  "stays compatible with older peers and never blocks the engine lock during report hashing or delivery transfer",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projId = ProjectId.make("proj-nonblock");
+        const macSecretHex = "66".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const macMember = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          projects: [projId],
+          coordinatorDigest: "d".repeat(64),
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-nb-ws-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+
+        let gateProjectRead = false;
+        const hashEntered = yield* Deferred.make<void>();
+        const releaseHash = yield* Deferred.make<void>();
+        const transferEntered = yield* Deferred.make<void>();
+        const releaseTransfer = yield* Deferred.make<void>();
+
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          projects: [
+            {
+              id: projId,
+              title: "NonBlock",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          onGetProject: () =>
+            Effect.suspend(() => {
+              if (!gateProjectRead) return Effect.void;
+              gateProjectRead = false;
+              return Deferred.succeed(hashEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseHash)),
+              );
+            }),
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+        });
+        const personal = coordinator.personalBinding!;
+        const memberSupervisor = member.supervisorBinding!;
+
+        // 1. Old member compatibility: returns v1 reply without deliveries and rejects action:"delivery".
+        coordinator.setPeerSender((_peer, body) =>
+          Effect.sync(() => {
+            const req = decodeJson(body) as { readonly id: string; readonly action: string };
+            if (req.action === "delivery") {
+              throw new Error("Unsupported action on old peer");
+            }
+            return encodeJson({ id: req.id, status: "completed", result: "Legacy peer ok" });
+          }),
+        );
+        const legacyTask = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "legacy-peer-1",
+            text: "Run on old Mac",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        const legacyDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, legacyTask.taskId),
+        );
+        expect(legacyDetails.machineId).toBe(macMember.id);
+        expect(legacyDetails.status).toBe("completed");
+        expect(legacyDetails.result).toBe("Legacy peer ok");
+        expect("deliveries" in legacyDetails).toBe(false);
+
+        // 2. Non-blocking global lock on member during `report` file hashing.
+        coordinator.setPeerSender((_peer, body) => member.engine.receive(body));
+        const memberTask = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "nb-hash-1",
+            text: "Member heavy report",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
+        const assigned = decodeJson(
+          (yield* member.engine.run(memberSupervisor.threadId, {
+            action: "assign",
+            taskId: memberTask.taskId,
+            projectId: projId,
+            requestId: "w-nb",
+            text: "Generate bundle.zip",
+          })).message,
+        ) as { readonly threadId: ThreadId };
+        const workerReq = taskKey(memberTask.taskId, "w-nb");
+        const outDir = NodePath.join(wsRoot, PAVRA_OUTPUT_DIR_NAME, memberTask.taskId);
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(outDir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(outDir, "bundle.zip"), Buffer.from("ZIPDATA"));
+        });
+        member.setRunStatus(assigned.threadId, workerReq, "completed", "Done");
+        yield* member.engine.tick;
+
+        gateProjectRead = true;
+        const reportFiber = yield* member.engine
+          .run(memberSupervisor.threadId, {
+            action: "report",
+            taskId: memberTask.taskId,
+            text: "Done with zip",
+            fileNames: ["bundle.zip"],
+          })
+          .pipe(Effect.forkScoped);
+
+        // Wait until report has entered its unlocked file-preparation phase.
+        yield* Deferred.await(hashEntered);
+        // Concurrent member engine operations that acquire `locked` MUST complete immediately while report hashes!
+        const concurrentStatus = yield* member.engine.run(memberSupervisor.threadId, {
+          action: "status",
+          taskId: memberTask.taskId,
+        });
+        expect(concurrentStatus.message).toContain(memberTask.taskId);
+        const concurrentDetails = yield* member.engine.details(
+          memberSupervisor.threadId,
+          memberTask.taskId,
+        );
+        expect(concurrentDetails.id).toBe(memberTask.taskId);
+
+        gateProjectRead = false;
+        yield* Deferred.succeed(releaseHash, undefined);
+        yield* Fiber.join(reportFiber);
+
+        // 3. Non-blocking global lock during remote `readDelivery` peer transfer.
+        const remotePayload = Buffer.from("REMOTE-BYTES");
+        const remoteDelivery: PavraTaskDelivery = {
+          id: taskKey("nb-del"),
+          name: "remote.txt",
+          mimeType: "text/plain",
+          sizeBytes: remotePayload.byteLength,
+          sha256: sha256Hex(remotePayload),
+        };
+        coordinator.setPeerSender((_peer, body) =>
+          Effect.gen(function* () {
+            const req = decodeJson(body) as {
+              readonly id: string;
+              readonly action: string;
+              readonly offset?: number;
+            };
+            if (req.action === "delivery") {
+              yield* Deferred.succeed(transferEntered, undefined);
+              yield* Deferred.await(releaseTransfer);
+              return encodeJson({
+                id: req.id,
+                file: remoteDelivery,
+                offset: req.offset ?? 0,
+                dataBase64: encodeBase64(remotePayload),
+              });
+            }
+            return encodeJson({
+              id: req.id,
+              status: "completed",
+              result: "Remote ready",
+              deliveries: [remoteDelivery],
+            });
+          }),
+        );
+        const remoteTask = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "nb-xfer-1",
+            text: "Remote transfer task",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+
+        const transferFiber = yield* coordinator.engine
+          .readDelivery(personal.threadId, remoteTask.taskId, remoteDelivery.id, 0)
+          .pipe(Effect.forkScoped);
+
+        yield* Deferred.await(transferEntered);
+        // Concurrent locked operations MUST complete while peer delivery transfer is in flight!
+        const concurrentOverview = yield* coordinator.engine.overview({
+          threadId: personal.threadId,
+        });
+        expect(concurrentOverview.threadId).toBe(personal.threadId);
+        const concurrentStatus2 = yield* coordinator.engine.run(personal.threadId, {
+          action: "status",
+          taskId: remoteTask.taskId,
+        });
+        expect(concurrentStatus2.message).toContain("remote.txt");
+
+        yield* Deferred.succeed(releaseTransfer, undefined);
+        const transferred = yield* Fiber.join(transferFiber);
+        expect(Buffer.from(transferred.data)).toEqual(remotePayload);
+      }),
+    ),
+);
+
+it.effect(
+  "dispatches one authorized slot through the real scheduler and task ledger after downtime",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-01T12:00:00.000Z"));
+        const secretHex = "77".repeat(32);
+        const network = buildNetwork({
+          role: "coordinator",
+          name: "Host",
+          members: [{ name: "Builder", secretHex }],
+        });
+        const target = network.members[0]!;
+        const member = yield* makeHarness({
+          network: buildNetwork({
+            role: "member",
+            name: target.name,
+            secretHex,
+            coordinatorDigest: sha256Hex(new TextEncoder().encode(target.token)),
+          }),
+        });
+        const host = yield* makeHarness({
+          network,
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const threadId = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+        );
+        host.registerSideChat(threadId, ProjectId.make("pavra-home-side-scheduled"));
+        const start = (engine: typeof host.engine) =>
+          PavraRoutines.make.pipe(
+            Effect.provideService(ServerConfig, host.serverConfig),
+            Effect.provideService(PavraAssistant, host.assistantService),
+            Effect.provideService(PavraTaskEngine.PavraTaskEngine, engine),
+          );
+        const initial = yield* start(host.engine);
+        const proposal = yield* initial.propose(threadId, {
+          machineId: target.id,
+          text: "Run the approved checks",
+          schedule: { repeat: "daily", startAt: "2026-12-01T13:00:00.000Z", timeZone: "UTC" },
+          requestId: "proposal-1",
+        });
+        expect((yield* host.engine.overview({ threadId })).reports).toEqual([]);
+        expect(member.sentMessages).toHaveLength(0);
+        const confirmed = yield* initial.update({
+          threadId,
+          revision: 1,
+          change: { action: "decide", decision: "accept", id: proposal.id },
+        });
+        expect(confirmed.items[0]?.runs).toEqual([]);
+        yield* TestClock.setTime(Date.parse("2026-12-04T12:00:00.000Z"));
+        const restarted = yield* host.recreateEngine();
+        yield* Effect.gen(function* () {
+          const live = yield* start(restarted);
+          const snapshot = Option.getOrThrow(
+            yield* live.subscribe(threadId).pipe(
+              Stream.filter((value) => value.items[0]?.runs.length === 1),
+              Stream.runHead,
+            ),
+          );
+          const item = snapshot.items[0]!;
+          expect(item.nextAt).toBe("2026-12-04T13:00:00.000Z");
+          expect(item.runs[0]?.outcome).toBe("submitted");
+          const id = item.runs[0]!.taskId!;
+          yield* restarted.tick;
+          yield* member.engine.tick;
+          expect(member.sentMessages.map((m) => m.threadId)).toEqual([
+            member.supervisorBinding!.threadId,
+          ]);
+          expect((yield* restarted.details(threadId, id)).text).toBe(proposal.text);
+          expect(
+            yield* Effect.isFailure(restarted.details(host.personalBinding!.threadId, id)),
+          ).toBe(true);
+
+          // A new slot cannot dispatch while the original task is still active.
+          yield* TestClock.setTime(Date.parse("2026-12-04T13:00:01.000Z"));
+          yield* TestClock.adjust("10 seconds");
+          const after = Option.getOrThrow(yield* live.subscribe(threadId).pipe(Stream.runHead));
+          expect(after.items[0]?.runs.map((run) => run.outcome)).toEqual(["skipped", "submitted"]);
+          expect(yield* host.readRawLedger()).toMatchObject({
+            outbox: [{ id, assistant: threadId, machineId: target.id, routine: true }],
+          });
+          expect(host.sentMessages).toEqual([]);
+        }).pipe(Effect.provide(Scheduler.layer));
+      }),
+    ),
+);
+
+it.effect(
+  "handles internal routine tasks without triggering extra personal agent turns while preserving ownership, idempotency, restart persistence, and manual dispatch",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const projId = ProjectId.make("proj-routine");
+        const macSecretHex = "77".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [projId],
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const macMember = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          projects: [projId],
+          coordinatorDigest: sha256Hex(new TextEncoder().encode(macMember.token)),
+        });
+        const wsRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-rt-ws-"))),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          projects: [
+            {
+              id: projId,
+              title: "Nightly",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: projId,
+              title: "Nightly",
+              workspaceRoot: wsRoot,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const sideChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+        );
+        const sideEntry = coordinator.registerSideChat(
+          sideChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-aaaaaaaa`),
+        );
+
+        // Reject routine on non-notify actions, invalid routine value, coordinator self target, archived chat, and supervisor caller.
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "status",
+              routine: true,
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "notify",
+              machineId: macMember.id,
+              requestId: "bad-routine-val",
+              text: "Invalid flag",
+              routine: false as unknown as true,
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "notify",
+              machineId: coordinatorNetwork.id,
+              requestId: "self-routine",
+              text: "Never run on coordinator",
+              routine: true,
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            member.engine.run(member.supervisorBinding!.threadId, {
+              action: "notify",
+              machineId: macMember.id,
+              requestId: "sup-routine",
+              text: "Not allowed",
+              routine: true,
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(ThreadId.make("pavra-supervisor-current"), {
+              action: "notify",
+              machineId: macMember.id,
+              requestId: "spoof-sup-routine",
+              text: "Not allowed",
+              routine: true,
+            }),
+          ),
+        ).toBe(true);
+        sideEntry.archived = true;
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(sideChat, {
+              action: "notify",
+              machineId: macMember.id,
+              requestId: "archived-routine",
+              text: "Archived chat",
+              routine: true,
+            }),
+          ),
+        ).toBe(true);
+        sideEntry.archived = false;
+
+        // 1. Routine dispatch in sideChat: idempotent with routine:true, rejects switching to non-routine.
+        const routineNotifyInput = {
+          action: "notify" as const,
+          machineId: macMember.id,
+          requestId: "nightly-1",
+          text: "Run nightly build check",
+          routine: true as const,
+        };
+        const created = decodeJson(
+          (yield* coordinator.engine.run(sideChat, routineNotifyInput)).message,
+        ) as { readonly taskId: string };
+        const routineTaskId = created.taskId;
+        const retried = decodeJson(
+          (yield* coordinator.engine.run(sideChat, routineNotifyInput)).message,
+        ) as { readonly taskId: string };
+        expect(retried.taskId).toBe(routineTaskId);
+
+        // Duplicate requestId MUST NOT flip routine true -> undefined!
+        const flipToManual = yield* Effect.result(
+          coordinator.engine.run(sideChat, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "nightly-1",
+            text: "Run nightly build check",
+          }),
+        );
+        expect(Result.isFailure(flipToManual)).toBe(true);
+        if (Result.isFailure(flipToManual)) {
+          expect(flipToManual.failure.code).toBe("invalid_request");
+        }
+
+        // Conversely, manual dispatch MUST NOT flip routine undefined -> true!
+        const manualCreated = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "manual-1",
+            text: "Manual check",
+          })).message,
+        ) as { readonly taskId: string };
+        const flipToRoutine = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "manual-1",
+            text: "Manual check",
+            routine: true,
+          }),
+        );
+        expect(Result.isFailure(flipToRoutine)).toBe(true);
+        if (Result.isFailure(flipToRoutine)) {
+          expect(flipToRoutine.failure.code).toBe("invalid_request");
+        }
+
+        // Routine task stays strictly owned by sideChat (main chat cannot inspect or cancel it).
+        expect(
+          yield* Effect.isFailure(coordinator.engine.details(personal.threadId, routineTaskId)),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(
+            coordinator.engine.run(personal.threadId, {
+              action: "status",
+              taskId: routineTaskId,
+            }),
+          ),
+        ).toBe(true);
+
+        // Dispatch reaches Mac supervisor, launches approval-required worker, and completes across coordinator restart.
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
+        const workerAssigned = decodeJson(
+          (yield* member.engine.run(member.supervisorBinding!.threadId, {
+            action: "assign",
+            taskId: routineTaskId,
+            projectId: projId,
+            requestId: "w-rt-1",
+            text: "Run nightly tests",
+          })).message,
+        ) as { readonly threadId: ThreadId };
+        const workerReq = taskKey(routineTaskId, "w-rt-1");
+        expect(
+          member.launchedWorkers.find((w) => w.threadId === workerAssigned.threadId)?.runtimeMode,
+        ).toBe("approval-required");
+
+        const outDir = NodePath.join(wsRoot, PAVRA_OUTPUT_DIR_NAME, routineTaskId);
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(outDir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(outDir, "nightly.log"), "ALL GREEN");
+        });
+        member.setRunStatus(workerAssigned.threadId, workerReq, "completed", "All green");
+        yield* member.engine.tick;
+        yield* member.engine.run(member.supervisorBinding!.threadId, {
+          action: "report",
+          taskId: routineTaskId,
+          text: "Nightly passed",
+          fileNames: ["nightly.log"],
+        });
+
+        // Also complete manual task on Mac to prove manual path STILL notifies personal chat.
+        yield* member.engine.run(member.supervisorBinding!.threadId, {
+          action: "report",
+          taskId: manualCreated.taskId,
+          text: "Manual passed",
+        });
+
+        // Restart coordinator BEFORE syncing terminal status: routine:true must persist from v1 ledger!
+        const restarted = yield* coordinator.recreateEngine();
+        yield* restarted.tick; // syncs both completed tasks
+        yield* restarted.tick; // delivers manual task to personal chat; routine task MUST NOT trigger tell!
+
+        // ZERO personal chat messages sent for routineTaskId!
+        expect(coordinator.sentMessages.filter((m) => m.threadId === sideChat)).toEqual([]);
+        // Manual task STILL delivered normally to main personal chat!
+        expect(
+          coordinator.sentMessages.some(
+            (m) =>
+              m.threadId === personal.threadId &&
+              m.messageId === MessageId.make("pavra-message-result-" + manualCreated.taskId),
+          ),
+        ).toBe(true);
+
+        // Routine result, progress, overview, and delivery read STILL work for sideChat!
+        const routineDetails = decodeDetails(yield* restarted.details(sideChat, routineTaskId));
+        expect(routineDetails.status).toBe("completed");
+        expect(routineDetails.result).toBe("Nightly passed");
+        expect(routineDetails.deliveries).toHaveLength(1);
+        expect("routine" in routineDetails).toBe(false);
+        const routineOverview = decodeOverview(yield* restarted.overview({ threadId: sideChat }));
+        expect(routineOverview.reports.map((r) => r.id)).toEqual([routineTaskId]);
+        expect(routineOverview.reports[0]!.deliveryCount).toBe(1);
+        const routineFile = yield* readAllDelivery(
+          restarted,
+          sideChat,
+          routineTaskId,
+          routineDetails.deliveries![0]!.id,
+        );
+        expect(Buffer.from(routineFile.bytes).toString("utf8")).toBe("ALL GREEN");
+
+        const hostDirect = directDelivery(coordinatorNetwork, restarted);
+        const memberDirect = directDelivery(memberNetwork, member.engine);
+        const grant = {
+          threadId: sideChat,
+          taskId: routineTaskId,
+          deliveryId: routineDetails.deliveries![0]!.id,
+        };
+        expect(
+          yield* Effect.isFailure(hostDirect.authorize({ ...grant, threadId: personal.threadId })),
+        ).toBe(true);
+        const ticket = yield* hostDirect.authorize(grant);
+        expect((yield* memberDirect.readMember({ ticket, offset: 0 })).data).toBe(
+          encodeBase64(routineFile.bytes),
+        );
+        member.projects.get(projId)!.archivedAt = "2026-12-14T00:00:00.000Z";
+        expect(yield* Effect.isFailure(memberDirect.readMember({ ticket, offset: 0 }))).toBe(true);
+        member.projects.get(projId)!.archivedAt = null;
+
+        // 2. Routine task failure & cancellation ALSO preserve status/result with zero personal agent turns!
+        const failedRoutine = decodeJson(
+          (yield* restarted.run(sideChat, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "nightly-fail",
+            text: "Will fail",
+            routine: true,
+          })).message,
+        ) as { readonly taskId: string };
+        yield* restarted.tick;
+        yield* member.engine.tick;
+        member.setRunStatus(
+          member.supervisorBinding!.threadId,
+          "notice-" + failedRoutine.taskId,
+          "failed",
+        );
+        yield* member.engine.tick; // marks inbox failed
+        yield* restarted.tick; // syncs failed status
+        yield* restarted.tick; // extra tick must not tell sideChat
+
+        const failedDetails = decodeDetails(
+          yield* restarted.details(sideChat, failedRoutine.taskId),
+        );
+        expect(failedDetails.status).toBe("failed");
+        expect(failedDetails.result).toContain("Supervisor run ended without a report");
+
+        const cancelledRoutine = decodeJson(
+          (yield* restarted.run(sideChat, {
+            action: "notify",
+            machineId: macMember.id,
+            requestId: "nightly-cancel",
+            text: "Cancel before sync",
+            routine: true,
+          })).message,
+        ) as { readonly taskId: string };
+        yield* restarted.run(sideChat, { action: "cancel", taskId: cancelledRoutine.taskId });
+        yield* restarted.tick;
+        const cancelledDetails = decodeDetails(
+          yield* restarted.details(sideChat, cancelledRoutine.taskId),
+        );
+        expect(cancelledDetails.status).toBe("cancelled");
+
+        // Still ZERO native.tell calls to sideChat across completed, failed, and cancelled routine tasks!
+        expect(coordinator.sentMessages.filter((m) => m.threadId === sideChat)).toEqual([]);
+      }),
+    ),
+);
+
+it.effect(
+  "atomically cleans legacy coordinator local tasks on startup and load while preserving member tasks and denying coordinator supervisor execution",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const localProjId = ProjectId.make("proj-legacy-coord");
+        const macSecretHex = "88".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          // Intentionally keep legacy wildcard projects to prove coordinator never authorizes local execution.
+          projects: ["*"],
+          members: [{ name: "Mac", secretHex: macSecretHex }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const legacySupervisorBinding: Binding = {
+          version: 1,
+          launched: true,
+          id: "33333333-3333-4333-8333-333333333333",
+          projectId: ProjectId.make("pavra-home-supervisor"),
+          threadId: ThreadId.make("pavra-supervisor-legacy-host"),
+        };
+
+        let peerCalls = 0;
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          supervisorBinding: legacySupervisorBinding,
+          // Simulate a stale coordinator feature/binding to verify defense-in-depth inside PavraTaskEngine & nativeTasks.
+          legacyCoordinatorSupervisorFeature: true,
+          projects: [{ id: localProjId, title: "Host Repo", deletedAt: null, archivedAt: null }],
+          peerSender: () => {
+            peerCalls += 1;
+            return Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Unexpected peer send during cleanup.",
+              }),
+            );
+          },
+        });
+        const personal = coordinator.personalBinding!;
+        const sideChat = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb`,
+        );
+        coordinator.registerSideChat(
+          sideChat,
+          ProjectId.make(`pavra-home-side-${personal.id}-bbbbbbbb`),
+        );
+
+        const siblingSecretPath = NodePath.join(coordinator.secretsDir, "keep-me.json");
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(siblingSecretPath, '{"ok":true}', { mode: 0o600 }),
+        );
+
+        const removedMemberId = taskKey("machine", "removed-member");
+        const memberActive: Outbox = {
+          id: taskKey("member-active"),
+          text: "Member active work",
+          machineId: mac.id,
+          status: "working",
+          assistant: personal.threadId,
+          attempted: true,
+          returned: false,
+          updatedAt: "2026-12-15T00:00:02.000Z",
+          history: [
+            { status: "pending", at: "2026-12-15T00:00:01.000Z" },
+            { status: "working", at: "2026-12-15T00:00:02.000Z" },
+          ],
+        };
+        const memberDelivery: PavraTaskDelivery = {
+          id: taskKey("member-del"),
+          name: "release.pdf",
+          mimeType: "application/pdf",
+          sizeBytes: 128,
+          sha256: taskKey("member-del-sha"),
+        };
+        const memberCompleted: Outbox = {
+          id: taskKey("member-done"),
+          text: "Member completed work",
+          machineId: mac.id,
+          status: "completed",
+          assistant: sideChat,
+          attempted: true,
+          returned: true,
+          routine: true,
+          result: "Mac finished cleanly",
+          deliveries: [memberDelivery],
+          updatedAt: "2026-12-15T00:00:04.000Z",
+          history: [
+            { status: "pending", at: "2026-12-15T00:00:03.000Z" },
+            { status: "completed", at: "2026-12-15T00:00:04.000Z" },
+          ],
+        };
+        const unlinkedMemberCompleted: Outbox = {
+          id: taskKey("unlinked-done"),
+          text: "Old unlinked member work",
+          machineId: removedMemberId,
+          status: "completed",
+          assistant: personal.threadId,
+          attempted: true,
+          returned: true,
+          result: "Historic report",
+        };
+        const legacySelfPending: Outbox = {
+          id: taskKey("legacy-self-pending"),
+          text: "Old local pending",
+          machineId: coordinatorNetwork.id,
+          status: "pending",
+          assistant: personal.threadId,
+          attempted: false,
+          returned: false,
+        };
+        const legacySelfCompleted: Outbox = {
+          id: taskKey("legacy-self-done"),
+          text: "Old local completed",
+          machineId: coordinatorNetwork.id,
+          status: "completed",
+          assistant: sideChat,
+          attempted: true,
+          returned: true,
+          result: "Old local result",
+          deliveries: [
+            {
+              id: taskKey("self-del"),
+              name: "old.pdf",
+              mimeType: "application/pdf",
+              sizeBytes: 64,
+              sha256: taskKey("self-del-sha"),
+            },
+          ],
+        };
+        const legacyInboxRow: Inbox = {
+          id: taskKey("legacy-local-inbox"),
+          text: "Old local inbox work",
+          status: "working",
+          supervisor: legacySupervisorBinding.threadId,
+          notified: true,
+          workers: [
+            {
+              request: taskKey("legacy-local-inbox", "w1"),
+              threadId: ThreadId.make("pavra-worker-" + taskKey("legacy-local-inbox", "w1")),
+              projectId: localProjId,
+              text: "Old worker",
+              started: true,
+              returned: false,
+            },
+          ],
+        };
+
+        const dirtyLedger = {
+          version: 1 as const,
+          machineId: coordinatorNetwork.id,
+          inbox: [legacyInboxRow],
+          outbox: [
+            legacySelfPending,
+            memberActive,
+            legacySelfCompleted,
+            memberCompleted,
+            unlinkedMemberCompleted,
+          ],
+        };
+
+        // 1. Atomic cleanup on task engine startup (recreateEngine) before any RPC or tick runs.
+        yield* coordinator.writeRawLedger(dirtyLedger);
+        const dirtyInode = yield* coordinator.ledgerInode();
+        const started = yield* coordinator.recreateEngine();
+
+        expect(yield* coordinator.ledgerInode()).not.toBe(dirtyInode);
+        const cleanedOnStartup = (yield* coordinator.readRawLedger()) as {
+          readonly version: number;
+          readonly machineId: string;
+          readonly inbox: readonly unknown[];
+          readonly outbox: readonly Outbox[];
+        };
+        expect(cleanedOnStartup).toEqual({
+          version: 1,
+          machineId: coordinatorNetwork.id,
+          inbox: [],
+          outbox: [memberActive, memberCompleted, unlinkedMemberCompleted],
+        });
+        expect(peerCalls).toBe(0);
+        expect(coordinator.sentMessages).toEqual([]);
+        expect(coordinator.launchedWorkers).toEqual([]);
+        expect(yield* Effect.promise(() => NodeFSP.readFile(siblingSecretPath, "utf8"))).toBe(
+          '{"ok":true}',
+        );
+        expect(coordinator.projects.get(localProjId)?.deletedAt).toBeNull();
+
+        // Already-clean ledger is not rewritten on subsequent restart or reads.
+        const cleanInode = yield* coordinator.ledgerInode();
+        const restartedClean = yield* coordinator.recreateEngine();
+        expect(yield* coordinator.ledgerInode()).toBe(cleanInode);
+        const personalSnap = yield* restartedClean
+          .subscribe(personal.threadId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        expect(yield* coordinator.ledgerInode()).toBe(cleanInode);
+        expect(personalSnap.map((item) => item.id)).toEqual([
+          memberActive.id,
+          unlinkedMemberCompleted.id,
+        ]);
+        const preservedMemberDetails = decodeDetails(
+          yield* restartedClean.details(sideChat, memberCompleted.id),
+        );
+        expect(preservedMemberDetails.machineId).toBe(mac.id);
+        expect(preservedMemberDetails.result).toBe("Mac finished cleanly");
+        expect(preservedMemberDetails.deliveries).toEqual([memberDelivery]);
+        expect(
+          yield* Effect.isFailure(restartedClean.details(personal.threadId, legacySelfPending.id)),
+        ).toBe(true);
+        expect(
+          yield* Effect.isFailure(restartedClean.details(sideChat, legacySelfCompleted.id)),
+        ).toBe(true);
+
+        // 2. Atomic cleanup on first ledger read (load) when dirty rows appear before load.
+        const freshCoordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          peerSender: () => {
+            peerCalls += 1;
+            return Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Unexpected peer send during load cleanup.",
+              }),
+            );
+          },
+        });
+        yield* freshCoordinator.writeRawLedger(dirtyLedger);
+        const freshDirtyInode = yield* freshCoordinator.ledgerInode();
+        const freshOverview = decodeOverview(
+          yield* freshCoordinator.engine.overview({
+            threadId: freshCoordinator.personalBinding!.threadId,
+          }),
+        );
+        expect(yield* freshCoordinator.ledgerInode()).not.toBe(freshDirtyInode);
+        expect(freshOverview.machines).toEqual([
+          { id: mac.id, name: "Mac", state: "unknown", lastContactAt: null },
+        ]);
+        expect(freshOverview.reports.map((item) => item.id)).toEqual([unlinkedMemberCompleted.id]);
+        expect(yield* freshCoordinator.readRawLedger()).toEqual({
+          version: 1,
+          machineId: coordinatorNetwork.id,
+          inbox: [],
+          outbox: [memberActive, memberCompleted, unlinkedMemberCompleted],
+        });
+        expect(peerCalls).toBe(0);
+        expect(freshCoordinator.sentMessages).toEqual([]);
+
+        // 3. Defense-in-depth: coordinator with legacy supervisor binding & wildcard projects denies all supervisor paths and nativeTasks.
+        const deniedEngineCalls: readonly Effect.Effect<unknown, OrchestratorMcpFailure>[] = [
+          started.run(legacySupervisorBinding.threadId, { action: "projects" }),
+          started.run(legacySupervisorBinding.threadId, { action: "status" }),
+          started.run(legacySupervisorBinding.threadId, {
+            action: "assign",
+            taskId: legacyInboxRow.id,
+            projectId: localProjId,
+            requestId: "w-denied",
+            text: "Denied",
+          }),
+          started.run(legacySupervisorBinding.threadId, {
+            action: "report",
+            taskId: legacyInboxRow.id,
+            text: "Denied",
+          }),
+          started.subscribe(legacySupervisorBinding.threadId).pipe(Stream.runHead),
+          started.details(legacySupervisorBinding.threadId, legacyInboxRow.id),
+          started.overview({ threadId: legacySupervisorBinding.threadId }),
+          started.readDelivery(
+            legacySupervisorBinding.threadId,
+            memberCompleted.id,
+            memberDelivery.id,
+            0,
+          ),
+          started.receive(encodeJson({ id: taskKey("incoming"), action: "notify", text: "Nope" })),
+        ];
+        for (const deniedCall of deniedEngineCalls) {
+          const outcome = yield* Effect.result(deniedCall);
+          expect(Result.isFailure(outcome)).toBe(true);
+          if (Result.isFailure(outcome)) {
+            expect(isMcpFailure(outcome.failure)).toBe(true);
+            expect(outcome.failure.code).toBe("capability_denied");
+          }
+        }
+        const coordNative = yield* coordinator.makeNative();
+        expect(yield* coordNative.list).toEqual([]);
+        expect(yield* coordNative.workerLinks(legacyInboxRow.workers)).toEqual([]);
+        const expectNativeDenied = <A, E>(effect: Effect.Effect<A, E>) =>
+          Effect.gen(function* () {
+            const outcome = yield* Effect.result(effect);
+            expect(Result.isFailure(outcome)).toBe(true);
+            if (Result.isFailure(outcome)) {
+              expect(isMcpFailure(outcome.failure)).toBe(true);
+              if (isMcpFailure(outcome.failure)) {
+                expect(outcome.failure.code).toBe("capability_denied");
+              }
+            }
+          });
+        yield* expectNativeDenied(coordNative.requireProject(localProjId));
+        yield* expectNativeDenied(
+          coordNative.tell("supervisor", legacySupervisorBinding.threadId, "k1", "Nope"),
+        );
+        yield* expectNativeDenied(
+          coordNative.start(
+            legacyInboxRow.id,
+            legacyInboxRow.workers[0]!,
+            legacySupervisorBinding.threadId,
+          ),
+        );
+        yield* expectNativeDenied(
+          coordNative.prepareDeliveries(
+            legacyInboxRow.id,
+            legacySupervisorBinding.threadId,
+            legacyInboxRow.workers,
+            ["old.pdf"],
+          ),
+        );
+        yield* expectNativeDenied(
+          coordNative.readDeliveryChunk({
+            taskId: legacyInboxRow.id,
+            supervisor: legacySupervisorBinding.threadId,
+            workers: legacyInboxRow.workers,
+            delivery: memberDelivery,
+            source: {
+              id: memberDelivery.id,
+              workerRequest: legacyInboxRow.workers[0]!.request,
+              kind: "output",
+              dev: "1",
+              ino: "2",
+              mtimeNs: "3",
+              ctimeNs: "4",
+            },
+            offset: 0,
+          }),
+        );
+
+        // 4. Coordinator with zero bound members exposes empty machines/overview and refuses self notify without writing disk.
+        const soloNetwork = buildNetwork({ role: "coordinator", name: "SoloSpark", members: [] });
+        const solo = yield* makeHarness({ network: soloNetwork });
+        const soloPersonal = solo.personalBinding!;
+        expect(
+          decodeJson(
+            (yield* solo.engine.run(soloPersonal.threadId, { action: "machines" })).message,
+          ),
+        ).toEqual([]);
+        expect(
+          decodeOverview(yield* solo.engine.overview({ threadId: soloPersonal.threadId })).machines,
+        ).toEqual([]);
+        expect(
+          yield* Effect.isFailure(
+            solo.engine.run(soloPersonal.threadId, {
+              action: "notify",
+              machineId: soloNetwork.id,
+              requestId: "solo-self",
+              text: "No self dispatch",
+            }),
+          ),
+        ).toBe(true);
+        expect(
+          yield* Effect.promise(() =>
+            NodeFSP.stat(solo.ledgerPath).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        ).toBe(false);
+
+        // 5. Member host preserves its own inbox intact across startup without rewriting disk.
+        const memberNet = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecretHex,
+          coordinatorDigest: "e".repeat(64),
+        });
+        const member = yield* makeHarness({ network: memberNet });
+        const memberInboxRow: Inbox = {
+          id: taskKey("member-inbox-keep"),
+          text: "Keep me on member",
+          status: "received",
+          supervisor: member.supervisorBinding!.threadId,
+          notified: false,
+          workers: [],
+        };
+        yield* member.writeRawLedger({
+          version: 1,
+          machineId: memberNet.id,
+          inbox: [memberInboxRow],
+          outbox: [],
+        });
+        const memberInode = yield* member.ledgerInode();
+        const restartedMember = yield* member.recreateEngine();
+        expect(yield* member.ledgerInode()).toBe(memberInode);
+        const memberSub = yield* restartedMember
+          .subscribe(member.supervisorBinding!.threadId)
+          .pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+        expect(memberSub.map((item) => item.id)).toEqual([memberInboxRow.id]);
       }),
     ),
 );

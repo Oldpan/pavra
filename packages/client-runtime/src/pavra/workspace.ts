@@ -15,6 +15,7 @@ import {
   type PavraGoalSchedule,
   type PavraSource,
   type PavraTaskSummary,
+  type PavraRoutinesSnapshot,
   type PavraWorkResult,
   type PavraWorkspace,
   type PavraWorkspaceChange,
@@ -44,10 +45,22 @@ export {
 
 export const assistantTabs = ["chat", "feed", "ideas", "goals", "library"] as const;
 export type AssistantTab = (typeof assistantTabs)[number];
+export interface WorkDraft {
+  readonly text: string;
+  readonly machineId?: string;
+  readonly repeat?: "daily" | "weekly";
+  readonly proposalId?: string;
+  readonly routineId?: string;
+}
+
 export interface AssistantSession {
   readonly threadRef: ScopedThreadRef;
   readonly journalSupported?: boolean;
   readonly tasksSupported?: boolean;
+  readonly routinesSupported?: boolean;
+  readonly deliveriesSupported?: boolean;
+  /** Open the separate work review. No work is sent from a draft. */
+  readonly openWork?: (draft?: WorkDraft) => void;
   readonly openGoal?: (id: string) => void;
   /** Prefill this conversation without submitting or replacing existing drafts. */
   readonly draft?: (text: string) => void;
@@ -65,6 +78,7 @@ export type AssistantChat = PavraWorkspace["chats"][number];
 export type AssistantProject = { readonly id: ProjectId; readonly title: string };
 
 export interface AssistantActions {
+  readonly compactHeader?: boolean;
   readonly openActivity?: () => void;
   readonly openDrawer: () => void;
   readonly displayName: string;
@@ -160,6 +174,87 @@ export function pendingReviewsForChat(
   return [...workspace.activity.proposals, ...checks].sort(
     (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
   );
+}
+
+// Show one review action next to the composer. Goal suggestions already
+// occupy this slot, and all outstanding suggestions remain in the avatar.
+export function routineForReview(
+  session: Pick<
+    AssistantSession,
+    "threadRef" | "workspace" | "routinesSupported" | "openWork"
+  > | null,
+  snapshot: PavraRoutinesSnapshot | null,
+) {
+  if (
+    !session?.routinesSupported ||
+    !session.openWork ||
+    !session.workspace.activity ||
+    snapshot?.threadId !== session.threadRef.threadId ||
+    !workspaceMatchesThread(session.workspace, snapshot.threadId) ||
+    session.workspace.chats.some((chat) => chat.threadId === snapshot.threadId && chat.archived) ||
+    pendingReviewsForChat(session).length
+  )
+    return null;
+  return snapshot.proposals[0] ?? null;
+}
+
+// This is a passive count for the identity button. Ordinary unread articles,
+// running work and successful runs stay silent. Count one goal even when its
+// reminder and its progress check are both due.
+export function assistantAttention(
+  session: Pick<
+    AssistantSession,
+    "workspace" | "threadRef" | "tasksSupported" | "routinesSupported"
+  > | null,
+  tasks: readonly PavraTaskSummary[],
+  snapshot: PavraRoutinesSnapshot | null,
+) {
+  if (
+    !session ||
+    !session.workspace.activity ||
+    !workspaceMatchesThread(session.workspace, session.threadRef.threadId)
+  ) {
+    return 0;
+  }
+  const {
+    workspace,
+    threadRef: { threadId },
+  } = session;
+  if (workspace.chats.some((chat) => chat.threadId === threadId && chat.archived)) return 0;
+  const goals = new Set(
+    workspace.goals
+      .filter(
+        (goal) =>
+          !goal.completed && goal.followUp?.threadId === threadId && goal.followUp.state === "due",
+      )
+      .map((goal) => goal.id),
+  );
+  for (const watch of workspace.tracking?.watches ?? []) {
+    if (!watch.paused && watch.alertAt) goals.add(watch.goalId);
+  }
+  const pending = pendingReviewsForChat(session).length + goals.size;
+  if (!session.tasksSupported) return pending;
+  const attention = tasks.filter(
+    (task) => task.status === "waiting" || (task.unreachable && !isPavraTaskSettled(task.status)),
+  ).length;
+  if (!session.routinesSupported || snapshot?.threadId !== threadId) return pending + attention;
+  return (
+    pending + attention + snapshot.proposals.length + routineFailures(snapshot, threadId).length
+  );
+}
+
+// Only the latest dispatch failure is actionable. A task accepted by the
+// member has its own lifecycle, including alerts from the regular task stream.
+export function routineFailures(snapshot: PavraRoutinesSnapshot | null, threadId: ThreadId) {
+  if (!snapshot || snapshot.threadId !== threadId) return [];
+  return snapshot.items
+    .flatMap((routine) => {
+      const latest = routine.runs[0];
+      return latest?.outcome === "failed" && !latest.acknowledged
+        ? [{ routine, at: latest.at }]
+        : [];
+    })
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 }
 
 export function activityForChat(session: AssistantSession, tasks: readonly PavraTaskSummary[]) {
@@ -454,7 +549,7 @@ export function workspaceContent(
 
 export type WorkspaceEditor =
   | { readonly type: "rename" }
-  | { readonly type: "space"; readonly space?: AssistantSpace }
+  | { readonly type: "space"; readonly space?: AssistantSpace; readonly draftTitle?: string }
   | { readonly type: "chat"; readonly chat?: AssistantChat; readonly spaceId?: string }
   | {
       readonly type: "goal";
@@ -618,7 +713,7 @@ export function initialWorkspaceForm(workspace: PavraWorkspace, editor: Workspac
     editor.type === "rename"
       ? workspace.displayName
       : editor.type === "space"
-        ? editor.space?.title
+        ? (editor.space?.title ?? clipped(editor.draftTitle ?? "", 80))
         : editor.type === "chat"
           ? editor.chat?.title
           : (editor.goal?.title ??

@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
+import { isPavraMemberSupervisor } from "@t3tools/client-runtime/pavra/taskProgress";
 import {
   isProviderSkillUserInvocable,
   resolveProviderSkillsForCwd,
@@ -22,7 +23,6 @@ import {
 import {
   type AssistantCitation,
   AuthOrchestrationOperateScope,
-  isPavraAgentThread,
   isPavraPersonalThread,
   type ChatAttachment,
   type ComposerContextRecord,
@@ -645,10 +645,7 @@ export function Composer(props: {
   const local = useComposerLocalCommands(props.threadRef, props.run !== undefined);
   const picks = useThreadPicks(props.threadRef);
   const personal = isPavraPersonalThread(props.threadRef.threadId);
-  const supervisor =
-    !personal &&
-    (picks.config?.pavraMachine?.supervisorThreadId === props.threadRef.threadId ||
-      isPavraAgentThread(props.threadRef.threadId));
+  const supervisor = isPavraMemberSupervisor(props.threadRef.threadId, picks.config);
   const setupRequired = needsAssistantSetup(
     props.threadRef.threadId,
     picks.config,

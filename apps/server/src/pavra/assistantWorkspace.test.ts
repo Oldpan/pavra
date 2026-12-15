@@ -26,6 +26,8 @@ import {
   type Project,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { noisePublicKey } from "@t3tools/shared/pavra/noise";
+import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -174,7 +176,31 @@ interface HarnessOptions {
   readonly onLaunch?: (input: ThreadLaunchInput) => Effect.Effect<void>;
 }
 
-async function writeNetworkFile(stateDir: string, role: "coordinator" | "member") {
+const DEFAULT_MEMBER_SECRET = "33".repeat(32);
+
+async function writeNetworkFile(
+  stateDir: string,
+  role: "coordinator" | "member",
+  options?: {
+    readonly members?: ReadonlyArray<{ readonly name: string; readonly secretHex: string }>;
+  },
+) {
+  const relayUrl = "ws://127.0.0.1:24931";
+  const members =
+    role === "coordinator"
+      ? (options?.members ?? [{ name: "Mac", secretHex: DEFAULT_MEMBER_SECRET }]).map(
+          (member, index) => ({
+            name: member.name,
+            origin: pavraRelayOrigin(
+              relayUrl,
+              noisePublicKey(Uint8Array.from(Buffer.from(member.secretHex, "hex"))),
+            ),
+            token: String(index + 4)
+              .repeat(64)
+              .slice(0, 64),
+          }),
+        )
+      : [];
   const secretsDir = NodePath.join(stateDir, "secrets");
   await NodeFSP.mkdir(secretsDir, { recursive: true, mode: 0o700 });
   await NodeFSP.writeFile(
@@ -183,11 +209,11 @@ async function writeNetworkFile(stateDir: string, role: "coordinator" | "member"
       version: 1,
       name: role === "coordinator" ? "Spark" : "Mac",
       role,
-      members: [],
+      members,
       projects: [],
-      secretKey: "11".repeat(32),
+      secretKey: role === "coordinator" ? "11".repeat(32) : DEFAULT_MEMBER_SECRET,
       registrationKey: "22".repeat(32),
-      relayUrl: "ws://127.0.0.1:24931",
+      relayUrl,
     }),
     { mode: 0o600 },
   );
@@ -521,21 +547,22 @@ it.effect(
         change: { action: "newChat", id: UUID_1, title: "Android", spaceId: null },
       });
       const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
-      const machineId = original.network!.id;
+      const hostId = original.network!.id;
+      const memberId = original.network!.members[0]!.id;
       const tasks = [TASK_ID, "b".repeat(64)].map((id) => ({
         id,
         text: "Private build " + id[0] + "\nDo not share the rest.",
         result: "private report",
         status: "completed" as const,
-        machineId,
+        machineId: memberId,
         assistant: side,
         attempted: true,
         returned: true,
       }));
       yield* Effect.promise(() =>
-        taskLedger(NodePath.join(stateDir, "secrets"), machineId).write({
+        taskLedger(NodePath.join(stateDir, "secrets"), hostId).write({
           version: 1,
-          machineId,
+          machineId: hostId,
           outbox: tasks,
           inbox: [],
         }),
@@ -897,27 +924,126 @@ it.effect(
 it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on members", () =>
   Effect.gen(function* () {
     const standaloneDir = yield* Effect.promise(makeTempStateDir);
-    const standalone = yield* makeHarness({ stateDir: standaloneDir }).buildAssistant();
+    const standaloneHarness = makeHarness({ stateDir: standaloneDir });
+    const standalone = yield* standaloneHarness.buildAssistant();
+    yield* standalone.provision;
+    expect(standaloneHarness.launchedInputs).toEqual([]);
+    expect(
+      yield* Effect.promise(assistantHome(standaloneDir, "supervisor").readBinding),
+    ).toBeNull();
     expect(standalone.features().pavraWorkspace).toBe(true);
     expect(standalone.features().pavraAssistant).toBe(true);
+    expect(standalone.features().pavraJournal).toBe(true);
+    expect(standalone.features().pavraHost).toBeUndefined();
+    expect(standalone.features().pavraMachine).toBeUndefined();
+    expect(
+      Result.isFailure(
+        yield* Effect.result(standalone.request({ action: "open", role: "supervisor" })),
+      ),
+    ).toBe(true);
+    expect(Result.isFailure(yield* Effect.result(standalone.resolve("supervisor")))).toBe(true);
 
     const coordinatorDir = yield* Effect.promise(makeTempStateDir);
     yield* Effect.promise(() => writeNetworkFile(coordinatorDir, "coordinator"));
-    const coordinator = yield* makeHarness({ stateDir: coordinatorDir }).buildAssistant();
+    const coordinatorHarness = makeHarness({ stateDir: coordinatorDir });
+    const coordinator = yield* coordinatorHarness.buildAssistant();
     yield* coordinator.provision;
+    expect(coordinatorHarness.launchedInputs).toEqual([]);
+    expect(
+      yield* Effect.promise(assistantHome(coordinatorDir, "supervisor").readBinding),
+    ).toBeNull();
     expect(coordinator.features().pavraWorkspace).toBe(true);
-    expect(coordinator.features().pavraMachine?.sideChatTasks).toBe(true);
+    expect(coordinator.features().pavraAssistant).toBe(true);
+    expect(coordinator.features().pavraJournal).toBe(true);
+    expect(coordinator.features().pavraMachine).toBeUndefined();
+    expect("pavraMachine" in coordinator.features()).toBe(false);
+    expect(coordinator.features().pavraHost).toEqual({
+      role: "coordinator",
+      id: coordinator.network!.id,
+      name: "Spark",
+      relayOrigin: coordinator.network!.origin,
+      taskProgress: true,
+      sideChatTasks: true,
+      routines: true,
+      deliveries: true,
+    });
+    expect(
+      Result.isFailure(
+        yield* Effect.result(coordinator.request({ action: "open", role: "supervisor" })),
+      ),
+    ).toBe(true);
+    expect(Result.isFailure(yield* Effect.result(coordinator.resolve("supervisor")))).toBe(true);
+
+    // Even if a stale supervisor binding exists on disk on the coordinator, it must never activate or publish pavraMachine.
+    const staleSupervisorHome = assistantHome(coordinatorDir, "supervisor");
+    const staleSupervisor = {
+      ...(yield* Effect.promise(staleSupervisorHome.initialize)),
+      launched: true,
+    };
+    yield* Effect.promise(() => staleSupervisorHome.storeBinding(staleSupervisor));
+    coordinatorHarness.addProject(staleSupervisor.projectId, {
+      workspaceRoot: staleSupervisorHome.directory(staleSupervisor),
+    });
+    coordinatorHarness.addThread(staleSupervisor.threadId, staleSupervisor.projectId);
+    const reloadedCoordinator = yield* coordinatorHarness.buildAssistant();
+    yield* reloadedCoordinator.provision;
+    expect(reloadedCoordinator.features().pavraMachine).toBeUndefined();
+    expect("pavraMachine" in reloadedCoordinator.features()).toBe(false);
+    expect(reloadedCoordinator.features().pavraHost?.role).toBe("coordinator");
+    expect(
+      Result.isFailure(
+        yield* Effect.result(reloadedCoordinator.request({ action: "open", role: "supervisor" })),
+      ),
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        yield* Effect.result(
+          reloadedCoordinator.request({
+            action: "save",
+            role: "supervisor",
+            id: staleSupervisor.id,
+            revision: (yield* Effect.promise(() => staleSupervisorHome.readMemory(staleSupervisor)))
+              .revision,
+            content: "Blocked on coordinator",
+          }),
+        ),
+      ),
+    ).toBe(true);
+    expect(Result.isFailure(yield* Effect.result(reloadedCoordinator.resolve("supervisor")))).toBe(
+      true,
+    );
 
     const memberDir = yield* Effect.promise(makeTempStateDir);
     yield* Effect.promise(() => writeNetworkFile(memberDir, "member"));
     const memberHarness = makeHarness({ stateDir: memberDir });
     const member = yield* memberHarness.buildAssistant();
+    expect(member.features().pavraMachine).toBeUndefined();
+    expect(member.features().pavraHost).toBeUndefined();
+    expect(
+      Result.isFailure(
+        yield* Effect.result(member.request({ action: "open", role: "supervisor" })),
+      ),
+    ).toBe(true);
     yield* member.provision;
+    const memberSupervisor = yield* member.request({ action: "open", role: "supervisor" });
     expect(member.features().pavraWorkspace).toBeUndefined();
     expect(member.features().pavraAssistant).toBeUndefined();
+    expect(member.features().pavraJournal).toBeUndefined();
+    expect(member.features().pavraAssistantModelSettings).toBeUndefined();
+    expect(member.features().pavraHost).toBeUndefined();
+    expect("pavraHost" in member.features()).toBe(false);
+    expect(member.features().pavraMachine).toEqual({
+      role: "member",
+      id: member.network!.id,
+      name: "Mac",
+      supervisorThreadId: memberSupervisor.threadId,
+      relayOrigin: member.network!.origin,
+      taskProgress: true,
+      directDeliveries: true,
+    });
     expect(member.features().pavraMachine?.sideChatTasks).toBeUndefined();
 
-    // Even if a stale personal binding exists on disk, a member machine must refuse workspace access.
+    // Even if a stale personal binding exists on disk, a member machine must refuse workspace and personal access.
     const staleHome = assistantHome(memberDir, "personal");
     const staleBinding = { ...(yield* Effect.promise(staleHome.initialize)), launched: true };
     yield* Effect.promise(() => staleHome.storeBinding(staleBinding));
@@ -936,6 +1062,13 @@ it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on 
       }),
     );
     expect(Result.isFailure(writeResult)).toBe(true);
+    expect(Result.isFailure(yield* Effect.result(member.request({ action: "open" })))).toBe(true);
+    expect(Result.isFailure(yield* Effect.result(member.resolve("personal")))).toBe(true);
+    expect(
+      Result.isFailure(
+        yield* Effect.result(member.resolvePersonalConversation(staleBinding.threadId)),
+      ),
+    ).toBe(true);
   }),
 );
 
@@ -1243,19 +1376,20 @@ it.effect(
           source: { kind: "message", threadId: sideChatId, messageId: "msg-42" },
         },
       });
-      const machineId = assistant.network!.id;
+      const hostId = assistant.network!.id;
+      const memberId = assistant.network!.members[0]!.id;
       const task = {
         text: "Task summary",
         status: "completed" as const,
-        machineId,
+        machineId: memberId,
         attempted: true,
         returned: true,
       };
       const staleTask = "e".repeat(64);
       yield* Effect.promise(() =>
-        taskLedger(NodePath.join(stateDir, "secrets"), machineId).write({
+        taskLedger(NodePath.join(stateDir, "secrets"), hostId).write({
           version: 1,
-          machineId,
+          machineId: hostId,
           inbox: [],
           outbox: [
             { ...task, id: TASK_ID, assistant: opened.threadId },
@@ -1376,7 +1510,12 @@ it.effect(
       const harness = makeHarness({ stateDir, pavraAssistantModel: configuredModel });
       const assistant = yield* harness.buildAssistant();
       yield* assistant.provision;
-      const supervisor = yield* assistant.request({ action: "open", role: "supervisor" });
+      // Coordinator never creates or opens a local supervisor.
+      expect(
+        Result.isFailure(
+          yield* Effect.result(assistant.request({ action: "open", role: "supervisor" })),
+        ),
+      ).toBe(true);
       const opened = yield* assistant.request({ action: "open" });
 
       // Write private personal memory to prove side chats never receive it.
@@ -1391,12 +1530,23 @@ it.effect(
       harness.addProject(activeProject);
       const ordinaryThread = ThreadId.make("ordinary-thread");
       harness.addThread(ordinaryThread, activeProject);
+      // Stale/forged supervisor thread on the coordinator cannot access workspace or turn context.
+      const staleSupervisorHome = assistantHome(stateDir, "supervisor");
+      const staleSupervisor = {
+        ...(yield* Effect.promise(staleSupervisorHome.initialize)),
+        launched: true,
+      };
+      yield* Effect.promise(() => staleSupervisorHome.storeBinding(staleSupervisor));
+      harness.addProject(staleSupervisor.projectId, {
+        workspaceRoot: staleSupervisorHome.directory(staleSupervisor),
+      });
+      harness.addThread(staleSupervisor.threadId, staleSupervisor.projectId);
       // Unregistered thread with the side-chat prefix inside the personal project must still be denied.
       const spoofedInProject = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_5);
       harness.addThread(spoofedInProject, opened.projectId);
 
-      // Supervisor, ordinary, and unregistered prefix threads cannot read or write workspace.
-      for (const unauthorized of [supervisor.threadId, ordinaryThread, spoofedInProject]) {
+      // Stale supervisor, ordinary, and unregistered prefix threads cannot read or write workspace.
+      for (const unauthorized of [staleSupervisor.threadId, ordinaryThread, spoofedInProject]) {
         expect(
           Result.isFailure(yield* Effect.result(firstWorkspace(assistant, unauthorized))),
         ).toBe(true);
@@ -1412,6 +1562,45 @@ it.effect(
           ),
         ).toBe(true);
       }
+      expect(
+        yield* Effect.isFailure(
+          assistantTurnContext({
+            stateDir,
+            cwd: staleSupervisorHome.directory(staleSupervisor),
+            thread: {
+              id: staleSupervisor.threadId,
+              projectId: staleSupervisor.projectId,
+              worktreePath: null,
+            },
+          }),
+        ),
+      ).toBe(true);
+
+      // A real provisioned supervisor on a separate member host is also denied workspace access.
+      const memberDir = yield* Effect.promise(makeTempStateDir);
+      yield* Effect.promise(() => writeNetworkFile(memberDir, "member"));
+      const memberAssistant = yield* makeHarness({ stateDir: memberDir }).buildAssistant();
+      yield* memberAssistant.provision;
+      const memberSupervisor = yield* memberAssistant.request({
+        action: "open",
+        role: "supervisor",
+      });
+      expect(
+        Result.isFailure(
+          yield* Effect.result(firstWorkspace(memberAssistant, memberSupervisor.threadId)),
+        ),
+      ).toBe(true);
+      expect(
+        Result.isFailure(
+          yield* Effect.result(
+            memberAssistant.updateWorkspace({
+              threadId: memberSupervisor.threadId,
+              revision: 0,
+              change: { action: "rename", displayName: "MemberHijack" },
+            }),
+          ),
+        ),
+      ).toBe(true);
 
       // Create side chat via newChat.
       const launchesBefore = harness.launchedInputs.length;
@@ -1454,7 +1643,9 @@ it.effect(
       const sideTurnContext = yield* assistantTurnContext(turn);
       expect(yield* assistantTurnContext({ ...turn, validateOnly: true })).toBe("");
       expect(sideTurnContext).not.toContain("TOP_SECRET_PERSONAL_NOTE");
+      expect(sideTurnContext).toContain("The assistant host is for coordination only");
       expect(sideTurnContext).toContain("pavra_task");
+      expect(sideTurnContext).toContain("member supervisor");
       expect(sideTurnContext).toContain("only the necessary task text");
       expect(sideTurnContext).not.toContain("Trip ideas");
       expect(
@@ -1479,16 +1670,33 @@ it.effect(
         Effect.provide(harness.dependencies),
         Effect.provideService(PavraAssistant.PavraAssistant, assistant),
       );
+      const boundMember = assistant.network!.members[0]!;
       const sideMachines = yield* taskEngine.run(sideChatId, { action: "machines" });
-      expect(sideMachines.message).toContain(assistant.network!.id);
+      expect(sideMachines.message).toContain(boundMember.id);
+      expect(sideMachines.message).toContain(boundMember.name);
+      expect(sideMachines.message).not.toContain(assistant.network!.id);
+      expect(
+        Result.isFailure(
+          yield* Effect.result(
+            taskEngine.run(sideChatId, {
+              action: "notify",
+              machineId: assistant.network!.id,
+              requestId: "deny-self-dispatch",
+              text: "Never run locally on coordinator",
+            }),
+          ),
+        ),
+      ).toBe(true);
       expect(Result.isFailure(yield* Effect.result(taskEngine.details(sideChatId, TASK_ID)))).toBe(
         true,
       );
-      expect(
-        Result.isFailure(
-          yield* Effect.result(taskEngine.run(spoofedInProject, { action: "machines" })),
-        ),
-      ).toBe(true);
+      for (const deniedCaller of [spoofedInProject, staleSupervisor.threadId]) {
+        expect(
+          Result.isFailure(
+            yield* Effect.result(taskEngine.run(deniedCaller, { action: "machines" })),
+          ),
+        ).toBe(true);
+      }
 
       // Idempotent duplicate newChat (both original revision and current revision) launches once.
       yield* assistant.updateWorkspace(newChatRequest);
@@ -2013,9 +2221,19 @@ it.effect(
         Effect.provide(coordHarness.dependencies),
         Effect.provideService(PavraAssistant.PavraAssistant, coordAssistant),
       );
+      expect(
+        yield* Effect.isFailure(
+          coordEngine.run(coordSide, {
+            action: "notify",
+            machineId: coordAssistant.network!.id,
+            requestId: "space-self-denied",
+            text: "Local coordinator dispatch must fail",
+          }),
+        ),
+      ).toBe(true);
       const notified = yield* coordEngine.run(coordSide, {
         action: "notify",
-        machineId: coordAssistant.network!.id,
+        machineId: coordAssistant.network!.members[0]!.id,
         requestId: "space-task-1",
         text: "Run status check",
       });
@@ -2245,20 +2463,21 @@ it.effect(
         change: { action: "newChat", id: UUID_1, title: "工作", spaceId: null },
       });
       const side = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
-      const machineId = assistant.network!.id;
-      const ledger = taskLedger(NodePath.join(stateDir, "secrets"), machineId);
+      const hostId = assistant.network!.id;
+      const memberId = assistant.network!.members[0]!.id;
+      const ledger = taskLedger(NodePath.join(stateDir, "secrets"), hostId);
       const taskId = "a".repeat(64);
       const record = (status: "waiting" | "failed") =>
         Effect.promise(() =>
           ledger.write({
             version: 1,
-            machineId,
+            machineId: hostId,
             inbox: [],
             outbox: [
               {
                 id: taskId,
                 text: "核对行程",
-                machineId,
+                machineId: memberId,
                 assistant: side,
                 attempted: true,
                 returned: false,
@@ -2796,8 +3015,9 @@ it.effect(
       const setup = yield* harness.buildAssistant();
       yield* setup.provision;
       const { threadId: main } = yield* setup.request({ action: "open" });
-      const machineId = setup.network!.id;
-      const ledger = taskLedger(NodePath.join(stateDir, "secrets"), machineId);
+      const hostId = setup.network!.id;
+      const memberId = setup.network!.members[0]!.id;
+      const ledger = taskLedger(NodePath.join(stateDir, "secrets"), hostId);
       const writeTasks = (
         status: "working" | "waiting" | "failed" | "completed",
         updatedAt: string,
@@ -2805,13 +3025,13 @@ it.effect(
         Effect.promise(() =>
           ledger.write({
             version: 1,
-            machineId,
+            machineId: hostId,
             inbox: [],
             outbox: [
               {
                 id: TASK_ID,
                 text: "Verify upgrade",
-                machineId,
+                machineId: memberId,
                 status,
                 assistant: main,
                 attempted: true,
@@ -3699,21 +3919,22 @@ it.effect(
       ];
       yield* write({ ...user, attachmentId: "report-csv" });
       yield* write({ ...user, attachmentId: "shot-png", goalId: null });
-      const machineId = assistant.network!.id;
+      const hostId = assistant.network!.id;
+      const memberId = assistant.network!.members[0]!.id;
       const report = {
         id: TASK_ID,
         text: "Verify release",
         status: "completed" as const,
         result: "Confidential build report",
-        machineId,
+        machineId: memberId,
         assistant: side,
         attempted: true,
         returned: true,
       };
       yield* Effect.promise(() =>
-        taskLedger(NodePath.join(stateDir, "secrets"), machineId).write({
+        taskLedger(NodePath.join(stateDir, "secrets"), hostId).write({
           version: 1,
-          machineId,
+          machineId: hostId,
           inbox: [],
           outbox: [report, { ...report, id: "b".repeat(64), status: "working" }],
         }),

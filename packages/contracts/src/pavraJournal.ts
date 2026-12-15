@@ -1,6 +1,34 @@
 import * as Schema from "effect/Schema";
 import { IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  PAVRA_BRIEF_FEEDBACK_MAX,
+  PAVRA_BRIEF_FOCUS_CHARS,
+  PAVRA_BRIEF_FOCUS_PATTERN,
+  PAVRA_BRIEF_READ_BATCH_MAX,
+  PAVRA_BRIEF_READ_MAX,
+  PAVRA_BRIEF_SIGNALS_MAX,
+} from "./briefing.ts";
 import { PavraSource } from "./pavraWorkspace.ts";
+
+export {
+  PAVRA_BRIEF_FEEDBACK_MAX,
+  PAVRA_BRIEF_FOCUS_CHARS,
+  PAVRA_BRIEF_LATER_MS,
+  PAVRA_BRIEF_READ_BATCH_MAX,
+  PAVRA_BRIEF_READ_MAX,
+  PAVRA_BRIEF_SIGNALS_MAX,
+  activeFeedbackKind,
+  buildBriefSignal,
+  dedupeBriefIdeas,
+  isUrgentBriefItem,
+  matchesBriefFocus,
+  matchesBriefSignal,
+  normalizeBriefFocus,
+  parseBriefFocusTerms,
+  rankBriefItems,
+  type RankBriefInput,
+  type RankedBriefItems,
+} from "./briefing.ts";
 
 // Separate from workspace v1. A journal projection belongs to exactly one conversation.
 // Shared memory deliberately has neither a source identifier nor the original text.
@@ -55,6 +83,57 @@ export const PavraJournalItem = Schema.Struct({
   ]),
 });
 export type PavraJournalItem = typeof PavraJournalItem.Type;
+const briefFocus = Schema.String.check(
+  Schema.isMaxLength(PAVRA_BRIEF_FOCUS_CHARS),
+  Schema.isPattern(PAVRA_BRIEF_FOCUS_PATTERN),
+);
+export const PavraBriefFeedbackKind = Schema.Literals([
+  "later",
+  "hide",
+  "irrelevant",
+  "repetitive",
+]);
+export type PavraBriefFeedbackKind = typeof PavraBriefFeedbackKind.Type;
+export const PavraBriefFeedbackActionKind = Schema.Literals([
+  "later",
+  "hide",
+  "irrelevant",
+  "repetitive",
+  "undo",
+]);
+export type PavraBriefFeedbackActionKind = typeof PavraBriefFeedbackActionKind.Type;
+export const PavraBriefFeedback = Schema.Struct({
+  itemId: key,
+  kind: PavraBriefFeedbackKind,
+  until: Schema.NullOr(IsoDateTime),
+  updatedAt: Schema.optionalKey(IsoDateTime),
+});
+export type PavraBriefFeedback = typeof PavraBriefFeedback.Type;
+export const PavraBriefSignal = Schema.Struct({
+  itemId: key,
+  kind: Schema.Literals(["irrelevant", "repetitive"]),
+  sourceKind: Schema.Literals(["message", "task", "news"]),
+  reason: PavraJournalItem.fields.reason,
+  topicId: Schema.optionalKey(id),
+  publisher: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(160))),
+  taskId: Schema.optionalKey(key),
+  messageId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(300))),
+  terms: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(32))).check(
+    Schema.isMaxLength(8),
+  ),
+  updatedAt: IsoDateTime,
+});
+export type PavraBriefSignal = typeof PavraBriefSignal.Type;
+export const PavraJournalBriefing = Schema.Struct({
+  focus: briefFocus,
+  read: Schema.Array(key).check(Schema.isMaxLength(PAVRA_BRIEF_READ_MAX)),
+  feedback: Schema.Array(PavraBriefFeedback).check(Schema.isMaxLength(PAVRA_BRIEF_FEEDBACK_MAX)),
+  signals: Schema.optionalKey(
+    Schema.Array(PavraBriefSignal).check(Schema.isMaxLength(PAVRA_BRIEF_SIGNALS_MAX)),
+  ),
+  updatedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+});
+export type PavraJournalBriefing = typeof PavraJournalBriefing.Type;
 export const PavraJournalNote = Schema.Struct({
   id: key,
   summary,
@@ -84,6 +163,7 @@ export const PavraJournal = Schema.Struct({
   ideas: Schema.Array(PavraJournalItem).check(Schema.isMaxLength(12)),
   // Only ids of still relevant, unacknowledged items in this conversation's feed.
   reminders: Schema.Array(key).check(Schema.isMaxLength(24)),
+  briefing: Schema.optionalKey(PavraJournalBriefing),
 });
 export type PavraJournal = typeof PavraJournal.Type;
 export const PavraJournalChange = Schema.Union([
@@ -97,6 +177,20 @@ export const PavraJournalChange = Schema.Union([
   Schema.Struct({ action: Schema.Literal("enableTopic"), id, enabled: Schema.Boolean }),
   Schema.Struct({ action: Schema.Literal("removeTopic"), id }),
   Schema.Struct({ action: Schema.Literal("refreshTopic"), id }),
+  Schema.Struct({ action: Schema.Literal("briefFocus"), focus: briefFocus }),
+  Schema.Struct({
+    action: Schema.Literal("briefRead"),
+    itemIds: Schema.Array(key).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(PAVRA_BRIEF_READ_BATCH_MAX),
+    ),
+    read: Schema.Boolean,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("briefFeedback"),
+    itemId: key,
+    kind: PavraBriefFeedbackActionKind,
+  }),
 ]);
 export type PavraJournalChange = typeof PavraJournalChange.Type;
 export const PavraJournalUpdate = Schema.Struct({

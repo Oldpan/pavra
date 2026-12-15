@@ -42,6 +42,7 @@ import {
   createDirectDeliveryReader,
   createRelayDeliveryReader,
   deliveryContextScopeKey,
+  deliveryFileActions,
   findMatchedMemberEnvironmentIds,
   memberDeliveryPermissionStatus,
   PAVRA_DELIVERY_TICKET_LIFETIME_MS,
@@ -368,6 +369,10 @@ describe("deliveryRoute", () => {
       canSaveHostCopy: true,
     } as const;
     const offline = { ...route, kind: "relay-choice", reason: "member-offline" } as const;
+    expect(deliveryFileActions(offline, true)).toEqual({ primaryMode: null, canCopy: false });
+    expect(deliveryFileActions(offline, false)).toEqual({ primaryMode: "relay", canCopy: true });
+    expect(deliveryFileActions(route, true)).toEqual({ primaryMode: "direct", canCopy: false });
+    expect(deliveryFileActions(route, false)).toEqual({ primaryMode: "direct", canCopy: true });
     const signal = new AbortController().signal;
     const data = Base64.encode(payload);
     const fetchDelivery = vi.fn(async (_env: EnvironmentId, request: PavraFetchDelivery) => ({

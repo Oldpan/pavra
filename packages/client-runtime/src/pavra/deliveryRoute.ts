@@ -422,6 +422,12 @@ export function resolveDeliveryRoute(input: ResolveDeliveryRouteInput): Delivery
   };
 }
 
+export function deliveryFileActions(route: DeliveryRoute, refused: boolean) {
+  const primaryMode: DeliveryTransferMode | null =
+    route.kind === "direct" ? "direct" : route.kind === "relay-choice" && !refused ? "relay" : null;
+  return { primaryMode, canCopy: route.canSaveHostCopy && !refused };
+}
+
 export function canStartDeliveryMode(route: DeliveryRoute, mode: DeliveryTransferMode): boolean {
   switch (mode) {
     case "direct":

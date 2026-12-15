@@ -10,6 +10,7 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   canStartDeliveryMode,
   deliveryContextScopeKey,
+  deliveryFileActions,
   type DeliveryRoute,
   type DeliveryTransferMode,
 } from "@t3tools/client-runtime/pavra/deliveryRoute";
@@ -444,9 +445,6 @@ export function AssistantDeliveriesList({
           : unpairedHintLabel
         : null;
 
-  const primaryMode: DeliveryTransferMode | null =
-    route.kind === "direct" ? "direct" : route.kind === "relay-choice" ? "relay" : null;
-
   const primaryLabel = route.kind === "relay-choice" ? retrieveViaAssistantLabel : wcopy.fetch;
 
   return (
@@ -476,7 +474,7 @@ export function AssistantDeliveriesList({
           const key = deliveryKey(file);
           const rejected = refused.has(deliveryRefusalKey(threadRef, taskId, file.id));
           const state = items[key];
-          const canCopy = route.canSaveHostCopy && !rejected;
+          const { primaryMode, canCopy } = deliveryFileActions(route, rejected);
           const safeName = safeDeliveryBasename(file.name);
           const isImage = isSafeWebInlineImageDelivery(file);
           const anotherInFlight = activeKey !== null && activeKey !== key;

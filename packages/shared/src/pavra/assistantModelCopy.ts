@@ -1,4 +1,4 @@
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
 export function assistantModelDescription(
   state: {
@@ -7,7 +7,7 @@ export function assistantModelDescription(
     readonly unavailable: boolean;
     readonly hasModels: boolean;
   },
-  resolve: M = mFallback,
+  resolve: M = mSource,
 ) {
   if (!state.supported) return resolve(msg("Update the assistant host to choose a model."));
   if (!state.canEdit) return resolve(msg("Limited permissions"));

@@ -15,11 +15,9 @@ import * as Option from "effect/Option";
 import { GTProvider } from "gt-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { initializeI18n } from "~/i18n/initializeI18n";
+import "~/i18n/initializeI18n";
 import { AssistantDeliveriesList } from "./AssistantDeliveries";
 import type { WebDeliveryRpcCommands } from "./AssistantDeliveries.logic";
-
-initializeI18n();
 
 const HOST_ENV = EnvironmentId.make("env-host");
 const MEMBER_ENV = EnvironmentId.make("env-member");

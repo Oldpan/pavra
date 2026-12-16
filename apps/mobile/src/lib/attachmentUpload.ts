@@ -1,4 +1,5 @@
 import { isPavraVirtualUrl, resolvePavraRelayUrl } from "@t3tools/client-runtime/pavra";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   isAssetAttachmentNotFoundFailure,
@@ -7,7 +8,7 @@ import {
 } from "@t3tools/client-runtime/state/attachments";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { msg } from "gt-react-native";
-import { m } from "../i18n/messages";
+import { translatableDetail, translatableError } from "@t3tools/client-runtime/errors";
 import type {
   ChatFileAttachment,
   ChatImageAttachment,
@@ -144,7 +145,7 @@ function supportedImageWireMimeType(
     (type) => type === attachment.mimeType.toLowerCase() || type === inferred,
   );
   if (!mimeType) {
-    throw new Error(m(msg`Unsupported image type for '${{ name: attachment.name }}'.`));
+    throw translatableError(msg`Unsupported image type for '${{ name: attachment.name }}'.`);
   }
   return mimeType;
 }
@@ -212,6 +213,20 @@ async function composerImageAttachmentDataUrl(
 }
 
 const UPLOAD_STALL_CHECK_MS = 10_000;
+const RETRYABLE_UPLOAD_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+function checkUploadStatus(status: number, name: string): void {
+  if (status >= 200 && status < 300) return;
+  const detail = msg`Upload failed for '${{ name }}' (${{ status: String(status) }}).`;
+  if (RETRYABLE_UPLOAD_STATUSES.has(status)) {
+    throw new ConnectionTransientError({
+      reason: "remote-unavailable",
+      httpStatus: status,
+      ...translatableDetail(detail),
+    });
+  }
+  throw translatableError(detail);
+}
 
 function decodeInlineDataUrlBytes(dataUrl: string): Uint8Array<ArrayBuffer> {
   const commaIndex = dataUrl.indexOf(",");
@@ -304,20 +319,16 @@ async function uploadPavraFileBytes(input: {
       signal: input.signal,
     });
   } catch (cause) {
-    if (!input.signal.aborted) {
-      input.onTransportFailure?.();
-    }
-    throw cause;
+    if (input.signal.aborted) throw cause;
+    input.onTransportFailure?.();
+    throw new ConnectionTransientError({
+      reason: "transport",
+      detail: cause instanceof Error ? cause.message : String(cause),
+    });
   } finally {
     clearTimeout(stallTimer);
   }
-  if (response.status < 200 || response.status >= 300) {
-    throw new Error(
-      m(
-        msg`Upload failed for '${{ name: input.attachment.name }}' (${{ status: String(response.status) }}).`,
-      ),
-    );
-  }
+  checkUploadStatus(response.status, input.attachment.name);
   input.onProgress?.(1);
 }
 
@@ -331,13 +342,13 @@ async function uploadFileBytes(
 ): Promise<void> {
   if (signal.aborted) throw new Error("Upload cancelled.");
   if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
-    throw new Error(m(msg("This connection cannot upload attachments.")));
+    throw translatableError(msg("This connection cannot upload attachments."));
   }
   if (isPavraVirtualUrl(url)) {
     await uploadPavraFileBytes({ attachment, url, signal, onProgress, onTransportFailure });
     return;
   }
-  const { File, Paths, UploadType } = await import("expo-file-system");
+  const { File, FileMode, Paths, UploadType } = await import("expo-file-system");
   const fileUri = attachment.fileUri;
   const inlineDataUrl = attachment.type === "image" ? attachment.dataUrl : undefined;
   if (fileUri === undefined && inlineDataUrl === undefined) {
@@ -379,20 +390,23 @@ async function uploadFileBytes(
         },
       });
     } catch (cause) {
-      if (!signal.aborted && file.exists) {
-        onTransportFailure?.();
+      if (signal.aborted || !file.exists) throw cause;
+      // A file that exists but cannot be read fails the same way on every attempt.
+      try {
+        file.open(FileMode.ReadOnly).close();
+      } catch {
+        throw cause;
       }
-      throw cause;
+      onTransportFailure?.();
+      // Expo reports network failures in localized text. Keep the send at the head of the outbox.
+      throw new ConnectionTransientError({
+        reason: "transport",
+        detail: cause instanceof Error ? cause.message : String(cause),
+      });
     } finally {
       clearTimeout(stallTimer);
     }
-    if (result.status < 200 || result.status >= 300) {
-      throw new Error(
-        m(
-          msg`Upload failed for '${{ name: attachment.name }}' (${{ status: String(result.status) }}).`,
-        ),
-      );
-    }
+    checkUploadStatus(result.status, attachment.name);
   } finally {
     if (fileUri === undefined && file.exists) file.delete();
   }
@@ -400,7 +414,7 @@ async function uploadFileBytes(
 
 function requireUploadAccess(environmentId: EnvironmentId): void {
   if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
-    throw new Error(m(msg("This connection cannot upload attachments.")));
+    throw translatableError(msg("This connection cannot upload attachments."));
   }
 }
 
@@ -442,7 +456,9 @@ export const uploadComposerAttachment = Effect.fn("uploadComposerAttachment")(fu
       appAtomRegistry.get(environmentSession.preparedConnectionValueAtom(environmentId)),
     )
   ) {
-    return yield* attachmentUploadError(new Error(m(msg("The environment is not connected."))));
+    return yield* attachmentUploadError(
+      translatableError(msg("The environment is not connected.")),
+    );
   }
   const checkHttpOrigin = () => {
     void runAtomCommand(appAtomRegistry, attachmentEnvironment.checkHttpOrigin, environmentId, {
@@ -482,10 +498,10 @@ export const uploadComposerAttachment = Effect.fn("uploadComposerAttachment")(fu
   return yield* attachmentUploadError(
     result.step === "resolve-url" &&
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
-      ? new Error(m(msg("This connection cannot upload attachments.")))
+      ? translatableError(msg("This connection cannot upload attachments."))
       : result.error instanceof Error
         ? result.error
-        : new Error(m(msg`Upload failed for '${{ name: attachment.name }}'.`)),
+        : translatableError(msg`Upload failed for '${{ name: attachment.name }}'.`),
   );
 });
 

@@ -32,6 +32,10 @@ export const PAVRA_BLOCKED_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
   "t3_project_update",
   "t3_project_delete",
   "t3_project_clone",
+  // Home widgets are shared across an environment, outside the current conversation.
+  "t3_widget_list",
+  "t3_widget_set",
+  "t3_widget_delete",
   "t3_worktree_list",
   "t3_worktree_status",
   "list_scheduled_tasks",

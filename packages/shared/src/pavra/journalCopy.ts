@@ -1,6 +1,6 @@
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
-export function pavraJournalCopy(resolve: M = mFallback) {
+export function pavraJournalCopy(resolve: M = mSource) {
   return {
     notes: resolve(msg("Private notes")),
     noNotes: resolve(

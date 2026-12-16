@@ -13,7 +13,7 @@ import {
 import { GTProvider } from "gt-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { initializeI18n } from "~/i18n/initializeI18n";
+import "~/i18n/initializeI18n";
 import {
   buildDispatchTaskInput,
   buildRoutineSaveChange,
@@ -430,7 +430,6 @@ describe("proposal evaluation, ordering, and concurrency signatures", () => {
 
 describe("work dialog and review rendering", () => {
   it("gates AssistantWorkDialog on routinesSupported and renders safe plain-text review disclosures", () => {
-    initializeI18n();
     const unsupportedHtml = renderToStaticMarkup(
       <GTProvider locale="en" translations={{}}>
         <AssistantWorkDialog

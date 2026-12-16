@@ -4,6 +4,11 @@ plugins {
   id("com.margelo.nitroui")
 }
 
+// CI writes the Firebase config for published builds; without it, push stays off.
+if (file("google-services.json").exists()) {
+  apply(plugin = "com.google.gms.google-services")
+}
+
 android {
   // Keep Kotlin package namespace stable for upstream merges; isolate installed package via applicationId.
   namespace = "com.t3tools.nitrotrial"
@@ -13,8 +18,8 @@ android {
     applicationId = "com.oldpan.pavranext.nitro"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = providers.gradleProperty("nitroVersionCode").orNull?.toInt() ?: 1
+    versionName = providers.gradleProperty("nitroVersionName").orNull ?: "1.0"
   }
   sourceSets["main"].jniLibs.srcDir("../../../mobile/modules/t3-terminal/android/src/main/jniLibs")
   val releaseKeystoreFile = System.getenv("PAVRA_ANDROID_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
@@ -45,14 +50,7 @@ android {
     }
     getByName("release") {
       manifestPlaceholders["appUrlScheme"] = "pavra-next-nitro"
-      // Supply PAVRA_ANDROID_KEYSTORE_* env vars for production signing.
-      // Falls back to the checkout debug keystore only for local dev release builds.
-      signingConfig =
-        if (releaseKeystoreFile != null) {
-          signingConfigs.getByName("release")
-        } else {
-          signingConfigs.getByName("debug")
-        }
+      signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
     }
   }
 }

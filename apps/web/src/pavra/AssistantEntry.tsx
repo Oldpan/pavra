@@ -16,7 +16,7 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { BookOpenIcon, CheckIcon, ChevronDownIcon, ServerIcon } from "lucide-react";
 import { useContext, useRef, useState } from "react";
 
@@ -44,7 +44,6 @@ import { SidebarMenuButton } from "~/components/ui/sidebar";
 import { Textarea } from "~/components/ui/textarea";
 import { toastManager } from "~/components/ui/toast";
 import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
-import { m } from "~/i18n/messages";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -76,6 +75,7 @@ type BusyKind = "personal" | "supervisor" | "memory" | null;
 function useAssistantCommand() {
   const registry = useContext(RegistryContext);
   const gt = useGT();
+  const m = useMessages();
   const [busyKind, setBusyKind] = useState<BusyKind>(null);
   const lock = useRef(false);
   const request = async (

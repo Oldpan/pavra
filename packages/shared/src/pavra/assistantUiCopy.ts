@@ -1,6 +1,6 @@
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
-export function pavraAssistantUiCopy(resolve: M = mFallback, name?: string) {
+export function pavraAssistantUiCopy(resolve: M = mSource, name?: string) {
   return {
     welcome: resolve(msg("How can I help today?")),
     placeholder:

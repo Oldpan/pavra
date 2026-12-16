@@ -1,4 +1,8 @@
 {
+  "50b334d6f70f8d11": "Áudio original",
+  "e5b62c3f63ffccc9": "Anexe a gravação sem transcrevê-la quando o modelo aceitar áudio.",
+  "a412efdadf33bfca": "Este modelo aceita áudio. Você pode ativar o áudio original nas configurações de voz.",
+  "86e2b95d33827ca8": "Configurações de voz",
   "20bcb51b72f81d18": "Carregar mesmo assim",
   "ff043b6f11a3c75e": "Este arquivo é grande demais para a prévia.",
   "1cddd78588e82fc5": "Chats",
@@ -85,6 +89,7 @@
   "35325225704f953e": "Tente novamente ou remova o anexo com falha",
   "3b7e9f240a52a34f": "Este servidor não aceita envio de imagens.",
   "e2255e49d1938b75": "Este servidor não aceita anexos de arquivo.",
+  "f18e7c514079a1a3": "Toque para tirar uma foto ou mantenha pressionado para gravar um vídeo com som",
   "a8f24103897e078c": ["Você pode anexar até ", ["max"], " arquivos por mensagem."],
   "646d46d0975c2a7b": "Não foi possível colar as imagens",
   "988da29897defaed": "Tente novamente.",
@@ -2224,6 +2229,7 @@
   "3ec5fb24a1d31358": "Limpar",
   "2175b734b4bd7172": "Relatório",
   "8250168b4848d840": "É necessário acesso à câmera",
+  "48a6fa34da982072": "Permita o acesso ao microfone nos ajustes para gravar vídeos com som.",
   "9d66c6d090b00f0d": "O acesso à câmera foi negado para este app. Abra os Ajustes para permitir.",
   "82d9625338708d43": "Abrir Ajustes",
   "01b45ad6a6f25940": "QR code inválido",
@@ -2844,6 +2850,9 @@
   "330452831840724c": "Entre ambientes",
   "3a974b8cdd5bd597": "Auto-settle defaults differ",
   "5c596848e31e0797": "Aplicar padrões de conclusão automática",
+  "c3634a39f8c033a6": "Revogar",
+  "fffe0c4762768026": "Redefinir tudo",
+  "87fb3f6be3f8e816": ["Revogar a aprovação de ", ["tool"]],
   "e2c145d54ad3df58": "Remover créditos de agentes ao mesclar",
   "a3fb8ed4e97fd182": "Remove os créditos de agentes reconhecidos das mensagens de merge e squash nos hosts que oferecem suporte, mantendo os coautores humanos. Inclui o auto-merge. Exclui merge queues, merges de stack e commits existentes.",
   "35aeafc51ae40ad1": "Branch padrão",
@@ -3300,6 +3309,27 @@
   "fafccd7fbcb05edd": ["Baixar ", ["size"], " e usá-lo para transcrição?"],
   "44efb3045fac788d": "Cancelar download",
   "ebaeeffa8f5c215f": "Usar este modelo",
+  "bb69bfede12c1c8b": "Excluir",
+  "52326d7a70b668ee": ["Excluir ", ["model"], "?"],
+  "601c3677eaed3bf5": [
+    "O modelo será removido de ",
+    ["environment"],
+    ". Se estiver vinculado, o arquivo original permanecerá no disco."
+  ],
+  "2d3af88fb4399ee0": [
+    ["environment"],
+    " deixará de usar ",
+    ["path"],
+    ". O arquivo permanecerá no disco."
+  ],
+  "17fa7b92208c0ff6": [
+    "A exclusão liberará ",
+    ["size"],
+    " em ",
+    ["environment"],
+    ". Para usar o modelo novamente, será preciso baixá-lo de novo."
+  ],
+  "3a77f85dc1edd82f": ["Excluir ", ["model"]],
   "1fb72ef67210fc7b": "Informe um nome para esta conta.",
   "a51bc05af73b61af": [
     "Informe a pasta de configuração do ",
@@ -3494,6 +3524,7 @@
   "9291d0f6e8eeb956": "Biblioteca de Fotos",
   "bff221736dc3a885": "Escolher arquivos",
   "cfa7bb72203c70a8": "Adicionar anexo",
+  "d6515e16e908a762": "Tirar foto ou gravar vídeo",
   "a1aa5adb2216d8b8": ["Aprovação de ", ["title"]],
   "fe3bfcfb45f5b2b3": "Escolha como enviar esta mensagem",
   "58340a699c9ec941": "Chat paralelo",
@@ -3504,7 +3535,6 @@
   "63fb55da2b0d1aa9": "Editando mensagem da fila",
   "13f7bdd4cffdd47c": "Modelo indisponível. Abra as configurações de modelo.",
   "d718fdf33b5ef28a": "Sua próxima mensagem inicia uma sessão nova. O agente não verá as mensagens anteriores desta thread.",
-  "4fd2650e76e97386": "Transcrevendo",
   "771962ef67527f6f": "Espaço para usar",
   "59d08d0655f9c685": "Esta conexão não pode controlar esta tarefa. Você ainda pode editar seu rascunho.",
   "0fd616f271df36e3": "aberto",
@@ -3954,6 +3984,7 @@
   "a6fa2e924e9b2ab2": "Retomar na renovação",
   "f10b3c4292c41962": "Despertar agora",
   "ed41217140d59b44": "Adiar até a renovação",
+  "d168aa43f84324d6": "Verificar o projeto e a branch base",
   "246f4ced8ab2303e": "Buscar o branch base",
   "3086508951da85a5": "Fazer checkout dos arquivos",
   "fcf990eb937638a9": "Inicializar submódulos",
@@ -4104,6 +4135,7 @@
   "5012753505e77a68": "Entrada",
   "28b61d66af6934a2": "Leitura de cache",
   "8a51da6d48b38844": "Gravação de cache",
+  "df402692553d8fd4": "Outras saídas",
   "06a7fffc198abffc": "Outros",
   "3c3cbf29e6cffcaa": "Por velocidade",
   "482bf515e244b65c": [["cost"], " de adicional"],
@@ -4515,10 +4547,12 @@
     ["organization"],
     " não permite comandos de layout de worktree de projetos."
   ],
-  "7f077a6f7a5a8548": [
+  "b13dfb8a465528df": [
     "Prepara o contexto enquanto o agente trabalha com ",
     ["providers"],
-    ". Nos testes com o Codex, as pausas caíram de 7–8 segundos para cerca de 20 ms. O Codex requer compactação remota v2 e aplica as alterações no próximo turno."
+    ". No ",
+    ["openCode"],
+    ", as alterações entram em vigor na próxima vez que o T3 Code iniciar o servidor. Nos testes com o Codex, as pausas caíram de 7–8 segundos para cerca de 20 ms. O Codex requer compactação remota v2 e aplica as alterações no próximo turno."
   ],
   "5d32a2f2dc3fa825": "Usar padrão",
   "9166fb07e13f1ba7": "Quando você voltar",
@@ -4673,6 +4707,12 @@
   "883d489d2c10e9c0": ["Aceito para ", ["machine"]],
   "9438f05ee269d191": "Recusado",
   "d507ee6caf81d7fd": "Fechado",
+  "127f416f5b8ac336": "O macOS pode incluir os agentes locais e suas ferramentas no uso de memória do T3 Code.",
+  "0720c6a62e83b5b4": [
+    "Os agentes locais e suas ferramentas usam cerca de ",
+    ["usage"],
+    ". O macOS pode incluir essa memória no total do T3 Code."
+  ],
   "cd1f04ec5213bc69": ["fechou esta issue como ", ["reason"]],
   "37e7b53aa3d58048": "fechou esta issue",
   "1dde5015333c008e": "reabriu esta issue",
@@ -4922,6 +4962,8 @@
     " precisa de um caminho em body, headers ou query e de um valor."
   ],
   "56bee13ecd65205d": "Armazenado com segurança, nunca mostrado ao agente",
+  "ae5217891f33d8de": "Acesso do agente 24 h",
+  "e2e8254c030c566c": "Oculto para o agente",
   "8e204ff0a93b163a": "Fora do chat, em um arquivo privado que os comandos deste agente podem ler por 24 horas",
   "a378af4be3c2c500": "Fora do chat, em arquivos privados que os comandos deste agente podem ler por 24 horas",
   "a5d0450a81e31cfa": "Cole o segredo",
@@ -7159,15 +7201,12 @@
   "061db4286660c980": "Este dispositivo está offline",
   "7ada273df5553bca": "Este dispositivo ainda está carregando o login do T3 Connect",
   "bc1e9f13486ec3a5": [["host"], " está aguardando alguém aprovar este dispositivo"],
-  "f2f03dc0fce8d9c7": [["host"], " usa uma versão antiga do Pavra"],
   "1264a8595d7f54c0": "O relógio deste dispositivo está errado",
   "7f1fbbeca06af652": [["host"], " não está vinculado à sua conta do T3 Connect"],
   "a74cb03733de05dd": "O T3 Connect retornou um erro",
   "9cb566bb725d2984": ["O túnel de ", ["host"], " ainda está sendo configurado"],
   "57dea97fc7fb406f": ["O T3 Connect não está ativado em ", ["host"]],
   "ec84381209552a7a": ["O túnel de ", ["host"], " está offline"],
-  "fb409aebaa2abe86": ["O túnel funciona, mas o Pavra em ", ["host"], " não respondeu"],
-  "50a29854b3afefc2": ["O Pavra em ", ["host"], " enviou uma resposta inesperada"],
   "1eaee247ae41504e": ["O endereço do túnel de ", ["host"], " não foi resolvido"],
   "e10f24b8aaffb6cc": ["A conexão segura com o túnel de ", ["host"], " falhou"],
   "89afd6fd3f7e1da0": ["O túnel de ", ["host"], " recusou a conexão"],
@@ -7177,12 +7216,6 @@
   "c987a6d0235cc6c4": "Este dispositivo não consegue acessar o T3 Connect",
   "8f820ec6dbabefd2": ["Este dispositivo não consegue acessar o túnel de ", ["host"]],
   "5ec39810fe974f5c": ["O T3 Connect não conseguiu acessar o túnel de ", ["host"]],
-  "c3337d55170eeea3": ["O Pavra em ", ["host"], " não aceitou este dispositivo"],
-  "f0abe468990d83e1": ["O Pavra em ", ["host"], " não respondeu"],
-  "540268e9734fff7b": ["Em ", ["host"], ", verifique Configurações > Compartilhamento e acesso."],
-  "831d6493c1d8d660": "Conecte este dispositivo à internet. O Pavra se reconecta sozinho.",
-  "dd7c160d2af52857": "Aguarde um momento. O Pavra tenta novamente sozinho.",
-  "cbafe51dbb031a4e": "Se continuar aguardando, recarregue ou reinicie o Pavra neste dispositivo.",
   "d8acbd125d2486c5": [
     "Em um dispositivo já conectado a ",
     ["host"],
@@ -7195,14 +7228,6 @@
     ["host"],
     ", abra Configurações > Compartilhamento e acesso e aprove este dispositivo."
   ],
-  "afefc28fc204fcd0": [
-    "Ou execute `pavra-next auth connect-device approve ",
-    ["code"],
-    "` em ",
-    ["host"],
-    "."
-  ],
-  "ce54a72f8a7d83c1": ["Atualize o Pavra em ", ["host"], "."],
   "1bac9f2b328d0f1a": [
     "Ative data e hora automáticas neste dispositivo e em ",
     ["host"],
@@ -7214,18 +7239,13 @@
     ["host"],
     ", abra Configurações > Compartilhamento e acesso e ative o T3 Connect."
   ],
-  "2b4ce00913c3be9b": "Aguarde um minuto. O Pavra tenta novamente sozinho.",
-  "3931a5fe67c1cb6a": "Aguarde alguns minutos. O Pavra tenta novamente sozinho.",
   "e3f82d69d5f4af68": "Se continuar falhando, copie o diagnóstico e relate o problema.",
-  "6e03453e30eca3e9": ["Verifique se ", ["host"], " está ativo e com o Pavra em execução."],
   "39eb7a38b5f05efa": [
     "Uma VPN ou um exit node do Tailscale em ",
     ["host"],
     " pode bloquear o túnel (porta 7844). Desative-o ou libere o túnel."
   ],
-  "e9590d757ea2c64b": ["Abra ou reinicie o Pavra em ", ["host"], "."],
   "9bf7e48e6694d2cf": ["Verifique se ", ["host"], " está ativo e online."],
-  "b6b19fb986317a9e": "Reinicie o Pavra neste dispositivo.",
   "a06bdd94d9a766d7": [
     "Se continuar falhando, remova ",
     ["host"],
@@ -7243,10 +7263,8 @@
     ["host"],
     "."
   ],
-  "3f25fb5b5028a1e5": ["Verifique se o Pavra está em execução em ", ["host"], "."],
   "908211dc25baaa25": "Tente novamente. Se continuar falhando, copie o diagnóstico.",
   "febd60fc49e52e52": ["Túnel de ", ["host"]],
-  "ab3b9f3b4c635619": ["Pavra em ", ["host"]],
   "19525502f7f9d83d": "Causa",
   "142615b813f083e3": "Status HTTP",
   "5097e97ca9105f0b": "Tentativas",
@@ -7910,6 +7928,8 @@
     "."
   ],
   "bea831d808c58a30": "Falha ao atualizar o servidor:",
+  "806f44c2bf6a1aa6": "Ferramentas do T3 Code",
+  "4794fd5ae2302a97": ["Sempre permitidas: ", ["count"]],
   "7d58eea9b7b3617b": "Não foi possível sincronizar os dados do ambiente.",
   "1f18ce565b54190e": [
     [
@@ -7950,6 +7970,7 @@
       }
     ]
   ],
+  "cb0cedce492117a7": "Em cache",
   "37c2334897cd002b": ["Fase ", ["number"]],
   "8d8b53f61fcb4f53": [
     [
@@ -8021,6 +8042,16 @@
   "d6e16bc660376879": ["Executando · ", ["label"]],
   "82aeb2358dc16045": ["Aguardando ", ["groups"]],
   "1bd9dfcadea4c554": ["Executando ", ["groups"]],
+  "5caab9cd43475707": ["Aguardando você · ", ["kind"]],
+  "ece450a743ee54dc": [
+    "Aguardando você · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "3e1325a7c4923f84": "Precisa de você",
+  "94d9357656f20c22": ["Aguardando você · ", ["tasks"]],
   "d0a56145cb89b208": "Aguardando um subagente",
   "b20c254fc4f4c948": "Executando um subagente",
   "70e182db5b885c48": "Aguardando um comando",
@@ -8073,6 +8104,7 @@
     ]
   ],
   "a413c99814db28ad": "Aprovação de hooks de push",
+  "c28f422543af48ca": "Sempre permitir neste projeto",
   "a27e1df3756e7612": "Executar os hooks de push deste repositório?",
   "cd0fd292769f4198": "Arquivo de hook",
   "86fd5e56fce46f08": "Hook configurado",
@@ -10555,6 +10587,7 @@
   "1650e6f8bef29cb7": ["Copiar ", ["count"], " URLs de imagens"],
   "0ace4a65809cf492": "Copiar referência do modelo",
   "9b718218125680d9": "Compartilhar referência do modelo",
+  "9fe5d463353fda2c": "Copiar raciocínio",
   "a4551afb9f8ca5db": "Citar",
   "121f65863c7ba81c": "Copiar",
   "7e1af7e45a4afe12": "Copiar código",
@@ -11112,11 +11145,6 @@
   "ce40c21be0818962": "Copia o ID do trace",
   "c084c4ddc415080e": ["Copiar ID do trace ", ["traceId"]],
   "5cfe84c84ebab779": ["Conectar a ", ["environment"]],
-  "04d4d0b96bc882ef": [
-    "Crie um código de pareamento em ",
-    ["environment"],
-    ", em Configurações → Compartilhamento e acesso ou com `pavra-next auth pairing create`, e insira-o aqui."
-  ],
   "7faad0b047fe4aa9": "Escanear QR code",
   "5aecefdf7630f733": "Toque para escanear",
   "230a7de3117292db": "Ou use o relay gerenciado",
@@ -12218,7 +12246,6 @@
     "). Tente novamente."
   ],
   "fd5639b545281ae6": "Não foi possível verificar atualizações.",
-  "73ef354c551c09c3": "Versões no GitHub",
   "caa740edef55246a": "A verificação de atualizações demorou demais. Tente novamente.",
   "843add799b088347": "tamanho da fonte",
   "96cc94129a2d07b1": "código",
@@ -12631,7 +12658,10 @@
   "7f26d39b2e4645a9": "Carregando",
   "b655b62eded46c1a": "Não foi possível carregar threads mais antigas. Tentar novamente",
   "aa485acaeb072b16": "Arraste para reordenar, fixar ou concluir. As alterações são salvas quando você solta.",
-  "f23bdd9e60895d3b": ["Abrir subagente ", ["label"]],
+  "9a471246c0b75e69": "Subagentes",
+  "9aea90dd2673afd1": "Ajustar a altura da saída do comando",
+  "a97a2bca7216d622": "Abrir aprovação",
+  "820ab9da43259b4a": "Abrir pergunta",
   "c3ae82e703d6e80b": "Nada em execução em segundo plano.",
   "67fcf7c0cfe9aba4": "Limites de uso indisponíveis",
   "a4e5eb542d6e1711": "Anexando texto colado",
@@ -12779,8 +12809,6 @@
   "d775066d1e25943a": "Não foi possível restaurar o rascunho",
   "d034ec1ac1e1d7ae": "Oculto",
   "d4c37d2d4ca7393d": "Indisponível",
-  "ec8d146a2c411dc1": ["Mostrar modelo: ", ["provider"], ", ", ["model"]],
-  "b574088365d63a31": ["Ocultar modelo: ", ["provider"], ", ", ["model"]],
   "228a4d50a9bcd113": ["Remover dos favoritos: ", ["provider"], ", ", ["model"]],
   "aa1e4aeb8bc13a5c": ["Adicionar aos favoritos: ", ["provider"], ", ", ["model"]],
   "fefa1d0b02f85541": [
@@ -12797,21 +12825,10 @@
   ],
   "de533f3b7a625f7b": "Modelo indisponível",
   "a7a253c5faa4cd0d": "Configure este provedor pela web ou pelo desktop, ou selecione outro modelo.",
-  "eb063890f20c2cbb": "Catálogo",
-  "a146ee1d9ef69ff7": "Gerenciar modelos ocultos",
   "645c4ef157beeaf7": "Não foi possível atualizar os modelos",
   "8f650c2c0ab967fd": "Raciocínio controlado pelo prompt",
   "0492d000917ad57f": "Seu prompt contém \"ultrathink\" no texto. Remova para mudar esta opção.",
   "cd31d4062208981f": "Todos os provedores",
-  "fd0e3dabf28f6c06": "Configurações da thread",
-  "92482884b20a2264": "Cancelar configurações da thread",
-  "686ff5c5493e3e5b": "Filtros de modelos",
-  "056a7d2d40da10d3": "Somente favoritos",
-  "c1899370994a56c8": "Provedor",
-  "3810eda57e4cf9bb": "Mostrar modelos legados",
-  "6981a79a41fb2188": "Salvar",
-  "58ca2fa0558f5710": "Concluído",
-  "44e006e05711cd76": "Opção",
   "7e1628e78b2e4870": "Opções",
   "33b3a991b631fde5": ["Abrir chat paralelo ", ["title"]],
   "fb66d39aaa1fec32": ["Abrir chat paralelo ", ["title"], ", precisa de aprovação"],
@@ -13544,6 +13561,8 @@
   "ed5a32eddd489a9d": "Aguardando a máquina se conectar",
   "60886391b6fa0380": "A chave desta solicitação não corresponde. Rejeite-a.",
   "305873990baf4738": "Agrupa as threads da barra lateral em pastas de projeto. As threads fixadas ficam no topo, e Adiadas e Concluídas ficam abaixo das pastas.",
+  "36cb362e5532a52c": "Desativar a barra lateral sem graça",
+  "2538540e3b2f58ed": "Ativar a barra lateral sem graça",
   "ccc1e5c173b087a2": "Barra lateral sem graça (agrupar por projeto)",
   "e383e5fef833243b": "Renomear grupo",
   "016a8894ec3445da": "Desagrupar threads",
@@ -13568,7 +13587,8 @@
   "2cec26b48868bb17": "Criar",
   "24f4b84c739c460f": ["Desagrupar ", ["name"], "?"],
   "3399ff8d8652ca56": "As threads continuam nas listas atuais.",
-  "4ae50f4e814f3569": "Mantém threads relacionadas de uma máquina juntas na lista de threads, com threads de outros projetos e máquinas. Os agentes dela podem ler e alterar grupos. Ative em cada máquina. Toque e segure uma thread para adicioná-la a um grupo, ou o título de um grupo para renomeá-lo ou desagrupá-lo.",
+  "9f93cd2411723c4a": "Toque e segure uma thread. Escolha “Mais” → “Adicionar ao grupo” ou, se já estiver em um grupo, “Mais” → “Grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
+  "3842b7c563d94e76": "Toque e segure uma thread. Em “Mais” e depois “Organizar”, se aparecer, escolha “Adicionar ao grupo” ou “Mover para o grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
   "47cd1f3aafc890ef": [
     [
       "count",
@@ -13579,21 +13599,11 @@
       }
     ]
   ],
-  "079c938b15263152": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["shown"], " thread com pull request"],
-        "other": [["shown"], " threads com pull request"]
-      }
-    ]
-  ],
+  "5ca008b1629ffacb": ["Pull requests: ", ["count"]],
   "3e9a8eef15d24479": "Mostra as threads do grupo.",
   "5de57696f3ecc2e5": "Oculta as threads do grupo.",
   "1055bdbfa8f7525f": "As threads de um grupo aparecem juntas, também entre projetos e máquinas.",
   "1d712cbfb1c36bc6": "Nome do grupo",
-  "af6b4f3907152a1f": "Mantém threads relacionadas de uma máquina juntas na lista de threads, com threads de outros projetos e máquinas. Os agentes dela podem ler e alterar grupos. Ative em cada máquina. Crie e edite grupos na web ou no desktop.",
   "2f50aa20dc2b1bf0": "Grupos de threads",
   "d8869422c5aa73ba": "barra lateral sem graça",
   "389e6062b31e2e28": "agrupar por projeto",
@@ -13614,9 +13624,7 @@
   "d026e4c5624bd14c": ["Fixar ", ["title"]],
   "4b3c32488aeb6888": ["A sessão deste dispositivo em ", ["host"], " expirou"],
   "4f999b756625e3c9": ["O acesso deste dispositivo a ", ["host"], " foi revogado"],
-  "47985dd8838422ac": ["O Pavra em ", ["host"], " não recebeu o login deste dispositivo"],
   "96b19540d3b0d48b": "O T3 Connect rejeitou a prova de login deste dispositivo",
-  "d7795c8711358285": ["O Pavra em ", ["host"], " rejeitou a prova de login deste dispositivo"],
   "99764ff16fb386f2": ["Este dispositivo não tem permissão para acessar ", ["host"]],
   "f121312ffb55e385": [
     "A sessão deste dispositivo em ",
@@ -13669,11 +13677,6 @@
     ["host"],
     " que conceda as permissões necessárias."
   ],
-  "38f3b13af39a0feb": [
-    "O Pavra em ",
-    ["host"],
-    " não aceitou o login deste dispositivo. Tente novamente ou saia do T3 Connect e faça login novamente."
-  ],
   "57b997ea239b01eb": "O ambiente não recebeu credenciais para esta solicitação.",
   "4e35f20768655e8d": "A sessão do ambiente expirou.",
   "3db2fe8775c0c11c": "A sessão do ambiente foi revogada.",
@@ -13708,6 +13711,7 @@
   "afbadb4e8f9cf280": "Conclua o login no OpenRouter e depois volte aqui.",
   "394673f8222519ae": "ou cole uma chave de API",
   "e26f668651d90a25": "Não foi possível carregar os modelos de voz. Verifique a conexão do ambiente e a configuração do servidor de voz.",
+  "929573e3cfc82ae9": "Só é possível baixar ou alterar um modelo por vez. Aguarde a conclusão do atual e tente novamente.",
   "d36051f565e7adbe": "Não foi possível baixar o modelo. Verifique a conexão e o espaço em disco do ambiente.",
   "0a75e07822f0a9dc": "Não foi possível alterar o modelo. Tente novamente.",
   "60558c23fb38674e": [
@@ -13980,6 +13984,9 @@
   "aee6ee218f9a6d73": "Desmarca esta thread.",
   "7e2ae05570ad9a39": "Seleciona esta thread.",
   "56ef974c72b05473": "Tirar foto",
+  "140118abcfb24271": "Gravando vídeo",
+  "551ac50634a4b00e": "Gravar vídeo",
+  "3191668c53a48a74": "Parar de gravar vídeo",
   "b3e9819921187846": "Não foi possível abrir a câmera.",
   "ee904ce2d9eb12e8": "Não foi possível carregar esta imagem.",
   "3b4425712658dc07": "Permita que o T3 Code adicione fotos nos Ajustes.",
@@ -14107,6 +14114,11 @@
       }
     ]
   ],
+  "bbf04c5214fca9bb": "Entrega",
+  "cb6e80b32c4159b4": "Enfileirar",
+  "a49146194dd37d55": "Espera o turno atual terminar e então inicia um novo turno.",
+  "db00c929f2ff47c0": "Direcionar ou iniciar",
+  "8f978068b714399f": "Direciona o turno atual quando ele pode receber novas instruções. Caso contrário, funciona como “Enfileirar”, que inicia um novo turno quando a thread está ociosa.",
   "ed38905fcb789a13": ["Sua sessão em ", ["targetName"], " não pode criar códigos de pareamento."],
   "1ea17acfdb86b419": "Usar um código de pareamento em vez disso",
   "0f383e3376d7de0b": ["Verificando o acesso em ", ["target"], "…"],
@@ -14150,6 +14162,241 @@
   "c868b348e6b2f4b0": "Remover da fila",
   "a8edc9a3b31cf829": "Remover da fila?",
   "eaf3beb8101eccd9": "Nenhuma opção selecionada",
+  "dea49c81fa97b424": "Os recursos do Labs não são estáveis",
+  "1e238b283c385d38": "Ative apenas o que você quiser testar. Você pode desativar qualquer um deles aqui depois.",
+  "2d4a87c5a5983b82": "Entendi",
+  "73620f3c287e81a6": "Ainda em desenvolvimento",
+  "0c4be7438a3bdded": "Estes recursos podem mudar ou sumir em qualquer atualização.",
+  "7d2f836f6eff012a": "Algo pode quebrar",
+  "a5c40a364c408a84": "Alguns agem sobre suas threads e máquinas, então espere algumas arestas.",
+  "d0a912f64f4ba86f": "Você está no controle",
+  "a6a0b3a2fd82fcfe": "Deslizar até o fim",
+  "53e02d9eaab60f5a": "Segundo botão",
+  "d3ce7a072d357cf3": "Ações ao deslizar",
+  "86542df2932ed704": "Deslizar até o fim aciona o primeiro botão. Adiar abre o seletor de horário.",
+  "a244ed9424fae977": "Redefinir ações ao deslizar",
+  "2e7e31ce49484ffa": [
+    "Abre a thread. Deslize para a esquerda para ver as ações ",
+    ["actions"],
+    "."
+  ],
+  "21b356f469c39669": "Não lida",
+  "32f0cde520fa2f89": "Abrir automação",
+  "280f5129804c69ed": [["label"], " (opcional)"],
+  "025dcc42eb22e58a": "Abrir conversas na sua última mensagem",
+  "3b2d9ef9d4799c03": "Abrir conversas",
+  "a4b4399b75cd2179": "Mostra sua última mensagem no topo com a resposta abaixo, em vez de pular para o fim.",
+  "d181b3bad4079daa": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Escreveu ", ["count"], " relatório de feedback do T3"],
+        "other": ["Escreveu ", ["count"], " relatórios de feedback do T3"]
+      }
+    ]
+  ],
+  "e7c9da1231bedb7a": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou escrever ", ["count"], " relatório de feedback do T3"],
+        "other": ["Tentou escrever ", ["count"], " relatórios de feedback do T3"]
+      }
+    ]
+  ],
+  "99d5c1ebf7b55fa5": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Escreveu feedback do T3",
+        "declined": "Recusou-se a escrever feedback do T3",
+        "failed": "Falha ao escrever feedback do T3",
+        "inProgress": "Escrevendo feedback do T3",
+        "other": "Escrevendo feedback do T3",
+        "stopped": "Parou de escrever feedback do T3"
+      }
+    ]
+  ],
+  "7691b8f075264bbf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Pesquisou ferramentas do T3 ", ["count"], " vez"],
+        "other": ["Pesquisou ferramentas do T3 ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "8da6d26f2524bdc3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou pesquisar ferramentas do T3 ", ["count"], " vez"],
+        "other": ["Tentou pesquisar ferramentas do T3 ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "0bbbf11cb77ddc50": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Pesquisou ferramentas do T3",
+        "declined": "Recusou-se a pesquisar ferramentas do T3",
+        "failed": "Falha ao pesquisar ferramentas do T3",
+        "inProgress": "Pesquisando ferramentas do T3",
+        "other": "Pesquisando ferramentas do T3",
+        "stopped": "Parou de pesquisar ferramentas do T3"
+      }
+    ]
+  ],
+  "5743338afcf5b9ca": "Peça a um agente no T3 Code para criar um widget",
+  "16c8e9fab922a117": "Este widget foi excluído",
+  "78ec8705c8d14b46": "Atualizado {time}",
+  "90edb9eecfedfd91": "Widgets da Tela de Início",
+  "ae51556a21bc11d2": "Peça um widget a um agente, como “um widget com meus PRs abertos”. Depois, adicione o widget do T3 Code à sua Tela de Início e selecione-o.",
+  "c543325e531ea56f": "A conexão caiu antes de os widgets carregarem.",
+  "4d7489f5c0d58939": "O servidor deste ambiente ainda não oferece suporte a widgets da Tela de Início.",
+  "1a6d5148c6afc7b2": "Carregando widgets…",
+  "ddec2a75ea2105f3": "Nenhum widget ainda.",
+  "872dfeaefa15511e": "Excluir widget?",
+  "d0851f9b44862d3e": "Não foi possível excluir o widget",
+  "e4d992a3791defa9": "widget",
+  "b4ed5e8267765416": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Definiu um widget da Tela de Início ", ["count"], " vez"],
+        "other": ["Definiu widgets da Tela de Início ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "47aa325158f38dbc": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou definir um widget da Tela de Início ", ["count"], " vez"],
+        "other": ["Tentou definir widgets da Tela de Início ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "b987a78de71290c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Listou os widgets da Tela de Início ", ["count"], " vez"],
+        "other": ["Listou os widgets da Tela de Início ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "a08fea400d088350": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou listar os widgets da Tela de Início ", ["count"], " vez"],
+        "other": ["Tentou listar os widgets da Tela de Início ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "08021c171417a26b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Excluiu um widget da Tela de Início ", ["count"], " vez"],
+        "other": ["Excluiu widgets da Tela de Início ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "e80093ecda79faa5": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou excluir um widget da Tela de Início ", ["count"], " vez"],
+        "other": ["Tentou excluir widgets da Tela de Início ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "c2b9464a71145c2c": "Escolha um widget",
+  "25bccb6a4e3571f5": "Essa conversa não carregou. Verifique se o ambiente dela está conectado.",
+  "159da61a487ae4d0": ["Enviado para ", ["title"], "."],
+  "200b4b8a0e780bff": "Esse projeto não carregou. Verifique se o ambiente dele está conectado.",
+  "bde35a67a94a3e42": [
+    "Chat salvo em ",
+    ["project"],
+    ". Ele começa quando o ambiente se conectar."
+  ],
+  "6310de4b0aa9e385": ["Chat iniciado em ", ["project"], "."],
+  "af14d98ea14638ce": [["title"], " iniciado."],
+  "96443cf98fb8d972": "O T3 Code não conseguiu fazer isso.",
+  "d1ff4e050cceab22": "Demorou demais, então o T3 Code não fez isso. Tente de novo.",
+  "62fbb03140bb2a52": "O T3 Code não conseguiu ler as branches do projeto. Tente de novo.",
+  "f4b11cba3f95acdb": "Widget da Tela de Início",
+  "3de27c47288a73e8": "Carregando widget…",
+  "79660b93d914e497": "Este widget foi excluído.",
+  "c9dfe145a351c5d0": "Widget da Tela de Início",
+  "2c8c9a369371dbc7": "Widgets da Tela de Início não são compatíveis com este app.",
+  "6759f4c70136add9": "Adicionar à Tela de Início",
+  "24efeff49e81ac53": [
+    "Toque e segure um espaço vazio da Tela de Início, toque em Editar e depois em Adicionar Widget. Busque T3 Code e adicione Custom Widget. Depois, toque e segure o widget, toque em Editar Widget e escolha “",
+    ["title"],
+    "”."
+  ],
+  "4db0f99622091c2c": "Não foi possível carregar este widget. Verifique se o ambiente dele está conectado.",
+  "443675ffe9650859": [
+    "Toque e segure um espaço vazio da tela inicial, toque em Widgets e adicione o Custom Widget do T3 Code. Depois, escolha “",
+    ["title"],
+    "”."
+  ],
+  "1d39176684bf17b3": "Não foi possível inserir as instruções da habilidade. Escolha um arquivo de habilidade local completo e legível.",
+  "184a922d82984a2b": "Essas instruções da habilidade deixariam a mensagem longa demais para enviar. Encurte o rascunho ou escolha uma habilidade mais curta.",
+  "f2f03dc0fce8d9c7": [["host"], " usa uma versão antiga do Pavra"],
+  "fb409aebaa2abe86": ["O túnel funciona, mas o Pavra em ", ["host"], " não respondeu"],
+  "50a29854b3afefc2": ["O Pavra em ", ["host"], " enviou uma resposta inesperada"],
+  "c3337d55170eeea3": ["O Pavra em ", ["host"], " não aceitou este dispositivo"],
+  "f0abe468990d83e1": ["O Pavra em ", ["host"], " não respondeu"],
+  "540268e9734fff7b": ["Em ", ["host"], ", verifique Configurações > Compartilhamento e acesso."],
+  "831d6493c1d8d660": "Conecte este dispositivo à internet. O Pavra se reconecta sozinho.",
+  "dd7c160d2af52857": "Aguarde um momento. O Pavra tenta novamente sozinho.",
+  "cbafe51dbb031a4e": "Se continuar aguardando, recarregue ou reinicie o Pavra neste dispositivo.",
+  "afefc28fc204fcd0": [
+    "Ou execute `pavra-next auth connect-device approve ",
+    ["code"],
+    "` em ",
+    ["host"],
+    "."
+  ],
+  "ce54a72f8a7d83c1": ["Atualize o Pavra em ", ["host"], "."],
+  "2b4ce00913c3be9b": "Aguarde um minuto. O Pavra tenta novamente sozinho.",
+  "3931a5fe67c1cb6a": "Aguarde alguns minutos. O Pavra tenta novamente sozinho.",
+  "6e03453e30eca3e9": ["Verifique se ", ["host"], " está ativo e com o Pavra em execução."],
+  "e9590d757ea2c64b": ["Abra ou reinicie o Pavra em ", ["host"], "."],
+  "b6b19fb986317a9e": "Reinicie o Pavra neste dispositivo.",
+  "3f25fb5b5028a1e5": ["Verifique se o Pavra está em execução em ", ["host"], "."],
+  "ab3b9f3b4c635619": ["Pavra em ", ["host"]],
+  "04d4d0b96bc882ef": [
+    "Crie um código de pareamento em ",
+    ["environment"],
+    ", em Configurações → Compartilhamento e acesso ou com `pavra-next auth pairing create`, e insira-o aqui."
+  ],
+  "73ef354c551c09c3": "Versões no GitHub",
+  "6981a79a41fb2188": "Salvar",
+  "47985dd8838422ac": ["O Pavra em ", ["host"], " não recebeu o login deste dispositivo"],
+  "d7795c8711358285": ["O Pavra em ", ["host"], " rejeitou a prova de login deste dispositivo"],
+  "38f3b13af39a0feb": [
+    "O Pavra em ",
+    ["host"],
+    " não aceitou o login deste dispositivo. Tente novamente ou saia do T3 Connect e faça login novamente."
+  ],
   "bb14880f6000d5a4": "Não foi possível salvar a memória",
   "4836a9acaa4d8978": "Não foi possível abrir seu assistente",
   "f75670800e21a71f": "Assistente pessoal",

@@ -23,15 +23,24 @@ import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 describe("check:changed", () => {
   it("runs the standalone relay and CI scripts under node:test", () => {
     expect(
-      splitTests([
-        "infra/pavra-relay/server.test.mjs",
-        ".github/scripts/setup.test.mjs",
-        "apps/web/src/chat.test.ts",
-      ]),
+      splitTests(
+        [
+          "infra/pavra-relay/server.test.mjs",
+          ".github/scripts/setup.test.mjs",
+          "apps/web/src/chat.test.ts",
+        ],
+        "linux",
+      ),
     ).toEqual({
       nodeTests: ["infra/pavra-relay/server.test.mjs", ".github/scripts/setup.test.mjs"],
       vitestTests: ["apps/web/src/chat.test.ts"],
     });
+  });
+
+  it("normalizes Windows paths before selecting the relay test runner", () => {
+    expect(splitTests(["infra\\pavra-relay\\server.test.mjs"], "win32").nodeTests).toEqual([
+      "infra/pavra-relay/server.test.mjs",
+    ]);
   });
 
   it.effect(

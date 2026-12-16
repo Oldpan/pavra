@@ -1,6 +1,6 @@
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
-export function pavraTrackingCopy(resolve: M = mFallback) {
+export function pavraTrackingCopy(resolve: M = mSource) {
   return {
     detail: resolve(msg("Goal details")),
     progress: resolve(msg("Progress")),

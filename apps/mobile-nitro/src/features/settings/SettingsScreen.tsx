@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { msg, type Msg } from "gt-i18n";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Platform } from "nitro-ui-core";
 import { useNavigation } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
@@ -29,7 +29,8 @@ import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
 import { environmentCatalog } from "../../state/environments.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
 import { useIOSChromePosture } from "../../ui/chromePosture.ts";
-import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
+import { GroupedRow, GroupedSection, SidebarList } from "../../ui/Grouped.tsx";
+import { rem } from "../../ui/typography.ts";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
@@ -113,6 +114,8 @@ function selectedSettingsRowId(detail: SelectedSplitDetail | null): string | nul
     case "ScheduledTasks":
     case "ScheduledTask":
       return "scheduled-tasks";
+    case "HomeWidgets":
+      return "home-widgets";
     case "Projects":
     case "Project":
       return "projects";
@@ -287,6 +290,8 @@ function settingsSections(input: {
           icon: "text.alignleft",
           title: m(msg("Thread rows")),
           terms: [
+            msg("Swipe actions"),
+            msg("Full swipe"),
             msg({ context: "settings search keyword" })`thread list`,
             msg({ context: "settings search keyword" })`customize`,
             msg({ context: "settings search keyword" })`layout`,
@@ -363,6 +368,7 @@ function settingsSections(input: {
           icon: "mic",
           title: m(msg("Voice")),
           terms: [
+            msg("Raw audio"),
             msg({ context: "settings search keyword" })`microphone`,
             msg({ context: "settings search keyword" })`dictation`,
             msg({ context: "settings search keyword" })`transcription`,
@@ -419,6 +425,13 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`webhook`,
           ],
           open: openPage("ScheduledTasks"),
+        },
+        {
+          id: "home-widgets",
+          icon: "square.grid.2x2",
+          title: m(msg("Home Screen widgets")),
+          terms: [msg({ context: "settings search keyword" })`widget`],
+          open: openPage("HomeWidgets"),
         },
       ],
     },
@@ -537,7 +550,7 @@ function settingsSections(input: {
 
 export function SettingsScreen() {
   const theme = useTheme();
-  const insets = useSafeArea("bottom");
+  const insets = useSafeArea(...(Platform.OS === "android" ? (["bottom"] as const) : []));
   const navigation = useNavigation<Navigation>();
   const splitRole = useSplitRole();
   const splitExpanded = useIsSplitExpanded();
@@ -557,24 +570,31 @@ export function SettingsScreen() {
     preferences.navigationTabOrder,
     preferences.hiddenNavigationTabs,
   );
-  const sections = filterSettingsSections(
-    settingsSections({
-      overflowTabs,
-      environmentCount: catalog.entries.size,
-      accountLabel: !accountLoaded
-        ? m(msg("Checking"))
-        : account === null
-          ? m(msg("Sign in"))
-          : (account.email ?? m(msg("Signed in"))),
-      accountLoaded,
-      noServerTargets: environmentMenu.noServerTargets,
-      m,
-    }),
-    query,
-    m,
+  const accountLabel = !accountLoaded
+    ? m(msg("Checking"))
+    : account === null
+      ? m(msg("Sign in"))
+      : (account.email ?? m(msg("Signed in")));
+  const environmentCount = catalog.entries.size;
+  const noServerTargets = environmentMenu.noServerTargets;
+  const allSections = useMemo(
+    () =>
+      settingsSections({
+        overflowTabs,
+        environmentCount,
+        accountLabel,
+        accountLoaded,
+        noServerTargets,
+        m,
+      }),
+    [overflowTabs, environmentCount, accountLabel, accountLoaded, noServerTargets, m],
+  );
+  const sections = useMemo(
+    () => (query.trim() === "" ? allSections : filterSettingsSections(allSections, query, m)),
+    [allSections, query, m],
   );
 
-  return (
+  const page = (
     <View layout={{ flex: 1 }}>
       <NavigationBar
         title={showsBrandHeader ? { text: PAVRA.name, brand: true } : { text: m(msg("Settings")) }}
@@ -583,62 +603,62 @@ export function SettingsScreen() {
         {...(environmentMenu.filters === null ? {} : { filters: environmentMenu.filters })}
       />
       <ScrollPage
-        gap={28}
-        paddingTop={8}
+        // The RN app's sidebar list sits tighter: plain sections, 16 apart, 20 from the edges.
+        gap={inSidebar ? rem(1) : 28}
+        paddingTop={inSidebar ? rem(1) : 8}
         paddingBottom={Platform.OS === "android" ? insets.bottom + 96 : 24}
+        paddingHorizontal={inSidebar ? rem(1.25) : 16}
         background={inSidebar ? theme.drawer : theme.screen}
       >
         {sections.length === 0 ? (
-          <View key="empty" layout={{ paddingLeft: 16, paddingRight: 16 }}>
-            <Text
-              fontSize={15}
-              color={theme.secondary}
-              numberOfLines={0}
-              layout={{ paddingLeft: 4 }}
-            >
-              {m(msg`No settings match “${{ query: query.trim() }}”.`)}
-            </Text>
-          </View>
+          <Text
+            key="empty"
+            fontSize={15}
+            color={theme.secondary}
+            numberOfLines={0}
+            layout={{ paddingLeft: 4 }}
+          >
+            {m(msg`No settings match “${{ query: query.trim() }}”.`)}
+          </Text>
         ) : (
           sections.map((section, index) => (
-            <View
+            <GroupedSection
               key={section.title ?? `untitled-${index}`}
-              layout={{ paddingLeft: 16, paddingRight: 16 }}
+              {...(section.title === undefined ? {} : { title: section.title })}
             >
-              <GroupedSection {...(section.title === undefined ? {} : { title: section.title })}>
-                {section.rows.map((row) => {
-                  const open = row.open;
-                  if (open === undefined) {
-                    return (
-                      <GroupedRow
-                        key={row.id}
-                        icon={row.icon}
-                        iconColor={theme.tertiary}
-                        title={row.title}
-                        tint={theme.tertiary}
-                        detail={m(NOT_AVAILABLE_YET)}
-                      />
-                    );
-                  }
-                  const disabled = row.disabled === true;
+              {section.rows.map((row) => {
+                const open = row.open;
+                if (open === undefined) {
                   return (
                     <GroupedRow
                       key={row.id}
                       icon={row.icon}
+                      iconColor={theme.tertiary}
                       title={row.title}
-                      selected={selectedRowId === row.id}
-                      {...(disabled ? { tint: theme.tertiary, iconColor: theme.tertiary } : {})}
-                      {...(row.detail === undefined ? {} : { detail: row.detail })}
-                      chevron
-                      {...(disabled ? {} : { onPress: () => open(navigation, splitRole) })}
+                      tint={theme.tertiary}
+                      detail={m(NOT_AVAILABLE_YET)}
                     />
                   );
-                })}
-              </GroupedSection>
-            </View>
+                }
+                const disabled = row.disabled === true;
+                return (
+                  <GroupedRow
+                    key={row.id}
+                    icon={row.icon}
+                    title={row.title}
+                    selected={selectedRowId === row.id}
+                    {...(disabled ? { tint: theme.tertiary, iconColor: theme.tertiary } : {})}
+                    {...(row.detail === undefined ? {} : { detail: row.detail })}
+                    chevron
+                    {...(disabled ? {} : { onPress: () => open(navigation, splitRole) })}
+                  />
+                );
+              })}
+            </GroupedSection>
           ))
         )}
       </ScrollPage>
     </View>
   );
+  return inSidebar ? <SidebarList>{page}</SidebarList> : page;
 }

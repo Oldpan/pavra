@@ -1,5 +1,5 @@
 import type { PavraTaskStatus } from "@t3tools/contracts";
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
 const labels = {
   pending: msg("Awaiting delivery"),
@@ -12,11 +12,11 @@ const labels = {
   failed: msg("Failed"),
 } satisfies Record<PavraTaskStatus, string>;
 
-export function pavraTaskStatusLabel(status: PavraTaskStatus, resolve: M = mFallback) {
+export function pavraTaskStatusLabel(status: PavraTaskStatus, resolve: M = mSource) {
   return resolve(labels[status]);
 }
 
-export function pavraTaskCopy(resolve: M = mFallback) {
+export function pavraTaskCopy(resolve: M = mSource) {
   return {
     tasks: resolve(msg("Machine tasks")),
     view: resolve(msg("View task")),

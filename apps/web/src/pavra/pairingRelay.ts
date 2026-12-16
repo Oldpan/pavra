@@ -2,9 +2,9 @@ import type { AdvertisedEndpoint, ServerConfig } from "@t3tools/contracts";
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
-import { msg } from "gt-react";
+import { mSource, msg } from "gt-react";
 
-import { m, type MessageResolver } from "../i18n/messages";
+import type { MessageResolver } from "../i18n/messages";
 
 const PAVRA_RELAY_ENDPOINT_ID_PREFIX = "pavra-relay:";
 export const PAVRA_RELAY_DEFAULT_PREFERENCE_KEY = "pavra-relay:https";
@@ -73,7 +73,7 @@ export function isPavraRelayEndpoint(
 
 export function createPavraRelayAdvertisedEndpoint(
   serverConfig: PavraBoundServerConfig,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): AdvertisedEndpoint | null {
   const relayOrigin = resolvePavraMachineRelayOrigin(serverConfig);
   if (relayOrigin === null) return null;

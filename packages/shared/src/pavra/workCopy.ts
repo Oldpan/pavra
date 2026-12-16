@@ -1,6 +1,6 @@
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
-export function pavraWorkCopy(resolve: M = mFallback) {
+export function pavraWorkCopy(resolve: M = mSource) {
   return {
     work: resolve(msg("Machine work")),
     newWork: resolve(msg("New machine task")),

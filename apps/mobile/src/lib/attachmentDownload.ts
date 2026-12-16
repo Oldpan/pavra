@@ -2,9 +2,8 @@ import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
 import type { ChatFileAttachment } from "@t3tools/contracts";
 import type { Directory, File } from "expo-file-system";
 import type { SharingOptions } from "expo-sharing";
-import { msg } from "gt-react-native";
+import { type M, getMessages, msg } from "gt-react-native";
 
-import { m } from "../i18n/messages";
 import { beginForegroundHandoff } from "./foreground-handoff";
 import { downloadPavraUrlToFile } from "./pavraMedia";
 import { uuidv4 } from "./uuid";
@@ -90,7 +89,9 @@ async function availableSharing(signal: AbortSignal) {
   const canShare = await Sharing.isAvailableAsync();
   if (signal.aborted) return null;
   if (!canShare) {
-    throw new Error(m(msg("Saving and sharing files is unavailable on this device.")));
+    throw new Error(
+      (await getMessages())(msg("Saving and sharing files is unavailable on this device.")),
+    );
   }
   return Sharing;
 }
@@ -163,7 +164,10 @@ async function createCachedAttachmentFile(attachment: AttachmentFileMetadata) {
           shared = true;
         } catch (cause) {
           if (!signal.aborted) {
-            throw new Error(m(msg("Could not open the share sheet. Try again.")), { cause });
+            throw new Error(
+              (await getMessages())(msg("Could not open the share sheet. Try again.")),
+              { cause },
+            );
           }
         } finally {
           endHandoff();
@@ -183,7 +187,7 @@ async function createCachedAttachmentFile(attachment: AttachmentFileMetadata) {
   };
 }
 
-export function nativeViewerErrorMessage(cause: unknown): string {
+export function nativeViewerErrorMessage(cause: unknown, m: M): string {
   const text = cause instanceof Error ? cause.message : String(cause);
   return /ActivityNotFound|cannot be previewed/i.test(text)
     ? m(msg("No app on this device can show this format. Save or share it to open it elsewhere."))
@@ -280,7 +284,9 @@ export async function downloadAttachmentForPreview(input: {
     cached.preview.dispose();
     if (input.signal.aborted) return null;
     throw new Error(
-      m(msg("Could not download the attachment. Check the connection and try again.")),
+      (await getMessages())(
+        msg("Could not download the attachment. Check the connection and try again."),
+      ),
       {
         cause,
       },
@@ -319,7 +325,9 @@ export async function shareLocalAttachment(input: {
       await new File(input.uri).copy(cached.file);
     } catch (cause) {
       if (input.signal.aborted) return;
-      throw new Error(m(msg("Could not prepare the attachment for sharing.")), { cause });
+      throw new Error((await getMessages())(msg("Could not prepare the attachment for sharing.")), {
+        cause,
+      });
     }
     if (!input.signal.aborted) {
       await cached.preview.share(input.signal, input.sourceIdentifier);

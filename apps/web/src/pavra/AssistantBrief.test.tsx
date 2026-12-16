@@ -12,7 +12,7 @@ import {
 import { GTProvider } from "gt-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { initializeI18n } from "~/i18n/initializeI18n";
+import "~/i18n/initializeI18n";
 import { hasBriefFocusConflict, validateBriefFocus } from "./AssistantBriefFocus";
 import { AssistantBriefItem, buildBriefItemMenuEntries } from "./AssistantBriefItem";
 import {
@@ -379,7 +379,6 @@ describe("briefing update safety, focus validation, and idea drafts", () => {
 
 describe("briefing UI rendering and legacy compatibility", () => {
   it("keeps persistent card controls to save, discuss, and menu, moves follow-ups into menu, and guards external links", () => {
-    initializeI18n();
     const trustedNews = makeItem("a", {
       title: "Android 17 preview",
       detail: "SDK notes",
@@ -577,7 +576,6 @@ describe("briefing UI rendering and legacy compatibility", () => {
   });
 
   it("renders summary without duplicating unread counts in filters, and keeps focus editor briefing-only", () => {
-    initializeI18n();
     const item = makeItem("a", {
       title: "Waiting build approval",
       reason: "waiting",

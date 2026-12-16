@@ -19,7 +19,7 @@ const APP_BUNDLE_ID = isDevelopment
   ? `${PAVRA.desktopId}.dev.${devBundleIdSuffix || "local"}`
   : PAVRA.desktopId;
 const APP_PROTOCOL_SCHEMES = isDevelopment ? [`${PAVRA.scheme}-dev`] : [PAVRA.scheme];
-const LAUNCHER_VERSION = 21;
+const LAUNCHER_VERSION = 22;
 const pavraMacIconPngPath = NodePath.join(repoRoot, "assets", "pavra", "icon.png");
 const developmentMacIconPngPath = NodeFS.existsSync(pavraMacIconPngPath)
   ? pavraMacIconPngPath
@@ -270,7 +270,9 @@ function resolveMacBundleInfoPlistStrings(executableName) {
     CFBundleIdentifier: APP_BUNDLE_ID,
     CFBundleExecutable: executableName,
     CFBundleIconFile: "icon.icns",
-    NSScreenCaptureUsageDescription: `${PAVRA.name} captures the active window when you use the snapshot shortcut.`,
+    NSScreenCaptureUsageDescription: `${PAVRA.name} uses screen access for window snapshots and to start chat minimap audio sync. Sync stops video immediately.`,
+    NSAudioCaptureUsageDescription:
+      "The chat minimap reacts to system audio, including calls and alerts. Audio stays on this Mac and is never saved.",
     NSDocumentsFolderUsageDescription: `${PAVRA.name} reads project files you open in the desktop app.`,
   };
 }

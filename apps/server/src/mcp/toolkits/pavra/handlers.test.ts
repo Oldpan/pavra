@@ -46,6 +46,7 @@ import {
 } from "../../pavraPolicy.ts";
 import { threadNotFound } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "../attachment/tools.ts";
+import { HomeWidgetToolkit } from "../homeWidgets/tools.ts";
 import { EnvironmentToolkit } from "../environment/tools.ts";
 import { OrchestratorToolkit } from "../orchestrator/tools.ts";
 import { ProjectToolkit } from "../project/tools.ts";
@@ -1429,9 +1430,13 @@ it("matches real registered T3 orchestration tool names in PAVRA_BLOCKED_ORCHEST
     ...Object.keys(ProjectToolkit.tools),
     ...Object.keys(AttachmentToolkit.tools),
     ...Object.keys(EnvironmentToolkit.tools),
+    ...Object.keys(HomeWidgetToolkit.tools),
     ...Object.keys(WorktreeToolkit.tools),
     ...Object.keys(WorkflowToolkit.tools),
   ]);
+  for (const name of Object.keys(HomeWidgetToolkit.tools)) {
+    expect(PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(name), name).toBe(true);
+  }
   for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
     expect(realToolNames.has(blocked), blocked).toBe(true);
   }

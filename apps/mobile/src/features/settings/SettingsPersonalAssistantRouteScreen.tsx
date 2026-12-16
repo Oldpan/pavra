@@ -21,7 +21,6 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
-import { resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
@@ -101,7 +100,7 @@ function AssistantSection({ target }: { readonly target: MobilePavraPersonalTarg
     setRefreshing(true);
     const result = await refresh({ environmentId, input: { refreshModels: true } });
     setRefreshing(false);
-    const error = providerCatalogRefreshError(result);
+    const error = providerCatalogRefreshError(result, m);
     if (error) Dialog.alert(gt`Could not refresh models`, error);
   };
   const selected = models.find(
@@ -179,10 +178,6 @@ export function SettingsAssistantModelRouteScreen({
       cwd={null}
       providerGroups={groups}
       selectedModel={active?.selection ?? null}
-      optionDescriptors={resolveProviderOptionDescriptors({
-        capabilities: active?.model.capabilities,
-        selections: active?.selection.options,
-      })}
       onSaveModel={async (selection) => {
         if (!resolveAssistantModel(config, selection)) {
           Dialog.alert(gt`Model unavailable`);

@@ -12,7 +12,7 @@ import {
 import { GTProvider } from "gt-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { initializeI18n } from "~/i18n/initializeI18n";
+import "~/i18n/initializeI18n";
 import { JournalItemCard, journalSourceLabel } from "./AssistantJournal";
 import { validateShareSummary } from "./AssistantJournalMemory";
 import { buildPreferencesChange, initialPreferencesDraft } from "./AssistantJournalPreferences";
@@ -205,7 +205,6 @@ describe("journal feed labeling, filtering, and activity conversion", () => {
 
 describe("JournalItemCard news link safety", () => {
   it("renders external anchor only for trusted HTTPS Google News URLs", () => {
-    initializeI18n();
     const session = makeSession();
     const trustedHtml = renderToStaticMarkup(
       <GTProvider locale="en" translations={{}}>

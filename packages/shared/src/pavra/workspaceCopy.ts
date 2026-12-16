@@ -1,6 +1,6 @@
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
-export function pavraWorkspaceCopy(resolve: M = mFallback) {
+export function pavraWorkspaceCopy(resolve: M = mSource) {
   return {
     chat: resolve(msg("Chat")),
     feed: resolve(msg("Activity feed")),

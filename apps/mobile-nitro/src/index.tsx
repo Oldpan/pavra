@@ -12,7 +12,12 @@ import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { registerApp, ScrollView, ScrollViewContent, Text } from "nitro-ui-renderer";
 
 import { hasCloudConfig } from "./cloud/config.ts";
-import { markPerf, markStartupPhase, onLiveThreadShellDrawn } from "./platform/startupTrace.ts";
+import {
+  markPerf,
+  markStartupPhase,
+  onFirstThreadRowsLoaded,
+  onLiveThreadShellDrawn,
+} from "./platform/startupTrace.ts";
 
 // Pool simulators do not stream app logs back, so startup failures render on screen.
 function FailureScreen(props: { readonly error: unknown }) {
@@ -58,15 +63,25 @@ class Boundary extends Component<{ readonly children: ReactNode }, { error: unkn
 type AppLoad = { App: ComponentType; stopPrewarming: () => void } | { error: unknown };
 
 // Start evaluating the app before the first React commit. Keep evaluation failures renderable.
-const appLoad = Promise.all([
-  import("./state/environments.ts"),
-  import("./state/registry.ts"),
-  import("./state/relaySessionRestore.ts"),
-  import("./state/threadList.ts"),
-  import("./state/threads.ts"),
-])
+// GT must be set up before any shared runtime code runs: client-runtime renders English error
+// text with gt-i18n's mSource, which throws until initializeGT(), and a connection layer that
+// throws while building leaves the catalog and T3 Connect empty. initializeGT needs the polyfills.
+const appLoad = import("./platform/intlPolyfills.ts")
+  .then(() => import("./i18n/messages.ts"))
+  .then(({ ensureGTInitialized }) => ensureGTInitialized())
+  .then(() =>
+    Promise.all([
+      import("@t3tools/client-runtime/connection"),
+      import("./state/environments.ts"),
+      import("./state/registry.ts"),
+      import("./state/relaySessionRestore.ts"),
+      import("./state/threadList.ts"),
+      import("./state/threads.ts"),
+    ]),
+  )
   .then(
     async ([
+      { hasRelayRoute },
       { environmentCatalog, environmentShell },
       { appAtomRegistry },
       { restoreRelaySession },
@@ -126,6 +141,7 @@ const appLoad = Promise.all([
               const hasEnabledRelay = enabled.some(
                 (entry) => entry.target._tag === "RelayConnectionTarget",
               );
+              const hasEnabledRelayRoute = enabled.some((entry) => hasRelayRoute(entry));
               const hasEnabledDirect = enabled.some(
                 (entry) => entry.target._tag !== "RelayConnectionTarget",
               );
@@ -135,8 +151,16 @@ const appLoad = Promise.all([
                 if (cloudFallbackTimer !== undefined) {
                   clearTimeout(cloudFallbackTimer);
                 }
-                stopLiveListener = onLiveThreadShellDrawn(triggerCloudStart);
-                cloudFallbackTimer = setTimeout(triggerCloudStart, 500);
+                // Direct targets with a relay fallback still need Clerk if LAN fails; waiting on
+                // live-shell would stall them behind the 500 ms timer, so start right after the
+                // first cached home rows draw.
+                stopLiveListener = hasEnabledRelayRoute
+                  ? onFirstThreadRowsLoaded(triggerCloudStart)
+                  : onLiveThreadShellDrawn(triggerCloudStart);
+                cloudFallbackTimer = setTimeout(
+                  triggerCloudStart,
+                  hasEnabledRelayRoute ? 350 : 500,
+                );
               }
             }
           },
@@ -156,9 +180,6 @@ const appLoad = Promise.all([
       };
 
       try {
-        await import("./platform/intlPolyfills.ts");
-        const { ensureGTInitialized } = await import("./i18n/messages.ts");
-        await ensureGTInitialized();
         markStartupPhase("App import started");
         if (cloudEnabled && !cloudStarted && stopLiveListener === undefined) {
           // Empty or still-loading catalog: ensure cloud account starts promptly if no direct target claims priority.

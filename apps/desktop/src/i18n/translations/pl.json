@@ -21,6 +21,8 @@
   "0d4569fb5cff90e0": "Sprawdzanie, czy jest nowsza wersja…",
   "be924a534cb8ecc5": ["Wersja ", ["version"], " jest dostępna. Może zawierać poprawkę."],
   "72dea87608e4858d": ["Zaktualizuj do wersji ", ["version"]],
+  "6c20f0e321c37953": ["Pobieranie wersji ", ["version"], "."],
+  "c94fd55a1205c79a": ["Pobieranie wersji ", ["version"], " (", ["percent"], "%)."],
   "542df728e6d87def": "Sprawdź dostępne aktualizacje na stronie wydań.",
   "c53bda742e62e95f": "Otwórz stronę wydań",
   "2a1bb6d6e945a5e9": "Skopiuj szczegóły",
@@ -68,6 +70,7 @@
   "5fc83e63e028cfed": "Podgląd w przeglądarce",
   "9a977b37cce7d9ea": "Klucz dostępu bez nazwy",
   "8cfcc2b2943aae3e": "Wybierz klucz dostępu",
+  "1cf3eda3c00343a1": "Jeśli plik AppImage został rozpakowany, zmień cel skrótu na oryginalny plik AppImage lub zainstaluj pakiet .deb w Ubuntu lub Debianie. Jeśli do instalacji użyto menedżera pakietów, użyj go też do aktualizacji.",
   "936b24e87270b744": "Nightly",
   "e0b83984bb26f730": "Stabilna",
   "401d077e95c45668": "Masz najnowszą wersję!",
@@ -154,21 +157,12 @@
   "7b82ecc522028dbb": "Kopiuj obraz",
   "a99041bf11de0677": "Konfiguracja pulpitu",
   "4188ef53a7b02ef1": "Obrazy",
+  "c38ec1ad5100c82e": "Wymagana ręczna aktualizacja",
+  "50423d47fe8e463f": "Ta kopia nie może instalować aktualizacji. Uruchom plik AppImage bezpośrednio lub zainstaluj pakiet .deb w Ubuntu lub Debianie.",
+  "9836bb67559ddebc": "Otwórz stronę pobierania",
   "31bdc097dc7fce6a": "Nie udało się uruchomić Pavra",
   "1a663e71503e3fee": "This Pavra home is unavailable",
   "fc4ee4549950c06f": "Podaj główny adres URL działającego serwera deweloperskiego Pavra na tym urządzeniu, w sieci LAN lub w sieci Tailscale.",
-  "15c7b381983132f6": [
-    "Pobieranie wersji ",
-    ["version"],
-    ". Pavra uruchomi się ponownie po zakończeniu pobierania."
-  ],
-  "46edd1311263f0ef": [
-    "Pobieranie wersji ",
-    ["version"],
-    " (",
-    ["percent"],
-    "%). Pavra uruchomi się ponownie po zakończeniu pobierania."
-  ],
   "95f13ae8c17aad0e": "Automatic updates are disabled in this Pavra build. Copy the details below or inspect the log directory to diagnose the startup error.",
   "14ea9ecd6458975a": "Zarządzana zasada Twojej organizacji zablokowała uruchomienie Pavra. Przekaż poniższe szczegóły administratorowi IT.",
   "0fe3bb26e9342a91": "Nie udało się uruchomić Pavra",
@@ -230,5 +224,10 @@
   "7f9160a24d67cd9f": ["Pavra ", ["version"], " jest gotowy do instalacji."],
   "23be58b0d1933815": "Pavra uruchomi się ponownie, aby ją zainstalować. Wszystkie uruchomione zadania zostaną przerwane.",
   "5bbc3b453a0abf9f": "Pavra wczyta ten interfejs przy uruchomieniu. W każdej chwili możesz wrócić do wbudowanego interfejsu w menu Widok.",
-  "91f7613cf00bb8b6": "Ta wersja Pavra nie może otworzyć tej bazy danych. Użyj wersji Pavra, która ostatnio zapisała w niej dane."
+  "91f7613cf00bb8b6": "Ta wersja Pavra nie może otworzyć tej bazy danych. Użyj wersji Pavra, która ostatnio zapisała w niej dane.",
+  "fc304da66e25ca65": [
+    "Another Pavra server is using ",
+    ["directory"],
+    ". Stop that server and reopen Pavra. You can also set a separate PAVRA_HOME and pair with the running server."
+  ]
 }

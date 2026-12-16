@@ -1,7 +1,7 @@
 import type { PavraGoalEvent } from "@t3tools/contracts";
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
-export function pavraActivityCopy(resolve: M = mFallback) {
+export function pavraActivityCopy(resolve: M = mSource) {
   const actions = {
     create: resolve(msg("Create a goal")),
     createTracked: resolve(msg("Create goal and check progress")),

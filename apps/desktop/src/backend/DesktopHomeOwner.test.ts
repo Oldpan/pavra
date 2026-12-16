@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -179,4 +180,25 @@ describe("DesktopHomeOwner.awaitHomeAvailable", () => {
       }).pipe(Effect.scoped),
     ),
   );
+});
+
+describe("DesktopHomeOwner.homeOwnedMessage", () => {
+  it("identifies the Pavra background service without recommending a T3 uninstall", () => {
+    const message = DesktopHomeOwner.homeOwnedMessage(
+      Option.some({ pid: 24684, port: 3773, serviceManaged: true, serverVersion: "0.1.16" }),
+      "C:\\Users\\me\\.pavra-next",
+    );
+    assert.include(message, "Pavra background service");
+    assert.include(message, "24684");
+    assert.include(message, "PAVRA_HOME");
+    assert.notInclude(message, "t3 service");
+  });
+
+  it("names only a known home and never recommends running the upstream CLI", () => {
+    const known = DesktopHomeOwner.unknownHomeOwnerMessage("/home/me/.pavra-next");
+    assert.include(known, "/home/me/.pavra-next");
+    assert.notInclude(known, "npx");
+    assert.notInclude(known, "t3 service");
+    assert.notInclude(DesktopHomeOwner.unknownHomeOwnerMessage(null), "/home/me");
+  });
 });

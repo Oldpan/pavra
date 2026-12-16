@@ -1,5 +1,5 @@
 import type { PavraJournalItem } from "@t3tools/contracts";
-import { mFallback, msg, type M } from "gt-i18n";
+import { mSource, msg, type M } from "gt-i18n";
 
 export function briefExplanation(
   item: PavraJournalItem,
@@ -9,7 +9,7 @@ export function briefExplanation(
     readonly topic?: string | null | undefined;
     readonly machine?: string | null | undefined;
   },
-  resolve: M = mFallback,
+  resolve: M = mSource,
 ) {
   const { machine, topic, focusTerms, reduced } = context;
   const reason = () => {
@@ -50,7 +50,7 @@ export function briefExplanation(
   return lines.join(" ");
 }
 
-export function pavraBriefingCopy(resolve: M = mFallback) {
+export function pavraBriefingCopy(resolve: M = mSource) {
   return {
     changes: resolve(msg("Since your last read")),
     unread: resolve(msg("Unread")),

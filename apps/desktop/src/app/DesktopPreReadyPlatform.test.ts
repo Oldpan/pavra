@@ -121,12 +121,14 @@ describe("DesktopPreReadyPlatform", () => {
               DesktopConfig.layerTest({
                 XDG_DATA_HOME: "/xdg",
                 APPIMAGE: "/Applications/current.AppImage",
+                PAVRA_HOME: " /home/alice/.pavra-next-desktop ",
               }),
             ),
           ),
         );
         const identity = yield* Effect.promise(() => portalIdentity);
         assert.equal(identity.desktopName, "com.oldpan.pavranext.desktop.desktop");
+        assert.include(identity.handler ?? "", "PAVRA_HOME='/home/alice/.pavra-next-desktop'");
         assert.include(
           identity.desktopEntry ?? "",
           "Exec=/xdg/com.oldpan.pavranext.desktop/open-url %U",

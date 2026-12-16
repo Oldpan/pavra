@@ -88,6 +88,27 @@ describe("Pavra APK releases", () => {
     assets: { arm64: { name: "pavra-arm64.apk", size: 100, sha256: "a".repeat(64), url } },
   };
 
+  const api = "https://api.github.com/repos/Oldpan/pavra/releases/latest";
+  const apk = {
+    id: 21,
+    name: "pavra-arm64.apk",
+    browser_download_url: url,
+    size: 100,
+    digest: "sha256:" + "a".repeat(64),
+    state: "uploaded",
+  };
+  const manifest = {
+    name: "update.json",
+    state: "uploaded",
+    label: "update.json (com.oldpan.pavranext, 2.6.0+3)",
+  };
+  const github = {
+    draft: false,
+    prerelease: false,
+    tag_name: release.tag,
+    assets: [apk, manifest],
+  };
+
   it("offers the exact APK for a newer Android build and never offers a downgrade", async () => {
     using request = vi
       .spyOn(globalThis, "fetch")
@@ -108,6 +129,72 @@ describe("Pavra APK releases", () => {
     expect(await findPavraApkUpdate("2.7.0", 2)).toBeNull();
   });
 
+  it("uses GitHub metadata if the download site stalls and cancels the losing request", async () => {
+    const blocked = Promise.withResolvers<Response>();
+    using request = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) =>
+        input === api ? Response.json(github) : blocked.promise,
+      );
+    const result = findPavraApkUpdate("2.5.0", 2);
+    expect(request).toHaveBeenCalledWith(api, expect.objectContaining({ credentials: "omit" }));
+    expect(await result).toMatchObject({
+      version: "2.6.0",
+      versionCode: 3,
+      url,
+      githubAssetId: 21,
+    });
+    const pending = request.mock.calls.find(([input]) => input !== api);
+    expect(pending?.[1]?.signal?.aborted).toBe(true);
+    blocked.resolve(Response.json(release));
+    expect(await findPavraApkUpdate("2.5.0", 3)).toBeNull();
+  });
+
+  it("stops both checks on the same deadline even if a response body never resolves", async () => {
+    const stuck = Promise.withResolvers<Response>();
+    using request = vi.spyOn(globalThis, "fetch").mockReturnValue(stuck.promise);
+    vi.useFakeTimers();
+    try {
+      const result = expect(findPavraApkUpdate("2.5.0", 2)).rejects.toMatchObject({
+        _tag: "PavraCheckTimeout",
+      });
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(request.mock.calls).toHaveLength(2);
+      expect(request.mock.calls.every(([, init]) => init?.signal?.aborted)).toBe(true);
+      await result;
+    } finally {
+      vi.useRealTimers();
+      stuck.resolve(Response.json(release));
+    }
+  });
+
+  it("does not trust incomplete, mismatched or unpublished release metadata", async () => {
+    using request = vi.spyOn(globalThis, "fetch");
+    for (const mismatch of [
+      { draft: true },
+      { prerelease: true },
+      { tag_name: "pavra-v2.8.0" },
+      { assets: [apk, { ...manifest, label: "" }] },
+      { assets: [apk, { ...manifest, label: "update.json (com.example.other, 2.6.0+3)" }] },
+      { assets: [apk, { ...manifest, label: "update.json (com.oldpan.pavranext, 2.6.0+0)" }] },
+      { assets: [manifest, { ...apk, state: "starter" }] },
+      { assets: [manifest, { ...apk, digest: null }] },
+      { assets: [manifest, { ...apk, browser_download_url: "https://example.org/malicious.apk" }] },
+      { assets: [manifest, { ...apk, id: -1 }] },
+    ]) {
+      request.mockImplementation(async (input) =>
+        input === api
+          ? Response.json({ ...github, ...mismatch })
+          : new Response(null, { status: 503 }),
+      );
+      await expect(findPavraApkUpdate("2.5.0", 2)).rejects.toThrow();
+    }
+    request.mockImplementation(async (input) =>
+      input === api ? new Response(null, { status: 403 }) : Response.json(release),
+    );
+    expect(await findPavraApkUpdate("2.5.0", 2)).toMatchObject({ version: "2.6.0", url });
+  });
+
   it("rejects other packages, mismatched tags and off-repository APK links", async () => {
     using request = vi.spyOn(globalThis, "fetch");
     for (const mismatch of [
@@ -119,10 +206,10 @@ describe("Pavra APK releases", () => {
         assets: { arm64: { ...release.assets.arm64, url: "https://example.org/pavra-arm64.apk" } },
       },
     ]) {
-      request.mockResolvedValueOnce(Response.json({ ...release, ...mismatch }));
+      request.mockImplementation(async () => Response.json({ ...release, ...mismatch }));
       await expect(findPavraApkUpdate("2.5.0", 2)).rejects.toThrow();
     }
-    request.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    request.mockImplementation(async () => new Response(null, { status: 404 }));
     await expect(findPavraApkUpdate("2.5.0", 2)).rejects.toThrow();
   });
 
@@ -137,14 +224,15 @@ describe("Pavra APK releases", () => {
         progress(50);
         await transfer.promise;
       },
+      verify: async () => true,
       requestPermission: async () => true,
       flush: async () => {},
       install,
     });
     await updater.check("2.5.0", 2);
-    const running = updater.update();
+    const running = updater.update(updater.snapshot());
     expect(updater.snapshot()).toMatchObject({ status: "downloading", bytes: 50 });
-    const secondTap = updater.update();
+    const secondTap = updater.update(updater.snapshot());
     await updater.check("2.6.0", 3);
     updater.cancel();
     transfer.resolve();
@@ -153,40 +241,75 @@ describe("Pavra APK releases", () => {
     expect(install).not.toHaveBeenCalled();
   });
 
+  it("keeps a verified download on a failed refresh and never installs a rejected file", async () => {
+    using request = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json(release));
+    const permission = vi.fn(async () => true);
+    const install = vi.fn(async () => "current" as const);
+    const verify = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const updater = createPavraApkUpdater({
+      download: async () => {},
+      verify,
+      requestPermission: permission,
+      flush: async () => {},
+      install,
+    });
+    await updater.check("2.5.0", 2);
+    await updater.update(updater.snapshot());
+    expect(updater.snapshot().status).toBe("invalid");
+    const retry = updater.snapshot();
+    await updater.update(retry);
+    expect(updater.snapshot().status).toBe("ready");
+    // A repeated tap on the old download row must not become an install request.
+    await updater.update(retry);
+    expect(permission).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+    request.mockRejectedValue(new Error("offline"));
+    await updater.check("2.5.0", 2);
+    expect(updater.snapshot()).toMatchObject({
+      status: "ready",
+      checkError: "unavailable",
+      apk: { url },
+    });
+    await updater.update(updater.snapshot());
+    expect(install).toHaveBeenCalledOnce();
+  });
+
   it("resumes only the selected update after permission and preserves unsaved drafts", async () => {
     using request = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json(release));
-    const permission = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const permission = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
     const flush = vi
       .fn()
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error("disk full"));
-    const install = vi
-      .fn()
-      .mockResolvedValueOnce("permission")
-      .mockResolvedValueOnce("ready")
-      .mockResolvedValueOnce("current");
+    const install = vi.fn().mockResolvedValueOnce("ready").mockResolvedValueOnce("current");
     const updater = createPavraApkUpdater({
-      download: async () => {},
+      download: vi.fn(async () => {}),
+      verify: async () => true,
       requestPermission: permission,
       flush,
       install,
     });
     await updater.check("2.5.0", 2);
-    await updater.update();
+    await updater.update(updater.snapshot());
+    expect(updater.snapshot().status).toBe("ready");
+    expect(permission).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+    await updater.update(updater.snapshot());
     expect(updater.snapshot().status).toBe("permission");
-    await updater.update();
-    expect(updater.snapshot().status).toBe("permission");
-    await updater.update();
-    expect(updater.snapshot().status).toBe("saveFailed");
-    expect(install).toHaveBeenCalledOnce();
-    await updater.update();
+    await updater.update(updater.snapshot());
     expect(updater.snapshot()).toMatchObject({ status: "ready", apk: { versionCode: 3, url } });
     // Cancelling the system dialog must keep the accepted release pinned on the next attempt.
-    await updater.update();
+    await updater.update(updater.snapshot());
+    expect(updater.snapshot().status).toBe("saveFailed");
+    expect(install).toHaveBeenCalledOnce();
+    await updater.update(updater.snapshot());
     expect(updater.snapshot()).toEqual({ status: "current" });
-    expect(request).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledTimes(2);
     expect(install).toHaveBeenLastCalledWith(
       expect.objectContaining({ versionCode: 3, url, sha256: "a".repeat(64) }),
     );

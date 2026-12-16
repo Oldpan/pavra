@@ -4,7 +4,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import * as Application from "expo-application";
 import Constants from "expo-constants";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { PAVRA } from "@t3tools/shared/pavraIdentity";
+import { PAVRA, pavraAndroidRelease } from "@t3tools/shared/pavraIdentity";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import { useRef, useState, useSyncExternalStore } from "react";
 import { Platform, Pressable, View } from "react-native";
@@ -52,7 +52,10 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
   const state = useSyncExternalStore(pavraApkUpdater.subscribe, pavraApkUpdater.snapshot);
 
   async function openRelease() {
-    const url = `${PAVRA.androidReleases}/latest`;
+    const url =
+      "apk" in state
+        ? pavraAndroidRelease(state.apk.version).page
+        : `${PAVRA.androidReleases}/latest`;
     if (!(await tryOpenExternalUrl(url))) Dialog.alert(gt`Could not open link`, url);
   }
 
@@ -73,6 +76,10 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
         />
       </>
     );
+  }
+
+  if (state.status === "verifying") {
+    return <ListRowLayout icon="arrow.down.circle" label={gt`Verifying update…`} />;
   }
 
   if (state.status === "installing" || state.status === "authorizing") {
@@ -98,43 +105,55 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
               ? gt`Android could not install the update.`
               : null;
 
+  const checkDescription =
+    state.checkError === "timeout"
+      ? gt`GitHub timed out. Retry or switch networks.`
+      : state.checkError === "unavailable"
+        ? gt`Could not verify the latest release. Check your connection and try again.`
+        : state.status === "current"
+          ? gt`Up to date`
+          : state.status === "checking"
+            ? gt`Checking GitHub…`
+            : gt`GitHub Releases`;
+
   return (
     <>
       <ListActionRow
         icon="arrow.clockwise"
         label={gt`Check for updates`}
-        description={
-          state.status === "checkFailed"
-            ? gt`Could not check for updates.`
-            : state.status === "current"
-              ? gt`Up to date`
-              : gt`GitHub Releases`
-        }
+        description={checkDescription}
         loading={state.status === "checking"}
         onPress={() => void pavraApkUpdater.check(props.version, props.versionCode)}
       />
       {"apk" in state ? (
         <ListActionRow
-          icon={state.status === "permission" ? "gearshape" : "arrow.down.circle"}
+          icon={
+            state.status === "permission"
+              ? "gearshape"
+              : state.status === "ready"
+                ? "arrow.up.circle"
+                : "arrow.down.circle"
+          }
           label={
             state.status === "permission"
               ? gt`Allow installation`
               : issue
                 ? gt`Retry update`
                 : state.status === "ready"
-                  ? gt`Install Now`
-                  : gt`Update to ${{ version: state.apk.version }}`
+                  ? gt`Install Pavra ${{ version: state.apk.version }}`
+                  : gt`Download ${{ name: `Pavra ${state.apk.version}` }}`
           }
           description={
             state.status === "permission"
               ? gt`Allow installs from Pavra in Android settings, then return here.`
-              : (issue ??
-                gt`${{ size: formatBytes(state.apk.size) }} · Confirm the update in Android.`)
+              : state.status === "ready"
+                ? gt`Verified. Confirm installation in Android.`
+                : (issue ?? gt`${{ size: formatBytes(state.apk.size) }} · Download in Pavra`)
           }
-          onPress={() => void pavraApkUpdater.update()}
+          onPress={() => void pavraApkUpdater.update(state)}
         />
       ) : null}
-      {state.status === "checkFailed" ||
+      {(state.checkError && !("apk" in state)) ||
       state.status === "downloadFailed" ||
       state.status === "installFailed" ? (
         <SettingsRow

@@ -19,11 +19,11 @@ The second command reopens the same profile. Quit with Command-Q. The launcher b
 
 Download [pavra-arm64.apk](https://github.com/Oldpan/pavra/releases/latest/download/pavra-arm64.apk) on a 64-bit ARM device running Android 7 or later. Use [GitHub Releases](https://github.com/Oldpan/pavra/releases/latest) to review the changes and checksum. Each release includes a versioned link, so you can check its APK against the matching `SHA256SUMS` even after a newer release appears.
 
-In the production Android app, tap **Settings → About → Check for updates**. Only a manual check fetches the [release manifest](https://github.com/Oldpan/pavra/releases/latest/download/update.json) from GitHub. If both the version and build number are newer, tap **Update**. Pavra downloads the APK into its private cache. You can cancel the download.
+On Android, tap **Settings → About → Check for updates**. Pavra contacts GitHub only when you ask. It checks the release API and the [release manifest](https://github.com/Oldpan/pavra/releases/latest/download/update.json) together. If the version and build number are both newer, tap **Download Pavra**. You can cancel the download or leave About and return to see its progress.
 
-The first time Android asks, allow installs from Pavra and return to the app. Confirm the update in the system installer. Pavra checks the package, version, signing identity, size and SHA-256 before handing the update to Android. If you cancel installation, tap **Install Now** to retry with the cached APK.
+Pavra downloads the APK to its private cache and verifies the package, version, signing identity, size and SHA-256. Tap **Install Pavra** when you are ready. If Android asks, allow installs from Pavra and return to the app. Confirm the update in Android. If you cancel the confirmation, you can retry with the verified file.
 
-**Coming from 2.6.1 or earlier?** Those versions open the download in your browser. Open the new APK once to install the in-app updater. Keep Pavra installed to preserve your data and device pairings.
+**Coming from 2.7.0 or earlier?** Those versions open the download in your browser. Open the new APK once to install the in-app updater. Keep Pavra installed to preserve your data and device pairings.
 
 **Earlier debug builds have a different signing key.** Android cannot install the public APK over a debug build of `com.oldpan.pavranext`. Before removing a debug build, save local drafts and make sure you can pair again with each host. Uninstalling deletes its local data and device keys. Revoke the old device sessions on those hosts. The earlier Paseo-based app has its own package and can stay installed.
 
@@ -212,6 +212,14 @@ pnpm run pavra:release:apk --apk "$OUT/signed.apk" --output "$OUT/assets" --note
 ```
 
 Test a fresh install and an update over the previous signed APK. Create a draft in `Oldpan/pavra` with the tag from `update.json` and the full commit SHA from `pavra/main`. The default branch is the upstream mirror. Attach exactly `pavra-arm64.apk`, `update.json` and `SHA256SUMS`. Verify the uploaded hashes, publish as **Latest**, then download all three from the public links and verify again. Keep the `pavra-v` tag prefix to avoid triggering upstream release workflows. Ship fixes under a new version so published links stay stable.
+
+For a fast update check, label the GitHub `update.json` asset with its package, version and build. With `gh release create` or `gh release upload`, pass this quoted file argument alongside the other two files. The asset filename stays `update.json`.
+
+```sh
+label=$(node -p 'const m = require(require("path").resolve(process.argv[1])); "update.json (" + m.packageName + ", " + m.version + "+" + m.versionCode + ")"' "$OUT/assets/update.json")
+```
+
+Use `"$OUT/assets/update.json#$label"` as the file argument. Verify that the GitHub API returns this label and the expected APK digest. This lets the app check the version without following asset redirects. Older unlabelled releases remain readable via the manifest.
 
 ## Current limits
 

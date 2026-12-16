@@ -41,7 +41,7 @@ class PavraApkInstallerModule : Module() {
       )
       files.forEach {
         val targetCode = it.name.substringBefore('-').toLongOrNull()
-        if (targetCode != null && targetCode <= code) it.delete()
+        if (it.name == "download.part" || (targetCode != null && targetCode <= code)) it.delete()
       }
     }
 
@@ -69,6 +69,14 @@ class PavraApkInstallerModule : Module() {
     OnDestroy {
       permission?.resolve(false)
       permission = null
+    }
+
+    AsyncFunction("verify") Coroutine { version: String, code: Int, size: Int, sha256: String ->
+      val context = appContext.reactContext ?: error("No application context")
+      withContext(Dispatchers.IO) {
+        val apk = matchingPackage(context, version, code, size, sha256)
+        apk != null && verified(apk, size.toLong(), sha256)
+      }
     }
 
     AsyncFunction("install") Coroutine { version: String, code: Int, size: Int, sha256: String ->
@@ -106,6 +114,19 @@ class PavraApkInstallerModule : Module() {
       expected.isNotEmpty() && signers(archive) == expected
   }
 
+  private fun matchingPackage(
+    context: Context,
+    version: String,
+    code: Int,
+    size: Int,
+    sha256: String
+  ): File? {
+    require(context.packageName == "com.oldpan.pavranext" && sha256.matches(Regex("[0-9a-f]{64}")))
+    val apk = context.cacheDir.resolve("pavra-update/$code-$sha256.apk")
+    if (size !in 1..(512 * 1024 * 1024) || apk.length() != size.toLong()) return null
+    return apk.takeIf { matches(context, it, version, code) }
+  }
+
   private suspend fun install(
     context: Context,
     version: String,
@@ -113,13 +134,9 @@ class PavraApkInstallerModule : Module() {
     size: Int,
     sha256: String
   ): String {
-    require(context.packageName == "com.oldpan.pavranext" && sha256.matches(Regex("[0-9a-f]{64}")))
-    val apk = context.cacheDir.resolve("pavra-update/$code-$sha256.apk")
+    val apk = matchingPackage(context, version, code, size, sha256) ?: return "invalid"
     return when {
-      size <= 0 || apk.length() != size.toLong() -> "invalid"
-      !matches(context, apk, version, code) -> "invalid"
-      !canInstall(context) ->
-        if (verified(apk, size.toLong(), sha256)) "permission" else "invalid"
+      !canInstall(context) -> "permission"
       apk.usableSpace < size -> "storage"
       else -> stage(context, apk, size.toLong(), sha256)
     }

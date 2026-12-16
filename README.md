@@ -10,7 +10,7 @@ Pavra is a self-hosted personal assistant for one person using multiple computer
 
 **[Download the latest Android ARM64 APK](https://github.com/Oldpan/pavra/releases/latest/download/pavra-arm64.apk)** · [Release notes](https://github.com/Oldpan/pavra/releases/latest) · [SHA-256](https://github.com/Oldpan/pavra/releases/latest/download/SHA256SUMS)
 
-On Android, open **Settings → About → Check for updates** and tap **Update**. Pavra downloads and verifies the APK in the app. Android asks you to confirm installation. See [installation and signing](docs/operations/pavra.md#install-or-update-on-android) for earlier releases and local test builds.
+On Android, open **Settings → About → Check for updates** and tap **Download Pavra**. After Pavra verifies the APK, tap **Install Pavra** and confirm the update in Android. See [installation and signing](docs/operations/pavra.md#install-or-update-on-android) for earlier releases and local test builds.
 
 Use **`pavra/main`** for Pavra. The `main` branch mirrors upstream. Follow the [setup guide](docs/operations/pavra.md) to build the Mac app, connect an Android device and configure your model provider. Pavra uses its own app IDs, profiles and connections. Start with an empty profile on each machine.
 

@@ -3,9 +3,15 @@ import { Directory, File, Paths } from "expo-file-system";
 import { Platform } from "react-native";
 
 import { flushPendingAppUpdateWrites } from "./app-updates";
-import { createPavraApkUpdater, type PavraApkUpdate, type PavraInstallResult } from "./pavra-apk";
+import {
+  createPavraApkUpdater,
+  pavraReleaseApi,
+  type PavraApkUpdate,
+  type PavraInstallResult,
+} from "./pavra-apk";
 
 interface Installer {
+  verify(version: string, code: number, size: number, sha256: string): Promise<boolean>;
   requestPermission(): Promise<boolean>;
   install(version: string, code: number, size: number, sha256: string): Promise<PavraInstallResult>;
 }
@@ -37,18 +43,40 @@ export const pavraApkUpdater = createPavraApkUpdater({
     signal.addEventListener("abort", cancel, { once: true });
     let invalid = false;
     let moved = false;
+    let started = false;
+    const onProgress = ({
+      bytesWritten,
+      totalBytes,
+    }: {
+      bytesWritten: number;
+      totalBytes: number;
+    }) => {
+      if (bytesWritten > apk.size || (totalBytes > 0 && totalBytes !== apk.size)) {
+        invalid = true;
+        cancel();
+      } else {
+        if (bytesWritten > 0) started = true;
+        progress(bytesWritten);
+      }
+    };
     try {
-      await File.downloadFileAsync(apk.url, partial, {
-        signal: controller.signal,
-        onProgress({ bytesWritten, totalBytes }) {
-          if (bytesWritten > apk.size || (totalBytes > 0 && totalBytes !== apk.size)) {
-            invalid = true;
-            cancel();
-          } else {
-            progress(bytesWritten);
-          }
-        },
-      });
+      // API assets and versioned release URLs identify the same APK. Only fail over before
+      // receiving bytes, never after a cancellation or an integrity failure.
+      if (apk.githubAssetId !== undefined) {
+        try {
+          await File.downloadFileAsync(`${pavraReleaseApi}/assets/${apk.githubAssetId}`, partial, {
+            headers: { Accept: "application/octet-stream" },
+            signal: controller.signal,
+            onProgress,
+          });
+        } catch (error) {
+          if (controller.signal.aborted || started) throw error;
+          if (partial.exists) partial.delete();
+          await File.downloadFileAsync(apk.url, partial, { signal: controller.signal, onProgress });
+        }
+      } else {
+        await File.downloadFileAsync(apk.url, partial, { signal: controller.signal, onProgress });
+      }
       if (signal.aborted) return;
       if (invalid || partial.size !== apk.size) return "invalid";
       partial.move(target);
@@ -61,6 +89,15 @@ export const pavraApkUpdater = createPavraApkUpdater({
       // File.move mutates the source object's URI on success.
       if (!moved && partial.exists) partial.delete();
     }
+  },
+  async verify(apk) {
+    if (!installer) throw new Error("Android installer unavailable");
+    const valid = await installer.verify(apk.version, apk.versionCode, apk.size, apk.sha256);
+    if (!valid) {
+      const file = cachedApk(apk);
+      if (file.exists) file.delete();
+    }
+    return valid;
   },
   flush: flushPendingAppUpdateWrites,
   async requestPermission() {

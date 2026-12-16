@@ -3,12 +3,8 @@ import { Directory, File, Paths } from "expo-file-system";
 import { Platform } from "react-native";
 
 import { flushPendingAppUpdateWrites } from "./app-updates";
-import {
-  createPavraApkUpdater,
-  pavraReleaseApi,
-  type PavraApkUpdate,
-  type PavraInstallResult,
-} from "./pavra-apk";
+import { createPavraApkUpdater, type PavraApkUpdate, type PavraInstallResult } from "./pavra-apk";
+import { downloadPavraApk } from "./pavra-apk-download";
 
 interface Installer {
   verify(version: string, code: number, size: number, sha256: string): Promise<boolean>;
@@ -38,57 +34,16 @@ export const pavraApkUpdater = createPavraApkUpdater({
     if (Paths.availableDiskSpace < apk.size * 2) return "storage";
 
     const partial = new File(directory, "download.part");
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    signal.addEventListener("abort", cancel, { once: true });
-    let invalid = false;
-    let moved = false;
-    let started = false;
-    const onProgress = ({
-      bytesWritten,
-      totalBytes,
-    }: {
-      bytesWritten: number;
-      totalBytes: number;
-    }) => {
-      if (bytesWritten > apk.size || (totalBytes > 0 && totalBytes !== apk.size)) {
-        invalid = true;
-        cancel();
-      } else {
-        if (bytesWritten > 0) started = true;
-        progress(bytesWritten);
-      }
-    };
-    try {
-      // API assets and versioned release URLs identify the same APK. Only fail over before
-      // receiving bytes, never after a cancellation or an integrity failure.
-      if (apk.githubAssetId !== undefined) {
-        try {
-          await File.downloadFileAsync(`${pavraReleaseApi}/assets/${apk.githubAssetId}`, partial, {
-            headers: { Accept: "application/octet-stream" },
-            signal: controller.signal,
-            onProgress,
-          });
-        } catch (error) {
-          if (controller.signal.aborted || started) throw error;
-          if (partial.exists) partial.delete();
-          await File.downloadFileAsync(apk.url, partial, { signal: controller.signal, onProgress });
-        }
-      } else {
-        await File.downloadFileAsync(apk.url, partial, { signal: controller.signal, onProgress });
-      }
-      if (signal.aborted) return;
-      if (invalid || partial.size !== apk.size) return "invalid";
-      partial.move(target);
-      moved = true;
-    } catch (error) {
-      if (invalid) return "invalid";
-      throw error;
-    } finally {
-      signal.removeEventListener("abort", cancel);
-      // File.move mutates the source object's URI on success.
-      if (!moved && partial.exists) partial.delete();
-    }
+    return downloadPavraApk(apk, signal, progress, {
+      get size() {
+        return partial.size;
+      },
+      download: (url, options) => File.downloadFileAsync(url, partial, options),
+      moveToCache: () => partial.move(target),
+      discard() {
+        if (partial.exists) partial.delete();
+      },
+    });
   },
   async verify(apk) {
     if (!installer) throw new Error("Android installer unavailable");

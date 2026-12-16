@@ -4,6 +4,7 @@ export const PAVRA = {
   slug: "pavra-next",
   home: ".pavra-next",
   desktopId: "com.oldpan.pavranext.desktop",
+  macIconPng: "assets/pavra/icon.png",
   mobileId: "com.oldpan.pavranext",
   releases: "https://github.com/Oldpan/pavra/releases",
   androidApk: "pavra-arm64.apk",

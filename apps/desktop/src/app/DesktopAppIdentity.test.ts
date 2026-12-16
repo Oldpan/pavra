@@ -4,7 +4,6 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 
 import type * as Electron from "electron";
@@ -71,16 +70,6 @@ const layerElectronApp = (calls: ElectronAppCalls) =>
     on: () => Effect.void,
   } satisfies ElectronApp.ElectronApp["Service"]);
 
-const layerAssets = (png: Option.Option<string>) =>
-  Layer.succeed(DesktopAssets.DesktopAssets, {
-    iconPaths: Effect.succeed({
-      ico: Option.none(),
-      icns: Option.none(),
-      png,
-    }),
-    resolveResourcePath: () => Effect.succeedNone,
-  } satisfies DesktopAssets.DesktopAssets["Service"]);
-
 const layerEnvironment = (overrides: TestEnvironmentInput = {}) => {
   const { env, ...environmentOverrides } = overrides;
   return DesktopEnvironment.layer({
@@ -114,7 +103,6 @@ const withIdentity = <A, E, R>(
     readonly legacyPathExists?: boolean;
     readonly legacyPathProbeError?: PlatformError.PlatformError;
     readonly packageJson?: string;
-    readonly pngIconPath?: Option.Option<string>;
   } = {},
 ) => {
   const calls: ElectronAppCalls = input.calls ?? {
@@ -127,19 +115,20 @@ const withIdentity = <A, E, R>(
     Effect.provide(
       DesktopAppIdentity.layer.pipe(
         Layer.provide(NodePath.layerPosix),
+        Layer.provideMerge(DesktopAssets.layer),
         Layer.provideMerge(
           FileSystem.layerNoop({
             exists: (path) =>
               input.legacyPathProbeError
                 ? Effect.fail(input.legacyPathProbeError)
                 : Effect.succeed(
-                    input.legacyPathExists === true && /T3 Code \((Alpha|Dev)\)/.test(path),
+                    path.startsWith("/repo/assets/") ||
+                      (input.legacyPathExists === true && /T3 Code \((Alpha|Dev)\)/.test(path)),
                   ),
             readFileString: () =>
               Effect.succeed(input.packageJson ?? '{"t3codeCommitHash":"abcdef1234567890"}'),
           }),
         ),
-        Layer.provideMerge(layerAssets(input.pngIconPath ?? Option.none())),
         Layer.provideMerge(layerElectronApp(calls)),
         Layer.provideMerge(layerEnvironment(input.environment)),
       ),
@@ -160,8 +149,15 @@ describe("DesktopAppIdentity", () => {
     ),
   );
 
-  it.effect.each([{ stage: "Beta", environment: {} }])(
-    "uses a valid native User-Agent product name for $stage",
+  it.effect.each([
+    { stage: "Beta", environment: { isPackaged: true } },
+    { stage: "Beta", environment: { isPackaged: false } },
+    {
+      stage: "Dev",
+      environment: { isPackaged: false, env: { PAVRA_RENDERER_URL: "http://127.0.0.1:24874" } },
+    },
+  ])(
+    "uses the Pavra name and Dock icon for $stage (packaged: $environment.isPackaged)",
     ({ stage, environment }) => {
       const calls: ElectronAppCalls = {
         setAboutPanelOptions: [],
@@ -179,6 +175,10 @@ describe("DesktopAppIdentity", () => {
           assert.equal(runtimeName, `Pavra ${stage}`);
           assert.match(runtimeName.replaceAll(" ", ""), /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
           assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `Pavra (${stage})`);
+          assert.deepEqual(
+            calls.setDockIcon,
+            environment.isPackaged ? [] : ["/repo/assets/pavra/icon.png"],
+          );
         }),
         { calls, environment },
       );

@@ -95,6 +95,15 @@ describe("resolveUserMessagePresentation", () => {
       agentLabel: "Laptop",
       text: "All done.",
     });
+    const report = (status: string, result?: string) =>
+      resolveUserMessagePresentation({
+        ...update,
+        text: "Pavra supervisor update.\n" + JSON.stringify({ taskId: id, status, result }),
+      }).text;
+    expect(report("cancelled")).toBe("Cancelled");
+    expect(report("cancelled", "")).toBe("Cancelled");
+    expect(report("completed", "cancelled")).toBe("cancelled");
+    expect(report("unknown-status")).toBe("unknown-status");
     expect(
       resolveUserMessagePresentation({
         ...update,

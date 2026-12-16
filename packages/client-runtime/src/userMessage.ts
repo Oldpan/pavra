@@ -8,6 +8,7 @@ import {
   type OrchestrationV2CreationSource,
   type OrchestrationV2IdleCompaction,
   type OrchestrationV2UserMessageInputIntent,
+  PavraTaskStatus,
   type ReviewCommentContextRecord,
   ScheduledTaskId,
 } from "@t3tools/contracts";
@@ -18,11 +19,12 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { filePreviewKind } from "@t3tools/shared/filePreview";
 import { imageMimeType } from "@t3tools/shared/image";
+import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { isFileQuoteReviewComment } from "@t3tools/shared/reviewCommentFormat";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { videoMimeType } from "@t3tools/shared/video";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import { msg } from "gt-i18n";
+import { type M, msg } from "gt-i18n";
 
 /** The working row while T3 Code's own compaction runs. */
 export const IDLE_COMPACTING_LABELS = {
@@ -138,7 +140,7 @@ export function resolveUserMessageFileCards(message: {
 
 // The server sends instructions for the receiving agent on the first line,
 // followed by a JSON value. Only transform identified server deliveries.
-function pavraDelivery(id: string, text: string) {
+function pavraDelivery(id: string, text: string, resolve?: M) {
   const match = /^pavra-message-(notice|worker-result|result)-([a-f0-9]{64})$/.exec(id);
   const boundary = text.indexOf("\n");
   if (!match || boundary < 0) return;
@@ -166,11 +168,14 @@ function pavraDelivery(id: string, text: string) {
     "status" in payload &&
     typeof payload.status === "string"
   ) {
+    const status = PavraTaskStatus.literals.find((value) => value === payload.status);
     return {
       text:
         "result" in payload && typeof payload.result === "string" && payload.result
           ? payload.result
-          : payload.status,
+          : status
+            ? pavraTaskStatusLabel(status, resolve)
+            : payload.status,
       agentLabel:
         "machineName" in payload && typeof payload.machineName === "string"
           ? payload.machineName
@@ -179,15 +184,18 @@ function pavraDelivery(id: string, text: string) {
   }
 }
 
-export function resolveUserMessagePresentation(message: {
-  readonly id?: string;
-  readonly role: string;
-  readonly text: string;
-  readonly createdBy?: OrchestrationV2Actor;
-  readonly creationSource?: OrchestrationV2CreationSource;
-  readonly scheduledTaskId?: ScheduledTaskId | undefined;
-  readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
-}): {
+export function resolveUserMessagePresentation(
+  message: {
+    readonly id?: string;
+    readonly role: string;
+    readonly text: string;
+    readonly createdBy?: OrchestrationV2Actor;
+    readonly creationSource?: OrchestrationV2CreationSource;
+    readonly scheduledTaskId?: ScheduledTaskId | undefined;
+    readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
+  },
+  resolve?: M,
+): {
   readonly text: string;
   readonly attribution: "automation" | "agent" | "t3code" | "guest" | null;
   readonly scheduledTaskId: ScheduledTaskId | undefined;
@@ -216,7 +224,7 @@ export function resolveUserMessagePresentation(message: {
     };
   }
   if (message.createdBy === "agent" && message.creationSource === "server" && message.id) {
-    const delivery = pavraDelivery(message.id, message.text);
+    const delivery = pavraDelivery(message.id, message.text, resolve);
     if (delivery) return { ...delivery, attribution: "agent", scheduledTaskId: undefined };
   }
   const legacyPrefix = LEGACY_AUTOMATION_PREFIX.exec(message.text);

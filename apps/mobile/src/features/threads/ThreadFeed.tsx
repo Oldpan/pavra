@@ -2578,7 +2578,7 @@ function renderFeedEntry(
     const isUser = message.role === "user";
     const canReact =
       props.personalUi && isLocalWorkspaceMessage(message.projectedItem, props.threadId);
-    const presentation = resolveUserMessagePresentation(message);
+    const presentation = resolveUserMessagePresentation(message, m);
     const styles = isUser ? markdownStyles.user : markdownStyles.assistant;
     const attachments = message.attachments ?? [];
     const pendingAttachments = entry.pendingMessage?.attachments ?? [];

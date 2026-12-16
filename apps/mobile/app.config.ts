@@ -246,7 +246,7 @@ const config: ExpoConfig = {
   slug: PAVRA.slug,
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.PAVRA_MOBILE_VERSION ?? "2.7.1",
+  version: repoEnv.PAVRA_MOBILE_VERSION ?? "2.8.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -300,7 +300,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
-    versionCode: 6,
+    versionCode: 7,
     ...(APP_VARIANT === "production"
       ? { permissions: ["android.permission.REQUEST_INSTALL_PACKAGES"] }
       : {}),

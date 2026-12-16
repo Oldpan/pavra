@@ -198,7 +198,7 @@ The [Gradle init script](../../scripts/pavra-apk.gradle) keeps local checkout an
 
 Increase the production version and Android `versionCode` in [app.config.ts](../../apps/mobile/app.config.ts) together before the next release. Update the expected version in [the config test](../../apps/mobile/app.config.test.ts). Build from the exact product commit you will tag. Keep a secure backup of the Pavra signing key and its password outside the repository. Losing this identity prevents in-place updates.
 
-Use a full clone with the upstream mirror at `origin/main`. Before committing, set `git config --local user.email` to your GitHub noreply address on each development machine. The release command checks both author and committer addresses across `origin/main..HEAD`.
+Use a full clone. Before committing, set `git config --local user.email` to your GitHub noreply address on each development machine. The [release command](../../scripts/pavra-android-release.ts) checks that the reviewed T3 baseline is an ancestor of the release. It checks both author and committer addresses for every commit in `upstreamBaseline..HEAD`, including merges. When syncing T3, set `upstreamBaseline` to the exact upstream parent of the reviewed merge. The fork's `main` mirror can move independently.
 
 From the repository root, put Android Build Tools 37 on `PATH`. Set `SIGNING` to the private signing directory and `OUT` to a fresh private staging directory. Supply the public summary in `NOTES`. The preparation command verifies the release certificate, package, architecture, alignment and compiled developer server address. It screens APK entries and release notes for common credential and personal data patterns. Review the public notes and artifacts before uploading.
 

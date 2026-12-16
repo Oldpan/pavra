@@ -18,6 +18,9 @@ import JSZip from "jszip";
 
 // Android only accepts an in-place update from the same signer. This is the public certificate digest.
 const certificate = "e8983937884511959ee0e77e1230daaf831af84658986da66e55a0c7046638dd";
+// The fork's mirror can lag the upstream merge. Pin the reviewed T3 parent so every
+// Pavra commit on every branch, including the merge itself, stays in the audit.
+const upstreamBaseline = "52ae0ebe542ddd2b499d2d7d0ce3254665d02bec";
 const encodeManifest = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown));
 
 class InvalidApk extends Schema.TaggedError<InvalidApk>()("InvalidApk", {
@@ -166,12 +169,21 @@ export const preparePavraRelease = Effect.fn("pavra.prepareRelease")(function* (
     });
   }
   const shallow = yield* inspect("git", ["rev-parse", "--is-shallow-repository"]);
+  const base = yield* inspect("git", [
+    "--no-replace-objects",
+    "merge-base",
+    upstreamBaseline,
+    "HEAD",
+  ]);
+  if (base.trim() !== upstreamBaseline) {
+    return yield* new InvalidApk({ message: "The release must include the reviewed T3 baseline." });
+  }
   const identities = yield* inspect("git", [
     "--no-replace-objects",
     "log",
     "--no-show-signature",
     "--format=%ae%x00%ce",
-    "refs/remotes/origin/main..HEAD",
+    `${upstreamBaseline}..HEAD`,
     "--",
   ]);
   if (shallow.trim() !== "false" || hasPrivateGitIdentities(identities)) {

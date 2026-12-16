@@ -13,14 +13,14 @@ const readRelease = Schema.decodeUnknownSync(
       arm64: Schema.Struct({
         name: Schema.Literal(PAVRA.androidApk),
         url: Schema.String,
-        size: Schema.Int.check(Schema.isGreaterThan(0)),
+        size: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 512 * 1024 * 1024 })),
         sha256: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
       }),
     }),
   }),
 );
 
-/** Only an explicit check contacts GitHub. Android verifies the signer when the user installs. */
+/** An explicit check pins the APK to this release even if GitHub Latest changes mid-download. */
 export async function findPavraApkUpdate(version: string, versionCode: number) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
@@ -42,8 +42,113 @@ export async function findPavraApkUpdate(version: string, versionCode: number) {
     ) {
       return null;
     }
-    return { version: release.version, url };
+    const { size, sha256 } = release.assets.arm64;
+    return { version: release.version, versionCode: release.versionCode, url, size, sha256 };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export type PavraApkUpdate = NonNullable<Awaited<ReturnType<typeof findPavraApkUpdate>>>;
+
+export type PavraInstallResult =
+  | "permission"
+  | "ready"
+  | "invalid"
+  | "storage"
+  | "installFailed"
+  | "current";
+
+interface ApkClient {
+  download(
+    apk: PavraApkUpdate,
+    signal: AbortSignal,
+    progress: (bytes: number) => void,
+  ): Promise<void | "storage" | "invalid">;
+  requestPermission(): Promise<boolean>;
+  flush(): Promise<void>;
+  install(apk: PavraApkUpdate): Promise<PavraInstallResult>;
+}
+
+type ApkState =
+  | { readonly status: "idle" | "checking" | "checkFailed" | "current" }
+  | { readonly status: "downloading"; readonly apk: PavraApkUpdate; readonly bytes: number }
+  | {
+      readonly status:
+        | "available"
+        | "authorizing"
+        | "installing"
+        | "downloadFailed"
+        | "saveFailed"
+        | Exclude<PavraInstallResult, "current">;
+      readonly apk: PavraApkUpdate;
+    };
+
+/** The same transfer survives leaving About and opening it again. */
+export function createPavraApkUpdater(client: ApkClient) {
+  const listeners = new Set<() => void>();
+  let state: ApkState = { status: "idle" };
+  let transfer: AbortController | undefined;
+
+  function publish(next: ApkState) {
+    state = next;
+    for (const notify of listeners) notify();
+  }
+
+  function busy() {
+    return state.status === "checking" || transfer !== undefined;
+  }
+
+  return {
+    snapshot: () => state,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => listeners.delete(notify);
+    },
+    async check(version: string, versionCode: number) {
+      if (busy()) return;
+      publish({ status: "checking" });
+      try {
+        const apk = await findPavraApkUpdate(version, versionCode);
+        publish(apk ? { status: "available", apk } : { status: "current" });
+      } catch {
+        publish({ status: "checkFailed" });
+      }
+    },
+    cancel() {
+      if (state.status === "downloading") transfer?.abort();
+    },
+    async update() {
+      if (busy() || !("apk" in state)) return;
+      const { apk, status } = state;
+      const controller = new AbortController();
+      transfer = controller;
+      const { signal } = controller;
+      let failure: "downloadFailed" | "installFailed" | "saveFailed" = "installFailed";
+      try {
+        if (status === "permission") {
+          publish({ status: "authorizing", apk });
+          if (!(await client.requestPermission())) return publish({ status: "permission", apk });
+        }
+        failure = "downloadFailed";
+        publish({ status: "downloading", apk, bytes: 0 });
+        const error = await client.download(apk, signal, (bytes) => {
+          if (!signal.aborted && transfer === controller)
+            publish({ status: "downloading", apk, bytes });
+        });
+        if (signal.aborted) return publish({ status: "available", apk });
+        if (error) return publish({ status: error, apk });
+        publish({ status: "installing", apk });
+        failure = "saveFailed";
+        await client.flush();
+        failure = "installFailed";
+        const result = await client.install(apk);
+        publish(result === "current" ? { status: result } : { status: result, apk });
+      } catch {
+        publish({ status: signal.aborted ? "available" : failure, apk });
+      } finally {
+        transfer = undefined;
+      }
+    },
+  };
 }

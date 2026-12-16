@@ -58,6 +58,9 @@ it.each([
     expect(config.android?.package).toBe(expectedId);
     expect(config.version).toBe("2.7.0");
     expect(config.android?.versionCode).toBe(5);
+    expect(
+      config.android?.permissions?.includes("android.permission.REQUEST_INSTALL_PACKAGES") ?? false,
+    ).toBe(expectedId === PAVRA.mobileId);
     expect(config.icon).toBe("../../assets/pavra/icon.png");
     expect(config.android?.icon).toBe("../../assets/pavra/icon.png");
     expect(config.android?.adaptiveIcon?.foregroundImage).toBe("../../assets/pavra/icon.png");

@@ -10,7 +10,7 @@ import {
   type AppUpdateClient,
   type AppUpdateEnvironment,
 } from "./app-updates";
-import { findPavraApkUpdate } from "./pavra-apk";
+import { createPavraApkUpdater, findPavraApkUpdate } from "./pavra-apk";
 
 vi.mock("expo-updates", () => ({
   isEnabled: true,
@@ -92,7 +92,13 @@ describe("Pavra APK releases", () => {
     using request = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json(release));
-    expect(await findPavraApkUpdate("2.5.0", 2)).toEqual({ version: "2.6.0", url });
+    expect(await findPavraApkUpdate("2.5.0", 2)).toEqual({
+      version: "2.6.0",
+      versionCode: 3,
+      url,
+      size: 100,
+      sha256: "a".repeat(64),
+    });
     expect(request).toHaveBeenCalledWith(
       "https://github.com/Oldpan/pavra/releases/latest/download/update.json",
       expect.objectContaining({ credentials: "omit" }),
@@ -107,6 +113,8 @@ describe("Pavra APK releases", () => {
     for (const mismatch of [
       { packageName: "com.oldpan.pavranext.dev" },
       { tag: "pavra-v2.6.1" },
+      { assets: { arm64: { ...release.assets.arm64, size: 2 ** 32 } } },
+      { assets: { arm64: { ...release.assets.arm64, sha256: "not-a-checksum" } } },
       {
         assets: { arm64: { ...release.assets.arm64, url: "https://example.org/pavra-arm64.apk" } },
       },
@@ -116,6 +124,72 @@ describe("Pavra APK releases", () => {
     }
     request.mockResolvedValueOnce(new Response(null, { status: 404 }));
     await expect(findPavraApkUpdate("2.5.0", 2)).rejects.toThrow();
+  });
+
+  it("keeps one accepted offer and never invokes Android after a cancelled download", async () => {
+    using _request = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json(release));
+    const transfer = Promise.withResolvers<void>();
+    const install = vi.fn(async () => "current" as const);
+    const updater = createPavraApkUpdater({
+      download: async (_apk, _signal, progress) => {
+        progress(50);
+        await transfer.promise;
+      },
+      requestPermission: async () => true,
+      flush: async () => {},
+      install,
+    });
+    await updater.check("2.5.0", 2);
+    const running = updater.update();
+    expect(updater.snapshot()).toMatchObject({ status: "downloading", bytes: 50 });
+    const secondTap = updater.update();
+    await updater.check("2.6.0", 3);
+    updater.cancel();
+    transfer.resolve();
+    await Promise.all([running, secondTap]);
+    expect(updater.snapshot()).toMatchObject({ status: "available", apk: { version: "2.6.0" } });
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it("resumes only the selected update after permission and preserves unsaved drafts", async () => {
+    using request = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json(release));
+    const permission = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const flush = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("disk full"));
+    const install = vi
+      .fn()
+      .mockResolvedValueOnce("permission")
+      .mockResolvedValueOnce("ready")
+      .mockResolvedValueOnce("current");
+    const updater = createPavraApkUpdater({
+      download: async () => {},
+      requestPermission: permission,
+      flush,
+      install,
+    });
+    await updater.check("2.5.0", 2);
+    await updater.update();
+    expect(updater.snapshot().status).toBe("permission");
+    await updater.update();
+    expect(updater.snapshot().status).toBe("permission");
+    await updater.update();
+    expect(updater.snapshot().status).toBe("saveFailed");
+    expect(install).toHaveBeenCalledOnce();
+    await updater.update();
+    expect(updater.snapshot()).toMatchObject({ status: "ready", apk: { versionCode: 3, url } });
+    // Cancelling the system dialog must keep the accepted release pinned on the next attempt.
+    await updater.update();
+    expect(updater.snapshot()).toEqual({ status: "current" });
+    expect(request).toHaveBeenCalledOnce();
+    expect(install).toHaveBeenLastCalledWith(
+      expect.objectContaining({ versionCode: 3, url, sha256: "a".repeat(64) }),
+    );
   });
 });
 

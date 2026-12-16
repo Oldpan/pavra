@@ -19,7 +19,11 @@ The second command reopens the same profile. Quit with Command-Q. The launcher b
 
 Download [pavra-arm64.apk](https://github.com/Oldpan/pavra/releases/latest/download/pavra-arm64.apk) on a 64-bit ARM device running Android 7 or later. Use [GitHub Releases](https://github.com/Oldpan/pavra/releases/latest) to review the changes and checksum. Each release includes a versioned link, so you can check its APK against the matching `SHA256SUMS` even after a newer release appears.
 
-In the production Android app, tap **Settings → About → Check for updates**. Only a manual check fetches the [release manifest](https://github.com/Oldpan/pavra/releases/latest/download/update.json) from GitHub. If a newer version and build number are available, tap **Download**. Open the downloaded APK and confirm the update in Android. Keep the installed app and its data in place between signed releases.
+In the production Android app, tap **Settings → About → Check for updates**. Only a manual check fetches the [release manifest](https://github.com/Oldpan/pavra/releases/latest/download/update.json) from GitHub. If both the version and build number are newer, tap **Update**. Pavra downloads the APK into its private cache. You can cancel the download.
+
+The first time Android asks, allow installs from Pavra and return to the app. Confirm the update in the system installer. Pavra checks the package, version, signing identity, size and SHA-256 before handing the update to Android. If you cancel installation, tap **Install Now** to retry with the cached APK.
+
+**Coming from 2.6.1 or earlier?** Those versions open the download in your browser. Open the new APK once to install the in-app updater. Keep Pavra installed to preserve your data and device pairings.
 
 **Earlier debug builds have a different signing key.** Android cannot install the public APK over a debug build of `com.oldpan.pavranext`. Before removing a debug build, save local drafts and make sure you can pair again with each host. Uninstalling deletes its local data and device keys. Revoke the old device sessions on those hosts. The earlier Paseo-based app has its own package and can stay installed.
 

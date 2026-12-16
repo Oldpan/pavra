@@ -14673,5 +14673,14 @@
   "6d758234a02fc56b": ["It matches your focus keywords “", ["terms"], "”."],
   "89fa70adf9e59db6": "Your feedback lowered the priority of similar updates.",
   "2c8db03624686686": "Your local time",
-  "43d870c8b5bbcd70": "No end date. Each run can use the selected machine’s agent quota. Approvals stay there."
+  "43d870c8b5bbcd70": "No end date. Each run can use the selected machine’s agent quota. Approvals stay there.",
+  "fb154f92f82a50bf": ["Downloading Pavra ", ["version"]],
+  "74232e0e9c666ed1": "Allow installation",
+  "1b1f015c1f11657a": "Confirm the update in Android.",
+  "d500004dfcc4072e": "Update verification failed. The file was deleted.",
+  "abb6ab0f1ba4a3ba": "Free up space on your device and try again.",
+  "c588f7ad84481d5f": "Download failed. Check your connection and try again.",
+  "d9025f956a7d5313": "Android could not install the update.",
+  "7d727b56bf62f40c": "Allow installs from Pavra in Android settings, then return here.",
+  "4a8a4c75b0700fcb": [["size"], " · Confirm the update in Android."]
 }

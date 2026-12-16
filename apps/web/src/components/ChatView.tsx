@@ -1627,8 +1627,10 @@ export default function ChatView(props: ChatViewProps) {
     : composerModelSelectionApplies
       ? composerActiveProvider
       : null;
-  // A handoff can start in the detail projection before the shell catches up.
+  // Only project threads follow a handoff in the detail projection. Assistant
+  // chats share the coordinator's saved selection, even after a previous run.
   const composerThreadModelSelection =
+    !personal &&
     serverProjection &&
     serverProjection.thread.modelSelection.instanceId !== activeThread?.modelSelection.instanceId &&
     serverLatestRun?.requestedAt &&

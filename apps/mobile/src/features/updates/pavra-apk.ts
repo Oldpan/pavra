@@ -111,7 +111,7 @@ export async function findPavraApkUpdate(version: string, versionCode: number) {
       const failed = () => {
         if (++failures === 2) reject(new Error("No verified Pavra release"));
       };
-      void fetchRelease(`${PAVRA.androidReleases}/latest/download/update.json`, signal)
+      void fetchRelease(`${PAVRA.releases}/latest/download/update.json`, signal)
         .then(checkedApk)
         .then(resolve, failed);
       void fetchRelease(`${pavraReleaseApi}/latest`, signal)

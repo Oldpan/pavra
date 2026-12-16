@@ -119,8 +119,12 @@ import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
-import { PavraAssistant } from "./pavra/PavraAssistant.ts";
+import { PavraAssistant, layer as layerPavraAssistant } from "./pavra/PavraAssistant.ts";
 import { parseNetwork } from "./pavra/network.ts";
+import * as PavraJournalService from "./pavra/PavraJournalService.ts";
+import * as PavraRoutines from "./pavra/PavraRoutines.ts";
+import * as PavraDeliveries from "./pavra/PavraDeliveries.ts";
+import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
@@ -489,6 +493,13 @@ const makeLayerConfigSources = () => {
   return Layer.mergeAll(
     SecretResolver.layer,
     EnvironmentAuth.layer,
+    layerPavraAssistant,
+    Layer.succeed(ServerRuntimeStartup.ServerRuntimeStartup, {
+      awaitCommandReady: Effect.void,
+      markHttpListening: Effect.void,
+      enqueueCommand: (effect) => effect,
+    }),
+
     overrideService(ExternalLauncher.ExternalLauncher, {
       resolveAvailableEditors: () => Effect.succeed([]),
       resolveSettledAvailableEditors: () => Effect.succeed([]),
@@ -507,12 +518,6 @@ const layerConfigSources = makeLayerConfigSources();
 
 const layerServerConfigRpcServices = (id: string) =>
   Layer.mergeAll(
-    Layer.mock(PavraAssistant)({ network: null, features: () => ({}) }),
-    Layer.succeed(ServerRuntimeStartup.ServerRuntimeStartup, {
-      awaitCommandReady: Effect.void,
-      markHttpListening: Effect.void,
-      enqueueCommand: (effect) => effect,
-    }),
     Layer.succeed(
       ServerEnvironment.ServerEnvironment,
       ServerEnvironment.ServerEnvironment.of({
@@ -2189,10 +2194,10 @@ const checkLateBindings = (authorized: boolean, role: "legacy" | "host" | "membe
     const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
     const configRpcServices = Layer.mergeAll(
       layerServerConfigRpcServices("config-scratch-test"),
-      Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+      overrideService(ServerRuntimeStartup.ServerRuntimeStartup, {
         awaitCommandReady: Deferred.await(commandReady),
       }),
-      Layer.mock(PavraAssistant)({
+      overrideService(PavraAssistant, {
         network,
         features: () => ({
           ...(role !== "member" && {
@@ -2202,49 +2207,36 @@ const checkLateBindings = (authorized: boolean, role: "legacy" | "host" | "membe
           ...(role === "host" ? { pavraHost: host } : provisioned ? { pavraMachine: binding } : {}),
         }),
       }),
-      Layer.mock(ExternalLauncher.ExternalLauncher)({
-        resolveAvailableEditors: () => Effect.succeed([]),
-        resolveSettledAvailableEditors: () => Effect.succeed([]),
-        resolveFileManagerRevealKind: () => Effect.undefined,
-        resolveSettledFileManagerRevealKind: () => Effect.undefined,
-      }),
-      Layer.mock(ProviderRegistry.ProviderRegistry)({
-        getProviders: Effect.succeed([]),
-        streamChanges: Stream.never,
-      }),
-      Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
-      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
-        resolveTargets: () => Effect.succeed([]),
-        resolveSettledTargets: () => Effect.succeed([]),
-      }),
-      Layer.mock(DirectEndpoints.DirectEndpoints)({
-        resolve: () => Effect.succeed([]),
-        resolveAvailable: () => Effect.succeed([]),
-      }),
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      overrideService(ManagedProjectFolders.ManagedProjectFolders, {
         scratchRoot: Effect.succeedNone,
         settledScratchRoot: Deferred.await(gitAnswers).pipe(Effect.as(Option.some("/t3/scratch"))),
-        namedProjectsRoot: process.cwd(),
-      }),
-      Layer.mock(ServerEnvironment.ServerEnvironment)({
-        getDescriptor: Effect.succeed({
-          environmentId: EnvironmentId.make("config-scratch-test"),
-          label: "Config scratch test",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0",
-          capabilities: { repositoryIdentity: false },
-        }),
-      }),
-      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-        getDescriptor: () =>
-          Effect.succeed({
-            policy: "loopback-browser",
-            bootstrapMethods: [],
-            sessionMethods: ["browser-session-cookie"],
-            sessionCookieName: "config-scratch-test-session",
-          }),
       }),
     );
+    if (role === "member" && authorized) {
+      const scopes = [
+        AuthOrchestrationOperateScope,
+        AuthSettingsWriteScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ];
+      const settingsClient = yield* RpcTest.makeClient(
+        pickWsRpcs([WS_METHODS.serverUpdateSettings]),
+      ).pipe(
+        Effect.provide(
+          makeServerConfigRpcLayer("config-scratch-test", scopes).pipe(
+            Layer.provide(configRpcServices),
+            Layer.merge(RpcAuthorization.layer(scopes)),
+          ),
+        ),
+      );
+      const refused = yield* settingsClient[WS_METHODS.serverUpdateSettings]({
+        patch: { pavraAssistantModel: null },
+      }).pipe(Effect.flip);
+      assert.include(refused, {
+        _tag: "ServerSettingsError",
+        managedSetting: "pavraAssistantModel",
+      });
+    }
     const server = yield* RpcServer.makeNoSerialization(RpcGroup.make(WsSubscribeServerConfigRpc), {
       ...WS_RPC_SERVER_OPTIONS,
       onFromServer: (response) =>
@@ -5366,17 +5358,18 @@ it.effect(
       const modelSelection = { instanceId: defaultProviderId, model: "gpt-5.4" };
       const normalProjectId = ProjectId.make("project:ws-ordinary");
       const services = Layer.mergeAll(
-        Layer.mock(AnalyticsService.AnalyticsService)({ record: () => Effect.succeed(false) }),
-        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
-          enqueueCommand: (effect) => effect,
-        }),
+        AnalyticsService.layer.pipe(
+          Layer.provide(
+            ManagedPolicy.layerTest({
+              schemaVersion: 1,
+              organization: "Pavra tests",
+              limits: { telemetry: false },
+            }),
+          ),
+          Layer.provide(FetchHttpClient.layer),
+        ),
         DocumentText.layer,
-        Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-          resolveClientWorkspaceStrategy: (input) =>
-            input.workspaceStrategy.type === "root"
-              ? Effect.succeed(input.workspaceStrategy)
-              : Effect.die("Expected root workspace"),
-          checkWorktreeBase: () => Effect.void,
+        overrideService(ThreadLaunchService.ThreadLaunchService, {
           launch: (input) =>
             Effect.gen(function* () {
               const pavraAllowed = yield* Orchestrator.AllowPavraThreadCreate;
@@ -5434,7 +5427,7 @@ it.effect(
               };
             }),
         }),
-        Layer.mock(ThreadManagement.ThreadManagementService)({
+        overrideService(ThreadManagement.ThreadManagementService, {
           dispatch: (command) =>
             Effect.sync(() => {
               dispatched.push({
@@ -5549,4 +5542,44 @@ it.effect(
       ]);
       assert.deepEqual(dispatched, [{ type: "thread.create", creationSource: "web" }]);
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources)), Effect.scoped),
+);
+
+it.effect(
+  "registers every Pavra RPC and rejects an assistant request without filesystem access",
+  () =>
+    Effect.gen(function* () {
+      assert.deepEqual(
+        [...Ws.PavraWsRpcGroup.requests.keys()].sort(),
+        [...WsRpcGroup.requests.keys()].filter((tag) => tag.startsWith("pavra.")).sort(),
+      );
+      const services = Layer.mergeAll(
+        PavraJournalService.layer,
+        PavraRoutines.layer,
+        PavraDeliveries.layer,
+      ).pipe(Layer.provideMerge(PavraTaskEngine.layer));
+      const makeClient = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+        RpcTest.makeClient(pickWsRpcs([WS_METHODS.pavraAssistant])).pipe(
+          Effect.provide(
+            Ws.layerPavraWsRpc.pipe(
+              Layer.provide(services),
+              Layer.merge(RpcAuthorization.layer(scopes)),
+            ),
+          ),
+        );
+      const limited = yield* makeClient([AuthOrchestrationOperateScope]);
+      const denied = yield* limited[WS_METHODS.pavraAssistant]({ action: "open" }).pipe(
+        Effect.flip,
+      );
+      assert.equal(denied._tag, "EnvironmentAuthorizationError");
+      const allowed = yield* makeClient([
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ]);
+      const opened = yield* allowed[WS_METHODS.pavraAssistant]({ action: "open" });
+      assert.isTrue(opened.threadId.startsWith("pavra-assistant-"));
+      const read = yield* allowed[WS_METHODS.pavraAssistant]({ action: "read" });
+      assert.equal(read.threadId, opened.threadId);
+      assert.equal(read.revision, opened.revision);
+    }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );

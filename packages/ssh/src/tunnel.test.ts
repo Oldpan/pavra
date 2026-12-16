@@ -713,6 +713,7 @@ describe("ssh tunnel scripts", () => {
         return Effect.succeed(makeSuccessfulProcess('{"remotePort":3773}\n'));
       });
       const layer = Layer.mergeAll(
+        launcherPolicy,
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),

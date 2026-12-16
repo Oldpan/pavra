@@ -387,18 +387,23 @@ describe("DesktopBackendPool", () => {
       }),
   );
 
-  it.effect("names the WSL distro's T3 home when a WSL primary finds it owned", () =>
+  it.effect("names the WSL distro's Pavra home when a WSL primary finds it owned", () =>
     Effect.gen(function* () {
       const errorBox = yield* Deferred.make<string>();
       yield* Effect.gen(function* () {
         yield* (yield* (yield* DesktopBackendPool.DesktopBackendPool).primary).start;
         const message = yield* Deferred.await(errorBox);
-        assert.include(message, '--base-dir "/home/me/.t3"');
+        assert.include(message, "/home/me/.pavra-next");
+        assert.notInclude(message, "t3 service");
         assert.notInclude(message, "/test-home");
       }).pipe(
         Effect.provide(
           layerPool(Ref.makeUnsafe("WSL (Ubuntu)"), {
-            config: { ...runningConfig, runningDistro: "Ubuntu", wslT3Home: "/home/me/.t3" },
+            config: {
+              ...runningConfig,
+              runningDistro: "Ubuntu",
+              wslT3Home: "/home/me/.pavra-next",
+            },
             fileSystem: {
               exists: () => Effect.succeed(true),
               readFileString: (path) => Effect.die(`read the desktop home's ${path}`),

@@ -35,7 +35,7 @@ const sources = {
   dark: {
     horizon: require("../../../assets/welcome-motion/horizon.jpg"),
     orbits: require("../../../assets/welcome-motion/orbits.png"),
-    mark: require("../../../assets/welcome-motion/mark.png"),
+    mark: require("../../../assets/pavra/mark-dark.png"),
     light: require("../../../assets/welcome-motion/light.png"),
     trail: require("../../../assets/welcome-motion/trail.png"),
     spark: require("../../../assets/welcome-motion/spark.png"),
@@ -43,7 +43,7 @@ const sources = {
   light: {
     horizon: require("../../../assets/welcome-motion/light/horizon.jpg"),
     orbits: require("../../../assets/welcome-motion/light/orbits.png"),
-    mark: require("../../../assets/welcome-motion/light/mark.png"),
+    mark: require("../../../assets/pavra/mark-light.png"),
     light: require("../../../assets/welcome-motion/light/light.png"),
     trail: require("../../../assets/welcome-motion/light/trail.png"),
     spark: require("../../../assets/welcome-motion/light/spark.png"),

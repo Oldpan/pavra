@@ -9,17 +9,17 @@ import {
 } from "@t3tools/client-runtime/welcome-motion";
 import horizon from "../../../../mobile/assets/welcome-motion/horizon.jpg";
 import orbits from "../../../../mobile/assets/welcome-motion/orbits.png";
-import mark from "../../../../mobile/assets/welcome-motion/mark.png";
+import mark from "../../../../mobile/assets/pavra/mark-dark.png";
 import light from "../../../../mobile/assets/welcome-motion/light.png";
 import trail from "../../../../mobile/assets/welcome-motion/trail.png";
 import spark from "../../../../mobile/assets/welcome-motion/spark.png";
 import lightHorizon from "../../../../mobile/assets/welcome-motion/light/horizon.jpg";
 import lightOrbits from "../../../../mobile/assets/welcome-motion/light/orbits.png";
-import lightMark from "../../../../mobile/assets/welcome-motion/light/mark.png";
+import lightMark from "../../../../mobile/assets/pavra/mark-light.png";
 import lightLight from "../../../../mobile/assets/welcome-motion/light/light.png";
 import lightTrail from "../../../../mobile/assets/welcome-motion/light/trail.png";
 import lightSpark from "../../../../mobile/assets/welcome-motion/light/spark.png";
-import welcome from "../../../../mobile/assets/welcome.jpg";
+import welcome from "../../../../mobile/assets/pavra/welcome-dark.png";
 
 type Scheme = "light" | "dark";
 const sources = {

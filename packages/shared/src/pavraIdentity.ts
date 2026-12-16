@@ -5,7 +5,7 @@ export const PAVRA = {
   home: ".pavra-next",
   desktopId: "com.oldpan.pavranext.desktop",
   mobileId: "com.oldpan.pavranext",
-  androidReleases: "https://github.com/Oldpan/pavra/releases",
+  releases: "https://github.com/Oldpan/pavra/releases",
   androidApk: "pavra-arm64.apk",
   scheme: "pavra-next",
   service: "com.oldpan.pavranext.server",
@@ -21,8 +21,8 @@ export function pavraAndroidRelease(version: string) {
   const tag = `pavra-v${version}`;
   return {
     tag,
-    page: `${PAVRA.androidReleases}/tag/${tag}`,
-    url: `${PAVRA.androidReleases}/download/${tag}/${PAVRA.androidApk}`,
+    page: `${PAVRA.releases}/tag/${tag}`,
+    url: `${PAVRA.releases}/download/${tag}/${PAVRA.androidApk}`,
   };
 }
 

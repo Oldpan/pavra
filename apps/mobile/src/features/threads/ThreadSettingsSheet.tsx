@@ -402,12 +402,11 @@ function ThreadSettingsSessionProvider(
             return;
           savingRef.current = true;
           setSaving(true);
-          try {
-            if (await props.onSaveModel(pending.selection)) props.onClose();
-          } finally {
+          const saved = await props.onSaveModel(pending.selection).finally(() => {
             savingRef.current = false;
             setSaving(false);
-          }
+          });
+          if (saved) props.onClose();
         },
       }
     : null;

@@ -1,4 +1,4 @@
-import { PavraAssistant } from "../src/pavra/PavraAssistant.ts";
+import { layer as layerPavraAssistant } from "../src/pavra/PavraAssistant.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -345,7 +345,6 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
         readPressure: Effect.succeed(CALM_HOST_PRESSURE),
       }),
     ),
-    Layer.mock(PavraAssistant)({ network: null, features: () => ({ pavraAssistant: true }) }),
     Layer.succeed(
       ServerRuntimeStartup.ServerRuntimeStartup,
       ServerRuntimeStartup.ServerRuntimeStartup.of({
@@ -776,7 +775,7 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
     ).pipe(Layer.provide(ThreadManagementService.layerWithLegacyImporter)),
   ).pipe(Layer.provideMerge(stageProjectsAndWorkspaces));
 
-  return Layer.mergeAll(
+  const stageLaunch = Layer.mergeAll(
     ThreadLaunchService.layer,
     layerThreadWorktreeRestore,
     VcsStatusBroadcaster.layer.pipe(
@@ -788,4 +787,5 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
       ),
     ),
   ).pipe(Layer.provideMerge(stageProjectDerived));
+  return layerPavraAssistant.pipe(Layer.provideMerge(stageLaunch));
 }

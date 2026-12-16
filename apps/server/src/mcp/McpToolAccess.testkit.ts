@@ -60,24 +60,24 @@ export const liveThreadShell = (
   };
 };
 
-export const liveThreadsLayer = Layer.effect(
-  ThreadManagement.ThreadManagementService,
-  Effect.map(ThreadManagement.ThreadManagementService, (real) =>
-    ThreadManagement.ThreadManagementService.of({
-      ...real,
-      getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
-    }),
-  ),
-).pipe(
-  Layer.provide(McpToolkitSupport.makeMcpTestBaseLayer({ name: "mcp-tool-access-live-threads" })),
+const threadShellLayer = (
+  getThreadShell: ThreadManagement.ThreadManagementService["Service"]["getThreadShell"],
+) =>
+  Layer.effect(
+    ThreadManagement.ThreadManagementService,
+    Effect.map(ThreadManagement.ThreadManagementService, (real) =>
+      ThreadManagement.ThreadManagementService.of({ ...real, getThreadShell }),
+    ),
+  ).pipe(
+    Layer.provide(McpToolkitSupport.makeMcpTestBaseLayer({ name: "mcp-tool-access-live-threads" })),
+  );
+
+export const liveThreadsLayer = threadShellLayer((threadId) =>
+  Effect.succeed(liveThreadShell(threadId)),
 );
 
-export const threadsLayerFor = (
-  shells: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>,
-): Layer.Layer<ThreadManagement.ThreadManagementService> =>
-  Layer.mock(ThreadManagement.ThreadManagementService)({
-    getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
-  });
+export const threadsLayerFor = (shells: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>) =>
+  threadShellLayer((threadId) => Effect.succeed(shells.get(threadId) ?? null));
 
 export const idleThreadProjection = (
   shell: OrchestrationV2ThreadShell,

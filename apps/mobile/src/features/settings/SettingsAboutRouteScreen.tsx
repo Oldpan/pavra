@@ -53,9 +53,7 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
 
   async function openRelease() {
     const url =
-      "apk" in state
-        ? pavraAndroidRelease(state.apk.version).page
-        : `${PAVRA.androidReleases}/latest`;
+      "apk" in state ? pavraAndroidRelease(state.apk.version).page : `${PAVRA.releases}/latest`;
     if (!(await tryOpenExternalUrl(url))) Dialog.alert(gt`Could not open link`, url);
   }
 

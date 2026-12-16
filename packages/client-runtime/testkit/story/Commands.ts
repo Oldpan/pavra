@@ -231,6 +231,7 @@ const assertPermission = Effect.fn("CommandsStory.assertPermission")(function* (
   if (options?.requiredScope !== undefined) expect(error.requiredScope).toBe(options.requiredScope);
 });
 
+const decodePavraQuery = Schema.decodeUnknownSync(PavraWorkQuery);
 const workingTask = {
   id: "a".repeat(64),
   machineId: "b".repeat(64),
@@ -543,7 +544,7 @@ export const Commands = {
         const registry = state.atomRegistry;
         host.setRpcHandler(WS_METHODS.pavraSubscribeRoutines, ({ socket, request }) =>
           Effect.sync(() => {
-            const { threadId } = Schema.decodeUnknownSync(PavraWorkQuery)(request.payload);
+            const { threadId } = decodePavraQuery(request.payload);
             socket.sendChunk(request.id, [{ threadId, revision: 0, items: [], proposals: [] }]);
           }),
         );
@@ -575,9 +576,7 @@ export const Commands = {
         const registry = state.atomRegistry;
         host.setRpcHandler(WS_METHODS.pavraWorkOverview, ({ socket, request }) =>
           Effect.sync(() => {
-            const { threadId, beforeTaskId } = Schema.decodeUnknownSync(PavraWorkQuery)(
-              request.payload,
-            );
+            const { threadId, beforeTaskId } = decodePavraQuery(request.payload);
             socket.sendExitSuccess(request.id, {
               threadId: beforeTaskId === "f".repeat(64) ? "pavra-assistant-other" : threadId,
               machines: [
@@ -629,7 +628,7 @@ export const Commands = {
         );
         host.setRpcHandler(WS_METHODS.pavraTaskDetails, ({ socket, request }) =>
           Effect.sync(() => {
-            const { threadId } = Schema.decodeUnknownSync(PavraWorkQuery)(request.payload);
+            const { threadId } = decodePavraQuery(request.payload);
             socket.sendExitSuccess(request.id, { ...reports.get(threadId), workers: [] });
           }),
         );

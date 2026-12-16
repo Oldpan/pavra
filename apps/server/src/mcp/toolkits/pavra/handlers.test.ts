@@ -30,6 +30,7 @@ import { assistantWorkspaceStore } from "../../../pavra/assistantWorkspace.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
 import { assistantTurnContext } from "../../../pavra/turnContext.ts";
+import { makeMcpTestBaseLayer } from "../../../../testkit/McpToolkitSupport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -238,21 +239,20 @@ const ProbeToolkit = Toolkit.make(
   allowedOwnTool,
 );
 
-const makePeerForwardingStub = (forwarded: Array<string>) =>
-  Layer.succeed(
+const recordPeerCalls = (forwarded: Array<string>) =>
+  Layer.effect(
     PeerForwarding.PeerForwarding,
-    PeerForwarding.PeerForwarding.of({
-      call: (_scope, tool, environmentId) =>
-        Effect.sync(() => {
-          forwarded.push(`${tool.name}@${environmentId}`);
-          return { ran: `forwarded:${tool.name}@${environmentId}` } as never;
-        }),
-      readThread: () => Effect.die("unused"),
-      interruptThread: () => Effect.die("unused"),
-      waitForThread: () => Effect.die("unused"),
-      links: () => Effect.die("unused"),
-    }),
-  );
+    Effect.map(PeerForwarding.PeerForwarding, (real) =>
+      PeerForwarding.PeerForwarding.of({
+        ...real,
+        call: (_scope, tool, environmentId) =>
+          Effect.sync(() => {
+            forwarded.push(`${tool.name}@${environmentId}`);
+            return { ran: `forwarded:${tool.name}@${environmentId}` } as never;
+          }),
+      }),
+    ),
+  ).pipe(Layer.provide(makeMcpTestBaseLayer({ name: "pavra-peer-forwarding" })));
 
 const makeProbeLayer = (executed: Array<string>, forwarded: Array<string>) => {
   const handlers: Record<string, unknown> = {
@@ -291,7 +291,7 @@ const makeProbeLayer = (executed: Array<string>, forwarded: Array<string>) => {
       ProbeToolkit,
       handlers as McpToolAccess.Handlers<typeof ProbeToolkit.tools>,
     ),
-  ).pipe(Layer.provide(makePeerForwardingStub(forwarded)));
+  ).pipe(Layer.provide(recordPeerCalls(forwarded)));
 };
 
 it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>

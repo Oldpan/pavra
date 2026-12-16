@@ -51,7 +51,9 @@ import { ProjectService } from "../project/ProjectService.ts";
 import { layerEmpty as layerEmptyProviders } from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraAssistant, layer as layerPavraAssistant } from "./PavraAssistant.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as PavraRoutines from "./PavraRoutines.ts";
 import * as PavraTaskEngine from "./PavraTaskEngine.ts";
 import type { AgentRole, Binding } from "./assistantHome.ts";
@@ -320,9 +322,11 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
         }),
       ));
 
-  const assistantService = PavraAssistant.of({
+  const testBindings: Pick<
+    PavraAssistant["Service"],
+    "network" | "features" | "retiredTaskOrigins" | "resolve" | "resolvePersonalConversation"
+  > = {
     network: options.network,
-    provision: Effect.void,
     features: () => {
       if (!options.network) return {};
       if (options.network.role === "coordinator") {
@@ -366,11 +370,6 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
           }
         : {};
     },
-    request: () => Effect.die("unused in PavraTaskEngine test"),
-    plan: () => Effect.die("unused in PavraTaskEngine test"),
-    subscribeWorkspace: () => Stream.die("unused in PavraTaskEngine test"),
-    updateWorkspace: () => Effect.die("unused in PavraTaskEngine test"),
-    commitPage: () => Effect.die("unused in PavraTaskEngine test"),
     retiredTaskOrigins: (ids) =>
       Effect.sync(
         () =>
@@ -436,7 +435,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
         archived: side.archived,
       });
     },
-  });
+  };
 
   const projectService: Pick<ProjectService["Service"], "getById" | "listShells"> = {
     listShells: () =>
@@ -555,10 +554,9 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
       }),
   } as unknown as ThreadLaunchService["Service"];
 
-  const layer = Layer.mergeAll(
+  const dependencies = Layer.mergeAll(
     Layer.succeed(ServerConfig, serverConfig),
     ServerSettingsService.layerTest(),
-    Layer.succeed(PavraAssistant, assistantService),
     Layer.succeed(ProjectService, projectService as ProjectService["Service"]),
     Layer.succeed(ThreadManagementService, threadService),
     Layer.succeed(ThreadLaunchService, launchService),
@@ -566,6 +564,17 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     Layer.succeed(PavraTaskEngine.PavraPeerSender, (peer, body) => peerSender(peer, body)),
   );
 
+  const realAssistant = yield* PavraAssistant.pipe(
+    Effect.provide(
+      layerPavraAssistant.pipe(
+        Layer.provide(dependencies),
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(NodeCrypto.layer),
+      ),
+    ),
+  );
+  const assistantService = PavraAssistant.of({ ...realAssistant, ...testBindings });
+  const layer = Layer.merge(dependencies, Layer.succeed(PavraAssistant, assistantService));
   const engine = yield* PavraTaskEngine.make.pipe(Effect.provide(layer));
 
   return {

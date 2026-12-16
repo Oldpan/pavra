@@ -4,7 +4,8 @@ export const PAVRA = {
   slug: "pavra-next",
   home: ".pavra-next",
   desktopId: "com.oldpan.pavranext.desktop",
-  macIconPng: "assets/pavra/icon.png",
+  // Electron displays the PNG directly in the Dock, including its transparent margins.
+  macIconPng: "assets/pavra/icon-macos.png",
   mobileId: "com.oldpan.pavranext",
   releases: "https://github.com/Oldpan/pavra/releases",
   androidApk: "pavra-arm64.apk",

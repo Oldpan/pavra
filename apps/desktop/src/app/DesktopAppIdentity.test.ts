@@ -177,7 +177,7 @@ describe("DesktopAppIdentity", () => {
           assert.equal(calls.setAboutPanelOptions[0]?.applicationName, `Pavra (${stage})`);
           assert.deepEqual(
             calls.setDockIcon,
-            environment.isPackaged ? [] : ["/repo/assets/pavra/icon.png"],
+            environment.isPackaged ? [] : ["/repo/assets/pavra/icon-macos.png"],
           );
         }),
         { calls, environment },

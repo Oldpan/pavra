@@ -29,7 +29,7 @@ import { isInsideMarkdownCode } from "@t3tools/shared/composerContextReferences"
 
 export const PAVRA_FAMILY_ROOM_PRUNE_TARGET_BYTES = Math.floor(3.5 * 1024 * 1024);
 export const PAVRA_FAMILY_ROOM_MAX_BYTES = 4 * 1024 * 1024;
-export const PAVRA_FAMILY_MIN_RETAINED_IDEMPOTENCY = 256;
+const PAVRA_FAMILY_MIN_RETAINED_IDEMPOTENCY = 256;
 export const PAVRA_FAMILY_MAX_SETTLED_INVOCATIONS = 512;
 export const PAVRA_FAMILY_OWNER_NAME = "Owner";
 export const PAVRA_FAMILY_ASSISTANT_NAME = "Pavra";
@@ -92,7 +92,7 @@ export function canonicalDmPairKey(
   return left < right ? `${left}:${right}` : `${right}:${left}`;
 }
 
-export function mentionTargetKey(target: PavraFamilyMentionTarget): string {
+function mentionTargetKey(target: PavraFamilyMentionTarget): string {
   switch (target.kind) {
     case "human":
       return `human:${target.actorId}`;

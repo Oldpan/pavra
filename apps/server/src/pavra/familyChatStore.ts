@@ -158,7 +158,7 @@ export function defaultStoredFamilyChatRoomData(
   };
 }
 
-export function familyChatRootPath(stateDir: string): string {
+function familyChatRootPath(stateDir: string): string {
   return NodePath.join(stateDir, "pavra", "family");
 }
 
@@ -222,7 +222,7 @@ function validateStoredRoomData(
 }
 
 /** Retains all active invocations plus at most the latest 512 settled invocations. */
-export function pruneStoredInvocations(
+function pruneStoredInvocations(
   invocations: readonly PavraFamilyInvocation[],
 ): readonly PavraFamilyInvocation[] {
   const active: PavraFamilyInvocation[] = [];

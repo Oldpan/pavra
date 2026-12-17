@@ -48,7 +48,7 @@ import { projectEnvironment } from "../state/projects";
 import { usePavraFamilyRuntime } from "./FamilyContext";
 import { sanitizeFamilyDownloadFilename } from "./familyLogic";
 
-export const EMPTY_FAMILY_CHAT_SNAPSHOT: FamilyChatSnapshot = Object.freeze({
+const EMPTY_FAMILY_CHAT_SNAPSHOT: FamilyChatSnapshot = Object.freeze({
   role: "member",
   connectionState: "offline",
   chatSupported: true,
@@ -71,12 +71,12 @@ export const EMPTY_FAMILY_CHAT_SNAPSHOT: FamilyChatSnapshot = Object.freeze({
   outboxByRoomId: Object.freeze({}),
 });
 
-export const familyChatCommandPermissionsAtom = environmentAtomList(
+const familyChatCommandPermissionsAtom = environmentAtomList(
   "web-pavra-family-chat-command-permissions",
   (environmentId) => projectEnvironment.pavraFamilyChatCommand.permissionAtom(environmentId),
 );
 
-export const familyChatSubscribePermissionsAtom = environmentAtomList(
+const familyChatSubscribePermissionsAtom = environmentAtomList(
   "web-pavra-family-chat-subscribe-permissions",
   (environmentId) => projectEnvironment.pavraFamilyChatSubscribe.permissionAtom(environmentId),
 );
@@ -130,7 +130,7 @@ async function probeMemberHostReachable(
   );
 }
 
-export function createBrowserMemberFamilyChatController(
+function createBrowserMemberFamilyChatController(
   input: MemberFamilyChatControllerFactoryInput,
 ): FamilyChatController {
   const transport = createMemberFamilyChatTransport({
@@ -178,9 +178,7 @@ function ownerControllerKey(environmentId: EnvironmentId, hostId: string | null)
   return `${environmentId}\0${hostId ?? ""}`;
 }
 
-export function acquireBrowserOwnerFamilyChatController(
-  input: OwnerFamilyChatControllerFactoryInput,
-): {
+function acquireBrowserOwnerFamilyChatController(input: OwnerFamilyChatControllerFactoryInput): {
   readonly controller: FamilyChatController;
   readonly setChatSupported: (supported: boolean) => void;
   readonly release: () => void;
@@ -257,7 +255,7 @@ function readOwnerCoordinatorSelection(): FamilyCoordinatorSelectionState {
   return ownerCoordinatorSelection;
 }
 
-export function setOwnerCoordinatorSelectionState(next: FamilyCoordinatorSelectionState): void {
+function setOwnerCoordinatorSelectionState(next: FamilyCoordinatorSelectionState): void {
   if (ownerCoordinatorSelection === next) return;
   ownerCoordinatorSelection = next;
   notifyOwnerSelectionListeners();

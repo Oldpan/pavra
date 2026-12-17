@@ -23,7 +23,7 @@ import { PAVRA_PEER_DELIVERY_MAX_REPLY_BYTES, isPeerDeliveryRequest } from "./ta
 export const PAVRA_RELAY_MAX_CHANNELS = 96;
 export const PAVRA_RELAY_MAX_PRE_ROUTE_CHANNELS = 16;
 export const PAVRA_RELAY_MAX_FAMILY_CHANNELS = 32;
-export const PAVRA_RELAY_PRE_ROUTE_TIMEOUT_MS = 10_000;
+const PAVRA_RELAY_PRE_ROUTE_TIMEOUT_MS = 10_000;
 
 export type RelayChannelCategory = "pre-route" | "family" | "general";
 

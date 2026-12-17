@@ -11591,6 +11591,27 @@
   "f639b058f261f791": ["Select excerpts (", ["count"], "/", ["max"], ")"],
   "27cd1df6a218f37b": "Edit shared excerpt",
   "22501fa30fabd14e": ["Optional files (", ["count"], "/", ["max"], ")"],
+  "304857cbaf1086e9": [
+    "I confirm copying ",
+    [
+      "excerptCount",
+      "plural",
+      {
+        "one": [["excerptCount"], " excerpt"],
+        "other": [["excerptCount"], " excerpts"]
+      }
+    ],
+    " and ",
+    [
+      "fileCount",
+      "plural",
+      {
+        "one": [["fileCount"], " file"],
+        "other": [["fileCount"], " files"]
+      }
+    ],
+    " from this private chat into a new family topic."
+  ],
   "a77e6827f335b82c": "Create clean family topic",
   "38b9aac8571eb45c": "New topic title",
   "0e217ec73deab850": "Share with",

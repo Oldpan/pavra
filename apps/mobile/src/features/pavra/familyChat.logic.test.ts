@@ -41,16 +41,21 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   applyManualFamilyMentionPick,
   buildMobileFamilyChatWebSocketFactory,
+  canStartTopicFromRoom,
   computeLatestSelfReadReceipt,
   computeNewMessagesBoundarySeq,
   extractShareableSideChatItems,
   filterFamilyRooms,
+  filterPermittedFamilyMentionCandidates,
+  normalizeSafeDownloadMimeType,
+  pruneDisallowedFamilyMentions,
   resolveDirectPavraRoom,
   resolveRoomDisplayTitle,
   sanitizeFamilySeedQuote,
   shouldPresentWelcomeAfterSignOut,
   shouldPresentWelcomeOnLaunch,
   shouldRenderFamilyMemberShell,
+  shouldShowFamilyMemberTabs,
   shouldWaitForFamilyPresenceOnLaunch,
   validateFamilyMessageDraft,
   validateFamilyRoomTitle,
@@ -241,6 +246,13 @@ describe("unpaired cold-launch skip-Welcome & 3-tab member vs 5-tab owner gating
         paneRole: "content",
       }),
     ).toBe(false);
+
+    // 3-tab member shell & WS only activate once Phase 2 restore confirms "active" (never pending/unknown/offline).
+    expect(shouldShowFamilyMemberTabs("active")).toBe(true);
+    expect(shouldShowFamilyMemberTabs("pending")).toBe(false);
+    expect(shouldShowFamilyMemberTabs("unknown")).toBe(false);
+    expect(shouldShowFamilyMemberTabs("offline")).toBe(false);
+    expect(shouldShowFamilyMemberTabs("signedOut")).toBe(false);
   });
 });
 
@@ -421,16 +433,129 @@ describe("safe side-chat excerpt sharing & text validation", () => {
         streaming: true,
         attachments: [],
       },
+      {
+        id: "m-other-thread",
+        itemId: TurnItemId.make("item-other"),
+        text: "Secret delegated task output from another thread",
+        updatedAt: "2026-12-18T00:02:00.000Z",
+        role: "assistant",
+        sourceThreadId: ThreadId.make("delegated-child-thread"),
+        streaming: false,
+        attachments: [
+          {
+            type: "file",
+            id: "att-other",
+            name: "secret.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 1024,
+          },
+        ],
+      },
     ];
 
     const extracted = extractShareableSideChatItems(messages, {
       userLabel: "You",
       assistantLabel: "Pavra",
+      sourceThreadId: ThreadId.make("pavra-side-1"),
     });
 
     expect(extracted.excerpts).toHaveLength(1);
+    expect(extracted.excerpts[0]?.messageId).toBe("m1");
     expect(extracted.excerpts[0]?.text).toBe("Plan for weekendtrip");
     expect(extracted.files.map((file) => file.attachmentId)).toEqual(["att-png", "att-pdf"]);
+  });
+
+  it("enforces room-permission mention filtering, stale chip pruning, Start topic rules, and download MIME allowlist", () => {
+    const candidates: PavraFamilyMentionCandidate[] = [
+      {
+        target: { kind: "pavra", targetId: "pavra" },
+        label: "Pavra",
+        avatar: null,
+        invocable: true,
+      },
+      {
+        target: { kind: "human", actorId: OTHER_MEMBER_ID },
+        label: "Bob",
+        avatar: "🐻",
+        invocable: false,
+      },
+      {
+        target: { kind: "machine", machineId: "mac-1" },
+        label: "Mac",
+        avatar: null,
+        invocable: true,
+      },
+    ];
+
+    // Read-only rooms permit zero mention candidates.
+    expect(
+      filterPermittedFamilyMentionCandidates(candidates, {
+        roomKind: "dm",
+        assistantEnabled: true,
+        readOnly: true,
+      }),
+    ).toEqual([]);
+
+    // Human DMs never permit Pavra or machine candidates.
+    expect(
+      filterPermittedFamilyMentionCandidates(candidates, {
+        roomKind: "dm",
+        assistantEnabled: false,
+        readOnly: false,
+      }).map((c) => c.label),
+    ).toEqual(["Bob"]);
+
+    // Group with assistantEnabled=false excludes Pavra and machine; assistantEnabled=true allows Pavra.
+    const groupNoAi = filterPermittedFamilyMentionCandidates(candidates, {
+      roomKind: "group",
+      assistantEnabled: false,
+      readOnly: false,
+    });
+    expect(groupNoAi.map((c) => c.label)).toEqual(["Bob"]);
+
+    const groupWithAi = filterPermittedFamilyMentionCandidates(candidates, {
+      roomKind: "group",
+      assistantEnabled: true,
+      readOnly: false,
+    });
+    expect(groupWithAi.map((c) => c.label)).toEqual(["Pavra", "Bob"]);
+
+    // Direct Pavra allows Pavra, never machines.
+    expect(
+      filterPermittedFamilyMentionCandidates(candidates, {
+        roomKind: "direct-pavra",
+        assistantEnabled: true,
+        readOnly: false,
+      }).map((c) => c.target.kind),
+    ).toEqual(["pavra", "human"]);
+
+    // Stale chips are pruned immediately when assistantEnabled flips off or a participant leaves.
+    const pickPavra = applyManualFamilyMentionPick({ text: "", mentions: [] }, 0, candidates[0]!);
+    expect(pickPavra.applied).toBe(true);
+    const pickBob = applyManualFamilyMentionPick(
+      { text: pickPavra.text, mentions: pickPavra.mentions },
+      pickPavra.cursor,
+      candidates[1]!,
+    );
+    expect(pickBob.applied).toBe(true);
+    expect(pruneDisallowedFamilyMentions(pickBob.mentions, groupNoAi).map((m) => m.target)).toEqual(
+      [{ kind: "human", actorId: OTHER_MEMBER_ID }],
+    );
+
+    // Start topic is disallowed on direct-pavra and read-only rooms.
+    expect(canStartTopicFromRoom({ kind: "direct-pavra", readOnly: false })).toBe(false);
+    expect(canStartTopicFromRoom({ kind: "dm", readOnly: true })).toBe(false);
+    expect(canStartTopicFromRoom({ kind: "dm", readOnly: false })).toBe(true);
+    expect(canStartTopicFromRoom({ kind: "group", readOnly: false })).toBe(true);
+    expect(canStartTopicFromRoom({ kind: "topic", readOnly: false })).toBe(true);
+
+    // Download MIME allowlist strips parameters and falls back to application/octet-stream on unexpected MIME.
+    expect(normalizeSafeDownloadMimeType("text/plain; charset=utf-8")).toBe("text/plain");
+    expect(normalizeSafeDownloadMimeType("image/png")).toBe("image/png");
+    expect(normalizeSafeDownloadMimeType("image/svg+xml")).toBe("application/octet-stream");
+    expect(normalizeSafeDownloadMimeType("text/html; charset=utf-8")).toBe(
+      "application/octet-stream",
+    );
   });
 
   it("enforces mandatory selection, participant count, and bounded caps on shareSideChat draft", () => {

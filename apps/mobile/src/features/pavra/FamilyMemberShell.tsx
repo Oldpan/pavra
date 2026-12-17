@@ -18,10 +18,11 @@ import { useHardwareBack } from "../../lib/backHandler";
 import { useDeadlinePassed } from "../../lib/clock";
 import { useSoftKeyboardShowing } from "../keyboard/useSoftKeyboardShowing";
 import { SettingsSection } from "../settings/components/SettingsSection";
-import { resolveDirectPavraRoom } from "./familyChat.logic";
+import { resolveDirectPavraRoom, shouldShowFamilyMemberTabs } from "./familyChat.logic";
 import { useMemberFamilyChat } from "./familyChatRuntime";
 import { FamilyChatsView } from "./FamilyChatsScreen";
 import { FamilyMemberSection } from "./FamilyMemberSection";
+import { useFamilySessionState } from "./familySessionStore";
 import { FamilyTasksTab } from "./FamilyTasksTab";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
@@ -54,7 +55,11 @@ export function FamilyMemberShell() {
   const [appState, setAppState] = useState<string>(() => AppState.currentState ?? "active");
   const [openingDirectPavra, setOpeningDirectPavra] = useState(false);
 
-  const { controller, snapshot } = useMemberFamilyChat(true);
+  const sessionState = useFamilySessionState();
+  const showTabs = shouldShowFamilyMemberTabs(sessionState);
+
+  // Only dial /ws/pavra-family once Phase 2 restore confirms this device is active (never while pending/unknown/offline).
+  const { controller, snapshot } = useMemberFamilyChat(showTabs);
 
   const screenActive = focused && appState === "active";
   const meRefreshDone = useDeadlinePassed(screenActive ? meRefreshUntilMs : null);
@@ -71,7 +76,7 @@ export function FamilyMemberShell() {
     return () => subscription.remove();
   }, []);
 
-  useHardwareBack(tab !== "chats", () => {
+  useHardwareBack(showTabs && tab !== "chats", () => {
     setTab("chats");
     return true;
   });
@@ -123,6 +128,48 @@ export function FamilyMemberShell() {
     tasks: copy.tasksTab,
     me: copy.meTab,
   };
+
+  if (!showTabs) {
+    return (
+      <View className="flex-1 bg-screen">
+        <AppBar
+          title={gt`Family`}
+          refresh={{
+            accessibilityLabel: gt`Refresh family status`,
+            onPress: handleMeRefresh,
+          }}
+        />
+        <ScreenScrollView
+          contentInsetAdjustmentBehavior="automatic"
+          automaticallyAdjustKeyboardInsets
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          className="flex-1"
+          contentContainerClassName="gap-5 px-4 pt-4"
+          contentContainerStyle={{ paddingBottom: Math.max(20, insets.bottom) + 24 }}
+          refreshControl={
+            <RefreshControl refreshing={mePullRefreshing} onRefresh={handleMeRefresh} />
+          }
+        >
+          <FamilyMemberSection screenActive={screenActive} refreshToken={meRefreshToken} />
+          <SettingsSection
+            title={gt`Connected environments`}
+            footer={gt`Optional: pair your own computer only if you want full T3 workspace access.`}
+          >
+            <ListActionRow
+              icon="plus"
+              label={gt`Add environment`}
+              description={gt`Pair a computer with a QR code or address`}
+              onPress={() => {
+                Keyboard.dismiss();
+                navigation.navigate("ConnectionsNew");
+              }}
+            />
+          </SettingsSection>
+        </ScreenScrollView>
+      </View>
+    );
+  }
 
   return (
     <View className="flex-1 bg-screen">

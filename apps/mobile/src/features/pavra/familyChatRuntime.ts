@@ -36,7 +36,9 @@ import {
   loadMobileDpopProofKey,
   markMobileFamilyRevoked,
   mobileDpopCryptoLayer,
+  setMobileFamilySessionState,
   useFamilyLocation,
+  useFamilySessionState,
 } from "./familySessionStore";
 
 const NOOP_SUBSCRIBE = () => () => {};
@@ -98,7 +100,14 @@ function attachAppAndNetworkListeners(controller: FamilyChatController): () => v
 async function probeMobileFamilyHostReachable(): Promise<"active" | "revoked" | "unreachable"> {
   try {
     const session = await getMobileFamilyClient().restore();
-    if (session.state === "active") return "active";
+    if (session.state === "active") {
+      setMobileFamilySessionState("active");
+      return "active";
+    }
+    if (session.state === "pending") {
+      setMobileFamilySessionState("pending");
+      return "unreachable";
+    }
     if (session.state === "signedOut") return "revoked";
     return "unreachable";
   } catch (error) {
@@ -282,13 +291,15 @@ export function useMemberFamilyChat(enabled = true): {
   readonly snapshot: FamilyChatSnapshot | null;
 } {
   const location = useFamilyLocation();
-  const origin = enabled ? (location?.origin ?? null) : null;
-  const deviceId = enabled ? (location?.deviceId ?? null) : null;
+  const sessionState = useFamilySessionState();
+  const active = enabled && sessionState === "active";
+  const origin = active ? (location?.origin ?? null) : null;
+  const deviceId = active ? (location?.deviceId ?? null) : null;
   const expectedKey = origin !== null && deviceId !== null ? `${origin}:${deviceId}` : null;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize external WebSocket chat runtime with saved family location lifecycle.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize external WebSocket chat runtime with verified active family session lifecycle.
   useEffect(() => {
-    if (!enabled) return;
+    if (!active) return;
     if (origin === null || deviceId === null) {
       resetMemberFamilyChatRuntime();
       return;
@@ -297,7 +308,7 @@ export function useMemberFamilyChat(enabled = true): {
     return () => {
       releaseMemberRuntime(managed);
     };
-  }, [enabled, origin, deviceId]);
+  }, [active, origin, deviceId]);
 
   const controller = useSyncExternalStore(
     subscribeMemberRuntimeHandle,

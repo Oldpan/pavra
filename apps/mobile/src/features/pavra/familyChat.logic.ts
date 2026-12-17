@@ -1,5 +1,7 @@
 import {
+  familyMentionTargetKey,
   insertFamilyMention,
+  type FamilyComposerMention,
   type FamilyComposerMentionDraft,
   type FamilyInsertMentionResult,
 } from "@t3tools/client-runtime/pavra/familyMentions";
@@ -30,9 +32,11 @@ import {
   type PavraFamilyMentionCandidate,
   type PavraFamilyMessage,
   type PavraFamilyRoomDetail,
+  type PavraFamilyRoomKind,
   type PavraFamilyRoomSummary,
   type PavraFamilySharedExcerptInput,
   type PavraFamilyShareFileRef,
+  type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
@@ -41,6 +45,8 @@ import { mSource, msg } from "gt-react-native";
 import type { MessageResolver } from "../../i18n/messages";
 
 export type FamilyPresenceState = "unknown" | "none" | "saved";
+
+export type FamilyMemberSessionState = "unknown" | "active" | "pending" | "offline" | "signedOut";
 
 export type FamilyChatsFilter = "all" | "groups" | "topics";
 
@@ -103,6 +109,51 @@ export function shouldRenderFamilyMemberShell(input: {
   readonly paneRole: string | null;
 }): boolean {
   return isUnpairedSavedFamilyMember(input) && input.paneRole !== "sidebar";
+}
+
+export function shouldShowFamilyMemberTabs(sessionState: FamilyMemberSessionState): boolean {
+  return sessionState === "active";
+}
+
+export function canStartTopicFromRoom(
+  room: Pick<PavraFamilyRoomSummary, "kind" | "readOnly"> | null,
+): boolean {
+  return room !== null && !room.readOnly && room.kind !== "direct-pavra";
+}
+
+export function normalizeSafeDownloadMimeType(mimeType: string): string {
+  const base = mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return FAMILY_SHARED_FILE_MIME_ALLOWLIST.has(base) ? base : "application/octet-stream";
+}
+
+export function filterPermittedFamilyMentionCandidates(
+  candidates: readonly PavraFamilyMentionCandidate[],
+  room: {
+    readonly roomKind: PavraFamilyRoomKind;
+    readonly assistantEnabled: boolean;
+    readonly readOnly: boolean;
+  },
+): readonly PavraFamilyMentionCandidate[] {
+  if (room.readOnly) return [];
+  const allowPavra =
+    room.roomKind === "direct-pavra" ||
+    ((room.roomKind === "group" || room.roomKind === "topic") && room.assistantEnabled);
+  return candidates.filter((candidate) => {
+    if (candidate.target.kind === "machine") return false;
+    if (candidate.target.kind === "pavra") return allowPavra;
+    return true;
+  });
+}
+
+export function pruneDisallowedFamilyMentions(
+  mentions: readonly FamilyComposerMention[],
+  permittedCandidates: readonly PavraFamilyMentionCandidate[],
+): readonly FamilyComposerMention[] {
+  if (mentions.length === 0) return mentions;
+  const allowedKeys = new Set(
+    permittedCandidates.map((candidate) => familyMentionTargetKey(candidate.target)),
+  );
+  return mentions.filter((mention) => allowedKeys.has(familyMentionTargetKey(mention.target)));
 }
 
 export function filterFamilyRooms(
@@ -338,7 +389,11 @@ export interface ShareableFileCandidate {
 
 export function extractShareableSideChatItems(
   messages: readonly AssistantMessage[],
-  labels: { readonly userLabel: string; readonly assistantLabel: string },
+  options: {
+    readonly userLabel: string;
+    readonly assistantLabel: string;
+    readonly sourceThreadId?: ThreadId;
+  },
 ): {
   readonly excerpts: readonly ShareableExcerptCandidate[];
   readonly files: readonly ShareableFileCandidate[];
@@ -348,10 +403,13 @@ export function extractShareableSideChatItems(
   const seenFileKeys = new Set<string>();
 
   for (const message of messages) {
+    if (options.sourceThreadId !== undefined && message.sourceThreadId !== options.sourceThreadId) {
+      continue;
+    }
     if (message.streaming) continue;
     const cleaned = sanitizeMultilineExcerpt(message.text).trim();
     if (cleaned.length > 0 && PAVRA_FAMILY_SAFE_MULTILINE_PATTERN.test(cleaned)) {
-      const roleLabel = message.role === "assistant" ? labels.assistantLabel : labels.userLabel;
+      const roleLabel = message.role === "assistant" ? options.assistantLabel : options.userLabel;
       const defaultLabel =
         sanitizeSingleLineLabel(roleLabel, PAVRA_FAMILY_EXCERPT_LABEL_MAX_CHARS) || "Excerpt";
       excerpts.push({

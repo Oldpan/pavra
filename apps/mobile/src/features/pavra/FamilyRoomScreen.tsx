@@ -49,8 +49,10 @@ import { useSuppressAndroidHomeFab } from "../home/FabScrollContext";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { formatFamilyTimestamp } from "./family.logic";
 import {
+  canStartTopicFromRoom,
   computeLatestSelfReadReceipt,
   computeNewMessagesBoundarySeq,
+  normalizeSafeDownloadMimeType,
   resolveRoomDisplayTitle,
 } from "./familyChat.logic";
 import { useFamilyChatSession } from "./familyChatRuntime";
@@ -92,6 +94,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
   const session = useFamilyChatSession({ role, environmentId: environmentId ?? null });
   const { controller, snapshot } = session;
 
+  const [trackedRoomId, setTrackedRoomId] = useState<PavraFamilyRoomId>(roomId);
   const [appState, setAppState] = useState<string>(() => AppState.currentState ?? "active");
   const [replyToMessage, setReplyToMessage] = useState<PavraFamilyMessage | null>(null);
   const [actionMessage, setActionMessage] = useState<PavraFamilyMessage | null>(null);
@@ -101,22 +104,31 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
   const [roomError, setRoomError] = useState<string | null>(null);
   const [initialReadSeq, setInitialReadSeq] = useState<number | null>(null);
 
+  if (trackedRoomId !== roomId) {
+    setTrackedRoomId(roomId);
+    setReplyToMessage(null);
+    setActionMessage(null);
+    setTopicSeedMessage(null);
+    setReadersOpen(false);
+    setDownloadingFileId(null);
+    setRoomError(null);
+    setInitialReadSeq(null);
+  }
+
   const scrollRef = useRef<ScrollViewInstance>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const lastOpenedKeyRef = useRef<string | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track mount state and abort file downloads on unmount.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track unmount state for async handlers.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      downloadAbortRef.current?.abort();
-      downloadAbortRef.current = null;
     };
   }, []);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track AppState foreground/background for read-receipt gating and immediate background flush.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track AppState foreground/background for read-receipt gating, background flush, and download abort on room switch/unmount.
   useEffect(() => {
     const sub = AppState.addEventListener("change", (next) => {
       setAppState(next);
@@ -124,7 +136,11 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
         void controller.flushReadReceipts(roomId);
       }
     });
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      downloadAbortRef.current?.abort();
+      downloadAbortRef.current = null;
+    };
   }, [controller, roomId]);
 
   const flushOnBlur = useCallback(() => {
@@ -310,7 +326,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
         bytes: downloaded.bytes,
         attachment: {
           name: downloaded.filename ?? file.name,
-          mimeType: downloaded.mimeType,
+          mimeType: normalizeSafeDownloadMimeType(downloaded.mimeType),
         },
         signal: abort.signal,
       });
@@ -774,6 +790,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
       </ScrollViewMarker>
 
       <FamilyComposer
+        key={roomId}
         role={role}
         roomKind={activeRoom?.kind ?? "dm"}
         assistantEnabled={activeRoom?.assistantEnabled === true}
@@ -818,7 +835,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
                 }}
               />
             ) : null}
-            {roomDetail !== null && !activeRoom?.readOnly ? (
+            {roomDetail !== null && canStartTopicFromRoom(activeRoom) ? (
               <Button
                 fullWidth
                 tone="secondary"

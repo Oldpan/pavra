@@ -33,7 +33,12 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { cn } from "../../lib/cn";
 import { AssistantAvatar } from "./AssistantAvatar";
-import { applyManualFamilyMentionPick, validateFamilyMessageDraft } from "./familyChat.logic";
+import {
+  applyManualFamilyMentionPick,
+  filterPermittedFamilyMentionCandidates,
+  pruneDisallowedFamilyMentions,
+  validateFamilyMessageDraft,
+} from "./familyChat.logic";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 export interface FamilyComposerSubmitPayload {
@@ -84,22 +89,29 @@ export function FamilyComposer(props: {
     );
   }
 
-  const trigger = detectFamilyMentionTrigger(text, cursor, mentions);
+  const permittedCandidates = filterPermittedFamilyMentionCandidates(props.mentionCandidates, {
+    roomKind: props.roomKind,
+    assistantEnabled: props.assistantEnabled,
+    readOnly: props.readOnly,
+  });
+  const activeMentions = pruneDisallowedFamilyMentions(mentions, permittedCandidates);
+
+  const trigger = detectFamilyMentionTrigger(text, cursor, activeMentions);
   const showPicker =
     !props.disabled &&
     (trigger !== null || manualPickerOpen) &&
-    (props.mentionCandidates.length > 0 ||
+    (permittedCandidates.length > 0 ||
       (props.role === "owner" &&
         (props.roomKind === "group" || props.roomKind === "topic") &&
         !props.assistantEnabled));
 
   const visibleCandidates = filterFamilyMentionCandidates(
-    props.mentionCandidates,
+    permittedCandidates,
     trigger?.query ?? "",
   );
 
   const handleChangeText = (nextText: string) => {
-    const nextMentions = reconcileFamilyMentionsOnTextChange(text, nextText, mentions);
+    const nextMentions = reconcileFamilyMentionsOnTextChange(text, nextText, activeMentions);
     setText(nextText);
     setMentions(nextMentions);
     setWarning(null);
@@ -113,7 +125,7 @@ export function FamilyComposer(props: {
   };
 
   const handlePickCandidate = (candidate: PavraFamilyMentionCandidate) => {
-    const draft = { text, mentions };
+    const draft = { text, mentions: activeMentions };
     const result =
       trigger !== null
         ? insertFamilyMention(draft, trigger, candidate, { replaceExistingInvocable: false })
@@ -139,7 +151,9 @@ export function FamilyComposer(props: {
   };
 
   const handleRemoveChip = (mention: FamilyComposerMention) => {
-    const next = removeFamilyMention({ text, mentions }, mention.target, { removeText: true });
+    const next = removeFamilyMention({ text, mentions: activeMentions }, mention.target, {
+      removeText: true,
+    });
     setText(next.text);
     setMentions(next.mentions);
     setCursor(Math.min(cursor, next.text.length));
@@ -160,7 +174,7 @@ export function FamilyComposer(props: {
       }
       return;
     }
-    const mentionInputs = buildFamilyMentionInputs(checked.text, mentions);
+    const mentionInputs = buildFamilyMentionInputs(checked.text, activeMentions);
     props.onSubmit({
       text: checked.text,
       mentions: mentionInputs,
@@ -260,7 +274,7 @@ export function FamilyComposer(props: {
               visibleCandidates.map((candidate, index) => {
                 const key = familyMentionTargetKey(candidate.target);
                 const isAi = isInvocableMentionTarget(candidate.target);
-                const alreadyMentioned = mentions.some(
+                const alreadyMentioned = activeMentions.some(
                   (item) => familyMentionTargetKey(item.target) === key,
                 );
                 return (
@@ -319,7 +333,7 @@ export function FamilyComposer(props: {
         </View>
       ) : null}
 
-      {mentions.length > 0 ? (
+      {activeMentions.length > 0 ? (
         <View className="mb-2 flex-row items-center gap-2">
           <Text textRole="caption" className="shrink-0 font-t3-medium text-foreground-muted">
             {copy.mentioning}
@@ -330,7 +344,7 @@ export function FamilyComposer(props: {
             showsHorizontalScrollIndicator={false}
             contentContainerClassName="flex-row items-center gap-1.5"
           >
-            {mentions.map((mention) => {
+            {activeMentions.map((mention) => {
               const key = familyMentionTargetKey(mention.target);
               const isAi = isInvocableMentionTarget(mention.target);
               return (
@@ -379,7 +393,7 @@ export function FamilyComposer(props: {
           borderColor: theme.composerBorder,
         }}
       >
-        {props.mentionCandidates.length > 0 ? (
+        {permittedCandidates.length > 0 ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={gt`Mention someone`}

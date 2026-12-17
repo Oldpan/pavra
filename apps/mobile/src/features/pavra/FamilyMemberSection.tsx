@@ -53,7 +53,12 @@ import {
 import { FamilyQrCode } from "./FamilyQrCode";
 import { FamilyQrScanner } from "./FamilyQrScanner";
 import { resetMemberFamilyChatRuntime } from "./familyChatRuntime";
-import { getMobileFamilyClient, readMobileFamilyLocation } from "./familySessionStore";
+import {
+  getMobileFamilyClient,
+  getMobileFamilySessionState,
+  readMobileFamilyLocation,
+  setMobileFamilySessionState,
+} from "./familySessionStore";
 
 const PENDING_POLL_MS = 4_000;
 const MAX_PENDING_POLL_ATTEMPTS = 180;
@@ -177,6 +182,15 @@ export function FamilyMemberSection(props: {
   const updatePhase = (next: MemberPhase) => {
     phaseRef.current = next;
     setPhase(next);
+    if (next.kind === "active") {
+      setMobileFamilySessionState("active");
+    } else if (next.kind === "pending") {
+      setMobileFamilySessionState("pending");
+    } else if (next.kind === "signedOut") {
+      setMobileFamilySessionState("signedOut");
+    } else if (next.kind === "offline" && getMobileFamilySessionState() !== "active") {
+      setMobileFamilySessionState("offline");
+    }
   };
 
   const resetActiveSheets = () => {

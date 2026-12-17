@@ -31,7 +31,7 @@ import { resetRootStack } from "../../lib/root-stack-reset";
 import { useSuppressAndroidHomeFab } from "../home/FabScrollContext";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { AssistantAvatar } from "./AssistantAvatar";
-import { resolveRoomDisplayTitle } from "./familyChat.logic";
+import { canStartTopicFromRoom, resolveRoomDisplayTitle } from "./familyChat.logic";
 import { useFamilyChatSession } from "./familyChatRuntime";
 import { FamilyCreateRoomSheet } from "./FamilyCreateRoomSheet";
 import { useFamilyRevokedNotice } from "./familySessionStore";
@@ -417,26 +417,28 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
           )}
         </SettingsSection>
 
-        <SettingsSection title={gt`Actions`}>
-          {room !== null && !activeRoom.readOnly && controller !== null ? (
-            <ListActionRow
-              icon="quote.bubble"
-              label={gt`Start topic from this room`}
-              disabled={busyAction !== null}
-              onPress={() => setTopicSheetOpen(true)}
-            />
-          ) : null}
-          {canLeave ? (
-            <ListActionRow
-              icon="xmark.circle"
-              tone="danger"
-              label={gt`Leave room`}
-              loading={busyAction === "leave"}
-              disabled={busyAction !== null && busyAction !== "leave"}
-              onPress={handleLeaveRoom}
-            />
-          ) : null}
-        </SettingsSection>
+        {(room !== null && canStartTopicFromRoom(activeRoom) && controller !== null) || canLeave ? (
+          <SettingsSection title={gt`Actions`}>
+            {room !== null && canStartTopicFromRoom(activeRoom) && controller !== null ? (
+              <ListActionRow
+                icon="quote.bubble"
+                label={gt`Start topic from this room`}
+                disabled={busyAction !== null}
+                onPress={() => setTopicSheetOpen(true)}
+              />
+            ) : null}
+            {canLeave ? (
+              <ListActionRow
+                icon="xmark.circle"
+                tone="danger"
+                label={gt`Leave room`}
+                loading={busyAction === "leave"}
+                disabled={busyAction !== null && busyAction !== "leave"}
+                onPress={handleLeaveRoom}
+              />
+            ) : null}
+          </SettingsSection>
+        ) : null}
       </ScreenScrollView>
 
       {topicSheetOpen && room !== null && controller !== null ? (

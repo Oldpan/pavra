@@ -14,6 +14,7 @@ import { useEffect } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { parseStoredFamilyLocation } from "./family.logic";
+import type { FamilyMemberSessionState } from "./familyChat.logic";
 
 const MOBILE_FAMILY_LOCATION_KEY = `${PAVRA.slug}.family.location`;
 
@@ -30,6 +31,10 @@ export const familyLocationAtom = Atom.make<PavraFamilyLocation | null>(null).pi
 
 export const familyRevokedNoticeAtom = Atom.make<boolean>(false).pipe(
   Atom.withLabel("pavra:family:revoked-notice"),
+);
+
+export const familySessionStateAtom = Atom.make<FamilyMemberSessionState>("unknown").pipe(
+  Atom.withLabel("pavra:family:session-state"),
 );
 
 let sharedClient: PavraFamilyClient | null = null;
@@ -61,6 +66,7 @@ export async function writeMobileFamilyLocation(value: string | null): Promise<v
     await storage.removeItem(MOBILE_FAMILY_LOCATION_KEY);
     appAtomRegistry.set(familyLocationAtom, null);
     appAtomRegistry.set(familyPresenceAtom, "none");
+    appAtomRegistry.set(familySessionStateAtom, "signedOut");
     return;
   }
   // Never persist anything other than validated origin + deviceId.
@@ -68,6 +74,7 @@ export async function writeMobileFamilyLocation(value: string | null): Promise<v
   if (location === null) {
     throw new Error("Invalid family location.");
   }
+  const previous = appAtomRegistry.get(familyLocationAtom);
   await storage.setItem(
     MOBILE_FAMILY_LOCATION_KEY,
     JSON.stringify({ origin: location.origin, deviceId: location.deviceId }),
@@ -75,6 +82,9 @@ export async function writeMobileFamilyLocation(value: string | null): Promise<v
   appAtomRegistry.set(familyRevokedNoticeAtom, false);
   appAtomRegistry.set(familyLocationAtom, location);
   appAtomRegistry.set(familyPresenceAtom, "saved");
+  if (previous?.origin !== location.origin || previous?.deviceId !== location.deviceId) {
+    appAtomRegistry.set(familySessionStateAtom, "unknown");
+  }
 }
 
 export function createMobileFamilyClient(): PavraFamilyClient {
@@ -95,9 +105,18 @@ export function markMobileFamilyRevoked(): void {
   appAtomRegistry.set(familyRevokedNoticeAtom, true);
   appAtomRegistry.set(familyLocationAtom, null);
   appAtomRegistry.set(familyPresenceAtom, "none");
+  appAtomRegistry.set(familySessionStateAtom, "signedOut");
   void getMobileFamilyClient()
     .forgetLocal()
     .catch(() => {});
+}
+
+export function setMobileFamilySessionState(state: FamilyMemberSessionState): void {
+  appAtomRegistry.set(familySessionStateAtom, state);
+}
+
+export function getMobileFamilySessionState(): FamilyMemberSessionState {
+  return appAtomRegistry.get(familySessionStateAtom);
 }
 
 export function dismissMobileFamilyRevokedNotice(): void {
@@ -113,6 +132,9 @@ export function hydrateMobileFamilyPresence(): Promise<void> {
         const parsed = parseStoredFamilyLocation(raw);
         appAtomRegistry.set(familyLocationAtom, parsed);
         appAtomRegistry.set(familyPresenceAtom, parsed === null ? "none" : "saved");
+        if (parsed === null) {
+          appAtomRegistry.set(familySessionStateAtom, "signedOut");
+        }
       },
       () => {
         // Keep "unknown" on read failure rather than claiming there is no stored family.
@@ -142,4 +164,8 @@ export function useFamilyLocation(): PavraFamilyLocation | null {
 
 export function useFamilyRevokedNotice(): boolean {
   return useAtomValue(familyRevokedNoticeAtom);
+}
+
+export function useFamilySessionState(): FamilyMemberSessionState {
+  return useAtomValue(familySessionStateAtom);
 }

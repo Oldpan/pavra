@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { familyErrorCode } from "@t3tools/client-runtime/pavra/family";
-import { assistantMessages } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  assistantMessages,
+  isLocalWorkspaceMessage,
+} from "@t3tools/client-runtime/pavra/workspace";
 import {
   isPavraPersonalThread,
   PAVRA_FAMILY_EXCERPT_MAX_CHARS,
@@ -23,7 +26,7 @@ import {
   useNavigation,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { T, useGT, useMessages } from "gt-react-native";
+import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import { Keyboard, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -75,10 +78,12 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
   const rows = useAtomValue(
     environmentThreadDetails.visibleTurnItemsAtom({ environmentId, threadId: sourceThreadId }),
   );
-  const messages = assistantMessages(rows);
+  const localRows = rows.filter((row) => isLocalWorkspaceMessage(row, sourceThreadId));
+  const messages = assistantMessages(localRows);
   const shareable = extractShareableSideChatItems(messages, {
     userLabel: gt`You`,
     assistantLabel: PAVRA.name,
+    sourceThreadId,
   });
 
   const session = useFamilyChatSession({ role: "owner", environmentId });
@@ -100,6 +105,7 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
     readonly PavraFamilyHumanActorId[]
   >([]);
   const [assistantEnabled, setAssistantEnabled] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -130,6 +136,7 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
 
   const toggleExcerpt = (messageId: string) => {
     setErrorMessage(null);
+    setConfirmed(false);
     setSelectedExcerptIds((current) => {
       if (current.includes(messageId)) {
         return current.filter((id) => id !== messageId);
@@ -144,6 +151,7 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
 
   const toggleFile = (fileKey: string) => {
     setErrorMessage(null);
+    setConfirmed(false);
     setSelectedFileKeys((current) => {
       if (current.includes(fileKey)) {
         return current.filter((key) => key !== fileKey);
@@ -158,13 +166,14 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
 
   const toggleParticipant = (actorId: PavraFamilyHumanActorId) => {
     setErrorMessage(null);
+    setConfirmed(false);
     setSelectedParticipantIds((current) =>
       current.includes(actorId) ? current.filter((id) => id !== actorId) : [...current, actorId],
     );
   };
 
   const handleConfirmShare = async () => {
-    if (!controller || busy) return;
+    if (!controller || busy || !confirmed) return;
     Keyboard.dismiss();
 
     const chosenExcerpts = shareable.excerpts
@@ -275,6 +284,7 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
             value={title}
             onChangeText={(next) => {
               setTitle(next);
+              setConfirmed(false);
               if (errorMessage) setErrorMessage(null);
             }}
           />
@@ -349,7 +359,10 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
             description={copy.allowPavraInGroupHint}
             value={assistantEnabled}
             disabled={busy}
-            onValueChange={setAssistantEnabled}
+            onValueChange={(next) => {
+              setAssistantEnabled(next);
+              setConfirmed(false);
+            }}
           />
         </View>
 
@@ -402,6 +415,7 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
                         accessibilityLabel={gt`Edit shared excerpt`}
                         value={draftText}
                         onChangeText={(next) => {
+                          setConfirmed(false);
                           setEditedExcerptTextById((prev) => ({
                             ...prev,
                             [item.messageId]: next,
@@ -467,6 +481,45 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
           </View>
         ) : null}
 
+        <Pressable
+          accessibilityRole="checkbox"
+          accessibilityState={{
+            checked: confirmed,
+            disabled: busy || selectedExcerptIds.length + selectedFileKeys.length === 0,
+          }}
+          disabled={busy || selectedExcerptIds.length + selectedFileKeys.length === 0}
+          onPress={() => {
+            setErrorMessage(null);
+            setConfirmed((current) => !current);
+          }}
+          className={cn(
+            "min-h-[52px] flex-row items-start gap-3 rounded-2xl border px-4 py-3 active:opacity-70",
+            confirmed ? "border-primary bg-card" : "border-border bg-grouped-card",
+            (busy || selectedExcerptIds.length + selectedFileKeys.length === 0) && "opacity-50",
+          )}
+        >
+          <SymbolView
+            name={confirmed ? "checkmark.circle.fill" : "circle"}
+            size={22}
+            tintColorClassName={confirmed ? "accent-primary" : "accent-icon-muted"}
+          />
+          <Text textRole="footnote" className="min-w-0 flex-1 leading-relaxed text-foreground">
+            {gt`I confirm copying ${plural(
+              { excerptCount: selectedExcerptIds.length },
+              {
+                one: part`${{ excerptCount: selectedExcerptIds.length }} excerpt`,
+                other: part`${{ excerptCount: selectedExcerptIds.length }} excerpts`,
+              },
+            )} and ${plural(
+              { fileCount: selectedFileKeys.length },
+              {
+                one: part`${{ fileCount: selectedFileKeys.length }} file`,
+                other: part`${{ fileCount: selectedFileKeys.length }} files`,
+              },
+            )} from this private chat into a new family topic.`}
+          </Text>
+        </Pressable>
+
         {errorMessage ? (
           <Notice tone="danger" icon="exclamationmark.triangle" message={errorMessage} />
         ) : null}
@@ -480,6 +533,7 @@ export function FamilyShareExcerptSheet({ route }: FamilyShareExcerptRouteProps)
           disabled={
             busy ||
             controller === null ||
+            !confirmed ||
             title.trim().length === 0 ||
             selectedParticipantIds.length === 0 ||
             selectedExcerptIds.length + selectedFileKeys.length === 0

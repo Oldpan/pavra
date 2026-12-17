@@ -482,7 +482,7 @@ export function PavraTaskSheet({
   readonly threadRef: ScopedThreadRef;
   readonly time?: string | null;
   readonly fallbackTitle?: string;
-  readonly onClose: () => void;
+  readonly onClose: (reason?: "open-worker") => void;
 }) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
@@ -637,7 +637,7 @@ export function PavraTaskSheet({
       return;
     }
     openingWorker.current = true;
-    onClose();
+    onClose("open-worker");
     openThread({ environmentId: worker.environmentId, threadId: worker.threadId });
   };
   const sheetTitle = task?.title ?? fallbackTitle ?? copy.report;

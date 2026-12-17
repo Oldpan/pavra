@@ -522,7 +522,14 @@ function PersonalWorkspace({ header, children, screen }: Props) {
             threadRef={threadRef}
             taskId={selectedTask.id}
             fallbackTitle={selectedTask.title}
-            onClose={() => setSelectedTask(null)}
+            onClose={(reason) => {
+              setSelectedTask(null);
+              // The T3 inspector can open beside this chat without taking focus.
+              if (reason === "open-worker") {
+                setSelectedGoalId(null);
+                setActivitySheet(null);
+              }
+            }}
           />
         ) : session && focused && activeGoalId ? (
           <AssistantGoalDetailSheet
@@ -591,7 +598,7 @@ function WorkspaceTaskSheet({
   readonly threadRef: ScopedThreadRef;
   readonly taskId: string;
   readonly fallbackTitle?: string;
-  readonly onClose: () => void;
+  readonly onClose: (reason?: "open-worker") => void;
 }) {
   const progress = useAtomValue(projectEnvironment.pavraTasksAtom(threadRef));
   const task =

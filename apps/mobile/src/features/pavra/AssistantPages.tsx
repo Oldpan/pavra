@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult, Atom } from "effect/reactivity";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
 import {
@@ -48,15 +49,14 @@ interface Props {
   readonly openMemoryNonce?: number;
 }
 const noTasks: readonly PavraTaskSummary[] = [];
+const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
 export function AssistantPages(props: Props) {
-  if (props.tasksSupported) return <WithTasks {...props} />;
-  return <Pages {...props} tasks={noTasks} />;
-}
-
-function WithTasks(props: Props) {
   const { threadRef } = props.session;
-  const progress = useAtomValue(projectEnvironment.pavraTasksAtom(threadRef));
-  const tasks = progress._tag === "Success" ? progress.value : noTasks;
+  const tasksAtom = props.tasksSupported
+    ? projectEnvironment.pavraTasksAtom(threadRef)
+    : noTasksAtom;
+  const progress = useAtomValue(tasksAtom);
+  const tasks = props.tasksSupported && progress._tag === "Success" ? progress.value : noTasks;
   return <Pages {...props} tasks={tasks} />;
 }
 

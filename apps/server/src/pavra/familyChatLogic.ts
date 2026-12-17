@@ -51,7 +51,7 @@ const OOXML_MIME_TYPES: ReadonlySet<string> = new Set([
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 ]);
 
-function truncateCodeUnitsSafely(value: string, maxUnits: number): string {
+export function truncateCodeUnitsSafely(value: string, maxUnits: number): string {
   if (value.length <= maxUnits) return value;
   const sliced = value.slice(0, maxUnits);
   const lastCode = sliced.charCodeAt(sliced.length - 1);

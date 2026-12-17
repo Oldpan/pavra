@@ -405,4 +405,151 @@ describe("familyChatWs", () => {
         yield* Deferred.succeed(done, undefined);
       }).pipe(Effect.scoped),
   );
+
+  it.effect(
+    "bounds concurrent per-socket requests with immediate limit error, gates events strictly post-authOk, and closes 4003 on revoked memberCommand",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const alice = yield* h.joinMember("Alice");
+        const nowSec = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000);
+
+        // 1. Bursting > 8 concurrent requests when memberCommand is blocked immediately returns error: "limit" without spawning unbounded fibers,
+        // and any broadcast firing between promoteWsSession and authOk cannot precede authOk.
+        const gate = yield* Deferred.make<void>();
+        const blockingChat = {
+          ...h.chat,
+          promoteWsSession: (
+            reservation: PavraFamilyChat.PendingWsReservation,
+            session: PavraFamilyChat.ActiveWsSessionHandle,
+          ) => {
+            const promoted = h.chat.promoteWsSession(reservation, session);
+            // Fire a broadcast immediately inside promoteWsSession before authOk is written.
+            session.sendEvent({ type: "directory.updated", directory: [] });
+            return promoted;
+          },
+          memberCommand: (memberId: string, deviceId: string, input: never) =>
+            Deferred.await(gate).pipe(
+              Effect.andThen(h.chat.memberCommand(memberId, deviceId, input)),
+            ),
+        };
+        const mockLimit = yield* makeMockSocket();
+        const resLimit = h.chat.acquirePendingWs()!;
+        const limitFiber = yield* runFamilyChatSocket(mockLimit.socket, {
+          hostId: h.network.id,
+          expectedWsUrl: h.expectedWsUrl,
+          reservation: resLimit,
+        }).pipe(
+          Effect.scoped,
+          Effect.provideService(PavraFamily.PavraFamily, h.family),
+          Effect.provideService(PavraFamilyChat.PavraFamilyChat, blockingChat),
+          Effect.provide(NodeCrypto.layer),
+          Effect.forkScoped,
+        );
+        const ch = yield* mockLimit.nextOut();
+        if (ch.kind !== "frame" || ch.frame.type !== "challenge")
+          throw new Error("expected challenge");
+        yield* mockLimit.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: alice.key.sign({
+            method: "GET",
+            url: h.expectedWsUrl.href,
+            iat: nowSec,
+            token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, ch.frame.nonce),
+          }),
+        });
+        expect(yield* mockLimit.nextOut()).toMatchObject({
+          kind: "frame",
+          frame: { type: "authOk" },
+        });
+
+        // Send 9 concurrent requests while the first 8 are blocked on `gate`; the 9th gets immediate error: "limit".
+        const reqIds = Array.from(
+          { length: 9 },
+          (_, index) => `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa${index}`,
+        );
+        for (const reqId of reqIds) {
+          yield* mockLimit.sendJson({
+            type: "req",
+            requestId: reqId,
+            payload: { command: "sync" },
+          });
+        }
+        const ninthImmediate = yield* mockLimit.nextOut();
+        expect(ninthImmediate).toEqual({
+          kind: "frame",
+          frame: {
+            type: "res",
+            requestId: reqIds[8],
+            ok: false,
+            error: "limit",
+          },
+        });
+        yield* Deferred.succeed(gate, undefined);
+        for (let i = 0; i < 8; i += 1) {
+          const out = yield* mockLimit.nextOut();
+          expect(out).toMatchObject({ kind: "frame", frame: { type: "res", ok: true } });
+        }
+        yield* mockLimit.closeInbound();
+        yield* Fiber.join(limitFiber);
+
+        // 2. If memberCommand fails with "revoked" (e.g. racing PubSub revocation), socket immediately sends revoked + 4003.
+        const revokedChat = {
+          ...h.chat,
+          memberCommand: () => Effect.fail(new PavraFamily.PavraFamilyFailure({ code: "revoked" })),
+        };
+        const mockRev = yield* makeMockSocket();
+        const resRev = h.chat.acquirePendingWs()!;
+        const revFiber = yield* runFamilyChatSocket(mockRev.socket, {
+          hostId: h.network.id,
+          expectedWsUrl: h.expectedWsUrl,
+          reservation: resRev,
+        }).pipe(
+          Effect.scoped,
+          Effect.provideService(PavraFamily.PavraFamily, h.family),
+          Effect.provideService(PavraFamilyChat.PavraFamilyChat, revokedChat),
+          Effect.provide(NodeCrypto.layer),
+          Effect.forkScoped,
+        );
+        const chRev = yield* mockRev.nextOut();
+        if (chRev.kind !== "frame" || chRev.frame.type !== "challenge") {
+          throw new Error("expected challenge");
+        }
+        yield* mockRev.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: alice.key.sign({
+            method: "GET",
+            url: h.expectedWsUrl.href,
+            iat: nowSec,
+            token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, chRev.frame.nonce),
+          }),
+        });
+        expect(yield* mockRev.nextOut()).toMatchObject({
+          kind: "frame",
+          frame: { type: "authOk" },
+        });
+        yield* mockRev.sendJson({
+          type: "req",
+          requestId: REQ_UUID_2,
+          payload: { command: "sync" },
+        });
+        expect(yield* mockRev.nextOut()).toEqual({
+          kind: "frame",
+          frame: { type: "res", requestId: REQ_UUID_2, ok: false, error: "revoked" },
+        });
+        expect(yield* mockRev.nextOut()).toEqual({
+          kind: "frame",
+          frame: { type: "event", event: { type: "revoked" } },
+        });
+        expect(yield* mockRev.nextOut()).toMatchObject({
+          kind: "close",
+          code: PAVRA_FAMILY_WS_CLOSE_REVOKED,
+        });
+        yield* Fiber.join(revFiber);
+      }).pipe(Effect.scoped),
+  );
 });

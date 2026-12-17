@@ -22,6 +22,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -39,6 +40,7 @@ import * as PavraFamilyChat from "./PavraFamilyChat.ts";
 const DEFAULT_AUTH_TIMEOUT = Duration.seconds(10);
 const DEFAULT_IDLE_TIMEOUT = Duration.seconds(60);
 const MAX_CONCURRENT_REQUESTS_PER_SOCKET = 8;
+const OUTBOUND_EVENT_QUEUE_CAPACITY = 256;
 const REVOKED_EVENT_FRAME = '{"type":"event","event":{"type":"revoked"}}';
 
 const RESPONSE_HEADERS = {
@@ -86,12 +88,14 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
   const reader = yield* socket.reader;
   const writer = yield* socket.writer;
   const writeSemaphore = yield* Semaphore.make(1);
-  const requestSemaphore = yield* Semaphore.make(MAX_CONCURRENT_REQUESTS_PER_SOCKET);
+  const outboundEvents = yield* Queue.sliding<PavraFamilyChatEvent>(OUTBOUND_EVENT_QUEUE_CAPACITY);
   const terminated = yield* Deferred.make<void>();
   const inFlightRequests = new Set<Fiber.Fiber<void, never>>();
 
+  let authenticated = false;
   let closed = false;
   let closeRequested = false;
+  let inFlightCount = 0;
 
   const bufferedFrames: Array<string | Uint8Array> = [];
   // Hot path: called per WebSocket frame inside the active PavraFamilyWs.runSocket span.
@@ -130,6 +134,7 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
         if (closeRequested) return;
         closeRequested = true;
         closed = true;
+        yield* Queue.shutdown(outboundEvents);
         yield* writer.write(new Socket.CloseEvent(code, reason)).pipe(Effect.ignore);
         yield* Deferred.succeed(terminated, undefined).pipe(Effect.ignore);
       }),
@@ -145,11 +150,12 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
     }
   });
 
-  // Always release hub reservation and interrupt any in-flight work on exit.
+  // Always release hub reservation, drain queue, and interrupt any in-flight work on exit.
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       closed = true;
       familyChat.releaseWsSession(options.reservation);
+      yield* Queue.shutdown(outboundEvents);
       yield* interruptInFlight;
     }),
   );
@@ -231,8 +237,8 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
   familyChat.registerPendingWsDevice(options.reservation, authFrame.deviceId);
 
   const sendEventCallback = (event: PavraFamilyChatEvent): void => {
-    if (closed || closeRequested) return;
-    runInScope(sendFrame({ type: "event", event }).pipe(Effect.asVoid));
+    if (!authenticated || closed || closeRequested) return;
+    Queue.offerUnsafe(outboundEvents, event);
   };
 
   const closeCallback = (code: number, reason: string): void => {
@@ -253,6 +259,7 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
     runInScope(
       writeSemaphore.withPermits(1)(
         Effect.gen(function* () {
+          yield* Queue.shutdown(outboundEvents);
           yield* interruptInFlight;
           yield* writer.write(REVOKED_EVENT_FRAME).pipe(Effect.ignore);
           yield* writer
@@ -317,6 +324,17 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
   });
   if (!okSent) return;
 
+  // Enable ordered outbound event delivery strictly after authOk has been written.
+  authenticated = true;
+  const eventDrainLoop = Effect.gen(function* () {
+    while (!closed) {
+      const next = yield* Queue.take(outboundEvents).pipe(Effect.result);
+      if (Result.isFailure(next) || closed) return;
+      yield* sendFrame({ type: "event", event: next.success });
+    }
+  });
+  yield* eventDrainLoop.pipe(Effect.forkIn(socketScope));
+
   // Step 3: Post-auth frame loop (race against external revocation/replacement termination).
   const readLoop = Effect.gen(function* () {
     while (!closed) {
@@ -355,48 +373,66 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
         });
         continue;
       }
-      const reqEffect = requestSemaphore.withPermits(1)(
-        Effect.gen(function* () {
-          if (closed) return;
-          const result = yield* familyChat
-            .memberCommand(verifiedDevice.member.id, verifiedDevice.device.id, frame.payload)
-            .pipe(Effect.result);
-          if (closed) return;
-          if (Result.isFailure(result)) {
-            yield* sendFrame({
-              type: "res",
-              requestId: frame.requestId,
-              ok: false,
-              error: result.failure.code,
-            });
-            return;
-          }
-          const sent = yield* sendFrame({
+      if (inFlightCount >= MAX_CONCURRENT_REQUESTS_PER_SOCKET) {
+        yield* sendFrame({
+          type: "res",
+          requestId: frame.requestId,
+          ok: false,
+          error: "limit",
+        });
+        continue;
+      }
+      inFlightCount += 1;
+      let settled = false;
+      let fiberRef: Fiber.Fiber<void, never> | null = null;
+      const reqEffect = Effect.gen(function* () {
+        if (closed) return;
+        const result = yield* familyChat
+          .memberCommand(verifiedDevice.member.id, verifiedDevice.device.id, frame.payload)
+          .pipe(Effect.result);
+        if (closed) return;
+        if (Result.isFailure(result)) {
+          yield* sendFrame({
             type: "res",
             requestId: frame.requestId,
-            ok: true,
-            result: result.success,
+            ok: false,
+            error: result.failure.code,
           });
-          if (!sent && !closed) {
-            yield* sendFrame({
-              type: "res",
-              requestId: frame.requestId,
-              ok: false,
-              error: "limit",
-            });
+          if (result.failure.code === "revoked") {
+            onRevokedCallback();
           }
-        }),
-      );
-      const fiber = yield* reqEffect.pipe(Effect.forkIn(socketScope));
-      inFlightRequests.add(fiber);
-      yield* Fiber.await(fiber).pipe(
+          return;
+        }
+        const sent = yield* sendFrame({
+          type: "res",
+          requestId: frame.requestId,
+          ok: true,
+          result: result.success,
+        });
+        if (!sent && !closed) {
+          yield* sendFrame({
+            type: "res",
+            requestId: frame.requestId,
+            ok: false,
+            error: "limit",
+          });
+        }
+      }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            inFlightRequests.delete(fiber);
+            settled = true;
+            inFlightCount = Math.max(0, inFlightCount - 1);
+            if (fiberRef !== null) {
+              inFlightRequests.delete(fiberRef);
+            }
           }),
         ),
-        Effect.forkIn(socketScope),
       );
+      const fiber = yield* reqEffect.pipe(Effect.forkIn(socketScope));
+      fiberRef = fiber;
+      if (!settled) {
+        inFlightRequests.add(fiber);
+      }
     }
   });
 

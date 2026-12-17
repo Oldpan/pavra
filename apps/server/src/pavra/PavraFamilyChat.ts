@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import {
   PAVRA_FAMILY_PAGE_MAX,
+  PAVRA_FAMILY_ROOM_TITLE_MAX,
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PAVRA_FAMILY_WS_CLOSE_REPLACED,
@@ -59,6 +60,7 @@ import {
   sniffAndVerifySharedFileMime,
   sortRoomSummaries,
   summarizeRoomOrigin,
+  truncateCodeUnitsSafely,
   validateAndStampMentions,
   validateCreateGroupParticipants,
   validateCreateTopicParticipants,
@@ -228,12 +230,14 @@ function projectRoomDetail(
     ...projectRoomSummary(room),
     origin: room.origin,
     readCursors,
-    mentionCandidates: buildMentionCandidates({
-      roomKind: room.kind,
-      assistantEnabled: room.assistantEnabled,
-      participantIds: room.participantIds,
-      directory,
-    }),
+    mentionCandidates: room.readOnly
+      ? []
+      : buildMentionCandidates({
+          roomKind: room.kind,
+          assistantEnabled: room.assistantEnabled,
+          participantIds: room.participantIds,
+          directory,
+        }),
   };
 }
 
@@ -502,6 +506,7 @@ const make = Effect.gen(function* () {
     if (network?.role !== "coordinator") return;
     const members = yield* pavraFamily.listActiveMembers().pipe(Effect.orElseSucceed(() => []));
     const directory = projectDirectory(members);
+    const activeActorIds = new Set<PavraFamilyHumanActorId>(directory.map((entry) => entry.id));
     const nowIso = DateTime.formatIso(yield* DateTime.now);
     const notifications: Array<
       | {
@@ -539,18 +544,22 @@ const make = Effect.gen(function* () {
             continue;
           }
           if (room.kind === "dm" && room.participantIds.includes(memberId)) {
-            const remaining = room.participantIds.filter((id) => id !== memberId);
-            if (!room.readOnly) {
+            const activeRemaining = room.participantIds.filter(
+              (id) => id !== memberId && activeActorIds.has(id),
+            );
+            if (activeRemaining.length === 0) {
+              removedRoomIds.add(room.id);
+              roomsToDelete.push(room.id);
+              changed = true;
+            } else if (!room.readOnly) {
               const updated: StoredFamilyChatRoom = { ...room, readOnly: true };
               nextRooms.push(updated);
               changed = true;
-              if (remaining.length > 0) {
-                notifications.push({
-                  kind: "upsert",
-                  targets: new Set(remaining),
-                  room: projectRoomSummary(updated),
-                });
-              }
+              notifications.push({
+                kind: "upsert",
+                targets: new Set(activeRemaining),
+                room: projectRoomSummary(updated),
+              });
             } else {
               nextRooms.push(room);
             }
@@ -960,7 +969,12 @@ const make = Effect.gen(function* () {
   const executeSharedCommand = Effect.fn("PavraFamilyChat.executeSharedCommand")(function* (
     caller:
       | { readonly kind: "owner"; readonly actorId: "owner"; readonly rateKey: "owner" }
-      | { readonly kind: "member"; readonly actorId: string; readonly rateKey: string },
+      | {
+          readonly kind: "member";
+          readonly actorId: string;
+          readonly deviceId: string;
+          readonly rateKey: string;
+        },
     command: PavraFamilyChatMemberCommand,
   ): Effect.fn.Return<PavraFamilyChatMemberResult, PavraFamilyFailure> {
     const network = yield* requireCoordinator();
@@ -969,8 +983,11 @@ const make = Effect.gen(function* () {
     const directoryById = new Map(directory.map((entry) => [entry.id, entry]));
     const activeActorIds = new Set<PavraFamilyHumanActorId>(directory.map((entry) => entry.id));
 
-    if (caller.kind === "member" && !activeActorIds.has(caller.actorId)) {
-      return yield* fail("revoked");
+    if (caller.kind === "member") {
+      const activeMember = members.find((entry) => entry.id === caller.actorId);
+      if (!activeMember || !activeMember.devices.some((device) => device.id === caller.deviceId)) {
+        return yield* fail("revoked");
+      }
     }
 
     const now = yield* DateTime.now;
@@ -1118,7 +1135,10 @@ const make = Effect.gen(function* () {
               caller.actorId < command.peerActorId
                 ? [caller.actorId, command.peerActorId]
                 : [command.peerActorId, caller.actorId];
-            const dmTitle = `${selfEntry.name} · ${peer.name}`.slice(0, 80);
+            const dmTitle = truncateCodeUnitsSafely(
+              `${selfEntry.name} · ${peer.name}`,
+              PAVRA_FAMILY_ROOM_TITLE_MAX,
+            ).trim();
             const newRoom: StoredFamilyChatRoom = {
               id: roomId,
               kind: "dm",
@@ -1648,7 +1668,7 @@ const make = Effect.gen(function* () {
       return yield* fail("invalid");
     }
     return yield* executeSharedCommand(
-      { kind: "member", actorId: memberId, rateKey: `device:${deviceId}` },
+      { kind: "member", actorId: memberId, deviceId, rateKey: `device:${deviceId}` },
       decoded.value,
     );
   });

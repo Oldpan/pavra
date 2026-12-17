@@ -207,7 +207,7 @@ const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?:
       return { memberId: session.member.id, deviceId: session.deviceId };
     });
 
-  return { stateDir, family, chat, responderCalls, joinMember };
+  return { stateDir, network, family, chat, responderCalls, joinMember };
 });
 
 const expectFailCode = <A>(
@@ -648,5 +648,121 @@ describe("PavraFamilyChat", () => {
       expect(replyMsg?.text).toBe("Here is your isolated reply!");
       expect(h.responderCalls).toHaveLength(1);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "enforces device-level revocation, safe surrogate/whitespace DM title truncation, readOnly empty mentions, and orphan DM pruning",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        // Indices 78..80 of `${a} · ${b}` are `" "` + high/low surrogate of U+1F680 (exact 80-code-unit boundary).
+        const longNameA = "A".repeat(39);
+        const longNameB = `${"B".repeat(36)} \u{1F680}`;
+        const alice = yield* h.joinMember(longNameA, "thumb-alice-1");
+        const bob = yield* h.joinMember(longNameB, "thumb-bob-1");
+
+        const hostId = h.network!.id;
+        // Add a second confirmed device (D2) for Alice, then revoke ONLY D1 (member stays active).
+        const devInvite = yield* h.family.device(
+          {
+            hostId,
+            command: { action: "inviteDevice", deviceId: alice.deviceId },
+          },
+          "thumb-alice-1",
+          Effect.void,
+        );
+        if (devInvite.state !== "active" || !devInvite.invitation) {
+          throw new Error("expected device invite");
+        }
+        const pendingD2 = yield* h.family.device(
+          {
+            hostId,
+            command: {
+              action: "claim",
+              key: devInvite.invitation.key,
+              label: "Tablet",
+            },
+          },
+          "thumb-alice-2",
+          Effect.void,
+        );
+        if (pendingD2.state !== "pending") throw new Error("expected pending D2");
+        const confirmed = yield* h.family.device(
+          {
+            hostId,
+            command: { action: "confirm", deviceId: alice.deviceId, code: pendingD2.code },
+          },
+          "thumb-alice-1",
+          Effect.void,
+        );
+        if (confirmed.state !== "active") throw new Error("expected confirmed D2");
+
+        yield* h.family.admin({
+          action: "revokeDevice",
+          memberId: alice.memberId,
+          deviceId: alice.deviceId,
+        });
+
+        // Revoked device D1 fails with `revoked` even while Alice remains active via D2.
+        yield* expectFailCode(
+          h.chat.memberCommand(alice.memberId, alice.deviceId, { command: "sync" }),
+          "revoked",
+        );
+
+        // Active device D2 creates a DM with Bob whose combined name crosses 80 code units near whitespace/surrogate.
+        const dmRes = yield* h.chat.memberCommand(alice.memberId, pendingD2.deviceId, {
+          command: "createDm",
+          peerActorId: bob.memberId,
+        });
+        if (dmRes.command !== "createDm") throw new Error("expected createDm");
+        expect(dmRes.room.title.length).toBeLessThanOrEqual(80);
+        expect(dmRes.room.title).toBe(dmRes.room.title.trim());
+        const lastUnit = dmRes.room.title.charCodeAt(dmRes.room.title.length - 1);
+        expect(lastUnit < 0xd800 || lastUnit > 0xdbff).toBe(true);
+
+        // Subscribe to owner events so we can deterministically observe cleanupRemovedMember completion.
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents().pipe(
+          Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        // Revoke Bob -> Alice sees DM as readOnly with empty mentionCandidates.
+        yield* h.family.admin({ action: "revokeMember", memberId: bob.memberId });
+        // Drain both directoryChanges and post-cleanup broadcastDirectory events.
+        yield* Queue.take(ownerEvents);
+        yield* Queue.take(ownerEvents);
+        const dmAfterBob = yield* h.chat.memberCommand(alice.memberId, pendingD2.deviceId, {
+          command: "getMessages",
+          roomId: dmRes.room.id,
+        });
+        if (dmAfterBob.command !== "getMessages") throw new Error("expected getMessages");
+        expect(dmAfterBob.room.readOnly).toBe(true);
+        expect(dmAfterBob.room.mentionCandidates).toEqual([]);
+
+        // Revoke Alice too -> orphaned read-only DM is pruned from index.json and its room file deleted.
+        yield* h.family.admin({ action: "revokeMember", memberId: alice.memberId });
+        yield* Queue.take(ownerEvents);
+        yield* Queue.take(ownerEvents);
+        const indexRaw = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(h.stateDir, "pavra", "family", "index.json"), "utf8"),
+        );
+        const parsedIndex = JSON.parse(indexRaw) as {
+          readonly rooms: ReadonlyArray<{ readonly id: string }>;
+          readonly dmRoomByPair: Readonly<Record<string, string>>;
+        };
+        expect(parsedIndex.rooms.some((room) => room.id === dmRes.room.id)).toBe(false);
+        expect(Object.values(parsedIndex.dmRoomByPair)).not.toContain(dmRes.room.id);
+        const dmFileExists = yield* Effect.promise(() =>
+          NodeFSP.stat(
+            NodePath.join(h.stateDir, "pavra", "family", "rooms", `${dmRes.room.id}.json`),
+          ).then(
+            () => true,
+            () => false,
+          ),
+        );
+        expect(dmFileExists).toBe(false);
+      }).pipe(Effect.scoped),
   );
 });

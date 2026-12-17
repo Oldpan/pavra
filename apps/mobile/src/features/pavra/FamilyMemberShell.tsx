@@ -1,3 +1,4 @@
+import { nativeLanguageName } from "@t3tools/client-runtime/locales";
 import type { PavraFamilyRoomId } from "@t3tools/contracts";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import { StackActions, useIsFocused, useNavigation } from "@react-navigation/native";
@@ -14,6 +15,8 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { useLanguagePreference } from "../../i18n/I18nProvider";
+import { SUPPORTED_LOCALES } from "../../i18n/locales";
 import { useHardwareBack } from "../../lib/backHandler";
 import { useDeadlinePassed } from "../../lib/clock";
 import { useSoftKeyboardShowing } from "../keyboard/useSoftKeyboardShowing";
@@ -37,6 +40,39 @@ const TAB_ICONS = {
   tasks: IconCheckbox,
   me: IconUserCircle,
 } as const;
+
+type FamilyPreferencesRoute = "SettingsLanguage" | "SettingsAppearance" | "SettingsAbout";
+
+function FamilyPreferencesSection(props: {
+  readonly onOpenRoute: (route: FamilyPreferencesRoute) => void;
+}) {
+  const gt = useGT();
+  const language = useLanguagePreference();
+  const languageLabel = SUPPORTED_LOCALES.includes(language)
+    ? nativeLanguageName(language)
+    : gt`System default`;
+
+  return (
+    <SettingsSection title={gt`Preferences`}>
+      <ListActionRow
+        icon="globe"
+        label={gt`Language`}
+        detail={languageLabel}
+        onPress={() => props.onOpenRoute("SettingsLanguage")}
+      />
+      <ListActionRow
+        icon="paintbrush"
+        label={gt`Appearance`}
+        onPress={() => props.onOpenRoute("SettingsAppearance")}
+      />
+      <ListActionRow
+        icon="info.circle"
+        label={gt`About`}
+        onPress={() => props.onOpenRoute("SettingsAbout")}
+      />
+    </SettingsSection>
+  );
+}
 
 export function FamilyMemberShell() {
   const gt = useGT();
@@ -123,6 +159,21 @@ export function FamilyMemberShell() {
     setMeRefreshToken((count) => count + 1);
   };
 
+  const openPreferencesRoute = (route: FamilyPreferencesRoute) => {
+    Keyboard.dismiss();
+    switch (route) {
+      case "SettingsLanguage":
+        navigation.navigate("SettingsLanguage");
+        break;
+      case "SettingsAppearance":
+        navigation.navigate("SettingsAppearance");
+        break;
+      case "SettingsAbout":
+        navigation.navigate("SettingsAbout");
+        break;
+    }
+  };
+
   const tabLabels: Record<FamilyMemberTab, string> = {
     chats: copy.chatsTab,
     tasks: copy.tasksTab,
@@ -152,6 +203,7 @@ export function FamilyMemberShell() {
           }
         >
           <FamilyMemberSection screenActive={screenActive} refreshToken={meRefreshToken} />
+          <FamilyPreferencesSection onOpenRoute={openPreferencesRoute} />
           <SettingsSection
             title={gt`Connected environments`}
             footer={gt`Optional: pair your own computer only if you want full T3 workspace access.`}
@@ -215,6 +267,7 @@ export function FamilyMemberShell() {
                 screenActive={screenActive && tab === "me"}
                 refreshToken={meRefreshToken}
               />
+              <FamilyPreferencesSection onOpenRoute={openPreferencesRoute} />
               <SettingsSection
                 title={gt`Connected environments`}
                 footer={gt`Optional: pair your own computer only if you want full T3 workspace access.`}

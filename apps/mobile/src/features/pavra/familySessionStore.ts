@@ -22,18 +22,22 @@ const MOBILE_FAMILY_LOCATION_KEY = `${PAVRA.slug}.family.location`;
 export type FamilyPresence = "unknown" | "none" | "saved";
 
 export const familyPresenceAtom = Atom.make<FamilyPresence>("unknown").pipe(
+  Atom.keepAlive,
   Atom.withLabel("pavra:family:presence"),
 );
 
 export const familyLocationAtom = Atom.make<PavraFamilyLocation | null>(null).pipe(
+  Atom.keepAlive,
   Atom.withLabel("pavra:family:location"),
 );
 
 export const familyRevokedNoticeAtom = Atom.make<boolean>(false).pipe(
+  Atom.keepAlive,
   Atom.withLabel("pavra:family:revoked-notice"),
 );
 
 export const familySessionStateAtom = Atom.make<FamilyMemberSessionState>("unknown").pipe(
+  Atom.keepAlive,
   Atom.withLabel("pavra:family:session-state"),
 );
 
@@ -123,12 +127,22 @@ export function dismissMobileFamilyRevokedNotice(): void {
   appAtomRegistry.set(familyRevokedNoticeAtom, false);
 }
 
-export function hydrateMobileFamilyPresence(): Promise<void> {
-  if (appAtomRegistry.get(familyPresenceAtom) !== "unknown") return Promise.resolve();
-  hydrateInFlight ??= readMobileFamilyLocation()
+function needsMobileFamilyHydration(): boolean {
+  const presence = appAtomRegistry.get(familyPresenceAtom);
+  return (
+    presence === "unknown" ||
+    (presence === "saved" && appAtomRegistry.get(familyLocationAtom) === null)
+  );
+}
+
+export function hydrateMobileFamilyPresence(
+  readLocation: () => Promise<string | null> = readMobileFamilyLocation,
+): Promise<void> {
+  if (!needsMobileFamilyHydration()) return Promise.resolve();
+  hydrateInFlight ??= readLocation()
     .then(
       (raw) => {
-        if (appAtomRegistry.get(familyPresenceAtom) !== "unknown") return;
+        if (!needsMobileFamilyHydration()) return;
         const parsed = parseStoredFamilyLocation(raw);
         appAtomRegistry.set(familyLocationAtom, parsed);
         appAtomRegistry.set(familyPresenceAtom, parsed === null ? "none" : "saved");
@@ -137,7 +151,7 @@ export function hydrateMobileFamilyPresence(): Promise<void> {
         }
       },
       () => {
-        // Keep "unknown" on read failure rather than claiming there is no stored family.
+        // Keep current state on read failure rather than claiming there is no stored family.
       },
     )
     .finally(() => {

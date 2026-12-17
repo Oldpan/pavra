@@ -17,6 +17,9 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { Progress } from "../../components/ui/Progress";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { useWorkspaceState } from "../../state/workspace";
+import { isUnpairedSavedFamilyMember } from "../pavra/familyChat.logic";
+import { useFamilyPresence } from "../pavra/familySessionStore";
 import { pavraApkUpdater } from "../updates/pavra-apk-client";
 import {
   type AppUpdateCheckState,
@@ -167,6 +170,12 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
 
 function AppSettingsSection() {
   const gt = useGT();
+  const { state: catalogState } = useWorkspaceState();
+  const familyPresence = useFamilyPresence();
+  const familyMemberOnly = isUnpairedSavedFamilyMember({
+    hasConnections: catalogState.hasConnections,
+    familyPresence,
+  });
   const [checkState, setCheckState] = useState<{
     readonly state: AppUpdateCheckState;
     // "Up to date" is a confirmation that fades back to idle.
@@ -254,7 +263,13 @@ function AppSettingsSection() {
 
   return (
     <SettingsSection title={gt({ context: "settings section about this mobile app" })`App`}>
-      <SettingsRow icon="internaldrive" label={gt`Client Storage`} target="SettingsClientStorage" />
+      {!familyMemberOnly ? (
+        <SettingsRow
+          icon="internaldrive"
+          label={gt`Client Storage`}
+          target="SettingsClientStorage"
+        />
+      ) : null}
       <SettingsRow icon="stethoscope" label={gt`Diagnostics`} target="SettingsDiagnostics" />
       <SettingsRow
         icon="doc.on.doc"

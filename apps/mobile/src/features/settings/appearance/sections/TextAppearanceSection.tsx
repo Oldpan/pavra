@@ -85,8 +85,9 @@ function FontMenuRow<Id extends string>(props: {
   );
 }
 
-export function TextAppearanceSection() {
+export function TextAppearanceSection(props?: { readonly familyMemberOnly?: boolean }) {
   const gt = useGT();
+  const familyMemberOnly = props?.familyMemberOnly === true;
   const {
     isReady,
     appearance,
@@ -122,23 +123,27 @@ export function TextAppearanceSection() {
         selected={fontId}
         onSelect={setFontId}
       />
-      <FontMenuRow
-        disabled={!isReady}
-        icon="chevron.left.forwardslash.chevron.right"
-        label={gt({
-          context: "settings row for the typeface of code, diffs, and the terminal",
-        })`Monospace font`}
-        choices={MONO_FONT_CHOICES}
-        selected={monoFontId}
-        onSelect={setMonoFontId}
-      />
-      <SettingsSwitchRow
-        disabled={!isReady}
-        icon="plusminus"
-        label={gt`Render math`}
-        value={mathRenderingEnabled}
-        onValueChange={setMathRenderingEnabled}
-      />
+      {!familyMemberOnly ? (
+        <>
+          <FontMenuRow
+            disabled={!isReady}
+            icon="chevron.left.forwardslash.chevron.right"
+            label={gt({
+              context: "settings row for the typeface of code, diffs, and the terminal",
+            })`Monospace font`}
+            choices={MONO_FONT_CHOICES}
+            selected={monoFontId}
+            onSelect={setMonoFontId}
+          />
+          <SettingsSwitchRow
+            disabled={!isReady}
+            icon="plusminus"
+            label={gt`Render math`}
+            value={mathRenderingEnabled}
+            onValueChange={setMathRenderingEnabled}
+          />
+        </>
+      ) : null}
     </SettingsSection>
   );
 }

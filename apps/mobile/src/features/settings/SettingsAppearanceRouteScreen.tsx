@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { saveMobilePreferences, usageLimitsShowUsedAtom } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useWorkspaceState } from "../../state/workspace";
+import { isUnpairedSavedFamilyMember } from "../pavra/familyChat.logic";
+import { useFamilyPresence } from "../pavra/familySessionStore";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { useGT } from "gt-react-native";
 import { Platform } from "react-native";
@@ -22,6 +25,12 @@ export function SettingsAppearanceRouteScreen() {
   const insets = useSafeAreaInsets();
   const showUsed = useAtomValue(usageLimitsShowUsedAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
+  const { state: catalogState } = useWorkspaceState();
+  const familyPresence = useFamilyPresence();
+  const familyMemberOnly = isUnpairedSavedFamilyMember({
+    hasConnections: catalogState.hasConnections,
+    familyPresence,
+  });
 
   return (
     <SettingsScreen title={gt`Appearance`}>
@@ -35,21 +44,31 @@ export function SettingsAppearanceRouteScreen() {
         }}
       >
         <ThemeAppearanceSection />
-        {Platform.OS === "android" ? <AndroidNavigationAppearanceSection /> : null}
-        <TextAppearanceSection />
-        <TerminalAppearanceSection />
-        <CodeAppearanceSection />
-        <ToolCallsAppearanceSection />
-        <SettingsSection>
-          <SettingsSwitchRow
-            label={gt`Show usage consumed`}
-            subtitle={gt`Fill usage limit bars from 0% to 100% used instead of draining the remaining allowance.`}
-            disabled={showUsed === null}
-            value={showUsed === true}
-            onValueChange={(value) => void savePreferences({ usageLimitsShowUsed: value })}
-          />
-          <SettingsRow icon="text.alignleft" label={gt`Thread rows`} target="SettingsThreadRows" />
-        </SettingsSection>
+        {!familyMemberOnly && Platform.OS === "android" ? (
+          <AndroidNavigationAppearanceSection />
+        ) : null}
+        <TextAppearanceSection familyMemberOnly={familyMemberOnly} />
+        {!familyMemberOnly ? (
+          <>
+            <TerminalAppearanceSection />
+            <CodeAppearanceSection />
+            <ToolCallsAppearanceSection />
+            <SettingsSection>
+              <SettingsSwitchRow
+                label={gt`Show usage consumed`}
+                subtitle={gt`Fill usage limit bars from 0% to 100% used instead of draining the remaining allowance.`}
+                disabled={showUsed === null}
+                value={showUsed === true}
+                onValueChange={(value) => void savePreferences({ usageLimitsShowUsed: value })}
+              />
+              <SettingsRow
+                icon="text.alignleft"
+                label={gt`Thread rows`}
+                target="SettingsThreadRows"
+              />
+            </SettingsSection>
+          </>
+        ) : null}
       </ScrollView>
     </SettingsScreen>
   );

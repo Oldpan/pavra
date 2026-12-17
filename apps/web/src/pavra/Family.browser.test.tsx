@@ -1,5 +1,11 @@
 import { RegistryContext } from "@effect/atom-react";
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import {
   EnvironmentRegistry,
   EnvironmentSupervisor,
   PrimaryConnectionTarget,
@@ -13,6 +19,7 @@ import {
 } from "@t3tools/client-runtime/pavra/family";
 import {
   AuthAccessReadScope,
+  EnvironmentAuthorizationError,
   AuthAccessWriteScope,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
@@ -35,6 +42,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { GTProvider, setLocale } from "gt-react";
+import { StrictMode } from "react";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -81,7 +90,7 @@ const ISO_NOW = "2026-12-17T12:00:00.000Z";
 const ISO_FUTURE = "2099-01-01T00:00:00.000Z";
 const ISO_FUTURE_2 = "2099-01-02T00:00:00.000Z";
 
-const isFamilyError = Schema.is(PavraFamilyError);
+const isFamilyError = Schema.is(Schema.Union([PavraFamilyError, EnvironmentAuthorizationError]));
 
 const FULL_ADMIN_SCOPES: readonly AuthEnvironmentScope[] = [
   AuthAccessReadScope,
@@ -1024,6 +1033,46 @@ describe("Family web UI", () => {
     expect(readStoredFamilyLocation()).toEqual({ origin: TEST_ORIGIN_B, deviceId: DEVICE_2_ID });
 
     writeStoredFamilyLocationRaw(null);
+  });
+
+  it("loads the family roster in StrictMode and drops it when the server denies an action", async () => {
+    await page.viewport(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height);
+    using env = makeOwnerRegistry({
+      adminHandler: async (_, input) => {
+        if (input.action === "list") return { members: [makeMember()], invites: [] };
+        throw new EnvironmentAuthorizationError({
+          message: "Missing environment permission.",
+          requiredScope: AuthAccessWriteScope,
+        });
+      },
+    });
+    // Match the app: StrictMode must surround the router, including the toast provider.
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+      routeTree: createRootRoute({
+        component: () => (
+          <ToastProvider>
+            <RegistryContext.Provider value={env.registry}>
+              <FamilyOwnerSection />
+            </RegistryContext.Provider>
+          </ToastProvider>
+        ),
+      }),
+    });
+    await router.load();
+    await setLocale("en");
+    await using screen = await render(
+      <StrictMode>
+        <GTProvider>
+          <RouterProvider router={router} />
+        </GTProvider>
+      </StrictMode>,
+      { router: false, locale: false },
+    );
+    await expect.element(screen.getByText("小明")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Create one-time invitation" }));
+    await expect.element(screen.getByText("The host denied this family action.")).toBeVisible();
+    await expect.element(screen.getByText("小明")).not.toBeInTheDocument();
   });
 
   it("manages family members via real projectEnvironment.pavraFamilyAdmin and revokes UI immediately on permission loss", async () => {

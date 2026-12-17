@@ -441,7 +441,8 @@ describe("coordinator selection state machine", () => {
     expect(resolveFamilyCoordinatorSelection(next, replacement)).toMatchObject({
       kind: "unavailable",
       reason: "removed",
-      selected: { hostFingerprint: FP_A },
+      selected: { hostFingerprint: FP_A, displayName: `Spark (${FP_A})` },
+      alternatives: [{ displayName: `Spark (${FP_B})` }],
     });
     const selected = selectFamilyCoordinator(replacement, ENV_A);
     expect(resolveFamilyCoordinatorSelection(selected, replacement)).toMatchObject({

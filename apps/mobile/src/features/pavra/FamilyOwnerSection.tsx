@@ -3,6 +3,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   extractFamilyOwnerRoster,
+  familyAdminErrorCode,
   type FamilyCoordinatorHost,
   type FamilyCoordinatorSelectionView,
   type FamilyCoordinatorUnavailableReason,
@@ -14,7 +15,6 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
-  PavraFamilyErrorCode,
   type EnvironmentId,
   type PavraFamilyAdminInput,
   type PavraFamilyDevice,
@@ -22,7 +22,6 @@ import {
   type PavraFamilyInviteInfo,
   type PavraFamilyMember,
 } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useContext, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Keyboard, View } from "react-native";
@@ -47,8 +46,6 @@ import {
   shortIdentifier,
 } from "./family.logic";
 import { FamilyInvitationSheet } from "./FamilyInvitationSheet";
-
-const isPavraFamilyErrorCode = Schema.is(PavraFamilyErrorCode);
 
 function HostStatus(props: { name: string; reason: FamilyCoordinatorUnavailableReason }) {
   const gt = useGT();
@@ -80,6 +77,7 @@ export function FamilyOwnerSection(props: {
   readonly view: FamilyCoordinatorSelectionView;
   readonly onSelect: (id: EnvironmentId) => void;
   readonly refreshToken: number;
+  readonly screenActive: boolean;
 }) {
   const { view } = props;
   if (view.kind === "none-eligible") return null;
@@ -116,6 +114,7 @@ export function FamilyOwnerSection(props: {
           key={selected.environmentId}
           host={selected}
           refreshToken={props.refreshToken}
+          screenActive={props.screenActive}
         />
       ) : null}
     </View>
@@ -126,6 +125,7 @@ export function FamilyOwnerSection(props: {
 function FamilyOwnerHostPanel(props: {
   readonly host: FamilyCoordinatorHost;
   readonly refreshToken: number;
+  readonly screenActive: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -161,10 +161,8 @@ function FamilyOwnerHostPanel(props: {
   }, []);
 
   const describeAdminFailure = (cause: unknown): string => {
-    if (cause !== null && typeof cause === "object" && "code" in cause) {
-      const code = (cause as { readonly code?: unknown }).code;
-      if (isPavraFamilyErrorCode(code)) return familyErrorMessage(code, m);
-    }
+    const code = familyAdminErrorCode(cause);
+    if (code !== null) return familyErrorMessage(code, m);
     return thrownErrorMessage(cause, m) ?? familyErrorMessage(familyErrorCode(cause), m);
   };
 
@@ -193,7 +191,8 @@ function FamilyOwnerHostPanel(props: {
 
     if (!isAtomCommandInterrupted(result)) {
       const cause = squashAtomCommandFailure(result);
-      if (input.action === "list") {
+      if (input.action === "list" || familyAdminErrorCode(cause) === "denied") {
+        guardRef.current.invalidate();
         setData(null);
         setActiveInvitation(null);
       }
@@ -253,8 +252,8 @@ function FamilyOwnerHostPanel(props: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch the host family list on mount and explicit pull-to-refresh.
   useEffect(() => {
-    void fetchList(props.refreshToken);
-  }, [props.refreshToken]);
+    if (props.screenActive) void fetchList(props.refreshToken);
+  }, [props.refreshToken, props.screenActive]);
 
   const confirmAdminAction = (options: {
     readonly title: string;
@@ -529,7 +528,7 @@ function FamilyOwnerHostPanel(props: {
         </>
       ) : null}
 
-      {activeInvitation ? (
+      {activeInvitation && props.screenActive ? (
         <FamilyInvitationSheet
           invitation={activeInvitation}
           onClose={() => {

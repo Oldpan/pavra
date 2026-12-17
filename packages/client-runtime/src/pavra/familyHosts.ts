@@ -1,3 +1,5 @@
+import { EnvironmentAuthorizationError, PavraFamilyErrorCode } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import type {
   PavraFamilyAdminResult,
   PavraFamilyInviteInfo,
@@ -8,6 +10,17 @@ import type {
 import { parsePavraRelayUrl, pavraHostId } from "@t3tools/shared/pavra/relay";
 
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
+
+const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
+const isFamilyCode = Schema.is(PavraFamilyErrorCode);
+
+/** Scope denials can arrive before the command reaches the family service. */
+export function familyAdminErrorCode(error: unknown): PavraFamilyErrorCode | null {
+  if (isAuthorizationError(error)) return "denied";
+  return typeof error === "object" && error !== null && "code" in error && isFamilyCode(error.code)
+    ? error.code
+    : null;
+}
 
 const HEX64_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -397,6 +410,14 @@ export function resolveFamilyCoordinatorSelection(
             ? "offline"
             : "unsupported";
     const selectedNameKey = normalizeHostNameKey(reconciled.selected.hostName);
+    const previous = reconciled.selected;
+    const sameName = resolved.eligible.some(
+      (host) => normalizeHostNameKey(host.hostName) === selectedNameKey,
+    );
+    const selected =
+      sameName && previous.hostFingerprint && previous.displayName === previous.hostName
+        ? { ...previous, displayName: `${previous.hostName} (${previous.hostFingerprint})` }
+        : previous;
     const alternatives = resolved.eligible.map((host) =>
       normalizeHostNameKey(host.hostName) === selectedNameKey &&
       host.displayName === host.hostName &&
@@ -407,7 +428,7 @@ export function resolveFamilyCoordinatorSelection(
     return {
       kind: "unavailable",
       reason,
-      selected: reconciled.selected,
+      selected,
       alternatives,
     };
   }

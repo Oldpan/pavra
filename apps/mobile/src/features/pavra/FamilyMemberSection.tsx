@@ -459,12 +459,19 @@ export function FamilyMemberSection(props: {
         : null;
 
     const outcome = await settleCall(run);
+    if (!liveRef.current.mounted || !guardRef.current.isCurrent(token)) return false;
+    const failure = outcome.ok ? null : familyErrorCode(outcome.error);
+    // Keep the mutation locked while a status check distinguishes a denied action from revocation.
+    const recheck =
+      failure === "denied" || (options?.isLogout && failure === "invalid")
+        ? await settleCall(() => familyService.restore())
+        : null;
     if (activeMutationTokenRef.current === token) activeMutationTokenRef.current = null;
     if (!liveRef.current.mounted || !guardRef.current.isCurrent(token)) return false;
     setBusyAction(null);
 
     if (!outcome.ok) {
-      const code = familyErrorCode(outcome.error);
+      const code = failure ?? "unavailable";
       if (code === "revoked") {
         guardRef.current.invalidate();
         applySignedOut(
@@ -473,10 +480,7 @@ export function FamilyMemberSection(props: {
         return false;
       }
 
-      // Verify "denied" (or unexpected invalid on logout) via status before concluding revocation.
-      if (code === "denied" || (options?.isLogout === true && code === "invalid")) {
-        const recheck = await settleCall(() => familyService.restore());
-        if (!liveRef.current.mounted || !guardRef.current.isCurrent(token)) return false;
+      if (recheck !== null) {
         if (!recheck.ok) {
           const recheckCode = familyErrorCode(recheck.error);
           if (recheckCode === "revoked") {
@@ -740,7 +744,7 @@ export function FamilyMemberSection(props: {
               icon="clock"
               message={gt`This confirmation code expired. Cancel and claim a new device invitation.`}
             />
-          ) : (
+          ) : props.screenActive ? (
             <>
               {pendingQrValue ? (
                 <FamilyQrCode
@@ -764,7 +768,7 @@ export function FamilyMemberSection(props: {
                 </Text>
               </View>
             </>
-          )}
+          ) : null}
 
           {target ? (
             <Text textRole="caption" className="font-mono text-foreground-muted">

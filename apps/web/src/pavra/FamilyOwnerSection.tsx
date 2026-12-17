@@ -3,6 +3,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { encodeFamilyKey } from "@t3tools/client-runtime/pavra/family";
 import {
   extractFamilyOwnerRoster,
+  familyAdminErrorCode,
   INITIAL_FAMILY_COORDINATOR_SELECTION,
   reconcileFamilyCoordinatorSelection,
   resolveFamilyCoordinators,
@@ -20,8 +21,6 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
-  EnvironmentAuthorizationError,
-  PavraFamilyErrorCode,
   type EnvironmentId,
   type PavraFamilyAdminInput,
   type PavraFamilyAdminResult,
@@ -30,7 +29,6 @@ import {
   type PavraFamilyInviteInfo,
   type PavraFamilyMember,
 } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   KeyRoundIcon,
@@ -71,9 +69,6 @@ import {
 import { familyErrorMessage } from "./familyCopy";
 import { isIsoExpired, isLastMemberDevice, isRevealedInvitationStillActive } from "./familyLogic";
 import { FamilyAvatarBadge, FamilyConfirmAlertDialog, FamilyQrCodeCard } from "./FamilySharedUi";
-
-const isFamilyErrorCode = Schema.is(PavraFamilyErrorCode);
-const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 
 type OwnerConfirmAction =
   | { readonly kind: "revokeInvite"; readonly invite: PavraFamilyInviteInfo }
@@ -362,14 +357,6 @@ function OwnerUnavailableNotice({
   );
 }
 
-function isDeniedAdminFailure(cause: unknown): boolean {
-  if (isAuthorizationError(cause)) return true;
-  if (typeof cause === "object" && cause !== null && "code" in cause) {
-    return (cause as { readonly code?: unknown }).code === "denied";
-  }
-  return false;
-}
-
 function FamilyOwnerCoordinatorPanel({
   coordinator,
 }: {
@@ -396,10 +383,8 @@ function FamilyOwnerCoordinatorPanel({
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const describeAdminFailure = (cause: unknown): string => {
-    if (typeof cause === "object" && cause !== null && "code" in cause) {
-      const code = (cause as { readonly code?: unknown }).code;
-      if (isFamilyErrorCode(code)) return familyErrorMessage(code, m);
-    }
+    const code = familyAdminErrorCode(cause);
+    if (code !== null) return familyErrorMessage(code, m);
     return (
       thrownErrorMessage(cause, m) ?? gt`Could not reach the coordinator to update family settings.`
     );
@@ -426,8 +411,8 @@ function FamilyOwnerCoordinatorPanel({
       clearManualBusy: boolean,
       result: Awaited<ReturnType<typeof runPavraFamilyAdmin>>,
     ) => {
-      refreshInFlightRef.current = false;
       if (!mountedRef.current || gen !== generationRef.current) return;
+      refreshInFlightRef.current = false;
       setLoading(false);
       if (clearManualBusy) setBusyAction(null);
 
@@ -437,7 +422,7 @@ function FamilyOwnerCoordinatorPanel({
       }
       if (isAtomCommandInterrupted(result)) return;
       const cause = squashAtomCommandFailure(result);
-      if (isDeniedAdminFailure(cause)) {
+      if (familyAdminErrorCode(cause) === "denied") {
         clearRestrictedState();
       }
       setErrorMessage(describeAdminFailure(cause));
@@ -487,6 +472,8 @@ function FamilyOwnerCoordinatorPanel({
     return () => {
       mountedRef.current = false;
       generationRef.current += 1;
+      refreshInFlightRef.current = false;
+      mutationInFlightRef.current = false;
       controller.abort();
       if (abortControllerRef.current === controller) abortControllerRef.current = null;
     };
@@ -520,6 +507,7 @@ function FamilyOwnerCoordinatorPanel({
       return;
     }
     const gen = ++generationRef.current;
+    refreshInFlightRef.current = false;
     mutationInFlightRef.current = true;
     setBusyAction(actionKey);
     setErrorMessage(null);
@@ -531,8 +519,8 @@ function FamilyOwnerCoordinatorPanel({
       abortControllerRef.current?.signal,
     );
 
-    mutationInFlightRef.current = false;
     if (!mountedRef.current || gen !== generationRef.current) return;
+    mutationInFlightRef.current = false;
     setBusyAction(null);
     setConfirmAction(null);
 
@@ -545,7 +533,7 @@ function FamilyOwnerCoordinatorPanel({
     }
     if (isAtomCommandInterrupted(result)) return;
     const cause = squashAtomCommandFailure(result);
-    if (isDeniedAdminFailure(cause)) {
+    if (familyAdminErrorCode(cause) === "denied") {
       clearRestrictedState();
     }
     setErrorMessage(describeAdminFailure(cause));

@@ -940,6 +940,26 @@ export function HomeScreen(props: HomeScreenProps) {
       />
     ) : null;
   if (!hasAnyThreads) {
+    const emptyPrompt = (
+      <EmptyState
+        title={emptyState.title}
+        detail={emptyState.detail}
+        actionLabel={emptyState.showsAddEnvironment ? gt`Add environment` : undefined}
+        onAction={emptyState.showsAddEnvironment ? props.onAddConnection : undefined}
+        action={
+          Platform.OS === "android" && emptyState.showsAddEnvironment ? (
+            <FloatingActionButton
+              label={gt`Add environment`}
+              icon="plus"
+              variant="extended"
+              tone="primary"
+              onPress={props.onAddConnection}
+            />
+          ) : undefined
+        }
+        variant="plain"
+      />
+    );
     return (
       <View className={containerClassName}>
         <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>
@@ -958,27 +978,16 @@ export function HomeScreen(props: HomeScreenProps) {
             }}
           >
             <View className="w-full max-w-[430px]">
-              <EmptyState
-                title={emptyState.title}
-                detail={emptyState.detail}
-                actionLabel={emptyState.showsAddEnvironment ? gt`Add environment` : undefined}
-                onAction={emptyState.showsAddEnvironment ? props.onAddConnection : undefined}
-                action={
-                  Platform.OS === "android" && emptyState.showsAddEnvironment ? (
-                    <FloatingActionButton
-                      label={gt`Add environment`}
-                      icon="plus"
-                      variant="extended"
-                      tone="primary"
-                      onPress={props.onAddConnection}
-                    />
-                  ) : undefined
-                }
-                variant="plain"
-              />
-              {emptyState.showsAddEnvironment ? (
-                <FamilyHomeEntry onOpenFamily={props.onOpenFamily} />
-              ) : null}
+              {!props.catalogState.hasConnections && emptyState.showsAddEnvironment ? (
+                <FamilyHomeEntry
+                  onOpenFamily={props.onOpenFamily}
+                  onAddConnection={props.onAddConnection}
+                >
+                  {emptyPrompt}
+                </FamilyHomeEntry>
+              ) : (
+                emptyPrompt
+              )}
               {emptyState.loading ? (
                 <View className="mt-4 items-center">
                   <AppActivityIndicator colorClassName="accent-icon-muted" />

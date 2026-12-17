@@ -144,6 +144,7 @@ export function SettingsFamilyRouteScreen() {
         {!focused ? null : activeMode === "owner" ? (
           <FamilyOwnerSection
             view={hostView}
+            screenActive={screenActive}
             onSelect={(id) => setSelection(selectFamilyCoordinator(coordinators, id))}
             refreshToken={refreshToken}
           />

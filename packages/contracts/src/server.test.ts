@@ -1031,12 +1031,13 @@ describe("sparse ServerSettings wire encoding", () => {
     };
     const fullSettings = encodeServerSettingsJson(DEFAULT_SERVER_SETTINGS);
 
-    // Schema representing an older client before pavraHost, pavraMemberId, and member id/directDeliveries.
+    // Schema representing an older Phase 2 client before pavraFamilyChat (and pre-pavraHost clients).
     const LegacyClientServerConfig = Schema.Struct({
       cwd: Schema.String,
       pavraAssistant: Schema.optionalKey(Schema.Literal(true)),
       pavraWorkspace: Schema.optionalKey(Schema.Literal(true)),
       pavraJournal: Schema.optionalKey(Schema.Literal(true)),
+      pavraFamily: Schema.optionalKey(Schema.Literal(true)),
       pavraMachine: Schema.optionalKey(
         Schema.Struct({
           role: Schema.Literals(["coordinator", "member"]),
@@ -1058,6 +1059,7 @@ describe("sparse ServerSettings wire encoding", () => {
       pavraWorkspace: true as const,
       pavraJournal: true as const,
       pavraFamily: true as const,
+      pavraFamilyChat: true as const,
       pavraHost: {
         role: "coordinator" as const,
         id: coordinatorId,
@@ -1072,6 +1074,7 @@ describe("sparse ServerSettings wire encoding", () => {
     const decodedCoordinator = decodeServerConfigJson(coordinatorWire);
     expect(decodedCoordinator.pavraHost).toEqual(coordinatorWire.pavraHost);
     expect(decodedCoordinator.pavraFamily).toBe(true);
+    expect(decodedCoordinator.pavraFamilyChat).toBe(true);
     expect(decodedCoordinator.pavraMachine).toBeUndefined();
     expect(decodedCoordinator.pavraMemberId).toBeUndefined();
     expect(decodeServerConfigJson(encodeServerConfigJson(decodedCoordinator))).toEqual(
@@ -1088,6 +1091,7 @@ describe("sparse ServerSettings wire encoding", () => {
         pavraWorkspace: true,
         pavraJournal: true,
         pavraFamily: true,
+        pavraFamilyChat: true,
         pavraHost: coordinatorWire.pavraHost,
       },
     });
@@ -1096,12 +1100,28 @@ describe("sparse ServerSettings wire encoding", () => {
       const expanded = expandCompactServerConfig(coordinatorCompactEvent.config);
       expect(expanded.pavraHost).toEqual(coordinatorWire.pavraHost);
       expect(expanded.pavraFamily).toBe(true);
+      expect(expanded.pavraFamilyChat).toBe(true);
       expect(expanded.pavraMachine).toBeUndefined();
       const roundTripped = decodeServerConfigStreamEvent(
         JSON.parse(JSON.stringify(encodeServerConfigStreamEvent(coordinatorCompactEvent))),
       );
       expect(roundTripped).toEqual(coordinatorCompactEvent);
     }
+
+    // Phase 2 coordinator (pavraFamily without pavraFamilyChat) decodes cleanly with pavraFamilyChat omitted.
+    const phase2Coordinator = decodeServerConfigJson({
+      ...baseConfig,
+      settings: fullSettings,
+      pavraAssistant: true,
+      pavraFamily: true,
+      pavraHost: {
+        role: "coordinator",
+        id: coordinatorId,
+        name: "Spark",
+      },
+    });
+    expect(phase2Coordinator.pavraFamily).toBe(true);
+    expect(phase2Coordinator.pavraFamilyChat).toBeUndefined();
 
     // Minimal pavraHost (optional flags omitted) also decodes cleanly.
     const minimalCoordinator = decodeServerConfigJson({
@@ -1120,8 +1140,9 @@ describe("sparse ServerSettings wire encoding", () => {
       name: "Spark",
     });
     expect(minimalCoordinator.pavraFamily).toBeUndefined();
+    expect(minimalCoordinator.pavraFamilyChat).toBeUndefined();
 
-    // Legacy client drops unknown pavraHost without failing and keeps assistant flags.
+    // Phase 2 client drops unknown pavraFamilyChat and pavraHost without failing and keeps assistant + pavraFamily flags.
     const legacyDecodedCoordinator = decodeLegacyClient(
       JSON.parse(JSON.stringify(encodeServerConfigJson(decodedCoordinator))),
     );
@@ -1130,6 +1151,7 @@ describe("sparse ServerSettings wire encoding", () => {
       pavraAssistant: true,
       pavraWorkspace: true,
       pavraJournal: true,
+      pavraFamily: true,
     });
     expect(legacyDecodedCoordinator.pavraMachine).toBeUndefined();
 
@@ -1252,6 +1274,8 @@ describe("sparse ServerSettings wire encoding", () => {
     const invalidConfigs: ReadonlyArray<Record<string, unknown>> = [
       { ...coordinatorWire, pavraFamily: false },
       { ...coordinatorWire, pavraFamily: "yes" },
+      { ...coordinatorWire, pavraFamilyChat: false },
+      { ...coordinatorWire, pavraFamilyChat: "yes" },
       { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, role: "member" } },
       { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, id: "not-hex-64" } },
       { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, id: "A".repeat(64) } },

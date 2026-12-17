@@ -1,8 +1,18 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Exit from "effect/Exit";
+import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
 
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
+import {
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+} from "./auth.ts";
+import { CLIENT_GUARDED_RPC_SCOPES, clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
@@ -78,5 +88,77 @@ describe("WebSocket RPC contracts", () => {
 
     expect(Exit.isSuccess(decode({ ...request, path: null }))).toBe(true);
     expect(Exit.isFailure(decode({ ...request, path: "/repo/.git/hooks" }))).toBe(true);
+  });
+
+  it("registers owner family-chat command and subscribe RPCs with all 6 coordinator owner scopes", () => {
+    const commandRpc = WsRpcGroup.requests.get(WS_METHODS.pavraFamilyChatCommand);
+    const subscribeRpc = WsRpcGroup.requests.get(WS_METHODS.pavraFamilyChatSubscribe);
+    if (commandRpc === undefined || subscribeRpc === undefined) {
+      throw new Error("pavra family chat RPCs are not registered");
+    }
+
+    const expectedScopes = [
+      AuthAccessWriteScope,
+      AuthAccessReadScope,
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthFilesystemReadScope,
+      AuthFilesystemWriteScope,
+    ];
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.pavraFamilyChatCommand]).toBe(AuthAccessWriteScope);
+    expect(CLIENT_GUARDED_RPC_SCOPES[WS_METHODS.pavraFamilyChatSubscribe]).toBe(
+      AuthAccessWriteScope,
+    );
+    expect(clientRpcRequiredScopes(WS_METHODS.pavraFamilyChatCommand, undefined)).toEqual(
+      expectedScopes,
+    );
+    expect(clientRpcRequiredScopes(WS_METHODS.pavraFamilyChatSubscribe, undefined)).toEqual(
+      expectedScopes,
+    );
+    expect(clientRpcRequiredScopes(WS_METHODS.pavraFamilyChatCommand, undefined)).toEqual(
+      clientRpcRequiredScopes(WS_METHODS.pavraFamilyAdmin, undefined),
+    );
+
+    const decodeCommand = Schema.decodeUnknownExit(commandRpc.payloadSchema);
+    const decodeSubscribe = Schema.decodeUnknownExit(subscribeRpc.payloadSchema);
+    const strict = { onExcessProperty: "error" } as const;
+
+    expect(Exit.isSuccess(decodeCommand({ command: "sync" }, strict))).toBe(true);
+    expect(Exit.isFailure(decodeCommand({ command: "sync", extra: true }, strict))).toBe(true);
+    expect(
+      Exit.isSuccess(
+        decodeCommand(
+          {
+            command: "setAssistantEnabled",
+            roomId: "11111111-1111-4111-8111-111111111111",
+            enabled: true,
+          },
+          strict,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeCommand(
+          {
+            command: "sendMessage",
+            roomId: "11111111-1111-4111-8111-111111111111",
+            clientMessageId: "22222222-2222-4222-8222-222222222222",
+            text: "@Pavra hi",
+            mentions: [
+              {
+                target: { kind: "pavra", targetId: "pavra" },
+                displayLabel: "Spoof",
+              },
+            ],
+          },
+          strict,
+        ),
+      ),
+    ).toBe(true);
+    expect(RpcSchema.isStreamSchema(commandRpc.successSchema)).toBe(false);
+    expect(RpcSchema.isStreamSchema(subscribeRpc.successSchema)).toBe(true);
+    expect(Exit.isSuccess(decodeSubscribe({}, strict))).toBe(true);
+    expect(Exit.isFailure(decodeSubscribe(null, strict))).toBe(true);
   });
 });

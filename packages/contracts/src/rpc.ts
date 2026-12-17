@@ -81,6 +81,11 @@ import {
   PavraFamilyAdminResult,
   PavraFamilyFailure,
 } from "./pavraFamily.ts";
+import {
+  PavraFamilyChatOwnerCommand,
+  PavraFamilyChatOwnerEvent,
+  PavraFamilyChatOwnerResult,
+} from "./pavraFamilyChat.ts";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import {
@@ -588,6 +593,8 @@ export const WS_METHODS = {
   pavraWorkOverview: "pavra.workOverview",
   pavraCancelTask: "pavra.cancelTask",
   pavraFamilyAdmin: "pavra.familyAdmin",
+  pavraFamilyChatCommand: "pavra.familyChatCommand",
+  pavraFamilyChatSubscribe: "pavra.familyChatSubscribe",
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
   projectsCreateFromThread: "projects.createFromThread",
@@ -1984,6 +1991,17 @@ const WsPavraFamilyAdminRpc = Rpc.make(WS_METHODS.pavraFamilyAdmin, {
   success: PavraFamilyAdminResult,
   error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
 });
+const WsPavraFamilyChatCommandRpc = Rpc.make(WS_METHODS.pavraFamilyChatCommand, {
+  payload: PavraFamilyChatOwnerCommand,
+  success: PavraFamilyChatOwnerResult,
+  error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
+});
+const WsPavraFamilyChatSubscribeRpc = Rpc.make(WS_METHODS.pavraFamilyChatSubscribe, {
+  payload: Schema.Struct({}),
+  success: PavraFamilyChatOwnerEvent,
+  error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
+  stream: true,
+});
 
 const WsProjectsEnsureScratchRpc = Rpc.make(WS_METHODS.projectsEnsureScratch, {
   payload: Schema.Struct({}),
@@ -3082,6 +3100,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraWorkOverviewRpc,
   WsPavraCancelTaskRpc,
   WsPavraFamilyAdminRpc,
+  WsPavraFamilyChatCommandRpc,
+  WsPavraFamilyChatSubscribeRpc,
   WsProjectsEnsureScratchRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,

@@ -35,6 +35,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraWorkOverview]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraCancelTask]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraFamilyAdmin]: AuthAccessWriteScope,
+  [WS_METHODS.pavraFamilyChatCommand]: AuthAccessWriteScope,
+  [WS_METHODS.pavraFamilyChatSubscribe]: AuthAccessWriteScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
@@ -148,7 +150,11 @@ export function clientRpcRequiredScopes(
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
   if (method === WS_METHODS.pavraAssistant) return assistantScopes;
-  if (method === WS_METHODS.pavraFamilyAdmin) {
+  if (
+    method === WS_METHODS.pavraFamilyAdmin ||
+    method === WS_METHODS.pavraFamilyChatCommand ||
+    method === WS_METHODS.pavraFamilyChatSubscribe
+  ) {
     return [
       AuthAccessWriteScope,
       AuthAccessReadScope,

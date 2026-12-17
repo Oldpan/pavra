@@ -39,6 +39,7 @@ function makeCoordinatorCandidate(
     readonly hostId?: string;
     readonly relayOrigin?: string;
     readonly pavraFamily?: true;
+    readonly pavraFamilyChat?: true;
     readonly legacy?: boolean;
   },
 ): FamilyCoordinatorCandidate {
@@ -56,6 +57,7 @@ function makeCoordinatorCandidate(
               ...(overrides.relayOrigin ? { relayOrigin: overrides.relayOrigin } : {}),
             },
             ...(overrides.pavraFamily ? { pavraFamily: true as const } : {}),
+            ...(overrides.pavraFamilyChat ? { pavraFamilyChat: true as const } : {}),
           }
         : {
             pavraHost: {
@@ -65,6 +67,7 @@ function makeCoordinatorCandidate(
               ...(overrides.relayOrigin ? { relayOrigin: overrides.relayOrigin } : {}),
             },
             ...(overrides.pavraFamily ? { pavraFamily: true as const } : {}),
+            ...(overrides.pavraFamilyChat ? { pavraFamilyChat: true as const } : {}),
           };
 
   return {
@@ -290,6 +293,100 @@ describe("resolveFamilyCoordinators", () => {
       `Spark (${FP_A} · Spark LAN)`,
       `Spark (${FP_A} · Spark Relay)`,
     ]);
+  });
+
+  it("surfaces chatSupported only when pavraFamilyChat pairs with pavraFamily, authorization, and consistent host identity", () => {
+    const phase3Online = makeCoordinatorCandidate({
+      environmentId: ENV_A,
+      hostName: "Spark Phase 3",
+      hostId: HOST_ID_A,
+      relayOrigin: ORIGIN_A,
+      pavraFamily: true,
+      pavraFamilyChat: true,
+    });
+    const phase2Online = makeCoordinatorCandidate({
+      environmentId: ENV_B,
+      hostName: "Spark Phase 2",
+      hostId: HOST_ID_B,
+      pavraFamily: true,
+    });
+    const chatWithoutFamily = makeCoordinatorCandidate({
+      environmentId: EnvironmentId.make("env-chat-only"),
+      hostName: "Missing Phase 2 Flag",
+      hostId: HOST_ID_B,
+      pavraFamilyChat: true,
+    });
+    const legacyWithChat = makeCoordinatorCandidate({
+      environmentId: EnvironmentId.make("env-legacy-chat"),
+      hostName: "Legacy Chat",
+      legacy: true,
+      pavraFamily: true,
+      pavraFamilyChat: true,
+    });
+    const contradictoryRelay = makeCoordinatorCandidate({
+      environmentId: EnvironmentId.make("env-mismatch-chat"),
+      hostName: "Mismatch Relay",
+      hostId: HOST_ID_B,
+      relayOrigin: ORIGIN_A,
+      pavraFamily: true,
+      pavraFamilyChat: true,
+    });
+    const unauthorizedWithChat = makeCoordinatorCandidate({
+      environmentId: EnvironmentId.make("env-denied-chat"),
+      hostName: "Denied Chat",
+      hostId: HOST_ID_A,
+      pavraFamily: true,
+      pavraFamilyChat: true,
+      canAdmin: false,
+    });
+    const offlineWithChat = makeCoordinatorCandidate({
+      environmentId: ENV_C,
+      hostName: "Offline Phase 3",
+      hostId: HOST_ID_A,
+      pavraFamily: true,
+      pavraFamilyChat: true,
+      connection: { phase: "offline" },
+    });
+
+    const resolved = resolveFamilyCoordinators([
+      phase3Online,
+      phase2Online,
+      chatWithoutFamily,
+      legacyWithChat,
+      contradictoryRelay,
+      unauthorizedWithChat,
+      offlineWithChat,
+    ]);
+
+    expect(resolved.eligible.map((host) => [host.environmentId, host.chatSupported])).toEqual([
+      [ENV_A, true],
+      [ENV_B, false],
+    ]);
+    expect(resolved.chatEligible.map((host) => host.environmentId)).toEqual([ENV_A]);
+    expect(resolved.hasAnyChatCoordinator).toBe(true);
+    expect(resolved.offline.map((host) => [host.environmentId, host.chatSupported])).toEqual([
+      [ENV_C, true],
+    ]);
+    expect(resolved.denied.every((host) => !host.chatSupported)).toBe(true);
+    expect(resolved.unsupported.every((host) => !host.chatSupported)).toBe(true);
+
+    // Pinning a Phase 2 coordinator preserves selection and reports chatSupported: false without jumping to Phase 3.
+    const selectedPhase2 = selectFamilyCoordinator(resolved, ENV_B);
+    const activePhase2 = resolveFamilyCoordinatorSelection(selectedPhase2, resolved);
+    expect(activePhase2.kind).toBe("active");
+    if (activePhase2.kind === "active") {
+      expect(activePhase2.coordinator.environmentId).toBe(ENV_B);
+      expect(activePhase2.chatSupported).toBe(false);
+      expect(activePhase2.coordinator.chatSupported).toBe(false);
+    }
+
+    const selectedPhase3 = selectFamilyCoordinator(resolved, ENV_A);
+    const activePhase3 = resolveFamilyCoordinatorSelection(selectedPhase3, resolved);
+    expect(activePhase3.kind).toBe("active");
+    if (activePhase3.kind === "active") {
+      expect(activePhase3.coordinator.environmentId).toBe(ENV_A);
+      expect(activePhase3.chatSupported).toBe(true);
+    }
   });
 });
 

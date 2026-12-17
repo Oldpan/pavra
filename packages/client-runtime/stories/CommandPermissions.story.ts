@@ -87,32 +87,38 @@ describe("Spec: Command Permissions and Scope Enforcement", () => {
         Commands.grant(target, secretScopes),
         Commands.expectAllowed(target, WS_METHODS.serverCheckSecretSource),
 
-        // Pavra family admin requires access:write, access:read, and all assistant scopes.
+        // Pavra family admin and family chat require access:write, access:read, and all assistant scopes.
         ...[
-          AuthAccessWriteScope,
-          AuthAccessReadScope,
-          AuthOrchestrationReadScope,
-          AuthOrchestrationOperateScope,
-          AuthFilesystemReadScope,
-          AuthFilesystemWriteScope,
-        ].flatMap((missing, _index, required) => [
-          Commands.grant(
-            target,
-            required.filter((scope) => scope !== missing),
-          ),
-          Commands.expectDenied(target, WS_METHODS.pavraFamilyAdmin, {
-            requiredPermission: missing,
-          }),
+          WS_METHODS.pavraFamilyAdmin,
+          WS_METHODS.pavraFamilyChatCommand,
+          WS_METHODS.pavraFamilyChatSubscribe,
+        ].flatMap((method) => [
+          ...[
+            AuthAccessWriteScope,
+            AuthAccessReadScope,
+            AuthOrchestrationReadScope,
+            AuthOrchestrationOperateScope,
+            AuthFilesystemReadScope,
+            AuthFilesystemWriteScope,
+          ].flatMap((missing, _index, required) => [
+            Commands.grant(
+              target,
+              required.filter((scope) => scope !== missing),
+            ),
+            Commands.expectDenied(target, method, {
+              requiredPermission: missing,
+            }),
+          ]),
+          Commands.grant(target, [
+            AuthAccessWriteScope,
+            AuthAccessReadScope,
+            AuthOrchestrationReadScope,
+            AuthOrchestrationOperateScope,
+            AuthFilesystemReadScope,
+            AuthFilesystemWriteScope,
+          ]),
+          Commands.expectAllowed(target, method, { memoized: true }),
         ]),
-        Commands.grant(target, [
-          AuthAccessWriteScope,
-          AuthAccessReadScope,
-          AuthOrchestrationReadScope,
-          AuthOrchestrationOperateScope,
-          AuthFilesystemReadScope,
-          AuthFilesystemWriteScope,
-        ]),
-        Commands.expectAllowed(target, WS_METHODS.pavraFamilyAdmin, { memoized: true }),
       );
     },
   );
@@ -303,6 +309,10 @@ describe("Spec: Command Permissions and Scope Enforcement", () => {
         Commands.expectUnguardedRejected(target, "unary", WS_METHODS.pavraFamilyAdmin, {
           action: "list",
         }),
+        Commands.expectUnguardedRejected(target, "unary", WS_METHODS.pavraFamilyChatCommand, {
+          command: "sync",
+        }),
+        Commands.expectUnguardedRejected(target, "stream", WS_METHODS.pavraFamilyChatSubscribe, {}),
         Commands.expectUnguardedRejected(target, "stream", WS_METHODS.gitRunStackedAction, {
           actionId: "test-action",
           cwd: "/repo",

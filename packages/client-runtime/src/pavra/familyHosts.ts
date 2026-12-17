@@ -62,7 +62,7 @@ export function describeFamilyHostOrigin(origin: string): FamilyHostOriginDescri
 
 export type FamilyCoordinatorServerConfig = Pick<
   ServerConfig,
-  "pavraHost" | "pavraMachine" | "pavraFamily"
+  "pavraHost" | "pavraMachine" | "pavraFamily" | "pavraFamilyChat"
 >;
 
 export interface FamilyCoordinatorCandidate {
@@ -90,6 +90,7 @@ export interface FamilyCoordinatorHost {
   readonly relayHost: string | null;
   readonly status: FamilyCoordinatorStatus;
   readonly legacy: boolean;
+  readonly chatSupported: boolean;
 }
 
 interface CandidateEnvironmentState {
@@ -101,10 +102,12 @@ interface CandidateEnvironmentState {
 export interface ResolvedFamilyCoordinators {
   readonly all: readonly FamilyCoordinatorHost[];
   readonly eligible: readonly FamilyCoordinatorHost[];
+  readonly chatEligible: readonly FamilyCoordinatorHost[];
   readonly offline: readonly FamilyCoordinatorHost[];
   readonly unsupported: readonly FamilyCoordinatorHost[];
   readonly denied: readonly FamilyCoordinatorHost[];
   readonly hasAnyCoordinator: boolean;
+  readonly hasAnyChatCoordinator: boolean;
   readonly environmentStates: ReadonlyMap<EnvironmentId, CandidateEnvironmentState>;
 }
 
@@ -230,6 +233,13 @@ export function resolveFamilyCoordinators(
       status = "eligible";
     }
 
+    const chatSupported =
+      !unsupportedEnvironment &&
+      candidate.canAdmin &&
+      coordinator.consistent &&
+      candidate.serverConfig?.pavraFamily === true &&
+      candidate.serverConfig?.pavraFamilyChat === true;
+
     rawEntries.push({
       environmentId: candidate.environmentId,
       label: label || hostName,
@@ -239,17 +249,22 @@ export function resolveFamilyCoordinators(
       relayHost: coordinator.relayHost,
       status,
       legacy: coordinator.legacy,
+      chatSupported,
     });
   }
 
   const all = assignCoordinatorDisplayNames(rawEntries);
+  const eligible = all.filter((host) => host.status === "eligible");
+  const chatEligible = eligible.filter((host) => host.chatSupported);
   return {
     all,
-    eligible: all.filter((host) => host.status === "eligible"),
+    eligible,
+    chatEligible,
     offline: all.filter((host) => host.status === "offline"),
     unsupported: all.filter((host) => host.status === "unsupported"),
     denied: all.filter((host) => host.status === "denied"),
     hasAnyCoordinator: all.length > 0,
+    hasAnyChatCoordinator: all.some((host) => host.chatSupported),
     environmentStates,
   };
 }
@@ -360,6 +375,7 @@ export type FamilyCoordinatorSelectionView =
       readonly kind: "active";
       readonly coordinator: FamilyCoordinatorHost;
       readonly eligible: readonly FamilyCoordinatorHost[];
+      readonly chatSupported: boolean;
     }
   | {
       readonly kind: "choose";
@@ -390,6 +406,7 @@ export function resolveFamilyCoordinatorSelection(
           kind: "active",
           coordinator: live,
           eligible: resolved.eligible,
+          chatSupported: live.chatSupported,
         };
       }
       return {

@@ -2,7 +2,7 @@ import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import type { QueryPersistence } from "./queryPersistence.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
-import { followStreamInEnvironment } from "./environmentStreams.ts";
+import { followStreamInEnvironment, runStreamInEnvironment } from "./environmentStreams.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
 export { runStreamInEnvironment, followStreamInEnvironment } from "./environmentStreams.ts";
 import {
@@ -37,7 +37,10 @@ import {
   request,
   requestGuarded,
   RpcPermissionGuard,
+  runStreamGuarded,
+  runStreamInSession,
   subscribe,
+  type EnvironmentStreamCommandRpcTag,
 } from "../rpc/client.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type * as RpcSession from "../rpc/session.ts";
@@ -1203,5 +1206,118 @@ export function createEnvironmentRpcCommand<
     ...command,
     requiredScopes: permissions.requiredScopes,
     permissionAtom: permissions.permissionAtom,
+  };
+}
+
+export function createEnvironmentRpcStreamCommand<
+  R,
+  ER,
+  TTag extends EnvironmentStreamCommandRpcTag,
+  Input extends EnvironmentRpcInput<TTag> = EnvironmentRpcInput<TTag>,
+>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
+  options: {
+    readonly label: string;
+    readonly tag: TTag;
+  },
+) {
+  const permissions = createCommandPermissions(runtime, options.tag);
+  return {
+    label: options.label,
+    requiredScopes: permissions.requiredScopes,
+    permissionAtom: permissions.permissionAtom,
+    authorize: permissions.authorize,
+    stream: (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentIdType, input: Input) =>
+      Stream.scoped(
+        Stream.unwrap(
+          AtomRegistry.mount(registry, runtime).pipe(
+            Effect.andThen(AtomRegistry.getResult(registry, runtime)),
+            Effect.flatMap((context) =>
+              permissions.authorize(registry, environmentId, input).pipe(
+                Effect.as(
+                  runStreamInEnvironment(environmentId, runStreamGuarded(options.tag, input)).pipe(
+                    Stream.provideContext(context),
+                    Stream.provideService(RpcPermissionGuard, {
+                      authorize: (id, method, payload) =>
+                        createCommandPermissions(runtime, method).authorize(registry, id, payload),
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    subscribe: (
+      registry: AtomRegistry.AtomRegistry,
+      environmentId: EnvironmentIdType,
+      input: Input,
+      handlers: {
+        readonly onEvent: (event: EnvironmentRpcStreamValue<TTag>) => void;
+        readonly onConnected: () => void;
+        readonly onDisconnected: (error?: unknown) => void;
+      },
+    ): (() => void) => {
+      const controller = new AbortController();
+      const notifyConnected = () => {
+        if (!controller.signal.aborted) handlers.onConnected();
+      };
+      const notifyDisconnected = (error?: unknown) => {
+        if (!controller.signal.aborted) handlers.onDisconnected(error);
+      };
+      const notifyEvent = (event: EnvironmentRpcStreamValue<TTag>) => {
+        if (!controller.signal.aborted) handlers.onEvent(event);
+      };
+      const durableStream = followStreamInEnvironment(
+        environmentId,
+        Stream.unwrap(
+          EnvironmentSupervisor.EnvironmentSupervisor.pipe(
+            Effect.map((supervisor) =>
+              SubscriptionRef.changes(supervisor.session).pipe(
+                Stream.switchMap(
+                  Option.match({
+                    onNone: () =>
+                      Stream.fromEffect(Effect.sync(() => notifyDisconnected())).pipe(Stream.drain),
+                    onSome: (session) =>
+                      Stream.unwrap(
+                        permissions.authorize(registry, environmentId, input).pipe(
+                          Effect.tap(() => Effect.sync(notifyConnected)),
+                          Effect.as(
+                            Stream.concat(
+                              runStreamInSession(session, options.tag, input),
+                              Stream.fromEffect(Effect.sync(() => notifyDisconnected())).pipe(
+                                Stream.drain,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ).pipe(
+                        Stream.catchCause((cause) =>
+                          Cause.hasInterruptsOnly(cause)
+                            ? Stream.empty
+                            : Stream.fromEffect(
+                                Effect.sync(() => notifyDisconnected(Cause.squash(cause))),
+                              ).pipe(Stream.drain),
+                        ),
+                      ),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ).pipe(
+        Stream.runForEach((event) => Effect.sync(() => notifyEvent(event))),
+        Effect.provideService(RpcPermissionGuard, {
+          authorize: (id, method, payload) =>
+            createCommandPermissions(runtime, method).authorize(registry, id, payload),
+        }),
+        provideAtomRuntime(registry, runtime),
+      );
+      void Effect.runPromiseExit(durableStream, { signal: controller.signal });
+      return () => {
+        controller.abort();
+      };
+    },
   };
 }

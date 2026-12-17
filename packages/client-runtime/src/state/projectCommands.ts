@@ -32,6 +32,7 @@ import {
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
+  createEnvironmentRpcStreamCommand,
   createEnvironmentRpcSubscriptionAtomFamily,
 } from "./runtime.ts";
 import { createProject, deleteProject, updateProject } from "../operations/commands.ts";
@@ -404,6 +405,14 @@ export function createProjectEnvironmentAtoms<R, E>(
       tag: WS_METHODS.pavraFamilyAdmin,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => `pavra-family:${environmentId}` },
+    }),
+    pavraFamilyChatCommand: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:family-chat-command",
+      tag: WS_METHODS.pavraFamilyChatCommand,
+    }),
+    pavraFamilyChatSubscribe: createEnvironmentRpcStreamCommand(runtime, {
+      label: "environment-data:pavra:family-chat-subscribe",
+      tag: WS_METHODS.pavraFamilyChatSubscribe,
     }),
     createNew: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:create-new",

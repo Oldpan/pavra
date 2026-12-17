@@ -20,6 +20,7 @@ import {
   PavraFamilyInvitation,
   PavraFamilySharedFileMimeType,
   PavraFamilyWsServerFrame,
+  PavraTaskDeliveryName,
   pavraFamilyFileProofInput,
   pavraFamilyWsProofInput,
   type PavraFamilyChatEvent,
@@ -59,8 +60,9 @@ const DEFAULT_BACKOFF_MAX_MS = 30_000;
 const DEFAULT_BACKOFF_STABLE_RESET_MS = 10_000;
 const DEFAULT_FILE_TIMEOUT_MS = 30_000;
 const UNSUPPORTED_CLOSE_CODES = new Set([4004, 4404]);
+// Exclude generic relay forwarding errors so transient restarts/outages reconnect instead of locking unsupported.
 const UNSUPPORTED_REASON_PATTERN =
-  /\b404\b|not found|unsupported socket route|unsupported route|upgrade refused|unexpected server response:\s*404|could not forward/i;
+  /\b404\b|not found|unsupported socket route|unsupported route|upgrade refused|unexpected server response:\s*404/i;
 const HEX64_PATTERN = /^[a-f0-9]{64}$/i;
 
 const DEFAULT_CRYPTO_LAYER: Layer.Layer<Digest.Digest | SecureRandom.SecureRandom> = Layer.mergeAll(
@@ -75,6 +77,7 @@ const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
 const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 const isPavraFamilyError = Schema.is(PavraFamilyError);
 const isAllowedFileMimeType = Schema.is(PavraFamilySharedFileMimeType);
+const isSafeSharedFilename = Schema.is(PavraTaskDeliveryName);
 const decodeServerFrameStrict = Schema.decodeUnknownOption(
   PavraFamilyWsServerFrame,
   STRICT_DECODE_OPTIONS,
@@ -291,8 +294,7 @@ function parseSafeDispositionFilename(headerValue: string | null): string | unde
     candidate = quoted?.[1]?.trim();
   }
   if (candidate === undefined || candidate.length === 0) return undefined;
-  if (/[/\\\u0000-\u001F\u007F]/.test(candidate)) return undefined;
-  return candidate;
+  return isSafeSharedFilename(candidate) ? candidate : undefined;
 }
 
 function extractMessageData(event: unknown): unknown {
@@ -780,6 +782,21 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
     }
   }
 
+  function probeOfflineRevocation(gen: number): void {
+    if (options.probeHostReachable === undefined) return;
+    void options.probeHostReachable().then(
+      (probeResult) => {
+        if (gen !== connectionGeneration || revoked) return;
+        if (probeResult === "revoked") {
+          enterRevoked();
+        }
+      },
+      () => {
+        // Keep offline state until explicit reconnect wakeup.
+      },
+    );
+  }
+
   function handleSocketDropped(
     gen: number,
     code: number,
@@ -800,8 +817,9 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
       return;
     }
     if (code === PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED) {
-      // Auth failures wait for an explicit reconnect wakeup instead of spinning.
+      // Auth failures wait for an explicit wakeup, but probe Phase 2 status to detect offline revocation.
       emitState("offline");
+      probeOfflineRevocation(gen);
       return;
     }
 
@@ -1002,6 +1020,9 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
         detachSocket(1000);
         rejectAllPending(frame.error);
         emitState("offline");
+        if (frame.error === "denied") {
+          probeOfflineRevocation(gen);
+        }
         return;
       }
       detachSocket(1008);

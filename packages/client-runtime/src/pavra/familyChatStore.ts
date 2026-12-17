@@ -17,6 +17,7 @@ import {
   type PavraFamilyErrorCode,
   type PavraFamilyHumanActorId,
   type PavraFamilyInvocation,
+  type PavraFamilyMentionCandidate,
   type PavraFamilyMentionInput,
   type PavraFamilyMentionTarget,
   type PavraFamilyMessage,
@@ -31,6 +32,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import type { PavraFamilyOutboxStatus } from "@t3tools/shared/pavra/familyChatCopy";
+import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
@@ -249,6 +251,61 @@ function derivePreview(text: string): string | null {
   const collapsed = text.replace(/\s+/g, " ").trim();
   if (collapsed.length === 0) return null;
   return collapsed.slice(0, PAVRA_FAMILY_MESSAGE_PREVIEW_MAX_CHARS);
+}
+
+function syncRoomMentionCandidates(
+  summary: PavraFamilyRoomSummary,
+  existingCandidates: ReadonlyArray<PavraFamilyMentionCandidate>,
+  directoryById: Readonly<Record<string, PavraFamilyDirectoryEntry>>,
+  selfActorId: PavraFamilyHumanActorId | null,
+): readonly PavraFamilyMentionCandidate[] {
+  if (summary.readOnly) return [];
+
+  const existingHumansById = new Map<string, PavraFamilyMentionCandidate>();
+  let existingPavra: PavraFamilyMentionCandidate | undefined;
+  for (const candidate of existingCandidates) {
+    if (candidate.target.kind === "human") {
+      existingHumansById.set(candidate.target.actorId, candidate);
+    } else if (candidate.target.kind === "pavra") {
+      existingPavra = candidate;
+    }
+  }
+  const keepSelf = selfActorId !== null && existingHumansById.has(selfActorId);
+
+  const next: Array<PavraFamilyMentionCandidate> = [];
+  for (const actorId of summary.participantIds) {
+    if (selfActorId !== null && actorId === selfActorId && !keepSelf) continue;
+    const entry = directoryById[actorId];
+    if (entry !== undefined) {
+      next.push({
+        target: { kind: "human", actorId },
+        label: entry.name,
+        avatar: entry.avatar,
+        invocable: false,
+      });
+      continue;
+    }
+    const fallback = existingHumansById.get(actorId);
+    if (fallback !== undefined) {
+      next.push(fallback);
+    }
+  }
+
+  const allowPavra =
+    summary.kind === "direct-pavra" ||
+    ((summary.kind === "group" || summary.kind === "topic") && summary.assistantEnabled);
+  if (allowPavra) {
+    next.push(
+      existingPavra ?? {
+        target: { kind: "pavra", targetId: "pavra" },
+        label: PAVRA.name,
+        avatar: null,
+        invocable: true,
+      },
+    );
+  }
+
+  return next;
 }
 
 function mergeMessages(
@@ -574,6 +631,18 @@ export function createFamilyChatController(
       nextMap[entry.id] = entry;
     }
     directoryById = nextMap;
+    for (const [roomId, detail] of Array.from(roomDetailsById.entries())) {
+      const summary = rawRoomsById.get(roomId) ?? extractSummaryFromDetail(detail);
+      roomDetailsById.set(roomId, {
+        ...detail,
+        mentionCandidates: syncRoomMentionCandidates(
+          summary,
+          detail.mentionCandidates,
+          directoryById,
+          selfActorId,
+        ),
+      });
+    }
   }
 
   function advanceSelfReadSeq(roomId: PavraFamilyRoomId, seq: number, confirmed: boolean): void {
@@ -600,6 +669,12 @@ export function createFamilyChatController(
       roomDetailsById.set(summary.id, {
         ...existingDetail,
         ...summary,
+        mentionCandidates: syncRoomMentionCandidates(
+          summary,
+          existingDetail.mentionCandidates,
+          directoryById,
+          selfActorId,
+        ),
       });
     }
   }
@@ -1340,7 +1415,7 @@ export function createFamilyChatController(
         participantIds: [...input.participantIds],
         ...(input.seedMessageId !== undefined ? { seedMessageId: input.seedMessageId } : {}),
         ...(input.seedQuote !== undefined ? { seedQuote: input.seedQuote } : {}),
-        ...(input.assistantEnabled !== undefined
+        ...(transport.role === "owner" && input.assistantEnabled !== undefined
           ? { assistantEnabled: input.assistantEnabled }
           : {}),
       });

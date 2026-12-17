@@ -807,4 +807,123 @@ describe("createFamilyChatController", () => {
     controller.dispose();
     controller2.dispose();
   });
+
+  it("syncs open room mentionCandidates on room.upsert and directory.updated and omits assistantEnabled for member createTopic", async () => {
+    const createTopicPayloads: Array<
+      Extract<PavraFamilyChatOwnerCommand, { command: "createTopic" }>
+    > = [];
+    const transport = new FakeFamilyChatTransport({
+      role: "member",
+      handler: async (command): Promise<PavraFamilyChatOwnerResult> => {
+        if (command.command === "sync") {
+          return {
+            command: "sync",
+            selfActorId: MEMBER_ALICE,
+            directory: DIRECTORY,
+            rooms: [ROOM_GROUP_SUMMARY],
+            readCursors: [],
+            activeInvocations: [],
+          };
+        }
+        if (command.command === "getMessages") {
+          return {
+            command: "getMessages",
+            room: ROOM_GROUP_DETAIL,
+            messages: [],
+            invocations: [],
+            hasMore: false,
+            nextBeforeSeq: null,
+          };
+        }
+        if (command.command === "createTopic") {
+          createTopicPayloads.push(command);
+          return {
+            command: "createTopic",
+            room: {
+              ...ROOM_GROUP_DETAIL,
+              id: ROOM_TOPIC,
+              kind: "topic",
+              title: command.title,
+              assistantEnabled: false,
+            },
+          };
+        }
+        throw new PavraFamilyError({ code: "invalid" });
+      },
+    });
+
+    const controller = createFamilyChatController({ transport });
+    transport.setState("connected");
+    await flushMicrotasks();
+    await controller.openRoom(ROOM_GROUP);
+
+    expect(
+      controller.getSnapshot().roomDetailsById[ROOM_GROUP]?.mentionCandidates.map((c) => c.target),
+    ).toEqual([
+      { kind: "human", actorId: "owner" },
+      { kind: "pavra", targetId: "pavra" },
+    ]);
+
+    // Owner disables Pavra and removes Bob -> Pavra immediately disappears and human candidates match participantIds.
+    transport.emitEvent({
+      type: "room.upsert",
+      room: {
+        ...ROOM_GROUP_SUMMARY,
+        assistantEnabled: false,
+        participantIds: ["owner", MEMBER_ALICE],
+      },
+    });
+    expect(
+      controller.getSnapshot().roomDetailsById[ROOM_GROUP]?.mentionCandidates.map((c) => c.target),
+    ).toEqual([{ kind: "human", actorId: "owner" }]);
+
+    // Owner re-enables Pavra and adds Bob back -> both Bob and Pavra appear immediately.
+    transport.emitEvent({
+      type: "room.upsert",
+      room: {
+        ...ROOM_GROUP_SUMMARY,
+        assistantEnabled: true,
+        participantIds: ["owner", MEMBER_ALICE, MEMBER_BOB],
+      },
+    });
+    expect(
+      controller.getSnapshot().roomDetailsById[ROOM_GROUP]?.mentionCandidates.map((c) => c.target),
+    ).toEqual([
+      { kind: "human", actorId: "owner" },
+      { kind: "human", actorId: MEMBER_BOB },
+      { kind: "pavra", targetId: "pavra" },
+    ]);
+
+    // Directory rename updates mention candidate label live.
+    transport.emitEvent({
+      type: "directory.updated",
+      directory: [
+        { kind: "owner", id: "owner", name: "Mom", avatar: "🌻" },
+        { kind: "member", id: MEMBER_ALICE, name: "Alice", avatar: "🐱" },
+        { kind: "member", id: MEMBER_BOB, name: "Bobby", avatar: "🦊" },
+      ],
+    });
+    expect(
+      controller.getSnapshot().roomDetailsById[ROOM_GROUP]?.mentionCandidates.map((c) => c.label),
+    ).toEqual(["Mom", "Bobby", "Pavra"]);
+
+    // Read-only room clears mentionCandidates completely.
+    transport.emitEvent({
+      type: "room.upsert",
+      room: { ...ROOM_GROUP_SUMMARY, readOnly: true },
+    });
+    expect(controller.getSnapshot().roomDetailsById[ROOM_GROUP]?.mentionCandidates).toEqual([]);
+
+    // Defense-in-depth: member createTopic omits assistantEnabled even if caller passes true.
+    await controller.createTopic({
+      sourceRoomId: ROOM_GROUP,
+      title: "Weekend prep",
+      participantIds: ["owner", MEMBER_ALICE],
+      assistantEnabled: true,
+    });
+    expect(createTopicPayloads).toHaveLength(1);
+    expect("assistantEnabled" in createTopicPayloads[0]!).toBe(false);
+
+    controller.dispose();
+  });
 });

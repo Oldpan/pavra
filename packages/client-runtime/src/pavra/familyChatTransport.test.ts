@@ -538,7 +538,7 @@ describe("createMemberFamilyChatTransport", () => {
     expect(liveSockets).toHaveLength(3);
     expect(liveTransport.getState()).toBe("revoked");
 
-    // 4. Auth failure (4001) pauses until explicit reconnect wakeup rather than spinning.
+    // 4. Auth failure (4001) without revocation pauses until explicit reconnect wakeup rather than spinning.
     const authSockets: Array<FakeFamilyWebSocket> = [];
     const authTransport = createMemberFamilyChatTransport({
       origin: HOST_A.origin,
@@ -546,6 +546,7 @@ describe("createMemberFamilyChatTransport", () => {
       loadKey: () => Effect.succeed(key),
       cryptoLayer,
       backoffBaseMs: 500,
+      probeHostReachable: async () => "unreachable",
       createWebSocket: (url) => {
         const ws = new FakeFamilyWebSocket(url);
         authSockets.push(ws);
@@ -554,10 +555,93 @@ describe("createMemberFamilyChatTransport", () => {
     });
     authTransport.start();
     authSockets[0]!.emitClose(PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED, "denied");
+    await flushMicrotasks();
     expect(authTransport.getState()).toBe("offline");
     await vi.advanceTimersByTimeAsync(10_000);
     expect(authSockets).toHaveLength(1);
     authTransport.stop();
+
+    // 5. Generic relay forwarding error ("Pavra could not forward this request.") stays chatSupported: true and retries with backoff.
+    const transientRelaySockets: Array<FakeFamilyWebSocket> = [];
+    const transientRelayTransport = createMemberFamilyChatTransport({
+      origin: HOST_A.origin,
+      deviceId: DEVICE_ID,
+      loadKey: () => Effect.succeed(key),
+      cryptoLayer,
+      backoffBaseMs: 500,
+      random: () => 1,
+      probeHostReachable: async () => "unreachable",
+      createWebSocket: (url) => {
+        const ws = new FakeFamilyWebSocket(url);
+        transientRelaySockets.push(ws);
+        return ws;
+      },
+    });
+    transientRelayTransport.start();
+    transientRelaySockets[0]!.emitError("Pavra could not forward this request.");
+    transientRelaySockets[0]!.emitClose(1006, "Pavra could not forward this request.");
+    await flushMicrotasks();
+    expect(transientRelayTransport.isChatSupported()).toBe(true);
+    expect(transientRelayTransport.getState()).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(transientRelaySockets).toHaveLength(2);
+    transientRelayTransport.stop();
+
+    // 6. Offline revocation surfaced via uniform authError("denied") or close 4001 triggers probeHostReachable -> terminal revoked.
+    const deniedAuthEvents: Array<PavraFamilyChatEvent> = [];
+    const deniedAuthSockets: Array<FakeFamilyWebSocket> = [];
+    const deniedAuthTransport = createMemberFamilyChatTransport({
+      origin: HOST_A.origin,
+      deviceId: DEVICE_ID,
+      loadKey: () => Effect.succeed(key),
+      cryptoLayer,
+      probeHostReachable: async () => "revoked",
+      createWebSocket: (url) => {
+        const ws = new FakeFamilyWebSocket(url);
+        deniedAuthSockets.push(ws);
+        return ws;
+      },
+    });
+    deniedAuthTransport.subscribe({ onEvent: (event) => deniedAuthEvents.push(event) });
+    deniedAuthTransport.start();
+    deniedAuthSockets[0]!.emitOpen();
+    deniedAuthSockets[0]!.emitMessage(
+      JSON.stringify({
+        type: "challenge",
+        protocolVersion: 1,
+        capabilities: [PAVRA_FAMILY_CHAT_CAPABILITY],
+        hostId: HOST_A.hostId,
+        nonce: NONCE,
+      }),
+    );
+    await deniedAuthSockets[0]!.waitForSent(1);
+    deniedAuthSockets[0]!.emitMessage(JSON.stringify({ type: "authError", error: "denied" }));
+    await flushMicrotasks();
+    expect(deniedAuthTransport.getState()).toBe("revoked");
+    expect(deniedAuthEvents).toEqual([{ type: "revoked" }]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(deniedAuthSockets).toHaveLength(1);
+
+    const close4001Events: Array<PavraFamilyChatEvent> = [];
+    const close4001Sockets: Array<FakeFamilyWebSocket> = [];
+    const close4001Transport = createMemberFamilyChatTransport({
+      origin: HOST_A.origin,
+      deviceId: DEVICE_ID,
+      loadKey: () => Effect.succeed(key),
+      cryptoLayer,
+      probeHostReachable: async () => "revoked",
+      createWebSocket: (url) => {
+        const ws = new FakeFamilyWebSocket(url);
+        close4001Sockets.push(ws);
+        return ws;
+      },
+    });
+    close4001Transport.subscribe({ onEvent: (event) => close4001Events.push(event) });
+    close4001Transport.start();
+    close4001Sockets[0]!.emitClose(PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED, "denied");
+    await flushMicrotasks();
+    expect(close4001Transport.getState()).toBe("revoked");
+    expect(close4001Events).toEqual([{ type: "revoked" }]);
   });
 
   it("downloads shared files with DPoP proof, verifies SHA-256, and rejects oversized or disallowed MIME responses", async () => {
@@ -661,6 +745,33 @@ describe("createMemberFamilyChatTransport", () => {
           }),
       }),
     ).rejects.toMatchObject({ code: "limit" });
+
+    // Unsafe Content-Disposition filenames (".", "..", C1 controls, BiDi override) are dropped.
+    for (const badDisposition of [
+      'attachment; filename="."',
+      'attachment; filename=".."',
+      `attachment; filename*=UTF-8''${encodeURIComponent("spoof\u202Efdp.png")}`,
+      `attachment; filename*=UTF-8''${encodeURIComponent("bad\u0085name.txt")}`,
+    ]) {
+      const result = await downloadPavraFamilyFile({
+        origin: HOST_A.origin,
+        deviceId: DEVICE_ID,
+        roomId: ROOM_ID,
+        fileId: FILE_ID,
+        expectedSha256: expectedSha,
+        loadKey: () => Effect.succeed(key),
+        cryptoLayer,
+        fetch: async () =>
+          new Response(content, {
+            status: 200,
+            headers: {
+              "content-type": "text/plain",
+              "content-disposition": badDisposition,
+            },
+          }),
+      });
+      expect(result.filename, `disposition=${badDisposition}`).toBeUndefined();
+    }
   });
 
   it("handles in-band revoked event, aborts in-flight requests, and probes active socket on foreground", async () => {

@@ -1,5 +1,8 @@
 import {
+  AuthOrchestrationReadScope,
+  EnvironmentAuthorizationError,
   EnvironmentId,
+  OrchestrationDispatchCommandError,
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
@@ -11,12 +14,17 @@ import {
 } from "@t3tools/contracts";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it } from "vite-plus/test";
+import { RpcClientError } from "effect/rpc";
+import * as Socket from "effect/socket/Socket";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { BearerConnectionProfile, type ConnectionCatalogEntry } from "../connection/catalog.ts";
 import { BearerConnectionTarget, PrimaryConnectionTarget } from "../connection/model.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
+import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import {
   createTaskWorkerLinksAtom,
   isPavraMemberSupervisor,
@@ -351,6 +359,7 @@ describe("createTaskWorkerLinksAtom", () => {
       {
         task: TASK_1,
         hostDetails: { id: TASK_1, machineId: MEMBER_ID, text: "Old", result: null, workers: [] },
+        memberDetails: makeMemberDetails({ text: "Old" }),
         sourceLookup: TASK_1,
         memberLookup: TASK_1,
       },
@@ -362,6 +371,7 @@ describe("createTaskWorkerLinksAtom", () => {
         task: makeSummary(),
         host: hostEnv(legacyCoordinatorConfig, { httpBaseUrl: "https://example.test" }),
         hostDetails: { id: TASK_1, text: "Legacy", result: null, workers: [] },
+        memberDetails: makeMemberDetails({ text: "Legacy" }),
       },
     ],
     [
@@ -502,6 +512,17 @@ describe("createTaskWorkerLinksAtom", () => {
   it.each<[string, CaseSpec]>([
     ["same-nickname different-id member only", { member: null }],
     [
+      "invalid member relay origin",
+      {
+        member: memberEnv({
+          pavraMachine: {
+            ...newMemberConfig.pavraMachine!,
+            relayOrigin: "https://invalid.example",
+          },
+        }),
+      },
+    ],
+    [
       "duplicate offline member",
       {
         other: makeEnv(OTHER_ENV, newMemberConfig, {
@@ -596,6 +617,28 @@ describe("createTaskWorkerLinksAtom", () => {
       { host: hostEnv(newCoordinatorConfig, { httpBaseUrl: OTHER_RELAY_ORIGIN }) },
     ],
     [
+      "invalid host relay origin",
+      {
+        host: hostEnv({
+          ...newCoordinatorConfig,
+          pavraHost: { ...newCoordinatorConfig.pavraHost!, relayOrigin: "invalid" },
+        }),
+      },
+    ],
+    ["awaiting delivery", { hostDetails: makeDetails({ status: "pending" }) }],
+    [
+      "cancelled before delivery",
+      {
+        hostDetails: makeDetails({
+          status: "cancelled",
+          history: [
+            { status: "pending", at: ISO },
+            { status: "cancelled", at: ISO },
+          ],
+        }),
+      },
+    ],
+    [
       "host conflicting alternate pin",
       { host: hostEnv(newCoordinatorConfig, { alternateUrls: [OTHER_RELAY_ORIGIN] }) },
     ],
@@ -658,6 +701,7 @@ describe("createTaskWorkerLinksAtom", () => {
 
   it.each([
     ["wrong task id", makeMemberDetails({ id: "9".repeat(64) })],
+    ["different task text", makeMemberDetails({ text: "Other instructions" })],
     ["contradicting machineId", makeMemberDetails({ machineId: HOST_ID })],
   ])("clears links when member details return %s", (_reason, details) => {
     using h = makeHarness({ memberDetails: AsyncResult.success(details) });
@@ -790,6 +834,572 @@ describe("createTaskWorkerLinksAtom", () => {
       ref: { environmentId: MEMBER_ENV, threadId: memberSupervisorThreadId },
       task: { id: TASK_2, status: "completed", updatedAt: completedAt },
     });
+  });
+
+  function useFakeRefreshTimers() {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    return {
+      [Symbol.dispose]: () => {
+        vi.useRealTimers();
+      },
+    };
+  }
+
+  const flushMicrotasks = () => Promise.resolve().then(() => Promise.resolve());
+
+  type LiveDetailsError =
+    | EnvironmentAuthorizationError
+    | OrchestrationDispatchCommandError
+    | RpcClientError.RpcClientError
+    | EnvironmentRpcUnavailableError;
+
+  function makeLiveHarness(options: {
+    readonly envs?: ReadonlyMap<EnvironmentId, TestEnv>;
+    readonly hostAccess?: boolean;
+    readonly memberAccess?: boolean;
+    readonly readHost?: (
+      ref: ScopedThreadRef,
+      taskId: string,
+    ) => Effect.Effect<PavraTaskDetails | null, LiveDetailsError>;
+    readonly readMember: (
+      ref: ScopedThreadRef,
+      taskId: string,
+    ) => Effect.Effect<PavraTaskDetails | null, LiveDetailsError>;
+  }) {
+    const presentations = Atom.make(options.envs ?? defaultEnvs());
+    const access = new Map<EnvironmentId, Atom.Writable<boolean>>([
+      [HOST_ENV, Atom.make(options.hostAccess ?? true)],
+      [HOST_2_ENV, Atom.make(true)],
+      [MEMBER_ENV, Atom.make(options.memberAccess ?? true)],
+      [OTHER_ENV, Atom.make(true)],
+    ]);
+    const hostReads: Array<{ readonly ref: ScopedThreadRef; readonly taskId: string }> = [];
+    const memberReads: Array<{ readonly ref: ScopedThreadRef; readonly taskId: string }> = [];
+    let interrupted = 0;
+
+    const detailsFamily = Atom.family((key: string) => {
+      const [environmentId, threadId, taskId] = JSON.parse(key) as [
+        EnvironmentId,
+        ThreadId,
+        string,
+        string,
+        string | null,
+      ];
+      const ref: ScopedThreadRef = { environmentId, threadId };
+      return Atom.make(() =>
+        Effect.suspend(() => {
+          if (environmentId === HOST_ENV) {
+            hostReads.push({ ref, taskId });
+            return options.readHost
+              ? options.readHost(ref, taskId)
+              : Effect.succeed(makeDetails({ id: taskId }));
+          }
+          memberReads.push({ ref, taskId });
+          return options.readMember(ref, taskId);
+        }).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted += 1;
+            }),
+          ),
+        ),
+      ).pipe(Atom.setIdleTTL(0));
+    });
+
+    const links = createTaskWorkerLinksAtom({
+      presentations,
+      canRead: (id) => {
+        const atom = access.get(id);
+        if (!atom) throw new Error(`Unexpected canRead for ${id}`);
+        return atom;
+      },
+      details: (ref, task) =>
+        detailsFamily(
+          JSON.stringify(
+            typeof task === "string"
+              ? [ref.environmentId, ref.threadId, task, "source", null]
+              : [ref.environmentId, ref.threadId, task.id, task.status, task.updatedAt],
+          ),
+        ),
+    });
+
+    const registry = AtomRegistry.make({
+      scheduleTask: (task) => {
+        let cancelled = false;
+        queueMicrotask(() => {
+          if (!cancelled) task();
+        });
+        return () => {
+          cancelled = true;
+        };
+      },
+    });
+    const unmounts: Array<() => void> = [];
+    return {
+      presentations,
+      hostAccess: access.get(HOST_ENV)!,
+      memberAccess: access.get(MEMBER_ENV)!,
+      otherAccess: access.get(OTHER_ENV)!,
+      hostReads,
+      memberReads,
+      get interrupted() {
+        return interrupted;
+      },
+      links,
+      registry,
+      mount: <A>(atom: Atom.Atom<A>) => {
+        const unmount = registry.mount(atom);
+        unmounts.push(unmount);
+        return unmount;
+      },
+      [Symbol.dispose]: () => {
+        for (const unmount of unmounts) unmount();
+        registry.dispose();
+      },
+    };
+  }
+
+  it.each([
+    ["main chat", mainThreadId],
+    ["side chat", sideThreadId],
+  ])(
+    "refreshes active %s member workers within 15s without flickering during in-flight reads or polling host",
+    async (_label, threadId) => {
+      using _timers = useFakeRefreshTimers();
+      let step = 0;
+      const inFlightSecondRead = Deferred.makeUnsafe<PavraTaskDetails | null, LiveDetailsError>();
+      using h = makeLiveHarness({
+        readMember: (_ref, taskId) => {
+          step += 1;
+          if (step === 1) return Effect.succeed(makeMemberDetails({ id: taskId }));
+          if (step === 2) return Deferred.await(inFlightSecondRead);
+          return Effect.succeed(
+            makeMemberDetails({
+              id: taskId,
+              status: "completed",
+              updatedAt: "2026-12-17T10:02:00.000Z",
+              workers: [WORKER_1, WORKER_2],
+            }),
+          );
+        },
+      });
+
+      const atom = h.links({ environmentId: HOST_ENV, threadId }, makeSummary());
+      const snapshots: Array<readonly { readonly threadId: ThreadId }[]> = [];
+      const unsubscribe = h.registry.subscribe(atom, (value) => snapshots.push(value), {
+        immediate: true,
+      });
+
+      const initial = h.registry.get(atom);
+      expect(initial).toEqual([EXPECTED_LINK]);
+      expect(h.hostReads).toHaveLength(1);
+      expect(h.memberReads).toEqual([
+        { ref: { environmentId: MEMBER_ENV, threadId: memberSupervisorThreadId }, taskId: TASK_1 },
+      ]);
+
+      vi.advanceTimersByTime(15_000);
+      expect(h.memberReads).toHaveLength(2);
+      expect(h.hostReads).toHaveLength(1);
+      expect(h.registry.get(atom)).toBe(initial);
+      expect(snapshots).toEqual([[EXPECTED_LINK]]);
+
+      // Slow in-flight read must not stack concurrent refreshes.
+      vi.advanceTimersByTime(30_000);
+      expect(h.memberReads).toHaveLength(2);
+      expect(h.registry.get(atom)).toBe(initial);
+
+      Deferred.doneUnsafe(
+        inFlightSecondRead,
+        Effect.succeed(
+          makeMemberDetails({
+            updatedAt: "2026-12-17T10:01:00.000Z",
+            workers: [WORKER_1, WORKER_2],
+          }),
+        ),
+      );
+      await flushMicrotasks();
+
+      const updated = h.registry.get(atom);
+      expect(updated).toEqual([EXPECTED_LINK, { ...WORKER_2, environmentId: MEMBER_ENV }]);
+      expect(h.hostReads).toHaveLength(1);
+
+      // Next refresh sees member settled ("completed") and stops future polling.
+      vi.advanceTimersByTime(15_000);
+      await flushMicrotasks();
+      expect(h.memberReads).toHaveLength(3);
+      expect(h.registry.get(atom)).toEqual([
+        EXPECTED_LINK,
+        { ...WORKER_2, environmentId: MEMBER_ENV },
+      ]);
+
+      vi.advanceTimersByTime(60_000);
+      await flushMicrotasks();
+      expect(h.memberReads).toHaveLength(3);
+      expect(h.hostReads).toHaveLength(1);
+      unsubscribe();
+    },
+  );
+
+  it("stops timers and interrupts in-flight reads on close, permission revoke, disconnect, and task/env switch", async () => {
+    using _timers = useFakeRefreshTimers();
+    let pending: Deferred.Deferred<PavraTaskDetails | null, LiveDetailsError> | null = null;
+    let calls = 0;
+    using h = makeLiveHarness({
+      readMember: (ref, taskId) => {
+        calls += 1;
+        if (ref.environmentId === MEMBER_ENV && taskId === TASK_1 && calls === 1) {
+          return Effect.succeed(makeMemberDetails({ id: TASK_1 }));
+        }
+        if (ref.environmentId === MEMBER_ENV && taskId === TASK_1 && pending !== null) {
+          return Deferred.await(pending);
+        }
+        if (ref.environmentId === OTHER_ENV) {
+          return Effect.succeed(makeMemberDetails({ id: taskId, workers: [WORKER_2] }));
+        }
+        return Effect.succeed(
+          makeMemberDetails({ id: taskId, workers: taskId === TASK_2 ? [WORKER_2] : [WORKER_1] }),
+        );
+      },
+    });
+
+    // Unmounted read must not keep polling.
+    const unmounted = h.links({ environmentId: HOST_ENV, threadId: mainThreadId }, makeSummary());
+    expect(h.registry.get(unmounted)).toEqual([EXPECTED_LINK]);
+    vi.advanceTimersByTime(60_000);
+    await flushMicrotasks();
+    expect(h.memberReads).toHaveLength(1);
+
+    // Mount -> trigger in-flight refresh -> unmount interrupts and stops future refreshes.
+    calls = 0;
+    pending = Deferred.makeUnsafe();
+    const firstAtom = h.links({ environmentId: HOST_ENV, threadId: sideThreadId }, makeSummary());
+    const unmountFirst = h.mount(firstAtom);
+    expect(h.registry.get(firstAtom)).toEqual([EXPECTED_LINK]);
+    const readsBeforeRefresh = h.memberReads.length;
+    vi.advanceTimersByTime(15_000);
+    expect(h.memberReads).toHaveLength(readsBeforeRefresh + 1);
+
+    unmountFirst();
+    await flushMicrotasks();
+    expect(h.interrupted).toBe(1);
+    const readsAfterUnmount = h.memberReads.length;
+    vi.advanceTimersByTime(60_000);
+    await flushMicrotasks();
+    expect(h.memberReads).toHaveLength(readsAfterUnmount);
+
+    // Permission revocation hides immediately, interrupts in-flight read, and stops timers.
+    calls = 0;
+    pending = Deferred.makeUnsafe();
+    const permAtom = h.links({ environmentId: HOST_ENV, threadId: sideThreadId }, makeSummary());
+    const unmountPerm = h.mount(permAtom);
+    expect(h.registry.get(permAtom)).toEqual([EXPECTED_LINK]);
+    vi.advanceTimersByTime(15_000);
+    const readsBeforeRevoke = h.memberReads.length;
+    h.registry.set(h.memberAccess, false);
+    await flushMicrotasks();
+    expect(h.registry.get(permAtom)).toEqual([]);
+    expect(h.interrupted).toBe(2);
+    vi.advanceTimersByTime(60_000);
+    await flushMicrotasks();
+    expect(h.memberReads).toHaveLength(readsBeforeRevoke);
+    h.registry.set(h.memberAccess, true);
+    h.registry.set(h.hostAccess, false);
+    await flushMicrotasks();
+    expect(h.registry.get(permAtom)).toEqual([]);
+    const readsAfterHostRevoke = h.memberReads.length;
+    vi.advanceTimersByTime(60_000);
+    await flushMicrotasks();
+    expect(h.memberReads).toHaveLength(readsAfterHostRevoke);
+    h.registry.set(h.hostAccess, true);
+    unmountPerm();
+    await flushMicrotasks();
+
+    // Disconnect stops timer and reconnect resumes fresh read.
+    calls = 0;
+    pending = null;
+    const connAtom = h.links({ environmentId: HOST_ENV, threadId: mainThreadId }, makeSummary());
+    const unmountConn = h.mount(connAtom);
+    expect(h.registry.get(connAtom)).toEqual([EXPECTED_LINK]);
+    const base = defaultEnvs();
+    h.registry.set(
+      h.presentations,
+      new Map(base).set(MEMBER_ENV, memberEnv(newMemberConfig, { phase: "offline" })),
+    );
+    await flushMicrotasks();
+    expect(h.registry.get(connAtom)).toEqual([]);
+    const readsWhileOffline = h.memberReads.length;
+    vi.advanceTimersByTime(60_000);
+    await flushMicrotasks();
+    expect(h.memberReads).toHaveLength(readsWhileOffline);
+    h.registry.set(h.presentations, base);
+    expect(h.registry.get(connAtom)).toEqual([EXPECTED_LINK]);
+    expect(h.memberReads.length).toBeGreaterThan(readsWhileOffline);
+    unmountConn();
+    await flushMicrotasks();
+
+    // Switching task or target environment during an in-flight read cannot overwrite the new view.
+    calls = 0;
+    const staleInFlight = Deferred.makeUnsafe<PavraTaskDetails | null, LiveDetailsError>();
+    pending = staleInFlight;
+    const task1Atom = h.links({ environmentId: HOST_ENV, threadId: mainThreadId }, makeSummary());
+    const unmountTask1 = h.mount(task1Atom);
+    expect(h.registry.get(task1Atom)).toEqual([EXPECTED_LINK]);
+    vi.advanceTimersByTime(15_000);
+
+    unmountTask1();
+    const task2Atom = h.links(
+      { environmentId: HOST_ENV, threadId: mainThreadId },
+      makeSummary({ id: TASK_2 }),
+    );
+    const unmountTask2 = h.mount(task2Atom);
+    await flushMicrotasks();
+    Deferred.doneUnsafe(
+      staleInFlight,
+      Effect.succeed(makeMemberDetails({ id: TASK_1, workers: [WORKER_1] })),
+    );
+    await flushMicrotasks();
+    expect(h.registry.get(task2Atom)).toEqual([{ ...WORKER_2, environmentId: MEMBER_ENV }]);
+
+    // Environment switch while viewing Task 2 drops MEMBER_ENV and shows OTHER_ENV cleanly.
+    const switched = new Map([
+      [HOST_ENV, hostEnv(newCoordinatorConfig)],
+      [
+        OTHER_ENV,
+        makeEnv(OTHER_ENV, newMemberConfig, {
+          httpBaseUrl: MEMBER_RELAY_ORIGIN,
+          label: "Studio-2",
+        }),
+      ],
+    ]);
+    h.registry.set(h.presentations, switched);
+    await flushMicrotasks();
+    expect(h.registry.get(task2Atom)).toEqual([{ ...WORKER_2, environmentId: OTHER_ENV }]);
+    unmountTask2();
+  });
+
+  it.each<
+    [
+      string,
+      {
+        readonly ref: ScopedThreadRef;
+        readonly task: PavraTaskSummary | string;
+        readonly envs?: ReadonlyMap<EnvironmentId, TestEnv>;
+        readonly hostDetails?: PavraTaskDetails;
+      },
+    ]
+  >([
+    [
+      "completed task",
+      {
+        ref: { environmentId: HOST_ENV, threadId: mainThreadId },
+        task: makeSummary({ status: "completed" }),
+        hostDetails: makeDetails({ status: "completed" }),
+      },
+    ],
+    [
+      "failed task",
+      {
+        ref: { environmentId: HOST_ENV, threadId: sideThreadId },
+        task: makeSummary({ status: "failed" }),
+        hostDetails: makeDetails({ status: "failed" }),
+      },
+    ],
+    [
+      "delivered cancelled task",
+      {
+        ref: { environmentId: HOST_ENV, threadId: mainThreadId },
+        task: makeSummary({ status: "cancelled" }),
+        hostDetails: makeDetails({
+          status: "cancelled",
+          history: [
+            { status: "received", at: ISO },
+            { status: "cancelling", at: ISO },
+            { status: "cancelled", at: ISO },
+          ],
+        }),
+      },
+    ],
+    [
+      "historical string task without status",
+      {
+        ref: { environmentId: HOST_ENV, threadId: sideThreadId },
+        task: TASK_1,
+        hostDetails: {
+          id: TASK_1,
+          machineId: MEMBER_ID,
+          text: "Prepare the report",
+          result: null,
+          workers: [],
+        },
+      },
+    ],
+    [
+      "local member supervisor route",
+      {
+        ref: { environmentId: MEMBER_ENV, threadId: memberSupervisorThreadId },
+        task: makeSummary(),
+        envs: new Map([[MEMBER_ENV, memberEnv(newMemberConfig)]]),
+      },
+    ],
+    [
+      "legacy member supervisor route",
+      {
+        ref: { environmentId: MEMBER_ENV, threadId: memberSupervisorThreadId },
+        task: TASK_1,
+        envs: new Map([[MEMBER_ENV, makeEnv(MEMBER_ENV, legacyMemberConfig)]]),
+      },
+    ],
+  ])("does not poll for %s", async (_label, spec) => {
+    using _timers = useFakeRefreshTimers();
+    using h = makeLiveHarness({
+      ...(spec.envs ? { envs: spec.envs } : {}),
+      readHost: () => Effect.succeed(spec.hostDetails ?? makeDetails()),
+      readMember: () => Effect.succeed(makeMemberDetails()),
+    });
+    const atom = h.links(spec.ref, spec.task);
+    const unmount = h.mount(atom);
+    expect(h.registry.get(atom)).toEqual([EXPECTED_LINK]);
+    expect(h.memberReads).toHaveLength(1);
+
+    vi.advanceTimersByTime(60_000);
+    await flushMicrotasks();
+    expect(h.memberReads).toHaveLength(1);
+    expect(h.hostReads.length).toBeLessThanOrEqual(1);
+    unmount();
+  });
+
+  it.each<[string, Effect.Effect<PavraTaskDetails | null, LiveDetailsError>]>([
+    [
+      "authorization error",
+      Effect.fail(
+        new EnvironmentAuthorizationError({
+          message: "denied",
+          requiredScope: AuthOrchestrationReadScope,
+        }),
+      ),
+    ],
+    [
+      "business error",
+      Effect.fail(new OrchestrationDispatchCommandError({ message: "Unknown supervisor task." })),
+    ],
+    [
+      "protocol decode defect",
+      Effect.fail(
+        new RpcClientError.RpcClientError({
+          reason: new RpcClientError.RpcClientDefect({ message: "decode", cause: "bad" }),
+        }),
+      ),
+    ],
+    ["text contradiction", Effect.succeed(makeMemberDetails({ text: "Other instructions" }))],
+  ])("hides links immediately and does not retry on refresh %s", async (_label, failure) => {
+    using _timers = useFakeRefreshTimers();
+    let reads = 0;
+    using h = makeLiveHarness({
+      readMember: () => {
+        reads += 1;
+        return reads === 1 ? Effect.succeed(makeMemberDetails()) : failure;
+      },
+    });
+    const atom = h.links({ environmentId: HOST_ENV, threadId: mainThreadId }, makeSummary());
+    const unmount = h.mount(atom);
+    expect(h.registry.get(atom)).toEqual([EXPECTED_LINK]);
+
+    vi.advanceTimersByTime(15_000);
+    await flushMicrotasks();
+    expect(h.registry.get(atom)).toEqual([]);
+    expect(h.memberReads).toHaveLength(2);
+
+    vi.advanceTimersByTime(60_000);
+    await flushMicrotasks();
+    expect(h.memberReads).toHaveLength(2);
+    unmount();
+  });
+
+  it("does not retry non-transient first-query errors and recovers from transient transport failures", async () => {
+    using _timers = useFakeRefreshTimers();
+
+    // Non-transient first-query business/auth failure stops without polling.
+    for (const nonTransient of [
+      new EnvironmentAuthorizationError({
+        message: "denied",
+        requiredScope: AuthOrchestrationReadScope,
+      }),
+      new OrchestrationDispatchCommandError({ message: "Unknown supervisor task." }),
+    ]) {
+      using denied = makeLiveHarness({ readMember: () => Effect.fail(nonTransient) });
+      const atom = denied.links({ environmentId: HOST_ENV, threadId: mainThreadId }, makeSummary());
+      const unmount = denied.mount(atom);
+      expect(denied.registry.get(atom)).toEqual([]);
+      expect(denied.memberReads).toHaveLength(1);
+      vi.advanceTimersByTime(60_000);
+      await flushMicrotasks();
+      expect(denied.memberReads).toHaveLength(1);
+      unmount();
+    }
+
+    // Transient transport error on first query recovers on active refresh and on reconnect.
+    let attempts = 0;
+    using transient = makeLiveHarness({
+      readMember: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return Effect.fail(
+            new RpcClientError.RpcClientError({
+              reason: new Socket.SocketCloseError({ code: 1006 }),
+            }),
+          );
+        }
+        return Effect.succeed(makeMemberDetails({ workers: [WORKER_1, WORKER_2] }));
+      },
+    });
+    const atom = transient.links(
+      { environmentId: HOST_ENV, threadId: sideThreadId },
+      makeSummary(),
+    );
+    const unmount = transient.mount(atom);
+    expect(transient.registry.get(atom)).toEqual([]);
+    expect(transient.memberReads).toHaveLength(1);
+
+    vi.advanceTimersByTime(15_000);
+    await flushMicrotasks();
+    expect(transient.registry.get(atom)).toEqual([
+      EXPECTED_LINK,
+      { ...WORKER_2, environmentId: MEMBER_ENV },
+    ]);
+    expect(transient.memberReads).toHaveLength(2);
+    unmount();
+
+    // Reconnect retry also recovers immediately after an initial EnvironmentRpcUnavailableError.
+    let reconnectAttempts = 0;
+    using reconnect = makeLiveHarness({
+      readMember: () => {
+        reconnectAttempts += 1;
+        if (reconnectAttempts === 1) {
+          return Effect.fail(
+            new EnvironmentRpcUnavailableError({
+              environmentId: MEMBER_ENV,
+              message: "Member disconnected",
+            }),
+          );
+        }
+        return Effect.succeed(makeMemberDetails());
+      },
+    });
+    const reconnectAtom = reconnect.links(
+      { environmentId: HOST_ENV, threadId: mainThreadId },
+      makeSummary(),
+    );
+    const unmountReconnect = reconnect.mount(reconnectAtom);
+    expect(reconnect.registry.get(reconnectAtom)).toEqual([]);
+    const base = defaultEnvs();
+    reconnect.registry.set(
+      reconnect.presentations,
+      new Map(base).set(MEMBER_ENV, memberEnv(newMemberConfig, { phase: "reconnecting" })),
+    );
+    await flushMicrotasks();
+    reconnect.registry.set(reconnect.presentations, base);
+    expect(reconnect.registry.get(reconnectAtom)).toEqual([EXPECTED_LINK]);
+    unmountReconnect();
   });
 });
 

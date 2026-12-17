@@ -130,7 +130,9 @@ On a bound host, the originating conversation and the responsible supervisor eac
 
 Choose **View task** to read the request and any supervisor report. **Waiting** can mean that a worker needs input or that the supervisor still owes a report. **Report received** means the supervisor responded. Check the report to see whether the work succeeded.
 
-Under **Project threads**, select a title to open the original T3 thread on the execution machine. You can do this from the originating chat, a saved task or the machine supervisor. The executing member must be paired with this client, connected and authorized to show the project. If the client cannot identify a single member or read its task, the report stays available without a shortcut. Reopen the task after reconnecting.
+Under **Project threads**, select a title to open the original T3 thread on the execution machine. You can do this from the originating chat, a saved task or the machine supervisor. While you keep an active task open in the assistant, the client checks that task for additional project threads.
+
+The executing member must be paired with this client, connected and authorized to show the project. If the client cannot identify a single member or read its task, the report stays available without a shortcut. The client checks again on reconnection. If the member lookup failed, close and reopen the task to retry.
 
 Use the thread's normal controls to follow the work or stop that thread. Closing the page leaves it running. Later messages you send directly in the project thread can start new turns. Their results stay in that thread and do not replace the original task report.
 

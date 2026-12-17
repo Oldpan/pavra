@@ -2,6 +2,7 @@ import {
   isPavraAgentThread,
   isPavraPersonalThread,
   isPavraSideChat,
+  isPavraTaskSettled,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   type EnvironmentId,
   type PavraTaskDetails,
@@ -11,7 +12,10 @@ import {
   type ServerConfig,
   type ThreadId,
 } from "@t3tools/contracts";
-import { Atom, type AsyncResult } from "effect/reactivity";
+import type * as Cause from "effect/Cause";
+import * as Schema from "effect/Schema";
+import { Atom, type AsyncResult, type AtomRegistry } from "effect/reactivity";
+import { EnvironmentRpcUnavailableError, isRpcClientError } from "../rpc/client.ts";
 import { sameData } from "../state/sameData.ts";
 import {
   isPavraHexId,
@@ -102,16 +106,18 @@ function inspectEnvironmentIdentity(
   environment: Pick<WorkerEnvironment, "entry" | "serverConfig">,
 ) {
   const config = environment.serverConfig;
-  const rawIds = [config?.pavraHost?.id, config?.pavraMachine?.id, config?.pavraMemberId];
-  const malformed = rawIds.some((id) => id !== undefined && !isPavraHexId(id));
+  const origins = [config?.pavraHost?.relayOrigin, config?.pavraMachine?.relayOrigin];
+  const rawIds = [
+    config?.pavraHost?.id,
+    config?.pavraMachine?.id,
+    config?.pavraMemberId,
+    ...origins.filter((url) => url !== undefined).map(pavraHostIdFromUrl),
+  ];
   const ids = new Set<string>(savedPavraHostIds(environment.entry));
-  for (const id of [
-    ...rawIds,
-    pavraHostIdFromUrl(config?.pavraHost?.relayOrigin),
-    pavraHostIdFromUrl(config?.pavraMachine?.relayOrigin),
-  ]) {
+  for (const id of rawIds) {
     if (isPavraHexId(id)) ids.add(id);
   }
+  const malformed = rawIds.some((id) => id !== undefined && !isPavraHexId(id));
   const consistent = !malformed && ids.size <= 1;
   const [id = null] = ids;
   return { ids, id: consistent ? id : null, consistent };
@@ -162,18 +168,78 @@ function toWorkerLinks(
   return links;
 }
 
+const TASK_WORKER_REFRESH_INTERVAL_MS = 10_000;
+const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
+
+function isDeliveredActiveStatus(status: PavraTaskStatus | undefined): boolean {
+  return status !== undefined && status !== "pending" && !isPavraTaskSettled(status);
+}
+
+function isTransientMemberTransportFailure(cause: Cause.Cause<unknown>): boolean {
+  return (
+    cause.reasons.length > 0 &&
+    cause.reasons.every(
+      (reason) =>
+        reason._tag === "Interrupt" ||
+        (reason._tag === "Fail" &&
+          (isEnvironmentRpcUnavailable(reason.error) ||
+            (isRpcClientError(reason.error) && reason.error.reason._tag !== "RpcClientDefect"))),
+    )
+  );
+}
+
+function isNodeObserved(node: AtomRegistry.Node<unknown> | undefined): boolean {
+  if (node === undefined || node.currentState() === "removed") return false;
+  if (node.listeners.size > 0) return true;
+  for (const child of node.children) {
+    if (isNodeObserved(child)) return true;
+  }
+  return false;
+}
+
+type TaskDetailsResult = AsyncResult.AsyncResult<PavraTaskDetails | null, unknown>;
+type TaskDetailsAtom = Atom.Atom<TaskDetailsResult>;
+
 export function createTaskWorkerLinksAtom(deps: {
   readonly presentations: Atom.Atom<ReadonlyMap<EnvironmentId, WorkerEnvironment>>;
   readonly canRead: (id: EnvironmentId) => Atom.Atom<boolean>;
-  readonly details: (
-    ref: ScopedThreadRef,
-    task: TaskDetailsLookup,
-  ) => Atom.Atom<AsyncResult.AsyncResult<PavraTaskDetails | null, unknown>>;
+  readonly details: (ref: ScopedThreadRef, task: TaskDetailsLookup) => TaskDetailsAtom;
 }): (
   ref: ScopedThreadRef,
   task: TaskWorkerLookup | null,
 ) => Atom.Atom<readonly PavraTaskWorkerLink[]> {
   const empty = Atom.make<readonly PavraTaskWorkerLink[]>([]);
+  const ownRefreshWaiting = new WeakSet<TaskDetailsResult>();
+  let refreshingMemberAtom: TaskDetailsAtom | null = null;
+  // Keeps polling strictly bound to an observed personal task panel without
+  // overlapping slow in-flight reads or clearing existing links mid-refresh.
+  const scheduleMemberRefresh = Atom.family((memberAtom: TaskDetailsAtom) => {
+    const trigger: Atom.Atom<void> = Atom.transform(memberAtom, (get): void => {
+      if (get(memberAtom).waiting) return;
+      let active = true;
+      let handle: ReturnType<typeof setTimeout> | undefined;
+      get.addFinalizer(() => {
+        active = false;
+        if (handle !== undefined) clearTimeout(handle);
+      });
+      // oxlint-disable-next-line effecttsgo/global-timers -- Mirrors `Atom.withRefresh`, outside an Effect runtime.
+      handle = setTimeout(() => {
+        handle = undefined;
+        if (!active || !isNodeObserved(get.registry.getNodes().get(trigger))) return;
+        if (get.once(memberAtom).waiting) return;
+        refreshingMemberAtom = memberAtom;
+        try {
+          get.refresh(memberAtom);
+          const next = get.once(memberAtom);
+          if (next._tag === "Success" && next.waiting) ownRefreshWaiting.add(next);
+        } finally {
+          refreshingMemberAtom = null;
+        }
+        if (active) get.refreshSelf();
+      }, TASK_WORKER_REFRESH_INTERVAL_MS);
+    }).pipe(Atom.setIdleTTL(0));
+    return trigger;
+  });
   const links = Atom.family((key: string) => {
     const [environmentId, threadId, sourceLookup, summaryMachineId, machineRemoved] = JSON.parse(
       key,
@@ -207,15 +273,14 @@ export function createTaskWorkerLinksAtom(deps: {
         return [];
       }
 
-      const readDetails = (target: ScopedThreadRef, lookup: TaskDetailsLookup) => {
-        if (!get(deps.canRead(target.environmentId))) return null;
-        const result = get(deps.details(target, lookup));
-        return result._tag === "Success" && !result.waiting && result.value?.id === taskId
-          ? result.value
+      if (!get(deps.canRead(ref.environmentId))) return [];
+      const sourceResult = get(deps.details(ref, sourceLookup));
+      const source =
+        sourceResult._tag === "Success" &&
+        !sourceResult.waiting &&
+        sourceResult.value?.id === taskId
+          ? sourceResult.value
           : null;
-      };
-
-      const source = readDetails(ref, sourceLookup);
       if (!source) return [];
       const resolved = resolveTaskMachineId({
         summaryMachineId,
@@ -225,6 +290,21 @@ export function createTaskWorkerLinksAtom(deps: {
       if (isMember) return toWorkerLinks(environmentId, source.workers);
 
       if (isMissingMachineName(source.machineName) || resolved.machineId === null) return [];
+      const summaryStatus = typeof sourceLookup === "string" ? undefined : sourceLookup.status;
+      const status = source.status ?? summaryStatus;
+      // A cancellation after handoff passes through "cancelling". Older reports can omit history.
+      if (
+        status === "pending" ||
+        (status === "cancelled" &&
+          source.history?.length === 2 &&
+          source.history[0]?.status === "pending" &&
+          source.history[1]?.status === "cancelled")
+      )
+        return [];
+      const sourceCanRefresh =
+        !(summaryStatus !== undefined && isPavraTaskSettled(summaryStatus)) &&
+        !(source.status !== undefined && isPavraTaskSettled(source.status)) &&
+        isDeliveredActiveStatus(status);
       const target = resolveMemberSupervisorTarget(environments, environmentId, resolved.machineId);
       if (!target) return [];
       const memberLookup: TaskDetailsLookup =
@@ -233,10 +313,41 @@ export function createTaskWorkerLinksAtom(deps: {
           : source.status !== undefined
             ? { id: taskId, status: source.status, updatedAt: source.updatedAt ?? null }
             : taskId;
-      const member = readDetails(target, memberLookup);
-      // Member supervisor projections normally omit machineId; reject only an explicit contradiction.
-      if (!member || (member.machineId !== undefined && member.machineId !== resolved.machineId)) {
+      if (!get(deps.canRead(target.environmentId))) return [];
+      const memberAtom = deps.details(target, memberLookup);
+      const memberResult = get(memberAtom);
+      const keepDuringOwnRefresh =
+        memberResult._tag === "Success" &&
+        memberResult.waiting &&
+        (refreshingMemberAtom === memberAtom || ownRefreshWaiting.has(memberResult));
+      if (keepDuringOwnRefresh) ownRefreshWaiting.add(memberResult);
+
+      if (memberResult._tag === "Failure") {
+        if (sourceCanRefresh && isTransientMemberTransportFailure(memberResult.cause)) {
+          get(scheduleMemberRefresh(memberAtom));
+        }
         return [];
+      }
+
+      const member =
+        memberResult._tag === "Success" &&
+        (!memberResult.waiting || keepDuringOwnRefresh) &&
+        memberResult.value?.id === taskId
+          ? memberResult.value
+          : null;
+      // Member supervisor projections normally omit machineId; reject only an explicit contradiction.
+      if (
+        !member ||
+        member.text !== source.text ||
+        (member.machineId !== undefined && member.machineId !== resolved.machineId)
+      ) {
+        return [];
+      }
+      if (
+        sourceCanRefresh &&
+        (member.status === undefined || isDeliveredActiveStatus(member.status))
+      ) {
+        get(scheduleMemberRefresh(memberAtom));
       }
       return toWorkerLinks(target.environmentId, member.workers);
     }).pipe(Atom.setIdleTTL(0), Atom.withEquality(sameData));

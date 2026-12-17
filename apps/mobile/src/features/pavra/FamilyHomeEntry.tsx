@@ -1,11 +1,17 @@
-import { useGT } from "gt-react-native";
+import { pavraFamilyChatConnectionLabel } from "@t3tools/shared/pavra/familyChatCopy";
+import { useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { useFamilyPresence } from "./familySessionStore";
+import { Notice } from "../../components/ui/Notice";
+import {
+  dismissMobileFamilyRevokedNotice,
+  useFamilyPresence,
+  useFamilyRevokedNotice,
+} from "./familySessionStore";
 
 export function FamilyHomeEntry(props: {
   readonly children: ReactNode;
@@ -13,7 +19,9 @@ export function FamilyHomeEntry(props: {
   readonly onAddConnection: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const presence = useFamilyPresence();
+  const revokedNotice = useFamilyRevokedNotice();
 
   if (presence === "saved") {
     return (
@@ -39,6 +47,16 @@ export function FamilyHomeEntry(props: {
 
   return (
     <>
+      {revokedNotice ? (
+        <View className="mb-4">
+          <Notice
+            tone="danger"
+            icon="exclamationmark.triangle"
+            message={pavraFamilyChatConnectionLabel("revoked", m)}
+            onDismiss={dismissMobileFamilyRevokedNotice}
+          />
+        </View>
+      ) : null}
       {props.children}
       <View className="gap-1.5">
         <View className="flex-row justify-center">

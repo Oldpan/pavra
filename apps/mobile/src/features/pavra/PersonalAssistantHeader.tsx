@@ -23,7 +23,7 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { InspectorCloseContext } from "../layout/inspector-bar-store";
 import { useSidebarToggle } from "../layout/useSidebarToggle";
 
-import { useAssistantActions } from "./AssistantActions";
+import { useAssistantActions, useAssistantSession } from "./AssistantActions";
 import { useAssistantAttention } from "./useAssistantAttention";
 import { AssistantAvatar } from "./AssistantAvatar";
 import type { MobilePavraThreadMemoryTarget } from "./assistantTargets.logic";
@@ -53,6 +53,7 @@ export function PersonalAssistantHeader(props: {
   readonly fallback: ReactNode;
 }) {
   const actions = useAssistantActions();
+  const assistant = useAssistantSession();
   const closeInspector = use(InspectorCloseContext);
   const gt = useGT();
   const m = useMessages();
@@ -137,6 +138,13 @@ export function PersonalAssistantHeader(props: {
     title: gt`Library`,
     image: "square.grid.2x2",
   });
+  if (assistant?.familyChatSupported === true && assistant.openShareToFamily !== undefined) {
+    menuActions.push({
+      id: "pavra-header-share-family",
+      title: gt`Share to family topic`,
+      image: "square.and.arrow.up",
+    });
+  }
   if (props.hasThreadCwd) {
     menuActions.push({
       id: "pavra-header-files",
@@ -183,6 +191,9 @@ export function PersonalAssistantHeader(props: {
         return;
       case "pavra-header-library":
         actions.openLibrary();
+        return;
+      case "pavra-header-share-family":
+        assistant?.openShareToFamily?.();
         return;
       case "pavra-header-files":
         if (props.canOpenFiles) props.onToggleFiles();

@@ -11,7 +11,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { OverlayPortal } from "../../components/ui/OverlayPortal";
 import { useHardwareBack } from "../../lib/backHandler";
 
-import { useAssistantActions } from "./AssistantActions";
+import { useAssistantActions, useAssistantSession } from "./AssistantActions";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 import {
   deriveReactionTrayPlacement,
@@ -19,6 +19,7 @@ import {
   PERSONAL_MESSAGE_REACTIONS,
   PERSONAL_REACTION_BUTTON_SIZE,
   PERSONAL_REACTION_TRAY_GAP,
+  PERSONAL_REACTION_TRAY_HEIGHT,
   PERSONAL_REACTION_TRAY_PADDING_X,
   PERSONAL_REACTION_TRAY_PADDING_Y,
   PERSONAL_REACTION_TRAY_WIDTH,
@@ -41,6 +42,7 @@ export function PersonalMessageReactionControl(props: {
   readonly iconColor: ColorValue;
 }) {
   const actions = useAssistantActions();
+  const assistant = useAssistantSession();
   const gt = useGT();
   const copy = pavraWorkspaceCopy(useMessages());
   const personalTheme = usePersonalChatTheme();
@@ -67,6 +69,10 @@ export function PersonalMessageReactionControl(props: {
   const saved = actions.isSaved(props.messageId);
   const currentReaction = actions.reactionFor(props.messageId);
   const canAddReaction = props.text.trim().length > 0;
+  const canShareToFamily =
+    assistant?.familyChatSupported === true &&
+    assistant.openShareToFamily !== undefined &&
+    canAddReaction;
   if (currentReaction === null && (!props.showTrigger || !canAddReaction)) return null;
 
   const openPicker = () => {
@@ -106,6 +112,7 @@ export function PersonalMessageReactionControl(props: {
           topInset: insets.top,
           bottomInset: keyboardVisible ? keyboardHeight : insets.bottom,
           align: props.align,
+          trayHeight: PERSONAL_REACTION_TRAY_HEIGHT + (canShareToFamily ? 46 : 0),
         });
 
   return (
@@ -230,6 +237,21 @@ export function PersonalMessageReactionControl(props: {
                     {saved ? copy.unlike : copy.saveExcerpt}
                   </Text>
                 </Pressable>
+                {canShareToFamily ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      close();
+                      assistant.openShareToFamily?.({ initialMessageId: props.messageId });
+                    }}
+                    className="h-11 w-full items-center justify-center border-t active:opacity-60"
+                    style={{ borderColor: personalTheme.controlBorder }}
+                  >
+                    <Text numberOfLines={2} className="text-center text-sm font-medium">
+                      {gt`Share to family topic`}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             )}
           </View>

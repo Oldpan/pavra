@@ -12,10 +12,10 @@ import {
   type AssistantSession,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
-import { PAVRA_PREFERENCE_CHARS, type PavraGoalSchedule } from "@t3tools/contracts";
+import { PAVRA_PREFERENCE_CHARS, type PavraGoalSchedule, type ThreadId } from "@t3tools/contracts";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Keyboard, Modal, Pressable, ScrollView, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
@@ -71,11 +71,14 @@ export function AssistantDrawer({
   initialSpaceId,
   onClose,
   onSettings,
+  onShareChat,
 }: CommonProps & {
   readonly visible: boolean;
   readonly initialSpaceId: string | null;
   readonly onSettings: () => void;
+  readonly onShareChat?: (threadId: ThreadId) => void;
 }) {
+  const gt = useGT();
   const copy = pavraWorkspaceCopy(useMessages());
   const { workspace, openChat, threadRef } = session;
   const theme = usePersonalChatTheme();
@@ -294,11 +297,40 @@ export function AssistantDrawer({
                           {chat.title}
                         </Text>
                       </Pressable>
-                      <Action
-                        icon="ellipsis"
-                        label={copy.editChat + " · " + chat.title}
-                        onPress={() => edit({ type: "chat", chat })}
-                      />
+                      {onShareChat && !archived ? (
+                        <Menu
+                          accessibilityLabel={copy.editChat + " · " + chat.title}
+                          actions={[
+                            { id: "edit", title: copy.editChat, image: "pencil" },
+                            {
+                              id: "share-family",
+                              title: gt`Share to family topic`,
+                              image: "square.and.arrow.up",
+                            },
+                          ]}
+                          onPressAction={({ nativeEvent }) => {
+                            if (nativeEvent.event === "share-family") {
+                              onShareChat(chat.threadId);
+                            } else {
+                              edit({ type: "chat", chat });
+                            }
+                          }}
+                        >
+                          <View className="h-12 w-12 items-center justify-center rounded-full active:opacity-60">
+                            <SymbolView
+                              name="ellipsis"
+                              size={21}
+                              tintColorClassName="accent-foreground-secondary"
+                            />
+                          </View>
+                        </Menu>
+                      ) : (
+                        <Action
+                          icon="ellipsis"
+                          label={copy.editChat + " · " + chat.title}
+                          onPress={() => edit({ type: "chat", chat })}
+                        />
+                      )}
                     </View>
                   ))}
                   {emptySearch ? (

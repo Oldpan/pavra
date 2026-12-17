@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   createPavraFamilyClient,
   type PavraFamilyClient,
+  type PavraFamilyLocation,
 } from "@t3tools/client-runtime/pavra/family";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import type * as Digest from "effect/crypto/Digest";
@@ -23,6 +24,14 @@ export const familyPresenceAtom = Atom.make<FamilyPresence>("unknown").pipe(
   Atom.withLabel("pavra:family:presence"),
 );
 
+export const familyLocationAtom = Atom.make<PavraFamilyLocation | null>(null).pipe(
+  Atom.withLabel("pavra:family:location"),
+);
+
+export const familyRevokedNoticeAtom = Atom.make<boolean>(false).pipe(
+  Atom.withLabel("pavra:family:revoked-notice"),
+);
+
 let sharedClient: PavraFamilyClient | null = null;
 let hydrateInFlight: Promise<void> | null = null;
 
@@ -33,9 +42,12 @@ async function mobileAsyncStorage() {
 const loadMobileDpop = () => import("../cloud/dpop");
 
 // Lazily import ../cloud/dpop so Hermes uses ExpoCrypto while Node unit tests never load Expo.
-const mobileDpopCryptoLayer: Layer.Layer<Digest.Digest | SecureRandom.SecureRandom> = Layer.unwrap(
-  Effect.promise(loadMobileDpop).pipe(Effect.map((dpop) => dpop.layer)),
-);
+export const mobileDpopCryptoLayer: Layer.Layer<Digest.Digest | SecureRandom.SecureRandom> =
+  Layer.unwrap(Effect.promise(loadMobileDpop).pipe(Effect.map((dpop) => dpop.layer)));
+
+export function loadMobileDpopProofKey() {
+  return Effect.promise(loadMobileDpop).pipe(Effect.flatMap((dpop) => dpop.loadOrCreateProofKey()));
+}
 
 /** Propagates storage failures so callers never mistake a read error for signed-out state. */
 export async function readMobileFamilyLocation(): Promise<string | null> {
@@ -47,6 +59,7 @@ export async function writeMobileFamilyLocation(value: string | null): Promise<v
   const storage = await mobileAsyncStorage();
   if (value === null) {
     await storage.removeItem(MOBILE_FAMILY_LOCATION_KEY);
+    appAtomRegistry.set(familyLocationAtom, null);
     appAtomRegistry.set(familyPresenceAtom, "none");
     return;
   }
@@ -59,13 +72,14 @@ export async function writeMobileFamilyLocation(value: string | null): Promise<v
     MOBILE_FAMILY_LOCATION_KEY,
     JSON.stringify({ origin: location.origin, deviceId: location.deviceId }),
   );
+  appAtomRegistry.set(familyRevokedNoticeAtom, false);
+  appAtomRegistry.set(familyLocationAtom, location);
   appAtomRegistry.set(familyPresenceAtom, "saved");
 }
 
 export function createMobileFamilyClient(): PavraFamilyClient {
   return createPavraFamilyClient({
-    loadKey: () =>
-      Effect.promise(loadMobileDpop).pipe(Effect.flatMap((dpop) => dpop.loadOrCreateProofKey())),
+    loadKey: loadMobileDpopProofKey,
     cryptoLayer: mobileDpopCryptoLayer,
     read: readMobileFamilyLocation,
     write: writeMobileFamilyLocation,
@@ -77,16 +91,28 @@ export function getMobileFamilyClient(): PavraFamilyClient {
   return sharedClient;
 }
 
-function hydrateMobileFamilyPresence(): Promise<void> {
+export function markMobileFamilyRevoked(): void {
+  appAtomRegistry.set(familyRevokedNoticeAtom, true);
+  appAtomRegistry.set(familyLocationAtom, null);
+  appAtomRegistry.set(familyPresenceAtom, "none");
+  void getMobileFamilyClient()
+    .forgetLocal()
+    .catch(() => {});
+}
+
+export function dismissMobileFamilyRevokedNotice(): void {
+  appAtomRegistry.set(familyRevokedNoticeAtom, false);
+}
+
+export function hydrateMobileFamilyPresence(): Promise<void> {
   if (appAtomRegistry.get(familyPresenceAtom) !== "unknown") return Promise.resolve();
   hydrateInFlight ??= readMobileFamilyLocation()
     .then(
       (raw) => {
         if (appAtomRegistry.get(familyPresenceAtom) !== "unknown") return;
-        appAtomRegistry.set(
-          familyPresenceAtom,
-          parseStoredFamilyLocation(raw) === null ? "none" : "saved",
-        );
+        const parsed = parseStoredFamilyLocation(raw);
+        appAtomRegistry.set(familyLocationAtom, parsed);
+        appAtomRegistry.set(familyPresenceAtom, parsed === null ? "none" : "saved");
       },
       () => {
         // Keep "unknown" on read failure rather than claiming there is no stored family.
@@ -104,4 +130,16 @@ export function useFamilyPresence(): FamilyPresence {
     void hydrateMobileFamilyPresence();
   }, []);
   return useAtomValue(familyPresenceAtom);
+}
+
+export function useFamilyLocation(): PavraFamilyLocation | null {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Hydrate the saved location on first access.
+  useEffect(() => {
+    void hydrateMobileFamilyPresence();
+  }, []);
+  return useAtomValue(familyLocationAtom);
+}
+
+export function useFamilyRevokedNotice(): boolean {
+  return useAtomValue(familyRevokedNoticeAtom);
 }

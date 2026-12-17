@@ -56,6 +56,11 @@ const mocks = vi.hoisted(() => ({
   split: false,
   floating: false,
   keyboardShowing: false,
+  hasConnections: true,
+  familyPresence: "none" as "unknown" | "none" | "saved",
+  paneRole: "screen" as string | null,
+  familyMemberShellRenders: 0,
+  androidWorkspaceNavRenders: 0,
   state: undefined as WorkspaceTabsState | undefined,
   openWorkspaceTab: (_tab: string) => {},
   backListeners: new Set<() => boolean>(),
@@ -112,7 +117,16 @@ vi.mock("../../../components/ui/NativeThemeHost.android", () => ({
     createElement("div", null, children),
 }));
 vi.mock("../../../state/workspace", () => ({
-  useWorkspaceState: () => ({ state: { hasConnections: true } }),
+  useWorkspaceState: () => ({ state: { hasConnections: mocks.hasConnections } }),
+}));
+vi.mock("../../pavra/familySessionStore", () => ({
+  useFamilyPresence: () => mocks.familyPresence,
+}));
+vi.mock("../../pavra/FamilyMemberShell", () => ({
+  FamilyMemberShell: () => {
+    mocks.familyMemberShellRenders += 1;
+    return createElement("div", { "data-testid": "family-member-shell" });
+  },
 }));
 vi.mock("react-native", () => ({
   BackHandler: {
@@ -208,11 +222,14 @@ vi.mock("../../pull-requests/PullRequestsScreen", () => ({ PullRequestsScreen: (
 vi.mock("../../issues/IssuesScreen", () => ({ IssuesScreen: () => null }));
 vi.mock("./ListSearchToolbar.android", () => ({ ListSearchToolbar: () => null }));
 vi.mock("./AndroidWorkspaceNavigation", () => ({
-  AndroidWorkspaceNavigation: () => null,
+  AndroidWorkspaceNavigation: () => {
+    mocks.androidWorkspaceNavRenders += 1;
+    return null;
+  },
   FloatingWorkspaceTabs: () => null,
 }));
 vi.mock("./WorkspaceNoTabs", () => ({ WorkspaceNoTabs: () => null }));
-vi.mock("../../../components/ui/Pane", () => ({ usePaneRole: () => "screen" }));
+vi.mock("../../../components/ui/Pane", () => ({ usePaneRole: () => mocks.paneRole }));
 vi.mock("./AndroidWorkspaceSidebar.android", () => ({ AndroidWorkspaceSidebar: () => null }));
 vi.mock("../../../components/ui/WorkspaceAppBar.android", () => ({
   WorkspaceAppBarScope: ({ children }: { children: ReactNode }) => children,
@@ -222,6 +239,11 @@ function setup(split: boolean, floating: boolean, state = selected("usage")) {
   mocks.split = split;
   mocks.floating = floating;
   mocks.keyboardShowing = false;
+  mocks.hasConnections = true;
+  mocks.familyPresence = "none";
+  mocks.paneRole = "screen";
+  mocks.familyMemberShellRenders = 0;
+  mocks.androidWorkspaceNavRenders = 0;
   mocks.state = state;
   mocks.openWorkspaceTab = () => undefined;
   mocks.backListeners.clear();
@@ -371,4 +393,29 @@ it("hides the Android compose FAB while the soft keyboard is visible without dro
   expect(mocks.renderedPressables).toHaveLength(0);
   expect(observedClearance).toBe(expectedClearance);
   expect(observedBottomInset).toBe(expectedClearance);
+});
+
+it("renders FamilyMemberShell and bypasses AndroidWorkspaceNavigation only for unpaired saved family members outside the sidebar pane", async () => {
+  using _actEnvironment = setup(false, false, selected("threads"));
+  mocks.hasConnections = false;
+  mocks.familyPresence = "saved";
+  mocks.paneRole = "content";
+
+  const root = createRoot(document.createElement("div"));
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  await act(async () => root.render(createElement(WorkspaceRootScreen)));
+  expect(mocks.familyMemberShellRenders).toBe(1);
+  expect(mocks.androidWorkspaceNavRenders).toBe(0);
+
+  mocks.familyMemberShellRenders = 0;
+  mocks.paneRole = "sidebar";
+  await act(async () => root.render(createElement(WorkspaceRootScreen)));
+  expect(mocks.familyMemberShellRenders).toBe(0);
+  expect(mocks.androidWorkspaceNavRenders).toBe(0);
+
+  mocks.hasConnections = true;
+  mocks.paneRole = "content";
+  await act(async () => root.render(createElement(WorkspaceRootScreen)));
+  expect(mocks.familyMemberShellRenders).toBe(0);
+  expect(mocks.androidWorkspaceNavRenders).toBe(1);
 });

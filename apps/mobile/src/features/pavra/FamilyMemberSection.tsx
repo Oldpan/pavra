@@ -52,6 +52,7 @@ import {
 } from "./FamilyMemberSheets";
 import { FamilyQrCode } from "./FamilyQrCode";
 import { FamilyQrScanner } from "./FamilyQrScanner";
+import { resetMemberFamilyChatRuntime } from "./familyChatRuntime";
 import { getMobileFamilyClient, readMobileFamilyLocation } from "./familySessionStore";
 
 const PENDING_POLL_MS = 4_000;
@@ -112,6 +113,8 @@ type StatusBanner = {
 export function FamilyMemberSection(props: {
   readonly screenActive: boolean;
   readonly refreshToken: number;
+  readonly onJoinedActive?: () => void;
+  readonly onSignedOut?: () => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -201,16 +204,22 @@ export function FamilyMemberSection(props: {
   };
 
   const applySignedOut = (notice: StatusBanner | null) => {
+    resetMemberFamilyChatRuntime();
     resetActiveSheets();
     clearRawInvitationInput();
     updatePhase({ kind: "signedOut" });
     setBanner(notice);
+    props.onSignedOut?.();
   };
 
   const applySession = (
     session: PavraFamilySession,
     origin: string | null,
-    options?: { readonly hadSession?: boolean; readonly fromCancel?: boolean },
+    options?: {
+      readonly hadSession?: boolean;
+      readonly fromCancel?: boolean;
+      readonly fromJoin?: boolean;
+    },
   ) => {
     if (session.state === "signedOut") {
       applySignedOut(
@@ -229,7 +238,8 @@ export function FamilyMemberSection(props: {
       resetActiveSheets();
       updatePhase({ kind: "pending", origin, session });
     } else {
-      if (phaseRef.current.kind === "pending") {
+      const becameActiveFromPending = phaseRef.current.kind === "pending";
+      if (becameActiveFromPending) {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
       const { invitation, ...profile } = session;
@@ -238,6 +248,9 @@ export function FamilyMemberSection(props: {
         setDeviceInvite(invitation);
       } else if (!session.invites.some((invite) => invite.kind === "device")) {
         setDeviceInvite(null);
+      }
+      if (options?.fromJoin === true || becameActiveFromPending) {
+        props.onJoinedActive?.();
       }
     }
   };
@@ -436,7 +449,7 @@ export function FamilyMemberSection(props: {
       setJoinError(familyErrorMessage(familyErrorCode(outcome.error), m));
       return;
     }
-    applySession(outcome.value, origin);
+    applySession(outcome.value, origin, { fromJoin: actionName === "join" });
   };
 
   const handleMemberCommand = async (

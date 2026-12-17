@@ -30,6 +30,7 @@ import {
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
 import {
+  isPavraPersonalThread,
   MessageId,
   type PavraWorkspaceChange,
   type ScopedThreadRef,
@@ -140,6 +141,18 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const canUseJournal = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId),
   );
+  const canFamilyChatCommand = useAtomValue(
+    projectEnvironment.pavraFamilyChatCommand.permissionAtom(environmentId),
+  );
+  const canFamilyChatSubscribe = useAtomValue(
+    projectEnvironment.pavraFamilyChatSubscribe.permissionAtom(environmentId),
+  );
+  const familyChatSupported =
+    isPavraPersonalThread(threadId) &&
+    screen.serverConfig?.pavraFamily === true &&
+    screen.serverConfig?.pavraFamilyChat === true &&
+    canFamilyChatCommand &&
+    canFamilyChatSubscribe;
   const [tab, setTab] = useState<AssistantTab>("chat");
   const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
   const [editor, edit] = useState<WorkspaceEditor | null>(null);
@@ -406,7 +419,35 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         <SymbolView name="chevron.right" size={11} tintColorClassName="accent-icon-muted" />
       </Pressable>
     ) : null;
-  const sessionBinding = session ? { session, tasksSupported, review } : null;
+  const openShareToFamily = (options?: {
+    readonly sourceThreadId?: ThreadId;
+    readonly initialMessageId?: string;
+  }) => {
+    if (!familyChatSupported) return;
+    Keyboard.dismiss();
+    setDrawer(null);
+    edit(null);
+    setWork(null);
+    setSelectedTask(null);
+    setSelectedGoalId(null);
+    setActivitySheet(null);
+    navigation.navigate("FamilyShareExcerpt", {
+      environmentId,
+      sourceThreadId: options?.sourceThreadId ?? threadId,
+      ...(options?.initialMessageId !== undefined
+        ? { initialMessageId: options.initialMessageId }
+        : {}),
+    });
+  };
+  const sessionBinding = session
+    ? {
+        session,
+        tasksSupported,
+        familyChatSupported,
+        openShareToFamily: familyChatSupported ? openShareToFamily : undefined,
+        review,
+      }
+    : null;
   return (
     <AssistantActionsContext value={actions}>
       <AssistantSessionContext value={sessionBinding}>
@@ -510,6 +551,11 @@ function PersonalWorkspace({ header, children, screen }: Props) {
               setDrawer(null);
               navigation.navigate("SettingsPersonalAssistant");
             }}
+            onShareChat={
+              familyChatSupported
+                ? (chatThreadId) => openShareToFamily({ sourceThreadId: chatThreadId })
+                : undefined
+            }
           />
         ) : null}
         {session && focused && work && canWork ? (

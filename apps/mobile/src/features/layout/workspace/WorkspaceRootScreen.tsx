@@ -52,6 +52,11 @@ import {
   useSystemWorkspaceTabBar,
 } from "./useSystemWorkspaceTabBar";
 import { openSettings } from "../../settings/settings-navigation";
+import { usePaneRole } from "../../../components/ui/Pane";
+import { useWorkspaceState } from "../../../state/workspace";
+import { FamilyMemberShell } from "../../pavra/FamilyMemberShell";
+import { isUnpairedSavedFamilyMember } from "../../pavra/familyChat.logic";
+import { useFamilyPresence } from "../../pavra/familySessionStore";
 import { holdLaunchSplashForHomeRows } from "../../home/home-launch-splash";
 
 const TAB_TITLES = WORKSPACE_TAB_LABELS;
@@ -227,7 +232,24 @@ function WorkspaceRootContent() {
 }
 
 export function WorkspaceRootScreen() {
+  const paneRole = usePaneRole();
+  const { state: catalogState } = useWorkspaceState();
+  const familyPresence = useFamilyPresence();
   const workspace = useWorkspaceTabControls();
+
+  if (
+    isUnpairedSavedFamilyMember({
+      hasConnections: catalogState.hasConnections,
+      familyPresence,
+    })
+  ) {
+    return (
+      <View className="flex-1 bg-screen" onLayout={releaseLaunchSplash}>
+        {paneRole === "sidebar" ? null : <FamilyMemberShell />}
+      </View>
+    );
+  }
+
   return workspace ? (
     <WorkspaceRootContent />
   ) : (

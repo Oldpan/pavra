@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { useIsFocused } from "@react-navigation/native";
+import { StackActions, useIsFocused, useNavigation } from "@react-navigation/native";
 import {
   INITIAL_FAMILY_COORDINATOR_SELECTION,
   reconcileFamilyCoordinatorSelection,
@@ -8,21 +8,26 @@ import {
   selectFamilyCoordinator,
 } from "@t3tools/client-runtime/pavra/familyHosts";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import { Atom } from "effect/reactivity";
-import { useGT } from "gt-react-native";
+import { part, plural, useGT, useMessages } from "gt-react-native";
 import { useEffect, useMemo, useState } from "react";
 import { AppState, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Chip } from "../../components/ui/Chip";
+import { ListActionRow } from "../../components/ui/ListActionRow";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
+import { resetRootStack } from "../../lib/root-stack-reset";
 import { useEnvironments } from "../../state/environments";
 import { projectEnvironment } from "../../state/projects";
+import { useWorkspaceState } from "../../state/workspace";
 import { useSuppressAndroidHomeFab } from "../home/FabScrollContext";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { resolveFamilyViewMode, type FamilyViewMode } from "./family.logic";
+import { useOwnerFamilyChat } from "./familyChatRuntime";
 import { FamilyMemberSection } from "./FamilyMemberSection";
 import { FamilyOwnerSection, FamilyHostNotice } from "./FamilyOwnerSection";
 
@@ -46,10 +51,14 @@ function useFamilyAdminPermissions(environmentIdsKey: string): ReadonlySet<Envir
 
 export function SettingsFamilyRouteScreen() {
   const gt = useGT();
+  const m = useMessages();
+  const chatCopy = pavraFamilyChatCopy(m);
+  const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const focused = useIsFocused();
   useSuppressAndroidHomeFab(focused);
   const { environments } = useEnvironments();
+  const { state: catalogState } = useWorkspaceState();
   const environmentIdsKey = environments.map((entry) => entry.environmentId).join("\n");
   const permittedEnvironmentIds = useFamilyAdminPermissions(environmentIdsKey);
 
@@ -98,6 +107,23 @@ export function SettingsFamilyRouteScreen() {
     chosenMode,
   });
 
+  const ownerChatEnvironmentId =
+    focused && activeMode === "owner" && hostView.kind === "active" && hostView.chatSupported
+      ? hostView.coordinator.environmentId
+      : null;
+  const ownerChat = useOwnerFamilyChat(ownerChatEnvironmentId, ownerChatEnvironmentId !== null);
+  const ownerUnreadCount = ownerChat.snapshot?.totalUnreadCount ?? 0;
+
+  const handleJoinedActive = () => {
+    if (!catalogState.hasConnections) {
+      resetRootStack(navigation, (state) => ({
+        ...state,
+        index: 0,
+        routes: [{ name: "Home" }],
+      }));
+    }
+  };
+
   const handleManualRefresh = () => {
     if (!screenActive) return;
     setRefreshUntilMs(Date.now() + REFRESH_INDICATOR_MS);
@@ -142,18 +168,51 @@ export function SettingsFamilyRouteScreen() {
         ) : null}
 
         {!focused ? null : activeMode === "owner" ? (
-          <FamilyOwnerSection
-            view={hostView}
-            screenActive={screenActive}
-            onSelect={(id) => setSelection(selectFamilyCoordinator(coordinators, id))}
-            refreshToken={refreshToken}
-          />
+          <>
+            {ownerChatEnvironmentId !== null ? (
+              <View className="overflow-hidden rounded-2xl border border-border bg-grouped-card">
+                <ListActionRow
+                  icon="bubble.left.and.bubble.right"
+                  label={chatCopy.familyChats}
+                  detail={
+                    ownerUnreadCount > 0
+                      ? gt`${plural(
+                          { count: ownerUnreadCount },
+                          {
+                            one: part`${{ count: ownerUnreadCount }} unread`,
+                            other: part`${{ count: ownerUnreadCount }} unread`,
+                          },
+                        )}`
+                      : undefined
+                  }
+                  onPress={() => {
+                    navigation.dispatch(
+                      StackActions.push("FamilyChats", {
+                        role: "owner",
+                        environmentId: ownerChatEnvironmentId,
+                      }),
+                    );
+                  }}
+                />
+              </View>
+            ) : null}
+            <FamilyOwnerSection
+              view={hostView}
+              screenActive={screenActive}
+              onSelect={(id) => setSelection(selectFamilyCoordinator(coordinators, id))}
+              refreshToken={refreshToken}
+            />
+          </>
         ) : (
           <>
             {hostView.kind === "none-eligible" ? (
               <FamilyHostNotice hosts={hostView.coordinators.all} />
             ) : null}
-            <FamilyMemberSection screenActive={screenActive} refreshToken={refreshToken} />
+            <FamilyMemberSection
+              screenActive={screenActive}
+              refreshToken={refreshToken}
+              onJoinedActive={handleJoinedActive}
+            />
           </>
         )}
       </ScreenScrollView>

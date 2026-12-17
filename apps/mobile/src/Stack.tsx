@@ -116,6 +116,10 @@ import {
   SettingsAssistantModelRouteScreen,
 } from "./features/settings/SettingsPersonalAssistantRouteScreen";
 import { SettingsFamilyRouteScreen } from "./features/pavra/SettingsFamilyRouteScreen";
+import { FamilyChatsRouteScreen } from "./features/pavra/FamilyChatsScreen";
+import { FamilyRoomScreen } from "./features/pavra/FamilyRoomScreen";
+import { FamilyRoomInfoSheet } from "./features/pavra/FamilyRoomInfoSheet";
+import { FamilyShareExcerptSheet } from "./features/pavra/FamilyShareExcerptSheet";
 import { AccountRouteScreen, AccountSheetHost } from "./features/layout/account-presentation";
 import { SettingsEnvironmentDetailRouteScreen } from "./features/settings/SettingsEnvironmentDetailRouteScreen";
 import {
@@ -198,6 +202,10 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsProviderAccounts: msg("Providers"),
   SettingsPersonalAssistant: msg("Personal assistant"),
   SettingsFamily: msg("Family"),
+  FamilyChats: msg("Family chats"),
+  FamilyRoom: msg("Family chat"),
+  FamilyRoomInfo: msg("Room info"),
+  FamilyShareExcerpt: msg("Share to family topic"),
   SettingsEnvironmentMaintenance: msg("Maintenance"),
   SettingsNotifications: msg("Notifications"),
   SettingsThreads: msg("Threads"),
@@ -904,6 +912,24 @@ const RootStackConfig = createWorkspaceStackNavigator({
       options: sheetRoute({ detent: 0.55, maxDetent: 0.7, androidFit: true }),
     }),
     ...SETTINGS_SCREENS,
+    FamilyChats: createNativeStackScreen({
+      screen: FamilyChatsRouteScreen,
+      linking: "family/chats",
+      options: pageRoute(),
+    }),
+    FamilyRoom: createNativeStackScreen({
+      screen: FamilyRoomScreen,
+      linking: "family/rooms/:roomId",
+      options: pageRoute(),
+    }),
+    FamilyRoomInfo: createNativeStackScreen({
+      screen: FamilyRoomInfoSheet,
+      options: sheetRoute({ detent: 0.72, android: "card" }),
+    }),
+    FamilyShareExcerpt: createNativeStackScreen({
+      screen: FamilyShareExcerptSheet,
+      options: sheetRoute({ detent: 0.9, android: "fullScreen" }),
+    }),
     SettingsLegal: createNativeStackScreen({
       screen: SettingsLegalRouteScreen,
       linking: "settings/legal",

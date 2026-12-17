@@ -29,6 +29,13 @@ import {
 import { WorkspaceTabPanes } from "./WorkspaceTabPanes";
 import { WorkspaceAppBarScope } from "../../../components/ui/WorkspaceAppBar.android";
 import { usePaneRole } from "../../../components/ui/Pane";
+import { useWorkspaceState } from "../../../state/workspace";
+import { FamilyMemberShell } from "../../pavra/FamilyMemberShell";
+import {
+  isUnpairedSavedFamilyMember,
+  shouldRenderFamilyMemberShell,
+} from "../../pavra/familyChat.logic";
+import { useFamilyPresence } from "../../pavra/familySessionStore";
 import { AndroidWorkspaceSidebar } from "./AndroidWorkspaceSidebar.android";
 import { workspaceUsesColumns, type WorkspaceTab } from "./workspace-tabs-state";
 import { useSelectWorkspaceTab } from "./useSelectWorkspaceTab";
@@ -37,7 +44,29 @@ import { useHardwareBack } from "../../../lib/backHandler";
 const TABS: readonly WorkspaceTab[] = NAVIGATION_TAB_ORDER;
 
 export function WorkspaceRootScreen() {
-  return usePaneRole() === "sidebar" ? <AndroidWorkspaceSidebar /> : <WorkspaceRoot />;
+  const paneRole = usePaneRole();
+  const { state: catalogState } = useWorkspaceState();
+  const familyPresence = useFamilyPresence();
+  if (paneRole === "sidebar") {
+    return isUnpairedSavedFamilyMember({
+      hasConnections: catalogState.hasConnections,
+      familyPresence,
+    }) ? (
+      <View className="flex-1 bg-screen" />
+    ) : (
+      <AndroidWorkspaceSidebar />
+    );
+  }
+  if (
+    shouldRenderFamilyMemberShell({
+      hasConnections: catalogState.hasConnections,
+      familyPresence,
+      paneRole,
+    })
+  ) {
+    return <FamilyMemberShell />;
+  }
+  return <WorkspaceRoot />;
 }
 
 function WorkspaceRoot() {

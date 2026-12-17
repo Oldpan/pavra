@@ -69,6 +69,14 @@ import {
 } from "./lib/appLinking";
 import { consumeAndroidLaunchIntent } from "./native/androidLaunchIntent";
 import { hasCloudPublicConfig } from "./features/cloud/publicConfig";
+import {
+  familyPresenceAtom,
+  hydrateMobileFamilyPresence,
+} from "./features/pavra/familySessionStore";
+import {
+  shouldPresentWelcomeOnLaunch,
+  shouldWaitForFamilyPresenceOnLaunch,
+} from "./features/pavra/familyChat.logic";
 import { WelcomeAfterSignOut } from "./features/connection/WelcomeRouteScreen";
 import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
 import {
@@ -138,6 +146,7 @@ if (process.env.EXPO_PUBLIC_SHOWCASE === "1") {
 }
 
 void hydrateWorkspaceSelections();
+void hydrateMobileFamilyPresence();
 
 const linkingConfig = {
   initialRouteName: "Home",
@@ -276,15 +285,35 @@ function ConnectLaunch() {
   const empty = useAtomValue(environmentCatalog.catalogValueAtom, (catalog) =>
     catalog.isReady ? catalog.entries.size === 0 : undefined,
   );
-  const pending = !isSignedIn && (empty === undefined || (empty && !isLoaded));
+  const familyPresence = useAtomValue(familyPresenceAtom);
+  const [familyHydrated, setFamilyHydrated] = useState(familyPresence !== "unknown");
+  const pending = shouldWaitForFamilyPresenceOnLaunch({
+    isSignedIn,
+    empty,
+    isLoaded,
+    familyPresence,
+    familyHydrated,
+  });
   const decided = useRef(false);
   const { colorScheme } = useControlTheme();
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Hydrate saved family location before deciding whether cold launch shows Welcome.
+  useEffect(() => {
+    if (familyHydrated) return;
+    let active = true;
+    void hydrateMobileFamilyPresence().finally(() => {
+      if (active) setFamilyHydrated(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [familyHydrated]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Choose the first route once, even when account restoration outlasts the native splash.
   useLayoutEffect(() => {
     if (decided.current || pending) return;
     decided.current = true;
-    if (!empty || isSignedIn) return;
+    if (!shouldPresentWelcomeOnLaunch({ isSignedIn, empty, familyPresence })) return;
     whenRootNavigationReady(() => {
       // A notification or link already chose its own destination.
       const routes = rootNavigationRef.getRootState()?.routes;
@@ -301,7 +330,7 @@ function ConnectLaunch() {
         }
       });
     });
-  }, [colorScheme, pending, empty, isSignedIn]);
+  }, [colorScheme, pending, empty, isSignedIn, familyPresence]);
 
   return <SplashScreenCoordinator welcomePending={pending} />;
 }

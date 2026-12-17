@@ -1,4 +1,6 @@
+import { StackActions, useNavigation } from "@react-navigation/native";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -29,6 +31,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import type { OpenThread } from "../home/HostPressurePill";
 
 import { AssistantAvatar } from "./AssistantAvatar";
+import { useOwnerFamilyChat, useOwnerFamilyChatCoordinators } from "./familyChatRuntime";
 import {
   buildMemoryReadRequest,
   buildMemorySaveRequest,
@@ -83,13 +86,94 @@ function useAssistantCommand() {
   return { busy: busyKind !== null, busyKind, request };
 }
 
+function FamilyChatsOwnerRow(props: {
+  readonly environmentId: EnvironmentId;
+  readonly onOpen: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const chatCopy = pavraFamilyChatCopy(m);
+  const { snapshot } = useOwnerFamilyChat(props.environmentId, true);
+  const unread = snapshot?.totalUnreadCount ?? 0;
+
+  return (
+    <ListActionRow
+      icon="bubble.left.and.bubble.right"
+      label={chatCopy.familyChats}
+      detail={
+        unread > 0
+          ? gt`${plural(
+              { count: unread },
+              {
+                one: part`${{ count: unread }} unread`,
+                other: part`${{ count: unread }} unread`,
+              },
+            )}`
+          : undefined
+      }
+      onPress={props.onOpen}
+    />
+  );
+}
+
 export function AssistantEntry(props: {
   readonly environmentId: EnvironmentId | null;
   readonly onOpenThread: OpenThread;
 }) {
   const gt = useGT();
+  const m = useMessages();
+  const chatCopy = pavraFamilyChatCopy(m);
+  const navigation = useNavigation();
   const { environments } = useEnvironments();
   const { busy, busyKind, request } = useAssistantCommand();
+  const familyCoordinators = useOwnerFamilyChatCoordinators();
+
+  const eligibleFamilyChatHosts =
+    props.environmentId !== null
+      ? familyCoordinators.chatEligible.filter((host) => host.environmentId === props.environmentId)
+      : familyCoordinators.chatEligible;
+  const singleFamilyChatHost =
+    eligibleFamilyChatHosts.length === 1 ? eligibleFamilyChatHosts[0]! : null;
+
+  const openFamilyChats = (environmentId: EnvironmentId) => {
+    navigation.dispatch(StackActions.push("FamilyChats", { role: "owner", environmentId }));
+  };
+
+  const familyChatsRow =
+    singleFamilyChatHost !== null ? (
+      <View className="border-t border-border-subtle">
+        <FamilyChatsOwnerRow
+          environmentId={singleFamilyChatHost.environmentId}
+          onOpen={() => openFamilyChats(singleFamilyChatHost.environmentId)}
+        />
+      </View>
+    ) : eligibleFamilyChatHosts.length > 1 ? (
+      <View className="border-t border-border-subtle">
+        <Menu
+          accessibilityLabel={chatCopy.familyChats}
+          accessibilityRole="button"
+          title={chatCopy.familyChats}
+          actions={eligibleFamilyChatHosts.map((host) => ({
+            id: host.environmentId,
+            title: host.displayName,
+          }))}
+          onPressAction={({ nativeEvent }) => {
+            const selected = eligibleFamilyChatHosts.find(
+              (host) => host.environmentId === nativeEvent.event,
+            );
+            if (selected) openFamilyChats(selected.environmentId);
+          }}
+        >
+          <View className="bg-grouped-card">
+            <ListRowLayout
+              icon="bubble.left.and.bubble.right"
+              label={chatCopy.familyChats}
+              detail={gt`Computer`}
+            />
+          </View>
+        </Menu>
+      </View>
+    ) : null;
 
   const resolved = resolveMobilePavraTargets({
     environments,
@@ -299,6 +383,7 @@ export function AssistantEntry(props: {
           )}
         </View>
       ) : null}
+      {familyChatsRow}
     </View>
   );
 }

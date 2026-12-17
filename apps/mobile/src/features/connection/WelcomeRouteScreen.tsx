@@ -19,6 +19,7 @@ import { releaseLaunchSplashForWelcome } from "../../lib/launch-splash";
 import { resetRootStack } from "../../lib/root-stack-reset";
 import { rootNavigationRef, whenRootNavigationReady } from "../../lib/rootNavigation";
 import { environmentCatalog } from "../../connection/catalog";
+import { shouldPresentWelcomeAfterSignOut } from "../pavra/familyChat.logic";
 import { useFamilyPresence } from "../pavra/familySessionStore";
 import { accountSheetPresentedAtom, openAccount } from "../layout/account-presentation";
 
@@ -201,6 +202,7 @@ export function WelcomeAfterSignOut() {
   const empty = useAtomValue(environmentCatalog.catalogValueAtom, (catalog) =>
     catalog.isReady ? catalog.entries.size === 0 : undefined,
   );
+  const familyPresence = useFamilyPresence();
   const { colorScheme } = useControlTheme();
   const colors = palettes[colorScheme];
   const accountPresented = useAtomValue(accountSheetPresentedAtom);
@@ -208,13 +210,26 @@ export function WelcomeAfterSignOut() {
   const [cover, setCover] = useState<"hidden" | "fading" | "ready">("hidden");
   const covering = cover !== "hidden";
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clerk and the catalog change outside React; a sign-out that empties the catalog starts the cover.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clerk and the catalog change outside React; a sign-out that empties the catalog starts the cover unless a saved family profile stays active.
   useEffect(() => {
     if (isSignedIn) wasSignedIn.current = true;
-    if (isSignedIn !== false || !empty || !wasSignedIn.current) return;
+    if (familyPresence === "unknown") return;
+    if (
+      !shouldPresentWelcomeAfterSignOut({
+        isSignedIn,
+        empty,
+        wasSignedIn: wasSignedIn.current,
+        familyPresence,
+      })
+    ) {
+      if (isSignedIn === false && empty && familyPresence === "saved") {
+        wasSignedIn.current = false;
+      }
+      return;
+    }
     wasSignedIn.current = false;
     setCover("fading");
-  }, [empty, isSignedIn]);
+  }, [empty, familyPresence, isSignedIn]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the cover until Welcome reports its native presentation has finished.
   useEffect(() => {

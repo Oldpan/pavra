@@ -1,5 +1,13 @@
 import { RegistryContext } from "@effect/atom-react";
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import {
   EnvironmentRegistry,
   EnvironmentSupervisor,
   PrimaryConnectionTarget,
@@ -64,6 +72,8 @@ import { PavraFamilyClientProvider } from "./FamilyContext";
 import { FamilyOwnerChatsPage } from "./FamilyOwnerChatsPage";
 import { FamilyShareExcerptDialog } from "./FamilyShareExcerptDialog";
 import { FamilyStandalonePage } from "./FamilyStandalonePage";
+import { writeStoredFamilyLocationRaw } from "./familyStorage";
+import { Route as PairRoute } from "../routes/pair";
 
 const MOBILE_VIEWPORT = { width: 412, height: 915 } as const;
 const DESKTOP_VIEWPORT = { width: 1280, height: 800 } as const;
@@ -734,10 +744,14 @@ describe("FamilyChat Web UI", () => {
       .toBeVisible();
 
     // Return to list and inspect Me tab (profile + Add environment link)
-    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    const mobileBackButton = screen.getByRole("button", { name: "Back" });
+    await expect.element(mobileBackButton).toBeVisible();
+    await userEvent.click(mobileBackButton);
     await userEvent.click(screen.getByRole("tab", { name: "Me" }));
     await expect.element(screen.getByRole("heading", { name: "小明" })).toBeVisible();
-    await expect.element(screen.getByRole("link", { name: "Add environment" })).toBeVisible();
+    const addEnvironmentLink = screen.getByRole("link", { name: "Add environment" });
+    await expect.element(addEnvironmentLink).toBeVisible();
+    await expect.element(addEnvironmentLink).toHaveAttribute("href", "/pair?addEnvironment=1");
     await expect.element(screen.getByRole("link", { name: "Open Connections" })).toBeVisible();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 1);
 
@@ -836,8 +850,13 @@ describe("FamilyChat Web UI", () => {
       { router: "/family" },
     );
 
-    // 1. Open human 1:1 DM: verify XSS payload renders strictly as plain text and New messages divider appears
+    // 1. Open human 1:1 DM: verify Back button is hidden on >= md 2-pane desktop layout, XSS payload renders strictly as plain text, and New messages divider appears
     await userEvent.click(screen.getByRole("button", { name: /Oldpan/i }));
+    const desktopBackButton = screen.container.querySelector('button[aria-label="Back"]');
+    expect(desktopBackButton).not.toBeNull();
+    expect(getComputedStyle(desktopBackButton!).display).toBe("none");
+    await expect.element(page.elementLocator(desktopBackButton!)).not.toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Back" })).not.toBeInTheDocument();
     await expect.element(screen.getByText(xssPayload)).toBeVisible();
     expect(document.querySelector('img[src="x"]')).toBeNull();
     expect((window as unknown as { __familyXss?: unknown }).__familyXss).toBeUndefined();
@@ -1307,5 +1326,122 @@ describe("FamilyChat Web UI", () => {
 
     sharedController.dispose();
     resetOwnerFamilyChatStateForTests();
+  });
+
+  it("navigates from Me tab Add environment link to /pair?addEnvironment=1 without redirecting back to /family", async () => {
+    await page.viewport(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height);
+    writeStoredFamilyLocationRaw(JSON.stringify({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID }));
+
+    try {
+      const rooms = makeStandardRooms();
+      const createEscapeRouter = (
+        authGateState:
+          | {
+              readonly status: "requires-auth";
+              readonly auth: AuthSessionState["auth"];
+            }
+          | { readonly status: "hosted-static" },
+      ) => {
+        const harness = createFakeFamilyChatHarness({ role: "member", rooms });
+        const rootRoute = createRootRoute({
+          beforeLoad: () => ({ authGateState }),
+          component: () => (
+            <ToastProvider>
+              <PavraFamilyClientProvider
+                client={makeFakeMemberApi()}
+                readStoredLocation={() => ({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID })}
+              >
+                <PavraFamilyChatProvider
+                  createMemberController={({ onRevoked }) => harness.createController(onRevoked)}
+                >
+                  <Outlet />
+                </PavraFamilyChatProvider>
+              </PavraFamilyClientProvider>
+            </ToastProvider>
+          ),
+        });
+        const familyRoute = createRoute({
+          getParentRoute: () => rootRoute,
+          path: "/family",
+          component: FamilyStandalonePage,
+        });
+        const pairRoute = createRoute({
+          getParentRoute: () => rootRoute,
+          path: "/pair",
+          beforeLoad: async (ctx) => {
+            await PairRoute.options.beforeLoad?.(
+              ctx as unknown as Parameters<NonNullable<typeof PairRoute.options.beforeLoad>>[0],
+            );
+          },
+          component: () => <div data-testid="pair-escape-surface">Pairing route</div>,
+        });
+        const connectionsRoute = createRoute({
+          getParentRoute: () => rootRoute,
+          path: "/settings/connections",
+          component: () => <div data-testid="connections-escape-surface">Connections route</div>,
+        });
+        const indexRoute = createRoute({
+          getParentRoute: () => rootRoute,
+          path: "/",
+          component: () => <div data-testid="index-route">Index route</div>,
+        });
+
+        return createRouter({
+          routeTree: rootRoute.addChildren([familyRoute, pairRoute, connectionsRoute, indexRoute]),
+          history: createMemoryHistory({ initialEntries: ["/family"] }),
+          disableGlobalCatchBoundary: true,
+        });
+      };
+
+      // 1. Unauthenticated server mode: clicking Add environment navigates to /pair?addEnvironment=1 and stays there.
+      const requiresAuthRouter = createEscapeRouter({
+        status: "requires-auth",
+        auth: {
+          policy: "remote-reachable",
+          bootstrapMethods: ["one-time-token"],
+          sessionMethods: ["browser-session-cookie"],
+          sessionCookieName: "t3_session",
+        },
+      });
+      await requiresAuthRouter.load();
+      await using authScreen = await render(<RouterProvider router={requiresAuthRouter} />, {
+        router: false,
+      });
+
+      await userEvent.click(authScreen.getByRole("tab", { name: "Me" }));
+      const addEnvLink = authScreen.getByRole("link", { name: "Add environment" });
+      await expect.element(addEnvLink).toHaveAttribute("href", "/pair?addEnvironment=1");
+      await userEvent.click(addEnvLink);
+
+      await expect.element(authScreen.getByText("Pairing route")).toBeVisible();
+      expect(requiresAuthRouter.state.location.pathname).toBe("/pair");
+      expect(requiresAuthRouter.state.location.searchStr).toBe("?addEnvironment=1");
+
+      // Legacy JSON-stringified ?addEnvironment=%221%22 also stays on /pair.
+      await requiresAuthRouter.history.push("/pair?addEnvironment=%221%22");
+      await requiresAuthRouter.load();
+      await expect.element(authScreen.getByText("Pairing route")).toBeVisible();
+      expect(requiresAuthRouter.state.location.pathname).toBe("/pair");
+
+      // Bare /pair without addEnvironment still redirects unpaired family members back to /family.
+      await requiresAuthRouter.navigate({ to: "/pair" });
+      await expect.element(authScreen.getByRole("tab", { name: /Chats/i })).toBeVisible();
+      expect(requiresAuthRouter.state.location.pathname).toBe("/family");
+
+      // 2. Hosted-static / desktop localEnvironmentEnabled:false mode: Add environment redirects to /settings/connections instead of /family.
+      const hostedStaticRouter = createEscapeRouter({ status: "hosted-static" });
+      await hostedStaticRouter.load();
+      await using staticScreen = await render(<RouterProvider router={hostedStaticRouter} />, {
+        router: false,
+      });
+
+      await userEvent.click(staticScreen.getByRole("tab", { name: "Me" }));
+      await userEvent.click(staticScreen.getByRole("link", { name: "Add environment" }));
+
+      await expect.element(staticScreen.getByText("Connections route")).toBeVisible();
+      expect(hostedStaticRouter.state.location.pathname).toBe("/settings/connections");
+    } finally {
+      writeStoredFamilyLocationRaw(null);
+    }
   });
 });

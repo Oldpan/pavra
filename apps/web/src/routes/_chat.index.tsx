@@ -43,7 +43,11 @@ function ChatIndexRouteView() {
   if (authGateState.status === "hosted-static") {
     if (!isReady) return null;
     if (environments.length === 0) {
-      if (hasStoredFamily && !hasAddEnvironmentQueryParam(location.searchStr)) {
+      if (
+        hasStoredFamily &&
+        !hasAddEnvironmentQueryParam(location.searchStr) &&
+        !hasAddEnvironmentQueryParam(location.search)
+      ) {
         return <Navigate to={FAMILY_PAGE_PATH} replace />;
       }
       return <HostedEmptyState />;

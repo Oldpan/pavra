@@ -17,7 +17,9 @@ export const Route = createFileRoute("/pair")({
       };
     }
 
-    const addingEnvironment = hasAddEnvironmentQueryParam(location.searchStr);
+    const addingEnvironment =
+      hasAddEnvironmentQueryParam(location.searchStr) ||
+      hasAddEnvironmentQueryParam(location.search);
     if (
       authGateState.status !== "authenticated" &&
       !addingEnvironment &&

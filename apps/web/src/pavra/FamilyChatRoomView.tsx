@@ -485,6 +485,7 @@ export function FamilyChatRoomView({
               type="button"
               size="icon-sm"
               variant="ghost"
+              className="md:hidden"
               aria-label={gt({ context: "verb, returns to the family chat list" })`Back`}
               onClick={onBack}
             >

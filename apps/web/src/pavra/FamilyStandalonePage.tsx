@@ -47,7 +47,7 @@ function MemberConnectedEnvironmentsCard() {
         <Button
           size="sm"
           variant="outline"
-          render={<Link to="/pair" search={{ [FAMILY_ADD_ENVIRONMENT_PARAM]: "1" } as never} />}
+          render={<Link to="/pair" search={{ [FAMILY_ADD_ENVIRONMENT_PARAM]: 1 } as never} />}
         >
           <PlusIcon aria-hidden />
           <T>Add environment</T>

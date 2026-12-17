@@ -570,11 +570,23 @@ describe("real shared runtime and projectEnvironment.pavraFamilyAdmin wiring", (
 
   it("validates Phase 3 family chat helpers, room filters, read receipts, query params, and shareable excerpts", () => {
     expect(hasAddEnvironmentQueryParam("?addEnvironment=1")).toBe(true);
+    expect(hasAddEnvironmentQueryParam("?addEnvironment=%221%22")).toBe(true);
+    expect(hasAddEnvironmentQueryParam("?addEnvironment=true")).toBe(true);
     expect(hasAddEnvironmentQueryParam("foo=bar&addEnvironment=1")).toBe(true);
+    expect(hasAddEnvironmentQueryParam("foo=bar&addEnvironment=%221%22")).toBe(true);
     expect(hasAddEnvironmentQueryParam("?addEnvironment=0")).toBe(false);
+    expect(hasAddEnvironmentQueryParam("?addEnvironment=false")).toBe(false);
     expect(hasAddEnvironmentQueryParam("")).toBe(false);
+    expect(hasAddEnvironmentQueryParam(null)).toBe(false);
+    expect(hasAddEnvironmentQueryParam(undefined)).toBe(false);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: 1 })).toBe(true);
     expect(hasAddEnvironmentQueryParam({ addEnvironment: "1" })).toBe(true);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: '"1"' })).toBe(true);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: true })).toBe(true);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: "true" })).toBe(true);
     expect(hasAddEnvironmentQueryParam({ addEnvironment: "0" })).toBe(false);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: 0 })).toBe(false);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: false })).toBe(false);
 
     expect(validateFamilyRoomTitle("  Weekend Plans  ")).toEqual({
       ok: true,

@@ -18,7 +18,7 @@ On Mac, [verify](AGENTS.t3.md#verifying) the same SHA in Electron and the Androi
 
 ## Release
 
-Deploy or publish only when requested. Update only affected hosts and clients.
+When the user requests a Pavra upgrade, [upgrade Spark, Mac and Android together](docs/operations/pavra.md#upgrade-pavra-together) from the same verified product commit unless the user narrows the scope. Include the running Spark coordinator even when Mac leads the release. A merge, development checkout or signing run alone does not authorize deployment. Public releases still require an explicit request.
 
 For [Android releases](docs/operations/pavra.md#publish-an-android-release), build on Mac, sign and run privacy checks on Spark, then test a fresh install and an in-place upgrade on Mac. Publish to GitHub Releases. Verify anonymous downloads and update detection from the previous version.
 

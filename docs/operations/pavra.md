@@ -2,6 +2,17 @@
 
 Use the `pavra/main` branch for Pavra. The fork's `main` branch tracks [pingdotgg/t3code](https://github.com/pingdotgg/t3code) without product changes. The upstream baseline for this build is [52ae0ebe5](https://github.com/pingdotgg/t3code/commit/52ae0ebe542ddd2b499d2d7d0ce3254665d02bec), checked on 2026-12-16 UTC.
 
+## Upgrade Pavra together
+
+Mac coordinates each requested upgrade of the Spark assistant host, the Mac desktop app with its member daemon, and the Android client. Use one verified product commit for all three unless the user specifies a narrower scope. A code merge alone leaves running installations unchanged. Publish an Android release only when explicitly requested.
+
+1. Record the target commit and each installed revision. On Spark, check the running service and its `host/current/REVISION` file. The development checkout can be ahead of the installed host. When bringing Spark up to an existing Android release, use the commit behind its release tag.
+2. Build and test that commit in isolation on Mac and Spark. Verify compatibility in both directions during the transition. Stage the Spark runtime beside the active release and rehearse any migrations with a disposable profile. Prepare the [Mac app](#open-the-mac-app) and [Android package](#build-the-android-client) before switching.
+3. Wait for an idle window. Check active runs, pending approvals and imminent scheduled work again just before stopping the coordinator. Leave the relay running. Keep the prior runtime, the original profile and a private database recovery point on Spark.
+4. Confirm the old process has exited before taking a database snapshot or switching releases. On a requested stop, systemd can report exit 130 as a failure. Inspect the exit reason, PID and remaining processes before clearing that unit's failure. Never run two coordinators against one profile.
+5. Start the new host. Verify the running revision, database, assistant identity, memory, schedules, pairings and project grants. Check both directions over the existing relay. If startup fails before any new work, stop the new host and recover the prior runtime and matching database. Never overwrite newer work with an older snapshot.
+6. Update the Mac member and complete the authorized [Android rollout](#publish-an-android-release). Verify reconnection and in-app upgrade from the last signed version. Report the active revisions, published version, device checks and any outstanding steps separately.
+
 ## Open the Mac app
 
 Use Node 26.14.0 and pnpm 12.26.0. On a fresh clone, run `pnpm install --frozen-lockfile --ignore-scripts`. From the repository root, prepare once and repeat after source changes.

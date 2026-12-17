@@ -40,7 +40,7 @@ Pavra downloads the APK to its private cache and verifies the package, version, 
 
 ## Invite family members
 
-Family access covers a member's profile and registered devices. The personal assistant, its memory, projects, terminals and machine controls stay private. Joining does not sign anyone into a T3 environment or turn their computer into an execution machine. Family chat and shared tasks are still part of the [family collaboration design](pavra-family.md).
+Family access covers a member's profile, registered devices and family chats. The owner's personal assistant, private memory, projects, terminals and machine controls stay private. Joining does not sign anyone into a T3 environment or turn their computer into an execution machine. Expandable family tasks, machine supervision and shared execution remain part of the [family collaboration design](pavra-family.md).
 
 1. As the owner, open **Settings → Family** on a client with management access to the coordinator. Select the coordinator if several are connected. Create a one-time invitation and share the QR code or key privately with one person. The key is shown once and expires after 24 hours. Revoke an unused invitation before replacing a lost key.
 2. On a new device, choose **Join a family** or open **Settings → Family**. Scan the invitation in Pavra on Android or paste the complete key. Check the host fingerprint with the owner, read the permission notice, enter a nickname and optionally choose an avatar. Members can have the same nickname. Reopen the profile on the same installation or browser profile.
@@ -48,6 +48,17 @@ Family access covers a member's profile and registered devices. The personal ass
 4. Remove a lost device from another signed-in device or ask the owner to remove it. Removing or signing out of the last device removes the membership and cancels pending device invitations. Joining again requires a new owner invitation. Clearing local browser or app data alone leaves the registration on the coordinator.
 
 Ordinary pairing links and family keys serve separate purposes. Keep both out of logs, screenshots, URLs shared in public and online QR services. An offline coordinator cannot approve a device. Reconnect and refresh before issuing another invitation. Older coordinators and execution machines cannot manage family membership. Each installation remembers one family at a time.
+
+### Family chat and mentions
+
+Unpaired family members get **Chats, Tasks and Me** (`聊天、任务、我的`) without pairing a T3 environment, both on Android and at standalone `/family` on web and desktop. The owner keeps the full T3 workspace and opens **Family chats** from the sidebar (or **Settings → Family**) on web and desktop, and from the assistant or **Settings → Family** on Android. Pending devices stay limited to approval and profile recovery until confirmed.
+
+- **Human chats and receipts.** Human 1:1 direct messages, group chats and side topics preserve server-verified sender identity and per-member read receipts, with offline queueing and idempotent retry. The owner is not automatically added to other members' private 1:1 human chats. Removing a member leaves existing 1:1 histories read-only.
+- **Explicit `@Pavra` mentions.** Plain human chat never invokes an AI model. Only an explicitly selected `@Pavra` mention triggers an isolated reply; raw typed or pasted `@` text, email addresses, file paths, code blocks, quotes and assistant outputs never invoke a model. In groups and side topics, `@Pavra` is available only while the owner is a participant and has enabled assistant participation for that room.
+- **Isolated replies.** Direct Pavra chats and enabled group or topic `@Pavra` replies use the coordinator's configured assistant model in an isolated, text-only context without the owner's private chats, memory, working directories or workspace tools.
+- **Share from a personal side chat.** Sharing from an owner's personal side chat creates a brand-new family topic containing only explicitly confirmed plain-text excerpts and optional allowlisted files, without inheriting private history, working directories, thread links or machine permissions.
+
+**Tasks** currently provides an **Ask Pavra** shortcut to a member's direct Pavra chat. Expandable multi-thread family tasks, machine supervisor mentions and dispatch, cross-machine model and execution splitting, and Dreaming remain part of the [family collaboration design](pavra-family.md) and are not shipped yet.
 
 ## Pair a device
 
@@ -255,6 +266,7 @@ Use `"$OUT/assets/update.json#$label"` as the file argument. Verify that the Git
 - Older hosts keep the conversation-based feed and workspace. Clients request journal and space data only when advertised. Subgoals and reminders require a host with goal tracking. Older clients show a flat list of goals. Side-chat tasks need coordinator support. Verify both directions before upgrading a mixed fleet.
 
 - Progress checks and saved results need an updated host and client. Each chat can have 32 check schedules and keeps up to 96 recent checks and 100 saved results. The assistant can hold 512 saved results across chats. Machine reports load in pages of up to 24 on a coordinator that supports the overview.
+- Family chat requires an updated coordinator and client. Older coordinators continue supporting family profiles and device management without family chat. Isolated family replies exclude OpenCode and fail closed when a selected provider's host hooks, MCP servers or local instruction files cannot be suppressed. Family messages render as plain text, shared files are verified against allowlisted formats up to 2 MiB each, and room history prunes oldest entries to stay bounded.
 
 - The encrypted transport buffers individual HTTP bodies up to 32 MiB. Original file, media and permission limits still apply. Large video streaming and unbounded responses are outside this mode.
 - Mac and Android use local previews for signed media. The Mac HTML preview is static and strips scripts and remote subresources. Interactive MCP frames and Android multi-resource EPUB previews require a direct connection. Verify voice, live device streams, iOS and Nitro separately before relying on them over the relay.

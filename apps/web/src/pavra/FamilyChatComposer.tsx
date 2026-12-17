@@ -95,7 +95,13 @@ export function FamilyChatComposer({
   }
 
   const permittedCandidates = permittedCandidatesForRoom(room, mentionCandidates);
-  const detectedTrigger = detectFamilyMentionTrigger(text, cursor, mentions);
+  const permittedTargetKeys = new Set(
+    permittedCandidates.map((candidate) => familyMentionTargetKey(candidate.target)),
+  );
+  const activeMentions = mentions.filter((mention) =>
+    permittedTargetKeys.has(familyMentionTargetKey(mention.target)),
+  );
+  const detectedTrigger = detectFamilyMentionTrigger(text, cursor, activeMentions);
   const trigger =
     detectedTrigger !== null && detectedTrigger.rangeStart !== pickerDismissedAt
       ? detectedTrigger
@@ -118,7 +124,7 @@ export function FamilyChatComposer({
   };
 
   const handleTextChange = (nextText: string, nextCursor: number) => {
-    const nextMentions = reconcileFamilyMentionsOnTextChange(text, nextText, mentions);
+    const nextMentions = reconcileFamilyMentionsOnTextChange(text, nextText, activeMentions);
     setText(nextText);
     setCursor(nextCursor);
     setMentions(nextMentions);
@@ -129,7 +135,7 @@ export function FamilyChatComposer({
 
   const handleSelectCandidate = (candidate: PavraFamilyMentionCandidate) => {
     if (trigger === null) return;
-    const outcome = insertFamilyMention({ text, mentions }, trigger, candidate, {
+    const outcome = insertFamilyMention({ text, mentions: activeMentions }, trigger, candidate, {
       replaceExistingInvocable: false,
     });
     if (!outcome.applied) {
@@ -153,7 +159,9 @@ export function FamilyChatComposer({
   };
 
   const handleRemoveChip = (mention: FamilyComposerMention) => {
-    const next = removeFamilyMention({ text, mentions }, mention.target, { removeText: true });
+    const next = removeFamilyMention({ text, mentions: activeMentions }, mention.target, {
+      removeText: true,
+    });
     setText(next.text);
     setMentions(next.mentions);
     setCursor(Math.min(cursor, next.text.length));
@@ -182,7 +190,7 @@ export function FamilyChatComposer({
       }
       return;
     }
-    const structuredMentions = buildFamilyMentionInputs(validated.value, mentions);
+    const structuredMentions = buildFamilyMentionInputs(validated.value, activeMentions);
     onSend({
       text: validated.value,
       mentions: structuredMentions,
@@ -324,14 +332,14 @@ export function FamilyChatComposer({
           </div>
         ) : null}
 
-        {mentions.length > 0 ? (
+        {activeMentions.length > 0 ? (
           <div
             aria-label={copy.mentioning}
             className="flex flex-wrap items-center gap-1.5"
             data-family-mention-chips="true"
           >
             <span className="text-xs font-medium text-muted-foreground">{copy.mentioning}:</span>
-            {mentions.map((mention) => {
+            {activeMentions.map((mention) => {
               const isAi = isInvocableMentionTarget(mention.target);
               return (
                 <Badge

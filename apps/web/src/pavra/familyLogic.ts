@@ -1,5 +1,6 @@
 import { PAVRA_FAMILY_KEY_PREFIX } from "@t3tools/client-runtime/pavra/family";
 import type { FamilyChatResolvedRoom } from "@t3tools/client-runtime/pavra/familyChatStore";
+import { isLocalWorkspaceMessage } from "@t3tools/client-runtime/pavra/workspace";
 import {
   PAVRA_FAMILY_DEVICE_LABEL_MAX,
   PAVRA_FAMILY_EXCERPT_LABEL_MAX_CHARS,
@@ -22,6 +23,7 @@ import {
   type PavraFamilyMessage,
   type PavraFamilyRoomDetail,
   type PavraFamilySharedFileMimeType,
+  type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
@@ -291,7 +293,11 @@ function isAllowlistedSharedAttachment(
 
 export function extractShareableSideChatItems(
   items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
-  labels: { readonly ownerLabel: string; readonly assistantLabel: string },
+  options: {
+    readonly sourceThreadId: ThreadId;
+    readonly ownerLabel: string;
+    readonly assistantLabel: string;
+  },
 ): {
   readonly excerpts: readonly ShareableSideChatExcerpt[];
   readonly files: readonly ShareableSideChatFile[];
@@ -301,6 +307,7 @@ export function extractShareableSideChatItems(
   const seenFileKeys = new Set<string>();
 
   for (const projected of items) {
+    if (!isLocalWorkspaceMessage(projected, options.sourceThreadId)) continue;
     const { item } = projected;
     if (item.type !== "user_message" && item.type !== "assistant_message") continue;
     if (item.type === "assistant_message" && item.streaming) continue;
@@ -311,7 +318,7 @@ export function extractShareableSideChatItems(
         id: projected.sourceItemId,
         messageId: item.messageId,
         role: item.type === "user_message" ? "user" : "assistant",
-        label: item.type === "user_message" ? labels.ownerLabel : labels.assistantLabel,
+        label: item.type === "user_message" ? options.ownerLabel : options.assistantLabel,
         text: cleanText,
       });
     }
@@ -340,4 +347,12 @@ export function formatFamilyByteSize(sizeBytes: number): string {
   if (sizeBytes < 1024) return `${sizeBytes} B`;
   if (sizeBytes < 1024 * 1024) return `${(sizeBytes / 1024).toFixed(1)} KB`;
   return `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function sanitizeFamilyDownloadFilename(raw: string): string {
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F/\\:*?"<>|]/g, "_").trim();
+  if (cleaned.length === 0 || /^\.+$/.test(cleaned)) {
+    return "family-file";
+  }
+  return cleaned.slice(0, 180);
 }

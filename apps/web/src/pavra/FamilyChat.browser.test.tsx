@@ -960,10 +960,12 @@ describe("FamilyChat Web UI", () => {
     });
 
     // StrictMode mount -> unmount -> remount safety
+    const memberApi = makeFakeMemberApi();
+    const forgetLocalSpy = vi.spyOn(memberApi, "forgetLocal");
     await using screen = await render(
       <StrictMode>
         <PavraFamilyClientProvider
-          client={makeFakeMemberApi()}
+          client={memberApi}
           readStoredLocation={() => ({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID })}
         >
           <PavraFamilyChatProvider
@@ -1005,10 +1007,13 @@ describe("FamilyChat Web UI", () => {
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
     await expect.element(screen.getByText("Waiting for connection…")).toBeVisible();
 
-    // Revocation event immediately wipes chat and returns to signed-out notice
+    // Revocation event immediately wipes chat, clears persisted local storage, and returns to signed-out notice
     harness.emitEvent({ type: "revoked" });
     await expect.element(screen.getByText(/Access on this device was revoked/i)).toBeVisible();
     await expect.element(screen.getByText("Offline draft")).not.toBeInTheDocument();
+    await vi.waitFor(() => {
+      expect(forgetLocalSpy).toHaveBeenCalledTimes(1);
+    });
 
     // Phase 2 coordinator degradation: chatSupported: false notice while Me tab keeps working
     const phase2Harness = createFakeFamilyChatHarness({
@@ -1128,18 +1133,49 @@ describe("FamilyChat Web UI", () => {
       });
     });
 
+    // Stale composer mention pruning: pick @Pavra while enabled, then disable assistantEnabled mid-draft
+    await userEvent.keyboard("{Escape}");
+    const ownerInput = pageScreen.getByLabelText("Family chat message");
+    await userEvent.click(ownerInput);
+    await userEvent.keyboard("@Pav");
+    await userEvent.click(pageScreen.getByRole("option", { name: /Pavra/i }));
+    await expect
+      .element(pageScreen.getByRole("button", { name: "Remove mention Pavra" }))
+      .toBeVisible();
+
+    ownerHarness.emitEvent({
+      type: "room.upsert",
+      room: {
+        ...groupOff,
+        assistantEnabled: false,
+      },
+    });
+    await expect
+      .element(pageScreen.getByRole("button", { name: "Remove mention Pavra" }))
+      .not.toBeInTheDocument();
+    await userEvent.click(pageScreen.getByRole("button", { name: "Send" }));
+    await vi.waitFor(() => {
+      const sent = ownerHarness.sentCommands.find((cmd) => cmd.command === "sendMessage");
+      expect(sent).toBeDefined();
+      expect(sent?.mentions).toEqual([]);
+    });
+
     // 4. Owner safe "Share to family topic" confirmation flow
     const onShared = vi.fn();
     const onClose = vi.fn();
+    const sideThreadId = ThreadId.make("pavra-side-1");
+    const delegatedThreadId = ThreadId.make("pavra-work-child");
     const sideThreadItems: readonly OrchestrationV2ProjectedTurnItem[] = [
       {
         position: 0,
         visibility: "local",
         sourceItemId: "item-1" as never,
-        sourceThreadId: ThreadId.make("pavra-side-1"),
+        sourceThreadId: sideThreadId,
         item: {
           id: "item-1" as never,
+          threadId: sideThreadId,
           type: "user_message",
+          status: "completed",
           messageId: "msg-private" as never,
           text: "Private question with secret context",
           attachments: [],
@@ -1149,10 +1185,12 @@ describe("FamilyChat Web UI", () => {
         position: 1,
         visibility: "local",
         sourceItemId: "item-2" as never,
-        sourceThreadId: ThreadId.make("pavra-side-1"),
+        sourceThreadId: sideThreadId,
         item: {
           id: "item-2" as never,
+          threadId: sideThreadId,
           type: "assistant_message",
+          status: "completed",
           messageId: "msg-answer" as never,
           text: "Clean summary safe to share with family.",
           streaming: false,
@@ -1174,6 +1212,30 @@ describe("FamilyChat Web UI", () => {
           ],
         } as never,
       },
+      {
+        position: 2,
+        visibility: "local",
+        sourceItemId: "item-delegated" as never,
+        sourceThreadId: delegatedThreadId,
+        item: {
+          id: "item-delegated" as never,
+          threadId: delegatedThreadId,
+          type: "assistant_message",
+          status: "completed",
+          messageId: "msg-delegated" as never,
+          text: "Secret delegated workspace output",
+          streaming: false,
+          attachments: [
+            {
+              id: "att-delegated" as never,
+              type: "image",
+              name: "secret-work.png",
+              mimeType: "image/png",
+              sizeBytes: 1024,
+            },
+          ],
+        } as never,
+      },
     ];
 
     await using _shareScreen = await render(
@@ -1181,7 +1243,7 @@ describe("FamilyChat Web UI", () => {
         <RegistryContext.Provider value={ownerEnv.registry}>
           <FamilyShareExcerptDialog
             environmentId={ownerEnv.sparkId}
-            sourceThreadId={ThreadId.make("pavra-side-1")}
+            sourceThreadId={sideThreadId}
             initialTitle="Weekend Trip"
             initialMessageId="msg-answer"
             itemsOverride={sideThreadItems}
@@ -1194,9 +1256,13 @@ describe("FamilyChat Web UI", () => {
       { router: "/" },
     );
 
-    // Unsafe SVG is excluded; allowlisted PNG is present but unchecked by default
+    // Unsafe SVG and delegated cross-thread items/files are excluded; allowlisted PNG is unchecked by default
     await expect.element(page.getByText("itinerary.png")).toBeVisible();
     await expect.element(page.getByText("unsafe.svg")).not.toBeInTheDocument();
+    await expect.element(page.getByText("secret-work.png")).not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Secret delegated workspace output"))
+      .not.toBeInTheDocument();
     // Only the tapped message is pre-checked (1 / 6), NOT select-all
     await expect.element(page.getByText("1 / 6")).toBeVisible();
 
@@ -1206,7 +1272,17 @@ describe("FamilyChat Web UI", () => {
     // Select participant 小明, confirm privacy notice checkbox
     await userEvent.click(page.getByRole("checkbox", { name: /小明/ }));
     await expect.element(submitButton).toBeDisabled();
-    await userEvent.click(page.getByRole("checkbox", { name: /I have reviewed the 1 excerpt/i }));
+    const confirmCheckbox = page.getByRole("checkbox", { name: /I have reviewed the 1 excerpt/i });
+    await userEvent.click(confirmCheckbox);
+    await expect.element(submitButton).toBeEnabled();
+
+    // Editing share options after ticking confirmation invalidates confirmation until re-confirmed
+    const shareAiSwitch = page.getByRole("switch", { name: "Allow Pavra to reply in this group" });
+    await userEvent.click(shareAiSwitch);
+    await expect.element(submitButton).toBeDisabled();
+    await userEvent.click(shareAiSwitch);
+    await expect.element(submitButton).toBeDisabled();
+    await userEvent.click(confirmCheckbox);
     await expect.element(submitButton).toBeEnabled();
 
     await userEvent.click(submitButton);

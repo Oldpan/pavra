@@ -46,6 +46,7 @@ import { environmentAtomList, environmentIdsKey } from "../state/environmentAtom
 import { useEnvironments } from "../state/environments";
 import { projectEnvironment } from "../state/projects";
 import { usePavraFamilyRuntime } from "./FamilyContext";
+import { sanitizeFamilyDownloadFilename } from "./familyLogic";
 
 export const EMPTY_FAMILY_CHAT_SNAPSHOT: FamilyChatSnapshot = Object.freeze({
   role: "member",
@@ -481,11 +482,6 @@ export function useOwnerFamilyChatController(input: {
   return lease?.controller ?? null;
 }
 
-function sanitizeDownloadFilename(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001F\u007F/\\:*?"<>|]/g, "_").trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 180) : "family-file";
-}
-
 export function saveDownloadedFamilyFile(
   file: DownloadedFamilyFile,
   fallbackName: string,
@@ -494,11 +490,12 @@ export function saveDownloadedFamilyFile(
   const doc = ownerWindow.document;
   const copy = new Uint8Array(file.bytes.byteLength);
   copy.set(file.bytes);
-  const blob = new Blob([copy], { type: file.mimeType });
+  // Always use an inert download-only MIME type so the object URL cannot render active content.
+  const blob = new Blob([copy], { type: "application/octet-stream" });
   const objectUrl = URL.createObjectURL(blob);
   const anchor = doc.createElement("a");
   anchor.href = objectUrl;
-  anchor.download = sanitizeDownloadFilename(file.filename ?? fallbackName);
+  anchor.download = sanitizeFamilyDownloadFilename(file.filename ?? fallbackName);
   anchor.rel = "noopener noreferrer";
   doc.body.appendChild(anchor);
   anchor.click();

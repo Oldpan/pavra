@@ -144,6 +144,7 @@ export function FamilyShareExcerptDialog({
   const turnItems = itemsOverride ?? liveItems;
 
   const extracted = extractShareableSideChatItems(turnItems, {
+    sourceThreadId,
     ownerLabel: copy.ownerBadge,
     assistantLabel: assistantDisplayName?.trim() || PAVRA.name,
   });
@@ -221,6 +222,7 @@ export function FamilyShareExcerptDialog({
         [excerpt.id]: { ...prev, ...patch },
       };
     });
+    setConfirmed(false);
     setErrorText(null);
   };
 
@@ -234,6 +236,7 @@ export function FamilyShareExcerptDialog({
       }
       return current.filter((key) => key !== fileKey);
     });
+    setConfirmed(false);
     setErrorText(null);
   };
 
@@ -245,6 +248,7 @@ export function FamilyShareExcerptDialog({
           : [...current, memberId]
         : current.filter((id) => id !== memberId),
     );
+    setConfirmed(false);
     setErrorText(null);
   };
 
@@ -562,7 +566,11 @@ export function FamilyShareExcerptDialog({
                 checked={assistantEnabled}
                 disabled={busy}
                 aria-label={copy.allowPavraInGroup}
-                onCheckedChange={setAssistantEnabled}
+                onCheckedChange={(next) => {
+                  setAssistantEnabled(next);
+                  setConfirmed(false);
+                  setErrorText(null);
+                }}
               />
             </div>
 

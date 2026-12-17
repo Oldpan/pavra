@@ -660,11 +660,18 @@ export function useFamilyMemberSession(): FamilyMemberSessionController {
   };
 
   const markRevoked = () => {
+    const revokedLocationKey = viewLocationKey(viewRef.current);
     generationRef.current += 1;
     refreshInFlightRef.current = false;
     mutationInFlightRef.current = false;
     setBusyAction(null);
     applySignedOut(revokedNotice());
+    if (
+      revokedLocationKey !== null &&
+      familyLocationKey(readStoredLocation()) === revokedLocationKey
+    ) {
+      void familyApi.forgetLocal().catch(() => undefined);
+    }
   };
 
   return {

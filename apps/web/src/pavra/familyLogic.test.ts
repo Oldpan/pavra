@@ -72,6 +72,7 @@ import {
   isRevealedInvitationStillActive,
   resolveFamilyRoomAvatar,
   resolveFamilyRoomDisplayTitle,
+  sanitizeFamilyDownloadFilename,
   sanitizeMultilineExcerptDraft,
   validateFamilyDeviceLabel,
   validateFamilyExcerptLabel,
@@ -716,16 +717,20 @@ describe("real shared runtime and projectEnvironment.pavraFamilyAdmin wiring", (
     });
     expect(readStatus).toEqual({ kind: "group", readers: [memberEntry] });
 
+    const sideThreadId = ThreadId.make("pavra-side-1");
+    const otherThreadId = ThreadId.make("pavra-work-other");
     const extracted = extractShareableSideChatItems(
       [
         {
           position: 0,
           visibility: "local",
           sourceItemId: "item-1" as never,
-          sourceThreadId: "pavra-side-1" as never,
+          sourceThreadId: sideThreadId,
           item: {
             id: "item-1" as never,
+            threadId: sideThreadId,
             type: "user_message",
+            status: "completed",
             messageId: "msg-1" as never,
             text: "Plan the weekend trip",
             attachments: [
@@ -757,17 +762,43 @@ describe("real shared runtime and projectEnvironment.pavraFamilyAdmin wiring", (
           position: 1,
           visibility: "local",
           sourceItemId: "item-2" as never,
-          sourceThreadId: "pavra-side-1" as never,
+          sourceThreadId: sideThreadId,
           item: {
             id: "item-2" as never,
+            threadId: sideThreadId,
             type: "assistant_message",
+            status: "running",
             messageId: "msg-2" as never,
             text: "Still streaming...",
             streaming: true,
           } as never,
         },
+        {
+          position: 2,
+          visibility: "local",
+          sourceItemId: "item-delegated" as never,
+          sourceThreadId: otherThreadId,
+          item: {
+            id: "item-delegated" as never,
+            threadId: otherThreadId,
+            type: "assistant_message",
+            status: "completed",
+            messageId: "msg-delegated" as never,
+            text: "Cross-thread private work output that must never leak",
+            streaming: false,
+            attachments: [
+              {
+                id: "att-cross-thread" as never,
+                type: "image",
+                name: "secret-work.png",
+                mimeType: "image/png",
+                sizeBytes: 1024,
+              },
+            ],
+          } as never,
+        },
       ],
-      { ownerLabel: "Owner", assistantLabel: "Pavra" },
+      { sourceThreadId: sideThreadId, ownerLabel: "Owner", assistantLabel: "Pavra" },
     );
     expect(extracted.excerpts).toHaveLength(1);
     expect(extracted.excerpts[0]?.text).toBe("Plan the weekend trip");
@@ -775,5 +806,10 @@ describe("real shared runtime and projectEnvironment.pavraFamilyAdmin wiring", (
     expect(formatFamilyByteSize(512)).toBe("512 B");
     expect(formatFamilyByteSize(2048)).toBe("2.0 KB");
     expect(formatFamilyByteSize(2 * 1024 * 1024)).toBe("2.00 MB");
+    expect(sanitizeFamilyDownloadFilename(".")).toBe("family-file");
+    expect(sanitizeFamilyDownloadFilename("..")).toBe("family-file");
+    expect(sanitizeFamilyDownloadFilename(" ... ")).toBe("family-file");
+    expect(sanitizeFamilyDownloadFilename("")).toBe("family-file");
+    expect(sanitizeFamilyDownloadFilename("../report:2026.pdf")).toBe(".._report_2026.pdf");
   });
 });

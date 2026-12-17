@@ -7,7 +7,7 @@ import type {
 } from "@t3tools/contracts";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { LaptopIcon, LogOutIcon, PencilIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Badge } from "~/components/ui/badge";
@@ -100,11 +100,41 @@ function viewLocationKey(view: MemberViewState): string | null {
   return null;
 }
 
-export function FamilyMemberView({ embedded = false }: { readonly embedded?: boolean }) {
+export type FamilyMemberViewState = MemberViewState;
+
+export interface FamilyMemberSessionController {
+  readonly view: MemberViewState;
+  readonly transientError: string | null;
+  readonly logoutError: string | null;
+  readonly busyAction: string | null;
+  readonly confirmAction: MemberConfirmAction | null;
+  readonly editProfileOpen: boolean;
+  readonly setConfirmAction: (action: MemberConfirmAction | null) => void;
+  readonly setEditProfileOpen: (open: boolean) => void;
+  readonly dismissSignedOutNotice: () => void;
+  readonly hideRevealedInvitation: () => void;
+  readonly retryRestore: () => void;
+  readonly refresh: () => void;
+  readonly markRevoked: () => void;
+  readonly submitJoinOrClaim: (
+    invitation: PavraFamilyInvitation,
+    input: FamilyJoinSubmitInput,
+  ) => Promise<string | null>;
+  readonly sendDeviceCommand: (options: {
+    readonly actionKey: string;
+    readonly command: DeviceCommand;
+    readonly signedOutNotice: FamilySignedOutNotice;
+    readonly successToast?: string;
+    readonly inlineError?: boolean;
+  }) => Promise<string | null>;
+  readonly confirmDestructiveAction: () => void;
+  readonly revokedNotice: () => FamilySignedOutNotice;
+}
+
+export function useFamilyMemberSession(): FamilyMemberSessionController {
   const gt = useGT();
   const m = useMessages();
   const ownerWindow = useOwnerWindow();
-  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const { familyApi, readStoredLocation, subscribeStoredLocation, pendingPollIntervalMs } =
     usePavraFamilyRuntime();
 
@@ -629,6 +659,71 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
     });
   };
 
+  const markRevoked = () => {
+    generationRef.current += 1;
+    refreshInFlightRef.current = false;
+    mutationInFlightRef.current = false;
+    setBusyAction(null);
+    applySignedOut(revokedNotice());
+  };
+
+  return {
+    view,
+    transientError,
+    logoutError,
+    busyAction,
+    confirmAction,
+    editProfileOpen,
+    setConfirmAction,
+    setEditProfileOpen,
+    dismissSignedOutNotice: () => commitView({ kind: "signedOut", notice: null }),
+    hideRevealedInvitation: () => {
+      const current = viewRef.current;
+      if (current.kind === "active") {
+        commitView({ ...current, revealedInvitation: null });
+      }
+    },
+    retryRestore: () => startRestore(readStoredLocation()),
+    refresh: handleManualRefresh,
+    markRevoked,
+    submitJoinOrClaim: runJoinOrClaim,
+    sendDeviceCommand: runDeviceCommand,
+    confirmDestructiveAction: handleConfirmDestructiveAction,
+    revokedNotice,
+  };
+}
+
+export function FamilyMemberSessionBody({
+  controller,
+  embedded = false,
+  footer,
+}: {
+  readonly controller: FamilyMemberSessionController;
+  readonly embedded?: boolean;
+  readonly footer?: ReactNode;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const {
+    view,
+    transientError,
+    logoutError,
+    busyAction,
+    confirmAction,
+    editProfileOpen,
+    setConfirmAction,
+    setEditProfileOpen,
+    dismissSignedOutNotice,
+    hideRevealedInvitation,
+    retryRestore,
+    refresh,
+    submitJoinOrClaim,
+    sendDeviceCommand,
+    confirmDestructiveAction,
+    revokedNotice,
+  } = controller;
+
   if (view.kind === "booting") {
     return (
       <div
@@ -660,12 +755,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
           ) : null}
           {view.origin ? <FamilyOriginSummary origin={view.origin} /> : null}
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              disabled={busy}
-              onClick={() => startRestore(readStoredLocation())}
-            >
+            <Button type="button" size="sm" disabled={busy} onClick={retryRestore}>
               <RefreshIcon size="md" />
               <T>Try again</T>
             </Button>
@@ -690,7 +780,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         <MemberConfirmDialog
           action={confirmAction}
           busy={busy}
-          onConfirm={handleConfirmDestructiveAction}
+          onConfirm={confirmDestructiveAction}
           onClose={() => setConfirmAction(null)}
         />
       </>
@@ -703,8 +793,8 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         embedded={embedded}
         notice={view.notice}
         busy={busyAction !== null}
-        onDismissNotice={() => commitView({ kind: "signedOut", notice: null })}
-        onSubmit={runJoinOrClaim}
+        onDismissNotice={dismissSignedOutNotice}
+        onSubmit={submitJoinOrClaim}
       />
     );
   }
@@ -721,9 +811,9 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
           refreshing={busyAction === "refresh"}
           cancelling={busyAction === "cancelPending"}
           forgetting={busyAction === "forgetLocal"}
-          onCheckStatus={handleManualRefresh}
+          onCheckStatus={refresh}
           onCancel={() =>
-            void runDeviceCommand({
+            void sendDeviceCommand({
               actionKey: "cancelPending",
               command: { action: "logout", deviceId: view.session.deviceId },
               signedOutNotice: { variant: "info", text: gt`Pending device setup cancelled.` },
@@ -739,7 +829,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         <MemberConfirmDialog
           action={confirmAction}
           busy={busy}
-          onConfirm={handleConfirmDestructiveAction}
+          onConfirm={confirmDestructiveAction}
           onClose={() => setConfirmAction(null)}
         />
       </>
@@ -760,13 +850,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
           </AlertTitle>
           <AlertDescription>{transientError}</AlertDescription>
           <AlertAction>
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={busy}
-              onClick={handleManualRefresh}
-            >
+            <Button type="button" size="xs" variant="outline" disabled={busy} onClick={refresh}>
               <T>Retry</T>
             </Button>
           </AlertAction>
@@ -804,7 +888,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
               variant="outline"
               disabled={busy}
               aria-busy={busyAction === "refresh"}
-              onClick={handleManualRefresh}
+              onClick={refresh}
             >
               <RefreshIcon refreshing={busyAction === "refresh"} size="md" />
               <T>Refresh</T>
@@ -837,21 +921,16 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         revealedInvitation={revealedInvitation}
         busyAction={busyAction}
         onCreateDeviceInvite={() =>
-          void runDeviceCommand({
+          void sendDeviceCommand({
             actionKey: "inviteDevice",
             command: { action: "inviteDevice", deviceId: session.deviceId },
             signedOutNotice: revokedNotice(),
           })
         }
-        onHideRevealed={() => {
-          const current = viewRef.current;
-          if (current.kind === "active") {
-            commitView({ ...current, revealedInvitation: null });
-          }
-        }}
+        onHideRevealed={hideRevealedInvitation}
         onRequestRevokeInvite={(inviteId) => setConfirmAction({ kind: "revokeInvite", inviteId })}
         onConfirmCode={(code) =>
-          runDeviceCommand({
+          sendDeviceCommand({
             actionKey: "confirm",
             command: { action: "confirm", deviceId: session.deviceId, code },
             signedOutNotice: revokedNotice(),
@@ -981,6 +1060,8 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         ) : null}
       </section>
 
+      {footer}
+
       {editProfileOpen ? (
         <EditProfileDialog
           initialName={member.name}
@@ -990,7 +1071,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
             if (busyAction !== "profile") setEditProfileOpen(false);
           }}
           onSave={async (name, avatar) => {
-            const error = await runDeviceCommand({
+            const error = await sendDeviceCommand({
               actionKey: "profile",
               command: { action: "profile", deviceId: session.deviceId, name, avatar },
               signedOutNotice: revokedNotice(),
@@ -1006,9 +1087,14 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
       <MemberConfirmDialog
         action={confirmAction}
         busy={busy}
-        onConfirm={handleConfirmDestructiveAction}
+        onConfirm={confirmDestructiveAction}
         onClose={() => setConfirmAction(null)}
       />
     </div>
   );
+}
+
+export function FamilyMemberView({ embedded = false }: { readonly embedded?: boolean }) {
+  const controller = useFamilyMemberSession();
+  return <FamilyMemberSessionBody controller={controller} embedded={embedded} />;
 }

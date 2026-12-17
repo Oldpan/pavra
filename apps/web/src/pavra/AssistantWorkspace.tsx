@@ -54,12 +54,20 @@ import { toastManager } from "~/components/ui/toast";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useNavigate } from "@tanstack/react-router";
 import { AssistantActionsContext, AssistantSessionContext } from "./AssistantActions";
 import { AssistantActivityDialog } from "./AssistantActivity";
 import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
 import { AssistantGoalDetailDialog, WatchNotice } from "./AssistantGoalDetail";
 import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages, type AssistantPageFocus } from "./AssistantPages";
+import { useEnvironmentSupportsFamilyChat } from "./familyChatClient";
+import { FAMILY_CHATS_PAGE_PATH } from "./familyRoutes";
+import {
+  FamilyShareActionContext,
+  FamilyShareExcerptDialog,
+  type FamilyShareTriggerRequest,
+} from "./FamilyShareExcerptDialog";
 import { PavraTaskBody, PavraTaskDialog } from "./PavraTaskProgress";
 import "./assistant.css";
 
@@ -136,6 +144,8 @@ function PersonalWorkspace({
     projectEnvironment.pavraFetchDelivery.permissionAtom(threadRef.environmentId),
   );
   const [work, setWork] = useState<{ readonly draft: WorkDraft | null } | null>(null);
+  const [familyShare, setFamilyShare] = useState<FamilyShareTriggerRequest | null>(null);
+  const canShareToFamily = useEnvironmentSupportsFamilyChat(threadRef.environmentId);
   const canUseJournal = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId),
   );
@@ -336,97 +346,151 @@ function PersonalWorkspace({
       ? { ...baseActions, openActivity, compactHeader: tab !== "chat" }
       : baseActions
     : null;
+  const openFamilyShare = (request: FamilyShareTriggerRequest) => {
+    if (!canShareToFamily) return;
+    setDrawer(null);
+    setEditor(null);
+    setActivityThread(null);
+    setGoalDetail(null);
+    setFamilyShare(request);
+  };
   return (
     <AssistantActionsContext value={actions}>
       <AssistantSessionContext value={session}>
-        <WorkspaceContext
-          value={
-            session
-              ? {
-                  session,
-                  tab,
-                  show: showTab,
-                  pageFocus: activePageFocus,
-                  tasksSupported: tasksSupported && canReadTasks,
-                  timestampFormat,
-                }
-              : null
-          }
-        >
-          {children}
-          {!session && progress._tag !== "Initial" && (
-            <div
-              className="absolute inset-x-0 top-16 z-10 mx-auto flex w-fit max-w-full items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2 text-sm"
-              role="alert"
-            >
-              {copy.loadError}
-              <Button size="sm" variant="outline" onClick={retry}>
-                {copy.reload}
-              </Button>
-            </div>
-          )}
-        </WorkspaceContext>
-        {session && canWork && work && (
-          <AssistantWorkDialog session={session} draft={work.draft} onClose={() => setWork(null)} />
-        )}
-        {session && drawer && (
-          <AssistantDrawer
-            initialSpaceId={drawer.spaceId}
-            session={session}
-            onSettings={() => {
-              setDrawer(null);
-              onSettings();
-            }}
-            onClose={() => setDrawer(null)}
-          />
-        )}
-        {session && actions && activityOpen && (
-          <AssistantActivityDialog
-            key={threadKey}
-            session={session}
-            tasksSupported={tasksSupported && canReadTasks}
-            timestampFormat={timestampFormat}
-            editIdentity={actions.editIdentity}
-            onOpenPreferences={openFeedPreferences}
-            onOpenMemory={openLibraryMemory}
-            onClose={closeActivity}
-          />
-        )}
-        {session && activeGoalId && (
-          <AssistantGoalDetailDialog
-            key={`${threadKey}:${activeGoalId}`}
-            session={session}
-            goalId={activeGoalId}
-            timestampFormat={timestampFormat}
-            onClose={() => setGoalDetail(null)}
-          />
-        )}
-        {session && editor && (
-          <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
-        )}
-        {session && activeSelected && tasksSupported && canReadTasks && (
-          <LiveTaskSource
-            key={threadKey}
-            session={session}
-            threadRef={threadRef}
-            timestampFormat={timestampFormat}
-            selection={activeSelected}
-            select={(next) =>
-              select(
-                next
-                  ? {
-                      ...next,
-                      threadKey,
-                      ...(activeSelected.title ? { title: activeSelected.title } : {}),
-                    }
-                  : null,
-              )
+        <FamilyShareActionContext value={canShareToFamily ? openFamilyShare : null}>
+          <WorkspaceContext
+            value={
+              session
+                ? {
+                    session,
+                    tab,
+                    show: showTab,
+                    pageFocus: activePageFocus,
+                    tasksSupported: tasksSupported && canReadTasks,
+                    timestampFormat,
+                  }
+                : null
             }
-            onOpenThread={onOpenThread}
-          />
-        )}
+          >
+            {children}
+            {!session && progress._tag !== "Initial" && (
+              <div
+                className="absolute inset-x-0 top-16 z-10 mx-auto flex w-fit max-w-full items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2 text-sm"
+                role="alert"
+              >
+                {copy.loadError}
+                <Button size="sm" variant="outline" onClick={retry}>
+                  {copy.reload}
+                </Button>
+              </div>
+            )}
+          </WorkspaceContext>
+          {session && canWork && work && (
+            <AssistantWorkDialog
+              session={session}
+              draft={work.draft}
+              onClose={() => setWork(null)}
+            />
+          )}
+          {session && drawer && (
+            <AssistantDrawer
+              initialSpaceId={drawer.spaceId}
+              session={session}
+              onSettings={() => {
+                setDrawer(null);
+                onSettings();
+              }}
+              onClose={() => setDrawer(null)}
+            />
+          )}
+          {session && actions && activityOpen && (
+            <AssistantActivityDialog
+              key={threadKey}
+              session={session}
+              tasksSupported={tasksSupported && canReadTasks}
+              timestampFormat={timestampFormat}
+              editIdentity={actions.editIdentity}
+              onOpenPreferences={openFeedPreferences}
+              onOpenMemory={openLibraryMemory}
+              onClose={closeActivity}
+            />
+          )}
+          {session && activeGoalId && (
+            <AssistantGoalDetailDialog
+              key={`${threadKey}:${activeGoalId}`}
+              session={session}
+              goalId={activeGoalId}
+              timestampFormat={timestampFormat}
+              onClose={() => setGoalDetail(null)}
+            />
+          )}
+          {session && editor && (
+            <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
+          )}
+          {session && canShareToFamily && familyShare ? (
+            <FamilyShareWorkspaceDialog
+              key={`${threadRef.environmentId}:${familyShare.threadId}:${familyShare.initialMessageId ?? ""}`}
+              environmentId={threadRef.environmentId}
+              request={familyShare}
+              assistantDisplayName={session.workspace.displayName}
+              onClose={() => setFamilyShare(null)}
+            />
+          ) : null}
+          {session && activeSelected && tasksSupported && canReadTasks && (
+            <LiveTaskSource
+              key={threadKey}
+              session={session}
+              threadRef={threadRef}
+              timestampFormat={timestampFormat}
+              selection={activeSelected}
+              select={(next) =>
+                select(
+                  next
+                    ? {
+                        ...next,
+                        threadKey,
+                        ...(activeSelected.title ? { title: activeSelected.title } : {}),
+                      }
+                    : null,
+                )
+              }
+              onOpenThread={onOpenThread}
+            />
+          )}
+        </FamilyShareActionContext>
       </AssistantSessionContext>
     </AssistantActionsContext>
+  );
+}
+
+function FamilyShareWorkspaceDialog({
+  environmentId,
+  request,
+  assistantDisplayName,
+  onClose,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly request: FamilyShareTriggerRequest;
+  readonly assistantDisplayName: string;
+  readonly onClose: () => void;
+}) {
+  const navigate = useNavigate();
+  return (
+    <FamilyShareExcerptDialog
+      environmentId={environmentId}
+      sourceThreadId={request.threadId}
+      initialTitle={request.initialTitle}
+      initialMessageId={request.initialMessageId}
+      initialExcerptText={request.initialExcerptText}
+      assistantDisplayName={assistantDisplayName}
+      onShared={({ roomId, environmentId: sharedEnvironmentId }) => {
+        void navigate({
+          to: FAMILY_CHATS_PAGE_PATH,
+          search: { roomId, environmentId: sharedEnvironmentId },
+        });
+      }}
+      onClose={onClose}
+    />
   );
 }
 

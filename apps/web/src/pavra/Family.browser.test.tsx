@@ -546,6 +546,9 @@ describe("Family web UI", () => {
     await expect.element(screen.getByLabelText("Nickname")).toHaveValue("小明");
 
     await userEvent.click(screen.getByRole("button", { name: "Join family" }));
+    await expect.element(screen.getByRole("tab", { name: "Chats" })).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 1);
+    await userEvent.click(screen.getByRole("tab", { name: "Me" }));
     await expect.element(screen.getByRole("heading", { name: "小明" })).toBeVisible();
     await expect.element(screen.getByText("This device")).toBeVisible();
     expect(document.body.textContent).not.toContain(joinKey);

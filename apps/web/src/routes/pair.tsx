@@ -5,14 +5,29 @@ import {
   PairingPendingSurface,
   PairingRouteSurface,
 } from "../components/auth/PairingRouteSurface";
+import { FAMILY_PAGE_PATH, hasAddEnvironmentQueryParam } from "../pavra/familyRoutes";
+import { readStoredFamilyLocation } from "../pavra/familyStorage";
 
 export const Route = createFileRoute("/pair")({
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, location }) => {
     const { authGateState } = context;
     if (authGateState.status === "hosted-pairing") {
       return {
         authGateState,
       };
+    }
+
+    const addingEnvironment = hasAddEnvironmentQueryParam(location.searchStr);
+    if (
+      authGateState.status !== "authenticated" &&
+      !addingEnvironment &&
+      readStoredFamilyLocation() !== null
+    ) {
+      throw redirect({ to: FAMILY_PAGE_PATH, replace: true });
+    }
+
+    if (authGateState.status === "hosted-static" && addingEnvironment) {
+      throw redirect({ to: "/settings/connections", replace: true });
     }
 
     if (

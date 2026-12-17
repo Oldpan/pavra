@@ -101,4 +101,20 @@ describe("main app return location", () => {
     router.history.forward();
     await vi.waitFor(() => expect(router.state.location.pathname).toBe(otherThreadPath));
   });
+
+  it("tracks /family-chats as a main-app return location while keeping /family shell-less", async () => {
+    await using screen = await render(<ReturnControls />, { router: THREAD_PATH });
+    const router = screen.router!;
+    using _tracking = { [Symbol.dispose]: startMainAppLocationTracking(router) };
+
+    await settled(router, router.navigate({ href: "/family-chats" }));
+    await settled(router, router.navigate({ href: "/settings/family" }));
+    await userEvent.click(screen.getByRole("button", { name: "Close modal" }));
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/family-chats"));
+
+    await settled(router, router.navigate({ href: "/family" }));
+    await settled(router, router.navigate({ href: "/settings/general" }));
+    await userEvent.click(screen.getByRole("button", { name: "Close modal" }));
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/family-chats"));
+  });
 });

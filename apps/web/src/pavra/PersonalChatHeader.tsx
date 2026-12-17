@@ -1,11 +1,12 @@
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import { isPavraPersonalThread, type ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react";
-import { EllipsisIcon, EqualIcon, SearchIcon } from "lucide-react";
+import { EllipsisIcon, EqualIcon, SearchIcon, Share2Icon } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
 
 import { useAssistantAttention } from "./useAssistantAttention";
 import { AssistantAvatar } from "./AssistantAvatar";
+import { useFamilyShareAction } from "./FamilyShareExcerptDialog";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { GuestShareIndicator } from "~/components/chat/GuestShareControls";
@@ -40,6 +41,9 @@ export function PersonalChatHeader({
 }: PersonalChatHeaderProps) {
   const gt = useGT();
   const m = useMessages();
+  const openFamilyShare = useFamilyShareAction();
+  const canShareToFamily =
+    openFamilyShare !== null && isPavraPersonalThread(activeThreadRef.threadId);
   const displayName = actions.displayName.trim() || PAVRA.name;
   const copy = pavraWorkspaceCopy(m);
   const attention = useAssistantAttention();
@@ -165,6 +169,28 @@ export function PersonalChatHeader({
         )}
       >
         <GuestShareIndicator threadRef={activeThreadRef} />
+        {canShareToFamily ? (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                size="icon-sm-pill"
+                variant="ghost-muted"
+                aria-label={gt`Share to family topic`}
+                onClick={() =>
+                  openFamilyShare({
+                    threadId: activeThreadRef.threadId,
+                    initialTitle: trimmedTitle || activeThreadTitle,
+                  })
+                }
+              />
+            }
+            label={gt`Share to family topic`}
+            side="bottom"
+          >
+            <Share2Icon aria-hidden="true" />
+          </SharedTooltipTrigger>
+        ) : null}
         {onFindInThread ? (
           <span className="hidden md:inline-flex">
             <SharedTooltipTrigger

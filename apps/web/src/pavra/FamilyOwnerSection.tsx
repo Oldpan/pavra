@@ -29,10 +29,12 @@ import {
   type PavraFamilyInviteInfo,
   type PavraFamilyMember,
 } from "@t3tools/contracts";
+import { Link } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   KeyRoundIcon,
   LaptopIcon,
+  MessagesSquareIcon,
   PlusIcon,
   ShieldAlertIcon,
   Trash2Icon,
@@ -68,6 +70,7 @@ import {
 } from "./familyClient";
 import { familyErrorMessage } from "./familyCopy";
 import { isIsoExpired, isLastMemberDevice, isRevealedInvitationStillActive } from "./familyLogic";
+import { FAMILY_CHATS_PAGE_PATH } from "./familyRoutes";
 import { FamilyAvatarBadge, FamilyConfirmAlertDialog, FamilyQrCodeCard } from "./FamilySharedUi";
 
 type OwnerConfirmAction =
@@ -599,6 +602,21 @@ function FamilyOwnerCoordinatorPanel({
             <RefreshIcon refreshing={busyAction === "refresh"} size="md" />
             <T>Refresh</T>
           </Button>
+          {coordinator.chatSupported ? (
+            <Button
+              size="sm"
+              variant="outline"
+              render={
+                <Link
+                  to={FAMILY_CHATS_PAGE_PATH}
+                  search={{ environmentId: coordinator.environmentId }}
+                />
+              }
+            >
+              <MessagesSquareIcon aria-hidden />
+              <T>Open family chats</T>
+            </Button>
+          ) : null}
         </div>
         {data ? (
           <span className="text-xs text-muted-foreground">

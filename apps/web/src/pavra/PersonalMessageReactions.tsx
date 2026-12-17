@@ -6,16 +6,17 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useGT, useMessages } from "gt-react";
-import { BookmarkIcon, SmilePlusIcon } from "lucide-react";
+import { T, useGT, useMessages } from "gt-react";
+import { BookmarkIcon, Share2Icon, SmilePlusIcon } from "lucide-react";
 import { use, useState } from "react";
 
 import { TimelineRowActivityCtx } from "~/components/chat/timelineRowContext";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { cn } from "~/lib/utils";
-import type { useAssistantActions } from "~/pavra/AssistantActions";
+import { useAssistantSession, type useAssistantActions } from "~/pavra/AssistantActions";
 import type { ChatMessage } from "~/types";
+import { useFamilyShareAction } from "./FamilyShareExcerptDialog";
 
 type AssistantActions = NonNullable<ReturnType<typeof useAssistantActions>>;
 
@@ -49,10 +50,16 @@ export function PersonalMessageReactionMenu({
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const { latestRunId } = use(TimelineRowActivityCtx);
+  const session = useAssistantSession();
+  const openFamilyShare = useFamilyShareAction();
   const messageId = message.id;
   const activeReaction = actions.reactionFor(messageId);
   const saved = actions.isSaved(messageId);
   const copy = pavraWorkspaceCopy(useMessages());
+  const canShareToFamily =
+    openFamilyShare !== null &&
+    session !== null &&
+    isPavraPersonalThread(session.threadRef.threadId);
   const triggerLabel =
     activeReaction !== null ? gt`Reaction: ${{ reaction: activeReaction }}` : gt`Add a reaction`;
 
@@ -136,7 +143,10 @@ export function PersonalMessageReactionMenu({
         <button
           type="button"
           aria-pressed={saved}
-          className="flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-b-xl border-t border-border px-3 py-2 text-sm hover:bg-accent"
+          className={cn(
+            "flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 border-t border-border px-3 py-2 text-sm hover:bg-accent",
+            !canShareToFamily && "rounded-b-xl",
+          )}
           onClick={() => {
             setOpen(false);
             actions.toggleSave(messageId, text);
@@ -145,6 +155,24 @@ export function PersonalMessageReactionMenu({
           <BookmarkIcon className="size-4" fill={saved ? "currentColor" : "none"} />
           {saved ? copy.unlike : copy.saveExcerpt}
         </button>
+        {canShareToFamily ? (
+          <button
+            type="button"
+            className="flex min-h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-b-xl border-t border-border px-3 py-2 text-sm hover:bg-accent"
+            onClick={() => {
+              setOpen(false);
+              openFamilyShare({
+                threadId: session.threadRef.threadId,
+                initialTitle: actions.chatTitle ?? undefined,
+                initialMessageId: messageId,
+                initialExcerptText: text,
+              });
+            }}
+          >
+            <Share2Icon aria-hidden className="size-4" />
+            <T>Share to family topic</T>
+          </button>
+        ) : null}
       </PopoverPopup>
     </Popover>
   );

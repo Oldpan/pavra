@@ -278,6 +278,7 @@ import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { AssistantEntry } from "../pavra/AssistantEntry";
+import { FamilyChatsSidebarEntry } from "../pavra/FamilyChatsSidebarEntry";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
 import {
   composerDraftHasUserContent,
@@ -3674,6 +3675,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         fixedHeader={
           <SidebarGroup className="z-[1]">
             <AssistantEntry placement="sidebar" onOpen={navigateToThread} />
+            <FamilyChatsSidebarEntry />
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
               projectScope={

@@ -59,15 +59,29 @@ import {
 } from "./familyClient";
 import {
   canRevokeMemberDevice,
+  computeMessageReadStatus,
   defaultFamilyDeviceLabel,
   describeFamilyOrigin,
+  extractShareableSideChatItems,
+  filterFamilyRooms,
+  findFirstUnreadMessageId,
+  formatFamilyByteSize,
   formatFamilyConfirmationCode,
   isLastMemberDevice,
   isOrdinaryPairingInput,
   isRevealedInvitationStillActive,
+  resolveFamilyRoomAvatar,
+  resolveFamilyRoomDisplayTitle,
+  sanitizeMultilineExcerptDraft,
   validateFamilyDeviceLabel,
+  validateFamilyExcerptLabel,
+  validateFamilyExcerptText,
+  validateFamilyMessageText,
   validateFamilyName,
+  validateFamilyRoomTitle,
+  validateFamilySeedQuote,
 } from "./familyLogic";
+import { hasAddEnvironmentQueryParam } from "./familyRoutes";
 import { parseFamilyLocation } from "./familyStorage";
 
 const TEST_PUBKEY = new Uint8Array(32).fill(0x42);
@@ -551,5 +565,215 @@ describe("real shared runtime and projectEnvironment.pavraFamilyAdmin wiring", (
       }
       expect(deniedCalls).toHaveLength(0);
     }
+  });
+
+  it("validates Phase 3 family chat helpers, room filters, read receipts, query params, and shareable excerpts", () => {
+    expect(hasAddEnvironmentQueryParam("?addEnvironment=1")).toBe(true);
+    expect(hasAddEnvironmentQueryParam("foo=bar&addEnvironment=1")).toBe(true);
+    expect(hasAddEnvironmentQueryParam("?addEnvironment=0")).toBe(false);
+    expect(hasAddEnvironmentQueryParam("")).toBe(false);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: "1" })).toBe(true);
+    expect(hasAddEnvironmentQueryParam({ addEnvironment: "0" })).toBe(false);
+
+    expect(validateFamilyRoomTitle("  Weekend Plans  ")).toEqual({
+      ok: true,
+      value: "Weekend Plans",
+    });
+    expect(validateFamilyRoomTitle("   ")).toEqual({ ok: false, reason: "empty" });
+    expect(validateFamilyRoomTitle("a".repeat(81))).toEqual({ ok: false, reason: "tooLong" });
+    expect(validateFamilyRoomTitle("Bad\u202ETitle")).toEqual({
+      ok: false,
+      reason: "invalidChars",
+    });
+
+    expect(validateFamilyMessageText("Line 1\nLine 2")).toEqual({
+      ok: true,
+      value: "Line 1\nLine 2",
+    });
+    expect(validateFamilyMessageText("   \n  ")).toEqual({ ok: false, reason: "empty" });
+    expect(validateFamilyMessageText("x".repeat(8_001))).toEqual({ ok: false, reason: "tooLong" });
+    expect(validateFamilyMessageText("hi\u200Bthere")).toEqual({
+      ok: false,
+      reason: "invalidChars",
+    });
+
+    expect(validateFamilySeedQuote("  quoted\nline  ")).toEqual({
+      ok: true,
+      value: "quoted\nline",
+    });
+    expect(validateFamilySeedQuote("q".repeat(501))).toEqual({ ok: false, reason: "tooLong" });
+    expect(validateFamilyExcerptLabel("Owner")).toEqual({ ok: true, value: "Owner" });
+    expect(validateFamilyExcerptText("Shared summary")).toEqual({
+      ok: true,
+      value: "Shared summary",
+    });
+    expect(sanitizeMultilineExcerptDraft("  hi\u202E\r\nthere  ", 100)).toBe("hi\nthere");
+
+    const ownerEntry = {
+      kind: "owner" as const,
+      id: "owner" as const,
+      name: "Owner",
+      avatar: null,
+    };
+    const memberEntry = {
+      kind: "member" as const,
+      id: TEST_MEMBER_ID,
+      name: "小明",
+      avatar: "🐼" as const,
+    };
+    const directoryById = { owner: ownerEntry, [TEST_MEMBER_ID]: memberEntry };
+
+    const directRoom = {
+      id: "10000000-0000-4000-8000-000000000001",
+      kind: "direct-pavra" as const,
+      title: "Pavra",
+      participantIds: [TEST_MEMBER_ID],
+      participants: [memberEntry],
+      createdBy: TEST_MEMBER_ID,
+      createdAt: TEST_EXPIRES,
+      lastActivityAt: TEST_EXPIRES,
+      lastSeq: 2,
+      lastMessagePreview: "Hi",
+      assistantEnabled: true,
+      readOnly: false,
+      originSummary: null,
+      unreadCount: 0,
+      selfLastReadSeq: 2,
+    };
+    const dmRoom = {
+      ...directRoom,
+      id: "10000000-0000-4000-8000-000000000002",
+      kind: "dm" as const,
+      title: "DM",
+      participantIds: ["owner" as const, TEST_MEMBER_ID],
+      participants: [ownerEntry, memberEntry],
+      assistantEnabled: false,
+    };
+    const groupRoom = {
+      ...dmRoom,
+      id: "10000000-0000-4000-8000-000000000003",
+      kind: "group" as const,
+      title: "Family Group",
+    };
+    const topicRoom = {
+      ...dmRoom,
+      id: "10000000-0000-4000-8000-000000000004",
+      kind: "topic" as const,
+      title: "Trip Topic",
+    };
+
+    const allRooms = [directRoom, dmRoom, groupRoom, topicRoom];
+    expect(filterFamilyRooms(allRooms, "all")).toHaveLength(4);
+    expect(filterFamilyRooms(allRooms, "groups").map((r) => r.id)).toEqual([groupRoom.id]);
+    expect(filterFamilyRooms(allRooms, "topics").map((r) => r.id)).toEqual([topicRoom.id]);
+
+    expect(resolveFamilyRoomDisplayTitle(directRoom, TEST_MEMBER_ID, directoryById)).toBe("Pavra");
+    expect(resolveFamilyRoomDisplayTitle(dmRoom, TEST_MEMBER_ID, directoryById)).toBe("Owner");
+    expect(resolveFamilyRoomDisplayTitle(dmRoom, "owner", directoryById)).toBe("小明");
+    expect(resolveFamilyRoomAvatar(directRoom, TEST_MEMBER_ID, directoryById)).toEqual({
+      kind: "pavra",
+    });
+    expect(resolveFamilyRoomAvatar(dmRoom, "owner", directoryById)).toEqual({
+      kind: "actor",
+      avatar: "🐼",
+    });
+
+    const m1 = {
+      id: "20000000-0000-4000-8000-000000000001",
+      roomId: groupRoom.id,
+      seq: 1,
+      clientMessageId: null,
+      author: ownerEntry,
+      text: "Hello",
+      mentions: [],
+      replyToMessageId: null,
+      invocationId: null,
+      createdAt: TEST_EXPIRES,
+    };
+    const m2 = {
+      ...m1,
+      id: "20000000-0000-4000-8000-000000000002",
+      seq: 2,
+      author: memberEntry,
+      text: "Hey!",
+    };
+    expect(findFirstUnreadMessageId([m1, m2], 1, "owner")).toBe(m2.id);
+    expect(findFirstUnreadMessageId([m1, m2], 2, "owner")).toBeNull();
+    expect(findFirstUnreadMessageId([m1, m2], 0, "owner")).toBeNull();
+
+    const readStatus = computeMessageReadStatus({
+      room: groupRoom,
+      detail: {
+        ...groupRoom,
+        origin: null,
+        readCursors: [{ actorId: TEST_MEMBER_ID, lastReadSeq: 2, readAt: TEST_EXPIRES }],
+        mentionCandidates: [],
+      },
+      message: m1,
+      messages: [m1, m2],
+      selfActorId: "owner",
+      directoryById,
+    });
+    expect(readStatus).toEqual({ kind: "group", readers: [memberEntry] });
+
+    const extracted = extractShareableSideChatItems(
+      [
+        {
+          position: 0,
+          visibility: "local",
+          sourceItemId: "item-1" as never,
+          sourceThreadId: "pavra-side-1" as never,
+          item: {
+            id: "item-1" as never,
+            type: "user_message",
+            messageId: "msg-1" as never,
+            text: "Plan the weekend trip",
+            attachments: [
+              {
+                id: "att-png" as never,
+                type: "image",
+                name: "map.png",
+                mimeType: "image/png",
+                sizeBytes: 12_345,
+              },
+              {
+                id: "att-svg" as never,
+                type: "image",
+                name: "bad.svg",
+                mimeType: "image/svg+xml",
+                sizeBytes: 512,
+              },
+              {
+                id: "att-huge" as never,
+                type: "file",
+                name: "huge.pdf",
+                mimeType: "application/pdf",
+                sizeBytes: 5 * 1024 * 1024,
+              },
+            ],
+          } as never,
+        },
+        {
+          position: 1,
+          visibility: "local",
+          sourceItemId: "item-2" as never,
+          sourceThreadId: "pavra-side-1" as never,
+          item: {
+            id: "item-2" as never,
+            type: "assistant_message",
+            messageId: "msg-2" as never,
+            text: "Still streaming...",
+            streaming: true,
+          } as never,
+        },
+      ],
+      { ownerLabel: "Owner", assistantLabel: "Pavra" },
+    );
+    expect(extracted.excerpts).toHaveLength(1);
+    expect(extracted.excerpts[0]?.text).toBe("Plan the weekend trip");
+    expect(extracted.files.map((file) => file.attachmentId)).toEqual(["att-png"]);
+    expect(formatFamilyByteSize(512)).toBe("512 B");
+    expect(formatFamilyByteSize(2048)).toBe("2.0 KB");
+    expect(formatFamilyByteSize(2 * 1024 * 1024)).toBe("2.00 MB");
   });
 });

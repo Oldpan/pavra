@@ -67,3 +67,45 @@ export function familyDeviceLabelValidationMessage(
       return resolve(msg("Remove unsupported control or hidden formatting characters."));
   }
 }
+
+export function familyRoomTitleValidationMessage(
+  reason: FamilyTextValidationReason,
+  resolve: MessageResolver,
+): string {
+  switch (reason) {
+    case "empty":
+      return resolve(msg("Enter a room title."));
+    case "tooLong":
+      return resolve(msg("Keep the room title within 80 characters."));
+    case "invalidChars":
+      return resolve(msg("Remove unsupported control or hidden formatting characters."));
+  }
+}
+
+export function familyMessageValidationMessage(
+  reason: FamilyTextValidationReason,
+  resolve: MessageResolver,
+): string {
+  switch (reason) {
+    case "empty":
+      return resolve(msg("Enter a message."));
+    case "tooLong":
+      return resolve(msg("Keep messages within 8,000 characters."));
+    case "invalidChars":
+      return resolve(msg("Remove unsupported control or hidden formatting characters."));
+  }
+}
+
+export function familyExcerptValidationMessage(
+  reason: FamilyTextValidationReason,
+  resolve: MessageResolver,
+): string {
+  switch (reason) {
+    case "empty":
+      return resolve(msg("Selected excerpts cannot be empty."));
+    case "tooLong":
+      return resolve(msg("Keep each excerpt within 2,000 characters."));
+    case "invalidChars":
+      return resolve(msg("Remove unsupported control or hidden formatting characters."));
+  }
+}

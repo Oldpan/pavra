@@ -27,6 +27,7 @@ import {
   PencilIcon,
   PlusIcon,
   SettingsIcon,
+  Share2Icon,
   SquarePenIcon,
 } from "lucide-react";
 import { useState } from "react";
@@ -48,6 +49,7 @@ import { Textarea } from "~/components/ui/textarea";
 import { cn, randomUUID } from "~/lib/utils";
 import { useProjects } from "~/state/entities";
 import { AssistantSpacePageBoundary } from "./AssistantSpacePage";
+import { useFamilyShareAction } from "./FamilyShareExcerptDialog";
 import { GoalScheduleEditor } from "./AssistantGoals";
 import { GoalLinkedTasks } from "./AssistantGoalTasks";
 import { useNowMinute } from "~/hooks/useNowMinute";
@@ -65,6 +67,7 @@ export function AssistantDrawer({
   const jcopy = pavraJournalCopy(m);
   const { workspace, openChat, edit } = session;
   const gt = useGT();
+  const openFamilyShare = useFamilyShareAction();
   const openSidebar = useMobileSidebarOpener();
   const projects = projectChoices(session.threadRef.environmentId, useProjects());
   const [search, setSearch] = useState("");
@@ -185,6 +188,21 @@ export function AssistantDrawer({
           >
             {chat.title}
           </button>
+          {!archived && openFamilyShare !== null ? (
+            <Button
+              size="icon"
+              variant="ghost-muted"
+              aria-label={gt`Share to family topic` + " · " + chat.title}
+              onClick={() =>
+                openFamilyShare({
+                  threadId: chat.threadId,
+                  initialTitle: chat.title,
+                })
+              }
+            >
+              <Share2Icon />
+            </Button>
+          ) : null}
           <Button
             size="icon"
             variant="ghost-muted"

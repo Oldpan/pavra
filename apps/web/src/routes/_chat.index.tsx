@@ -3,7 +3,7 @@ import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { deadlineAfter } from "@t3tools/client-runtime/clock";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { isPavraAssistantProject } from "@t3tools/contracts";
-import { createFileRoute, useRouter } from "@tanstack/react-router";
+import { createFileRoute, Navigate, useLocation, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
@@ -28,17 +28,26 @@ import {
   useEnvironments,
   usePrimaryEnvironment,
 } from "../state/environments";
+import { FAMILY_PAGE_PATH, hasAddEnvironmentQueryParam } from "../pavra/familyRoutes";
+import { useHasStoredFamilyLocation } from "../pavra/familyStorage";
 import { expectsPrimaryEnvironment, useEnvironmentShellHasSnapshot } from "../state/shell";
 
 const PRIMARY_STARTUP_TIMEOUT_MS = 5_000;
 
 function ChatIndexRouteView() {
   const { authGateState } = Route.useRouteContext();
+  const location = useLocation();
   const { environments, isReady } = useEnvironments();
+  const hasStoredFamily = useHasStoredFamilyLocation();
 
   if (authGateState.status === "hosted-static") {
     if (!isReady) return null;
-    if (environments.length === 0) return <HostedEmptyState />;
+    if (environments.length === 0) {
+      if (hasStoredFamily && !hasAddEnvironmentQueryParam(location.searchStr)) {
+        return <Navigate to={FAMILY_PAGE_PATH} replace />;
+      }
+      return <HostedEmptyState />;
+    }
   }
 
   return <IndexDraftLanding />;

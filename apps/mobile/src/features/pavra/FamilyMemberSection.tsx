@@ -139,18 +139,6 @@ export function FamilyMemberSection(props: {
   const [confirmDeviceOpen, setConfirmDeviceOpen] = useState(false);
   const [confirmDeviceError, setConfirmDeviceError] = useState<string | null>(null);
 
-  // Clear raw invitation material immediately if the app transitions to inactive (e.g. app switcher).
-  const [lastScreenActive, setLastScreenActive] = useState(props.screenActive);
-  if (lastScreenActive !== props.screenActive) {
-    setLastScreenActive(props.screenActive);
-    if (!props.screenActive) {
-      setDeviceInvite(null);
-      setRawKeyInput("");
-      setParsedInvitation(null);
-      setJoinError(null);
-    }
-  }
-
   const activeInvitesCount = phase.kind === "active" ? phase.session.invites.length : 0;
   const nowMs = useNowMinuteMs(props.screenActive && activeInvitesCount > 0);
 
@@ -246,9 +234,10 @@ export function FamilyMemberSection(props: {
       if (phaseRef.current.kind === "pending") {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
-      updatePhase({ kind: "active", origin, session });
-      if (session.invitation && liveRef.current.screenActive) {
-        setDeviceInvite(session.invitation);
+      const { invitation, ...profile } = session;
+      updatePhase({ kind: "active", origin, session: profile });
+      if (invitation && liveRef.current.screenActive) {
+        setDeviceInvite(invitation);
       } else if (!session.invites.some((invite) => invite.kind === "device")) {
         setDeviceInvite(null);
       }
@@ -368,6 +357,7 @@ export function FamilyMemberSection(props: {
     }
     const invitation = parseFamilyKey(trimmed);
     if (invitation !== null) {
+      setRawKeyInput("");
       setParsedInvitation(invitation);
       setJoinError(
         isIsoExpired(invitation.expiresAt, Date.now())
@@ -401,7 +391,6 @@ export function FamilyMemberSection(props: {
       setJoinError(gt`Clipboard is empty.`);
       return;
     }
-    setRawKeyInput(value);
     applyParsedInput(value);
   };
 
@@ -1050,7 +1039,13 @@ export function FamilyMemberSection(props: {
         ) : null}
 
         {deviceInvite && props.screenActive ? (
-          <FamilyInvitationSheet invitation={deviceInvite} onClose={() => setDeviceInvite(null)} />
+          <FamilyInvitationSheet
+            invitation={deviceInvite}
+            onClose={() => {
+              setDeviceInvite(null);
+              void runRestoreOrRecheck("recheck");
+            }}
+          />
         ) : null}
 
         {confirmDeviceOpen ? (
@@ -1104,10 +1099,7 @@ export function FamilyMemberSection(props: {
             active={props.screenActive && busyAction === null}
             scanLabel={gt`Scan family invitation QR code`}
             hint={gt`Scan a family invitation or device invitation QR code.`}
-            onScanData={(raw) => {
-              setRawKeyInput(raw.trim());
-              return applyParsedInput(raw);
-            }}
+            onScanData={applyParsedInput}
           />
 
           <View className="gap-2.5">
@@ -1126,6 +1118,8 @@ export function FamilyMemberSection(props: {
             <AppTextInput
               accessibilityLabel={gt`Family invitation key`}
               placeholder={`${PAVRA_FAMILY_KEY_PREFIX}…`}
+              secureTextEntry
+              autoComplete="off"
               autoCapitalize="none"
               autoCorrect={false}
               returnKeyType="go"

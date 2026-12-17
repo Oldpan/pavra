@@ -13,6 +13,7 @@ import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { useEnvironments } from "../../state/environments";
 import { projectEnvironment } from "../../state/projects";
+import { useSuppressAndroidHomeFab } from "../home/FabScrollContext";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import {
   resolveEligibleFamilyCoordinators,
@@ -44,6 +45,7 @@ export function SettingsFamilyRouteScreen() {
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const focused = useIsFocused();
+  useSuppressAndroidHomeFab(focused);
   const { environments } = useEnvironments();
   const environmentIdsKey = environments.map((entry) => entry.environmentId).join("\n");
   const permittedEnvironmentIds = useFamilyAdminPermissions(environmentIdsKey);
@@ -70,14 +72,14 @@ export function SettingsFamilyRouteScreen() {
   const [appState, setAppState] = useState<string>(() => AppState.currentState ?? "active");
 
   const screenActive = focused && appState === "active";
-  const screenForeground = focused && appState !== "background";
   const refreshIndicatorDone = useDeadlinePassed(screenActive ? refreshUntilMs : null);
   const pullRefreshing = screenActive && refreshUntilMs !== null && !refreshIndicatorDone;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track OS app lifecycle so background/blur immediately tears down sensitive UI and stops refresh work.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Android also backgrounds the activity for its camera permission dialog. Pause work without discarding the in-progress form.
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
       setAppState(nextState);
+      if (nextState === "active") setRefreshToken((count) => count + 1);
     });
     return () => subscription.remove();
   }, []);
@@ -130,13 +132,11 @@ export function SettingsFamilyRouteScreen() {
           </View>
         ) : null}
 
-        {activeMode === "owner" ? (
-          screenActive ? (
-            <FamilyOwnerSection eligible={eligibleCoordinators} refreshToken={refreshToken} />
-          ) : null
-        ) : screenForeground ? (
+        {!focused ? null : activeMode === "owner" ? (
+          <FamilyOwnerSection eligible={eligibleCoordinators} refreshToken={refreshToken} />
+        ) : (
           <FamilyMemberSection screenActive={screenActive} refreshToken={refreshToken} />
-        ) : null}
+        )}
       </ScreenScrollView>
     </SettingsScreen>
   );

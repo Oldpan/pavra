@@ -146,7 +146,7 @@ function FamilyOwnerHostPanel(props: {
   ) => {
     if (result._tag === "Success") {
       const nextData = result.value;
-      setData(nextData);
+      setData({ members: nextData.members, invites: nextData.invites });
       setErrorMessage(null);
       if (input.action === "invite" && nextData.invitation) {
         setActiveInvitation(nextData.invitation);
@@ -201,8 +201,8 @@ function FamilyOwnerHostPanel(props: {
     applyAdminResult(input, result);
   };
 
-  const fetchList = useEffectEvent(async (_refreshToken: number) => {
-    if (!hasLivePermission()) return;
+  const refreshList = async () => {
+    if (!hasLivePermission() || activeMutationTokenRef.current !== null) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -212,9 +212,12 @@ function FamilyOwnerHostPanel(props: {
       { signal: controller.signal },
     );
     if (abortRef.current === controller) abortRef.current = null;
-    if (!hasLivePermission() || !guardRef.current.isCurrent(token)) return;
+    if (controller.signal.aborted || !hasLivePermission() || !guardRef.current.isCurrent(token))
+      return;
     applyAdminResult({ action: "list" }, result);
-  });
+  };
+
+  const fetchList = useEffectEvent((_refreshToken: number) => refreshList());
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch the host family list on mount and explicit pull-to-refresh.
   useEffect(() => {
@@ -497,7 +500,10 @@ function FamilyOwnerHostPanel(props: {
       {activeInvitation ? (
         <FamilyInvitationSheet
           invitation={activeInvitation}
-          onClose={() => setActiveInvitation(null)}
+          onClose={() => {
+            setActiveInvitation(null);
+            void refreshList();
+          }}
         />
       ) : null}
     </>

@@ -38,7 +38,6 @@ export function FamilyQrScanner(props: {
   const mountedRef = useRef(true);
   const lockedRef = useRef(false);
   const cooldownRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const liveRef = useRef({ active: props.active !== false, screenFocused });
 
   const canScan = props.active !== false && screenFocused && appState === "active";
 
@@ -52,11 +51,6 @@ export function FamilyQrScanner(props: {
   }
 
   const cameraActive = canScan && cameraPermission?.granted === true && scanning;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep focus and active props synced for async camera permission callbacks.
-  useEffect(() => {
-    liveRef.current = { active: props.active !== false, screenFocused };
-  }, [props.active, screenFocused]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track AppState and clean up timers on unmount so camera scanning never runs in the background.
   useEffect(() => {
@@ -96,13 +90,16 @@ export function FamilyQrScanner(props: {
   const handleStartScan = async () => {
     if (!canScan || requestingPermission) return;
     Keyboard.dismiss();
+    if (cameraPermission?.granted) {
+      lockedRef.current = false;
+      setScanning(true);
+      return;
+    }
     setRequestingPermission(true);
     const permission = await requestCameraPermission().catch(() => null);
     if (!mountedRef.current) return;
     setRequestingPermission(false);
     if (permission === null) return;
-    if (!liveRef.current.active || !liveRef.current.screenFocused) return;
-    if (AppState.currentState === "background") return;
 
     if (permission.granted) {
       lockedRef.current = false;

@@ -122,6 +122,8 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { PavraAssistant, layer as layerPavraAssistant } from "./pavra/PavraAssistant.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
+import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
+import * as PavraFamilyResponder from "./pavra/PavraFamilyResponder.ts";
 import { parseNetwork } from "./pavra/network.ts";
 import * as PavraJournalService from "./pavra/PavraJournalService.ts";
 import * as PavraRoutines from "./pavra/PavraRoutines.ts";
@@ -5558,11 +5560,24 @@ it.effect(
         PavraJournalService.layer,
         PavraRoutines.layer,
         PavraDeliveries.layer,
-        PavraFamily.layer,
-      ).pipe(Layer.provideMerge(PavraTaskEngine.layer));
+        PavraFamilyChat.layer,
+      ).pipe(
+        Layer.provideMerge(PavraFamily.layer),
+        Layer.provideMerge(
+          Layer.succeed(PavraFamilyResponder.PavraFamilyResponder, {
+            generateReply: () => Effect.succeed("ok"),
+          }),
+        ),
+        Layer.provideMerge(PavraTaskEngine.layer),
+      );
       const makeClient = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
         RpcTest.makeClient(
-          pickWsRpcs([WS_METHODS.pavraAssistant, WS_METHODS.pavraFamilyAdmin]),
+          pickWsRpcs([
+            WS_METHODS.pavraAssistant,
+            WS_METHODS.pavraFamilyAdmin,
+            WS_METHODS.pavraFamilyChatCommand,
+            WS_METHODS.pavraFamilyChatSubscribe,
+          ]),
         ).pipe(
           Effect.provide(
             Ws.layerPavraWsRpc.pipe(
@@ -5590,6 +5605,14 @@ it.effect(
         action: "list",
       }).pipe(Effect.flip);
       assert.equal(familyDeniedWithoutAccess._tag, "EnvironmentAuthorizationError");
+      const familyChatDeniedWithoutAccess = yield* allowed[WS_METHODS.pavraFamilyChatCommand]({
+        command: "sync",
+      }).pipe(Effect.flip);
+      assert.equal(familyChatDeniedWithoutAccess._tag, "EnvironmentAuthorizationError");
+      const familyChatSubDeniedWithoutAccess = yield* allowed[WS_METHODS.pavraFamilyChatSubscribe](
+        {},
+      ).pipe(Stream.runCollect, Effect.flip);
+      assert.equal(familyChatSubDeniedWithoutAccess._tag, "EnvironmentAuthorizationError");
       const fullOwner = yield* makeClient([
         AuthAccessWriteScope,
         AuthAccessReadScope,
@@ -5607,6 +5630,14 @@ it.effect(
         unboundFamilyError.message,
         "Family management is only available on the coordinator.",
       );
+      const unboundFamilyChatError = yield* fullOwner[WS_METHODS.pavraFamilyChatCommand]({
+        command: "sync",
+      }).pipe(Effect.flip);
+      assert.include(unboundFamilyChatError, { _tag: "PavraFamilyFailure", code: "denied" });
+      const unboundFamilyChatSubError = yield* fullOwner[WS_METHODS.pavraFamilyChatSubscribe](
+        {},
+      ).pipe(Stream.runCollect, Effect.flip);
+      assert.include(unboundFamilyChatSubError, { _tag: "PavraFamilyFailure", code: "denied" });
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );
 
@@ -5694,22 +5725,26 @@ it.effect(
 
       const coordinatorFull = yield* getConfigFor("coordinator", allFamilyScopes);
       assert.equal(coordinatorFull.pavraFamily, true);
+      assert.equal(coordinatorFull.pavraFamilyChat, true);
       assert.equal(coordinatorFull.pavraHost?.role, "coordinator");
 
-      // Missing any single required scope must omit config.pavraFamily.
+      // Missing any single required scope must omit config.pavraFamily and config.pavraFamilyChat.
       for (const missing of allFamilyScopes) {
         const partial = yield* getConfigFor(
           "coordinator",
           allFamilyScopes.filter((scope) => scope !== missing),
         );
         assert.isUndefined(partial.pavraFamily);
+        assert.isUndefined(partial.pavraFamilyChat);
       }
 
-      // Unbound and member hosts never advertise config.pavraFamily even with full scopes.
+      // Unbound and member hosts never advertise config.pavraFamily or config.pavraFamilyChat even with full scopes.
       const unboundFull = yield* getConfigFor("unbound", allFamilyScopes);
       assert.isUndefined(unboundFull.pavraFamily);
+      assert.isUndefined(unboundFull.pavraFamilyChat);
 
       const memberFull = yield* getConfigFor("member", allFamilyScopes);
       assert.isUndefined(memberFull.pavraFamily);
+      assert.isUndefined(memberFull.pavraFamilyChat);
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );

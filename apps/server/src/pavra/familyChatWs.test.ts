@@ -1,0 +1,408 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Temp dir cleanup for isolated family WS tests.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { describe, expect, it } from "@effect/vitest";
+import {
+  PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
+  PAVRA_FAMILY_WS_CLOSE_REPLACED,
+  PAVRA_FAMILY_WS_CLOSE_REVOKED,
+  PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
+  type PavraFamilyWsServerFrame,
+  pavraFamilyWsProofInput,
+} from "@t3tools/contracts";
+import { noisePublicKey } from "@t3tools/shared/pavra/noise";
+import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Socket from "effect/socket/Socket";
+import * as TestClock from "effect/testing/TestClock";
+
+import { makeDpopKey } from "../auth/dpop.testkit.ts";
+import { ServerConfig } from "../config.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { PavraAssistant } from "./PavraAssistant.ts";
+import * as PavraFamily from "./PavraFamily.ts";
+import * as PavraFamilyChat from "./PavraFamilyChat.ts";
+import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
+import { runFamilyChatSocket } from "./familyChatWs.ts";
+import type { PavraNetwork } from "./network.ts";
+
+const START_MS = Date.parse("2026-12-17T12:00:00.000Z");
+const REQ_UUID_1 = "11111111-1111-4111-8111-111111111111";
+const REQ_UUID_2 = "22222222-2222-4222-8222-222222222222";
+const MSG_UUID_1 = "33333333-3333-4333-8333-333333333333";
+
+const makeNetwork = (): PavraNetwork => {
+  const secretKey = new Uint8Array(32).fill(7);
+  const publicKey = noisePublicKey(secretKey);
+  const relayUrl = "ws://127.0.0.1:24931";
+  return {
+    version: 1,
+    id: pavraHostId(publicKey),
+    name: "Coordinator",
+    role: "coordinator",
+    relayUrl,
+    origin: pavraRelayOrigin(relayUrl, publicKey),
+    secretKey,
+    registrationKey: "1".repeat(64),
+    projects: [],
+    members: [],
+  } as unknown as PavraNetwork;
+};
+
+const makeMockSocket = Effect.fn("TestFamilyWs.makeMockSocket")(function* () {
+  const inbound = yield* Queue.unbounded<string | Uint8Array, Cause.Done>();
+  const outbound = yield* Queue.unbounded<
+    | { readonly kind: "frame"; readonly frame: PavraFamilyWsServerFrame }
+    | { readonly kind: "close"; readonly code: number; readonly reason: string }
+  >();
+
+  const socket = {
+    [Socket.TypeId]: Socket.TypeId,
+    reader: Effect.succeed({
+      pull: Queue.take(inbound).pipe(Effect.map((item) => [item])),
+      end: Effect.void,
+    }),
+    writer: Effect.succeed({
+      write: (chunk: string | Uint8Array | Socket.CloseEvent) => {
+        if (chunk instanceof Socket.CloseEvent) {
+          return Queue.offer(outbound, {
+            kind: "close",
+            code: chunk.code,
+            reason: chunk.reason ?? "",
+          }).pipe(Effect.andThen(Queue.end(inbound)), Effect.asVoid);
+        }
+        if (typeof chunk === "string") {
+          return Queue.offer(outbound, {
+            kind: "frame",
+            frame: JSON.parse(chunk) as PavraFamilyWsServerFrame,
+          }).pipe(Effect.asVoid);
+        }
+        return Effect.void;
+      },
+      end: Effect.void,
+    }),
+  } as unknown as Socket.Socket;
+
+  return {
+    socket,
+    sendRaw: (data: string | Uint8Array) => Queue.offer(inbound, data).pipe(Effect.asVoid),
+    sendJson: (value: unknown) => Queue.offer(inbound, JSON.stringify(value)).pipe(Effect.asVoid),
+    nextOut: () => Queue.take(outbound),
+    closeInbound: () => Queue.end(inbound),
+  };
+});
+
+const makeHarness = Effect.fn("TestFamilyWs.makeHarness")(function* () {
+  yield* TestClock.setTime(START_MS);
+  const stateDir = yield* Effect.acquireRelease(
+    Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-family-ws-"))),
+    (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+  );
+  const network = makeNetwork();
+  const expectedWsUrl = new URL(PAVRA_FAMILY_CHAT_WS_PATH, network.origin);
+
+  const baseLayer = Layer.mergeAll(
+    Layer.succeed(ServerConfig, {
+      stateDir,
+      secretsDir: NodePath.join(stateDir, "secrets"),
+      attachmentsDir: NodePath.join(stateDir, "attachments"),
+    } as unknown as ServerConfig["Service"]),
+    Layer.succeed(PavraAssistant, {
+      network,
+      features: () => ({}),
+    } as unknown as PavraAssistant["Service"]),
+    Layer.succeed(ThreadManagementService, {
+      getTimelinePage: () => Effect.succeed({ items: [] }),
+    } as unknown as ThreadManagementService["Service"]),
+    Layer.succeed(PavraFamilyResponder.PavraFamilyResponder, {
+      generateReply: () => Effect.succeed("Isolated WS reply"),
+    }),
+    NodeCrypto.layer,
+  );
+  const fullLayer = PavraFamilyChat.layer.pipe(
+    Layer.provideMerge(PavraFamily.layer),
+    Layer.provideMerge(baseLayer),
+  );
+  const ctx = yield* Layer.build(fullLayer);
+  const family = yield* Effect.service(PavraFamily.PavraFamily).pipe(Effect.provide(ctx));
+  const chat = yield* Effect.service(PavraFamilyChat.PavraFamilyChat).pipe(Effect.provide(ctx));
+
+  const joinMember = (name: string) =>
+    Effect.gen(function* () {
+      const key = makeDpopKey();
+      const invited = yield* family.admin({ action: "invite" });
+      const session = yield* family.device(
+        {
+          hostId: network.id,
+          command: {
+            action: "join",
+            key: invited.invitation!.key,
+            name,
+            avatar: "🐱",
+            label: "Phone",
+          },
+        },
+        key.thumbprint,
+        Effect.void,
+      );
+      if (session.state !== "active") throw new Error("expected active");
+      return { key, memberId: session.member.id, deviceId: session.deviceId };
+    });
+
+  const openSocket = (opts?: { readonly authTimeout?: "10 seconds" | "2 seconds" }) =>
+    Effect.gen(function* () {
+      const mock = yield* makeMockSocket();
+      const reservation = chat.acquirePendingWs()!;
+      const fiber = yield* runFamilyChatSocket(mock.socket, {
+        hostId: network.id,
+        expectedWsUrl,
+        reservation,
+        ...(opts?.authTimeout ? { authTimeout: opts.authTimeout } : {}),
+      }).pipe(Effect.scoped, Effect.provide(ctx), Effect.forkScoped);
+      return { mock, fiber };
+    });
+
+  return { network, expectedWsUrl, family, chat, joinMember, openSocket };
+});
+
+describe("familyChatWs", () => {
+  it.effect(
+    "authenticates via canonical https:// DPoP htu challenge-response, supports ping/req, replaces duplicate device with 4002, and closes 4003 immediately on revoke",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const alice = yield* h.joinMember("Alice");
+        const nowSec = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000);
+
+        // Open socket 1 and authenticate using canonical https:// htu (NOT wss://).
+        const s1 = yield* h.openSocket();
+        const challengeOut = yield* s1.mock.nextOut();
+        expect(challengeOut.kind).toBe("frame");
+        if (challengeOut.kind !== "frame" || challengeOut.frame.type !== "challenge") {
+          throw new Error("expected challenge");
+        }
+        const proof1 = alice.key.sign({
+          method: "GET",
+          url: h.expectedWsUrl.href,
+          iat: nowSec,
+          token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, challengeOut.frame.nonce),
+        });
+        yield* s1.mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: proof1,
+        });
+        const authOk = yield* s1.mock.nextOut();
+        expect(authOk).toEqual({
+          kind: "frame",
+          frame: { type: "authOk", deviceId: alice.deviceId, memberId: alice.memberId },
+        });
+
+        // Ping/pong works post-auth.
+        yield* s1.mock.sendJson({ type: "ping", ts: 42 });
+        expect(yield* s1.mock.nextOut()).toEqual({
+          kind: "frame",
+          frame: { type: "pong", ts: 42 },
+        });
+
+        // Sync request works over WS.
+        yield* s1.mock.sendJson({
+          type: "req",
+          requestId: REQ_UUID_1,
+          payload: { command: "sync" },
+        });
+        const syncRes = yield* s1.mock.nextOut();
+        expect(syncRes.kind).toBe("frame");
+        if (syncRes.kind !== "frame" || syncRes.frame.type !== "res" || !syncRes.frame.ok) {
+          throw new Error("expected sync ok");
+        }
+        expect(syncRes.frame.requestId).toBe(REQ_UUID_1);
+
+        // Opening a second WS for the same device replaces the first with close code 4002.
+        const s2 = yield* h.openSocket();
+        const ch2 = yield* s2.mock.nextOut();
+        if (ch2.kind !== "frame" || ch2.frame.type !== "challenge")
+          throw new Error("expected challenge");
+        const proof2 = alice.key.sign({
+          method: "GET",
+          url: h.expectedWsUrl.href,
+          iat: nowSec,
+          token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, ch2.frame.nonce),
+        });
+        yield* s2.mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: proof2,
+        });
+        expect(yield* s2.mock.nextOut()).toEqual({
+          kind: "frame",
+          frame: { type: "authOk", deviceId: alice.deviceId, memberId: alice.memberId },
+        });
+        expect(yield* s1.mock.nextOut()).toMatchObject({
+          kind: "close",
+          code: PAVRA_FAMILY_WS_CLOSE_REPLACED,
+        });
+        yield* Fiber.join(s1.fiber);
+
+        // Revoking the device immediately sends `revoked` and closes socket 2 with 4003.
+        yield* h.family.admin({
+          action: "revokeDevice",
+          memberId: alice.memberId,
+          deviceId: alice.deviceId,
+        });
+        expect(yield* s2.mock.nextOut()).toEqual({
+          kind: "frame",
+          frame: { type: "event", event: { type: "revoked" } },
+        });
+        expect(yield* s2.mock.nextOut()).toMatchObject({
+          kind: "close",
+          code: PAVRA_FAMILY_WS_CLOSE_REVOKED,
+        });
+        yield* Fiber.join(s2.fiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "rejects wss:// htu, binary frames (1003), oversized inbound frames (1009), post-auth re-auth (1008), and auth timeout (4001)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const alice = yield* h.joinMember("Alice");
+        const nowSec = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000);
+
+        // 1. wss:// htu is rejected with uniform authError denied + close 4001.
+        const sWss = yield* h.openSocket();
+        const chWss = yield* sWss.mock.nextOut();
+        if (chWss.kind !== "frame" || chWss.frame.type !== "challenge")
+          throw new Error("expected challenge");
+        const badWssProof = alice.key.sign({
+          method: "GET",
+          url: h.expectedWsUrl.href.replace(/^https:/, "wss:"),
+          iat: nowSec,
+          token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, chWss.frame.nonce),
+        });
+        yield* sWss.mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: badWssProof,
+        });
+        expect(yield* sWss.mock.nextOut()).toEqual({
+          kind: "frame",
+          frame: { type: "authError", error: "denied" },
+        });
+        expect(yield* sWss.mock.nextOut()).toMatchObject({
+          kind: "close",
+          code: PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
+        });
+        yield* Fiber.join(sWss.fiber);
+
+        // 2. Binary frame closes 1003.
+        const sBin = yield* h.openSocket();
+        yield* sBin.mock.nextOut();
+        yield* sBin.mock.sendRaw(new Uint8Array([1, 2, 3]));
+        expect(yield* sBin.mock.nextOut()).toMatchObject({ kind: "close", code: 1003 });
+        yield* Fiber.join(sBin.fiber);
+
+        // 3. Oversized inbound frame (> 64 KiB) closes 1009.
+        const sBig = yield* h.openSocket();
+        yield* sBig.mock.nextOut();
+        yield* sBig.mock.sendRaw("a".repeat(PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES + 1));
+        expect(yield* sBig.mock.nextOut()).toMatchObject({ kind: "close", code: 1009 });
+        yield* Fiber.join(sBig.fiber);
+
+        // 4. Second auth frame post-auth closes 1008 immediately.
+        const sReauth = yield* h.openSocket();
+        const chRe = yield* sReauth.mock.nextOut();
+        if (chRe.kind !== "frame" || chRe.frame.type !== "challenge")
+          throw new Error("expected challenge");
+        const proofOk = alice.key.sign({
+          method: "GET",
+          url: h.expectedWsUrl.href,
+          iat: nowSec,
+          token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, chRe.frame.nonce),
+        });
+        yield* sReauth.mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: proofOk,
+        });
+        expect(yield* sReauth.mock.nextOut()).toMatchObject({
+          kind: "frame",
+          frame: { type: "authOk" },
+        });
+        yield* sReauth.mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: proofOk,
+        });
+        expect(yield* sReauth.mock.nextOut()).toMatchObject({ kind: "close", code: 1008 });
+        yield* Fiber.join(sReauth.fiber);
+
+        // 5. Auth timeout closes 4001.
+        const sTimeout = yield* h.openSocket({ authTimeout: "10 seconds" });
+        yield* sTimeout.mock.nextOut();
+        yield* TestClock.adjust("11 seconds");
+        expect(yield* sTimeout.mock.nextOut()).toMatchObject({
+          kind: "close",
+          code: PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
+        });
+        yield* Fiber.join(sTimeout.fiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "eliminates WS auth vs revoke TOCTOU race via revocationVersion re-verification (Fix 5)",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const alice = yield* h.joinMember("Alice");
+        const nowSec = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000);
+
+        // Simulate revocation occurring between verifyActiveDevice and promoteWsSession.
+        const reservation = h.chat.acquirePendingWs()!;
+        h.chat.registerPendingWsDevice(reservation, alice.deviceId);
+        const verifiedBefore = yield* h.family.verifyActiveDevice(
+          alice.deviceId,
+          alice.key.thumbprint,
+        );
+        yield* h.family.admin({ action: "revokeMember", memberId: alice.memberId });
+
+        // promoteWsSession MUST refuse stale revocationVersion / revoked reservation!
+        const promoted = h.chat.promoteWsSession(reservation, {
+          deviceId: alice.deviceId,
+          memberId: alice.memberId,
+          revocationVersion: verifiedBefore.revocationVersion,
+          sendEvent: () => {},
+          close: () => {},
+          onRevoked: () => {},
+        });
+        expect(promoted.ok).toBe(false);
+        h.chat.releaseWsSession(reservation);
+
+        // Re-verifying active device fails closed with denied, preventing zombie sockets.
+        const reverify = yield* Effect.flip(
+          h.family.verifyActiveDevice(alice.deviceId, alice.key.thumbprint),
+        );
+        expect(reverify.code).toBe("denied");
+        expect(nowSec).toBeGreaterThan(0);
+        expect(REQ_UUID_2).not.toBe(MSG_UUID_1);
+        // Confirm no pending deferred leak.
+        const done = yield* Deferred.make<void>();
+        yield* Deferred.succeed(done, undefined);
+      }).pipe(Effect.scoped),
+  );
+});

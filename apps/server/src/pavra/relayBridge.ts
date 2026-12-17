@@ -1,12 +1,26 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The tunnel connects only to the TCP listener owned by this server.
 import * as NodeHttp from "node:http";
 import { WebSocket } from "ws";
-import { PAVRA_FAMILY_DEVICE_PATH, PAVRA_FAMILY_MAX_BODY_BYTES } from "@t3tools/contracts";
+import {
+  PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_DEVICE_PATH,
+  PAVRA_FAMILY_FILE_PATH,
+  PAVRA_FAMILY_FILE_REQ_MAX_BYTES,
+  PAVRA_FAMILY_MAX_BODY_BYTES,
+  PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
+  PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES,
+} from "@t3tools/contracts";
 import { PAVRA_MAX_BODY, type PavraPacket } from "@t3tools/shared/pavra/relay";
 
 const httpRoutes =
   /^\/(?:\.well-known\/t3\/environment$|oauth\/token$|api\/(?:auth\/(?:session|websocket-ticket(?:\/[a-z-]+)?|pairing-token|pairing-links\/revoke|clients\/revoke(?:-others)?)$|(?:assets|attachments\/upload|orchestration|preview-stream|pull-requests|voice)\/|projects(?:\/|$)))/;
-const socketRoutes = new Set(["/ws", "/ws/voice", "/api/preview-stream/ws", "/api/preview/tunnel"]);
+const socketRoutes = new Set([
+  "/ws",
+  "/ws/voice",
+  PAVRA_FAMILY_CHAT_WS_PATH,
+  "/api/preview-stream/ws",
+  "/api/preview/tunnel",
+]);
 const requestHeaders = new Set([
   "accept",
   "authorization",
@@ -30,7 +44,17 @@ const responseHeaders = new Set([
   "last-modified",
   "retry-after",
   "www-authenticate",
+  "x-content-type-options",
 ]);
+
+export function isFamilyRelayPath(pathname: string): boolean {
+  return (
+    pathname === PAVRA_FAMILY_CHAT_WS_PATH ||
+    pathname === PAVRA_FAMILY_DEVICE_PATH ||
+    pathname === PAVRA_FAMILY_FILE_PATH ||
+    pathname.startsWith("/api/pavra/family/")
+  );
+}
 
 type HttpPacket = Extract<PavraPacket, { type: "http" }>;
 type SocketPacket = Extract<PavraPacket, { type: "ws" }>;
@@ -61,12 +85,18 @@ export function validateRoute(origin: string, packet: HttpPacket | SocketPacket)
     if (
       !socketRoutes.has(url.pathname) ||
       packet.protocols.length > 8 ||
-      packet.protocols.some((p) => p.length > 256)
+      packet.protocols.some((p) => p.length > 256) ||
+      (url.pathname === PAVRA_FAMILY_CHAT_WS_PATH &&
+        (url.search !== "" || packet.protocols.length > 0))
     )
       throw new TypeError("Unsupported socket route.");
   } else if (url.pathname === PAVRA_FAMILY_DEVICE_PATH) {
     // Validate the envelope before the relay allocates a body buffer.
     if (packet.method !== "POST" || url.search || packet.size > PAVRA_FAMILY_MAX_BODY_BYTES) {
+      throw new TypeError("Unsupported HTTP route.");
+    }
+  } else if (url.pathname === PAVRA_FAMILY_FILE_PATH) {
+    if (packet.method !== "POST" || url.search || packet.size > PAVRA_FAMILY_FILE_REQ_MAX_BYTES) {
       throw new TypeError("Unsupported HTTP route.");
     }
   } else {
@@ -92,10 +122,11 @@ function localHeaders(url: URL, source: Readonly<Record<string, string>> = {}) {
     const name = key.toLowerCase();
     if (requestHeaders.has(name)) headers[name] = value;
   }
+  const isFamilyHttp =
+    url.pathname === PAVRA_FAMILY_DEVICE_PATH || url.pathname === PAVRA_FAMILY_FILE_PATH;
   if (
-    ((url.pathname === "/oauth/token" || url.pathname === PAVRA_FAMILY_DEVICE_PATH) &&
-      !headers.dpop) ||
-    (url.pathname === PAVRA_FAMILY_DEVICE_PATH && headers.authorization !== undefined) ||
+    ((url.pathname === "/oauth/token" || isFamilyHttp) && !headers.dpop) ||
+    (isFamilyHttp && headers.authorization !== undefined) ||
     (headers.authorization && (!/^DPoP /i.test(headers.authorization) || !headers.dpop))
   ) {
     throw new TypeError("Pavra requires a signed device request.");
@@ -126,12 +157,16 @@ export function httpBridge(
       timeout: 90_000,
     },
     (response) => {
+      const maxResponseBytes =
+        url.pathname === PAVRA_FAMILY_FILE_PATH
+          ? PAVRA_FAMILY_SHARED_FILE_MAX_BYTES
+          : PAVRA_MAX_BODY;
       const chunks: Buffer[] = [];
       let size = 0;
       response.on("error", fail);
       response.on("data", (chunk: Buffer) => {
         size += chunk.length;
-        if (size > PAVRA_MAX_BODY) {
+        if (size > maxResponseBytes) {
           response.destroy();
           fail();
           return;
@@ -176,12 +211,16 @@ export function socketBridge(
 ) {
   const url = validateRoute(target.origin, packet);
   const listener = target.address === "::1" ? "[::1]" : target.address;
+  const maxPayload =
+    url.pathname === PAVRA_FAMILY_CHAT_WS_PATH
+      ? PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES
+      : PAVRA_MAX_BODY;
   const ws = new WebSocket(
     "ws://" + listener + ":" + target.port + packet.path,
     [...packet.protocols],
     {
       headers: localHeaders(url),
-      maxPayload: PAVRA_MAX_BODY,
+      maxPayload,
       perMessageDeflate: false,
       followRedirects: false,
       handshakeTimeout: 15_000,

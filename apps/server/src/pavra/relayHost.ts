@@ -3,12 +3,68 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeTimers from "node:timers";
 import { WebSocket } from "ws";
+import {
+  PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
+} from "@t3tools/contracts";
 import { acceptHostHandshake, type PavraCipher } from "@t3tools/shared/pavra/noise";
 import { createPavraCodec, PAVRA_MAX_BODY, type PavraPacket } from "@t3tools/shared/pavra/relay";
 import type { PavraNetwork } from "./network.ts";
 import { registrationKey, signChallenge } from "./registration.ts";
-import { type Destination, httpBridge, socketBridge, validateRoute } from "./relayBridge.ts";
+import {
+  type Destination,
+  httpBridge,
+  isFamilyRelayPath,
+  socketBridge,
+  validateRoute,
+} from "./relayBridge.ts";
 import { PAVRA_PEER_DELIVERY_MAX_REPLY_BYTES, isPeerDeliveryRequest } from "./taskDelivery.ts";
+
+export const PAVRA_RELAY_MAX_CHANNELS = 96;
+export const PAVRA_RELAY_MAX_PRE_ROUTE_CHANNELS = 16;
+export const PAVRA_RELAY_MAX_FAMILY_CHANNELS = 32;
+export const PAVRA_RELAY_PRE_ROUTE_TIMEOUT_MS = 10_000;
+
+export type RelayChannelCategory = "pre-route" | "family" | "general";
+
+/**
+ * Reserves at least 48 of 96 relay channels strictly for established owner/peer traffic by
+ * bounding pre-route handshakes (<=16) and family channels (<=32, both WS and HTTP).
+ */
+export function createRelayChannelBudget() {
+  let total = 0;
+  let preRoute = 0;
+  let family = 0;
+
+  return {
+    snapshot: () => ({ total, preRoute, family }),
+    openPreRoute(): boolean {
+      if (total >= PAVRA_RELAY_MAX_CHANNELS || preRoute >= PAVRA_RELAY_MAX_PRE_ROUTE_CHANNELS) {
+        return false;
+      }
+      total += 1;
+      preRoute += 1;
+      return true;
+    },
+    classifyFromPreRoute(next: "family" | "general"): boolean {
+      if (next === "family") {
+        if (family >= PAVRA_RELAY_MAX_FAMILY_CHANNELS) {
+          return false;
+        }
+        preRoute -= 1;
+        family += 1;
+        return true;
+      }
+      preRoute -= 1;
+      return true;
+    },
+    release(category: RelayChannelCategory): void {
+      total -= 1;
+      if (category === "pre-route") preRoute -= 1;
+      else if (category === "family") family -= 1;
+    },
+  };
+}
 
 interface HostOptions {
   readonly network: PavraNetwork;
@@ -33,22 +89,35 @@ function sameToken(token: string, digest: string | undefined) {
   );
 }
 
-function openChannel({ network, destination, receivePeer }: HostOptions, write: FrameSink) {
+function openChannel(
+  { network, destination, receivePeer }: HostOptions,
+  write: FrameSink,
+  budget: ReturnType<typeof createRelayChannelBudget>,
+) {
   const target = { ...destination, origin: network.origin };
   let cipher: PavraCipher | undefined;
   let codec: ReturnType<typeof createPavraCodec> | undefined;
   let http: Extract<PavraPacket, { type: "http" }> | undefined;
   let abort: (() => void) | undefined;
   let socket: ReturnType<typeof socketBridge> | undefined;
+  let category: RelayChannelCategory = "pre-route";
+  let socketReceiveLimit = PAVRA_MAX_BODY;
   let state: "handshake" | "request" | "body" | "busy" | "socket" | "closed" = "handshake";
-  let timer = NodeTimers.setTimeout(() => finish(), 15_000);
+  let timer = NodeTimers.setTimeout(() => finish(), PAVRA_RELAY_PRE_ROUTE_TIMEOUT_MS);
   function finish(notify = true) {
     if (state === "closed") return;
     state = "closed";
+    budget.release(category);
     NodeTimers.clearTimeout(timer);
     abort?.();
     cipher?.destroy();
     if (notify) write();
+  }
+  function classify(next: "family" | "general"): boolean {
+    if (category !== "pre-route") return true;
+    if (!budget.classifyFromPreRoute(next)) return false;
+    category = next;
+    return true;
   }
   function send(packet: PavraPacket) {
     if (state === "closed" || !codec) return;
@@ -73,7 +142,7 @@ function openChannel({ network, destination, receivePeer }: HostOptions, write: 
       const accepted = acceptHostHandshake(network.secretKey, payload, NodeCrypto.randomBytes);
       cipher = accepted.cipher;
       codec = createPavraCodec(cipher, () =>
-        state === "socket" ? PAVRA_MAX_BODY : (http?.size ?? 65536),
+        state === "socket" ? socketReceiveLimit : (http?.size ?? 65536),
       );
       state = "request";
       write(accepted.reply);
@@ -90,7 +159,8 @@ function openChannel({ network, destination, receivePeer }: HostOptions, write: 
     NodeTimers.clearTimeout(timer);
     timer = NodeTimers.setTimeout(fail, 120_000);
     if (packet.type === "http") {
-      validateRoute(target.origin, packet);
+      const url = validateRoute(target.origin, packet);
+      if (!classify(isFamilyRelayPath(url.pathname) ? "family" : "general")) return fail();
       if (packet.size === 0) return beginHttp(packet);
       // Only a signed upload route needs the large body budget before authorization.
       if (
@@ -101,6 +171,11 @@ function openChannel({ network, destination, receivePeer }: HostOptions, write: 
       state = "body";
       http = packet;
     } else if (packet.type === "ws") {
+      const url = validateRoute(target.origin, packet);
+      if (!classify(isFamilyRelayPath(url.pathname) ? "family" : "general")) return fail();
+      if (url.pathname === PAVRA_FAMILY_CHAT_WS_PATH) {
+        socketReceiveLimit = PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES;
+      }
       NodeTimers.clearTimeout(timer);
       state = "socket";
       socket = socketBridge(target, packet, send, finish, fail);
@@ -110,6 +185,7 @@ function openChannel({ network, destination, receivePeer }: HostOptions, write: 
       network.role === "member" &&
       sameToken(packet.token, network.coordinatorDigest)
     ) {
+      if (!classify("general")) return fail();
       state = "busy";
       const delivery = isPeerDeliveryRequest(packet.body);
       void receivePeer(packet.body).then((body) => {
@@ -140,6 +216,7 @@ function openChannel({ network, destination, receivePeer }: HostOptions, write: 
 
 function attach(socket: WebSocket, options: HostOptions, onReady: () => void) {
   const channels = new Map<number, ReturnType<typeof openChannel>>();
+  const budget = createRelayChannelBudget();
   const key = registrationKey(options.network.registrationKey);
   let registered = false;
   let signed = false;
@@ -208,8 +285,8 @@ function attach(socket: WebSocket, options: HostOptions, onReady: () => void) {
         if (payload) data.set(payload, 5);
         socket.send(data);
       };
-      if (channels.size >= 64) write();
-      else channels.set(id, openChannel(options, write));
+      if (!budget.openPreRoute()) write();
+      else channels.set(id, openChannel(options, write, budget));
     } else socket.terminate();
   });
   return reset;

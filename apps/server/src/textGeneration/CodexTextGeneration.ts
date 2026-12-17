@@ -70,6 +70,7 @@ const codexMcpServerOffFlags = (names: ReadonlyArray<string>) =>
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 type CodexTextGenerationSnapshot = Pick<ServerProvider, "models" | "version" | "installedVersion">;
 // Codex's own snake_case feature names; Codex special-cases an ephemeral "thread_title".
+// Omit --thread-source for generateFamilyReply so Codex >= 0.150 never exits on an unknown enum.
 const CODEX_THREAD_SOURCE = {
   generateAssistantDigest: "assistant_digest",
   generateThreadTitle: "thread_title",
@@ -78,12 +79,42 @@ const CODEX_THREAD_SOURCE = {
   generateBranchName: "branch_name",
   generateReviewGuide: "review_guide",
   generateTranscriptionPostProcessing: "transcription_post_processing",
-} as const satisfies Record<TextGenerationOperations.Operation, string>;
+} as const satisfies Record<TextGenerationOperations.StandardOperation, string>;
+const CODEX_ISOLATED_DISABLED_FEATURES = new Set([
+  "shell_tool",
+  "unified_exec",
+  "multi_agent",
+  "skills",
+  "codex_hooks",
+]);
+const CODEX_CUSTOM_INSTRUCTIONS_CONFIG =
+  /^\s*(?:model_instructions_file|experimental_instructions_file|developer_instructions)\s*=/m;
+const CODEX_CONFIG_MAX_BYTES = 256_000n;
+
+const omitIsolatedFeatureEnables = (args: ReadonlyArray<string>): ReadonlyArray<string> =>
+  args.filter((arg, index) => {
+    if (arg.startsWith("--enable=")) {
+      return !CODEX_ISOLATED_DISABLED_FEATURES.has(arg.slice("--enable=".length));
+    }
+    if (arg === "--enable") {
+      return !CODEX_ISOLATED_DISABLED_FEATURES.has(args[index + 1] ?? "");
+    }
+    return !(args[index - 1] === "--enable" && CODEX_ISOLATED_DISABLED_FEATURES.has(arg));
+  });
+
+const launchArgsSetCustomInstructions = (args: ReadonlyArray<string>): boolean =>
+  args.some((arg) =>
+    /\b(?:model_instructions_file|experimental_instructions_file|developer_instructions)\s*=/.test(
+      arg,
+    ),
+  );
+
 // Without it `codex exec` tags these threads "user", like a user's own chat. Codex 0.150 added it.
 const codexThreadSourceArgs = (
   snapshot: CodexTextGenerationSnapshot,
   operation: TextGenerationOperations.Operation,
 ) => {
+  if (operation === "generateFamilyReply") return [];
   const version =
     snapshot.installedVersion !== undefined ? snapshot.installedVersion : snapshot.version;
   return version != null &&
@@ -261,6 +292,83 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     return servers.filter((server) => server.enabled).map((server) => server.name);
   });
 
+  const assertCodexFamilyReplyIsolated = Effect.fn("assertCodexFamilyReplyIsolated")(function* (
+    operation: TextGenerationOperations.Operation,
+    codexHome: string,
+    execLaunchArgs: ReadonlyArray<string>,
+  ) {
+    if (launchArgsSetCustomInstructions(execLaunchArgs)) {
+      return yield* new TextGenerationError({
+        operation,
+        detail:
+          "Codex isolated family reply is unavailable when custom instructions are configured in launch arguments.",
+      });
+    }
+    const configPath = path.join(codexHome, "config.toml");
+    const hasConfig = yield* fileSystem.exists(configPath).pipe(Effect.orElseSucceed(() => true));
+    if (hasConfig) {
+      const configInfo = yield* fileSystem.stat(configPath).pipe(Effect.orElseSucceed(() => null));
+      if (!configInfo || configInfo.type !== "File" || configInfo.size > CODEX_CONFIG_MAX_BYTES) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: "Codex isolated family reply could not verify CODEX_HOME/config.toml.",
+        });
+      }
+      const configText = yield* fileSystem
+        .readFileString(configPath)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (configText === null || CODEX_CUSTOM_INSTRUCTIONS_CONFIG.test(configText)) {
+        return yield* new TextGenerationError({
+          operation,
+          detail:
+            "Codex isolated family reply is unavailable when CODEX_HOME configures custom instructions.",
+        });
+      }
+    }
+    const skillsPath = path.join(codexHome, "skills");
+    const hasSkills = yield* fileSystem.exists(skillsPath).pipe(Effect.orElseSucceed(() => true));
+    if (hasSkills) {
+      const skillsInfo = yield* fileSystem.stat(skillsPath).pipe(Effect.orElseSucceed(() => null));
+      if (!skillsInfo || skillsInfo.type !== "Directory") {
+        return yield* new TextGenerationError({
+          operation,
+          detail: "Codex isolated family reply could not verify CODEX_HOME/skills.",
+        });
+      }
+      const entries = yield* fileSystem
+        .readDirectory(skillsPath)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (entries === null || entries.length > 0) {
+        return yield* new TextGenerationError({
+          operation,
+          detail:
+            "Codex isolated family reply is unavailable when owner skills exist in CODEX_HOME/skills.",
+        });
+      }
+    }
+    const hooksPath = path.join(codexHome, "hooks.json");
+    const hasHooks = yield* fileSystem.exists(hooksPath).pipe(Effect.orElseSucceed(() => true));
+    if (hasHooks) {
+      const hooksInfo = yield* fileSystem.stat(hooksPath).pipe(Effect.orElseSucceed(() => null));
+      if (!hooksInfo || hooksInfo.type !== "File" || hooksInfo.size > CODEX_CONFIG_MAX_BYTES) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: "Codex isolated family reply could not verify CODEX_HOME/hooks.json.",
+        });
+      }
+      const hooksText = yield* fileSystem
+        .readFileString(hooksPath)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (hooksText === null || hooksText.trim().length > 0) {
+        return yield* new TextGenerationError({
+          operation,
+          detail:
+            "Codex isolated family reply is unavailable when CODEX_HOME/hooks.json is configured.",
+        });
+      }
+    }
+  });
+
   const runCodexJson = Effect.fn("runCodexJson")(function* <S extends Schema.Top>({
     operation,
     cwd,
@@ -269,12 +377,17 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     modelSelection,
     attachments,
     investigate,
-  }: TextGenerationOperations.Request<S>): Effect.fn.Return<
+    isolatedTextOnly: requestIsolated,
+  }: TextGenerationOperations.Request<S, TextGenerationOperations.Operation>): Effect.fn.Return<
     S["Type"],
     TextGenerationError,
     S["DecodingServices"]
   > {
-    const imagePaths = yield* materializeImageAttachments(attachments);
+    const isolatedTextOnly = TextGenerationOperations.isIsolatedTextOnlyOperation({
+      operation,
+      isolatedTextOnly: requestIsolated,
+    });
+    const imagePaths = isolatedTextOnly ? [] : yield* materializeImageAttachments(attachments);
     const schemaJson = yield* encodeJsonForOperation(
       operation,
       toJsonSchemaObject(outputSchemaJson),
@@ -307,14 +420,13 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           (entry) => entry.slug === requestedModel,
         )?.slug ??
         listed.find((candidate) => codexModelFamily(candidate.slug) === requestedFamily)?.slug;
-      const model =
-        operation === "generateAssistantDigest"
-          ? requestedModel
-          : (matchedModel ??
-            listed.find((candidate) => candidate.isDefault)?.slug ??
-            listed.find((candidate) => !candidate.isLegacy)?.slug ??
-            listed[0]?.slug ??
-            requestedModel);
+      const model = isolatedTextOnly
+        ? requestedModel
+        : (matchedModel ??
+          listed.find((candidate) => candidate.isDefault)?.slug ??
+          listed.find((candidate) => !candidate.isLegacy)?.slug ??
+          listed[0]?.slug ??
+          requestedModel);
       // The selection's options were chosen for the requested model and may not fit a fallback.
       const fellBack = matchedModel === undefined && model !== requestedModel;
       const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);
@@ -326,17 +438,25 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const serviceTier =
         resolved || fellBack ? undefined : getCodexServiceTierOptionValue(modelSelection);
       const binary = effectiveConfig.binaryPath || "codex";
+      const homeDirectory = yield* HostProcess.HomeDirectory;
       const env = {
         ...codexAppServerEnvironment(effectiveEnvironment),
         ...(effectiveConfig.homePath
           ? {
-              CODEX_HOME: expandHomePath(
-                effectiveConfig.homePath,
-                yield* HostProcess.HomeDirectory,
-              ),
+              CODEX_HOME: expandHomePath(effectiveConfig.homePath, homeDirectory),
             }
           : {}),
       };
+      const rawExecLaunchArgs = codexExecLaunchArgs(launchArgs);
+      const execLaunchArgs = isolatedTextOnly
+        ? omitIsolatedFeatureEnables(rawExecLaunchArgs)
+        : rawExecLaunchArgs;
+      if (operation === "generateFamilyReply") {
+        const codexHome = env.CODEX_HOME?.trim()
+          ? path.resolve(env.CODEX_HOME)
+          : path.join(homeDirectory, ".codex");
+        yield* assertCodexFamilyReplyIsolated(operation, codexHome, execLaunchArgs);
+      }
       const enabledMcpServers = yield* listEnabledMcpServers({
         operation,
         binary,
@@ -345,7 +465,6 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         launchArgs: codexMcpListLaunchArgs(launchArgs),
       });
       const mcpServersOff = codexMcpServersOff(enabledMcpServers);
-      const execLaunchArgs = codexExecLaunchArgs(launchArgs);
       // A user's daybreak=true fails models without Daybreak. Strict config rejects the key
       // before Codex 0.161. Probe the executable because discovery may predate a CLI replacement.
       // Unknown versions leave the key unset.
@@ -369,7 +488,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ...execLaunchArgs,
           // A user's MCP server could act on the text-generation prompt.
           ...CODEX_NO_PLUGIN_ARGS,
-          ...(operation === "generateAssistantDigest"
+          ...(isolatedTextOnly
             ? [
                 "--config",
                 "features.shell_tool=false",
@@ -379,6 +498,15 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
                 "features.multi_agent=false",
                 "--config",
                 'web_search="disabled"',
+              ]
+            : []),
+          ...(operation === "generateFamilyReply"
+            ? [
+                "--config",
+                "project_doc_max_bytes=0",
+                ...(!strictConfig
+                  ? ["--config", "features.skills=false", "--config", "features.codex_hooks=false"]
+                  : []),
               ]
             : []),
           ...(mcpServersOff && launchArgsSetMcpTable ? ["--config", mcpServersOff] : []),
@@ -501,6 +629,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
 
   return TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson, {
     assistantDigest: true,
+    familyReply: true,
     enforcesOutputSchema: true,
   });
 });

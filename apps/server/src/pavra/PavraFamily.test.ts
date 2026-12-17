@@ -16,6 +16,7 @@ import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { ServerConfig } from "../config.ts";
@@ -202,6 +203,7 @@ const mountHarness = (stateDir: string, network: PavraNetwork | null) =>
       });
 
     return {
+      service,
       stateDir,
       secretsDir,
       ledgerPath,
@@ -1033,6 +1035,91 @@ describe("PavraFamily server ledger", () => {
             "thumb-bob-prune",
           )).state,
         ).toBe("active");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "tracks monotonic revocationVersion, verifies active devices strictly, and publishes revocation events on revokeMember, revokeDevice, and logout",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        expect(h.service.currentRevocationVersion()).toBe(0);
+
+        const subscription = yield* PubSub.subscribe(h.service.revocations);
+        const { session: alice } = yield* h.joinMember("thumb-alice-1", {
+          name: "Alice",
+          avatar: "🐱",
+          label: "Phone",
+        });
+        const aliceSecond = yield* h.addConfirmedDevice(
+          alice.deviceId,
+          "thumb-alice-1",
+          "thumb-alice-2",
+          "Tablet",
+        );
+        const pendingInvite = yield* h.issueDeviceInvite(alice.deviceId, "thumb-alice-1");
+        const pending = yield* h.claimDevice(pendingInvite.key, "thumb-alice-pending", "Watch");
+
+        // Active device verifies cleanly; pending and mismatched thumbprints fail closed with denied.
+        const verified = yield* h.service.verifyActiveDevice(alice.deviceId, "thumb-alice-1");
+        expect(verified.member.id).toBe(alice.member.id);
+        expect(verified.device.id).toBe(alice.deviceId);
+        expect(verified.revocationVersion).toBe(0);
+        expect((yield* h.service.listActiveMembers()).map((m) => m.id)).toEqual([alice.member.id]);
+
+        const wrongThumb = yield* Effect.flip(
+          h.service.verifyActiveDevice(alice.deviceId, "thumb-wrong"),
+        );
+        expect(wrongThumb.code).toBe("denied");
+        const pendingDenied = yield* Effect.flip(
+          h.service.verifyActiveDevice(pending.deviceId, "thumb-alice-pending"),
+        );
+        expect(pendingDenied.code).toBe("denied");
+
+        // Revoking one device increments revocationVersion without removing member.
+        yield* h.admin({
+          action: "revokeDevice",
+          memberId: alice.member.id,
+          deviceId: aliceSecond.deviceId,
+        });
+        expect(h.service.currentRevocationVersion()).toBe(1);
+        expect(yield* PubSub.take(subscription)).toEqual({
+          version: 1,
+          memberId: alice.member.id,
+          deviceIds: [aliceSecond.deviceId],
+          memberRemoved: false,
+        });
+
+        // Logging out the last device cascades to memberRemoved=true.
+        yield* h.logout(alice.deviceId, "thumb-alice-1");
+        expect(h.service.currentRevocationVersion()).toBe(2);
+        expect(yield* PubSub.take(subscription)).toEqual({
+          version: 2,
+          memberId: alice.member.id,
+          deviceIds: [alice.deviceId],
+          memberRemoved: true,
+        });
+
+        // Revoking a member with two devices publishes both deviceIds and memberRemoved=true.
+        const { session: bob } = yield* h.joinMember("thumb-bob-1", {
+          name: "Bob",
+          avatar: "🐶",
+          label: "Phone",
+        });
+        const bobSecond = yield* h.addConfirmedDevice(
+          bob.deviceId,
+          "thumb-bob-1",
+          "thumb-bob-2",
+          "Laptop",
+        );
+        yield* h.admin({ action: "revokeMember", memberId: bob.member.id });
+        expect(h.service.currentRevocationVersion()).toBe(3);
+        expect(yield* PubSub.take(subscription)).toEqual({
+          version: 3,
+          memberId: bob.member.id,
+          deviceIds: [bob.deviceId, bobSecond.deviceId],
+          memberRemoved: true,
+        });
       }).pipe(Effect.scoped),
   );
 });

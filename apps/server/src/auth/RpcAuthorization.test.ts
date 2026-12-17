@@ -436,6 +436,176 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
+it.effect(
+  "requires access:write, access:read, and all assistant scopes for pavra.familyChatCommand and pavra.familyChatSubscribe",
+  () =>
+    Effect.gen(function* () {
+      const chatMethods = [
+        WS_METHODS.pavraFamilyChatCommand,
+        WS_METHODS.pavraFamilyChatSubscribe,
+      ] as const;
+      expect(requiredScopeForRpcMethod(WS_METHODS.pavraFamilyChatCommand)).toBe(
+        AuthAccessWriteScope,
+      );
+      expect(requiredScopeForRpcMethod(WS_METHODS.pavraFamilyChatSubscribe)).toBe(
+        AuthAccessWriteScope,
+      );
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof chatMethods)[number]> =>
+            !(chatMethods as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      const allScopes = [
+        AuthAccessWriteScope,
+        AuthAccessReadScope,
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ] as const;
+      const expectedLegacyScope = {
+        [AuthAccessWriteScope]: AuthAccessWriteScope,
+        [AuthAccessReadScope]: AuthAccessReadScope,
+        [AuthOrchestrationReadScope]: AuthOrchestrationReadScope,
+        [AuthOrchestrationOperateScope]: AuthOrchestrationOperateScope,
+        [AuthFilesystemReadScope]: AuthOrchestrationReadScope,
+        [AuthFilesystemWriteScope]: AuthOrchestrationOperateScope,
+      } as const;
+      const commandInputs = [
+        { command: "sync" as const },
+        {
+          command: "setAssistantEnabled" as const,
+          roomId: "11111111-1111-4111-8111-111111111111" as never,
+          enabled: true,
+        },
+        {
+          command: "readFile" as const,
+          roomId: "11111111-1111-4111-8111-111111111111" as never,
+          fileId: "22222222-2222-4222-8222-222222222222" as never,
+        },
+      ];
+
+      const handlersLayer = (onCommand: () => void, onSubscribe: () => void) =>
+        group.toLayer({
+          [WS_METHODS.pavraFamilyChatCommand]: () =>
+            Effect.sync(() => {
+              onCommand();
+              return {
+                command: "sync" as const,
+                selfActorId: "owner" as const,
+                directory: [],
+                rooms: [],
+                readCursors: [],
+                activeInvocations: [],
+              };
+            }),
+          [WS_METHODS.pavraFamilyChatSubscribe]: () =>
+            Stream.suspend(() => {
+              onSubscribe();
+              return Stream.make({ type: "directory.updated" as const, directory: [] });
+            }),
+        });
+
+      for (const missing of allScopes) {
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              handlersLayer(
+                () => {
+                  throw new Error("pavra.familyChatCommand must not run without required scopes");
+                },
+                () => {
+                  throw new Error("pavra.familyChatSubscribe must not run without required scopes");
+                },
+              ),
+              RpcAuthorization.layer(allScopes.filter((scope) => scope !== missing)),
+            ),
+          ),
+        );
+        for (const input of commandInputs) {
+          expect(
+            yield* client[WS_METHODS.pavraFamilyChatCommand](input).pipe(Effect.flip),
+          ).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: missing,
+            requiredScope: expectedLegacyScope[missing],
+          });
+        }
+        expect(
+          yield* client[WS_METHODS.pavraFamilyChatSubscribe]({}).pipe(
+            Stream.runCollect,
+            Effect.flip,
+          ),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: missing,
+          requiredScope: expectedLegacyScope[missing],
+        });
+      }
+
+      // Broad MCP client grants never hold access:write/access:read/filesystem scopes.
+      const mcpClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlersLayer(
+              () => {
+                throw new Error("MCP full-access must be denied for familyChatCommand");
+              },
+              () => {
+                throw new Error("MCP full-access must be denied for familyChatSubscribe");
+              },
+            ),
+            RpcAuthorization.layer(mcpClientScopes("full-access")),
+          ),
+        ),
+      );
+      expect(
+        yield* mcpClient[WS_METHODS.pavraFamilyChatCommand]({ command: "sync" }).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthAccessWriteScope,
+        requiredScope: AuthAccessWriteScope,
+      });
+      expect(
+        yield* mcpClient[WS_METHODS.pavraFamilyChatSubscribe]({}).pipe(
+          Stream.runCollect,
+          Effect.flip,
+        ),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthAccessWriteScope,
+        requiredScope: AuthAccessWriteScope,
+      });
+
+      let commandCalls = 0;
+      let subscribeCalls = 0;
+      const allowedClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlersLayer(
+              () => {
+                commandCalls += 1;
+              },
+              () => {
+                subscribeCalls += 1;
+              },
+            ),
+            RpcAuthorization.layer(allScopes),
+          ),
+        ),
+      );
+      const synced = yield* allowedClient[WS_METHODS.pavraFamilyChatCommand]({ command: "sync" });
+      expect(synced.command).toBe("sync");
+      const events = yield* allowedClient[WS_METHODS.pavraFamilyChatSubscribe]({}).pipe(
+        Stream.runCollect,
+      );
+      expect(events).toEqual([{ type: "directory.updated", directory: [] }]);
+      expect(commandCalls).toBe(1);
+      expect(subscribeCalls).toBe(1);
+    }).pipe(Effect.scoped),
+);
+
 describe("RPC scope middleware", () => {
   const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
   const group = WsRpcGroup.omit(

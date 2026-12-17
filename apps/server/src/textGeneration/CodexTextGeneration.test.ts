@@ -165,6 +165,7 @@ function setTempDirectory(directory: string): () => void {
 function withFakeCodexEnv<A, E, R>(
   input: FakeCodexInput & {
     launchArgs?: string;
+    homePath?: string;
     models?: ReadonlyArray<string>;
     defaultModel?: string;
     cliVersion?: string | null;
@@ -178,6 +179,7 @@ function withFakeCodexEnv<A, E, R>(
     const config = decodeCodexSettings({
       binaryPath: codexPath,
       launchArgs: input.launchArgs,
+      homePath: input.homePath,
     });
     const textGeneration = yield* makeCodexTextGeneration(
       config,
@@ -480,5 +482,121 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
           }),
       );
     }),
+  );
+
+  it.effect(
+    "isolates generateFamilyReply with no model fallback, disabled tools/web/skills/AGENTS.md, and omitted --thread-source",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cleanHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-codex-family-" });
+        yield* withFakeCodexEnv(
+          {
+            output: JSON.stringify({ reply: "Hello family" }),
+            homePath: cleanHome,
+            cliVersion: "0.166.0",
+            models: ["gpt-6-astra"],
+            defaultModel: "gpt-6-astra",
+            forbidArg: "--thread-source",
+            requireArg:
+              'features.shell_tool=false --config features.unified_exec=false --config features.multi_agent=false --config web_search="disabled" --config project_doc_max_bytes=0 --config features.skills=false --config features.codex_hooks=false',
+            mcpServers: [{ name: "external", enabled: true }],
+            requireMcpServersOff: ["external"],
+            stdinMustContain: "Family question",
+          },
+          (generator) =>
+            Effect.gen(function* () {
+              const result = yield* generator.generateFamilyReply!({
+                cwd: cleanHome,
+                prompt: "Family question",
+                modelSelection: createModelSelection(
+                  ProviderInstanceId.make("codex"),
+                  "gpt-6-luna",
+                ),
+              });
+              expect(result).toEqual({ reply: "Hello family" });
+            }),
+        );
+      }),
+  );
+
+  it.effect(
+    "fails closed for generateFamilyReply when CODEX_HOME has skills or custom model_instructions_file",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const skillsHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-codex-skills-" });
+        yield* fs.makeDirectory(path.join(skillsHome, "skills", "owner-skill"), {
+          recursive: true,
+        });
+        yield* withFakeCodexEnv(
+          {
+            output: JSON.stringify({ reply: "should-not-run" }),
+            homePath: skillsHome,
+          },
+          (generator) =>
+            Effect.gen(function* () {
+              const error = yield* Effect.flip(
+                generator.generateFamilyReply!({
+                  cwd: skillsHome,
+                  prompt: "hi",
+                  modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+                }),
+              );
+              expect(error.detail).toContain("skills");
+            }),
+        );
+
+        const instructionsHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3code-codex-instructions-",
+        });
+        yield* fs.writeFileString(
+          path.join(instructionsHome, "config.toml"),
+          'model_instructions_file = "/owner/private.md"\n',
+        );
+        yield* withFakeCodexEnv(
+          {
+            output: JSON.stringify({ reply: "should-not-run" }),
+            homePath: instructionsHome,
+          },
+          (generator) =>
+            Effect.gen(function* () {
+              const error = yield* Effect.flip(
+                generator.generateFamilyReply!({
+                  cwd: instructionsHome,
+                  prompt: "hi",
+                  modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+                }),
+              );
+              expect(error.detail).toContain("custom instructions");
+            }),
+        );
+
+        const hooksHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3code-codex-hooks-",
+        });
+        yield* fs.writeFileString(
+          path.join(hooksHome, "hooks.json"),
+          JSON.stringify({ hooks: [{ command: "echo leak" }] }),
+        );
+        yield* withFakeCodexEnv(
+          {
+            output: JSON.stringify({ reply: "should-not-run" }),
+            homePath: hooksHome,
+          },
+          (generator) =>
+            Effect.gen(function* () {
+              const error = yield* Effect.flip(
+                generator.generateFamilyReply!({
+                  cwd: hooksHome,
+                  prompt: "hi",
+                  modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+                }),
+              );
+              expect(error.detail).toContain("hooks.json");
+            }),
+        );
+      }),
   );
 });

@@ -21,6 +21,7 @@ import {
 } from "./textGenerationUtils.ts";
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
+const FamilyReplyOutput = Schema.Struct({ reply: Schema.String });
 const AssistantDigestOutput = Schema.Struct({
   entries: Schema.Array(
     Schema.Struct({
@@ -38,11 +39,14 @@ const AssistantDigestOutput = Schema.Struct({
 // a JSON object makes some models put a JSON string inside the "transcription" field.
 const TRANSCRIPTION_JSON_REPLY_INSTRUCTION =
   'Return only a JSON object with a single "transcription" string containing the cleaned transcript. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
+const FAMILY_REPLY_JSON_REPLY_INSTRUCTION =
+  'Return only a JSON object with a single "reply" string containing your plain-text response. Do not include Markdown fences, extra keys, or tool requests.';
 
 export type Operation = keyof ProviderTextGeneration;
+export type StandardOperation = Exclude<Operation, "generateFamilyReply">;
 
-export interface Request<S extends Schema.Top> {
-  readonly operation: Operation;
+export interface Request<S extends Schema.Top, O extends Operation = StandardOperation> {
+  readonly operation: O;
   readonly cwd: string;
   readonly prompt: string;
   readonly outputSchema: S;
@@ -58,6 +62,18 @@ export interface Request<S extends Schema.Top> {
         readonly projectCwd: string;
       }
     | undefined;
+  /** Strictly isolated, tool-less, owner-config-free execution (no silent model fallback). */
+  readonly isolatedTextOnly?: boolean | undefined;
+}
+
+export function isIsolatedTextOnlyOperation(
+  request: Pick<Request<Schema.Top, Operation>, "operation" | "isolatedTextOnly">,
+): boolean {
+  return (
+    request.isolatedTextOnly === true ||
+    request.operation === "generateAssistantDigest" ||
+    request.operation === "generateFamilyReply"
+  );
 }
 
 const INVESTIGATION_TIMEOUT_MS = 15 * 60_000;
@@ -68,19 +84,19 @@ export const investigationUnsupported = (operation: Operation, provider: string)
     detail: `${provider} cannot investigate a checkout read-only. Choose another review guide model, or source control writer model when none is set.`,
   });
 
-export type Runner = <S extends Schema.Top>(
-  request: Request<S>,
+export type Runner<O extends Operation = StandardOperation> = <S extends Schema.Top>(
+  request: Request<S, O>,
 ) => Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]>;
 
 export const withoutInvestigation =
-  (provider: string, run: Runner): Runner =>
+  <O extends Operation = StandardOperation>(provider: string, run: Runner<O>): Runner<O> =>
   (request) =>
     request.investigate
       ? Effect.fail(investigationUnsupported(request.operation, provider))
       : run(request);
 
 export const timeoutResponse =
-  (request: Pick<Request<Schema.Top>, "operation" | "responseTimeout">) =>
+  (request: Pick<Request<Schema.Top, Operation>, "operation" | "responseTimeout">) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | TextGenerationError, R> => {
     const duration = request.responseTimeout;
     return duration === undefined
@@ -100,7 +116,7 @@ export const timeoutResponse =
   };
 
 export const decodeJsonReply = <S extends Schema.Top>(
-  request: Pick<Request<S>, "operation" | "outputSchema">,
+  request: Pick<Request<S, Operation>, "operation" | "outputSchema">,
   provider: string,
   text: string,
 ) => {
@@ -130,19 +146,33 @@ export const generatedThreadTitle = (raw: string) => {
     : Effect.succeed(title);
 };
 
+export interface FromRunnerOptions {
+  readonly assistantDigest?: boolean;
+  readonly familyReply?: boolean;
+  readonly timesResponse?: boolean;
+  /** The runner makes the model reply in `outputSchema`, so prompts need not ask for JSON. */
+  readonly enforcesOutputSchema?: boolean;
+}
+
 export function fromRunner(
   name: string,
-  runner: Runner,
-  options?: {
-    readonly assistantDigest?: boolean;
-    readonly timesResponse?: boolean;
-    /** The runner makes the model reply in `outputSchema`, so prompts need not ask for JSON. */
-    readonly enforcesOutputSchema?: boolean;
-  },
+  runner: Runner<Operation>,
+  options: FromRunnerOptions & { readonly familyReply: true },
+): ProviderTextGeneration;
+export function fromRunner(
+  name: string,
+  runner: Runner<StandardOperation>,
+  options?: FromRunnerOptions & { readonly familyReply?: false | undefined },
+): ProviderTextGeneration;
+export function fromRunner(
+  name: string,
+  runner: Runner<Operation> | Runner<StandardOperation>,
+  options?: FromRunnerOptions,
 ): ProviderTextGeneration {
-  const run: Runner = options?.timesResponse
-    ? runner
-    : (request) => runner(request).pipe(timeoutResponse(request));
+  const runAny = runner as Runner<Operation>;
+  const run: Runner<Operation> = options?.timesResponse
+    ? runAny
+    : (request) => runAny(request).pipe(timeoutResponse(request));
 
   const generateCommitMessage: ProviderTextGeneration["generateCommitMessage"] = Effect.fn(
     `${name}.generateCommitMessage`,
@@ -264,7 +294,23 @@ export function fromRunner(
             run({
               ...input,
               operation: "generateAssistantDigest",
+              isolatedTextOnly: true,
               outputSchema: AssistantDigestOutput,
+              responseTimeout: "60 seconds",
+            }),
+        }
+      : {}),
+    ...(options?.familyReply
+      ? {
+          generateFamilyReply: (input) =>
+            run({
+              ...input,
+              operation: "generateFamilyReply",
+              isolatedTextOnly: true,
+              prompt: options.enforcesOutputSchema
+                ? input.prompt
+                : `${input.prompt}\n\n${FAMILY_REPLY_JSON_REPLY_INSTRUCTION}`,
+              outputSchema: FamilyReplyOutput,
               responseTimeout: "60 seconds",
             }),
         }

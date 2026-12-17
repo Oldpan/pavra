@@ -1,0 +1,652 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Test attachment snapshotting and temp directory cleanup on disk.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { describe, expect, it } from "@effect/vitest";
+import {
+  MessageId,
+  OrchestrationDispatchCommandError,
+  type PavraFamilyChatEvent,
+  type PavraFamilyChatOwnerEvent,
+  type PavraFamilyErrorCode,
+  PavraFamilyFailure,
+  ProjectId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
+import { noisePublicKey } from "@t3tools/shared/pavra/noise";
+import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import { ServerConfig } from "../config.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { PavraAssistant } from "./PavraAssistant.ts";
+import * as PavraFamily from "./PavraFamily.ts";
+import * as PavraFamilyChat from "./PavraFamilyChat.ts";
+import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
+import type { PavraNetwork } from "./network.ts";
+
+const START_MS = Date.parse("2026-12-17T12:00:00.000Z");
+const SIDE_THREAD_ID = ThreadId.make("pavra-side-11111111-1111-4111-8111-111111111111");
+const SIDE_ITEM_ID = TurnItemId.make("item-1");
+const SIDE_MSG_ID = MessageId.make("msg-1");
+const MSG_UUID_1 = "11111111-1111-4111-8111-111111111111";
+const MSG_UUID_2 = "22222222-2222-4222-8222-222222222222";
+const MSG_UUID_3 = "33333333-3333-4333-8333-333333333333";
+const MSG_UUID_4 = "44444444-4444-4444-8444-444444444444";
+const UNKNOWN_ROOM_ID = "99999999-9999-4999-8999-999999999999";
+
+const makeNetwork = (
+  role: "coordinator" | "member" | null = "coordinator",
+): PavraNetwork | null => {
+  if (role === null) return null;
+  const secretKey = new Uint8Array(32).fill(role === "coordinator" ? 7 : 9);
+  const publicKey = noisePublicKey(secretKey);
+  const relayUrl = "ws://127.0.0.1:24931";
+  return {
+    version: 1,
+    id: pavraHostId(publicKey),
+    name: role === "coordinator" ? "Coordinator" : "Member",
+    role,
+    relayUrl,
+    origin: pavraRelayOrigin(relayUrl, publicKey),
+    secretKey,
+    registrationKey: "1".repeat(64),
+    projects: [],
+    members: [],
+  } as unknown as PavraNetwork;
+};
+
+const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?: {
+  readonly role?: "coordinator" | "member" | null;
+  readonly responder?: (
+    context: PavraFamilyResponder.PavraFamilyReplyContext,
+  ) => Effect.Effect<string, PavraFamilyFailure>;
+  readonly attachments?: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+    readonly type: "image" | "file";
+  }>;
+}) {
+  yield* TestClock.setTime(START_MS);
+  const stateDir = yield* Effect.acquireRelease(
+    Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-family-chat-"))),
+    (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+  );
+  const attachmentsDir = NodePath.join(stateDir, "attachments");
+  yield* Effect.promise(() => NodeFSP.mkdir(attachmentsDir, { recursive: true, mode: 0o700 }));
+
+  const seededAttachments = options?.attachments ?? [];
+  for (const att of seededAttachments) {
+    const ext =
+      att.type === "image"
+        ? att.mimeType === "image/png"
+          ? ".png"
+          : ".jpg"
+        : NodePath.extname(att.name) || ".bin";
+    yield* Effect.promise(() =>
+      NodeFSP.writeFile(NodePath.join(attachmentsDir, `${att.id}${ext}`), att.bytes, {
+        mode: 0o600,
+      }),
+    );
+  }
+
+  const network = makeNetwork(options?.role === undefined ? "coordinator" : options.role);
+  const responderCalls: PavraFamilyResponder.PavraFamilyReplyContext[] = [];
+  const baseLayer = Layer.mergeAll(
+    Layer.succeed(ServerConfig, {
+      stateDir,
+      secretsDir: NodePath.join(stateDir, "secrets"),
+      attachmentsDir,
+    } as unknown as ServerConfig["Service"]),
+    Layer.succeed(PavraAssistant, {
+      network,
+      features: () => ({}),
+      resolvePersonalConversation: (threadId: ThreadId) =>
+        threadId === SIDE_THREAD_ID
+          ? Effect.succeed({
+              binding: {
+                version: 1,
+                launched: true,
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                projectId: ProjectId.make("pavra-assistant-proj"),
+                threadId: ThreadId.make("pavra-assistant-main"),
+              },
+              projectId: ProjectId.make("pavra-assistant-side"),
+              archived: false,
+            })
+          : Effect.fail(new OrchestrationDispatchCommandError({ message: "not personal" })),
+    } as unknown as PavraAssistant["Service"]),
+    Layer.succeed(ThreadManagementService, {
+      getTimelinePage: (threadId: ThreadId, opts: { itemId?: TurnItemId }) =>
+        Effect.succeed({
+          items:
+            threadId === SIDE_THREAD_ID && opts.itemId === SIDE_ITEM_ID
+              ? [
+                  {
+                    visibility: "local",
+                    sourceThreadId: SIDE_THREAD_ID,
+                    sourceItemId: SIDE_ITEM_ID,
+                    item: {
+                      type: "assistant_message",
+                      threadId: SIDE_THREAD_ID,
+                      messageId: SIDE_MSG_ID,
+                      text: "Side chat answer",
+                      status: "completed",
+                      streaming: false,
+                      updatedAt: DateTime.makeUnsafe(START_MS),
+                      attachments: seededAttachments.map((att) =>
+                        att.type === "image"
+                          ? {
+                              type: "image" as const,
+                              id: att.id,
+                              name: att.name,
+                              mimeType: att.mimeType,
+                              sizeBytes: att.bytes.byteLength,
+                            }
+                          : {
+                              type: "file" as const,
+                              id: att.id,
+                              name: att.name,
+                              mimeType: att.mimeType,
+                              sizeBytes: att.bytes.byteLength,
+                            },
+                      ),
+                    },
+                  },
+                ]
+              : [],
+        }),
+    } as unknown as ThreadManagementService["Service"]),
+    Layer.succeed(PavraFamilyResponder.PavraFamilyResponder, {
+      generateReply: (context) => {
+        responderCalls.push(context);
+        return options?.responder
+          ? options.responder(context)
+          : Effect.succeed(`Reply to ${context.triggerMessage.authorName}`);
+      },
+    }),
+    NodeCrypto.layer,
+  );
+
+  const layer = PavraFamilyChat.layer.pipe(
+    Layer.provideMerge(PavraFamily.layer),
+    Layer.provideMerge(baseLayer),
+  );
+  const ctx = yield* Layer.build(layer);
+  const family = yield* Effect.service(PavraFamily.PavraFamily).pipe(Effect.provide(ctx));
+  const chat = yield* Effect.service(PavraFamilyChat.PavraFamilyChat).pipe(Effect.provide(ctx));
+
+  const joinMember = (name: string, thumbprint: string) =>
+    Effect.gen(function* () {
+      const invited = yield* family.admin({ action: "invite" });
+      const session = yield* family.device(
+        {
+          hostId: network!.id,
+          command: {
+            action: "join",
+            key: invited.invitation!.key,
+            name,
+            avatar: "🐱",
+            label: "Phone",
+          },
+        },
+        thumbprint,
+        Effect.void,
+      );
+      if (session.state !== "active") throw new Error("expected active member");
+      return { memberId: session.member.id, deviceId: session.deviceId };
+    });
+
+  return { stateDir, family, chat, responderCalls, joinMember };
+});
+
+const expectFailCode = <A>(
+  effect: Effect.Effect<A, PavraFamilyFailure>,
+  code: PavraFamilyErrorCode,
+) =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(effect);
+    expect(error.code).toBe(code);
+  });
+
+describe("PavraFamilyChat", () => {
+  it.effect(
+    "enforces room isolation, excludes owner from non-owner human 1:1 DMs, and returns uniform 403 denied against IDOR",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const alice = yield* h.joinMember("Alice", "thumb-alice");
+        const bob = yield* h.joinMember("Bob", "thumb-bob");
+
+        // Owner subscribes to live events; must NEVER receive non-owner DM or member direct-pavra events.
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents().pipe(
+          Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        // Member sync auto-provisions private direct-pavra room; owner does NOT get direct-pavra.
+        const aliceSync = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sync",
+        });
+        expect(aliceSync.command).toBe("sync");
+        if (aliceSync.command !== "sync") throw new Error("expected sync");
+        expect(aliceSync.rooms).toHaveLength(1);
+        expect(aliceSync.rooms[0]?.kind).toBe("direct-pavra");
+        const aliceDirectRoomId = aliceSync.rooms[0]!.id;
+
+        const ownerSync = yield* h.chat.ownerCommand({ command: "sync" });
+        expect(ownerSync.command).toBe("sync");
+        if (ownerSync.command !== "sync") throw new Error("expected sync");
+        expect(ownerSync.rooms).toEqual([]);
+
+        // Alice and Bob create a private 1:1 human DM (owner is NOT auto-added).
+        const dmResult = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "createDm",
+          peerActorId: bob.memberId,
+        });
+        if (dmResult.command !== "createDm") throw new Error("expected createDm");
+        expect(dmResult.room.participantIds.toSorted()).toEqual(
+          [alice.memberId, bob.memberId].toSorted(),
+        );
+        expect(dmResult.room.participantIds).not.toContain("owner");
+        expect(dmResult.room.assistantEnabled).toBe(false);
+
+        // Alice sends a message in the private DM; Bob reads it; owner gets uniform 403 denied on room & unknown room.
+        yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sendMessage",
+          roomId: dmResult.room.id,
+          clientMessageId: MSG_UUID_1,
+          text: "Private between Alice and Bob",
+          mentions: [],
+        });
+
+        // Uniform 403 denied on non-owner DM, Alice's direct-pavra, and nonexistent room.
+        for (const roomId of [dmResult.room.id, aliceDirectRoomId, UNKNOWN_ROOM_ID]) {
+          yield* expectFailCode(h.chat.ownerCommand({ command: "getMessages", roomId }), "denied");
+          yield* expectFailCode(
+            h.chat.ownerCommand({ command: "setAssistantEnabled", roomId, enabled: true }),
+            "denied",
+          );
+          yield* expectFailCode(
+            h.chat.ownerCommand({
+              command: "updateGroupParticipants",
+              roomId,
+              participantIds: ["owner", alice.memberId],
+            }),
+            "denied",
+          );
+          yield* expectFailCode(
+            h.chat.ownerCommand({ command: "readFile", roomId, fileId: MSG_UUID_1 }),
+            "denied",
+          );
+        }
+
+        // Owner stream received zero room/message/invocation/read events from non-owner DM or direct-pavra.
+        const drainedOwnerEvents = yield* Queue.clear(ownerEvents);
+        expect(drainedOwnerEvents.filter((event) => event.type !== "directory.updated")).toEqual(
+          [],
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "deduplicates idempotent sends, rejects conflicting clientMessageId with 409 conflict, and discards in-flight AI reply on opt-out (Fix 5)",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<string>();
+        const h = yield* makeHarness({
+          responder: () =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        });
+        const alice = yield* h.joinMember("Alice", "thumb-alice");
+
+        const groupRes = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "Dinner",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (groupRes.command !== "createGroup") throw new Error("expected createGroup");
+        const roomId = groupRes.room.id;
+        expect(groupRes.room.assistantEnabled).toBe(false);
+
+        // Plain text @Pavra never triggers AI; structured @Pavra when disabled returns 403 denied.
+        const plainRes = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_UUID_1,
+          text: "@Pavra just plain text",
+          mentions: [],
+        });
+        if (plainRes.command !== "sendMessage") throw new Error("expected sendMessage");
+        expect(plainRes.invocation).toBeNull();
+        expect(h.responderCalls).toHaveLength(0);
+
+        yield* expectFailCode(
+          h.chat.memberCommand(alice.memberId, alice.deviceId, {
+            command: "sendMessage",
+            roomId,
+            clientMessageId: MSG_UUID_2,
+            text: "@Pavra help",
+            mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+          }),
+          "denied",
+        );
+
+        // Enable assistant, send structured @Pavra mention, verify idempotent retry & 409 conflict.
+        yield* h.chat.ownerCommand({ command: "setAssistantEnabled", roomId, enabled: true });
+        const first = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_UUID_2,
+          text: "@Pavra what's for dinner?",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        if (first.command !== "sendMessage") throw new Error("expected sendMessage");
+        expect(first.deduplicated).toBe(false);
+        expect(first.invocation?.status).toBe("queued");
+        expect(first.message.mentions[0]?.displayLabel).toBe("Pavra");
+
+        const retry = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_UUID_2,
+          text: "@Pavra what's for dinner?",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        if (retry.command !== "sendMessage") throw new Error("expected sendMessage");
+        expect(retry.deduplicated).toBe(true);
+        expect(retry.message.id).toBe(first.message.id);
+
+        yield* expectFailCode(
+          h.chat.memberCommand(alice.memberId, alice.deviceId, {
+            command: "sendMessage",
+            roomId,
+            clientMessageId: MSG_UUID_2,
+            text: "@Pavra different text",
+            mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+          }),
+          "conflict",
+        );
+
+        // Wait until responder is mid-flight, then owner disables assistant (Fix 5 opt-out race).
+        yield* Deferred.await(started);
+        expect(h.responderCalls).toHaveLength(1);
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents().pipe(
+          Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        yield* h.chat.ownerCommand({ command: "setAssistantEnabled", roomId, enabled: false });
+        yield* Deferred.succeed(release, "Discarded late answer");
+
+        // Wait for invocation.updated failed event deterministically.
+        let settledFailed = false;
+        for (let i = 0; i < 4; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (ev.type === "invocation.updated" && ev.invocation.status === "failed") {
+            expect(ev.invocation.errorCode).toBe("denied");
+            settledFailed = true;
+            break;
+          }
+          expect(ev.type).not.toBe("message.created");
+        }
+        expect(settledFailed).toBe(true);
+
+        const msgs = yield* h.chat.ownerCommand({ command: "getMessages", roomId });
+        if (msgs.command !== "getMessages") throw new Error("expected getMessages");
+        expect(msgs.messages.some((m) => m.author.kind === "pavra")).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "resets assistantEnabled=false when owner leaves group or topic, handles memberRemoved cleanup, and keeps shareSideChat clean",
+    () =>
+      Effect.gen(function* () {
+        const pngBytes = Uint8Array.from([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        ]);
+        const svgBytes = new TextEncoder().encode("<svg><script>alert(1)</script></svg>");
+        const h = yield* makeHarness({
+          attachments: [
+            {
+              id: "att-png",
+              name: "diagram.png",
+              mimeType: "image/png",
+              bytes: pngBytes,
+              type: "image",
+            },
+            {
+              id: "att-svg",
+              name: "evil.svg",
+              mimeType: "image/svg+xml",
+              bytes: svgBytes,
+              type: "file",
+            },
+          ],
+        });
+        const alice = yield* h.joinMember("Alice", "thumb-alice");
+        const bob = yield* h.joinMember("Bob", "thumb-bob");
+
+        // shareSideChat rejects SVG and creates a clean topic with PNG snapshot & zero private refs.
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "shareSideChat",
+            sourceThreadId: SIDE_THREAD_ID,
+            title: "Bad SVG",
+            participantIds: ["owner", alice.memberId],
+            excerpts: [],
+            files: [{ itemId: SIDE_ITEM_ID, attachmentId: "att-svg" }],
+            assistantEnabled: false,
+            confirmed: true,
+          }),
+          "invalid",
+        );
+
+        const shared = yield* h.chat.ownerCommand({
+          command: "shareSideChat",
+          sourceThreadId: SIDE_THREAD_ID,
+          title: "Shared Plan",
+          participantIds: ["owner", alice.memberId, bob.memberId],
+          excerpts: [{ label: "Summary", text: "Pick up groceries" }],
+          files: [{ itemId: SIDE_ITEM_ID, attachmentId: "att-png" }],
+          assistantEnabled: true,
+          confirmed: true,
+        });
+        if (shared.command !== "shareSideChat") throw new Error("expected shareSideChat");
+        expect(shared.room.kind).toBe("topic");
+        expect(shared.room.assistantEnabled).toBe(true);
+        const serializedRoom = JSON.stringify(shared.room);
+        expect(serializedRoom).not.toContain(SIDE_THREAD_ID);
+        expect(serializedRoom).not.toContain("pavra-assistant");
+        if (shared.room.origin?.kind !== "owner-excerpt") throw new Error("expected owner-excerpt");
+        const fileId = shared.room.origin.files[0]!.id;
+
+        // Owner reads shared file cleanly; after owner leaves topic, assistantEnabled resets to false and readFile is 403 denied!
+        const ownerFile = yield* h.chat.ownerCommand({
+          command: "readFile",
+          roomId: shared.room.id,
+          fileId,
+        });
+        if (ownerFile.command !== "readFile") throw new Error("expected readFile");
+        expect(Buffer.from(ownerFile.dataBase64, "base64")).toEqual(Buffer.from(pngBytes));
+
+        yield* h.chat.ownerCommand({ command: "leaveRoom", roomId: shared.room.id });
+        yield* expectFailCode(
+          h.chat.ownerCommand({ command: "readFile", roomId: shared.room.id, fileId }),
+          "denied",
+        );
+        const aliceView = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "getMessages",
+          roomId: shared.room.id,
+        });
+        if (aliceView.command !== "getMessages") throw new Error("expected getMessages");
+        expect(aliceView.room.assistantEnabled).toBe(false);
+
+        // Alice syncs (provisions direct-pavra) and creates DM with Bob; then owner revokes Alice.
+        const aliceEvents: PavraFamilyChatEvent[] = [];
+        let revokedCount = 0;
+        const reservation = h.chat.acquirePendingWs()!;
+        h.chat.registerPendingWsDevice(reservation, alice.deviceId);
+        const promoted = h.chat.promoteWsSession(reservation, {
+          deviceId: alice.deviceId,
+          memberId: alice.memberId,
+          revocationVersion: h.family.currentRevocationVersion(),
+          sendEvent: (ev) => aliceEvents.push(ev),
+          close: () => {},
+          onRevoked: () => {
+            revokedCount += 1;
+          },
+        });
+        expect(promoted).toEqual({ ok: true });
+
+        yield* h.chat.memberCommand(alice.memberId, alice.deviceId, { command: "sync" });
+        const dm = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "createDm",
+          peerActorId: bob.memberId,
+        });
+        if (dm.command !== "createDm") throw new Error("expected createDm");
+
+        const bobEvents = yield* Queue.unbounded<PavraFamilyChatEvent>();
+        const bobRes = h.chat.acquirePendingWs()!;
+        h.chat.registerPendingWsDevice(bobRes, bob.deviceId);
+        h.chat.promoteWsSession(bobRes, {
+          deviceId: bob.deviceId,
+          memberId: bob.memberId,
+          revocationVersion: h.family.currentRevocationVersion(),
+          sendEvent: (ev) => {
+            Queue.offerUnsafe(bobEvents, ev);
+          },
+          close: () => {},
+          onRevoked: () => {},
+        });
+
+        yield* h.family.admin({ action: "revokeMember", memberId: alice.memberId });
+
+        // Wait for directory.updated to arrive on Bob's socket confirming memberRemoved cleanup ran.
+        let sawDirectoryUpdate = false;
+        for (let i = 0; i < 6; i += 1) {
+          const ev = yield* Queue.take(bobEvents);
+          if (ev.type === "directory.updated") {
+            expect(ev.directory.some((d) => d.id === alice.memberId)).toBe(false);
+            sawDirectoryUpdate = true;
+            break;
+          }
+        }
+        expect(sawDirectoryUpdate).toBe(true);
+        expect(revokedCount).toBe(1);
+
+        // Bob's DM with revoked Alice is now readOnly (rejects sendMessage with 403 denied),
+        // and Alice was removed from Shared Plan.
+        yield* expectFailCode(
+          h.chat.memberCommand(bob.memberId, bob.deviceId, {
+            command: "sendMessage",
+            roomId: dm.room.id,
+            clientMessageId: MSG_UUID_3,
+            text: "Are you still there?",
+            mentions: [],
+          }),
+          "denied",
+        );
+        yield* expectFailCode(
+          h.chat.memberCommand(bob.memberId, bob.deviceId, {
+            command: "createDm",
+            peerActorId: alice.memberId,
+          }),
+          "denied",
+        );
+        const bobTopic = yield* h.chat.memberCommand(bob.memberId, bob.deviceId, {
+          command: "getMessages",
+          roomId: shared.room.id,
+        });
+        if (bobTopic.command !== "getMessages") throw new Error("expected getMessages");
+        expect(bobTopic.room.participantIds).toEqual([bob.memberId]);
+
+        // Bob leaving the last participant slot prunes the topic room and deletes its files/.
+        yield* h.chat.memberCommand(bob.memberId, bob.deviceId, {
+          command: "leaveRoom",
+          roomId: shared.room.id,
+        });
+        yield* expectFailCode(h.chat.readRoomFile(bob.memberId, shared.room.id, fileId), "denied");
+        const topicFilesDir = NodePath.join(h.stateDir, "pavra", "family", "files", shared.room.id);
+        expect(
+          yield* Effect.promise(() =>
+            NodeFSP.stat(topicFilesDir).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        ).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("completes isolated Pavra reply end-to-end with author: pavra and mentions: []", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({
+        responder: () => Effect.succeed("Here is your isolated reply!"),
+      });
+      const alice = yield* h.joinMember("Alice", "thumb-alice");
+      const aliceEvents = yield* Queue.unbounded<PavraFamilyChatEvent>();
+      const res = h.chat.acquirePendingWs()!;
+      h.chat.registerPendingWsDevice(res, alice.deviceId);
+      h.chat.promoteWsSession(res, {
+        deviceId: alice.deviceId,
+        memberId: alice.memberId,
+        revocationVersion: h.family.currentRevocationVersion(),
+        sendEvent: (ev) => {
+          Queue.offerUnsafe(aliceEvents, ev);
+        },
+        close: () => {},
+        onRevoked: () => {},
+      });
+
+      const sync = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, { command: "sync" });
+      if (sync.command !== "sync") throw new Error("expected sync");
+      const directRoomId = sync.rooms[0]!.id;
+
+      const sent = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+        command: "sendMessage",
+        roomId: directRoomId,
+        clientMessageId: MSG_UUID_4,
+        text: "Hello Pavra!",
+        mentions: [],
+      });
+      if (sent.command !== "sendMessage") throw new Error("expected sendMessage");
+      expect(sent.invocation).not.toBeNull();
+
+      let replyMsg:
+        | {
+            readonly author: { readonly kind: string };
+            readonly mentions: readonly unknown[];
+            readonly text: string;
+          }
+        | undefined;
+      for (let i = 0; i < 8; i += 1) {
+        const ev = yield* Queue.take(aliceEvents);
+        if (ev.type === "message.created" && ev.message.author.kind === "pavra") {
+          replyMsg = ev.message;
+          break;
+        }
+      }
+      expect(replyMsg).toBeDefined();
+      expect(replyMsg?.author.kind).toBe("pavra");
+      expect(replyMsg?.mentions).toEqual([]);
+      expect(replyMsg?.text).toBe("Here is your isolated reply!");
+      expect(h.responderCalls).toHaveLength(1);
+    }).pipe(Effect.scoped),
+  );
+});

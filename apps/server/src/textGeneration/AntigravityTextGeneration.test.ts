@@ -19,6 +19,7 @@ import { removeAntigravitySessionFiles } from "../provider/acp/AntigravitySessio
 
 import {
   type AntigravityTextGenerationOptions,
+  isAntigravityFamilyReplyAvailable,
   isAntigravityTextGenerationAvailable,
   makeAntigravityTextGeneration,
 } from "./AntigravityTextGeneration.ts";
@@ -535,5 +536,56 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       );
       expect(yield* fixture.fs.readFileString(`${fixture.sessionBase}.meta`)).toBe(metadata);
     }),
+  );
+
+  it.effect("generates isolated family replies on clean profiles", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({
+        outputs: [JSON.stringify({ reply: "Safe family reply" })],
+      });
+      expect(yield* isAntigravityFamilyReplyAvailable(fixture.profileDirectory)).toBe(true);
+      expect(
+        yield* fixture.textGeneration.generateFamilyReply!({
+          cwd: fixture.projectDirectory,
+          modelSelection,
+          prompt: "Family question",
+        }),
+      ).toEqual({ reply: "Safe family reply" });
+      expect(fixture.state.selectedModels).toEqual([modelSelection.model]);
+      expect(fixture.state.workspaces).not.toContain(fixture.projectDirectory);
+      yield* fixture.assertCleaned;
+    }),
+  );
+
+  it.effect.each([
+    { label: "GEMINI.md", relPath: "GEMINI.md", content: "Owner private instructions" },
+    { label: "rules/", relPath: "rules/private.md", content: "Owner rule" },
+    { label: "memories/", relPath: "memories/note.md", content: "Owner memory" },
+    { label: "skills/", relPath: "skills/private/SKILL.md", content: "Owner skill" },
+    {
+      label: "global_workflows/",
+      relPath: "global_workflows/flow.md",
+      content: "Owner workflow",
+    },
+  ])(
+    "fails closed for generateFamilyReply when owner $label exists under profileDirectory/config",
+    ({ relPath, content }) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture({
+          outputs: [JSON.stringify({ reply: "should-not-run" })],
+        });
+        const target = fixture.path.join(fixture.profileDirectory, "config", relPath);
+        yield* fixture.fs.makeDirectory(fixture.path.dirname(target), { recursive: true });
+        yield* fixture.fs.writeFileString(target, content);
+        expect(yield* isAntigravityFamilyReplyAvailable(fixture.profileDirectory)).toBe(false);
+        const error = yield* fixture.textGeneration.generateFamilyReply!({
+          cwd: fixture.projectDirectory,
+          modelSelection,
+          prompt: "Family question",
+        }).pipe(Effect.flip);
+        expect(error.detail).toContain("owner rules/memories/skills/instructions");
+        expect(fixture.state.workspaces).toHaveLength(0);
+        yield* fixture.assertCleaned;
+      }),
   );
 });

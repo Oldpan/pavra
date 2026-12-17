@@ -396,4 +396,77 @@ describe("CursorTextGeneration", () => {
       expect(cursorSdkMock.storeOpen).not.toHaveBeenCalled();
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "isolates generateFamilyReply with mandatory sandbox, zero retries, and custom sandbox.json rejection",
+    () =>
+      Effect.gen(function* () {
+        const generation = yield* makeCursorTextGeneration(cursorSettings, {
+          CURSOR_API_KEY: "test",
+        });
+        const input = {
+          cwd: "/private-folder",
+          prompt: "Reply to family",
+          modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "grok-build"),
+        };
+        cursorSdkMock.prompt.mockResolvedValueOnce({
+          id: "family-ok",
+          status: "finished",
+          result: JSON.stringify({ reply: "Safe answer" }),
+        });
+        expect(yield* generation.generateFamilyReply!(input)).toEqual({ reply: "Safe answer" });
+        expect(cursorSdkMock.create.mock.calls[0]?.[0]).toMatchObject({
+          model: { id: "grok-build" },
+          tools: [],
+          local: {
+            cwd: "/isolated-text-generation",
+            settingSources: [],
+            sandboxOptions: { enabled: true },
+            enableAgentRetries: false,
+            store: { persistRunEvents: false },
+          },
+        });
+        // Rejects unsandboxed fallback.
+        cursorSdkMock.create.mockRejectedValueOnce(new Error("sandboxing is not supported"));
+        expect(yield* Effect.isFailure(generation.generateFamilyReply!(input))).toBe(true);
+        // Zero schema retry (times: 0).
+        cursorSdkMock.prompt.mockResolvedValueOnce({
+          id: "family-bad-json",
+          status: "finished",
+          result: "not valid json",
+        });
+        expect(yield* Effect.isFailure(generation.generateFamilyReply!(input))).toBe(true);
+        expect(cursorSdkMock.prompt).toHaveBeenCalledTimes(2);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("fails closed for generateFamilyReply when ~/.cursor/sandbox.json exists", () =>
+    Effect.gen(function* () {
+      const generation = yield* makeCursorTextGeneration(cursorSettings, {
+        CURSOR_API_KEY: "test",
+      });
+      const error = yield* Effect.flip(
+        generation.generateFamilyReply!({
+          cwd: "/private-folder",
+          prompt: "Reply to family",
+          modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "grok-build"),
+        }),
+      );
+      expect(error.detail).toContain("sandbox.json");
+      expect(cursorSdkMock.create).not.toHaveBeenCalled();
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          layerTest,
+          Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.makeNoop({
+              exists: (p) => Effect.succeed(p.endsWith("/.cursor/sandbox.json")),
+              makeTempDirectoryScoped: () => Effect.succeed("/isolated-text-generation"),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
 });

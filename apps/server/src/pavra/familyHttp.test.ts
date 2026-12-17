@@ -41,6 +41,8 @@ import * as Ws from "../ws.ts";
 import * as PavraAssistant from "./PavraAssistant.ts";
 import * as PavraDeliveries from "./PavraDeliveries.ts";
 import * as PavraFamily from "./PavraFamily.ts";
+import * as PavraFamilyChat from "./PavraFamilyChat.ts";
+import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
 import * as FamilyHttp from "./familyHttp.ts";
 import * as PavraJournalService from "./PavraJournalService.ts";
 import { parseNetwork, type PavraNetwork } from "./network.ts";
@@ -178,12 +180,18 @@ const makeFamilyHarness = Effect.fn("TestFamilyHttp.makeFamilyHarness")(function
   );
   // One shared PavraFamily.layer instance feeds both WS admin RPC and the HTTP device route.
   const layerShared = Layer.mergeAll(
-    PavraFamily.layer,
+    PavraFamilyChat.layer,
     PavraJournalService.layer,
     PavraRoutines.layer,
     PavraDeliveries.layer,
     HttpPlatform.layer.pipe(Layer.provideMerge(Etag.layerWeak)),
   ).pipe(
+    Layer.provideMerge(PavraFamily.layer),
+    Layer.provideMerge(
+      Layer.succeed(PavraFamilyResponder.PavraFamilyResponder, {
+        generateReply: () => Effect.succeed("ok"),
+      }),
+    ),
     Layer.provideMerge(PavraTaskEngine.layer),
     Layer.provideMerge(PavraAssistant.layer),
     Layer.provideMerge(

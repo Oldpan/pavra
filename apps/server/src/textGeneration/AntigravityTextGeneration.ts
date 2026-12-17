@@ -104,6 +104,48 @@ export const isAntigravityTextGenerationAvailable = Effect.fn(
   return true;
 });
 
+const ANTIGRAVITY_OWNER_INSTRUCTION_FILES = [
+  "GEMINI.md",
+  "instructions.md",
+  "user_instructions.md",
+] as const;
+const ANTIGRAVITY_OWNER_CONTEXT_DIRS = ["rules", "memories", "skills", "global_workflows"] as const;
+
+/** Isolated family replies also fail closed when owner rules, memories, skills, or instructions exist. */
+export const isAntigravityFamilyReplyAvailable = Effect.fn("isAntigravityFamilyReplyAvailable")(
+  function* (profileDirectory: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseAvailable = yield* isAntigravityTextGenerationAvailable(profileDirectory).pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    if (!baseAvailable) return false;
+    const configDirectory = path.join(profileDirectory, "config");
+    for (const fileName of ANTIGRAVITY_OWNER_INSTRUCTION_FILES) {
+      const filePath = path.join(configDirectory, fileName);
+      const exists = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => true));
+      if (!exists) continue;
+      const info = yield* fs.stat(filePath).pipe(Effect.orElseSucceed(() => null));
+      if (!info || info.type !== "File" || info.size > 64_000n) return false;
+      const empty = yield* fs.readFileString(filePath).pipe(
+        Effect.map((text) => text.trim().length === 0),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!empty) return false;
+    }
+    for (const dirName of ANTIGRAVITY_OWNER_CONTEXT_DIRS) {
+      const dirPath = path.join(configDirectory, dirName);
+      const exists = yield* fs.exists(dirPath).pipe(Effect.orElseSucceed(() => true));
+      if (!exists) continue;
+      const info = yield* fs.stat(dirPath).pipe(Effect.orElseSucceed(() => null));
+      if (!info || info.type !== "Directory") return false;
+      const entries = yield* fs.readDirectory(dirPath).pipe(Effect.orElseSucceed(() => null));
+      if (entries === null || entries.length > 0) return false;
+    }
+    return true;
+  },
+);
+
 export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGeneration")(function* (
   options: AntigravityTextGenerationOptions,
 ) {
@@ -141,14 +183,29 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.provideService(Path.Path, path),
   );
+  const familyReplyAvailable = isAntigravityFamilyReplyAvailable(options.profileDirectory).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+  );
 
   const runAntigravityJson = Effect.fn("AntigravityTextGeneration.runJson")(
-    function* <S extends Schema.Top>(input: TextGenerationOperations.Request<S>) {
+    function* <S extends Schema.Top>(
+      input: TextGenerationOperations.Request<S, TextGenerationOperations.Operation>,
+    ) {
       const { operation } = input;
+      const isolatedTextOnly = TextGenerationOperations.isIsolatedTextOnlyOperation(input);
       const scope = yield* Scope.make();
       yield* Effect.addFinalizer((exit) => Scope.close(scope, exit));
       const helper = Effect.gen(function* () {
-        if (!(yield* available)) {
+        if (operation === "generateFamilyReply") {
+          if (!(yield* familyReplyAvailable)) {
+            return yield* new TextGenerationError({
+              operation,
+              detail:
+                "Antigravity isolated family reply is unavailable for profiles with global hooks, MCP configuration, or owner rules/memories/skills/instructions.",
+            });
+          }
+        } else if (!(yield* available)) {
           return yield* new TextGenerationError({
             operation,
             detail:
@@ -256,7 +313,9 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             yield* applyAntigravityAcpModelSelection({
               runtime,
               model: input.modelSelection.model,
-              defaultModel: yield* options.defaultModel ?? Effect.undefined,
+              defaultModel: isolatedTextOnly
+                ? undefined
+                : yield* options.defaultModel ?? Effect.undefined,
               mapError: (cause) =>
                 new TextGenerationError({
                   operation,
@@ -375,6 +434,6 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
   return TextGenerationOperations.fromRunner(
     "AntigravityTextGeneration",
     TextGenerationOperations.withoutInvestigation("Antigravity", runAntigravityJson),
-    { assistantDigest: true },
+    { assistantDigest: true, familyReply: true },
   );
 });

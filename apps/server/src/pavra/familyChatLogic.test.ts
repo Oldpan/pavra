@@ -1,0 +1,321 @@
+import { describe, expect, it } from "@effect/vitest";
+import {
+  PAVRA_FAMILY_MESSAGE_MAX_CHARS,
+  PAVRA_FAMILY_PAGE_MAX_BYTES,
+  type PavraFamilyHumanActorId,
+  type PavraFamilyMessage,
+} from "@t3tools/contracts";
+
+import {
+  PAVRA_FAMILY_ROOM_MAX_BYTES,
+  PAVRA_FAMILY_ROOM_PRUNE_TARGET_BYTES,
+  formatMessagePreview,
+  paginateRoomMessages,
+  pruneStoredRoomData,
+  sanitizeContentDispositionFilename,
+  sanitizeFamilyMessageText,
+  sniffAndVerifySharedFileMime,
+  validateAndStampMentions,
+  validateCreateGroupParticipants,
+  validateCreateTopicParticipants,
+  validateShareSideChatParticipants,
+} from "./familyChatLogic.ts";
+
+const ALICE_ID = "11111111-1111-4111-8111-111111111111" as PavraFamilyHumanActorId;
+const BOB_ID = "22222222-2222-4222-8222-222222222222" as PavraFamilyHumanActorId;
+const ROOM_ID = "33333333-3333-4333-8333-333333333333";
+const HOST_ID = "a".repeat(64);
+
+const NAMES: Readonly<Record<string, string>> = {
+  owner: "Owner",
+  [ALICE_ID]: "Alice",
+  [BOB_ID]: "Bob",
+};
+
+describe("familyChatLogic", () => {
+  it("sanitizes multiline messages while stripping BiDi/control chars and preserving emoji ZWJ and newlines", () => {
+    expect(sanitizeFamilyMessageText("Hello\r\n\t👨‍👩‍👧‍👦\u202Eworld\u0000\u00AD")).toBe(
+      "Hello\n\t👨‍👩‍👧‍👦world",
+    );
+    expect(sanitizeFamilyMessageText("   \u200B\u202E\uFEFF   ")).toBeNull();
+    const longText = "中".repeat(PAVRA_FAMILY_MESSAGE_MAX_CHARS + 50);
+    const sanitized = sanitizeFamilyMessageText(longText);
+    expect(sanitized?.length).toBe(PAVRA_FAMILY_MESSAGE_MAX_CHARS);
+    expect(formatMessagePreview("Line 1\n\nLine 2\t\u202Eok")).toBe("Line 1 Line 2 ok");
+  });
+
+  it("stamps authoritative displayLabel and enforces strict mention span, code, email/path, and target rules", () => {
+    const active = new Set<PavraFamilyHumanActorId>(["owner", ALICE_ID]);
+    const ok = validateAndStampMentions({
+      text: "Hey @Alice and @Pavra check this",
+      mentions: [
+        { target: { kind: "human", actorId: ALICE_ID }, offset: 4, length: 6 },
+        { target: { kind: "pavra", targetId: "pavra" }, offset: 15, length: 6 },
+      ],
+      roomKind: "group",
+      assistantEnabled: true,
+      activeParticipantIds: active,
+      resolveActorName: (id) => NAMES[id],
+    });
+    expect(ok).toEqual({
+      ok: true,
+      triggersPavra: true,
+      mentions: [
+        {
+          target: { kind: "human", actorId: ALICE_ID },
+          displayLabel: "Alice",
+          offset: 4,
+          length: 6,
+        },
+        {
+          target: { kind: "pavra", targetId: "pavra" },
+          displayLabel: "Pavra",
+          offset: 15,
+          length: 6,
+        },
+      ],
+    });
+
+    // Rejects machine targets with 403 denied in Phase 3.
+    expect(
+      validateAndStampMentions({
+        text: "@Mac run build",
+        mentions: [
+          { target: { kind: "machine", machineId: "b".repeat(64) }, offset: 0, length: 4 },
+        ],
+        roomKind: "group",
+        assistantEnabled: true,
+        activeParticipantIds: active,
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toEqual({ ok: false, code: "denied" });
+
+    // Rejects @Pavra in human 1:1 DM or disabled group/topic with 403 denied.
+    expect(
+      validateAndStampMentions({
+        text: "@Pavra hi",
+        mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        roomKind: "dm",
+        assistantEnabled: false,
+        activeParticipantIds: active,
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toEqual({ ok: false, code: "denied" });
+    expect(
+      validateAndStampMentions({
+        text: "@Pavra hi",
+        mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        roomKind: "group",
+        assistantEnabled: false,
+        activeParticipantIds: active,
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toEqual({ ok: false, code: "denied" });
+
+    // Allows optional @Pavra mention in direct-pavra (still triggers exactly 1 invocation).
+    expect(
+      validateAndStampMentions({
+        text: "@Pavra help",
+        mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        roomKind: "direct-pavra",
+        assistantEnabled: true,
+        activeParticipantIds: new Set<PavraFamilyHumanActorId>([ALICE_ID]),
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toMatchObject({ ok: true, triggersPavra: true });
+
+    // Rejects email, Unix path, Windows backslash path, inline code, fenced code, and overlaps.
+    for (const bad of [
+      { text: "alice@Pavra.example", offset: 5, length: 6 },
+      { text: "foo/@Pavra", offset: 4, length: 6 },
+      { text: "C:\\@Pavra", offset: 3, length: 6 },
+      { text: "Run `@Pavra` now", offset: 5, length: 6 },
+      { text: "```\n@Pavra\n```", offset: 4, length: 6 },
+      { text: "~~~\n@Pavra\n~~~", offset: 4, length: 6 },
+    ]) {
+      expect(
+        validateAndStampMentions({
+          text: bad.text,
+          mentions: [
+            {
+              target: { kind: "pavra", targetId: "pavra" },
+              offset: bad.offset,
+              length: bad.length,
+            },
+          ],
+          roomKind: "group",
+          assistantEnabled: true,
+          activeParticipantIds: active,
+          resolveActorName: (id) => NAMES[id],
+        }),
+      ).toEqual({ ok: false, code: "invalid" });
+    }
+
+    // Rejects overlapping spans.
+    expect(
+      validateAndStampMentions({
+        text: "@Alice @Pavra",
+        mentions: [
+          { target: { kind: "human", actorId: ALICE_ID }, offset: 0, length: 10 },
+          { target: { kind: "pavra", targetId: "pavra" }, offset: 7, length: 6 },
+        ],
+        roomKind: "group",
+        assistantEnabled: true,
+        activeParticipantIds: active,
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toEqual({ ok: false, code: "invalid" });
+  });
+
+  it("enforces >=2 humans on createGroup, member assistantEnabled denial on createTopic, and owner participation on shareSideChat", () => {
+    const active = new Set<PavraFamilyHumanActorId>(["owner", ALICE_ID, BOB_ID]);
+    expect(validateCreateGroupParticipants(ALICE_ID, [ALICE_ID], active)).toEqual({
+      ok: false,
+      code: "invalid",
+    });
+    expect(validateCreateGroupParticipants(ALICE_ID, [BOB_ID, "owner"], active)).toEqual({
+      ok: false,
+      code: "invalid",
+    });
+    expect(validateCreateGroupParticipants(ALICE_ID, [ALICE_ID, BOB_ID], active)).toEqual({
+      ok: true,
+    });
+
+    // Member cannot set assistantEnabled: true on createTopic -> 403 denied.
+    expect(
+      validateCreateTopicParticipants({
+        callerId: ALICE_ID,
+        sourceParticipantIds: ["owner", ALICE_ID],
+        participantIds: ["owner", ALICE_ID],
+        assistantEnabled: true,
+        activeActorIds: active,
+      }),
+    ).toEqual({ ok: false, code: "denied" });
+    // Cannot add someone outside sourceRoom.
+    expect(
+      validateCreateTopicParticipants({
+        callerId: ALICE_ID,
+        sourceParticipantIds: ["owner", ALICE_ID],
+        participantIds: [ALICE_ID, BOB_ID],
+        assistantEnabled: false,
+        activeActorIds: active,
+      }),
+    ).toEqual({ ok: false, code: "denied" });
+    // Owner can enable assistant on topic when owner is a participant.
+    expect(
+      validateCreateTopicParticipants({
+        callerId: "owner",
+        sourceParticipantIds: ["owner", ALICE_ID],
+        participantIds: ["owner", ALICE_ID],
+        assistantEnabled: true,
+        activeActorIds: active,
+      }),
+    ).toEqual({ ok: true, assistantEnabled: true });
+
+    // shareSideChat requires owner participation.
+    expect(validateShareSideChatParticipants([ALICE_ID], active)).toEqual({
+      ok: false,
+      code: "invalid",
+    });
+    expect(validateShareSideChatParticipants(["owner", ALICE_ID], active)).toEqual({ ok: true });
+  });
+
+  it("enforces safe MIME allowlist, magic bytes, UTF-8 validity, and safe Content-Disposition headers", () => {
+    const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const pdf = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n");
+    const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>');
+    const html = new TextEncoder().encode("<html><script>alert(1)</script></html>");
+    const zip = Uint8Array.from([0x50, 0x4b, 0x03, 0x04, ...new Array(24).fill(0)]);
+
+    expect(sniffAndVerifySharedFileMime(png, "image/png")).toBe("image/png");
+    expect(sniffAndVerifySharedFileMime(pdf, "application/pdf")).toBe("application/pdf");
+    expect(
+      sniffAndVerifySharedFileMime(
+        zip,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      ),
+    ).toBe("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    expect(
+      sniffAndVerifySharedFileMime(new TextEncoder().encode('{"ok":true}'), "application/json"),
+    ).toBe("application/json");
+    expect(sniffAndVerifySharedFileMime(new TextEncoder().encode("a,b\n1,2\n"), "text/csv")).toBe(
+      "text/csv",
+    );
+
+    // Explicitly rejects dangerous MIME types and spoofed magic bytes.
+    expect(sniffAndVerifySharedFileMime(svg, "image/svg+xml")).toBeNull();
+    expect(sniffAndVerifySharedFileMime(svg, "image/png")).toBeNull();
+    expect(sniffAndVerifySharedFileMime(html, "text/html")).toBeNull();
+    expect(sniffAndVerifySharedFileMime(html, "application/xhtml+xml")).toBeNull();
+    expect(
+      sniffAndVerifySharedFileMime(new TextEncoder().encode("alert(1)"), "application/javascript"),
+    ).toBeNull();
+    expect(
+      sniffAndVerifySharedFileMime(Uint8Array.from([0xff, 0xfe, 0x00]), "text/plain"),
+    ).toBeNull();
+    expect(
+      sniffAndVerifySharedFileMime(new TextEncoder().encode("{bad json"), "application/json"),
+    ).toBeNull();
+
+    const header = sanitizeContentDispositionFilename('../../evil"\r\nX-Injected: 1;报告.pdf');
+    expect(header).not.toMatch(/[\r\n]/);
+    expect(header).toMatch(/^attachment; filename="[^"]+"; filename\*=UTF-8''/);
+    expect(header).toContain(encodeURIComponent("报告.pdf"));
+  });
+
+  it("prunes room data deterministically below 3.5 MiB under the 4 MiB hard cap and dual-bounds getMessages", () => {
+    const bigText = "汉".repeat(7_500); // ~22.5 KiB UTF-8 per message
+    const messages: PavraFamilyMessage[] = [];
+    const idempotencyIndex = [];
+    for (let seq = 1; seq <= 220; seq += 1) {
+      const id = `44444444-4444-4444-8444-${seq.toString(16).padStart(12, "0")}`;
+      messages.push({
+        id,
+        roomId: ROOM_ID,
+        seq,
+        clientMessageId: id,
+        author: { kind: "member", id: ALICE_ID, name: "Alice", avatar: "🐱" },
+        text: bigText,
+        mentions: [],
+        replyToMessageId: null,
+        invocationId: null,
+        createdAt: "2026-12-17T12:00:00.000Z",
+      });
+      idempotencyIndex.push({
+        key: `${ALICE_ID}:${id}`,
+        messageId: id,
+        invocationId: null,
+        payloadHash: "c".repeat(64),
+        seq,
+      });
+    }
+
+    const pruned = pruneStoredRoomData(
+      {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_ID,
+        nextSeq: 221,
+        messages,
+        idempotencyIndex,
+      },
+      new Set([messages[0]!.id]),
+    );
+    const bytes = new TextEncoder().encode(JSON.stringify(pruned)).byteLength;
+    expect(bytes).toBeLessThanOrEqual(PAVRA_FAMILY_ROOM_PRUNE_TARGET_BYTES);
+    expect(bytes).toBeLessThan(PAVRA_FAMILY_ROOM_MAX_BYTES);
+    expect(pruned.messages.at(-1)?.seq).toBe(220);
+    // Active trigger message idempotency entry stays protected.
+    expect(pruned.idempotencyIndex.some((entry) => entry.messageId === messages[0]!.id)).toBe(true);
+
+    // Dual-bounded paging stops at <= 256 KiB even when count limit is 50.
+    const page = paginateRoomMessages(pruned.messages, { limit: 50 });
+    expect(page.messages.length).toBeLessThan(50);
+    expect(page.messages.length).toBeGreaterThan(0);
+    expect(page.hasMore).toBe(true);
+    expect(page.nextBeforeSeq).toBe(page.messages[0]!.seq);
+    expect(new TextEncoder().encode(JSON.stringify(page.messages)).byteLength).toBeLessThanOrEqual(
+      PAVRA_FAMILY_PAGE_MAX_BYTES,
+    );
+  });
+});

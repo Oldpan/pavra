@@ -3,9 +3,11 @@ import {
   PAVRA_FAMILY_NAME_MAX,
   PavraFamilyAdminInput,
   type PavraFamilyAdminResult,
+  type PavraFamilyDevice,
   type PavraFamilyErrorCode,
   PavraFamilyFailure,
   type PavraFamilyInvitation,
+  type PavraFamilyMember,
   PavraFamilyRequest,
   type PavraFamilySession,
 } from "@t3tools/contracts";
@@ -16,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Semaphore from "effect/Semaphore";
@@ -60,6 +63,19 @@ import {
 
 export { PavraFamilyFailure };
 
+export interface PavraFamilyRevocationEvent {
+  readonly version: number;
+  readonly memberId: string;
+  readonly deviceIds: readonly string[];
+  readonly memberRemoved: boolean;
+}
+
+export interface PavraFamilyActiveDevice {
+  readonly member: PavraFamilyMember;
+  readonly device: PavraFamilyDevice;
+  readonly revocationVersion: number;
+}
+
 export class PavraFamily extends Context.Service<
   PavraFamily,
   {
@@ -71,12 +87,24 @@ export class PavraFamily extends Context.Service<
       thumbprint: string,
       consume: Effect.Effect<void, PavraFamilyFailure>,
     ) => Effect.Effect<PavraFamilySession, PavraFamilyFailure>;
+    readonly currentRevocationVersion: () => number;
+    readonly verifyActiveDevice: (
+      deviceId: string,
+      thumbprint: string,
+    ) => Effect.Effect<PavraFamilyActiveDevice, PavraFamilyFailure>;
+    readonly listActiveMembers: () => Effect.Effect<
+      readonly PavraFamilyMember[],
+      PavraFamilyFailure
+    >;
+    readonly revocations: PubSub.PubSub<PavraFamilyRevocationEvent>;
+    readonly directoryChanges: PubSub.PubSub<void>;
   }
 >()("t3/pavra/PavraFamily") {}
 
 const utf8Encoder = new TextEncoder();
 const HEX64_PATTERN = /^[0-9a-f]{64}$/;
 const CODE_PATTERN = /^[0-9]{8}$/;
+const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
 const CODE_SPACE = 100_000_000;
 const CODE_REJECTION_LIMIT = Math.floor(0x1_0000_0000 / CODE_SPACE) * CODE_SPACE;
 
@@ -99,8 +127,35 @@ const make = Effect.gen(function* () {
   const store = familyStore(secretsDir);
   const serial = yield* Semaphore.make(1);
   const lock = serial.withPermits(1);
+  // Monotonic counter incremented inside `lock` before publishing so live sockets close TOCTOU-free.
+  let revocationVersion = 0;
+  const revocations = yield* PubSub.unbounded<PavraFamilyRevocationEvent>();
+  const directoryChanges = yield* PubSub.sliding<void>(32);
   // Raw confirmation codes stay in memory only; the ledger persists salted hashes.
   const pendingCodes = new Map<string, { readonly code: string; readonly codeHash: string }>();
+
+  const emitRevocation = (input: {
+    readonly memberId: string;
+    readonly deviceIds: readonly string[];
+    readonly memberRemoved: boolean;
+  }) =>
+    Effect.uninterruptible(
+      Effect.gen(function* () {
+        revocationVersion += 1;
+        yield* PubSub.publish(revocations, {
+          version: revocationVersion,
+          memberId: input.memberId,
+          deviceIds: input.deviceIds,
+          memberRemoved: input.memberRemoved,
+        });
+        if (input.memberRemoved) {
+          yield* PubSub.publish(directoryChanges, undefined);
+        }
+      }),
+    );
+
+  const emitDirectoryChange = () =>
+    Effect.uninterruptible(PubSub.publish(directoryChanges, undefined).pipe(Effect.asVoid));
 
   const syncPendingCodeCache = (
     ledger: StoredFamilyLedger,
@@ -346,9 +401,11 @@ const make = Effect.gen(function* () {
           }
 
           case "revokeMember": {
-            if (!ledger.members.some((member) => member.id === input.memberId)) {
+            const targetMember = ledger.members.find((member) => member.id === input.memberId);
+            if (!targetMember) {
               return yield* fail("invalid");
             }
+            const deviceIds = targetMember.devices.map((device) => device.id);
             const updated = revokeMemberInLedger(ledger, input.memberId, nowIso);
             const committed = yield* commitLedger(
               network.id,
@@ -356,6 +413,11 @@ const make = Effect.gen(function* () {
               nowMs,
               updated.removedPendingIds,
             );
+            yield* emitRevocation({
+              memberId: input.memberId,
+              deviceIds,
+              memberRemoved: true,
+            });
             return {
               members: projectMembers(committed),
               invites: projectAdminInvites(committed, nowMs),
@@ -374,6 +436,12 @@ const make = Effect.gen(function* () {
               nowMs,
               updated.removedPendingIds,
             );
+            const memberRemoved = !committed.members.some((entry) => entry.id === input.memberId);
+            yield* emitRevocation({
+              memberId: input.memberId,
+              deviceIds: [input.deviceId],
+              memberRemoved,
+            });
             return {
               members: projectMembers(committed),
               invites: projectAdminInvites(committed, nowMs),
@@ -500,6 +568,7 @@ const make = Effect.gen(function* () {
               nowMs,
               cleaned.removedPendingIds,
             );
+            yield* emitDirectoryChange();
             return activeSession(committed, newMember, deviceId, nowMs);
           }
 
@@ -659,6 +728,7 @@ const make = Effect.gen(function* () {
               ),
             };
             const committed = yield* commitLedger(network.id, nextLedger, nowMs);
+            yield* emitDirectoryChange();
             return activeSession(committed, updatedMember, active.device.id, nowMs);
           }
 
@@ -861,6 +931,11 @@ const make = Effect.gen(function* () {
             const refreshedMember = committed.members.find(
               (entry) => entry.id === active.member.id,
             );
+            yield* emitRevocation({
+              memberId: active.member.id,
+              deviceIds: [target.device.id],
+              memberRemoved: !refreshedMember,
+            });
             if (!refreshedMember) {
               return { state: "signedOut" };
             }
@@ -880,7 +955,20 @@ const make = Effect.gen(function* () {
                 active.device.id,
                 nowIso,
               );
-              yield* commitLedger(network.id, updated.ledger, nowMs, updated.removedPendingIds);
+              const committed = yield* commitLedger(
+                network.id,
+                updated.ledger,
+                nowMs,
+                updated.removedPendingIds,
+              );
+              const memberRemoved = !committed.members.some(
+                (entry) => entry.id === active.member.id,
+              );
+              yield* emitRevocation({
+                memberId: active.member.id,
+                deviceIds: [active.device.id],
+                memberRemoved,
+              });
               return { state: "signedOut" };
             }
             const pending = findPendingDevice(ledger, command.deviceId);
@@ -900,7 +988,58 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return PavraFamily.of({ admin, device });
+  const verifyActiveDevice = Effect.fn("PavraFamily.verifyActiveDevice")(function* (
+    deviceId: string,
+    thumbprint: string,
+  ): Effect.fn.Return<PavraFamilyActiveDevice, PavraFamilyFailure> {
+    const network = yield* requireCoordinator();
+    if (!isUuid(deviceId) || !isValidThumbprint(thumbprint)) {
+      return yield* fail("denied");
+    }
+    return yield* lock(
+      Effect.gen(function* (): Effect.fn.Return<PavraFamilyActiveDevice, PavraFamilyFailure> {
+        const ledger = yield* readLedger(network.id);
+        const active = findActiveDevice(ledger, deviceId);
+        if (!active || !timingSafeEqualUtf8(active.device.thumbprint, thumbprint)) {
+          return yield* fail("denied");
+        }
+        return {
+          member: projectMember(active.member),
+          device: {
+            id: active.device.id,
+            label: active.device.label,
+            addedAt: active.device.addedAt,
+          },
+          revocationVersion,
+        };
+      }),
+    );
+  });
+
+  const listActiveMembers = Effect.fn("PavraFamily.listActiveMembers")(
+    function* (): Effect.fn.Return<readonly PavraFamilyMember[], PavraFamilyFailure> {
+      const network = yield* requireCoordinator();
+      return yield* lock(
+        Effect.gen(function* (): Effect.fn.Return<
+          readonly PavraFamilyMember[],
+          PavraFamilyFailure
+        > {
+          const ledger = yield* readLedger(network.id);
+          return projectMembers(ledger);
+        }),
+      );
+    },
+  );
+
+  return PavraFamily.of({
+    admin,
+    device,
+    currentRevocationVersion: () => revocationVersion,
+    verifyActiveDevice,
+    listActiveMembers,
+    revocations,
+    directoryChanges,
+  });
 });
 
 export const layer = Layer.effect(PavraFamily, make);

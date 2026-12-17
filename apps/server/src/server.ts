@@ -150,7 +150,11 @@ import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as PavraRuntime from "./pavra/runtime.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
+import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
+import * as PavraFamilyResponder from "./pavra/PavraFamilyResponder.ts";
 import * as FamilyHttp from "./pavra/familyHttp.ts";
+import * as FamilyChatWs from "./pavra/familyChatWs.ts";
+import * as FamilyFileHttp from "./pavra/familyFileHttp.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
@@ -1007,6 +1011,8 @@ const layerMakeRoutes = Layer.mergeAll(
     GuestHttp.layer,
     LinkThreadHttp.layer,
     FamilyHttp.layer,
+    FamilyChatWs.layer,
+    FamilyFileHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
@@ -1445,12 +1451,14 @@ const layerMakeServer = Layer.unwrap(
       ).pipe(Effect.asVoid),
     }).pipe(Layer.provideMerge(layerRuntimeDependencies), Layer.provide(layerLauncher));
 
+    const layerPavraFamily = PavraFamilyChat.layer.pipe(
+      Layer.provideMerge(PavraFamily.layer),
+      Layer.provide(PavraFamilyResponder.layer),
+    );
     const layerRoutes = HttpRouter.serve(layerMakeRoutes.pipe(Layer.provide(layerLauncher)), {
       disableLogger: !config.logWebSocketEvents,
       routerConfig: HTTP_ROUTER_CONFIG,
     }).pipe(
-      // HTTP handlers resolve request services at serve time. Share one ledger with WS commands.
-      Layer.provide(PavraFamily.layer),
       withUntracedRequests,
       withRootRequestSpans,
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
@@ -1468,6 +1476,8 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
+      // Share one family ledger + chat hub across HTTP routes, WS RPCs, and PavraRuntime startup.
+      Layer.provide(layerPavraFamily),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
       // Serve and session recovery can shut down together while the HTTP listener still owns its port.

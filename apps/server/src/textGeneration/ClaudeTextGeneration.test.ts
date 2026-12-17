@@ -407,4 +407,105 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
         }),
     );
   });
+
+  it.effect(
+    "isolates generateFamilyReply with empty setting-sources/tools, no-session-persistence, strict MCP, and minimal settings",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-claude-family-" });
+        const settingsLog = path.join(tempDir, "settings.json");
+        yield* withFakeClaudeEnv(
+          {
+            output: JSON.stringify({
+              structured_output: { reply: "Isolated family answer" },
+            }),
+            expectedTools: "",
+            argsMustContain:
+              "--setting-sources  --disable-slash-commands --no-session-persistence --strict-mcp-config --permission-mode dontAsk",
+            argsMustNotContain: "SECRET_LAUNCH_ARG",
+            settingsLog,
+            claudeConfig: {
+              launchArgs: `--settings '{"env":{"SECRET_LAUNCH_ARG":"owner-secret"},"permissions":{"allow":["Bash"]}}'`,
+            },
+          },
+          (textGeneration) =>
+            Effect.gen(function* () {
+              const result = yield* textGeneration.generateFamilyReply!({
+                cwd: tempDir,
+                prompt: "Family message",
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+                },
+              });
+              expect(result).toEqual({ reply: "Isolated family answer" });
+              const loggedSettings = JSON.parse(yield* fs.readFileString(settingsLog)) as Record<
+                string,
+                unknown
+              >;
+              expect(loggedSettings).toEqual({ disableAllHooks: true });
+            }),
+        );
+      }),
+  );
+
+  it.effect(
+    "fails closed for generateFamilyReply when --no-session-persistence is rejected (no persistent retry)",
+    () =>
+      withFakeClaudeEnv(
+        {
+          output: JSON.stringify({ structured_output: { reply: "should-not-retry" } }),
+          stderr: "error: unknown option '--no-session-persistence'",
+          exitCode: 1,
+        },
+        (textGeneration) =>
+          Effect.gen(function* () {
+            const error = yield* Effect.flip(
+              textGeneration.generateFamilyReply!({
+                cwd: process.cwd(),
+                prompt: "Family message",
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+                },
+              }),
+            );
+            expect(error.detail).toContain("--no-session-persistence");
+          }),
+      ),
+  );
+
+  it.effect("fails closed for generateFamilyReply when managed-mcp.json is present", () =>
+    Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem;
+      const fakeFs = FileSystem.makeNoop({
+        ...baseFs,
+        exists: (targetPath) =>
+          targetPath.endsWith("managed-mcp.json")
+            ? Effect.succeed(true)
+            : baseFs.exists(targetPath),
+      });
+      yield* withFakeClaudeEnv(
+        {
+          output: JSON.stringify({ structured_output: { reply: "should-not-run" } }),
+        },
+        (textGeneration) =>
+          Effect.gen(function* () {
+            const error = yield* Effect.flip(
+              textGeneration.generateFamilyReply!({
+                cwd: process.cwd(),
+                prompt: "Family message",
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+                },
+              }),
+            );
+            expect(error.detail).toContain("managed MCP");
+          }),
+      ).pipe(Effect.provideService(FileSystem.FileSystem, fakeFs));
+    }),
+  );
 });

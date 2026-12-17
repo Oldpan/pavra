@@ -131,6 +131,16 @@ export interface AssistantDigest {
   readonly reason: string;
 }
 
+export interface FamilyReplyGenerationInput {
+  readonly cwd: string;
+  readonly modelSelection: ModelSelection;
+  readonly prompt: string;
+}
+
+export interface FamilyReplyGenerationResult {
+  readonly reply: string;
+}
+
 export interface ProviderTextGeneration {
   /** Only implemented by drivers with an isolated, non-interactive text-only path. */
   readonly generateAssistantDigest?: (input: {
@@ -138,6 +148,11 @@ export interface ProviderTextGeneration {
     readonly modelSelection: ModelSelection;
     readonly prompt: string;
   }) => Effect.Effect<{ readonly entries: readonly AssistantDigest[] }, TextGenerationError>;
+
+  /** Only implemented by drivers with an isolated, tool-less, owner-config-free text-only path. */
+  readonly generateFamilyReply?: (
+    input: FamilyReplyGenerationInput,
+  ) => Effect.Effect<FamilyReplyGenerationResult, TextGenerationError>;
 
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,

@@ -298,6 +298,7 @@ import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
+import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import { PavraRoutines } from "./pavra/PavraRoutines.ts";
 import { PavraDeliveries } from "./pavra/PavraDeliveries.ts";
@@ -428,7 +429,7 @@ const withLateConfigDiscovery = <E, R>(
     readonly boundPavra:
       | Effect.Effect<
           ReturnType<PavraAssistant["Service"]["features"]> &
-            Pick<ClientServerConfig, "pavraFamily">
+            Pick<ClientServerConfig, "pavraFamily" | "pavraFamilyChat">
         >
       | undefined;
   },
@@ -1351,6 +1352,8 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraWorkOverview,
   WS_METHODS.pavraCancelTask,
   WS_METHODS.pavraFamilyAdmin,
+  WS_METHODS.pavraFamilyChatCommand,
+  WS_METHODS.pavraFamilyChatSubscribe,
 ] as const;
 export const PavraWsRpcGroup = pickServerWsRpcGroup(PAVRA_WS_RPC_TAGS);
 
@@ -2371,7 +2374,7 @@ export const layerServerConfigWsRpc = (options: {
         return {
           ...features,
           ...(canUsePavraFamily && features.pavraHost?.role === "coordinator"
-            ? { pavraFamily: true as const }
+            ? { pavraFamily: true as const, pavraFamilyChat: true as const }
             : {}),
         };
       };
@@ -3612,6 +3615,7 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
     const pavraAssistant = yield* PavraAssistant;
     const pavraFamily = yield* PavraFamily.PavraFamily;
+    const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
     const journal = yield* PavraJournalService;
     const routines = yield* PavraRoutines;
     const deliveries = yield* PavraDeliveries;
@@ -3704,6 +3708,23 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
             ServerRuntimeStartupError: () =>
               Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
           }),
+        ),
+      [WS_METHODS.pavraFamilyChatCommand]: (input) =>
+        startup.enqueueCommand(pavraFamilyChat.ownerCommand(input)).pipe(
+          Effect.catchTags({
+            ServerRuntimeStartupError: () =>
+              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+          }),
+        ),
+      [WS_METHODS.pavraFamilyChatSubscribe]: () =>
+        Stream.unwrap(
+          startup.awaitCommandReady.pipe(
+            Effect.as(pavraFamilyChat.subscribeOwnerEvents()),
+            Effect.catchTags({
+              ServerRuntimeStartupError: () =>
+                Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+            }),
+          ),
         ),
     });
   }),
@@ -5367,6 +5388,7 @@ export const layer = Layer.unwrap(
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
     const pavraFamily = yield* PavraFamily.PavraFamily;
+    const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5417,6 +5439,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
               Layer.provide(Layer.succeed(PavraFamily.PavraFamily, pavraFamily)),
+              Layer.provide(Layer.succeed(PavraFamilyChat.PavraFamilyChat, pavraFamilyChat)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

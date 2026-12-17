@@ -4,6 +4,7 @@ import * as Schedule from "effect/Schedule";
 import { HttpServer } from "effect/http";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraFamilyChat } from "./PavraFamilyChat.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
 import { startPavraRelayHost } from "./relayHost.ts";
@@ -27,9 +28,14 @@ export const layer = Layer.effectDiscard(
     }
     const destination = { address: host, port: listener.port } as const;
     const engine = yield* PavraTaskEngine;
+    const familyChat = network.role === "coordinator" ? yield* PavraFamilyChat : null;
     const run = Effect.runPromiseWith(yield* Effect.context<never>());
     const serve = Effect.gen(function* () {
       yield* startup.awaitCommandReady;
+      // Reconcile orphaned queued/running family AI invocations fail-closed before accepting traffic.
+      if (familyChat) {
+        yield* familyChat.reconcileOrphans;
+      }
       const signal = yield* Effect.abortSignal;
       yield* Effect.acquireRelease(
         Effect.sync(() =>

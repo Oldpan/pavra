@@ -1,4 +1,4 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   readTaskDetailsMachineId,
   resolveTaskMachineId,
@@ -7,12 +7,15 @@ import { pendingReviewsForChat, routineForReview } from "@t3tools/client-runtime
 import { useChatRoutines } from "./useAssistantAttention";
 import {
   canCancelPavraTask,
+  createTaskWorkerLinksAtom,
   pavraTaskStatusTone,
   resolveTaskSnapshot,
   type PavraTaskTone,
+  type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
 import {
   isPavraTaskSettled as isSettledTask,
+  type EnvironmentId,
   type PavraTaskStatus,
   type PavraTaskSummary,
   type ScopedThreadRef,
@@ -35,7 +38,7 @@ import {
   PaperclipIcon,
   WifiOffIcon,
 } from "lucide-react";
-import { useId, useState, type ReactNode } from "react";
+import { useContext, useId, useState, type ReactNode } from "react";
 import { ComposerBanner } from "~/components/chat/ComposerBanner";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Button } from "~/components/ui/button";
@@ -50,6 +53,7 @@ import {
 } from "~/components/ui/dialog";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { cn } from "~/lib/utils";
+import { environmentPresentations } from "~/state/presentation";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useAssistantActions, useAssistantSession } from "./AssistantActions";
@@ -62,10 +66,16 @@ import {
 } from "./AssistantDeliveries.logic";
 import { GoalTaskLinkMenu, hasSessionActivity } from "./AssistantGoalTasks";
 
+const taskWorkerLinks = createTaskWorkerLinksAtom({
+  presentations: environmentPresentations.presentationsAtom,
+  canRead: (id) => projectEnvironment.pavraTaskDetails.permissionAtom(id),
+  details: projectEnvironment.pavraTaskDetailsAtom,
+});
+
 type Props = {
   readonly threadRef: ScopedThreadRef;
   readonly timestampFormat: TimestampFormat;
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
 };
 
 const STATUS_TONE_CLASS = {
@@ -323,9 +333,12 @@ export function PavraTaskBody({
   const canAuthorizeDelivery = useAtomValue(
     projectEnvironment.pavraAuthorizeDelivery.permissionAtom(threadRef.environmentId),
   );
+  const registry = useContext(RegistryContext);
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(threadRef, task);
+  const workerLinksAtom = taskWorkerLinks(threadRef, task);
   const result = useAtomValue(detailsAtom);
   const retry = useAtomRefresh(detailsAtom);
+  const workers = useAtomValue(workerLinksAtom);
   const resolvedTimestampFormat = timestampFormat ?? DEFAULT_CLIENT_SETTINGS.timestampFormat;
   if (result._tag === "Initial" || result.waiting) return <p role="status">{gt`Loading…`}</p>;
   const details = result._tag === "Success" ? result.value : null;
@@ -360,6 +373,17 @@ export function PavraTaskBody({
   });
   const showSourceMeta =
     typeof task === "string" && (snapshot.status || snapshot.hasMachineName || snapshot.updatedAt);
+  const openWorker = (worker: PavraTaskWorkerLink) => {
+    const live = registry.get(workerLinksAtom);
+    if (
+      !live.some(
+        (item) => item.environmentId === worker.environmentId && item.threadId === worker.threadId,
+      )
+    ) {
+      return;
+    }
+    onOpenThread(worker.threadId, worker.environmentId);
+  };
   return (
     <>
       {showSourceMeta &&
@@ -395,6 +419,26 @@ export function PavraTaskBody({
         ))}
       {typeof task === "string" && snapshot.waitingForMachine && (
         <p className="text-sm text-muted-foreground">{acopy.taskHint}</p>
+      )}
+      {workers.length > 0 && (
+        <section>
+          <h3 className="mb-1 text-xs font-medium text-muted-foreground">{copy.workers}</h3>
+          <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+            {workers.map((worker) => (
+              <li
+                className="flex min-w-0 *:min-w-0 *:max-w-full"
+                key={`${worker.environmentId}:${worker.threadId}`}
+              >
+                <Button size="sm-multiline" variant="link" onClick={() => openWorker(worker)}>
+                  <ExternalLinkIcon aria-hidden />
+                  <span dir="auto" className="min-w-0 line-clamp-2 text-start wrap-anywhere">
+                    {worker.title}
+                  </span>
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {details.result && (
         <section>
@@ -454,23 +498,6 @@ export function PavraTaskBody({
               </li>
             ))}
           </ol>
-        </section>
-      )}
-      {details.workers.length > 0 && (
-        <section>
-          <h3 className="mb-1 text-xs font-medium text-muted-foreground">{copy.workers}</h3>
-          {details.workers.map((worker) => (
-            <div className="flex min-w-0 *:max-w-full" key={worker.threadId}>
-              <Button
-                size="sm-multiline"
-                variant="link"
-                onClick={() => onOpenThread(worker.threadId)}
-              >
-                <ExternalLinkIcon aria-hidden />
-                <span className="text-start wrap-anywhere">{worker.title}</span>
-              </Button>
-            </div>
-          ))}
         </section>
       )}
     </>
@@ -562,9 +589,9 @@ export function PavraTaskDialog({
               task={task}
               timestampFormat={timestampFormat}
               onClose={() => select(null)}
-              onOpenThread={(id) => {
+              onOpenThread={(id, environmentId) => {
                 select(null);
-                onOpenThread(id);
+                onOpenThread(id, environmentId);
               }}
             />
           )}

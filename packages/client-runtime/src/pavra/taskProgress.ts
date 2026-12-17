@@ -1,13 +1,26 @@
 import {
+  isPavraAgentThread,
   isPavraPersonalThread,
   isPavraSideChat,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
+  type EnvironmentId,
   type PavraTaskDetails,
   type PavraTaskStatus,
   type PavraTaskSummary,
+  type ScopedThreadRef,
   type ServerConfig,
+  type ThreadId,
 } from "@t3tools/contracts";
-import type { AsyncResult } from "effect/reactivity";
+import { Atom, type AsyncResult } from "effect/reactivity";
+import { sameData } from "../state/sameData.ts";
+import {
+  isPavraHexId,
+  pavraHostIdFromUrl,
+  readTaskDetailsMachineId,
+  resolveTaskMachineId,
+  savedPavraHostIds,
+  type DeliveryEnvironmentCandidate,
+} from "./deliveryRoute.ts";
 
 // An old coordinator can still advertise its retired supervisor. A thread ID
 // alone isn't sufficient to identify a member, including on restored routes.
@@ -46,6 +59,207 @@ export function isPavraTaskProgressSupported(input: {
   return (
     config.pavraMachine?.taskProgress === true && isPavraMemberSupervisor(input.threadId, config)
   );
+}
+
+export interface PavraTaskWorkerLink {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly title: string;
+}
+
+type TaskDetailsLookup = Pick<PavraTaskSummary, "id" | "status" | "updatedAt"> | string;
+
+type TaskWorkerLookup =
+  | (Pick<PavraTaskSummary, "id" | "status" | "updatedAt" | "machineId"> & {
+      readonly machineName?: PavraTaskSummary["machineName"] | undefined;
+    })
+  | string;
+
+type WorkerEnvironment = Pick<DeliveryEnvironmentCandidate, "entry" | "connection"> & {
+  readonly serverConfig: Pick<
+    ServerConfig,
+    "pavraAssistant" | "pavraHost" | "pavraMachine" | "pavraMemberId"
+  > | null;
+};
+
+type OnlineWorkerEnvironment = WorkerEnvironment & {
+  readonly serverConfig: NonNullable<WorkerEnvironment["serverConfig"]>;
+};
+
+function isEnvironmentOnline(
+  environment: WorkerEnvironment,
+): environment is OnlineWorkerEnvironment {
+  return (
+    environment.entry.enabled &&
+    environment.entry.unsupportedReason === undefined &&
+    environment.connection.phase === "connected" &&
+    environment.connection.awaitingApproval !== true &&
+    environment.serverConfig !== null
+  );
+}
+
+function inspectEnvironmentIdentity(
+  environment: Pick<WorkerEnvironment, "entry" | "serverConfig">,
+) {
+  const config = environment.serverConfig;
+  const rawIds = [config?.pavraHost?.id, config?.pavraMachine?.id, config?.pavraMemberId];
+  const malformed = rawIds.some((id) => id !== undefined && !isPavraHexId(id));
+  const ids = new Set<string>(savedPavraHostIds(environment.entry));
+  for (const id of [
+    ...rawIds,
+    pavraHostIdFromUrl(config?.pavraHost?.relayOrigin),
+    pavraHostIdFromUrl(config?.pavraMachine?.relayOrigin),
+  ]) {
+    if (isPavraHexId(id)) ids.add(id);
+  }
+  const consistent = !malformed && ids.size <= 1;
+  const [id = null] = ids;
+  return { ids, id: consistent ? id : null, consistent };
+}
+
+function resolveMemberSupervisorTarget(
+  environments: ReadonlyMap<EnvironmentId, WorkerEnvironment>,
+  host: EnvironmentId,
+  machineId: string,
+): ScopedThreadRef | null {
+  let match: ScopedThreadRef | null = null;
+  for (const [environmentId, environment] of environments) {
+    if (environmentId === host) continue;
+    const identity = inspectEnvironmentIdentity(environment);
+    if (!identity.ids.has(machineId)) continue;
+    if (match !== null || !identity.consistent || !isEnvironmentOnline(environment)) return null;
+    const config = environment.serverConfig;
+    const machine = config.pavraMachine;
+    if (
+      config.pavraAssistant === true ||
+      machine?.id !== machineId ||
+      machine.taskProgress !== true ||
+      !isPavraMemberSupervisor(machine.supervisorThreadId, config)
+    ) {
+      return null;
+    }
+    match = { environmentId, threadId: machine.supervisorThreadId };
+  }
+  return match;
+}
+
+function isMissingMachineName(name: string | null | undefined): boolean {
+  return name !== undefined && (!name || !name.trim());
+}
+
+function toWorkerLinks(
+  environmentId: EnvironmentId,
+  workers: PavraTaskDetails["workers"],
+): readonly PavraTaskWorkerLink[] {
+  const seen = new Set<ThreadId>();
+  const links: PavraTaskWorkerLink[] = [];
+  for (const worker of workers) {
+    const trimmed = worker.threadId.trim();
+    if (!trimmed || isPavraAgentThread(trimmed) || seen.has(worker.threadId)) continue;
+    seen.add(worker.threadId);
+    links.push({ environmentId, threadId: worker.threadId, title: worker.title });
+  }
+  return links;
+}
+
+export function createTaskWorkerLinksAtom(deps: {
+  readonly presentations: Atom.Atom<ReadonlyMap<EnvironmentId, WorkerEnvironment>>;
+  readonly canRead: (id: EnvironmentId) => Atom.Atom<boolean>;
+  readonly details: (
+    ref: ScopedThreadRef,
+    task: TaskDetailsLookup,
+  ) => Atom.Atom<AsyncResult.AsyncResult<PavraTaskDetails | null, unknown>>;
+}): (
+  ref: ScopedThreadRef,
+  task: TaskWorkerLookup | null,
+) => Atom.Atom<readonly PavraTaskWorkerLink[]> {
+  const empty = Atom.make<readonly PavraTaskWorkerLink[]>([]);
+  const links = Atom.family((key: string) => {
+    const [environmentId, threadId, sourceLookup, summaryMachineId, machineRemoved] = JSON.parse(
+      key,
+    ) as [EnvironmentId, ThreadId, TaskDetailsLookup, string | null, boolean];
+    const ref: ScopedThreadRef = { environmentId, threadId };
+    const taskId = typeof sourceLookup === "string" ? sourceLookup : sourceLookup.id;
+    return Atom.make((get): readonly PavraTaskWorkerLink[] => {
+      const environments = get(deps.presentations);
+      const sourceEnv = environments.get(environmentId);
+      if (
+        !sourceEnv ||
+        !isEnvironmentOnline(sourceEnv) ||
+        !isPavraTaskProgressSupported({ threadId, serverConfig: sourceEnv.serverConfig })
+      ) {
+        return [];
+      }
+      const isMember = isPavraMemberSupervisor(threadId, sourceEnv.serverConfig);
+      const sourceIdentity = inspectEnvironmentIdentity(sourceEnv);
+      const matchesSourceRole = (machineId: string | null) =>
+        machineId === null ||
+        (isMember
+          ? sourceIdentity.id === null || machineId === sourceIdentity.id
+          : machineId !== sourceIdentity.id);
+      if (
+        !sourceIdentity.consistent ||
+        (isMember
+          ? sourceEnv.serverConfig.pavraAssistant === true
+          : sourceEnv.serverConfig.pavraMemberId !== undefined || machineRemoved) ||
+        !matchesSourceRole(summaryMachineId)
+      ) {
+        return [];
+      }
+
+      const readDetails = (target: ScopedThreadRef, lookup: TaskDetailsLookup) => {
+        if (!get(deps.canRead(target.environmentId))) return null;
+        const result = get(deps.details(target, lookup));
+        return result._tag === "Success" && !result.waiting && result.value?.id === taskId
+          ? result.value
+          : null;
+      };
+
+      const source = readDetails(ref, sourceLookup);
+      if (!source) return [];
+      const resolved = resolveTaskMachineId({
+        summaryMachineId,
+        detailsMachineId: readTaskDetailsMachineId(source),
+      });
+      if (!resolved.ok || !matchesSourceRole(resolved.machineId)) return [];
+      if (isMember) return toWorkerLinks(environmentId, source.workers);
+
+      if (isMissingMachineName(source.machineName) || resolved.machineId === null) return [];
+      const target = resolveMemberSupervisorTarget(environments, environmentId, resolved.machineId);
+      if (!target) return [];
+      const memberLookup: TaskDetailsLookup =
+        typeof sourceLookup !== "string"
+          ? sourceLookup
+          : source.status !== undefined
+            ? { id: taskId, status: source.status, updatedAt: source.updatedAt ?? null }
+            : taskId;
+      const member = readDetails(target, memberLookup);
+      // Member supervisor projections normally omit machineId; reject only an explicit contradiction.
+      if (!member || (member.machineId !== undefined && member.machineId !== resolved.machineId)) {
+        return [];
+      }
+      return toWorkerLinks(target.environmentId, member.workers);
+    }).pipe(Atom.setIdleTTL(0), Atom.withEquality(sameData));
+  });
+
+  return ({ environmentId, threadId }: ScopedThreadRef, task: TaskWorkerLookup | null) => {
+    if (task === null) return empty;
+    if (typeof task === "string") {
+      return isPavraHexId(task)
+        ? links(JSON.stringify([environmentId, threadId, task, null, false]))
+        : empty;
+    }
+    if (!isPavraHexId(task.id) || !isPavraHexId(task.machineId)) return empty;
+    return links(
+      JSON.stringify([
+        environmentId,
+        threadId,
+        { id: task.id, status: task.status, updatedAt: task.updatedAt },
+        task.machineId,
+        isMissingMachineName(task.machineName),
+      ]),
+    );
+  };
 }
 
 export type PavraTaskTone =

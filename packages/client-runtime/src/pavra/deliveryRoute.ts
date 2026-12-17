@@ -110,7 +110,7 @@ export type PavraTaskDetailsWithMachineId = PavraTaskDetails & {
   readonly machineId?: string | null | undefined;
 };
 
-function isPavraHexId(value: unknown): value is string {
+export function isPavraHexId(value: unknown): value is string {
   return typeof value === "string" && HEX_64_PATTERN.test(value);
 }
 
@@ -141,7 +141,7 @@ export function resolveTaskMachineId(input: {
   };
 }
 
-function pavraHostIdFromUrl(url: string | null | undefined): string | null {
+export function pavraHostIdFromUrl(url: string | null | undefined): string | null {
   if (!url) return null;
   try {
     const parsed = parsePavraRelayUrl(url);

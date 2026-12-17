@@ -7,10 +7,12 @@ import {
 import {
   canCancelPavraTask,
   canConfirmPavraTaskCancellation,
+  createTaskWorkerLinksAtom,
   isPavraTaskProgressSupported,
   pavraTaskStatusTone,
   resolveTaskSnapshot,
   type PavraTaskTone,
+  type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
 import {
   isPavraTaskSettled,
@@ -31,7 +33,6 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
-import { ListRow } from "../../components/ui/ListRow";
 import { ListSection } from "../../components/ui/ListSection";
 import { Menu } from "../../components/ui/Menu";
 import { Notice } from "../../components/ui/Notice";
@@ -39,6 +40,7 @@ import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
 
 import { cn } from "../../lib/cn";
+import { environmentPresentations } from "../../state/presentation";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
@@ -52,6 +54,12 @@ import {
   matchesAssistantThread,
   resolveFollowUpWork,
 } from "./AssistantDeliveries.logic";
+
+const taskWorkerLinks = createTaskWorkerLinksAtom({
+  presentations: environmentPresentations.presentationsAtom,
+  canRead: (id) => projectEnvironment.pavraTaskDetails.permissionAtom(id),
+  details: projectEnvironment.pavraTaskDetailsAtom,
+});
 
 const STATUS_DOT_CLASS = {
   working: "bg-adaptive-sky-600-400",
@@ -486,8 +494,10 @@ export function PavraTaskSheet({
   const assistant = useAssistantSession();
   const task = typeof source === "string" ? null : source;
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(threadRef, source);
+  const workerLinksAtom = taskWorkerLinks(threadRef, source);
   const result = useAtomValue(detailsAtom);
   const retry = useAtomRefresh(detailsAtom);
+  const workers = useAtomValue(workerLinksAtom);
   const details = result._tag === "Success" ? result.value : null;
   const snapshot = resolveTaskSnapshot(source, details);
   const formattedTime = time ?? (snapshot.updatedAt ? formatTime(snapshot.updatedAt) : null);
@@ -527,6 +537,7 @@ export function PavraTaskSheet({
   const [failed, setFailed] = useState(false);
   const [linkBusy, setLinkBusy] = useState(false);
   const linkInFlight = useRef(false);
+  const openingWorker = useRef(false);
   const mounted = useRef(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Android can deliver a native confirmation after the task sheet was closed.
@@ -615,6 +626,20 @@ export function PavraTaskSheet({
       },
     });
   };
+  const openWorker = (worker: PavraTaskWorkerLink) => {
+    if (openingWorker.current || !mounted.current) return;
+    const live = registry.get(workerLinksAtom);
+    if (
+      !live.some(
+        (item) => item.environmentId === worker.environmentId && item.threadId === worker.threadId,
+      )
+    ) {
+      return;
+    }
+    openingWorker.current = true;
+    onClose();
+    openThread({ environmentId: worker.environmentId, threadId: worker.threadId });
+  };
   const sheetTitle = task?.title ?? fallbackTitle ?? copy.report;
   return (
     <Sheet title={sheetTitle} onClose={onClose}>
@@ -655,6 +680,35 @@ export function PavraTaskSheet({
           <Text textRole="footnote" className="text-foreground-secondary">
             {activityCopy.taskHint}
           </Text>
+        ) : null}
+        {workers.length > 0 ? (
+          <ListSection title={copy.workers}>
+            {workers.map((worker, index) => (
+              <Pressable
+                key={`${worker.environmentId}:${worker.threadId}`}
+                accessibilityRole="button"
+                accessibilityLabel={worker.title}
+                onPress={() => openWorker(worker)}
+                className={cn(
+                  "min-h-11 flex-row items-center gap-2.5 px-4 py-2.5 active:opacity-70",
+                  index > 0 && "border-t border-border-subtle",
+                )}
+              >
+                <SymbolView
+                  name="bubble.left"
+                  size={16}
+                  tintColorClassName="accent-foreground-secondary"
+                />
+                <Text
+                  numberOfLines={2}
+                  className="min-w-0 flex-1 font-t3-medium text-sm leading-snug text-foreground"
+                >
+                  {worker.title}
+                </Text>
+                <SymbolView name="chevron.right" size={13} tintColorClassName="accent-chevron" />
+              </Pressable>
+            ))}
+          </ListSection>
         ) : null}
         {details?.result ? (
           <ListSection title={copy.report}>
@@ -813,21 +867,6 @@ export function PavraTaskSheet({
                 {activityCopy.linkHint}
               </Text>
             </View>
-          </ListSection>
-        ) : null}
-        {details && details.workers.length > 0 ? (
-          <ListSection title={copy.workers}>
-            {details.workers.map((worker) => (
-              <ListRow
-                key={worker.threadId}
-                icon="bubble.left"
-                label={worker.title}
-                onPress={() => {
-                  onClose();
-                  openThread({ environmentId: threadRef.environmentId, threadId: worker.threadId });
-                }}
-              />
-            ))}
           </ListSection>
         ) : null}
         {failed && cancellable ? (

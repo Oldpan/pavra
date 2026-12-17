@@ -1,27 +1,30 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   canCancelPavraTask,
   canConfirmPavraTaskCancellation,
+  createTaskWorkerLinksAtom,
   isPavraTaskProgressSupported,
   pavraTaskStatusTone,
   type PavraTaskTone,
+  type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   isPavraAgentThread,
   isPavraTaskSettled,
-  type ScopedThreadRef,
   type PavraTaskSummary,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { createMessageTimeFormatter } from "@t3tools/shared/messageTimestamp";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 
 import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { useIsFocused } from "../../lib/screenState.ts";
 import type { DetailRoutes } from "../../routes.ts";
+import { environmentPresentations } from "../../state/environments.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
@@ -34,6 +37,12 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { type Theme, useTheme } from "../../ui/theme.ts";
 
 import { dismissKeyboard, showAlert } from "../../ui/uikit.ts";
+
+const taskWorkerLinks = createTaskWorkerLinksAtom({
+  presentations: environmentPresentations.presentationsAtom,
+  canRead: (id) => projectEnvironment.pavraTaskDetails.permissionAtom(id),
+  details: projectEnvironment.pavraTaskDetailsAtom,
+});
 
 function statusToneColors(theme: Theme, tone: PavraTaskTone) {
   switch (tone) {
@@ -367,6 +376,7 @@ export function PavraTaskDetailScreen() {
 function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
   const theme = useTheme();
   const copy = pavraTaskCopy(useMessages());
+  const registry = useContext(RegistryContext);
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const tasksAtom = projectEnvironment.pavraTasksAtom(props);
   const progress = useAtomValue(tasksAtom);
@@ -376,14 +386,17 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
       ? (progress.value.find((item) => item.id === props.taskId) ?? null)
       : null;
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(props, task);
+  const workerLinksAtom = taskWorkerLinks(props, task);
   const result = useAtomValue(detailsAtom);
   const retry = useAtomRefresh(detailsAtom);
+  const workers = useAtomValue(workerLinksAtom);
   const details = result._tag === "Success" ? result.value : null;
   const canCancel = useAtomValue(
     projectEnvironment.pavraCancelTask.permissionAtom(props.environmentId),
   );
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const openingWorker = useRef(false);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -392,7 +405,7 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
     };
   }, []);
   useEffect(() => {
-    if (progress._tag === "Success" && !task) navigation.goBack();
+    if (progress._tag === "Success" && !task && !openingWorker.current) navigation.goBack();
   }, [navigation, task, progress]);
   if (progress._tag === "Failure") return <ProgressError retry={refreshTasks} />;
   if (!task) return <ActivityIndicator layout={{ width: 20, height: 20 }} />;
@@ -425,6 +438,24 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
       setFailed(true);
     }
   };
+  const openWorker = (worker: PavraTaskWorkerLink) => {
+    if (openingWorker.current || !mounted.current) return;
+    const live = registry.get(workerLinksAtom);
+    if (
+      !live.some(
+        (item) => item.environmentId === worker.environmentId && item.threadId === worker.threadId,
+      )
+    ) {
+      return;
+    }
+    openingWorker.current = true;
+    navigation.replace("Thread", {
+      environmentId: worker.environmentId,
+      threadId: worker.threadId,
+      title: worker.title,
+      subtitle: "",
+    });
+  };
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.sheet }}>
       <ScrollPage
@@ -445,6 +476,19 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
           >
             {copy.unreachable}
           </Text>
+        ) : null}
+        {workers.length > 0 ? (
+          <GroupedSection key="workers" title={copy.workers}>
+            {workers.map((worker) => (
+              <GroupedRow
+                key={`${worker.environmentId}:${worker.threadId}`}
+                icon="bubble.left"
+                title={worker.title}
+                chevron
+                onPress={() => openWorker(worker)}
+              />
+            ))}
+          </GroupedSection>
         ) : null}
         {details?.result ? (
           <GroupedSection key="report" title={copy.report}>
@@ -472,26 +516,6 @@ function PavraTaskDetailContent(props: DetailRoutes["PavraTaskDetail"]) {
             ) : null}
           </View>
         </GroupedSection>
-        {details && details.workers.length > 0 ? (
-          <GroupedSection key="workers" title={copy.workers}>
-            {details.workers.map((worker) => (
-              <GroupedRow
-                key={worker.threadId}
-                icon="bubble.left"
-                title={worker.title}
-                chevron
-                onPress={() =>
-                  navigation.replace("Thread", {
-                    environmentId: props.environmentId,
-                    threadId: worker.threadId,
-                    title: worker.title,
-                    subtitle: "",
-                  })
-                }
-              />
-            ))}
-          </GroupedSection>
-        ) : null}
         {failed && cancellable ? (
           <Text key="error" fontSize={13} color={theme.danger} numberOfLines={0}>
             {copy.cancelError}

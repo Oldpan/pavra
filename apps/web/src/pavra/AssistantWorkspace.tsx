@@ -26,7 +26,12 @@ import {
   type WorkDraft,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraWorkspaceChange, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  PavraWorkspaceChange,
+  ScopedThreadRef,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
@@ -65,7 +70,7 @@ interface Props {
   readonly routinesSupported?: boolean;
   readonly deliveriesSupported?: boolean;
   readonly timestampFormat: TimestampFormat;
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
   readonly onDraft: (prompt: string) => boolean;
   readonly onRevealMessage: (messageId: string) => boolean;
   readonly onSettings: () => void;
@@ -251,7 +256,7 @@ function PersonalWorkspace({
     setGoalDetail(null);
     setPageFocus(null);
     show("chat");
-    if (threadRef.threadId !== id) onOpenThread(id);
+    if (threadRef.threadId !== id) onOpenThread(id, threadRef.environmentId);
   };
   const session: AssistantSession | null = workspace
     ? {
@@ -463,9 +468,9 @@ function TaskSourceDialog({
               threadRef={threadRef}
               task={taskId}
               timestampFormat={timestampFormat}
-              onOpenThread={(id) => {
+              onOpenThread={(id, environmentId) => {
                 onClose();
-                onOpenThread(id);
+                onOpenThread(id, environmentId);
               }}
             />
           </div>

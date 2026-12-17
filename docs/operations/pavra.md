@@ -40,7 +40,7 @@ Pavra downloads the APK to its private cache and verifies the package, version, 
 
 ## Pair a device
 
-Pavra currently serves one person. You can connect without a cloud account. Pair each client separately with the coordinator and with any member whose supervisor, projects or files you want to open directly. A member can receive work from the coordinator even when the phone has no direct pairing with that member.
+Pavra currently serves one person. The [family collaboration design](pavra-family.md) describes the proposed member accounts. You can connect without a cloud account. Pair each client separately with the coordinator and with any member whose supervisor, projects or files you want to open directly. A member can receive work from the coordinator even when the phone has no direct pairing with that member.
 
 1. On the machine you want to connect to, open **Settings → Sharing & access**. Create a pairing link, review the permissions and choose **Pavra encrypted relay**. A headless host can issue the same kind of link in a private terminal with the command below. Use its own installation, profile and runtime.
 2. On Android, open **Add environment**. Scan the QR code in Pavra or paste the full pairing URL into the address field. On Mac, open **Add server** and paste that URL. Check the target before you connect. An Android system link opens the form without supplying credentials.
@@ -128,7 +128,11 @@ Open the assistant avatar and choose **My machines** to see member supervisors a
 
 On a bound host, the originating conversation and the responsible supervisor each show the most recently updated active task above the composer. Other personal chats cannot query, cancel or receive it. Archiving a chat suspends new requests and defers delivery to that chat until it reopens. A deleted chat's result is never rerouted to the main chat. Expand the list for active tasks and up to eight recent outcomes. Each entry shows the responsible machine and the last change the host recorded. Older entries may have no timestamp. If the machine is unreachable, the card keeps the last known status.
 
-Choose **View task** to read the request and any supervisor report. From the supervisor conversation you can also open accessible local project threads. **Waiting** can mean that a worker needs input or that the supervisor still owes a report. **Report received** means the supervisor responded. Check the report to see whether the work succeeded.
+Choose **View task** to read the request and any supervisor report. **Waiting** can mean that a worker needs input or that the supervisor still owes a report. **Report received** means the supervisor responded. Check the report to see whether the work succeeded.
+
+Under **Project threads**, select a title to open the original T3 thread on the execution machine. You can do this from the originating chat, a saved task or the machine supervisor. The executing member must be paired with this client, connected and authorized to show the project. If the client cannot identify a single member or read its task, the report stays available without a shortcut. Reopen the task after reconnecting.
+
+Use the thread's normal controls to follow the work or stop that thread. Closing the page leaves it running. Later messages you send directly in the project thread can start new turns. Their results stay in that thread and do not replace the original task report.
 
 Under **Task history**, you can see up to 12 status changes observed by this host. Brief transitions can fall between updates. A temporary disconnection does not add a status change.
 

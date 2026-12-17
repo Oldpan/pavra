@@ -2,10 +2,25 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { encodeFamilyKey } from "@t3tools/client-runtime/pavra/family";
 import {
+  extractFamilyOwnerRoster,
+  INITIAL_FAMILY_COORDINATOR_SELECTION,
+  reconcileFamilyCoordinatorSelection,
+  resolveFamilyCoordinators,
+  resolveFamilyCoordinatorSelection,
+  selectFamilyCoordinator,
+  type FamilyCoordinatorHost,
+  type FamilyCoordinatorSelectionSnapshot,
+  type FamilyCoordinatorSelectionState,
+  type FamilyCoordinatorUnavailableReason,
+  type FamilyOwnerRosterState,
+  type ResolvedFamilyCoordinators,
+} from "@t3tools/client-runtime/pavra/familyHosts";
+import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  EnvironmentAuthorizationError,
   PavraFamilyErrorCode,
   type EnvironmentId,
   type PavraFamilyAdminInput,
@@ -54,17 +69,11 @@ import {
   runPavraFamilyAdmin,
 } from "./familyClient";
 import { familyErrorMessage } from "./familyCopy";
-import {
-  isIsoExpired,
-  isLastMemberDevice,
-  isRevealedInvitationStillActive,
-  resolveFamilyCoordinators,
-  selectFamilyCoordinatorId,
-  type FamilyCoordinatorTarget,
-} from "./familyLogic";
+import { isIsoExpired, isLastMemberDevice, isRevealedInvitationStillActive } from "./familyLogic";
 import { FamilyAvatarBadge, FamilyConfirmAlertDialog, FamilyQrCodeCard } from "./FamilySharedUi";
 
 const isFamilyErrorCode = Schema.is(PavraFamilyErrorCode);
+const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 
 type OwnerConfirmAction =
   | { readonly kind: "revokeInvite"; readonly invite: PavraFamilyInviteInfo }
@@ -80,59 +89,85 @@ export function FamilyOwnerSection() {
   const { environments } = useEnvironments();
   const idsKey = familyAdminEnvironmentIdsKey(environments);
   const permissions = useAtomValue(familyAdminPermissionsAtom(idsKey));
-  const authorizedIds = new Set(
-    environments
-      .filter((_, index) => permissions[index] === true)
-      .map((environment) => environment.environmentId),
+  const coordinators = resolveFamilyCoordinators(
+    environments.map((environment, index) => ({
+      environmentId: environment.environmentId,
+      label: environment.label,
+      connection: environment.connection,
+      serverConfig: environment.serverConfig,
+      canAdmin: permissions[index] === true,
+      enabled: environment.entry.enabled,
+      unsupportedReason: environment.entry.unsupportedReason,
+    })),
   );
-  const coordinators = resolveFamilyCoordinators(environments, authorizedIds);
-  const [preferredCoordinatorId, setPreferredCoordinatorId] = useState<EnvironmentId | null>(null);
+  const [selectionState, setSelectionState] = useState<FamilyCoordinatorSelectionState>(() =>
+    reconcileFamilyCoordinatorSelection(INITIAL_FAMILY_COORDINATOR_SELECTION, coordinators),
+  );
+  const nextSelectionState = reconcileFamilyCoordinatorSelection(selectionState, coordinators);
+  if (nextSelectionState !== selectionState) {
+    setSelectionState(nextSelectionState);
+  }
+  const selectionView = resolveFamilyCoordinatorSelection(nextSelectionState, coordinators);
 
-  if (!coordinators.hasAnyCoordinator) {
+  if (!coordinators.hasAnyCoordinator && selectionView.kind !== "unavailable") {
     return null;
   }
 
-  const selectedCoordinatorId = selectFamilyCoordinatorId(
-    coordinators.eligible,
-    preferredCoordinatorId,
-  );
-  const selectedCoordinator =
-    coordinators.eligible.find((target) => target.environmentId === selectedCoordinatorId) ?? null;
+  const handleSelectCoordinator = (environmentId: EnvironmentId) => {
+    setSelectionState(selectFamilyCoordinator(coordinators, environmentId));
+  };
 
   const titleAction =
-    coordinators.eligible.length > 1 && selectedCoordinatorId !== null ? (
-      <Select
-        value={selectedCoordinatorId}
-        onValueChange={(next) => {
-          if (next !== null) setPreferredCoordinatorId(next);
-        }}
-      >
-        <SelectTrigger
-          size="sm"
-          className="w-auto max-w-64"
-          aria-label={gt`Family coordinator host`}
+    selectionView.kind === "active" ? (
+      selectionView.eligible.length > 1 ? (
+        <Select
+          value={selectionView.coordinator.environmentId}
+          onValueChange={(next) => {
+            if (next !== null) handleSelectCoordinator(next);
+          }}
         >
-          <SelectValue>
-            {(value: EnvironmentId) => {
-              const target = coordinators.eligible.find((item) => item.environmentId === value);
-              if (!target) return null;
-              return <span dir={textDirection(target.hostName)}>{target.hostName}</span>;
-            }}
-          </SelectValue>
-        </SelectTrigger>
-        <SelectPopup alignItemWithTrigger={false}>
-          {coordinators.eligible.map((target) => (
-            <SelectItem key={target.environmentId} value={target.environmentId}>
-              <span className="truncate" dir={textDirection(target.hostName)}>
-                {target.hostName}
-              </span>
-            </SelectItem>
-          ))}
-        </SelectPopup>
-      </Select>
-    ) : selectedCoordinator ? (
+          <SelectTrigger
+            size="sm"
+            className="w-auto max-w-64"
+            aria-label={gt`Family coordinator host`}
+          >
+            <SelectValue>
+              {(value: EnvironmentId) => {
+                const target = selectionView.eligible.find((item) => item.environmentId === value);
+                if (!target) return null;
+                return (
+                  <span className="truncate" dir={textDirection(target.displayName)}>
+                    {target.displayName}
+                  </span>
+                );
+              }}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectPopup alignItemWithTrigger={false}>
+            {selectionView.eligible.map((target) => (
+              <SelectItem key={target.environmentId} value={target.environmentId}>
+                <span className="truncate" dir={textDirection(target.displayName)}>
+                  {target.displayName}
+                </span>
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      ) : (
+        <Badge size="sm" variant="secondary">
+          <span
+            className="max-w-64 truncate"
+            dir={textDirection(selectionView.coordinator.displayName)}
+          >
+            {selectionView.coordinator.displayName}
+          </span>
+        </Badge>
+      )
+    ) : selectionView.kind === "unavailable" ? (
       <Badge size="sm" variant="secondary">
-        {selectedCoordinator.hostName}
+        <span className="max-w-64 truncate" dir={textDirection(selectionView.selected.displayName)}>
+          {selectionView.selected.displayName}
+        </span>
       </Badge>
     ) : undefined;
 
@@ -144,23 +179,149 @@ export function FamilyOwnerSection() {
       titleAction={titleAction}
       variant="plain"
     >
-      {selectedCoordinator ? (
+      {selectionView.kind === "active" ? (
         // Keyed by coordinator id so invitations, members, and confirmations never bleed across hosts.
         <FamilyOwnerCoordinatorPanel
-          key={selectedCoordinator.environmentId}
-          coordinator={selectedCoordinator}
+          key={selectionView.coordinator.environmentId}
+          coordinator={selectionView.coordinator}
+        />
+      ) : selectionView.kind === "choose" ? (
+        <OwnerChooseCoordinatorPanel
+          coordinators={selectionView.eligible}
+          onSelect={handleSelectCoordinator}
+        />
+      ) : selectionView.kind === "unavailable" ? (
+        <OwnerSelectedUnavailableNotice
+          reason={selectionView.reason}
+          selected={selectionView.selected}
+          alternatives={selectionView.alternatives}
+          onSelectAlternative={handleSelectCoordinator}
         />
       ) : (
-        <OwnerUnavailableNotice coordinators={coordinators} />
+        <OwnerUnavailableNotice coordinators={selectionView.coordinators} />
       )}
     </SettingsSection>
+  );
+}
+
+function OwnerChooseCoordinatorPanel({
+  coordinators,
+  onSelect,
+}: {
+  readonly coordinators: readonly FamilyCoordinatorHost[];
+  readonly onSelect: (environmentId: EnvironmentId) => void;
+}) {
+  return (
+    <div className="grid gap-3 rounded-xl border border-border/80 bg-card/40 p-4">
+      <p className="text-sm text-foreground">
+        <T>Choose a coordinator host to manage its family members and invitations.</T>
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {coordinators.map((target) => (
+          <Button
+            key={target.environmentId}
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => onSelect(target.environmentId)}
+          >
+            <span className="max-w-64 truncate" dir={textDirection(target.displayName)}>
+              {target.displayName}
+            </span>
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function OwnerSelectedUnavailableNotice({
+  reason,
+  selected,
+  alternatives,
+  onSelectAlternative,
+}: {
+  readonly reason: FamilyCoordinatorUnavailableReason;
+  readonly selected: FamilyCoordinatorSelectionSnapshot;
+  readonly alternatives: readonly FamilyCoordinatorHost[];
+  readonly onSelectAlternative: (environmentId: EnvironmentId) => void;
+}) {
+  return (
+    <div className="grid gap-3">
+      {reason === "denied" ? (
+        <Alert variant="warning">
+          <ShieldAlertIcon aria-hidden />
+          <AlertDescription>
+            <T>
+              This connection does not have access-management permissions on{" "}
+              <Var>{selected.displayName}</Var>.
+            </T>
+          </AlertDescription>
+        </Alert>
+      ) : reason === "unsupported" ? (
+        <Alert variant="info">
+          <AlertDescription>
+            <T>
+              Update <Var>{selected.displayName}</Var> to enable family member management.
+            </T>
+          </AlertDescription>
+        </Alert>
+      ) : reason === "removed" ? (
+        <Alert variant="warning">
+          <ShieldAlertIcon aria-hidden />
+          <AlertDescription>
+            <T>
+              <Var>{selected.displayName}</Var> is no longer available.
+            </T>
+          </AlertDescription>
+        </Alert>
+      ) : (
+        <Alert variant="info">
+          <AlertDescription>
+            <T>
+              Reconnect <Var>{selected.displayName}</Var> to invite or manage family members.
+            </T>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {alternatives.length > 0 ? (
+        <div className="grid gap-2.5 rounded-xl border border-border/80 bg-card/40 p-3.5">
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {reason === "removed" ? (
+              <T>Choose another connected coordinator host to continue.</T>
+            ) : (
+              <T>
+                Stay on this host to resume automatically when it becomes available again, or choose
+                another coordinator host.
+              </T>
+            )}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {alternatives.map((target) => (
+              <Button
+                key={target.environmentId}
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onSelectAlternative(target.environmentId)}
+              >
+                <span className="max-w-64 truncate" dir={textDirection(target.displayName)}>
+                  {target.displayName}
+                </span>
+              </Button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
 function OwnerUnavailableNotice({
   coordinators,
 }: {
-  readonly coordinators: ReturnType<typeof resolveFamilyCoordinators>;
+  readonly coordinators: ResolvedFamilyCoordinators;
 }) {
   const firstDenied = coordinators.denied[0];
   if (firstDenied) {
@@ -170,7 +331,7 @@ function OwnerUnavailableNotice({
         <AlertDescription>
           <T>
             This connection does not have access-management permissions on{" "}
-            <Var>{firstDenied.hostName}</Var>.
+            <Var>{firstDenied.displayName}</Var>.
           </T>
         </AlertDescription>
       </Alert>
@@ -182,7 +343,7 @@ function OwnerUnavailableNotice({
       <Alert variant="info">
         <AlertDescription>
           <T>
-            Update <Var>{firstUnsupported.hostName}</Var> to enable family member management.
+            Update <Var>{firstUnsupported.displayName}</Var> to enable family member management.
           </T>
         </AlertDescription>
       </Alert>
@@ -194,17 +355,25 @@ function OwnerUnavailableNotice({
     <Alert variant="info">
       <AlertDescription>
         <T>
-          Reconnect <Var>{firstOffline.hostName}</Var> to invite or manage family members.
+          Reconnect <Var>{firstOffline.displayName}</Var> to invite or manage family members.
         </T>
       </AlertDescription>
     </Alert>
   );
 }
 
+function isDeniedAdminFailure(cause: unknown): boolean {
+  if (isAuthorizationError(cause)) return true;
+  if (typeof cause === "object" && cause !== null && "code" in cause) {
+    return (cause as { readonly code?: unknown }).code === "denied";
+  }
+  return false;
+}
+
 function FamilyOwnerCoordinatorPanel({
   coordinator,
 }: {
-  readonly coordinator: FamilyCoordinatorTarget;
+  readonly coordinator: FamilyCoordinatorHost;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -213,7 +382,7 @@ function FamilyOwnerCoordinatorPanel({
   const nowMs = useNowSecond();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
 
-  const [data, setData] = useState<PavraFamilyAdminResult | null>(null);
+  const [data, setData] = useState<FamilyOwnerRosterState | null>(null);
   const [revealedInvitation, setRevealedInvitation] = useState<PavraFamilyInvitation | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -237,12 +406,18 @@ function FamilyOwnerCoordinatorPanel({
   };
 
   const applyAdminResult = (next: PavraFamilyAdminResult) => {
-    setData(next);
+    setData(extractFamilyOwnerRoster(next));
     setErrorMessage(null);
     setRevealedInvitation((previous) => {
       if (next.invitation !== undefined) return next.invitation;
       return isRevealedInvitationStillActive(previous, next.invites) ? previous : null;
     });
+  };
+
+  const clearRestrictedState = () => {
+    setData(null);
+    setRevealedInvitation(null);
+    setConfirmAction(null);
   };
 
   const onRosterSettled = useEffectEvent(
@@ -261,7 +436,11 @@ function FamilyOwnerCoordinatorPanel({
         return;
       }
       if (isAtomCommandInterrupted(result)) return;
-      setErrorMessage(describeAdminFailure(squashAtomCommandFailure(result)));
+      const cause = squashAtomCommandFailure(result);
+      if (isDeniedAdminFailure(cause)) {
+        clearRestrictedState();
+      }
+      setErrorMessage(describeAdminFailure(cause));
     },
   );
 
@@ -284,6 +463,13 @@ function FamilyOwnerCoordinatorPanel({
 
   const handleManualRefresh = () => {
     if (mutationInFlightRef.current || refreshInFlightRef.current) return;
+    if (
+      !registry.get(projectEnvironment.pavraFamilyAdmin.permissionAtom(coordinator.environmentId))
+    ) {
+      clearRestrictedState();
+      setErrorMessage(familyErrorMessage("denied", m));
+      return;
+    }
     setBusyAction("refresh");
     fetchRoster(true);
   };
@@ -329,8 +515,7 @@ function FamilyOwnerCoordinatorPanel({
     if (
       !registry.get(projectEnvironment.pavraFamilyAdmin.permissionAtom(coordinator.environmentId))
     ) {
-      setConfirmAction(null);
-      setRevealedInvitation(null);
+      clearRestrictedState();
       setErrorMessage(familyErrorMessage("denied", m));
       return;
     }
@@ -359,7 +544,11 @@ function FamilyOwnerCoordinatorPanel({
       return;
     }
     if (isAtomCommandInterrupted(result)) return;
-    setErrorMessage(describeAdminFailure(squashAtomCommandFailure(result)));
+    const cause = squashAtomCommandFailure(result);
+    if (isDeniedAdminFailure(cause)) {
+      clearRestrictedState();
+    }
+    setErrorMessage(describeAdminFailure(cause));
   };
 
   const handleConfirmDestructive = () => {
@@ -459,6 +648,7 @@ function FamilyOwnerCoordinatorPanel({
       {revealedInvitation && revealedKey ? (
         <FamilyQrCodeCard
           value={revealedKey}
+          origin={revealedInvitation.origin}
           expiresAt={revealedInvitation.expiresAt}
           qrTitle={gt`Family member invitation QR code`}
           heading={<T>One-time family invitation</T>}

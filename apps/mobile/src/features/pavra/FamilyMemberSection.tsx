@@ -1,3 +1,4 @@
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import {
   encodeFamilyCode,
   familyErrorCode,
@@ -51,11 +52,7 @@ import {
 } from "./FamilyMemberSheets";
 import { FamilyQrCode } from "./FamilyQrCode";
 import { FamilyQrScanner } from "./FamilyQrScanner";
-import {
-  getMobileFamilyClient,
-  readMobileFamilyLocation,
-  writeMobileFamilyLocation,
-} from "./familySessionStore";
+import { getMobileFamilyClient, readMobileFamilyLocation } from "./familySessionStore";
 
 const PENDING_POLL_MS = 4_000;
 const MAX_PENDING_POLL_ATTEMPTS = 180;
@@ -118,6 +115,7 @@ export function FamilyMemberSection(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const familyService = getMobileFamilyClient();
   const deviceLabel = defaultMobileFamilyDeviceLabel(Platform.OS);
 
@@ -630,13 +628,13 @@ export function FamilyMemberSection(props: {
     const offlineOrigin = phase.origin;
     confirmMemberAction({
       title: gt`Clear saved family host?`,
-      message: gt`This only removes the saved family host on this device. If the host comes back later, you can join again or ask the host to revoke this device.`,
+      message: gt`This clears the saved family on this device only. To revoke its registration, remove it from another signed-in device or ask the host to remove it.`,
       confirmText: gt`Clear on this device`,
       onConfirm: () => {
         const token = guardRef.current.begin();
         activeMutationTokenRef.current = token;
         setBusyAction("clearLocal");
-        void settleCall(() => writeMobileFamilyLocation(null)).then((outcome) => {
+        void settleCall(() => familyService.forgetLocal()).then((outcome) => {
           if (activeMutationTokenRef.current === token) activeMutationTokenRef.current = null;
           if (!liveRef.current.mounted || !guardRef.current.isCurrent(token)) return;
           setBusyAction(null);
@@ -762,7 +760,7 @@ export function FamilyMemberSection(props: {
                   {formatFamilyCodeDisplay(phase.session.code)}
                 </Text>
                 <Text textRole="caption" className="text-foreground-muted">
-                  {gt`Expires ${{ time: formatFamilyTimestamp(phase.session.expiresAt) }} · Refreshes automatically`}
+                  {gt`Expires ${{ time: formatFamilyTimestamp(phase.session.expiresAt, locale) }} · Refreshes automatically`}
                 </Text>
               </View>
             </>
@@ -833,7 +831,7 @@ export function FamilyMemberSection(props: {
                 {member.name}
               </Text>
               <Text textRole="caption" className="text-foreground-muted">
-                {gt`Family member · Joined ${{ date: formatFamilyTimestamp(member.joinedAt) }}`}
+                {gt`Family member · Joined ${{ date: formatFamilyTimestamp(member.joinedAt, locale) }}`}
               </Text>
               {target ? (
                 <Text
@@ -892,7 +890,7 @@ export function FamilyMemberSection(props: {
                     {gt`${{ device: currentDevice.label }} · This device`}
                   </Text>
                   <Text textRole="caption" className="text-foreground-muted">
-                    {gt`Added ${{ date: formatFamilyTimestamp(currentDevice.addedAt) }} · #${{ id: shortIdentifier(currentDevice.id) }}`}
+                    {gt`Added ${{ date: formatFamilyTimestamp(currentDevice.addedAt, locale) }} · #${{ id: shortIdentifier(currentDevice.id) }}`}
                   </Text>
                 </View>
               </View>
@@ -913,7 +911,7 @@ export function FamilyMemberSection(props: {
                       {device.label}
                     </Text>
                     <Text textRole="caption" className="text-foreground-muted">
-                      {gt`Added ${{ date: formatFamilyTimestamp(device.addedAt) }} · #${{ id: shortIdentifier(device.id) }}`}
+                      {gt`Added ${{ date: formatFamilyTimestamp(device.addedAt, locale) }} · #${{ id: shortIdentifier(device.id) }}`}
                     </Text>
                   </View>
                 </View>
@@ -976,7 +974,7 @@ export function FamilyMemberSection(props: {
                     <Text textRole="caption" className="text-foreground-muted">
                       {expired
                         ? gt`Expired · #${{ id: shortIdentifier(invite.id) }}`
-                        : gt`Expires ${{ time: formatFamilyTimestamp(invite.expiresAt) }} · #${{ id: shortIdentifier(invite.id) }}`}
+                        : gt`Expires ${{ time: formatFamilyTimestamp(invite.expiresAt, locale) }} · #${{ id: shortIdentifier(invite.id) }}`}
                     </Text>
                   </View>
                   <Button
@@ -1174,7 +1172,7 @@ export function FamilyMemberSection(props: {
                 <Text textRole="caption" className="text-foreground-muted">
                   {parsedExpired
                     ? gt`Expired`
-                    : gt`Expires ${{ time: formatFamilyTimestamp(parsedInvitation.expiresAt) }}`}
+                    : gt`Expires ${{ time: formatFamilyTimestamp(parsedInvitation.expiresAt, locale) }}`}
                 </Text>
               </View>
             ) : null}

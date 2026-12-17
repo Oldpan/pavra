@@ -19,6 +19,7 @@ import { releaseLaunchSplashForWelcome } from "../../lib/launch-splash";
 import { resetRootStack } from "../../lib/root-stack-reset";
 import { rootNavigationRef, whenRootNavigationReady } from "../../lib/rootNavigation";
 import { environmentCatalog } from "../../connection/catalog";
+import { useFamilyPresence } from "../pavra/familySessionStore";
 import { accountSheetPresentedAtom, openAccount } from "../layout/account-presentation";
 
 // Backgrounds match the native splash and the edges of the welcome artwork.
@@ -45,7 +46,8 @@ export function WelcomeRouteScreen() {
   const insets = useSafeAreaInsets();
   const signIn = gt`Sign in to ${{ product: "T3 Connect" }}`;
   const pair = gt`Connect locally instead`;
-  const family = gt`Join a family`;
+  const presence = useFamilyPresence();
+  const family = presence === "saved" ? gt`Family profile` : gt`Join a family`;
   const focused = useIsFocused();
   const accountPresented = useAtomValue(accountSheetPresentedAtom);
   const colors = palettes[useControlTheme().colorScheme];

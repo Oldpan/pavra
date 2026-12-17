@@ -49,24 +49,31 @@ type PendingSession = Extract<PavraFamilySession, { readonly state: "pending" }>
 export type MemberConfirmAction =
   | { readonly kind: "revokeDevice"; readonly device: PavraFamilyDevice }
   | { readonly kind: "revokeInvite"; readonly inviteId: string }
-  | { readonly kind: "logout"; readonly isLastDevice: boolean };
+  | { readonly kind: "logout"; readonly isLastDevice: boolean }
+  | { readonly kind: "forgetLocal"; readonly locationKey: string | null };
 
 export function FamilyPendingPanel({
   session,
   origin,
   transientError,
+  logoutError,
   refreshing,
   cancelling,
+  forgetting,
   onCheckStatus,
   onCancel,
+  onRequestForgetLocal,
 }: {
   readonly session: PendingSession;
   readonly origin: string | null;
   readonly transientError: string | null;
+  readonly logoutError: string | null;
   readonly refreshing: boolean;
   readonly cancelling: boolean;
+  readonly forgetting: boolean;
   readonly onCheckStatus: () => void;
   readonly onCancel: () => void;
+  readonly onRequestForgetLocal: () => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -151,7 +158,7 @@ export function FamilyPendingPanel({
             type="button"
             size="sm"
             variant="outline"
-            disabled={expired || cancelling}
+            disabled={expired || cancelling || forgetting}
             onClick={() => copyToClipboard(session.code)}
           >
             {isCopied ? <CheckIcon aria-hidden /> : <CopyIcon aria-hidden />}
@@ -161,7 +168,7 @@ export function FamilyPendingPanel({
             type="button"
             size="sm"
             variant="outline"
-            disabled={refreshing || cancelling}
+            disabled={refreshing || cancelling || forgetting}
             aria-busy={refreshing}
             onClick={onCheckStatus}
           >
@@ -171,17 +178,35 @@ export function FamilyPendingPanel({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {logoutError ? (
+        <Alert variant="warning">
+          <AlertDescription>{logoutError}</AlertDescription>
+        </Alert>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
           size="sm"
           variant="destructive-outline"
-          disabled={cancelling}
+          disabled={cancelling || forgetting}
           aria-busy={cancelling}
           onClick={onCancel}
         >
           {cancelling ? gt`Cancelling…` : gt`Cancel setup`}
         </Button>
+        {logoutError ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive-outline"
+            disabled={cancelling || forgetting}
+            aria-busy={forgetting}
+            onClick={onRequestForgetLocal}
+          >
+            <T>Remove from this device</T>
+          </Button>
+        ) : null}
       </div>
     </div>
   );
@@ -515,6 +540,21 @@ export function MemberConfirmDialog({
         title={gt`Revoke device invitation?`}
         description={gt`Any device holding this invitation key will no longer be able to use it.`}
         confirmLabel={gt`Revoke invitation`}
+        busy={busy}
+        onConfirm={onConfirm}
+        onOpenChange={(open) => {
+          if (!open) onClose();
+        }}
+      />
+    );
+  }
+  if (action.kind === "forgetLocal") {
+    return (
+      <FamilyConfirmAlertDialog
+        open
+        title={gt`Remove saved family on this device?`}
+        description={gt`This only clears the saved family on this device and does not revoke your registration on the host. Remove the old device from another signed-in device or ask the host owner to remove it.`}
+        confirmLabel={gt`Remove from this device`}
         busy={busy}
         onConfirm={onConfirm}
         onOpenChange={(open) => {

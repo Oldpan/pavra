@@ -1,5 +1,13 @@
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { RegistryContext } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import {
+  extractFamilyOwnerRoster,
+  type FamilyCoordinatorHost,
+  type FamilyCoordinatorSelectionView,
+  type FamilyCoordinatorUnavailableReason,
+  type FamilyOwnerRosterState,
+} from "@t3tools/client-runtime/pavra/familyHosts";
 import { familyErrorCode } from "@t3tools/client-runtime/pavra/family";
 import {
   isAtomCommandInterrupted,
@@ -9,7 +17,6 @@ import {
   PavraFamilyErrorCode,
   type EnvironmentId,
   type PavraFamilyAdminInput,
-  type PavraFamilyAdminResult,
   type PavraFamilyDevice,
   type PavraFamilyInvitation,
   type PavraFamilyInviteInfo,
@@ -37,50 +44,74 @@ import {
   familyErrorMessage,
   formatFamilyTimestamp,
   isIsoExpired,
-  pickSelectedFamilyCoordinator,
   shortIdentifier,
-  type EligibleFamilyCoordinator,
 } from "./family.logic";
 import { FamilyInvitationSheet } from "./FamilyInvitationSheet";
 
 const isPavraFamilyErrorCode = Schema.is(PavraFamilyErrorCode);
 
+function HostStatus(props: { name: string; reason: FamilyCoordinatorUnavailableReason }) {
+  const gt = useGT();
+  const host = props.name;
+  const message =
+    props.reason === "offline"
+      ? gt`${{ host }} is offline. Reconnect to manage family access.`
+      : props.reason === "denied"
+        ? gt`This device does not have permission to manage family access on ${{ host }}.`
+        : props.reason === "removed"
+          ? gt`${{ host }} is no longer paired.`
+          : gt`Update ${{ host }} to manage family members.`;
+  return <Notice icon="info.circle" message={message} />;
+}
+
+export function FamilyHostNotice({ hosts }: { readonly hosts: readonly FamilyCoordinatorHost[] }) {
+  return (
+    <>
+      {hosts.map((host) =>
+        host.status === "eligible" ? null : (
+          <HostStatus key={host.environmentId} name={host.displayName} reason={host.status} />
+        ),
+      )}
+    </>
+  );
+}
+
 export function FamilyOwnerSection(props: {
-  readonly eligible: ReadonlyArray<EligibleFamilyCoordinator>;
+  readonly view: FamilyCoordinatorSelectionView;
+  readonly onSelect: (id: EnvironmentId) => void;
   readonly refreshToken: number;
 }) {
-  // Pin a lone host on mount so later host swaps/disconnects never jump into another family.
-  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<EnvironmentId | null>(() =>
-    props.eligible.length === 1 ? (props.eligible[0]?.environmentId ?? null) : null,
-  );
-  const selected = pickSelectedFamilyCoordinator(props.eligible, selectedEnvironmentId);
-  const showCoordinatorPicker = props.eligible.length > 1 || selected === null;
-
+  const { view } = props;
+  if (view.kind === "none-eligible") return null;
+  const selected = view.kind === "active" ? view.coordinator : null;
+  const options = view.kind === "unavailable" ? view.alternatives : view.eligible;
   return (
     <View className="gap-5">
-      {showCoordinatorPicker ? (
+      {view.kind === "unavailable" ? (
+        <HostStatus name={view.selected.displayName} reason={view.reason} />
+      ) : null}
+      {options.length > 1 || (!selected && options.length > 0) ? (
         <View className="gap-2">
           <Text textRole="footnote" className="px-1 font-t3-medium text-foreground-muted">
             <T>Coordinator host</T>
           </Text>
           <View className="flex-row flex-wrap gap-2">
-            {props.eligible.map((entry) => (
+            {options.map((entry) => (
               <Chip
                 key={entry.environmentId}
                 icon="server.rack"
-                label={entry.label}
+                label={entry.displayName}
                 selected={entry.environmentId === selected?.environmentId}
                 onPress={() => {
                   Keyboard.dismiss();
-                  setSelectedEnvironmentId(entry.environmentId);
+                  props.onSelect(entry.environmentId);
                 }}
               />
             ))}
           </View>
         </View>
       ) : null}
-
-      {selected !== null ? (
+      {selected ? (
         <FamilyOwnerHostPanel
           key={selected.environmentId}
           host={selected}
@@ -93,16 +124,17 @@ export function FamilyOwnerSection(props: {
 
 /** Mounted per selected eligible host while active; unmounts immediately on switch, blur, disconnect, or permission loss. */
 function FamilyOwnerHostPanel(props: {
-  readonly host: EligibleFamilyCoordinator;
+  readonly host: FamilyCoordinatorHost;
   readonly refreshToken: number;
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const registry = useContext(RegistryContext);
   const runAdmin = useAtomCommand(projectEnvironment.pavraFamilyAdmin, { reportFailure: false });
   const environmentId = props.host.environmentId;
 
-  const [data, setData] = useState<PavraFamilyAdminResult | null>(null);
+  const [data, setData] = useState<FamilyOwnerRosterState | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeInvitation, setActiveInvitation] = useState<PavraFamilyInvitation | null>(null);
@@ -146,7 +178,7 @@ function FamilyOwnerHostPanel(props: {
   ) => {
     if (result._tag === "Success") {
       const nextData = result.value;
-      setData({ members: nextData.members, invites: nextData.invites });
+      setData(extractFamilyOwnerRoster(nextData));
       setErrorMessage(null);
       if (input.action === "invite" && nextData.invitation) {
         setActiveInvitation(nextData.invitation);
@@ -293,7 +325,7 @@ function FamilyOwnerHostPanel(props: {
             </View>
             <View className="min-w-0 flex-1">
               <Text textRole="headline" className="font-t3-bold text-foreground" numberOfLines={1}>
-                {props.host.label}
+                {props.host.displayName}
               </Text>
               <Text textRole="caption" className="text-foreground-muted">
                 <T>Family members never receive host T3 environment access.</T>
@@ -369,7 +401,7 @@ function FamilyOwnerHostPanel(props: {
                       <Text textRole="caption" className="text-foreground-muted">
                         {expired
                           ? gt`Expired · #${{ id: shortIdentifier(invite.id) }}`
-                          : gt`Expires ${{ time: formatFamilyTimestamp(invite.expiresAt) }} · #${{ id: shortIdentifier(invite.id) }}`}
+                          : gt`Expires ${{ time: formatFamilyTimestamp(invite.expiresAt, locale) }} · #${{ id: shortIdentifier(invite.id) }}`}
                       </Text>
                     </View>
                     <Button
@@ -432,7 +464,7 @@ function FamilyOwnerHostPanel(props: {
                             {member.name}
                           </Text>
                           <Text textRole="caption" className="text-foreground-muted">
-                            {gt`Joined ${{ date: formatFamilyTimestamp(member.joinedAt) }} · ${plural(
+                            {gt`Joined ${{ date: formatFamilyTimestamp(member.joinedAt, locale) }} · ${plural(
                               { count: deviceCount },
                               {
                                 one: part`${{ count: deviceCount }} device`,
@@ -474,7 +506,7 @@ function FamilyOwnerHostPanel(props: {
                                 {device.label}
                               </Text>
                               <Text textRole="caption" className="text-foreground-muted">
-                                {gt`Added ${{ date: formatFamilyTimestamp(device.addedAt) }} · #${{ id: shortIdentifier(device.id) }}`}
+                                {gt`Added ${{ date: formatFamilyTimestamp(device.addedAt, locale) }} · #${{ id: shortIdentifier(device.id) }}`}
                               </Text>
                             </View>
                           </View>

@@ -163,6 +163,15 @@ function parseFamilyOrigin(origin: string): ValidatedFamilyOrigin | null {
   }
 }
 
+function toPublicLocation(location: StoredLocation): PavraFamilyLocation {
+  return { origin: location.origin.origin, deviceId: location.deviceId };
+}
+
+function sameLocation(a: PavraFamilyLocation | null, b: PavraFamilyLocation | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.origin === b.origin && a.deviceId === b.deviceId;
+}
+
 function parseStoredLocation(raw: string): StoredLocation | null {
   const decoded = decodeJsonObject(raw, decodeLocationStrict);
   if (Option.isNone(decoded)) return null;
@@ -249,6 +258,7 @@ export interface PavraFamilyClient {
   ) => Promise<PavraFamilySession>;
   readonly claim: (invitation: PavraFamilyInvitation, label: string) => Promise<PavraFamilySession>;
   readonly send: (command: FamilyMemberCommand) => Promise<PavraFamilySession>;
+  readonly forgetLocal: () => Promise<void>;
 }
 
 type RequestMode = "read" | "logout" | "mutate";
@@ -366,18 +376,22 @@ export function createPavraFamilyClient<KeyError = unknown>(
   let loadingKey: Promise<DpopProof.DpopProofKey> | null = null;
   let epoch = 0;
   let mutationSequence = 0;
-  let redeemInFlight = false;
+  let activeRedeem: object | null = null;
+  let forgetInFlight: Promise<void> | null = null;
   let latestOutcome: LatestOutcome | null = null;
+  // undefined = storage not yet observed; null = observed signed out; object = last observed or written location.
+  let trackedLocation: PavraFamilyLocation | null | undefined = undefined;
   let storageChain: Promise<void> = Promise.resolve();
   const inFlight = new Set<{ readonly epoch: number; readonly controller: AbortController }>();
 
   async function resolveProofKey(): Promise<DpopProof.DpopProofKey> {
     if (cachedKey !== null) return cachedKey;
     if (loadingKey !== null) return loadingKey;
+    const keyEpoch = epoch;
     const pending = Effect.runPromise(Effect.suspend(() => options.loadKey()))
       .then(
         (key) => {
-          cachedKey = key;
+          if (epoch === keyEpoch) cachedKey = key;
           return key;
         },
         () => {
@@ -418,6 +432,7 @@ export function createPavraFamilyClient<KeyError = unknown>(
     run: (controller: AbortController) => Promise<T>,
   ): Promise<T> {
     const controller = new AbortController();
+    if (epoch !== startEpoch) controller.abort();
     const entry = { epoch: startEpoch, controller };
     inFlight.add(entry);
     try {
@@ -427,21 +442,44 @@ export function createPavraFamilyClient<KeyError = unknown>(
     }
   }
 
-  function persistIfCurrent(
+  async function waitForStorageChain(): Promise<void> {
+    let current = storageChain;
+    while (true) {
+      await current;
+      if (storageChain === current) return;
+      current = storageChain;
+    }
+  }
+
+  function persistLocationIfCurrent(
     expectedEpoch: number,
-    location: PavraFamilyLocation | null,
+    location: PavraFamilyLocation,
   ): Promise<boolean> {
     const operation = storageChain.then(async () => {
       if (expectedEpoch !== epoch) return false;
-      const serialized =
-        location === null
-          ? null
-          : JSON.stringify({ origin: location.origin, deviceId: location.deviceId });
+      let currentRaw: string | null;
+      try {
+        currentRaw = await options.read();
+      } catch {
+        throw familyError("unavailable");
+      }
+      if (expectedEpoch !== epoch) return false;
+      if (currentRaw !== null) {
+        const currentLocation = parseStoredLocation(currentRaw);
+        if (
+          currentLocation !== null &&
+          !sameLocation(toPublicLocation(currentLocation), location)
+        ) {
+          return false;
+        }
+      }
+      const serialized = JSON.stringify({ origin: location.origin, deviceId: location.deviceId });
       try {
         await options.write(serialized);
       } catch {
         throw familyError("unavailable");
       }
+      trackedLocation = { origin: location.origin, deviceId: location.deviceId };
       return expectedEpoch === epoch;
     });
     storageChain = operation.then(
@@ -451,8 +489,36 @@ export function createPavraFamilyClient<KeyError = unknown>(
     return operation;
   }
 
-  async function readSnapshot() {
-    await storageChain;
+  function clearCorruptIfCurrent(expectedEpoch: number): Promise<boolean> {
+    const operation = storageChain.then(async () => {
+      if (expectedEpoch !== epoch) return false;
+      let currentRaw: string | null;
+      try {
+        currentRaw = await options.read();
+      } catch {
+        throw familyError("unavailable");
+      }
+      if (expectedEpoch !== epoch) return false;
+      if (currentRaw !== null) {
+        if (parseStoredLocation(currentRaw) !== null) return false;
+        try {
+          await options.write(null);
+        } catch {
+          throw familyError("unavailable");
+        }
+      }
+      trackedLocation = null;
+      return expectedEpoch === epoch;
+    });
+    storageChain = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
+  }
+
+  async function readSnapshot(adoptExternal: boolean) {
+    await waitForStorageChain();
     const startEpoch = epoch;
     const startMutation = mutationSequence;
     let raw: string | null;
@@ -461,12 +527,47 @@ export function createPavraFamilyClient<KeyError = unknown>(
     } catch {
       throw familyError("unavailable");
     }
+    const location = raw === null ? null : parseStoredLocation(raw);
+    const superseded = epoch !== startEpoch;
+    if (!superseded) {
+      const publicLocation = location === null ? null : toPublicLocation(location);
+      const changed =
+        trackedLocation !== undefined && !sameLocation(trackedLocation, publicLocation);
+      if (adoptExternal) {
+        if (changed) {
+          epoch += 1;
+          abortEpochAtMost(startEpoch);
+          latestOutcome = null;
+          trackedLocation = publicLocation;
+          return {
+            raw,
+            location,
+            startEpoch: epoch,
+            startMutation: mutationSequence,
+            superseded: false,
+          };
+        }
+        trackedLocation = publicLocation;
+      } else if (publicLocation === null && changed) {
+        epoch += 1;
+        abortEpochAtMost(startEpoch);
+        latestOutcome = null;
+        trackedLocation = null;
+        return {
+          raw,
+          location,
+          startEpoch: epoch,
+          startMutation: mutationSequence,
+          superseded: false,
+        };
+      }
+    }
     return {
       raw,
-      location: raw === null ? null : parseStoredLocation(raw),
+      location,
       startEpoch,
       startMutation,
-      superseded: epoch !== startEpoch,
+      superseded,
     };
   }
 
@@ -487,19 +588,54 @@ export function createPavraFamilyClient<KeyError = unknown>(
   async function commitTerminal(
     startEpoch: number,
     kind: "revoked" | "signedOut",
-  ): Promise<boolean> {
-    if (startEpoch !== epoch) return false;
+    expectedLocation: PavraFamilyLocation,
+  ): Promise<"committed" | "superseded" | "conflict"> {
+    if (startEpoch !== epoch) return "superseded";
     epoch += 1;
     const commitEpoch = epoch;
-    latestOutcome = { kind };
+    latestOutcome = null;
     abortEpochAtMost(startEpoch);
+
+    const operation = storageChain.then(
+      async (): Promise<"committed" | "superseded" | "conflict"> => {
+        if (commitEpoch !== epoch) return "superseded";
+        let currentRaw: string | null;
+        try {
+          currentRaw = await options.read();
+        } catch {
+          throw familyError("unavailable");
+        }
+        if (commitEpoch !== epoch) return "superseded";
+        if (currentRaw !== null) {
+          const currentLocation = parseStoredLocation(currentRaw);
+          if (
+            currentLocation !== null &&
+            !sameLocation(toPublicLocation(currentLocation), expectedLocation)
+          ) {
+            return "conflict";
+          }
+          try {
+            await options.write(null);
+          } catch {
+            throw familyError("unavailable");
+          }
+        }
+        trackedLocation = null;
+        if (commitEpoch !== epoch) return "superseded";
+        latestOutcome = { kind };
+        return "committed";
+      },
+    );
+    storageChain = operation.then(
+      () => undefined,
+      () => undefined,
+    );
     try {
-      await persistIfCurrent(commitEpoch, null);
+      return await operation;
     } catch (error) {
       if (kind === "revoked") throw familyError("revoked");
       throw error;
     }
-    return true;
   }
 
   async function postFamilyCommand(
@@ -572,29 +708,44 @@ export function createPavraFamilyClient<KeyError = unknown>(
     startMutation: number,
     mode: RequestMode,
   ): Promise<PavraFamilySession> {
+    const expectedLocation: PavraFamilyLocation = {
+      origin: origin.origin,
+      deviceId: command.deviceId,
+    };
     let session: PavraFamilySession;
     try {
       session = await postFamilyCommand(origin, command, startEpoch);
     } catch (error) {
-      if (epoch !== startEpoch) return reconcileSuperseded(mode);
+      if (epoch !== startEpoch) {
+        await waitForStorageChain();
+        return reconcileSuperseded(mode);
+      }
       if (familyErrorCode(error) === "revoked") {
         if (mode === "logout") {
-          const committed = await commitTerminal(startEpoch, "signedOut");
-          return committed ? { state: "signedOut" } : reconcileSuperseded("logout");
+          const status = await commitTerminal(startEpoch, "signedOut", expectedLocation);
+          if (status === "committed") return { state: "signedOut" };
+          if (status === "conflict") throw familyError("conflict");
+          await waitForStorageChain();
+          return reconcileSuperseded("logout");
         }
-        await commitTerminal(startEpoch, "revoked");
+        const status = await commitTerminal(startEpoch, "revoked", expectedLocation);
+        if (status === "conflict") throw familyError("conflict");
         throw familyError("revoked");
       }
       throw error;
     }
 
-    if (epoch !== startEpoch) return reconcileSuperseded(mode);
+    if (epoch !== startEpoch) {
+      await waitForStorageChain();
+      return reconcileSuperseded(mode);
+    }
 
     if (session.state === "signedOut") {
-      const committed = await commitTerminal(startEpoch, "signedOut");
-      return committed
-        ? { state: "signedOut" }
-        : reconcileSuperseded(mode === "logout" ? "logout" : "read");
+      const status = await commitTerminal(startEpoch, "signedOut", expectedLocation);
+      if (status === "committed") return { state: "signedOut" };
+      if (status === "conflict") throw familyError("conflict");
+      await waitForStorageChain();
+      return reconcileSuperseded(mode === "logout" ? "logout" : "read");
     }
 
     if (
@@ -625,11 +776,12 @@ export function createPavraFamilyClient<KeyError = unknown>(
       throw familyError("invalid");
     }
 
-    if (redeemInFlight) throw familyError("conflict");
-    redeemInFlight = true;
+    if (activeRedeem !== null) throw familyError("conflict");
+    const redeem = {};
+    activeRedeem = redeem;
     try {
-      const snapshot = await readSnapshot();
-      if (snapshot.superseded || snapshot.location !== null) {
+      const snapshot = await readSnapshot(false);
+      if (snapshot.superseded || activeRedeem !== redeem || snapshot.location !== null) {
         throw familyError("conflict");
       }
 
@@ -637,37 +789,46 @@ export function createPavraFamilyClient<KeyError = unknown>(
       try {
         session = await postFamilyCommand(validOrigin, decodedCommand.value, snapshot.startEpoch);
       } catch (error) {
-        if (epoch !== snapshot.startEpoch) return reconcileSuperseded("mutate");
+        if (epoch !== snapshot.startEpoch || activeRedeem !== redeem) {
+          throw familyError("conflict");
+        }
         throw error;
       }
 
       if (session.state === "signedOut") throw familyError("unavailable");
-      if (epoch !== snapshot.startEpoch) return reconcileSuperseded("mutate");
+      if (epoch !== snapshot.startEpoch || activeRedeem !== redeem) {
+        throw familyError("conflict");
+      }
 
       epoch += 1;
       const commitEpoch = epoch;
       abortEpochAtMost(snapshot.startEpoch);
 
-      const persisted = await persistIfCurrent(commitEpoch, {
+      const persisted = await persistLocationIfCurrent(commitEpoch, {
         origin: validOrigin.origin,
         deviceId: session.deviceId,
       });
-      if (!persisted || epoch !== commitEpoch) return reconcileSuperseded("mutate");
+      if (!persisted || epoch !== commitEpoch) throw familyError("conflict");
       latestOutcome = { kind: "session", session: stripSessionInvitation(session) };
       return session;
     } finally {
-      redeemInFlight = false;
+      if (activeRedeem === redeem) activeRedeem = null;
     }
   }
 
   return {
     async restore(): Promise<PavraFamilySession> {
-      const snapshot = await readSnapshot();
-      if (snapshot.superseded) return reconcileSuperseded("read");
+      const snapshot = await readSnapshot(true);
+      if (snapshot.superseded) {
+        await waitForStorageChain();
+        return reconcileSuperseded("read");
+      }
       if (snapshot.raw === null) return { state: "signedOut" };
       if (snapshot.location === null) {
-        const persisted = await persistIfCurrent(snapshot.startEpoch, null);
-        return persisted ? { state: "signedOut" } : reconcileSuperseded("read");
+        const persisted = await clearCorruptIfCurrent(snapshot.startEpoch);
+        if (persisted) return { state: "signedOut" };
+        await waitForStorageChain();
+        return reconcileSuperseded("read");
       }
       return runMemberCommand(
         snapshot.location.origin,
@@ -713,14 +874,23 @@ export function createPavraFamilyClient<KeyError = unknown>(
       const mode: RequestMode =
         command.action === "logout" ? "logout" : command.action === "status" ? "read" : "mutate";
 
-      const snapshot = await readSnapshot();
-      if (snapshot.superseded) return reconcileSuperseded(mode);
+      const snapshot = await readSnapshot(false);
+      if (snapshot.superseded) {
+        await waitForStorageChain();
+        return reconcileSuperseded(mode);
+      }
       if (snapshot.raw === null) {
         if (command.action === "logout") return { state: "signedOut" };
         throw familyError("invalid");
       }
       if (snapshot.location === null || snapshot.location.deviceId !== command.deviceId) {
         throw familyError("invalid");
+      }
+      const publicLocation = toPublicLocation(snapshot.location);
+      if (trackedLocation === undefined) {
+        trackedLocation = publicLocation;
+      } else if (!sameLocation(trackedLocation, publicLocation)) {
+        throw familyError("conflict");
       }
       return runMemberCommand(
         snapshot.location.origin,
@@ -729,6 +899,65 @@ export function createPavraFamilyClient<KeyError = unknown>(
         snapshot.startMutation,
         mode,
       );
+    },
+
+    async forgetLocal(): Promise<void> {
+      activeRedeem = null;
+      if (forgetInFlight !== null) return forgetInFlight;
+
+      const prevEpoch = epoch;
+      epoch += 1;
+      const commitEpoch = epoch;
+      latestOutcome = null;
+      abortEpochAtMost(prevEpoch);
+
+      const operation = storageChain.then(async () => {
+        if (commitEpoch !== epoch) {
+          throw familyError("conflict");
+        }
+        let currentRaw: string | null;
+        try {
+          currentRaw = await options.read();
+        } catch {
+          throw familyError("unavailable");
+        }
+        if (commitEpoch !== epoch) {
+          throw familyError("conflict");
+        }
+        if (currentRaw !== null) {
+          const currentLocation = parseStoredLocation(currentRaw);
+          if (currentLocation !== null) {
+            const publicCurrent = toPublicLocation(currentLocation);
+            if (trackedLocation === undefined) {
+              trackedLocation = publicCurrent;
+            } else if (!sameLocation(trackedLocation, publicCurrent)) {
+              throw familyError("conflict");
+            }
+          }
+          try {
+            await options.write(null);
+          } catch {
+            throw familyError("unavailable");
+          }
+        }
+        trackedLocation = null;
+        cachedKey = null;
+        if (commitEpoch === epoch) {
+          latestOutcome = { kind: "signedOut" };
+        }
+      });
+
+      const trackedOperation = operation.finally(() => {
+        if (forgetInFlight === trackedOperation) {
+          forgetInFlight = null;
+        }
+      });
+      forgetInFlight = trackedOperation;
+      storageChain = operation.then(
+        () => undefined,
+        () => undefined,
+      );
+      return trackedOperation;
     },
   };
 }

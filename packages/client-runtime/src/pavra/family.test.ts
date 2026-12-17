@@ -1532,3 +1532,381 @@ describe("Pavra family strict validation, error classification, and secret hygie
     ).toBe("active");
   });
 });
+
+describe("Pavra family local recovery (forgetLocal)", () => {
+  it("clears local location after offline or DPoP-loss errors without dialing or touching the shared key, then allows joining a new family", async () => {
+    const { key, thumbprint } = await createWebCryptoProofKey();
+    const storage = createMemoryStorage(SAVED_HOST_A);
+    let fetchCount = 0;
+    let loadKeyCount = 0;
+    let failKeyLoad = true;
+    let mode: "offline" | "denied" | "joinHostB" = "offline";
+
+    const client = createPavraFamilyClient({
+      loadKey: () => {
+        loadKeyCount += 1;
+        return failKeyLoad
+          ? Effect.fail(new TestKeyLoadError({ message: "indexeddb key missing" }))
+          : Effect.succeed(key);
+      },
+      read: storage.read,
+      write: storage.write,
+      retryDelayMs: 0,
+      fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCount += 1;
+        if (mode === "offline") throw new TypeError("host permanently offline");
+        if (mode === "denied") return jsonResponse({ error: "denied" }, 403);
+        expectValidProof({
+          proof: new Headers(init?.headers).get("dpop")!,
+          url: `${HOST_B.origin}${PAVRA_FAMILY_DEVICE_PATH}`,
+          body: String(init?.body ?? ""),
+          thumbprint,
+        });
+        return jsonResponse(makeActiveSession({ deviceId: DEVICE_ID_2, name: "新家" }));
+      }) as typeof globalThis.fetch,
+    });
+
+    // Lost DPoP key during restore must NOT silently wipe saved location.
+    expect(familyErrorCode(await client.restore().catch((e: unknown) => e))).toBe("unavailable");
+    expect(storage.value).toBe(SAVED_HOST_A);
+
+    // Regenerated DPoP key rejected by host with "denied" must NOT silently wipe saved location.
+    failKeyLoad = false;
+    mode = "denied";
+    expect(familyErrorCode(await client.restore().catch((e: unknown) => e))).toBe("denied");
+    expect(storage.value).toBe(SAVED_HOST_A);
+
+    // Permanently offline coordinator must NOT silently wipe saved location or allow silent overwrite.
+    mode = "offline";
+    expect(familyErrorCode(await client.restore().catch((e: unknown) => e))).toBe("unavailable");
+    expect(storage.value).toBe(SAVED_HOST_A);
+    expect(
+      familyErrorCode(
+        await client
+          .join(HOST_B_JOIN_INVITATION, { name: "新家", avatar: "🐼", label: "Mac" })
+          .catch((e: unknown) => e),
+      ),
+    ).toBe("conflict");
+
+    const fetchBeforeForget = fetchCount;
+    const keyLoadsBeforeForget = loadKeyCount;
+    failKeyLoad = true;
+
+    await client.forgetLocal();
+    expect(storage.value).toBeNull();
+    expect(fetchCount).toBe(fetchBeforeForget);
+    expect(loadKeyCount).toBe(keyLoadsBeforeForget);
+
+    // Calling forgetLocal again on already-empty storage is a safe local no-op.
+    await client.forgetLocal();
+    expect(storage.value).toBeNull();
+    expect(fetchCount).toBe(fetchBeforeForget);
+
+    // Shared DPoP key remains usable to join a new family after local recovery.
+    failKeyLoad = false;
+    mode = "joinHostB";
+    const joined = await client.join(HOST_B_JOIN_INVITATION, {
+      name: "新家",
+      avatar: "🐼",
+      label: "Mac",
+    });
+    expect(joined.state).toBe("active");
+    expect(storage.value).toBe(JSON.stringify({ origin: HOST_B.origin, deviceId: DEVICE_ID_2 }));
+  });
+
+  it("refuses false clear on storage read/write failure, keeps conflict guards intact, and succeeds on retry", async () => {
+    const { key } = await createWebCryptoProofKey();
+    const storage = createMemoryStorage(SAVED_HOST_A);
+    let failRead = false;
+    let failWrite = true;
+    const restoreStarted = deferred<void>();
+    const slowRestore = deferred<Response>();
+
+    const client = makeTestClient(
+      key,
+      {
+        read: async () => {
+          if (failRead) throw new Error("storage read secret-detail");
+          return storage.read();
+        },
+        write: async (value) => {
+          if (failWrite) throw new Error("quota exceeded secret-detail");
+          await storage.write(value);
+        },
+      },
+      (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? "")) as PavraFamilyRequest;
+        if (parsed.command.action === "status") {
+          restoreStarted.resolve();
+          return slowRestore.promise;
+        }
+        return jsonResponse(makeActiveSession({ deviceId: DEVICE_ID_2, name: "新家" }));
+      }) as typeof globalThis.fetch,
+    );
+
+    const restorePromise = client.restore().catch((error: unknown) => error);
+    await restoreStarted.promise;
+
+    const writeErr = await client.forgetLocal().catch((error: unknown) => error);
+    assertErrorSanitized(writeErr, "unavailable", ["quota exceeded", "secret-detail"]);
+    expect(storage.value).toBe(SAVED_HOST_A);
+
+    // Superseded restore must not report signedOut when forgetLocal failed to persist removal.
+    slowRestore.resolve(jsonResponse(makeActiveSession()));
+    expect(familyErrorCode(await restorePromise)).toBe("conflict");
+    expect(storage.value).toBe(SAVED_HOST_A);
+
+    // Existing identity guard stays active until local removal actually persists.
+    expect(
+      familyErrorCode(
+        await client
+          .join(HOST_B_JOIN_INVITATION, { name: "新家", avatar: "🐼", label: "Mac" })
+          .catch((error: unknown) => error),
+      ),
+    ).toBe("conflict");
+
+    // Read failure during forgetLocal fails cleanly without calling write.
+    const writesBeforeReadErr = storage.writes.length;
+    failRead = true;
+    const readErr = await client.forgetLocal().catch((error: unknown) => error);
+    assertErrorSanitized(readErr, "unavailable", ["storage read", "secret-detail"]);
+    expect(storage.writes.length).toBe(writesBeforeReadErr);
+    expect(storage.value).toBe(SAVED_HOST_A);
+
+    // Retrying after storage recovers clears local state and unlocks joining a new family.
+    failRead = false;
+    failWrite = false;
+    await client.forgetLocal();
+    expect(storage.value).toBeNull();
+    expect(
+      (
+        await client.join(HOST_B_JOIN_INVITATION, {
+          name: "新家",
+          avatar: "🐼",
+          label: "Mac",
+        })
+      ).state,
+    ).toBe("active");
+  });
+
+  it("aborts retries, suppresses late replies and raw codes, coalesces concurrent clears, and cancels in-flight joins", async () => {
+    const { key } = await createWebCryptoProofKey();
+
+    // 1. Aborts retry backoff so attempt 2 never dials, drops pending raw code, and blocks late resurrection.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const storage = createMemoryStorage(SAVED_HOST_A);
+      let statusAttempts = 0;
+      let aborted = false;
+      const slowPending = deferred<Response>();
+      const attempt1Done = deferred<void>();
+
+      const client = makeTestClient(
+        key,
+        storage,
+        (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          statusAttempts += 1;
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+          });
+          if (statusAttempts === 1) {
+            attempt1Done.resolve();
+            throw new TypeError("temporary disconnect");
+          }
+          return slowPending.promise;
+        }) as typeof globalThis.fetch,
+        { retryDelayMs: 5_000 },
+      );
+
+      const retryingRestore = client.restore();
+      await attempt1Done.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await Promise.all([client.forgetLocal(), client.forgetLocal()]);
+      expect(storage.value).toBeNull();
+      expect(storage.writes).toEqual([null]);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(statusAttempts).toBe(1);
+      expect(await retryingRestore).toEqual({ state: "signedOut" });
+      expect(aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Late response ignoring AbortSignal (pending code or active session) never resurrects after forgetLocal + new join.
+    const raceStorage = createMemoryStorage(SAVED_HOST_A);
+    const pendingStarted = deferred<void>();
+    const latePendingReply = deferred<Response>();
+    let pendingSignalAborted = false;
+
+    const raceClient = makeTestClient(key, raceStorage, (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const parsed = JSON.parse(String(init?.body ?? "")) as PavraFamilyRequest;
+      if (parsed.command.action === "status") {
+        init?.signal?.addEventListener("abort", () => {
+          pendingSignalAborted = true;
+        });
+        pendingStarted.resolve();
+        return latePendingReply.promise;
+      }
+      return jsonResponse(makeActiveSession({ deviceId: DEVICE_ID_2, name: "新家" }));
+    }) as typeof globalThis.fetch);
+
+    const oldRestore = raceClient.restore();
+    await pendingStarted.promise;
+
+    await raceClient.forgetLocal();
+    expect(pendingSignalAborted).toBe(true);
+    expect(raceStorage.value).toBeNull();
+
+    const joinedNew = await raceClient.join(HOST_B_JOIN_INVITATION, {
+      name: "新家",
+      avatar: "🐼",
+      label: "Mac",
+    });
+    expect(joinedNew.state).toBe("active");
+
+    latePendingReply.resolve(jsonResponse(makePendingSession()));
+    const settledOldRestore = await oldRestore;
+    expect(settledOldRestore).toEqual(joinedNew);
+    expect(JSON.stringify(settledOldRestore)).not.toContain("04829173");
+    expect(raceStorage.value).toBe(
+      JSON.stringify({ origin: HOST_B.origin, deviceId: DEVICE_ID_2 }),
+    );
+
+    // 3. Interrupting an in-flight join stops it from writing old host and unblocks a subsequent join.
+    const joinStorage = createMemoryStorage();
+    const joinAStarted = deferred<void>();
+    const lateJoinA = deferred<Response>();
+    let joinAAborted = false;
+
+    const joinClient = makeTestClient(key, joinStorage, (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const parsed = JSON.parse(String(init?.body ?? "")) as PavraFamilyRequest;
+      if (parsed.hostId === HOST_A.hostId) {
+        init?.signal?.addEventListener("abort", () => {
+          joinAAborted = true;
+        });
+        joinAStarted.resolve();
+        return lateJoinA.promise;
+      }
+      return jsonResponse(makeActiveSession({ deviceId: DEVICE_ID_2, name: "新家" }));
+    }) as typeof globalThis.fetch);
+
+    const joinAPromise = joinClient
+      .join(JOIN_INVITATION, { name: "旧家", avatar: "🐱", label: "Mac" })
+      .catch((error: unknown) => error);
+    await joinAStarted.promise;
+
+    await joinClient.forgetLocal();
+    expect(joinAAborted).toBe(true);
+    expect(joinStorage.value).toBeNull();
+
+    const joinBResult = await joinClient.join(HOST_B_JOIN_INVITATION, {
+      name: "新家",
+      avatar: "🐼",
+      label: "Mac",
+    });
+    expect(joinBResult.state).toBe("active");
+    expect(joinStorage.value).toBe(
+      JSON.stringify({ origin: HOST_B.origin, deviceId: DEVICE_ID_2 }),
+    );
+
+    lateJoinA.resolve(jsonResponse(makeActiveSession({ deviceId: DEVICE_ID, name: "旧家" })));
+    expect(familyErrorCode(await joinAPromise)).toBe("conflict");
+    expect(joinStorage.value).toBe(
+      JSON.stringify({ origin: HOST_B.origin, deviceId: DEVICE_ID_2 }),
+    );
+
+    // 4. Calling forgetLocal while join is mid-write still clears the written location and rejects join with conflict.
+    const midWriteStorage = createMemoryStorage();
+    const writeStarted = deferred<void>();
+    const releaseWrite = deferred<void>();
+    const midWriteClient = makeTestClient(
+      key,
+      {
+        read: midWriteStorage.read,
+        write: async (value) => {
+          if (value !== null) {
+            writeStarted.resolve();
+            await releaseWrite.promise;
+          }
+          await midWriteStorage.write(value);
+        },
+      },
+      (async () => jsonResponse(makeActiveSession())) as typeof globalThis.fetch,
+    );
+
+    const midWriteJoin = midWriteClient
+      .join(JOIN_INVITATION, { name: "旧家", avatar: "🐱", label: "Mac" })
+      .catch((error: unknown) => error);
+    await writeStarted.promise;
+
+    const midWriteForget = midWriteClient.forgetLocal();
+    releaseWrite.resolve();
+
+    await midWriteForget;
+    expect(familyErrorCode(await midWriteJoin)).toBe("conflict");
+    expect(midWriteStorage.value).toBeNull();
+  });
+
+  it("refuses to wipe a newer identity written by another tab until this client observes it", async () => {
+    const { key } = await createWebCryptoProofKey();
+    const savedHostB = JSON.stringify({ origin: HOST_B.origin, deviceId: DEVICE_ID_2 });
+    const storage = createMemoryStorage(SAVED_HOST_A);
+
+    const client = makeTestClient(key, storage, (async () => {
+      throw new TypeError("offline");
+    }) as typeof globalThis.fetch);
+
+    // Tab A observes HOST_A / DEVICE_1 and enters offline restore error.
+    expect(familyErrorCode(await client.restore().catch((error: unknown) => error))).toBe(
+      "unavailable",
+    );
+
+    // Tab B replaces shared storage with HOST_B / DEVICE_2.
+    await storage.write(savedHostB);
+    const writesAfterTabB = storage.writes.length;
+
+    // Stale send for DEVICE_1 must fail without adopting HOST_B.
+    expect(
+      familyErrorCode(
+        await client
+          .send({ action: "logout", deviceId: DEVICE_ID })
+          .catch((error: unknown) => error),
+      ),
+    ).toBe("invalid");
+
+    // Tab A's forgetLocal (and retries) must NOT wipe Tab B's HOST_B / DEVICE_2.
+    expect(familyErrorCode(await client.forgetLocal().catch((error: unknown) => error))).toBe(
+      "conflict",
+    );
+    expect(familyErrorCode(await client.forgetLocal().catch((error: unknown) => error))).toBe(
+      "conflict",
+    );
+    expect(storage.value).toBe(savedHostB);
+    expect(storage.writes.length).toBe(writesAfterTabB);
+
+    // Once Tab A explicitly restores and observes HOST_B / DEVICE_2, forgetLocal is allowed to clear it.
+    expect(familyErrorCode(await client.restore().catch((error: unknown) => error))).toBe(
+      "unavailable",
+    );
+    await client.forgetLocal();
+    expect(storage.value).toBeNull();
+
+    // A client that observed signed-out state must also refuse to wipe an identity later joined in another tab.
+    await storage.write(savedHostB);
+    const writesAfterSecondJoin = storage.writes.length;
+    expect(familyErrorCode(await client.forgetLocal().catch((error: unknown) => error))).toBe(
+      "conflict",
+    );
+    expect(storage.value).toBe(savedHostB);
+    expect(storage.writes.length).toBe(writesAfterSecondJoin);
+  });
+});

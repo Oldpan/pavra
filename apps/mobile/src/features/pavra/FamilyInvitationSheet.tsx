@@ -1,3 +1,4 @@
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { encodeFamilyKey } from "@t3tools/client-runtime/pavra/family";
 import type { PavraFamilyInvitation } from "@t3tools/contracts";
 import { T, useGT } from "gt-react-native";
@@ -22,6 +23,7 @@ export function FamilyInvitationSheet(props: {
   readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const locale = useFormattingLocale();
   const expiresAtMs = Date.parse(props.invitation.expiresAt);
   const expired = useDeadlinePassed(Number.isFinite(expiresAtMs) ? expiresAtMs : 0);
   const [copiedAtMs, setCopiedAtMs] = useState<number | null>(null);
@@ -88,7 +90,7 @@ export function FamilyInvitationSheet(props: {
                   : gt`Share this single-use key directly with one family member.`}
               </Text>
               <Text textRole="caption" className="text-foreground-muted">
-                {gt`Expires ${{ time: formatFamilyTimestamp(props.invitation.expiresAt) }}`}
+                {gt`Expires ${{ time: formatFamilyTimestamp(props.invitation.expiresAt, locale) }}`}
               </Text>
               {target ? (
                 <Text textRole="caption" className="font-mono text-foreground-muted">

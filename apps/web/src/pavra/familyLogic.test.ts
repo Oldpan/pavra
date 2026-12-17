@@ -12,6 +12,15 @@ import {
   parseFamilyKey,
   PavraFamilyError,
 } from "@t3tools/client-runtime/pavra/family";
+import {
+  extractFamilyOwnerRoster,
+  INITIAL_FAMILY_COORDINATOR_SELECTION,
+  reconcileFamilyCoordinatorSelection,
+  resolveFamilyCoordinators,
+  resolveFamilyCoordinatorSelection,
+  selectFamilyCoordinator,
+  type FamilyCoordinatorCandidate,
+} from "@t3tools/client-runtime/pavra/familyHosts";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthAccessReadScope,
@@ -56,17 +65,18 @@ import {
   isLastMemberDevice,
   isOrdinaryPairingInput,
   isRevealedInvitationStillActive,
-  resolveFamilyCoordinators,
-  selectFamilyCoordinatorId,
   validateFamilyDeviceLabel,
   validateFamilyName,
-  type FamilyCoordinatorCandidateInput,
 } from "./familyLogic";
 import { parseFamilyLocation } from "./familyStorage";
 
 const TEST_PUBKEY = new Uint8Array(32).fill(0x42);
+const TEST_PUBKEY_B = new Uint8Array(32).fill(0x73);
 const TEST_ORIGIN = pavraRelayOrigin("wss://relay.example.test", TEST_PUBKEY);
 const TEST_HOST_ID = pavraHostId(TEST_PUBKEY);
+const TEST_HOST_ID_B = pavraHostId(TEST_PUBKEY_B);
+const TEST_FP = `${TEST_HOST_ID.slice(0, 8)}…${TEST_HOST_ID.slice(-8)}`;
+const TEST_FP_B = `${TEST_HOST_ID_B.slice(0, 8)}…${TEST_HOST_ID_B.slice(-8)}`;
 const TEST_KEY = "a".repeat(64);
 const TEST_MEMBER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const TEST_DEVICE_ID = "11111111-1111-4111-8111-111111111111";
@@ -209,16 +219,20 @@ describe("family invitation keys, confirmation codes, and storage", () => {
 });
 
 describe("family validation and coordinator resolution", () => {
-  it("validates nicknames and device labels, derives generic labels, and describes canonical origins", () => {
+  it("validates nicknames and device labels before trimming, derives generic labels, and uses unified lowercase fingerprints", () => {
     expect(validateFamilyName("  小明  ")).toEqual({ ok: true, value: "小明" });
     expect(validateFamilyName("   ")).toEqual({ ok: false, reason: "empty" });
     expect(validateFamilyName("a".repeat(41))).toEqual({ ok: false, reason: "tooLong" });
-    expect(validateFamilyName("Alice\u202E")).toEqual({ ok: false, reason: "invalidChars" });
+    for (const bad of ["\nAlice", "\tAlice", "\uFEFFAlice", "\u2028Alice", "\u202EAlice", "\t"]) {
+      expect(validateFamilyName(bad)).toEqual({ ok: false, reason: "invalidChars" });
+    }
 
     expect(validateFamilyDeviceLabel("  Mac  ")).toEqual({ ok: true, value: "Mac" });
     expect(validateFamilyDeviceLabel("")).toEqual({ ok: false, reason: "empty" });
     expect(validateFamilyDeviceLabel("d".repeat(65))).toEqual({ ok: false, reason: "tooLong" });
-    expect(validateFamilyDeviceLabel("Web\u200B")).toEqual({ ok: false, reason: "invalidChars" });
+    for (const bad of ["Web\u200B", "\nMac", "\uFEFFMac", "\u2066Mac"]) {
+      expect(validateFamilyDeviceLabel(bad)).toEqual({ ok: false, reason: "invalidChars" });
+    }
 
     expect(
       defaultFamilyDeviceLabel({ isElectron: true, platform: "MacIntel", userAgent: "Electron" }),
@@ -228,20 +242,26 @@ describe("family validation and coordinator resolution", () => {
     ).toBe("Web");
 
     const originDesc = describeFamilyOrigin(TEST_ORIGIN);
-    expect(originDesc?.relayHost).toBe("relay.example.test");
-    expect(originDesc?.hostId).toBe(TEST_HOST_ID);
+    expect(originDesc).toEqual({
+      origin: TEST_ORIGIN,
+      relayHost: "relay.example.test",
+      hostId: TEST_HOST_ID,
+      hostFingerprint: TEST_FP,
+    });
     expect(describeFamilyOrigin(`${TEST_ORIGIN}/extra`)).toBeNull();
     expect(describeFamilyOrigin("https://evil.example.com")).toBeNull();
   });
 
-  it("classifies coordinators accurately, checking permission before pavraFamily and skipping member machines", () => {
+  it("classifies legacy/modern coordinators, disambiguates same-name hosts, and keeps B pinned across disconnects and revocations", () => {
     const macMember = EnvironmentId.make("env-mac-member");
-    const sparkEligible = EnvironmentId.make("env-spark-eligible");
-    const sparkOffline = EnvironmentId.make("env-spark-offline");
+    const sparkA = EnvironmentId.make("env-spark-a");
+    const sparkB = EnvironmentId.make("env-spark-b");
+    const sparkLegacy = EnvironmentId.make("env-spark-legacy");
     const sparkOld = EnvironmentId.make("env-spark-old");
     const sparkDenied = EnvironmentId.make("env-spark-denied");
+    const sparkOffline = EnvironmentId.make("env-spark-offline");
 
-    const environments: readonly FamilyCoordinatorCandidateInput[] = [
+    const environments: readonly FamilyCoordinatorCandidate[] = [
       {
         environmentId: macMember,
         label: "Mac",
@@ -254,24 +274,40 @@ describe("family validation and coordinator resolution", () => {
           },
           pavraFamily: true,
         },
+        canAdmin: true,
       },
       {
-        environmentId: sparkEligible,
+        environmentId: sparkA,
         label: "Spark",
         connection: { phase: "connected" },
         serverConfig: {
           pavraHost: { role: "coordinator", id: TEST_HOST_ID, name: "Spark" },
           pavraFamily: true,
         },
+        canAdmin: true,
       },
       {
-        environmentId: sparkOffline,
-        label: "Spark Offline",
-        connection: { phase: "offline" },
+        environmentId: sparkB,
+        label: "Spark",
+        connection: { phase: "connected" },
         serverConfig: {
-          pavraHost: { role: "coordinator", id: TEST_HOST_ID, name: "Spark Offline" },
+          pavraHost: { role: "coordinator", id: TEST_HOST_ID_B, name: "Spark" },
           pavraFamily: true,
         },
+        canAdmin: true,
+      },
+      {
+        environmentId: sparkLegacy,
+        label: "Legacy Coordinator",
+        connection: { phase: "connected" },
+        serverConfig: {
+          pavraMachine: {
+            role: "coordinator",
+            name: "Legacy Coordinator",
+            supervisorThreadId: ThreadId.make("pavra-supervisor-legacy"),
+          },
+        },
+        canAdmin: true,
       },
       {
         environmentId: sparkOld,
@@ -280,6 +316,7 @@ describe("family validation and coordinator resolution", () => {
         serverConfig: {
           pavraHost: { role: "coordinator", id: TEST_HOST_ID, name: "Spark Old" },
         },
+        canAdmin: true,
       },
       {
         // Real server omits config.pavraFamily when the session lacks admin scopes.
@@ -289,21 +326,67 @@ describe("family validation and coordinator resolution", () => {
         serverConfig: {
           pavraHost: { role: "coordinator", id: TEST_HOST_ID, name: "Spark Denied" },
         },
+        canAdmin: false,
+      },
+      {
+        environmentId: sparkOffline,
+        label: "Spark Offline",
+        connection: { phase: "offline" },
+        serverConfig: {
+          pavraHost: { role: "coordinator", id: TEST_HOST_ID, name: "Spark Offline" },
+          pavraFamily: true,
+        },
+        canAdmin: true,
       },
     ];
 
-    const resolved = resolveFamilyCoordinators(
-      environments,
-      new Set([macMember, sparkEligible, sparkOffline, sparkOld]),
-    );
-    expect(resolved.eligible.map((item) => item.environmentId)).toEqual([sparkEligible]);
+    const resolved = resolveFamilyCoordinators(environments);
+    expect(resolved.eligible.map((item) => [item.environmentId, item.displayName])).toEqual([
+      [sparkA, `Spark (${TEST_FP})`],
+      [sparkB, `Spark (${TEST_FP_B})`],
+    ]);
     expect(resolved.offline.map((item) => item.environmentId)).toEqual([sparkOffline]);
-    expect(resolved.unsupported.map((item) => item.environmentId)).toEqual([sparkOld]);
+    expect(resolved.unsupported.map((item) => item.environmentId)).toEqual([sparkLegacy, sparkOld]);
     expect(resolved.denied.map((item) => item.environmentId)).toEqual([sparkDenied]);
-    expect(selectFamilyCoordinatorId(resolved.eligible, macMember)).toBe(sparkEligible);
+
+    // Multiple eligible hosts do not guess a default.
+    const initial = reconcileFamilyCoordinatorSelection(
+      INITIAL_FAMILY_COORDINATOR_SELECTION,
+      resolved,
+    );
+    expect(resolveFamilyCoordinatorSelection(initial, resolved).kind).toBe("choose");
+
+    // Selecting B and disconnecting B must keep B pinned and expose A only as an explicit alternative.
+    const pinnedB = selectFamilyCoordinator(resolved, sparkB);
+    const bOffline = resolveFamilyCoordinators(
+      environments.map((item) =>
+        item.environmentId === sparkB ? { ...item, connection: { phase: "offline" } } : item,
+      ),
+    );
+    const offlineView = resolveFamilyCoordinatorSelection(pinnedB, bOffline);
+    expect(offlineView.kind).toBe("unavailable");
+    if (offlineView.kind === "unavailable") {
+      expect(offlineView.reason).toBe("offline");
+      expect(offlineView.selected.environmentId).toBe(sparkB);
+      expect(offlineView.alternatives.map((item) => item.environmentId)).toEqual([sparkA]);
+    }
+
+    // Revoking B's permissions moves B to denied without switching to A, then recovers on restore.
+    const bDenied = resolveFamilyCoordinators(
+      environments.map((item) =>
+        item.environmentId === sparkB ? { ...item, canAdmin: false } : item,
+      ),
+    );
+    const deniedView = resolveFamilyCoordinatorSelection(pinnedB, bDenied);
+    expect(deniedView.kind).toBe("unavailable");
+    if (deniedView.kind === "unavailable") {
+      expect(deniedView.reason).toBe("denied");
+      expect(deniedView.selected.environmentId).toBe(sparkB);
+    }
+    expect(resolveFamilyCoordinatorSelection(pinnedB, resolved).kind).toBe("active");
   });
 
-  it("tracks last device, self-revocation guard, and revealed invitation liveness", () => {
+  it("tracks last device, self-revocation guard, revealed invitation liveness, and strips raw invitation from roster state", () => {
     const member = {
       id: TEST_MEMBER_ID,
       name: "Alice",
@@ -323,6 +406,14 @@ describe("family validation and coordinator resolution", () => {
       ]),
     ).toBe(true);
     expect(isRevealedInvitationStillActive(inv, [])).toBe(false);
+
+    const roster = extractFamilyOwnerRoster({
+      members: [member],
+      invites: [{ id: TEST_INVITE_ID, kind: "join", memberId: null, expiresAt: TEST_EXPIRES }],
+      invitation: inv,
+    });
+    expect("invitation" in roster).toBe(false);
+    expect(JSON.stringify(roster)).not.toContain(inv.key);
   });
 });
 

@@ -1,14 +1,11 @@
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { PavraFamilyLocation } from "@t3tools/client-runtime/pavra/family";
+import { describeFamilyHostOrigin } from "@t3tools/client-runtime/pavra/familyHosts";
 import {
   PAVRA_FAMILY_NAME_MAX,
-  type EnvironmentId,
   type PavraFamilyDevice,
   type PavraFamilyErrorCode,
   type PavraFamilyMember,
-  type ServerConfig,
 } from "@t3tools/contracts";
-import { parsePavraRelayUrl, pavraHostId } from "@t3tools/shared/pavra/relay";
 import { QrCode } from "@t3tools/shared/qrCode";
 import { mSource, msg } from "gt-react-native";
 
@@ -68,9 +65,9 @@ export function parseStoredFamilyLocation(raw: string | null): PavraFamilyLocati
     ) {
       return null;
     }
-    const relay = parsePavraRelayUrl(origin);
-    if (relay === null || relay.origin !== origin || relay.path !== "/") return null;
-    return { origin: relay.origin, deviceId };
+    const described = describeFamilyHostOrigin(origin);
+    if (described === null) return null;
+    return { origin: described.origin, deviceId };
   } catch {
     return null;
   }
@@ -97,20 +94,14 @@ export interface FamilyTargetDescriptor {
 }
 
 export function describeFamilyTarget(origin: string): FamilyTargetDescriptor | null {
-  try {
-    const parsed = parsePavraRelayUrl(origin);
-    if (parsed === null || parsed.origin !== origin || parsed.path !== "/") return null;
-    const hostId = pavraHostId(parsed.publicKey);
-    const relayHost = new URL(parsed.relayUrl).host;
-    return {
-      origin: parsed.origin,
-      relayHost,
-      hostId,
-      shortHostId: `${hostId.slice(0, 8)}…${hostId.slice(-8)}`,
-    };
-  } catch {
-    return null;
-  }
+  const described = describeFamilyHostOrigin(origin);
+  if (described === null) return null;
+  return {
+    origin: described.origin,
+    relayHost: described.relayHost,
+    hostId: described.hostId,
+    shortHostId: described.hostFingerprint,
+  };
 }
 
 export function shortIdentifier(id: string): string {
@@ -123,70 +114,15 @@ export function isIsoExpired(iso: string, nowMs: number): boolean {
   return !Number.isFinite(parsed) || parsed <= nowMs;
 }
 
-export function formatFamilyTimestamp(iso: string): string {
+export function formatFamilyTimestamp(iso: string, locale: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
-  return new Date(ms).toLocaleString(undefined, {
+  return new Date(ms).toLocaleString(locale, {
     month: "short",
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
   });
-}
-
-export type FamilyCoordinatorServerConfig = Pick<
-  ServerConfig,
-  "pavraHost" | "pavraMachine" | "pavraFamily"
->;
-
-export interface FamilyCoordinatorCandidate {
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-  readonly connection: { readonly phase: EnvironmentConnectionPhase };
-  readonly serverConfig: FamilyCoordinatorServerConfig | null;
-  readonly canAdmin: boolean;
-}
-
-export interface EligibleFamilyCoordinator {
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-}
-
-function resolveCoordinatorLabel(config: FamilyCoordinatorServerConfig | null): string | null {
-  if (!config) return null;
-  if (config.pavraHost?.role === "coordinator") return config.pavraHost.name;
-  if (config.pavraMachine?.role === "coordinator") return config.pavraMachine.name;
-  return null;
-}
-
-export function resolveEligibleFamilyCoordinators(
-  candidates: ReadonlyArray<FamilyCoordinatorCandidate>,
-): ReadonlyArray<EligibleFamilyCoordinator> {
-  const eligible: EligibleFamilyCoordinator[] = [];
-  for (const candidate of candidates) {
-    if (candidate.connection.phase !== "connected") continue;
-    if (candidate.serverConfig?.pavraFamily !== true) continue;
-    if (!candidate.canAdmin) continue;
-    const coordinatorName = resolveCoordinatorLabel(candidate.serverConfig);
-    if (coordinatorName === null) continue;
-    eligible.push({
-      environmentId: candidate.environmentId,
-      label: coordinatorName || candidate.label,
-    });
-  }
-  return eligible;
-}
-
-/** Never falls back to a different family when a selected host disappears or multiple hosts exist. */
-export function pickSelectedFamilyCoordinator(
-  eligible: ReadonlyArray<EligibleFamilyCoordinator>,
-  selectedId: EnvironmentId | null,
-): EligibleFamilyCoordinator | null {
-  if (eligible.length === 0) return null;
-  if (selectedId !== null) {
-    return eligible.find((entry) => entry.environmentId === selectedId) ?? null;
-  }
-  return eligible.length === 1 ? (eligible[0] ?? null) : null;
 }
 
 export function isLastFamilyDevice(

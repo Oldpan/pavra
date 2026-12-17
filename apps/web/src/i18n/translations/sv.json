@@ -18033,6 +18033,7 @@
   ],
   "965c90d57334a296": "Revoke and remove member",
   "bc46d80e6e4ef6fb": "Revoke device",
+  "c1568d84fbee3eb8": "Choose a coordinator host to manage its family members and invitations.",
   "9980cf17a60b377e": [
     "This connection does not have access-management permissions on",
     " ",
@@ -18050,6 +18051,13 @@
     },
     " to enable family member management."
   ],
+  "926992591a2d7c0e": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " is no longer available."
+  ],
   "b98f3810ad2ceeda": [
     "Reconnect ",
     {
@@ -18058,6 +18066,8 @@
     },
     " to invite or manage family members."
   ],
+  "d11eb93ab1ed613b": "Choose another connected coordinator host to continue.",
+  "9c79f0484faaa0e4": "Stay on this host to resume automatically when it becomes available again, or choose another coordinator host.",
   "c1c1948fbe54b83c": "Create one-time invitation",
   "6f1f6535a4fa6581": "Family management error",
   "484f3d1afee75c97": "One-time family invitation",
@@ -18904,6 +18914,9 @@
   "901df73978b66bba": "Revoke device invitation?",
   "80a66904a7f10700": "Any device holding this invitation key will no longer be able to use it.",
   "19407f33fbf37b7d": "Revoke invitation",
+  "56ebf9f924f6a359": "Remove saved family on this device?",
+  "262d9c224fd6fbe7": "This only clears the saved family on this device and does not revoke your registration on the host. Remove the old device from another signed-in device or ask the host owner to remove it.",
+  "c58aa238eb28e2e4": "Remove from this device",
   "c8f0628c3f0dba2a": "Sign out and remove your last device?",
   "5bf3be1693d72847": "Sign out of this device?",
   "97bc50f660c70639": "This is your only signed-in device. Signing out will remove your family membership and revoke any pending device invitations. You will need a new invitation from the host to join again.",
@@ -24336,6 +24349,8 @@
   "51092a3346a16427": "Device confirmed",
   "217d02e34b1d7b2b": "This pending device request was cancelled or expired.",
   "434d62e131a97822": "Joined family",
+  "a6a9b775acc8bb99": "Could not clear the saved family on this device. Try again.",
+  "e3723692342430dc": "Cleared the saved family on this device. This did not revoke your registration on the host. Use another signed-in device or ask the host owner to remove the old registration.",
   "c2b5e91178d05116": "Profile updated",
   "45c4279441c3d62c": "Enter the 8-digit confirmation code shown on your new device.",
   "007f9e2339f20ba3": "New device confirmed",

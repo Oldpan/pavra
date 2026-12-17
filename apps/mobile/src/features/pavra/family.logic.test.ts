@@ -7,6 +7,14 @@ import {
   parseFamilyKey,
 } from "@t3tools/client-runtime/pavra/family";
 import {
+  INITIAL_FAMILY_COORDINATOR_SELECTION,
+  type FamilyCoordinatorCandidate,
+  reconcileFamilyCoordinatorSelection,
+  resolveFamilyCoordinators,
+  resolveFamilyCoordinatorSelection,
+  selectFamilyCoordinator,
+} from "@t3tools/client-runtime/pavra/familyHosts";
+import {
   EnvironmentId,
   PAVRA_FAMILY_AVATARS,
   PAVRA_FAMILY_DEVICE_PATH,
@@ -32,17 +40,18 @@ import {
   isLastFamilyDevice,
   otherFamilyDevices,
   parseStoredFamilyLocation,
-  pickSelectedFamilyCoordinator,
-  resolveEligibleFamilyCoordinators,
   resolveFamilyViewMode,
   validateFamilyName,
-  type FamilyCoordinatorCandidate,
 } from "./family.logic";
 import { createMobileFamilyClient } from "./familySessionStore";
 
 const HOST_PUBLIC_KEY = new Uint8Array(32).fill(7);
+const HOST_PUBLIC_KEY_B = new Uint8Array(32).fill(9);
 const ORIGIN = pavraRelayOrigin("wss://relay.example.test", HOST_PUBLIC_KEY);
 const HOST_ID = pavraHostId(HOST_PUBLIC_KEY);
+const HOST_ID_B = pavraHostId(HOST_PUBLIC_KEY_B);
+const HOST_FP = `${HOST_ID.slice(0, 8)}…${HOST_ID.slice(-8)}`;
+const HOST_FP_B = `${HOST_ID_B.slice(0, 8)}…${HOST_ID_B.slice(-8)}`;
 const KEY_HEX = "a".repeat(64);
 const EXPIRES_AT = "2027-01-01T12:00:00.000Z";
 const JOIN_INVITE: PavraFamilyInvitation = {
@@ -156,32 +165,34 @@ describe("owner coordinator gating & member device helpers", () => {
   const coordinatorConfig = (
     name: string,
     pavraFamily?: true,
+    hostId: string = HOST_ID,
   ): FamilyCoordinatorCandidate["serverConfig"] => ({
-    pavraHost: { role: "coordinator", id: HOST_ID, name },
+    pavraHost: { role: "coordinator", id: hostId, name },
     ...(pavraFamily ? { pavraFamily } : {}),
   });
 
-  it("admits only connected coordinators with pavraFamily=true and full admin permissions", () => {
+  it("admits only connected coordinators with pavraFamily=true and full admin permissions, rejecting legacy/member hosts and disambiguating same names", () => {
     const envReadyA = EnvironmentId.make("env-spark-a");
     const envReadyB = EnvironmentId.make("env-spark-b");
     const envOffline = EnvironmentId.make("env-offline");
     const envOld = EnvironmentId.make("env-old");
+    const envLegacy = EnvironmentId.make("env-legacy");
     const envDenied = EnvironmentId.make("env-denied");
     const envMember = EnvironmentId.make("env-mac");
 
-    const eligible = resolveEligibleFamilyCoordinators([
+    const candidates: readonly FamilyCoordinatorCandidate[] = [
       {
         environmentId: envReadyA,
         label: "Spark A",
         connection: { phase: "connected" },
-        serverConfig: coordinatorConfig("Spark A", true),
+        serverConfig: coordinatorConfig("Spark A", true, HOST_ID),
         canAdmin: true,
       },
       {
         environmentId: envReadyB,
         label: "Spark B",
         connection: { phase: "connected" },
-        serverConfig: coordinatorConfig("Spark B", true),
+        serverConfig: coordinatorConfig("Spark B", true, HOST_ID_B),
         canAdmin: true,
       },
       {
@@ -193,9 +204,22 @@ describe("owner coordinator gating & member device helpers", () => {
       },
       {
         environmentId: envOld,
+        label: "Older",
+        connection: { phase: "connected" },
+        serverConfig: coordinatorConfig("Older"),
+        canAdmin: true,
+      },
+      {
+        environmentId: envLegacy,
         label: "Legacy",
         connection: { phase: "connected" },
-        serverConfig: coordinatorConfig("Legacy"),
+        serverConfig: {
+          pavraMachine: {
+            role: "coordinator",
+            name: "Legacy",
+            supervisorThreadId: ThreadId.make("pavra-supervisor-legacy"),
+          },
+        },
         canAdmin: true,
       },
       {
@@ -219,25 +243,65 @@ describe("owner coordinator gating & member device helpers", () => {
         },
         canAdmin: true,
       },
+    ];
+
+    const resolved = resolveFamilyCoordinators(candidates);
+    expect(resolved.eligible.map((entry) => [entry.environmentId, entry.displayName])).toEqual([
+      [envReadyA, "Spark A"],
+      [envReadyB, "Spark B"],
     ]);
 
-    expect(eligible).toEqual([
-      { environmentId: envReadyA, label: "Spark A" },
-      { environmentId: envReadyB, label: "Spark B" },
+    // Same-name different hosts receive lowercase first8…last8 fingerprint suffixes.
+    const sameNameCandidates: readonly FamilyCoordinatorCandidate[] = [
+      {
+        environmentId: envReadyA,
+        label: "Spark",
+        connection: { phase: "connected" },
+        serverConfig: coordinatorConfig("Spark", true, HOST_ID),
+        canAdmin: true,
+      },
+      {
+        environmentId: envReadyB,
+        label: "Spark",
+        connection: { phase: "connected" },
+        serverConfig: coordinatorConfig("Spark", true, HOST_ID_B),
+        canAdmin: true,
+      },
+    ];
+    expect(
+      resolveFamilyCoordinators(sameNameCandidates).eligible.map(
+        ({ environmentId, displayName: label }) => ({ environmentId, label }),
+      ),
+    ).toEqual([
+      { environmentId: envReadyA, label: `Spark (${HOST_FP})` },
+      { environmentId: envReadyB, label: `Spark (${HOST_FP_B})` },
     ]);
 
-    // Multiple eligible hosts require explicit selection rather than guessing a family.
-    expect(pickSelectedFamilyCoordinator(eligible, null)).toBeNull();
-    expect(pickSelectedFamilyCoordinator(eligible, envReadyA)).toEqual({
-      environmentId: envReadyA,
-      label: "Spark A",
-    });
-    // Disconnected or revoked selected host must never silently switch to another family.
-    expect(pickSelectedFamilyCoordinator([eligible[1]!], envReadyA)).toBeNull();
-    expect(pickSelectedFamilyCoordinator([eligible[0]!], null)).toEqual({
-      environmentId: envReadyA,
-      label: "Spark A",
-    });
+    // Shared coordinator state pins B across disconnects/revocations and restores B on reconnect.
+    const resolvedBoth = resolveFamilyCoordinators(sameNameCandidates);
+    expect(
+      resolveFamilyCoordinatorSelection(
+        reconcileFamilyCoordinatorSelection(INITIAL_FAMILY_COORDINATOR_SELECTION, resolvedBoth),
+        resolvedBoth,
+      ).kind,
+    ).toBe("choose");
+    const selectedB = selectFamilyCoordinator(resolvedBoth, envReadyB);
+    const resolvedBOffline = resolveFamilyCoordinators([
+      sameNameCandidates[0]!,
+      { ...sameNameCandidates[1]!, connection: { phase: "reconnecting" } },
+    ]);
+    const offlineView = resolveFamilyCoordinatorSelection(selectedB, resolvedBOffline);
+    expect(offlineView.kind).toBe("unavailable");
+    if (offlineView.kind === "unavailable") {
+      expect(offlineView.reason).toBe("offline");
+      expect(offlineView.selected.environmentId).toBe(envReadyB);
+      expect(offlineView.alternatives.map((item) => item.environmentId)).toEqual([envReadyA]);
+    }
+    const recoveredView = resolveFamilyCoordinatorSelection(selectedB, resolvedBoth);
+    expect(recoveredView.kind).toBe("active");
+    if (recoveredView.kind === "active") {
+      expect(recoveredView.coordinator.environmentId).toBe(envReadyB);
+    }
   });
 
   it("hides owner view unless an eligible coordinator is online and authorized", () => {

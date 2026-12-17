@@ -26,10 +26,10 @@ export function FamilyAvatarPicker(props: {
   const gt = useGT();
   return (
     <View className="gap-2">
-      <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
-        <T>Avatar (optional)</T>
-      </Text>
-      <View className="flex-row flex-wrap gap-2">
+      <View className="flex-row items-center justify-between gap-2">
+        <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
+          <T>Avatar (optional)</T>
+        </Text>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt({ context: "avatar choice, no emoji" })`No avatar`}
@@ -52,6 +52,8 @@ export function FamilyAvatarPicker(props: {
             {gt({ context: "avatar choice, no emoji" })`None`}
           </Text>
         </Pressable>
+      </View>
+      <View className="flex-row gap-1">
         {PAVRA_FAMILY_AVATARS.map((emoji) => {
           const selected = props.value === emoji;
           return (
@@ -63,7 +65,7 @@ export function FamilyAvatarPicker(props: {
               disabled={props.disabled}
               onPress={() => props.onChange(emoji)}
               className={cn(
-                "size-11 items-center justify-center rounded-2xl border active:opacity-70",
+                "h-[44px] flex-1 items-center justify-center rounded-2xl border active:opacity-70",
                 selected ? "border-primary bg-primary/15" : "border-border bg-grouped-card",
                 props.disabled && "opacity-45",
               )}

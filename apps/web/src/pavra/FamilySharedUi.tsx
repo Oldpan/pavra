@@ -175,6 +175,7 @@ export function FamilyOriginSummary({
 
 export function FamilyQrCodeCard({
   value,
+  origin,
   expiresAt,
   qrTitle,
   heading,
@@ -186,6 +187,7 @@ export function FamilyQrCodeCard({
   footerActions,
 }: {
   readonly value: string;
+  readonly origin?: string;
   readonly expiresAt: string;
   readonly qrTitle: string;
   readonly heading: ReactNode;
@@ -229,6 +231,8 @@ export function FamilyQrCodeCard({
             {expiryText}
           </Badge>
         </div>
+
+        {origin ? <FamilyOriginSummary origin={origin} /> : null}
 
         <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-center">
           <div className="inline-flex shrink-0 rounded-xl border border-border/60 bg-white p-2.5">

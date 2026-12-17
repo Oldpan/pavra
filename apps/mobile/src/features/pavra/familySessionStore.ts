@@ -9,6 +9,7 @@ import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Atom } from "effect/reactivity";
+import { useEffect } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { parseStoredFamilyLocation } from "./family.logic";
@@ -76,7 +77,7 @@ export function getMobileFamilyClient(): PavraFamilyClient {
   return sharedClient;
 }
 
-export function hydrateMobileFamilyPresence(): Promise<void> {
+function hydrateMobileFamilyPresence(): Promise<void> {
   if (appAtomRegistry.get(familyPresenceAtom) !== "unknown") return Promise.resolve();
   hydrateInFlight ??= readMobileFamilyLocation()
     .then(
@@ -98,5 +99,9 @@ export function hydrateMobileFamilyPresence(): Promise<void> {
 }
 
 export function useFamilyPresence(): FamilyPresence {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Read only the saved location when Home or Welcome first displays the family action.
+  useEffect(() => {
+    void hydrateMobileFamilyPresence();
+  }, []);
   return useAtomValue(familyPresenceAtom);
 }

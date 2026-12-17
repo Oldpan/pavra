@@ -11285,7 +11285,7 @@
   "74ec01ee72ddce6b": "This device will lose access immediately. Your other registered devices will stay signed in.",
   "eeb65355a0abca5a": "Sign out and leave",
   "27aa07c5b44eef2f": "Clear saved family host?",
-  "25a43fb7f3a85cab": "This only removes the saved family host on this device. If the host comes back later, you can join again or ask the host to revoke this device.",
+  "d78d59d10ab67a83": "This clears the saved family on this device only. To revoke its registration, remove it from another signed-in device or ask the host to remove it.",
   "dde5625612022a89": "Clear on this device",
   "8c01760021bba2be": ["Host ", ["hostId"]],
   "d5f214a66343da58": "Retry connection",
@@ -11364,6 +11364,14 @@
   "24523598e523b382": "Avatar (optional)",
   "f9be8724c290fbdb": "Or enter the 8-digit code",
   "f1b26c2653338eef": "Confirm only a device you just added with your own device invitation.",
+  "18613f6b3578a2a1": [["host"], " is offline. Reconnect to manage family access."],
+  "76c46e6f11e1673e": [
+    "This device does not have permission to manage family access on ",
+    ["host"],
+    "."
+  ],
+  "a376086c75d7ffd4": [["host"], " is no longer paired."],
+  "5f2edb80e6d08d7c": ["Update ", ["host"], " to manage family members."],
   "a956d03dd9d13a0c": "Revoke invitation?",
   "20d452590410c4db": "This invitation will stop working immediately and cannot be restored.",
   "3d82e47755a19e14": ["Remove ", ["name"], "?"],

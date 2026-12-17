@@ -6,6 +6,7 @@ import {
   type EnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
 import {
+  createPavraFamilyClient,
   encodeFamilyKey,
   PavraFamilyError,
   type PavraFamilyClient,
@@ -57,14 +58,18 @@ import { FamilyStandalonePage } from "./FamilyStandalonePage";
 import {
   FAMILY_LOCATION_STORAGE_KEY,
   readStoredFamilyLocation,
+  readStoredFamilyLocationRaw,
   writeStoredFamilyLocationRaw,
 } from "./familyStorage";
 
 const MOBILE_VIEWPORT = { width: 412, height: 915 } as const;
 const PUBKEY = new Uint8Array(32).fill(0x33);
+const PUBKEY_B = new Uint8Array(32).fill(0x55);
 const TEST_ORIGIN = pavraRelayOrigin("wss://family-relay.example.test", PUBKEY);
+const TEST_ORIGIN_B = pavraRelayOrigin("wss://family-relay-b.example.test", PUBKEY_B);
 const TEST_HOST_ID = pavraHostId(PUBKEY);
 const JOIN_KEY_HEX = "b".repeat(64);
+const JOIN_KEY_B_HEX = "d".repeat(64);
 const DEVICE_KEY_HEX = "c".repeat(64);
 const MEMBER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const DEVICE_1_ID = "11111111-1111-4111-8111-111111111111";
@@ -176,13 +181,14 @@ function createFakeFamilyClient(initial: PavraFamilySession = { state: "signedOu
     if (command.action === "inviteDevice") {
       const invitation = makeDeviceInvitation();
       session = {
-        ...session,
+        state: "active",
+        deviceId: session.deviceId,
+        member: session.member,
         invites: [
           { id: INVITE_1_ID, kind: "device", memberId: session.member.id, expiresAt: ISO_FUTURE },
         ],
-        invitation,
       };
-      return session;
+      return { ...session, invitation };
     }
     if (command.action === "revokeInvite") {
       session = {
@@ -223,12 +229,16 @@ function createFakeFamilyClient(initial: PavraFamilySession = { state: "signedOu
     return session;
   });
 
+  const forgetLocal = vi.fn<PavraFamilyClient["forgetLocal"]>(async () => {
+    session = { state: "signedOut" };
+  });
+
   return {
-    client: { restore, join, claim, send } satisfies PavraFamilyClient,
+    client: { restore, join, claim, send, forgetLocal } satisfies PavraFamilyClient,
     setSession(next: PavraFamilySession) {
       session = next;
     },
-    mocks: { restore, join, claim, send },
+    mocks: { restore, join, claim, send, forgetLocal },
   };
 }
 
@@ -691,7 +701,7 @@ describe("Family web UI", () => {
     });
   });
 
-  it("preserves saved host on transient restore failure without a destructive local forget and syncs cross-tab storage", async () => {
+  it("preserves saved host on transient restore failure and syncs cross-tab storage", async () => {
     await page.viewport(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height);
     writeStoredFamilyLocationRaw(JSON.stringify({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID }));
 
@@ -718,9 +728,7 @@ describe("Family web UI", () => {
 
     await expect.element(screen.getByText("Could not restore family session")).toBeVisible();
     await expect.element(screen.getByText("family-relay.example.test")).toBeVisible();
-    await expect
-      .element(screen.getByRole("button", { name: /Forget saved device/i }))
-      .not.toBeInTheDocument();
+    expect(readStoredFamilyLocation()).toEqual({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID });
 
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     await expect.element(screen.getByRole("heading", { name: "小明" })).toBeVisible();
@@ -743,6 +751,277 @@ describe("Family web UI", () => {
     fake.mocks.send.mockRejectedValueOnce(new PavraFamilyError({ code: "denied" }));
     await userEvent.click(screen.getByRole("button", { name: "Invite new device" }));
     await expect.element(screen.getByText(/Access on this device was revoked/i)).toBeVisible();
+
+    writeStoredFamilyLocationRaw(null);
+  });
+
+  it("recovers from permanently offline host or lost DPoP key with confirmation, write-failure retry, and joining a new family at 412x915", async () => {
+    await page.viewport(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height);
+    writeStoredFamilyLocationRaw(JSON.stringify({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID }));
+
+    const dummyKey = {
+      publicJwk: {
+        kty: "EC" as const,
+        crv: "P-256" as const,
+        x: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        y: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      },
+      sign: () => Effect.succeed(new Uint8Array(64).fill(1)),
+    };
+    let failWriteOnce = true;
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith(TEST_ORIGIN)) {
+        // Host rejects a regenerated DPoP key with "denied" while localStorage keeps old deviceId.
+        return new Response(JSON.stringify({ error: "denied" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          state: "active",
+          deviceId: DEVICE_2_ID,
+          member: makeMember({
+            name: "新成员",
+            devices: [{ id: DEVICE_2_ID, label: "Web", addedAt: ISO_NOW }],
+          }),
+          invites: [],
+        } satisfies PavraFamilySession),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const realClient = createPavraFamilyClient({
+      loadKey: () => Effect.succeed(dummyKey),
+      read: () => Promise.resolve(readStoredFamilyLocationRaw()),
+      write: (value) => {
+        if (value === null && failWriteOnce) {
+          failWriteOnce = false;
+          return Promise.reject(new Error("localStorage unavailable"));
+        }
+        writeStoredFamilyLocationRaw(value);
+        return Promise.resolve();
+      },
+      fetch: fetchMock,
+      retryDelayMs: 0,
+    });
+
+    await using screen = await render(
+      <ToastProvider>
+        <PavraFamilyClientProvider
+          client={realClient}
+          readStoredLocation={readStoredFamilyLocation}
+        >
+          <FamilyMemberView />
+        </PavraFamilyClientProvider>
+      </ToastProvider>,
+      { router: "/family" },
+    );
+
+    // Lost DPoP key -> restoreError without silently wiping saved host.
+    await expect.element(screen.getByText("Could not restore family session")).toBeVisible();
+    await expect.element(screen.getByText(/host denied this family action/i)).toBeVisible();
+    expect(readStoredFamilyLocation()).toEqual({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID });
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 1);
+
+    // Cancel confirmation keeps saved host intact.
+    await userEvent.click(screen.getByRole("button", { name: "Remove from this device" }));
+    const dialog = page.getByRole("alertdialog");
+    await expect
+      .element(dialog.getByText(/does not revoke your registration on the host/i))
+      .toBeVisible();
+    await expect
+      .element(dialog.getByText(/another signed-in device or ask the host owner/i))
+      .toBeVisible();
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await expect.element(screen.getByText("Could not restore family session")).toBeVisible();
+    expect(readStoredFamilyLocation()).toEqual({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID });
+
+    // Storage write failure refuses false clear and preserves saved host for retry.
+    const fetchesBeforeClear = fetchMock.mock.calls.length;
+    await userEvent.click(screen.getByRole("button", { name: "Remove from this device" }));
+    await userEvent.click(
+      page.getByRole("alertdialog").getByRole("button", { name: "Remove from this device" }),
+    );
+    await expect
+      .element(screen.getByText("Could not clear the saved family on this device. Try again."))
+      .toBeVisible();
+    expect(readStoredFamilyLocation()).toEqual({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID });
+
+    // Retry succeeds locally without dialing the unreachable/old host, then allows joining a new family.
+    await userEvent.click(screen.getByRole("button", { name: "Remove from this device" }));
+    await userEvent.click(
+      page.getByRole("alertdialog").getByRole("button", { name: "Remove from this device" }),
+    );
+    await expect.element(screen.getByLabelText("Family invitation key")).toBeVisible();
+    await expect
+      .element(screen.getByText(/did not revoke your registration on the host/i))
+      .toBeVisible();
+    expect(readStoredFamilyLocation()).toBeNull();
+    expect(fetchMock.mock.calls.length).toBe(fetchesBeforeClear);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 1);
+
+    const newHostJoinKey = encodeFamilyKey({
+      origin: TEST_ORIGIN_B,
+      key: JOIN_KEY_B_HEX,
+      kind: "join",
+      expiresAt: ISO_FUTURE,
+    });
+    await userEvent.fill(screen.getByLabelText("Family invitation key"), newHostJoinKey);
+    await expect.element(screen.getByText("family-relay-b.example.test")).toBeVisible();
+    await userEvent.fill(screen.getByLabelText("Nickname"), "新成员");
+    await userEvent.click(screen.getByRole("button", { name: "Join family" }));
+    await expect.element(screen.getByRole("heading", { name: "新成员" })).toBeVisible();
+    expect(readStoredFamilyLocation()).toEqual({ origin: TEST_ORIGIN_B, deviceId: DEVICE_2_ID });
+
+    writeStoredFamilyLocationRaw(null);
+  });
+
+  it("keeps remote logout first, recovers locally on logout or pending cancel failure, suppresses stale replies, guards cross-tab switches, and drops hidden raw invitations", async () => {
+    await page.viewport(MOBILE_VIEWPORT.width, MOBILE_VIEWPORT.height);
+    const activeSnapshot: PavraFamilySession = {
+      state: "active",
+      deviceId: DEVICE_1_ID,
+      member: makeMember(),
+      invites: [],
+    };
+    const fake = createFakeFamilyClient(activeSnapshot);
+
+    await using screen = await render(
+      <ToastProvider>
+        <PavraFamilyClientProvider
+          client={fake.client}
+          readStoredLocation={() => ({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID })}
+        >
+          <FamilyMemberView />
+        </PavraFamilyClientProvider>
+      </ToastProvider>,
+      { router: "/family" },
+    );
+
+    await expect.element(screen.getByRole("heading", { name: "小明" })).toBeVisible();
+
+    // Hiding a revealed device invitation drops it from UI state even across subsequent status refreshes.
+    await userEvent.click(screen.getByRole("button", { name: "Invite new device" }));
+    await expect
+      .element(screen.getByRole("img", { name: "New device invitation QR code" }))
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Hide" }));
+    await expect
+      .element(screen.getByRole("img", { name: "New device invitation QR code" }))
+      .not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(encodeFamilyKey(makeDeviceInvitation()));
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await expect
+      .element(screen.getByRole("img", { name: "New device invitation QR code" }))
+      .not.toBeInTheDocument();
+
+    // Normal logout tries remote revocation first; local recovery appears only after logout fails.
+    await expect
+      .element(screen.getByRole("button", { name: "Remove from this device" }))
+      .not.toBeInTheDocument();
+    fake.mocks.send.mockRejectedValueOnce(new PavraFamilyError({ code: "unavailable" }));
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await userEvent.click(page.getByRole("alertdialog").getByRole("button", { name: "Sign out" }));
+    expect(fake.mocks.send).toHaveBeenLastCalledWith({ action: "logout", deviceId: DEVICE_1_ID });
+    await expect.element(screen.getByText(/Could not reach the family host/i)).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove from this device" }))
+      .toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 1);
+
+    // Stale focus status reply resolving after local clear must not resurrect the active view.
+    let resolveStaleStatus!: (value: PavraFamilySession) => void;
+    const staleStatus = new Promise<PavraFamilySession>((resolve) => {
+      resolveStaleStatus = resolve;
+    });
+    fake.mocks.send.mockImplementationOnce(async () => staleStatus);
+    window.dispatchEvent(new Event("focus"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove from this device" }));
+    await userEvent.click(
+      page.getByRole("alertdialog").getByRole("button", { name: "Remove from this device" }),
+    );
+    expect(fake.mocks.forgetLocal).toHaveBeenCalledTimes(1);
+    await expect.element(screen.getByLabelText("Family invitation key")).toBeVisible();
+    await expect
+      .element(screen.getByText(/did not revoke your registration on the host/i))
+      .toBeVisible();
+
+    resolveStaleStatus(activeSnapshot);
+    await vi.waitFor(() => {
+      expect(screen.getByLabelText("Family invitation key").query()).not.toBeNull();
+    });
+
+    // Pending setup cancel failure also exposes confirmed local recovery.
+    const pendingFake = createFakeFamilyClient({
+      state: "pending",
+      deviceId: DEVICE_2_ID,
+      code: "24681357",
+      expiresAt: ISO_FUTURE,
+    });
+    pendingFake.mocks.send.mockRejectedValueOnce(new PavraFamilyError({ code: "unavailable" }));
+    await using pendingScreen = await render(
+      <ToastProvider>
+        <PavraFamilyClientProvider
+          client={pendingFake.client}
+          readStoredLocation={() => ({ origin: TEST_ORIGIN, deviceId: DEVICE_2_ID })}
+          pendingPollIntervalMs={60_000}
+        >
+          <FamilyMemberView />
+        </PavraFamilyClientProvider>
+      </ToastProvider>,
+      { router: "/family" },
+    );
+    await expect.element(pendingScreen.getByText("2468 1357")).toBeVisible();
+    await userEvent.click(pendingScreen.getByRole("button", { name: "Cancel setup" }));
+    await expect
+      .element(pendingScreen.getByRole("button", { name: "Remove from this device" }))
+      .toBeVisible();
+    await userEvent.click(pendingScreen.getByRole("button", { name: "Remove from this device" }));
+    await userEvent.click(
+      page.getByRole("alertdialog").getByRole("button", { name: "Remove from this device" }),
+    );
+    expect(pendingFake.mocks.forgetLocal).toHaveBeenCalledTimes(1);
+    await expect.element(pendingScreen.getByLabelText("Family invitation key")).toBeVisible();
+
+    // Cross-tab guard: if another tab switches to Host B before confirmation, confirm restores Host B without wiping it.
+    writeStoredFamilyLocationRaw(JSON.stringify({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID }));
+    const crossTabFake = createFakeFamilyClient({
+      state: "active",
+      deviceId: DEVICE_2_ID,
+      member: makeMember({ name: "另一标签页" }),
+      invites: [],
+    });
+    crossTabFake.mocks.restore.mockRejectedValueOnce(new PavraFamilyError({ code: "unavailable" }));
+    await using crossTabScreen = await render(
+      <ToastProvider>
+        <PavraFamilyClientProvider
+          client={crossTabFake.client}
+          readStoredLocation={readStoredFamilyLocation}
+        >
+          <FamilyMemberView />
+        </PavraFamilyClientProvider>
+      </ToastProvider>,
+      { router: "/family" },
+    );
+    await expect
+      .element(crossTabScreen.getByText("Could not restore family session"))
+      .toBeVisible();
+    await userEvent.click(crossTabScreen.getByRole("button", { name: "Remove from this device" }));
+
+    // Simulate Tab B replacing localStorage before the storage event reaches Tab A.
+    localStorage.setItem(
+      FAMILY_LOCATION_STORAGE_KEY,
+      JSON.stringify({ origin: TEST_ORIGIN_B, deviceId: DEVICE_2_ID }),
+    );
+    await userEvent.click(
+      page.getByRole("alertdialog").getByRole("button", { name: "Remove from this device" }),
+    );
+    expect(crossTabFake.mocks.forgetLocal).not.toHaveBeenCalled();
+    await expect.element(crossTabScreen.getByRole("heading", { name: "另一标签页" })).toBeVisible();
+    expect(readStoredFamilyLocation()).toEqual({ origin: TEST_ORIGIN_B, deviceId: DEVICE_2_ID });
 
     writeStoredFamilyLocationRaw(null);
   });

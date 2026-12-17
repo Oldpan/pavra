@@ -43,6 +43,7 @@ import {
 import { FamilyAvatarBadge, FamilyOriginSummary } from "./FamilySharedUi";
 
 type ActiveSession = Extract<PavraFamilySession, { readonly state: "active" }>;
+type StoredActiveSession = Omit<ActiveSession, "invitation">;
 type PendingSession = Extract<PavraFamilySession, { readonly state: "pending" }>;
 type DeviceCommand = Exclude<PavraFamilyAction, { readonly action: "join" | "claim" }>;
 
@@ -62,7 +63,7 @@ type MemberViewState =
     }
   | {
       readonly kind: "active";
-      readonly session: ActiveSession;
+      readonly session: StoredActiveSession;
       readonly origin: string | null;
       readonly revealedInvitation: PavraFamilyInvitation | null;
     };
@@ -71,9 +72,20 @@ type SettledSession =
   | { readonly ok: true; readonly session: PavraFamilySession }
   | { readonly ok: false; readonly code: PavraFamilyErrorCode };
 
+type SettledVoid =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: PavraFamilyErrorCode };
+
 function settleSession(run: () => Promise<PavraFamilySession>): Promise<SettledSession> {
   return run().then(
     (session) => ({ ok: true as const, session }),
+    (error: unknown) => ({ ok: false as const, code: familyErrorCode(error) }),
+  );
+}
+
+function settleVoid(run: () => Promise<void>): Promise<SettledVoid> {
+  return run().then(
+    () => ({ ok: true as const }),
     (error: unknown) => ({ ok: false as const, code: familyErrorCode(error) }),
   );
 }
@@ -98,6 +110,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
 
   const [view, setView] = useState<MemberViewState>({ kind: "booting" });
   const [transientError, setTransientError] = useState<string | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<MemberConfirmAction | null>(null);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
@@ -123,6 +136,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
   const applySignedOut = (notice: FamilySignedOutNotice | null) => {
     commitView({ kind: "signedOut", notice });
     setTransientError(null);
+    setLogoutError(null);
     setConfirmAction(null);
     setEditProfileOpen(false);
     expiredCheckedRef.current = null;
@@ -141,18 +155,22 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
     }
     if (next.state === "pending") {
       setTransientError(null);
+      setLogoutError(null);
       setEditProfileOpen(false);
       commitView({ kind: "pending", session: next, origin });
       return;
     }
+    // Strip the one-time raw invitation from view.session so hiding revealedInvitation leaves no copy in state.
+    const { invitation: freshInvitation, ...sanitizedSession } = next;
     const nextRevealed =
-      next.invitation ??
+      freshInvitation ??
       (isRevealedInvitationStillActive(previousRevealed, next.invites) ? previousRevealed : null);
     setTransientError(null);
+    setLogoutError(null);
     expiredCheckedRef.current = null;
     commitView({
       kind: "active",
-      session: next,
+      session: sanitizedSession,
       origin,
       revealedInvitation: nextRevealed,
     });
@@ -163,8 +181,8 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
     for (let pass = 0; pass < 3; pass += 1) {
       refreshInFlightRef.current = true;
       const outcome = await settleSession(() => familyApi.restore());
-      refreshInFlightRef.current = false;
       if (!mountedRef.current || gen !== generationRef.current) return;
+      refreshInFlightRef.current = false;
 
       if (!outcome.ok) {
         if (outcome.code === "revoked") {
@@ -207,10 +225,12 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
   };
 
   const startRestore = (saved: PavraFamilyLocation | null) => {
+    if (mutationInFlightRef.current) return;
     const gen = ++generationRef.current;
     refreshInFlightRef.current = false;
     setBusyAction(null);
     setTransientError(null);
+    setLogoutError(null);
     setConfirmAction(null);
     setEditProfileOpen(false);
     commitView({ kind: "booting" });
@@ -280,9 +300,9 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
       familyApi.send({ action: "status", deviceId: currentView.session.deviceId }),
     );
 
-    refreshInFlightRef.current = false;
-    if (clearManualBusy && mountedRef.current) setBusyAction(null);
     if (!mountedRef.current || gen !== generationRef.current) return;
+    refreshInFlightRef.current = false;
+    if (clearManualBusy) setBusyAction(null);
 
     if (!outcome.ok) {
       if (outcome.code === "revoked") {
@@ -290,9 +310,13 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         finishPendingStorageSync();
         return;
       }
-      if (outcome.code === "invalid") {
+      if (outcome.code === "invalid" || outcome.code === "conflict") {
         const stored = readStoredLocation();
-        if (stored === null || stored.deviceId !== currentView.session.deviceId) {
+        if (
+          stored === null ||
+          stored.deviceId !== currentView.session.deviceId ||
+          (currentView.origin !== null && stored.origin !== currentView.origin)
+        ) {
           pendingStorageSyncRef.current = false;
           syncFromStorage();
           return;
@@ -374,6 +398,7 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
   ): Promise<string | null> => {
     if (mutationInFlightRef.current) return null;
     const gen = ++generationRef.current;
+    refreshInFlightRef.current = false;
     mutationInFlightRef.current = true;
     setBusyAction(input.kind);
 
@@ -416,9 +441,14 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
     if (mutationInFlightRef.current) return null;
 
     const gen = ++generationRef.current;
+    refreshInFlightRef.current = false;
     mutationInFlightRef.current = true;
     setBusyAction(options.actionKey);
-    if (!options.inlineError) setTransientError(null);
+    if (options.command.action === "logout") {
+      setLogoutError(null);
+    } else if (!options.inlineError) {
+      setTransientError(null);
+    }
 
     const outcome = await settleSession(() => familyApi.send(options.command));
 
@@ -462,8 +492,24 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         finishPendingStorageSync();
         return null;
       }
+      if (outcome.code === "invalid" || outcome.code === "conflict") {
+        const stored = readStoredLocation();
+        if (
+          stored === null ||
+          stored.deviceId !== currentView.session.deviceId ||
+          (currentView.origin !== null && stored.origin !== currentView.origin)
+        ) {
+          pendingStorageSyncRef.current = false;
+          syncFromStorage();
+          return null;
+        }
+      }
       const message = familyErrorMessage(outcome.code, m);
-      if (!options.inlineError) setTransientError(message);
+      if (options.command.action === "logout") {
+        setLogoutError(message);
+      } else if (!options.inlineError) {
+        setTransientError(message);
+      }
       finishPendingStorageSync();
       return message;
     }
@@ -485,8 +531,66 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
     return null;
   };
 
+  const runForgetLocal = async (expectedLocationKey: string | null) => {
+    if (mutationInFlightRef.current) return;
+    const stored = readStoredLocation();
+    if (stored !== null && familyLocationKey(stored) !== expectedLocationKey) {
+      setConfirmAction(null);
+      pendingStorageSyncRef.current = false;
+      syncFromStorage();
+      return;
+    }
+
+    const gen = ++generationRef.current;
+    refreshInFlightRef.current = false;
+    mutationInFlightRef.current = true;
+    setBusyAction("forgetLocal");
+    if (viewRef.current.kind === "restoreError") {
+      setTransientError(null);
+    } else {
+      setLogoutError(null);
+    }
+
+    const outcome = await settleVoid(() => familyApi.forgetLocal());
+
+    mutationInFlightRef.current = false;
+    if (!mountedRef.current || gen !== generationRef.current) return;
+    setBusyAction(null);
+    setConfirmAction(null);
+
+    if (!outcome.ok) {
+      if (outcome.code === "conflict") {
+        const latestStored = readStoredLocation();
+        if (familyLocationKey(latestStored) !== viewLocationKey(viewRef.current)) {
+          pendingStorageSyncRef.current = false;
+          syncFromStorage();
+          return;
+        }
+      }
+      const message = gt`Could not clear the saved family on this device. Try again.`;
+      if (viewRef.current.kind === "restoreError") {
+        setTransientError(message);
+      } else {
+        setLogoutError(message);
+      }
+      finishPendingStorageSync();
+      return;
+    }
+
+    applySignedOut({
+      variant: "warning",
+      text: gt`Cleared the saved family on this device. This did not revoke your registration on the host. Use another signed-in device or ask the host owner to remove the old registration.`,
+    });
+    finishPendingStorageSync();
+  };
+
   const handleConfirmDestructiveAction = () => {
-    if (confirmAction === null || view.kind !== "active") return;
+    if (confirmAction === null) return;
+    if (confirmAction.kind === "forgetLocal") {
+      void runForgetLocal(confirmAction.locationKey);
+      return;
+    }
+    if (view.kind !== "active") return;
     if (confirmAction.kind === "revokeDevice") {
       void runDeviceCommand({
         actionKey: "revokeDevice",
@@ -538,23 +642,58 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
   }
 
   if (view.kind === "restoreError") {
+    const busy = busyAction !== null;
     return (
-      <div className="grid gap-4">
-        <Alert variant="error">
-          <ShieldAlertIcon aria-hidden />
-          <AlertTitle>
-            <T>Could not restore family session</T>
-          </AlertTitle>
-          <AlertDescription>{familyErrorMessage(view.code, m)}</AlertDescription>
-        </Alert>
-        {view.origin ? <FamilyOriginSummary origin={view.origin} /> : null}
-        <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" onClick={() => startRestore(readStoredLocation())}>
-            <RefreshIcon size="md" />
-            <T>Try again</T>
-          </Button>
+      <>
+        <div className="grid gap-4">
+          <Alert variant="error">
+            <ShieldAlertIcon aria-hidden />
+            <AlertTitle>
+              <T>Could not restore family session</T>
+            </AlertTitle>
+            <AlertDescription>{familyErrorMessage(view.code, m)}</AlertDescription>
+          </Alert>
+          {transientError ? (
+            <Alert variant="error">
+              <AlertDescription>{transientError}</AlertDescription>
+            </Alert>
+          ) : null}
+          {view.origin ? <FamilyOriginSummary origin={view.origin} /> : null}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy}
+              onClick={() => startRestore(readStoredLocation())}
+            >
+              <RefreshIcon size="md" />
+              <T>Try again</T>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive-outline"
+              disabled={busy}
+              aria-busy={busyAction === "forgetLocal"}
+              onClick={() =>
+                setConfirmAction({
+                  kind: "forgetLocal",
+                  locationKey: viewLocationKey(view),
+                })
+              }
+            >
+              <Trash2Icon aria-hidden />
+              <T>Remove from this device</T>
+            </Button>
+          </div>
         </div>
-      </div>
+        <MemberConfirmDialog
+          action={confirmAction}
+          busy={busy}
+          onConfirm={handleConfirmDestructiveAction}
+          onClose={() => setConfirmAction(null)}
+        />
+      </>
     );
   }
 
@@ -571,22 +710,39 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
   }
 
   if (view.kind === "pending") {
+    const busy = busyAction !== null;
     return (
-      <FamilyPendingPanel
-        session={view.session}
-        origin={view.origin}
-        transientError={transientError}
-        refreshing={busyAction === "refresh"}
-        cancelling={busyAction === "cancelPending"}
-        onCheckStatus={handleManualRefresh}
-        onCancel={() =>
-          void runDeviceCommand({
-            actionKey: "cancelPending",
-            command: { action: "logout", deviceId: view.session.deviceId },
-            signedOutNotice: { variant: "info", text: gt`Pending device setup cancelled.` },
-          })
-        }
-      />
+      <>
+        <FamilyPendingPanel
+          session={view.session}
+          origin={view.origin}
+          transientError={transientError}
+          logoutError={logoutError}
+          refreshing={busyAction === "refresh"}
+          cancelling={busyAction === "cancelPending"}
+          forgetting={busyAction === "forgetLocal"}
+          onCheckStatus={handleManualRefresh}
+          onCancel={() =>
+            void runDeviceCommand({
+              actionKey: "cancelPending",
+              command: { action: "logout", deviceId: view.session.deviceId },
+              signedOutNotice: { variant: "info", text: gt`Pending device setup cancelled.` },
+            })
+          }
+          onRequestForgetLocal={() =>
+            setConfirmAction({
+              kind: "forgetLocal",
+              locationKey: viewLocationKey(view),
+            })
+          }
+        />
+        <MemberConfirmDialog
+          action={confirmAction}
+          busy={busy}
+          onConfirm={handleConfirmDestructiveAction}
+          onClose={() => setConfirmAction(null)}
+        />
+      </>
     );
   }
 
@@ -770,35 +926,59 @@ export function FamilyMemberView({ embedded = false }: { readonly embedded?: boo
         </ul>
       </section>
 
-      <section className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card/40 p-4">
-        <div className="min-w-0 flex-1 space-y-1">
-          <h3 className="text-sm font-medium text-foreground">
-            <T>Sign out on this device</T>
-          </h3>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            {isLastDevice ? (
-              <T>
-                This is your last signed-in device. Signing out will remove your family membership
-                and revoke any pending device invitations.
-              </T>
-            ) : (
-              <T>
-                Signing out removes this device immediately while keeping your other devices signed
-                in.
-              </T>
-            )}
-          </p>
+      <section className="grid gap-3 rounded-xl border border-border/80 bg-card/40 p-4">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <h3 className="text-sm font-medium text-foreground">
+              <T>Sign out on this device</T>
+            </h3>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {isLastDevice ? (
+                <T>
+                  This is your last signed-in device. Signing out will remove your family membership
+                  and revoke any pending device invitations.
+                </T>
+              ) : (
+                <T>
+                  Signing out removes this device immediately while keeping your other devices
+                  signed in.
+                </T>
+              )}
+            </p>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive-outline"
+            disabled={busy}
+            onClick={() => setConfirmAction({ kind: "logout", isLastDevice })}
+          >
+            <LogOutIcon aria-hidden />
+            <T>Sign out</T>
+          </Button>
         </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="destructive-outline"
-          disabled={busy}
-          onClick={() => setConfirmAction({ kind: "logout", isLastDevice })}
-        >
-          <LogOutIcon aria-hidden />
-          <T>Sign out</T>
-        </Button>
+        {logoutError ? (
+          <Alert variant="warning">
+            <AlertDescription>{logoutError}</AlertDescription>
+            <AlertAction>
+              <Button
+                type="button"
+                size="xs"
+                variant="destructive-outline"
+                disabled={busy}
+                aria-busy={busyAction === "forgetLocal"}
+                onClick={() =>
+                  setConfirmAction({
+                    kind: "forgetLocal",
+                    locationKey: viewLocationKey(view),
+                  })
+                }
+              >
+                <T>Remove from this device</T>
+              </Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
       </section>
 
       {editProfileOpen ? (

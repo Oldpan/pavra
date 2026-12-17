@@ -1,5 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useIsFocused } from "@react-navigation/native";
+import {
+  INITIAL_FAMILY_COORDINATOR_SELECTION,
+  reconcileFamilyCoordinatorSelection,
+  resolveFamilyCoordinators,
+  resolveFamilyCoordinatorSelection,
+  selectFamilyCoordinator,
+} from "@t3tools/client-runtime/pavra/familyHosts";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
@@ -15,13 +22,9 @@ import { useEnvironments } from "../../state/environments";
 import { projectEnvironment } from "../../state/projects";
 import { useSuppressAndroidHomeFab } from "../home/FabScrollContext";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
-import {
-  resolveEligibleFamilyCoordinators,
-  resolveFamilyViewMode,
-  type FamilyViewMode,
-} from "./family.logic";
+import { resolveFamilyViewMode, type FamilyViewMode } from "./family.logic";
 import { FamilyMemberSection } from "./FamilyMemberSection";
-import { FamilyOwnerSection } from "./FamilyOwnerSection";
+import { FamilyOwnerSection, FamilyHostNotice } from "./FamilyOwnerSection";
 
 const REFRESH_INDICATOR_MS = 350;
 
@@ -50,13 +53,15 @@ export function SettingsFamilyRouteScreen() {
   const environmentIdsKey = environments.map((entry) => entry.environmentId).join("\n");
   const permittedEnvironmentIds = useFamilyAdminPermissions(environmentIdsKey);
 
-  const eligibleCoordinators = useMemo(
+  const coordinators = useMemo(
     () =>
-      resolveEligibleFamilyCoordinators(
+      resolveFamilyCoordinators(
         environments.map((entry) => ({
           environmentId: entry.environmentId,
           label: entry.label,
           connection: entry.connection,
+          enabled: entry.entry.enabled,
+          unsupportedReason: entry.entry.unsupportedReason,
           serverConfig: entry.serverConfig,
           canAdmin: permittedEnvironmentIds.has(entry.environmentId),
         })),
@@ -64,7 +69,11 @@ export function SettingsFamilyRouteScreen() {
     [environments, permittedEnvironmentIds],
   );
 
-  const hasEligibleCoordinator = eligibleCoordinators.length > 0;
+  const [selection, setSelection] = useState(INITIAL_FAMILY_COORDINATOR_SELECTION);
+  const next = reconcileFamilyCoordinatorSelection(selection, coordinators);
+  if (next !== selection) setSelection(next);
+  const hostView = resolveFamilyCoordinatorSelection(next, coordinators);
+  const showOwner = hostView.kind !== "none-eligible";
 
   const [chosenMode, setChosenMode] = useState<FamilyViewMode | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -85,7 +94,7 @@ export function SettingsFamilyRouteScreen() {
   }, []);
 
   const activeMode = resolveFamilyViewMode({
-    hasEligibleCoordinator,
+    hasEligibleCoordinator: showOwner,
     chosenMode,
   });
 
@@ -115,7 +124,7 @@ export function SettingsFamilyRouteScreen() {
           <RefreshControl refreshing={pullRefreshing} onRefresh={handleManualRefresh} />
         }
       >
-        {hasEligibleCoordinator ? (
+        {showOwner ? (
           <View className="flex-row flex-wrap gap-2">
             <Chip
               icon="server.rack"
@@ -133,9 +142,18 @@ export function SettingsFamilyRouteScreen() {
         ) : null}
 
         {!focused ? null : activeMode === "owner" ? (
-          <FamilyOwnerSection eligible={eligibleCoordinators} refreshToken={refreshToken} />
+          <FamilyOwnerSection
+            view={hostView}
+            onSelect={(id) => setSelection(selectFamilyCoordinator(coordinators, id))}
+            refreshToken={refreshToken}
+          />
         ) : (
-          <FamilyMemberSection screenActive={screenActive} refreshToken={refreshToken} />
+          <>
+            {hostView.kind === "none-eligible" ? (
+              <FamilyHostNotice hosts={hostView.coordinators.all} />
+            ) : null}
+            <FamilyMemberSection screenActive={screenActive} refreshToken={refreshToken} />
+          </>
         )}
       </ScreenScrollView>
     </SettingsScreen>

@@ -81,6 +81,21 @@ export type RemotePairingTargetError = typeof RemotePairingTargetError.Type;
 const hasSupportedRemoteBackendProtocol = (url: URL): boolean =>
   SUPPORTED_REMOTE_BACKEND_PROTOCOLS.has(url.protocol);
 
+// A family QR is a secret, even when pasted as a host or nested in a pairing link.
+// Recognize the wire prefixes before URL parsing can put the input into a diagnostic.
+const FAMILY_PAYLOAD = /pavra-family-(?:(?:code-)?[0-9]+\.|confirm:)/i;
+
+export function isPavraFamilyPairingPayload(input: string): boolean {
+  if (!input.includes("%")) return FAMILY_PAYLOAD.test(input);
+  // Decode ASCII markers, including %25 escaping added by outer links. A malformed
+  // escape elsewhere in the URL must not hide the marker or throw with the secret.
+  return FAMILY_PAYLOAD.test(
+    input.replace(/%(?:25)*([0-9a-f]{2})/gi, (_, pair: string) =>
+      String.fromCharCode(Number.parseInt(pair, 16)),
+    ),
+  );
+}
+
 const normalizeRemoteBaseUrl = (
   rawValue: string,
   source: RemoteBackendUrlInvalidError["source"],
@@ -88,6 +103,9 @@ const normalizeRemoteBaseUrl = (
   const trimmed = rawValue.trim();
   if (!trimmed) {
     throw new RemoteBackendUrlMissingError();
+  }
+  if (isPavraFamilyPairingPayload(trimmed)) {
+    throw new RemoteBackendUrlInvalidError({ source });
   }
 
   const withoutLeadingSlashes = trimmed.replace(/^\/+/, "");
@@ -151,6 +169,9 @@ export interface HostedPairingRequest {
 }
 
 export const getPairingTokenFromUrl = (url: URL): string | null => {
+  if (isPavraFamilyPairingPayload(url.href)) {
+    return null;
+  }
   const hashToken = readHashParams(url).get(PAIRING_TOKEN_PARAM)?.trim() ?? "";
   if (hashToken.length > 0) {
     return hashToken;
@@ -200,6 +221,7 @@ export const buildPairingAppLink = (pairingUrl: string): string =>
 
 /** Reads the pairing URL from a Pavra pairing link on any app channel scheme. */
 export const readPairingAppLink = (value: string): string | null => {
+  if (isPavraFamilyPairingPayload(value)) return null;
   const url = parseUrl(value);
   if (!url) return null;
   if (!APP_LINK_PROTOCOLS.has(url.protocol) || url.host !== "pair") return null;
@@ -214,6 +236,9 @@ export const resolveRemotePairingTarget = (input: {
 }): ResolvedRemotePairingTarget => {
   const pairingUrl = input.pairingUrl?.trim() ?? "";
   if (pairingUrl.length > 0) {
+    if (isPavraFamilyPairingPayload(pairingUrl)) {
+      throw new RemotePairingUrlInvalidError();
+    }
     let url: URL;
     try {
       url = new URL(pairingUrl);
@@ -257,6 +282,9 @@ export const resolveRemotePairingTarget = (input: {
   const normalizedHost = normalizeRemoteBaseUrl(host, "direct-host");
   if (!pairingCode) {
     throw new RemotePairingCodeMissingError({ host: normalizedHost.host });
+  }
+  if (isPavraFamilyPairingPayload(pairingCode)) {
+    throw new RemotePairingUrlInvalidError();
   }
 
   return {

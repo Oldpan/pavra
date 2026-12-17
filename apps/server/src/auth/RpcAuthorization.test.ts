@@ -1,4 +1,5 @@
 import {
+  AuthAccessReadScope,
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
@@ -338,6 +339,100 @@ it.effect(
           denied,
         );
       }
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "requires access:write, access:read, and all assistant scopes for pavra.familyAdmin and preserves legacy scope denials",
+  () =>
+    Effect.gen(function* () {
+      const method = WS_METHODS.pavraFamilyAdmin;
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthAccessWriteScope);
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+        ),
+      );
+      const allScopes = [
+        AuthAccessWriteScope,
+        AuthAccessReadScope,
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ] as const;
+      const expectedLegacyScope = {
+        [AuthAccessWriteScope]: AuthAccessWriteScope,
+        [AuthAccessReadScope]: AuthAccessReadScope,
+        [AuthOrchestrationReadScope]: AuthOrchestrationReadScope,
+        [AuthOrchestrationOperateScope]: AuthOrchestrationOperateScope,
+        [AuthFilesystemReadScope]: AuthOrchestrationReadScope,
+        [AuthFilesystemWriteScope]: AuthOrchestrationOperateScope,
+      } as const;
+      const sampleUuid = "784aad16-6837-43f4-8fe2-832127c55db7";
+      const sampleDeviceUuid = "984aad16-6837-43f4-8fe2-832127c55db7";
+      const inputs = [
+        { action: "list" as const },
+        { action: "invite" as const },
+        { action: "revokeInvite" as const, inviteId: sampleUuid },
+        { action: "revokeMember" as const, memberId: sampleUuid },
+        { action: "revokeDevice" as const, memberId: sampleUuid, deviceId: sampleDeviceUuid },
+      ];
+
+      for (const missing of allScopes) {
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              group.toLayerHandler(method, () =>
+                Effect.die("The family admin handler must not run without every required scope"),
+              ),
+              RpcAuthorization.layer(allScopes.filter((scope) => scope !== missing)),
+            ),
+          ),
+        );
+        for (const input of inputs) {
+          expect(yield* client[method](input).pipe(Effect.flip)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: missing,
+            requiredScope: expectedLegacyScope[missing],
+          });
+        }
+      }
+
+      // Broad MCP client grants never hold access:write/access:read/filesystem scopes.
+      const mcpClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            group.toLayerHandler(method, () => Effect.die("MCP full-access must be denied")),
+            RpcAuthorization.layer(mcpClientScopes("full-access")),
+          ),
+        ),
+      );
+      expect(yield* mcpClient[method]({ action: "list" }).pipe(Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthAccessWriteScope,
+        requiredScope: AuthAccessWriteScope,
+      });
+
+      let calls = 0;
+      const allowedClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            group.toLayerHandler(method, () =>
+              Effect.sync(() => {
+                calls += 1;
+                return { members: [], invites: [] };
+              }),
+            ),
+            RpcAuthorization.layer(allScopes),
+          ),
+        ),
+      );
+      expect(yield* allowedClient[method]({ action: "list" })).toEqual({
+        members: [],
+        invites: [],
+      });
+      expect(calls).toBe(1);
     }).pipe(Effect.scoped),
 );
 

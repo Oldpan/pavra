@@ -1,5 +1,6 @@
 import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
 import { AssistantEntry } from "../pavra/AssistantEntry";
+import { FamilyHomeEntry } from "../pavra/FamilyHomeEntry";
 import { useGT, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
@@ -168,6 +169,7 @@ interface HomeScreenProps {
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
   readonly onProjectChange: (projectKey: string | null) => void;
   readonly onAddConnection: () => void;
+  readonly onOpenFamily: () => void;
   readonly onOpenSettings: () => void;
   readonly onStartNewTask: () => void;
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
@@ -974,6 +976,9 @@ export function HomeScreen(props: HomeScreenProps) {
                 }
                 variant="plain"
               />
+              {emptyState.showsAddEnvironment ? (
+                <FamilyHomeEntry onOpenFamily={props.onOpenFamily} />
+              ) : null}
               {emptyState.loading ? (
                 <View className="mt-4 items-center">
                   <AppActivityIndicator colorClassName="accent-icon-muted" />

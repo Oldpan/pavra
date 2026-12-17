@@ -256,6 +256,7 @@ function useSettingsIndexSections(): SettingsListSection[] {
       rows: [
         page("SettingsOrganization", "gearshape", gt`General`),
         page("SettingsPersonalAssistant", "brain", gt`Personal assistant`),
+        page("SettingsFamily", "person.2", gt`Family`),
         page("SettingsAppearance", "paintbrush", gt`Appearance`),
         page("SettingsThreadRows", "text.alignleft", gt`Thread rows`),
         page("SettingsFollowUp", "bubble.left.and.bubble.right", gt`Chat`),

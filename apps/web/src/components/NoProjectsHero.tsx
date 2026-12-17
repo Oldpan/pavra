@@ -8,6 +8,7 @@ import { useScratchProject } from "../hooks/useScratchProject";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { Button } from "./ui/button";
 import { AssistantEntry } from "../pavra/AssistantEntry";
+import { FamilyEntry } from "../pavra/FamilyEntry";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
@@ -41,6 +42,7 @@ export function NoProjectsHero() {
               </EmptyDescription>
               <div className="mt-6 flex flex-wrap justify-center gap-2">
                 <AssistantEntry placement="home" />
+                <FamilyEntry placement="home" />
                 <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
                   <PlusIcon className="size-4" />
                   <T>Add project</T>

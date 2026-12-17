@@ -115,6 +115,7 @@ import {
   SettingsPersonalAssistantRouteScreen,
   SettingsAssistantModelRouteScreen,
 } from "./features/settings/SettingsPersonalAssistantRouteScreen";
+import { SettingsFamilyRouteScreen } from "./features/pavra/SettingsFamilyRouteScreen";
 import { AccountRouteScreen, AccountSheetHost } from "./features/layout/account-presentation";
 import { SettingsEnvironmentDetailRouteScreen } from "./features/settings/SettingsEnvironmentDetailRouteScreen";
 import {
@@ -196,6 +197,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsLabs: msg("Labs"),
   SettingsProviderAccounts: msg("Providers"),
   SettingsPersonalAssistant: msg("Personal assistant"),
+  SettingsFamily: msg("Family"),
   SettingsEnvironmentMaintenance: msg("Maintenance"),
   SettingsNotifications: msg("Notifications"),
   SettingsThreads: msg("Threads"),
@@ -316,6 +318,11 @@ const SETTINGS_SCREENS = {
   SettingsAssistantModel: createNativeStackScreen({
     screen: SettingsAssistantModelRouteScreen,
     options: THREAD_SETTINGS_ROUTE,
+  }),
+  SettingsFamily: createNativeStackScreen({
+    screen: SettingsFamilyRouteScreen,
+    linking: "settings/family",
+    options: settingsPage(),
   }),
   SettingsProviderAccounts: createNativeStackScreen({
     screen: SettingsProviderAccountsRouteScreen,

@@ -38,9 +38,20 @@ Pavra downloads the APK to its private cache and verifies the package, version, 
 
 **Earlier debug builds have a different signing key.** Android cannot install the public APK over a debug build of `com.oldpan.pavranext`. Before removing a debug build, save local drafts and make sure you can pair again with each host. Uninstalling deletes its local data and device keys. Revoke the old device sessions on those hosts. The earlier Paseo-based app has its own package and can stay installed.
 
+## Invite family members
+
+Family access covers a member's profile and registered devices. The personal assistant, its memory, projects, terminals and machine controls stay private. Joining does not sign anyone into a T3 environment or turn their computer into an execution machine. Family chat and shared tasks are still part of the [family collaboration design](pavra-family.md).
+
+1. As the owner, open **Settings → Family** on a client with management access to the coordinator. Select the coordinator if several are connected. Create a one-time invitation and share the QR code or key privately with one person. The key is shown once and expires after 24 hours. Revoke an unused invitation before replacing a lost key.
+2. On a new device, choose **Join a family** or open **Settings → Family**. Scan the invitation in Pavra on Android or paste the complete key. Check the host fingerprint with the owner, read the permission notice, enter a nickname and optionally choose an avatar. Members can have the same nickname. Reopen the profile on the same installation or browser profile.
+3. To use a second device, issue a **device invitation** from the member's signed-in device. Use it on the new one within 10 minutes. The new device shows a QR code and an eight-digit confirmation code. On the signed-in device, scan that QR code on Android or enter the digits. Confirm only a device you just added. Use the latest code if the coordinator restarted. A pending device cannot read the profile.
+4. Remove a lost device from another signed-in device or ask the owner to remove it. Removing or signing out of the last device removes the membership and cancels pending device invitations. Joining again requires a new owner invitation. Clearing local browser or app data alone leaves the registration on the coordinator.
+
+Ordinary pairing links and family keys serve separate purposes. Keep both out of logs, screenshots, URLs shared in public and online QR services. An offline coordinator cannot approve a device. Reconnect and refresh before issuing another invitation. Older coordinators and execution machines cannot manage family membership. Each installation remembers one family at a time.
+
 ## Pair a device
 
-Pavra currently serves one person. The [family collaboration design](pavra-family.md) describes the proposed member accounts. You can connect without a cloud account. Pair each client separately with the coordinator and with any member whose supervisor, projects or files you want to open directly. A member can receive work from the coordinator even when the phone has no direct pairing with that member.
+Use environment pairing for access to the personal assistant or a machine's T3 workspace. You can connect without a cloud account. Pair each client separately with the coordinator and with any member machine whose supervisor, projects or files you want to open directly. A member machine can receive work from the coordinator even when the phone has no direct pairing with that machine.
 
 1. On the machine you want to connect to, open **Settings → Sharing & access**. Create a pairing link, review the permissions and choose **Pavra encrypted relay**. A headless host can issue the same kind of link in a private terminal with the command below. Use its own installation, profile and runtime.
 2. On Android, open **Add environment**. Scan the QR code in Pavra or paste the full pairing URL into the address field. On Mac, open **Add server** and paste that URL. Check the target before you connect. An Android system link opens the form without supplying credentials.

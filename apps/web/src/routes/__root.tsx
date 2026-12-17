@@ -58,6 +58,7 @@ import { useUiStateStore } from "../uiStateStore";
 import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
 import { GUEST_PAGE_PATH } from "../guestPage";
+import { FAMILY_PAGE_PATH } from "../pavra/familyRoutes";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
@@ -82,6 +83,15 @@ export const Route = createRootRoute({
       return {
         authGateState: {
           status: "guest",
+        } as const,
+      };
+    }
+
+    // Family mode authenticates via device proof over the Pavra relay and never requires T3 pairing.
+    if (location.pathname === FAMILY_PAGE_PATH || location.pathname === `${FAMILY_PAGE_PATH}/`) {
+      return {
+        authGateState: {
+          status: "family",
         } as const,
       };
     }

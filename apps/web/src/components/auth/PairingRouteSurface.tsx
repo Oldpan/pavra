@@ -18,6 +18,7 @@ import { Input } from "../ui/input";
 import { StandalonePage, StandalonePageHeader } from "../ui/standalone-page";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { MessageResolver } from "../../i18n/messages";
+import { FamilyEntry } from "../../pavra/FamilyEntry";
 
 export function PairingPendingSurface() {
   const gt = useGT();
@@ -139,6 +140,8 @@ export function PairingRouteSurface({
       <div className="mt-6 rounded-lg border border-border/70 bg-background/55 px-3 py-3 text-xs leading-relaxed text-muted-foreground">
         {describeSupportedMethods(auth.bootstrapMethods, messages)}
       </div>
+
+      <FamilyEntry placement="pair" disabled={isSubmitting} />
     </StandalonePage>
   );
 }

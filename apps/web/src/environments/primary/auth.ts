@@ -20,6 +20,7 @@ import { HttpClientError } from "effect/http";
 
 import {
   getPairingTokenFromUrl,
+  isPavraFamilyPairingPayload,
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "@t3tools/shared/remote";
 
@@ -240,6 +241,12 @@ function readEnvironmentHttpErrorStatus(error: EnvironmentHttpCommonErrorType): 
 }
 
 async function exchangeBootstrapCredential(credential: string): Promise<AuthBrowserSessionResult> {
+  if (isPavraFamilyPairingPayload(credential)) {
+    throw new PrimaryEnvironmentPairingCredentialRejectedError({
+      providedLength: credential.length,
+      cause: undefined,
+    });
+  }
   return retryTransientBootstrap(async () => {
     try {
       return await runPrimaryHttp(

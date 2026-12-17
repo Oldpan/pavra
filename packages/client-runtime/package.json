@@ -12,6 +12,7 @@
     "./pavra/journal": "./src/pavra/journal.ts",
     "./pavra/deliveryAccess": "./src/pavra/deliveryAccess.ts",
     "./pavra/deliveryRoute": "./src/pavra/deliveryRoute.ts",
+    "./pavra/family": "./src/pavra/family.ts",
     "./mobile-terminal-input": "./src/mobileTerminalInput.ts",
     "./mobile-thread-title": "./src/mobileThreadTitle.ts",
     "./read-aloud": "./src/readAloud.ts",

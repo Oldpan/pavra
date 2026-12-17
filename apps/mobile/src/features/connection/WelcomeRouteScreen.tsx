@@ -45,6 +45,7 @@ export function WelcomeRouteScreen() {
   const insets = useSafeAreaInsets();
   const signIn = gt`Sign in to ${{ product: "T3 Connect" }}`;
   const pair = gt`Connect locally instead`;
+  const family = gt`Join a family`;
   const focused = useIsFocused();
   const accountPresented = useAtomValue(accountSheetPresentedAtom);
   const colors = palettes[useControlTheme().colorScheme];
@@ -158,6 +159,20 @@ export function WelcomeRouteScreen() {
               style={{ fontSize: 15, color: colors.muted, textDecorationColor: colors.underline }}
             >
               {pair}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={family}
+            accessibilityHint={gt`Open family profile or scan a family invitation`}
+            onPress={() => navigation.navigate("SettingsFamily")}
+            className="min-h-[48px] w-full items-center justify-center px-4 py-2 active:opacity-70"
+          >
+            <Text
+              className="text-center underline"
+              style={{ fontSize: 15, color: colors.muted, textDecorationColor: colors.underline }}
+            >
+              {family}
             </Text>
           </Pressable>
         </WelcomeIntro>

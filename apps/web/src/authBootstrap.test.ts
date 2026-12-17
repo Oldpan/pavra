@@ -214,6 +214,19 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(testApi.calls.browserSession).toEqual([{ credential: "desktop-bootstrap-token" }]);
   });
 
+  it("keeps manually pasted family keys out of the browser session exchange", async () => {
+    const api = await installAuthApi({});
+    installTestBrowser("http://localhost/pair");
+    const { submitServerAuthCredential } = await import("./environments/primary");
+
+    await expect(
+      submitServerAuthCredential("PAVRA-FAMILY-1.eyJrZXkiOiJhIn0"),
+    ).rejects.toMatchObject({
+      _tag: "PrimaryEnvironmentPairingCredentialRejectedError",
+    });
+    expect(api.calls.browserSession).toEqual([]);
+  });
+
   it("takes a pairing token from the location hash and strips it immediately", async () => {
     const testWindow = installTestBrowser("http://localhost/#token=pairing-token");
     const { takePairingTokenFromUrl } = await import("./environments/primary");

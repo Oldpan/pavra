@@ -180,6 +180,14 @@ const SETTINGS_SEARCH_TERMS = {
     msg({ context: "settings search keyword" })`model`,
     msg({ context: "settings search keyword" })`effort`,
   ],
+  SettingsFamily: [
+    "pavra",
+    msg({ context: "settings search keyword" })`family`,
+    msg({ context: "settings search keyword" })`invite`,
+    msg({ context: "settings search keyword" })`member`,
+    msg({ context: "settings search keyword" })`device`,
+    msg({ context: "settings search keyword" })`qr`,
+  ],
   SettingsProviderAccounts: [
     msg({ context: "settings search keyword" })`provider accounts`,
     "codex",

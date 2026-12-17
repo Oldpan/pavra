@@ -531,6 +531,7 @@ export const Commands = {
         commands.pavraWorkOverview,
         commands.pavraTaskDetails,
         commands.pavraCancelTask,
+        commands.pavraFamilyAdmin,
       ]) {
         expect(state.atomRegistry.get(command.permissionAtom(ref.environmentId))).toBe(allowed);
       }

@@ -9787,6 +9787,15 @@
   "851e344cd1d660bb": "Disable line wrap",
   "7680872380257a67": "Wrap lines",
   "7e1af7e45a4afe12": "Copy code",
+  "5d4b16777d8d0444": "Cancelling…",
+  "817181fac980f349": "Cancel setup",
+  "786436e90693cb2b": "New device invitation QR code",
+  "dab72d9d30e05a35": "Copy key",
+  "191012dc15bc7ed9": "Device invitation key",
+  "94166a616214c13c": "Paste this one-time key on your new device.",
+  "9fc8b5f4507e7d58": "1234 5678",
+  "5228f093f626cff8": "Confirming…",
+  "a4f7b570f81f251c": "Confirm device",
   "66b65f235fdd01aa": "Code block actions",
   "c68470373c7ae380": "Run in terminal",
   "f8c4463601e2eb2e": "Details",
@@ -9990,6 +9999,9 @@
   "5a0125dd9241cdec": "Loading…",
   "292cccd1075abd6e": "The provider has no record of which subagents this call started.",
   "893bb44a7b9c9094": "Refresh",
+  "c30fb4f0a65cceb1": "Edit profile",
+  "0638fea7a6aac2f8": "This is a Pavra family membership on this device. The host owner can view and intervene in tasks run through the family service.",
+  "8070df08effbd61b": "Your devices",
   "9c1ae7fa9c9b2d0d": "Earlier steps are not shown.",
   "19074843c7d134dc": "No transcript yet.",
   "fa0f26ad5ff3153c": "Open",
@@ -11624,6 +11636,11 @@
   "d0ffdce542456c62": "Checking relay status…",
   "0ed43d49be8a8631": "Relay status unavailable",
   "2972f2817ea47c52": "Connecting…",
+  "176cd0398607b638": "Continue on this device",
+  "57e53630e381e34b": "Join family",
+  "c7b2339f19ab85f3": "Confirmation code copied",
+  "d7106cdbf2a9ceca": "Device confirmation QR code",
+  "21663a51f2c06dbb": "Confirmation code",
   "8ac7383058617d75": "Available",
   "4e2581faaf504db5": "Checking relay status",
   "26f1c8878ff5e122": "Adding…",
@@ -11653,6 +11670,9 @@
   "830c0d59f168e295": "Mesh your devices together. Publish this environment and connect the rest, all in one place.",
   "caaf2ca5395728f5": "Don't show this again",
   "fb4516dffeebe159": "Done",
+  "e466d84cc2c1a921": [["app"], " Family"],
+  "82e7414b50e0fd66": "Family identity and device access",
+  "e2c1f129cf08fcbc": "Back",
   "a4461ecfdea68985": "No other environments are published to your account yet. Publish one from another device and it will show up here.",
   "1a8f76b3aee18b3c": "Checking current installation",
   "eff1b91c43c2b398": "Waiting for installer",
@@ -15665,6 +15685,17 @@
   "a04b8b310b86dada": "Copy code only",
   "ee9a4237b04b3cf5": "No QR for this endpoint. Another device scanning a loopback link would dial itself; copy the URL for use on this machine instead.",
   "415be9664d98e332": "This device",
+  "fe766d8a8c3f2fe8": [
+    "Added ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "9311b19636ef5e14": "Remove",
+  "d722aa4d0ce22776": "Sign out on this device",
+  "c99b14b2fe82a086": "This is your last signed-in device. Signing out will remove your family membership and revoke any pending device invitations.",
+  "a9d4cbaeac4a2679": "Signing out removes this device immediately while keeping your other devices signed in.",
   "ee9249732796c1e0": "Use in another app (MCP)",
   "fd10d26cf062a1f3": "Create link",
   "1565dfce5dec4b82": "Create pairing link",
@@ -17814,6 +17845,164 @@
   "50c877d9fa8db3ec": "Copy sign-in link",
   "663df6ba60de573b": "Open docs",
   "78a1a02732fc74e8": "Sign out",
+  "716cc060d800b492": "Family invitation key",
+  "1fbb0fc25be31b99": "Clear",
+  "819e712e982e1cf9": "This looks like an ordinary environment pairing link. Paste a Pavra family invitation key instead.",
+  "745e8f99e478b9f2": "This invitation key is invalid. Check that you pasted the complete key.",
+  "e39c3f34bac43a18": "New member invitation",
+  "5df3bd6a0aebf8f9": "New device invitation",
+  "5818f61722402897": "Access scope",
+  "a77efc5f68f92053": "Joining grants a Pavra family identity on this device only. It does not create a T3 account, environment session, or terminal access.",
+  "b79d216b2440354d": "The host owner can view and intervene in tasks run through the family service.",
+  "615c5cc27c3777a3": "This invitation has expired. Ask for a new one-time invitation key.",
+  "f25f3f5a415febbe": "Nickname",
+  "24523598e523b382": "Avatar (optional)",
+  "4e76402784644876": "After continuing, this device will display an 8-digit code and QR code for you to confirm from an already signed-in device.",
+  "a695a57f053c89e6": "Device label",
+  "a1e31c682dcb52c8": "Confirm this device",
+  "ab511773914480c7": "Open Family on one of your already signed-in devices and enter this 8-digit code or scan the QR code. This page updates automatically.",
+  "f968e91be11b5c3b": "This confirmation request expired. Cancel setup and ask for a new device invitation on your signed-in device.",
+  "313431cfac2b7497": "8-digit confirmation code",
+  "6000065dab7815ee": "Check status",
+  "5fc51aa102520a1d": "Add another device",
+  "1a05479524bc8c3c": "Generate a one-time device invitation, then enter the 8-digit code shown on the new device to approve it.",
+  "80041a5c27f5aa25": "Invite new device",
+  "5f4d2f32aa77f18b": "One-time device invitation",
+  "73bbc25830b4a94c": "Scan or paste this key on your new device, then confirm its 8-digit code below.",
+  "d95c0ec500affcbd": "Hide",
+  "7d6b38ac9e115d7d": "Pending device invitations",
+  "bbc8710d411eb9eb": "Device invitation",
+  "666bb1808cb27570": "Revoke",
+  "dbed3c233baae147": "Confirm a waiting device with its 8-digit code",
+  "eaf445b4ffe27da6": "Edit family profile",
+  "2bf8b85242a64c7a": "Update the nickname or optional avatar shown to your family.",
+  "8fc2e75fea977bf5": "Family coordinator host",
+  "c54e22df5fdb6133": "Family management",
+  "164a892955337d4a": "Invite family members, review active devices, and revoke access on your coordinator host.",
+  "4554e0e7676f1907": "Could not reach the coordinator to update family settings.",
+  "636a2cc74ad35eef": "Invitation revoked",
+  "918f4bca2b1c5dff": "Family member removed",
+  "fcee94d6bc196a8d": "Device revoked",
+  "e9476900a798567a": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " member"],
+        "other": [["count"], " members"]
+      }
+    ]
+  ],
+  "e1be144760146396": "Family member invitation QR code",
+  "ea42301383aa21fc": "Copy invitation key",
+  "89eaf0096ed5b5c7": "Family invitation key",
+  "7d85b9e05ba38199": "Share this one-time key with your family member over a trusted channel.",
+  "883cd433e555ef9e": ["Revoke device ", ["device"], " for ", ["member"]],
+  "135366eababd10ce": "Revoke this invitation?",
+  "72fac2b5b5f9fc62": "Anyone holding this invitation key will no longer be able to join or add a device with it.",
+  "c66532b3509271f2": ["Remove ", ["member"], " from the family?"],
+  "9091f9e4a7c95d22": [
+    "All of ",
+    ["member"],
+    "'s signed-in devices and pending invitations will lose access immediately."
+  ],
+  "5c9f42e61e834f2e": "Remove member",
+  "0b250910b0f39d9a": ["Revoke ", ["device"], "?"],
+  "fa76e66d83611454": [
+    "This is ",
+    ["member"],
+    "'s last signed-in device. Revoking it will also remove ",
+    ["member"],
+    " from the family and cancel their pending invitations."
+  ],
+  "08c64e947ab02773": [
+    ["device"],
+    " will lose family access immediately. ",
+    ["member"],
+    "'s other devices will stay signed in."
+  ],
+  "965c90d57334a296": "Revoke and remove member",
+  "bc46d80e6e4ef6fb": "Revoke device",
+  "9980cf17a60b377e": [
+    "This connection does not have access-management permissions on",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "."
+  ],
+  "6c5203a81d38e071": [
+    "Update ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " to enable family member management."
+  ],
+  "b98f3810ad2ceeda": [
+    "Reconnect ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " to invite or manage family members."
+  ],
+  "c1c1948fbe54b83c": "Create one-time invitation",
+  "6f1f6535a4fa6581": "Family management error",
+  "484f3d1afee75c97": "One-time family invitation",
+  "4ffbc05ec377ffe8": "Share this QR code or key privately with one family member. It can only be claimed once.",
+  "d4d8ad7cfcdf63bc": "Loading family roster…",
+  "77778bad196b035f": "Members",
+  "3812b87a6a158226": "No family members yet. Create a one-time invitation to add someone.",
+  "880f53eb07926ee8": [
+    "Joined",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "6301b695c9c21505": "Remove member",
+  "23ee5de54fb95575": [
+    "Added",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "ad4207f1ca7cf588": "Revoke",
+  "83a3fa817d1228aa": "Pending invitations",
+  "1ec8fd7b253abed0": "No active invitations.",
+  "5584cd708c71566b": "Member invitation",
+  "0b1a3b1f45786ef2": [
+    "Device invitation for ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "34a7b52fedf358bd": "Join a family with a one-time key, edit your nickname and avatar, or manage your signed-in devices without pairing a T3 environment.",
+  "ca80d115b8f66115": "Open family view",
+  "73395c448cbb9d95": "Could not copy to the clipboard.",
+  "07b24cad8a8c628f": "Choose an optional avatar",
+  "f93da03652b8fe10": "Copied to clipboard",
+  "1d839d7f97c75338": "None",
+  "3723cd4c647649f5": "Encrypted relay",
+  "4932bbd65eb85f3f": "Pinned family host",
+  "051e444bec561584": "Pavra encrypted relay",
+  "a6f3ea3bc6ea439a": "Relay",
+  "d616b5d662a7fb66": "Host fingerprint",
+  "e985d303f335a47e": "Keep this single-use key private. Never post it in public chats, screenshots, or browser links.",
+  "deb5893ae0e8b4b6": "Show text",
+  "efff1614eead5136": [
+    "Status: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "cc3ba9e67fbfaf2b": [
     "Enter code",
     " ",
@@ -18601,6 +18790,28 @@
   "a6163bffd6001d73": "Add a 1Password provider",
   "bb3d45845cb2f870": "Personal",
   "bfea440b9c1f4c9d": "Save changes",
+  "04bc1b806754cf12": ["Remove ", ["device"], "?"],
+  "9b75e76e75f78a63": "This device will lose family access immediately and will need a new device invitation to sign in again.",
+  "6d5f3501b5193f32": "Remove device",
+  "901df73978b66bba": "Revoke device invitation?",
+  "80a66904a7f10700": "Any device holding this invitation key will no longer be able to use it.",
+  "19407f33fbf37b7d": "Revoke invitation",
+  "c8f0628c3f0dba2a": "Sign out and remove your last device?",
+  "5bf3be1693d72847": "Sign out of this device?",
+  "97bc50f660c70639": "This is your only signed-in device. Signing out will remove your family membership and revoke any pending device invitations. You will need a new invitation from the host to join again.",
+  "5625f96b9694324d": "This device will lose family access immediately. Your other signed-in devices will stay connected.",
+  "d35d11f0106d0bc4": "Sign out and leave family",
+  "505a2a9deaa8fa0e": "Sign out",
+  "8775a06e843ea2ea": "Checking family membership…",
+  "70ef1b6040ef47de": "Could not restore family session",
+  "a167d28874696fda": "Connection issue",
+  "bc9f5013f9da8951": [
+    "Joined ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "8fce5b783b71ed3f": [
     "Provider variables on ",
     {
@@ -20799,6 +21010,7 @@
   "a1b1741582304d10": "This project has no checkout on this environment.",
   "0ece23c84a555473": "This checkout's environment is no longer available.",
   "236a3358c0e50ed0": "General",
+  "6039bab92091a8c9": "Family",
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs & pull requests",
   "6cc80e231e32f6d3": "Keybindings",
@@ -23530,6 +23742,11 @@
   "3db6f0e4e78bdbfa": "Connect to the host of your personal assistant.",
   "a91554ae06c947c1": "Manage providers",
   "eaf0c95ca2552f17": "Effort",
+  "c829a5cb9effd26d": "Invitation",
+  "cf96c16d2ed21fcc": "Member",
+  "2472fdb86b0942c2": "Family membership",
+  "f88e4061607c3150": "Nickname",
+  "6b7329a83616b990": "Avatar",
   "b3fbaeaca257fcca": "How can I help today?",
   "045907e328e47e16": ["Message ", ["name"], "…"],
   "3654af697445fc14": "Message Pavra…",
@@ -23618,6 +23835,28 @@
   "b72fabac88ade055": "Reactions",
   "302d07a33d3220b2": ["Remove ", ["reaction"], " reaction"],
   "41b77ce349393f80": ["React with ", ["reaction"]],
+  "567a11a07df77a98": "Cat",
+  "e242198a3a07f580": "Dog",
+  "662aee553a54967a": "Panda",
+  "81821a94550856b5": "Bear",
+  "841492898283a5a8": "Fox",
+  "0bdb5879dd26a807": "Rabbit",
+  "23f028a2bf48c6ec": "Penguin",
+  "130eefc07705d3a6": "Sunflower",
+  "bd5c0dc20e0984f6": "The request or invitation is not valid for this host.",
+  "8a3829b5892e4a05": "This invitation or confirmation has expired. Ask for a new one.",
+  "3c5844d17b8e4831": "Access was revoked. Request a new invitation to join again.",
+  "326f3c9f4d1cc353": "This one-time invitation has already been used.",
+  "186f69420f836af1": "This device is already linked to another family identity on that host.",
+  "ba967ce6c6cc604d": "The host denied this family action.",
+  "f9a1cc3473a7182d": "A rate or capacity limit was reached. Wait a moment and try again.",
+  "b6acc28bbdcf7cc7": "That 8-digit confirmation code did not match. Check it and try again.",
+  "db112d5a318efe1b": "Could not reach the family host. Check your connection and try again.",
+  "ef06eb7d2a0a28d6": "Enter a nickname.",
+  "0d6d39289582789c": "Keep the nickname within 40 characters.",
+  "b046fd3a17934aa2": "Remove unsupported control or hidden formatting characters.",
+  "895206509deacbfe": "Enter a device label.",
+  "79c0eef990330ace": "Keep the device label within 64 characters.",
   "de5eddfc41de7815": "Private notes",
   "ca5363ba76bcb5be": "After this chat goes quiet, notes from your conversation will appear here.",
   "d1b339fae22e45fb": "Only this chat uses these notes. Review a summary before sharing it.",
@@ -23945,5 +24184,40 @@
   "2c8db03624686686": "Your local time",
   "43d870c8b5bbcd70": "No end date. Each run can use the selected machine’s agent quota. Approvals stay there.",
   "3f27a9a31dc01e9f": "Saved",
-  "26218381552ced1d": "Feed"
+  "26218381552ced1d": "Feed",
+  "7cbcc985336be1ff": "Open family profile",
+  "a8e784f4e0cb8523": "Join a family",
+  "4e79ebfdc7a0fe9c": "Have a family invitation?",
+  "1809d69213380fd3": "Join or reopen your family profile without pairing a T3 environment.",
+  "3a609f5031ae5371": "Family member",
+  "ad651769a2b9066c": "Reopen your saved family profile without setting up local agents.",
+  "9cf46409ecc349a2": "Join with a one-time invitation key without pairing a T3 environment.",
+  "1e8fa0c90943baab": "Clipboard is unavailable on this browser.",
+  "6e26ea5ebe55d053": "Could not copy the confirmation code.",
+  "6a4c77f71a3baabc": "Access on this device was revoked. Ask for a new invitation to join again.",
+  "808c5d08a3602b0b": "This device is no longer signed in to the family. Request a new invitation to join again.",
+  "51092a3346a16427": "Device confirmed",
+  "217d02e34b1d7b2b": "This pending device request was cancelled or expired.",
+  "434d62e131a97822": "Joined family",
+  "c2b5e91178d05116": "Profile updated",
+  "45c4279441c3d62c": "Enter the 8-digit confirmation code shown on your new device.",
+  "007f9e2339f20ba3": "New device confirmed",
+  "69b98f94d80ae333": "Pending device setup cancelled.",
+  "790ef1ce24535f75": "You signed out of the family on this device.",
+  "0d7aa2ff97d21e2b": "Signed out and removed your family membership on this host.",
+  "693d96eb377567a2": "Device removed",
+  "3d4440cd86d2fa12": "Device invitation revoked",
+  "2b9bd921242b5600": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " device"],
+        "other": [["count"], " devices"]
+      }
+    ]
+  ],
+  "2cdfb48c268ee6fa": "Paste a PAVRA-FAMILY-1 invitation key",
+  "d6852348e906ac9a": "How should your family see you?",
+  "444faf957f94e17d": "Mac, Web, or another short label"
 }

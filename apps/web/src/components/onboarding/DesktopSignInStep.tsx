@@ -20,6 +20,7 @@ import { Button, InlineButton } from "../ui/button";
 import { SidebarInset } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { FamilyEntry } from "../../pavra/FamilyEntry";
 
 type SignInMethod = "github" | "google" | "email" | "passkey";
 
@@ -310,6 +311,9 @@ function SignInPage({
                   {gt`Skip for now`}
                 </span>
               </InlineButton>
+            </div>
+            <div className="mt-4">
+              <FamilyEntry placement="welcome" disabled={busy} />
             </div>
           </div>
         </div>

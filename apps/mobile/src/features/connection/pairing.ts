@@ -1,6 +1,7 @@
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import {
   getPairingTokenFromUrl,
+  isPavraFamilyPairingPayload,
   readHostedPairingRequest,
   readPairingAppLink,
 } from "@t3tools/shared/remote";
@@ -118,7 +119,9 @@ export class PairingQrPayloadEmptyError extends Schema.TaggedError<PairingQrPayl
 export function buildPairingUrl(host: string, code: string): string {
   const h = host.trim();
   const c = code.trim();
-  if (!h) return "";
+  if (!h || isPavraFamilyPairingPayload(h) || isPavraFamilyPairingPayload(c)) {
+    return "";
+  }
 
   const unwrapped = unwrapPavraPairingAppLink(h);
   if (unwrapped.rejected) return "";
@@ -174,7 +177,7 @@ export function buildPairingUrl(host: string, code: string): string {
 
 export function parsePairingUrl(url: string): { host: string; code: string } {
   const trimmed = url.trim();
-  if (!trimmed) return { host: "", code: "" };
+  if (!trimmed || isPavraFamilyPairingPayload(trimmed)) return { host: "", code: "" };
 
   const unwrapped = unwrapPavraPairingAppLink(trimmed);
   if (unwrapped.rejected) {
@@ -235,9 +238,12 @@ export function extractPairingUrlFromQrPayload(payload: string): string {
   if (!trimmed) {
     throw new PairingQrPayloadEmptyError({});
   }
+  if (isPavraFamilyPairingPayload(trimmed)) {
+    return "";
+  }
 
   const unwrapped = unwrapPavraPairingAppLink(trimmed);
-  if (unwrapped.rejected) {
+  if (unwrapped.rejected || isPavraFamilyPairingPayload(unwrapped.candidate)) {
     return "";
   }
 

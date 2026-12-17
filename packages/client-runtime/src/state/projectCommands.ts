@@ -399,6 +399,12 @@ export function createProjectEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.threadId, input.taskId]),
       },
     }),
+    pavraFamilyAdmin: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:family-admin",
+      tag: WS_METHODS.pavraFamilyAdmin,
+      scheduler: projectScheduler,
+      concurrency: { mode: "serial", key: ({ environmentId }) => `pavra-family:${environmentId}` },
+    }),
     createNew: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:create-new",
       tag: WS_METHODS.projectsCreateNew,

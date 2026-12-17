@@ -1,5 +1,5 @@
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import { readHostedPairingRequest } from "@t3tools/shared/remote";
+import { isPavraFamilyPairingPayload, readHostedPairingRequest } from "@t3tools/shared/remote";
 import { msg } from "gt-i18n";
 
 import { m } from "../../i18n/messages.ts";
@@ -32,7 +32,7 @@ function isIpLiteral(host: string): boolean {
 export function buildPairingUrl(host: string, code: string): string {
   const h = host.trim();
   const c = code.trim();
-  if (!h) return "";
+  if (!h || isPavraFamilyPairingPayload(h) || isPavraFamilyPairingPayload(c)) return "";
   if (!c) return h;
   try {
     const url = new URL(h.includes("://") ? h : `${isIpLiteral(h) ? "http" : "https"}://${h}`);
@@ -47,7 +47,7 @@ export function buildPairingUrl(host: string, code: string): string {
 
 export function parsePairingUrl(url: string): { host: string; code: string } {
   const trimmed = url.trim();
-  if (!trimmed) return { host: "", code: "" };
+  if (!trimmed || isPavraFamilyPairingPayload(trimmed)) return { host: "", code: "" };
   try {
     const parsed = new URL(trimmed);
     const hosted = readHostedPairingRequest(parsed);
@@ -67,6 +67,7 @@ export function parsePairingUrl(url: string): { host: string; code: string } {
 /** The pairing link in a scanned QR code: a Pavra deep link's `pairingUrl`, or the text. */
 export function extractPairingUrlFromQrPayload(payload: string): string {
   const trimmed = payload.trim();
+  if (isPavraFamilyPairingPayload(trimmed)) return "";
   if (!trimmed) throw new Error(m(msg("Scanned QR code did not contain a pairing URL.")));
   try {
     const url = new URL(trimmed);

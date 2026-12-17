@@ -3,6 +3,7 @@ import {
   GitCommandError,
   isPavraAgentThread,
   isPavraAssistantProject,
+  type PavraFamilyErrorCode,
   type PavraWorkspace,
   type PavraWorkspaceFrame,
   type OrchestrationV2CreationSource,
@@ -296,6 +297,7 @@ import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
+import * as PavraFamily from "./pavra/PavraFamily.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import { PavraRoutines } from "./pavra/PavraRoutines.ts";
 import { PavraDeliveries } from "./pavra/PavraDeliveries.ts";
@@ -424,7 +426,10 @@ const withLateConfigDiscovery = <E, R>(
   options: {
     readonly discoveryDeltas: boolean;
     readonly boundPavra:
-      | Effect.Effect<ReturnType<PavraAssistant["Service"]["features"]>>
+      | Effect.Effect<
+          ReturnType<PavraAssistant["Service"]["features"]> &
+            Pick<ClientServerConfig, "pavraFamily">
+        >
       | undefined;
   },
 ) => {
@@ -1345,6 +1350,7 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraTaskDetails,
   WS_METHODS.pavraWorkOverview,
   WS_METHODS.pavraCancelTask,
+  WS_METHODS.pavraFamilyAdmin,
 ] as const;
 export const PavraWsRpcGroup = pickServerWsRpcGroup(PAVRA_WS_RPC_TAGS);
 
@@ -2355,6 +2361,20 @@ export const layerServerConfigWsRpc = (options: {
       const canUsePavra = clientRpcRequiredScopes(WS_METHODS.pavraAssistant, undefined).every(
         (scope) => currentSession.scopes.includes(scope),
       );
+      const canUsePavraFamily =
+        pavraAssistant.network?.role === "coordinator" &&
+        clientRpcRequiredScopes(WS_METHODS.pavraFamilyAdmin, undefined).every((scope) =>
+          currentSession.scopes.includes(scope),
+        );
+      const pavraFeaturesForClient = () => {
+        const features = pavraAssistant.features();
+        return {
+          ...features,
+          ...(canUsePavraFamily && features.pavraHost?.role === "coordinator"
+            ? { pavraFamily: true as const }
+            : {}),
+        };
+      };
       const waitForPavra =
         canUsePavra && pavraAssistant.network
           ? startup.awaitCommandReady.pipe(Effect.ignore)
@@ -2506,7 +2526,7 @@ export const layerServerConfigWsRpc = (options: {
           ...(pavraAssistant.network?.role === "member"
             ? { pavraMemberId: pavraAssistant.network.id }
             : {}),
-          ...(canUsePavra ? pavraAssistant.features() : {}),
+          ...(canUsePavra ? pavraFeaturesForClient() : {}),
           ...Option.match(scratchWorkspaceRoot, {
             onNone: () => ({}),
             onSome: (root) => ({ scratchWorkspaceRoot: root }),
@@ -2872,7 +2892,7 @@ export const layerServerConfigWsRpc = (options: {
                 managedFolders.settledScratchRoot,
                 {
                   discoveryDeltas: input.discoveryDeltas === true,
-                  boundPavra: waitForPavra?.pipe(Effect.map(pavraAssistant.features)),
+                  boundPavra: waitForPavra?.pipe(Effect.map(pavraFeaturesForClient)),
                 },
               );
               const events = Stream.concat(
@@ -3587,10 +3607,33 @@ export const layerTerminalWsRpc = TerminalWsRpcGroup.toLayer(
   }),
 );
 
+const familyAdminFailureMessage = (code: PavraFamilyErrorCode): string => {
+  switch (code) {
+    case "denied":
+      return "Family management is only available on the coordinator.";
+    case "limit":
+      return "Family invite or member limit reached.";
+    case "conflict":
+      return "Family state conflict.";
+    case "expired":
+      return "Family invitation has expired.";
+    case "revoked":
+      return "Family access has been revoked.";
+    case "used":
+      return "Family invitation was already used.";
+    case "invalid":
+    case "invalidCode":
+      return "Invalid family management request.";
+    case "unavailable":
+      return "Family service is currently unavailable.";
+  }
+};
+
 export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
   Effect.gen(function* () {
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
     const pavraAssistant = yield* PavraAssistant;
+    const pavraFamily = yield* PavraFamily.PavraFamily;
     const journal = yield* PavraJournalService;
     const routines = yield* PavraRoutines;
     const deliveries = yield* PavraDeliveries;
@@ -3677,6 +3720,19 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
         startup
           .enqueueCommand(pavraTasks.run(threadId, { action: "cancel", taskId }))
           .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
+      [WS_METHODS.pavraFamilyAdmin]: (input) =>
+        startup.enqueueCommand(pavraFamily.admin(input)).pipe(
+          Effect.catchTags({
+            PavraFamilyFailure: (error) =>
+              Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: error.message.trim() || familyAdminFailureMessage(error.code),
+                }),
+              ),
+            ServerRuntimeStartupError: (cause) =>
+              Effect.fail(new OrchestrationDispatchCommandError({ message: cause.message, cause })),
+          }),
+        ),
     });
   }),
 );
@@ -5338,6 +5394,7 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
+    const pavraFamily = yield* PavraFamily.PavraFamily;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5387,6 +5444,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
+              Layer.provide(Layer.succeed(PavraFamily.PavraFamily, pavraFamily)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

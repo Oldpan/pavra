@@ -13,6 +13,7 @@ import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
+  AuthAccessWriteScope,
   AuthEnvironmentScope,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
@@ -120,6 +121,7 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { PavraAssistant, layer as layerPavraAssistant } from "./pavra/PavraAssistant.ts";
+import * as PavraFamily from "./pavra/PavraFamily.ts";
 import { parseNetwork } from "./pavra/network.ts";
 import * as PavraJournalService from "./pavra/PavraJournalService.ts";
 import * as PavraRoutines from "./pavra/PavraRoutines.ts";
@@ -5556,9 +5558,12 @@ it.effect(
         PavraJournalService.layer,
         PavraRoutines.layer,
         PavraDeliveries.layer,
+        PavraFamily.layer,
       ).pipe(Layer.provideMerge(PavraTaskEngine.layer));
       const makeClient = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
-        RpcTest.makeClient(pickWsRpcs([WS_METHODS.pavraAssistant])).pipe(
+        RpcTest.makeClient(
+          pickWsRpcs([WS_METHODS.pavraAssistant, WS_METHODS.pavraFamilyAdmin]),
+        ).pipe(
           Effect.provide(
             Ws.layerPavraWsRpc.pipe(
               Layer.provide(services),
@@ -5581,5 +5586,126 @@ it.effect(
       const read = yield* allowed[WS_METHODS.pavraAssistant]({ action: "read" });
       assert.equal(read.threadId, opened.threadId);
       assert.equal(read.revision, opened.revision);
+      const familyDeniedWithoutAccess = yield* allowed[WS_METHODS.pavraFamilyAdmin]({
+        action: "list",
+      }).pipe(Effect.flip);
+      assert.equal(familyDeniedWithoutAccess._tag, "EnvironmentAuthorizationError");
+      const fullOwner = yield* makeClient([
+        AuthAccessWriteScope,
+        AuthAccessReadScope,
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ]);
+      // Unbound standalone host denies family management cleanly via PavraFamilyFailure mapping.
+      const unboundFamilyError = yield* fullOwner[WS_METHODS.pavraFamilyAdmin]({
+        action: "list",
+      }).pipe(Effect.flip);
+      assert.equal(unboundFamilyError._tag, "OrchestrationDispatchCommandError");
+    }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
+);
+
+it.effect(
+  "advertises config.pavraFamily only on an enabled coordinator for sessions with every required scope",
+  () =>
+    Effect.gen(function* () {
+      const allFamilyScopes: ReadonlyArray<AuthEnvironmentScope> = [
+        AuthAccessWriteScope,
+        AuthAccessReadScope,
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ];
+      const makeNetwork = (role: "coordinator" | "member") =>
+        parseNetwork(
+          JSON.stringify({
+            version: 1,
+            name: role === "coordinator" ? "Coordinator" : "Member",
+            role,
+            relayUrl: "ws://127.0.0.1:24931",
+            secretKey: (role === "coordinator" ? "a" : "c").repeat(64),
+            registrationKey: "b".repeat(64),
+            members: [],
+            projects: [],
+          }),
+        );
+      const getConfigFor = (
+        role: "unbound" | "member" | "coordinator",
+        scopes: ReadonlyArray<AuthEnvironmentScope>,
+      ) =>
+        Effect.gen(function* () {
+          const network = role === "unbound" ? null : makeNetwork(role);
+          const services = Layer.mergeAll(
+            layerServerConfigRpcServices(`family-config-${role}`),
+            overrideService(PavraAssistant, {
+              network,
+              features: () =>
+                role === "coordinator" && network
+                  ? {
+                      pavraAssistant: true as const,
+                      pavraWorkspace: true as const,
+                      pavraJournal: true as const,
+                      pavraHost: {
+                        role: "coordinator" as const,
+                        id: network.id,
+                        name: network.name,
+                        relayOrigin: network.origin,
+                        taskProgress: true as const,
+                        sideChatTasks: true as const,
+                        routines: true as const,
+                        deliveries: true as const,
+                      },
+                    }
+                  : role === "member" && network
+                    ? {
+                        pavraMachine: {
+                          role: "member" as const,
+                          id: network.id,
+                          name: network.name,
+                          supervisorThreadId: ThreadId.make("pavra-supervisor-test"),
+                          relayOrigin: network.origin,
+                          taskProgress: true as const,
+                          directDeliveries: true as const,
+                        },
+                      }
+                    : {
+                        pavraAssistant: true as const,
+                        pavraWorkspace: true as const,
+                        pavraJournal: true as const,
+                      },
+            }),
+          );
+          const client = yield* RpcTest.makeClient(pickWsRpcs([WS_METHODS.serverGetConfig])).pipe(
+            Effect.provide(
+              makeServerConfigRpcLayer(`family-config-${role}`, scopes).pipe(
+                Layer.provide(services),
+                Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope, ...scopes])),
+              ),
+            ),
+          );
+          return yield* client[WS_METHODS.serverGetConfig]({});
+        }).pipe(Effect.scoped);
+
+      const coordinatorFull = yield* getConfigFor("coordinator", allFamilyScopes);
+      assert.equal(coordinatorFull.pavraFamily, true);
+      assert.equal(coordinatorFull.pavraHost?.role, "coordinator");
+
+      // Missing any single required scope must omit config.pavraFamily.
+      for (const missing of allFamilyScopes) {
+        const partial = yield* getConfigFor(
+          "coordinator",
+          allFamilyScopes.filter((scope) => scope !== missing),
+        );
+        assert.isUndefined(partial.pavraFamily);
+      }
+
+      // Unbound and member hosts never advertise config.pavraFamily even with full scopes.
+      const unboundFull = yield* getConfigFor("unbound", allFamilyScopes);
+      assert.isUndefined(unboundFull.pavraFamily);
+
+      const memberFull = yield* getConfigFor("member", allFamilyScopes);
+      assert.isUndefined(memberFull.pavraFamily);
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );

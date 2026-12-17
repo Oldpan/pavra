@@ -1,3 +1,4 @@
+import * as Base64Url from "effect/encoding/Base64Url";
 import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { buildPairingAppLink, resolveRemotePairingTarget } from "@t3tools/shared/remote";
@@ -7,6 +8,17 @@ import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from
 
 const PAVRA_ORIGIN = pavraRelayOrigin("wss://relay.example.test", new Uint8Array(32).fill(9));
 const PAVRA_HOST = PAVRA_ORIGIN.replace("https://", "");
+const FAMILY_KEY = `PAVRA-FAMILY-1.${Base64Url.encode(
+  new TextEncoder().encode(
+    JSON.stringify({
+      origin: PAVRA_ORIGIN,
+      key: "f".repeat(64),
+      kind: "join",
+      expiresAt: "2026-12-18T00:00:00Z",
+    }),
+  ),
+)}`;
+const FAMILY_CONFIRM_QR = "PAVRA-FAMILY-CODE-1.48291037";
 
 describe("buildPairingUrl", () => {
   it("uses HTTP for a schemeless IP address", () => {
@@ -159,8 +171,45 @@ describe("parsePairingUrl", () => {
       `${PAVRA_ORIGIN.replace("https://", "http://")}/pair#token=secret-token`,
       "bad.pavra.invalid/pair#token=secret-token",
       "https://bad.pavra.invalid/pair#token=secret-token",
+      "PAVRA-FAMILY-1.eyJvcmlnaW4iOiJodHRwczovL2V4YW1wbGUucGF2cmEuaW52YWxpZCJ9",
     ]) {
       expect(parsePairingUrl(rejected)).toEqual({ host: "", code: "" });
+      expect(buildPairingUrl(rejected, "")).toBe("");
+    }
+  });
+
+  it("rejects Pavra family invite keys and confirmation QR codes without parsing or echoing them", () => {
+    const rawPayloads = [
+      FAMILY_KEY,
+      `  ${FAMILY_KEY}\n`,
+      FAMILY_KEY.toLowerCase(),
+      FAMILY_CONFIRM_QR,
+      "PAVRA-FAMILY-CONFIRM:48291037",
+    ];
+
+    for (const payload of rawPayloads) {
+      const wrappedPayloads = [
+        payload,
+        `https://${payload}`,
+        `https://remote.example.com/pair#token=${encodeURIComponent(payload)}`,
+        `https://remote.example.com/pair?token=${encodeURIComponent(payload)}`,
+        `${PAVRA_ORIGIN}/pair#token=${encodeURIComponent(payload)}`,
+        `${PAVRA_HOST}/pair#token=${encodeURIComponent(payload)}`,
+        `https://app.t3.codes/pair?host=${encodeURIComponent(payload)}#token=normal-token`,
+        `https://app.t3.codes/pair?host=${encodeURIComponent("https://remote.example.com")}#token=${encodeURIComponent(payload)}`,
+        buildPairingAppLink(payload),
+        buildPairingAppLink(`https://remote.example.com/pair#token=${encodeURIComponent(payload)}`),
+      ];
+
+      for (const candidate of wrappedPayloads) {
+        expect(extractPairingUrlFromQrPayload(candidate)).toBe("");
+        expect(parsePairingUrl(candidate)).toEqual({ host: "", code: "" });
+        expect(buildPairingUrl(candidate, "")).toBe("");
+        expect(buildPairingUrl(candidate, "manual-token")).toBe("");
+      }
+
+      expect(buildPairingUrl("https://remote.example.com", payload)).toBe("");
+      expect(buildPairingUrl(PAVRA_HOST, payload)).toBe("");
     }
   });
 });

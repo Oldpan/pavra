@@ -1057,6 +1057,7 @@ describe("sparse ServerSettings wire encoding", () => {
       pavraAssistant: true as const,
       pavraWorkspace: true as const,
       pavraJournal: true as const,
+      pavraFamily: true as const,
       pavraHost: {
         role: "coordinator" as const,
         id: coordinatorId,
@@ -1070,6 +1071,7 @@ describe("sparse ServerSettings wire encoding", () => {
     };
     const decodedCoordinator = decodeServerConfigJson(coordinatorWire);
     expect(decodedCoordinator.pavraHost).toEqual(coordinatorWire.pavraHost);
+    expect(decodedCoordinator.pavraFamily).toBe(true);
     expect(decodedCoordinator.pavraMachine).toBeUndefined();
     expect(decodedCoordinator.pavraMemberId).toBeUndefined();
     expect(decodeServerConfigJson(encodeServerConfigJson(decodedCoordinator))).toEqual(
@@ -1085,6 +1087,7 @@ describe("sparse ServerSettings wire encoding", () => {
         pavraAssistant: true,
         pavraWorkspace: true,
         pavraJournal: true,
+        pavraFamily: true,
         pavraHost: coordinatorWire.pavraHost,
       },
     });
@@ -1092,6 +1095,7 @@ describe("sparse ServerSettings wire encoding", () => {
     if (coordinatorCompactEvent.type === "compactSnapshot") {
       const expanded = expandCompactServerConfig(coordinatorCompactEvent.config);
       expect(expanded.pavraHost).toEqual(coordinatorWire.pavraHost);
+      expect(expanded.pavraFamily).toBe(true);
       expect(expanded.pavraMachine).toBeUndefined();
       const roundTripped = decodeServerConfigStreamEvent(
         JSON.parse(JSON.stringify(encodeServerConfigStreamEvent(coordinatorCompactEvent))),
@@ -1115,6 +1119,7 @@ describe("sparse ServerSettings wire encoding", () => {
       id: coordinatorId,
       name: "Spark",
     });
+    expect(minimalCoordinator.pavraFamily).toBeUndefined();
 
     // Legacy client drops unknown pavraHost without failing and keeps assistant flags.
     const legacyDecodedCoordinator = decodeLegacyClient(
@@ -1245,6 +1250,8 @@ describe("sparse ServerSettings wire encoding", () => {
 
     // 5. Invalid pavraHost / pavraMachine / pavraMemberId shapes are rejected.
     const invalidConfigs: ReadonlyArray<Record<string, unknown>> = [
+      { ...coordinatorWire, pavraFamily: false },
+      { ...coordinatorWire, pavraFamily: "yes" },
       { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, role: "member" } },
       { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, id: "not-hex-64" } },
       { ...coordinatorWire, pavraHost: { ...coordinatorWire.pavraHost, id: "A".repeat(64) } },

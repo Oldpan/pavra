@@ -17,6 +17,7 @@ import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
+import { FamilyEntry } from "../pavra/FamilyEntry";
 
 /** Home screen for the hosted app before any computer is added. */
 export function HostedEmptyState() {
@@ -53,13 +54,21 @@ export function HostedEmptyState() {
           </EmptyHeader>
           <EmptyContent>
             {localEnvironmentOff ? (
-              <Button render={<Link to="/settings/connections" />} size="sm">
-                <T>Open Environments</T>
-              </Button>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button render={<Link to="/settings/connections" />} size="sm">
+                  <T>Open Environments</T>
+                </Button>
+                <FamilyEntry placement="empty" />
+              </div>
             ) : (
-              <ol className="w-full space-y-4 text-left">
-                {cloudEnabled ? <T3ConnectSteps /> : <PairingSteps />}
-              </ol>
+              <div className="grid w-full gap-5">
+                <ol className="w-full space-y-4 text-left">
+                  {cloudEnabled ? <T3ConnectSteps /> : <PairingSteps />}
+                </ol>
+                <div className="flex justify-center border-t border-border/60 pt-4">
+                  <FamilyEntry placement="empty" />
+                </div>
+              </div>
             )}
           </EmptyContent>
         </Empty>

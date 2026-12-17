@@ -76,6 +76,7 @@ import {
   PavraSpacePage,
   PavraSpacePageUpdate,
 } from "./pavraJournal.ts";
+import { PavraFamilyAdminInput, PavraFamilyAdminResult } from "./pavraFamily.ts";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import {
@@ -582,6 +583,7 @@ export const WS_METHODS = {
   pavraTaskDetails: "pavra.taskDetails",
   pavraWorkOverview: "pavra.workOverview",
   pavraCancelTask: "pavra.cancelTask",
+  pavraFamilyAdmin: "pavra.familyAdmin",
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
   projectsCreateFromThread: "projects.createFromThread",
@@ -1973,6 +1975,11 @@ const WsPavraCancelTaskRpc = Rpc.make(WS_METHODS.pavraCancelTask, {
   success: Schema.Void,
   error: PavraError,
 });
+const WsPavraFamilyAdminRpc = Rpc.make(WS_METHODS.pavraFamilyAdmin, {
+  payload: PavraFamilyAdminInput,
+  success: PavraFamilyAdminResult,
+  error: PavraError,
+});
 
 const WsProjectsEnsureScratchRpc = Rpc.make(WS_METHODS.projectsEnsureScratch, {
   payload: Schema.Struct({}),
@@ -3070,6 +3077,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraTaskDetailsRpc,
   WsPavraWorkOverviewRpc,
   WsPavraCancelTaskRpc,
+  WsPavraFamilyAdminRpc,
   WsProjectsEnsureScratchRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,

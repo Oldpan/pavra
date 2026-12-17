@@ -55,6 +55,7 @@ import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { retryClerkLoad, useClerkLoadFailed } from "../clerk/clerkLoadFailure";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { AssistantEntry } from "../../pavra/AssistantEntry";
+import { FamilyEntry } from "../../pavra/FamilyEntry";
 import { completeOnboarding } from "../../onboarding/firstRun";
 import {
   groupOnboardingProjects,
@@ -341,6 +342,9 @@ export function WelcomePage({
                   return finish(undefined, undefined, 0, ref);
                 }}
               />
+            ) : null}
+            {!reviewProjects && !setupInstanceId ? (
+              <FamilyEntry placement="welcome" disabled={isImporting} />
             ) : null}
             <AgentsSection
               environmentId={environmentId}

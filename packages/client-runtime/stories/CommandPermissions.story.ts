@@ -2,6 +2,8 @@ import {
   AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -84,6 +86,33 @@ describe("Spec: Command Permissions and Scope Enforcement", () => {
         ]),
         Commands.grant(target, secretScopes),
         Commands.expectAllowed(target, WS_METHODS.serverCheckSecretSource),
+
+        // Pavra family admin requires access:write, access:read, and all assistant scopes.
+        ...[
+          AuthAccessWriteScope,
+          AuthAccessReadScope,
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+          AuthFilesystemReadScope,
+          AuthFilesystemWriteScope,
+        ].flatMap((missing, _index, required) => [
+          Commands.grant(
+            target,
+            required.filter((scope) => scope !== missing),
+          ),
+          Commands.expectDenied(target, WS_METHODS.pavraFamilyAdmin, {
+            requiredPermission: missing,
+          }),
+        ]),
+        Commands.grant(target, [
+          AuthAccessWriteScope,
+          AuthAccessReadScope,
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+          AuthFilesystemReadScope,
+          AuthFilesystemWriteScope,
+        ]),
+        Commands.expectAllowed(target, WS_METHODS.pavraFamilyAdmin, { memoized: true }),
       );
     },
   );
@@ -270,6 +299,9 @@ describe("Spec: Command Permissions and Scope Enforcement", () => {
         Commands.connect(target),
         Commands.expectUnguardedRejected(target, "unary", WS_METHODS.scheduledTasksDelete, {
           id: ScheduledTaskId.make("task"),
+        }),
+        Commands.expectUnguardedRejected(target, "unary", WS_METHODS.pavraFamilyAdmin, {
+          action: "list",
         }),
         Commands.expectUnguardedRejected(target, "stream", WS_METHODS.gitRunStackedAction, {
           actionId: "test-action",

@@ -22,6 +22,7 @@ export type SettingsPath =
   | "/settings/projects"
   | "/settings/general"
   | "/settings/assistant"
+  | "/settings/family"
   | "/settings/diagnostics"
   | "/settings/voice"
   | "/settings/appearance"
@@ -107,6 +108,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/projects": msg("Projects"),
   "/settings/general": msg("General"),
   "/settings/assistant": msg("Personal assistant"),
+  "/settings/family": msg("Family"),
   "/settings/appearance": msg("Appearance"),
   "/settings/chat": msg("Chat"),
   "/settings/diffs": msg("Diffs & pull requests"),
@@ -151,6 +153,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     paths: [
       "/settings/general",
       "/settings/assistant",
+      "/settings/family",
       "/settings/appearance",
       "/settings/chat",
       "/settings/diffs",
@@ -280,6 +283,24 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Model"),
     to: "/settings/assistant",
     searchTerms: ["Pavra", msg("Personal assistant"), msg("Effort")],
+  },
+  {
+    id: "family-management",
+    title: msg("Family management"),
+    to: "/settings/family",
+    searchTerms: ["Pavra", msg("Family"), msg("Invitation"), msg("Member"), msg("Device")],
+  },
+  {
+    id: "family-membership",
+    title: msg("Family membership"),
+    to: "/settings/family",
+    searchTerms: [
+      "Pavra",
+      msg("Join family"),
+      msg("Nickname"),
+      msg("Avatar"),
+      msg("Confirmation code"),
+    ],
   },
   {
     id: "storage-worktree-keep-when",
@@ -1738,6 +1759,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/projects": "project",
   "/settings/general": null,
   "/settings/assistant": null,
+  "/settings/family": null,
   "/settings/voice": null,
   "/settings/appearance": null,
   "/settings/chat": null,

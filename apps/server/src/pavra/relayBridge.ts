@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The tunnel connects only to the TCP listener owned by this server.
 import * as NodeHttp from "node:http";
 import { WebSocket } from "ws";
+import { PAVRA_FAMILY_DEVICE_PATH, PAVRA_FAMILY_MAX_BODY_BYTES } from "@t3tools/contracts";
 import { PAVRA_MAX_BODY, type PavraPacket } from "@t3tools/shared/pavra/relay";
 
 const httpRoutes =
@@ -63,6 +64,11 @@ export function validateRoute(origin: string, packet: HttpPacket | SocketPacket)
       packet.protocols.some((p) => p.length > 256)
     )
       throw new TypeError("Unsupported socket route.");
+  } else if (url.pathname === PAVRA_FAMILY_DEVICE_PATH) {
+    // Validate the envelope before the relay allocates a body buffer.
+    if (packet.method !== "POST" || url.search || packet.size > PAVRA_FAMILY_MAX_BODY_BYTES) {
+      throw new TypeError("Unsupported HTTP route.");
+    }
   } else {
     if (
       !httpRoutes.test(url.pathname) ||
@@ -87,7 +93,9 @@ function localHeaders(url: URL, source: Readonly<Record<string, string>> = {}) {
     if (requestHeaders.has(name)) headers[name] = value;
   }
   if (
-    (url.pathname === "/oauth/token" && !headers.dpop) ||
+    ((url.pathname === "/oauth/token" || url.pathname === PAVRA_FAMILY_DEVICE_PATH) &&
+      !headers.dpop) ||
+    (url.pathname === PAVRA_FAMILY_DEVICE_PATH && headers.authorization !== undefined) ||
     (headers.authorization && (!/^DPoP /i.test(headers.authorization) || !headers.dpop))
   ) {
     throw new TypeError("Pavra requires a signed device request.");

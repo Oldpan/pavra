@@ -13,8 +13,9 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom, type AsyncResult, type AtomRegistry } from "effect/reactivity";
+import { Atom, type AsyncResult } from "effect/reactivity";
 import { EnvironmentRpcUnavailableError, isRpcClientError } from "../rpc/client.ts";
 import { sameData } from "../state/sameData.ts";
 import {
@@ -188,15 +189,6 @@ function isTransientMemberTransportFailure(cause: Cause.Cause<unknown>): boolean
   );
 }
 
-function isNodeObserved(node: AtomRegistry.Node<unknown> | undefined): boolean {
-  if (node === undefined || node.currentState() === "removed") return false;
-  if (node.listeners.size > 0) return true;
-  for (const child of node.children) {
-    if (isNodeObserved(child)) return true;
-  }
-  return false;
-}
-
 type TaskDetailsResult = AsyncResult.AsyncResult<PavraTaskDetails | null, unknown>;
 type TaskDetailsAtom = Atom.Atom<TaskDetailsResult>;
 
@@ -209,37 +201,18 @@ export function createTaskWorkerLinksAtom(deps: {
   task: TaskWorkerLookup | null,
 ) => Atom.Atom<readonly PavraTaskWorkerLink[]> {
   const empty = Atom.make<readonly PavraTaskWorkerLink[]>([]);
-  const ownRefreshWaiting = new WeakSet<TaskDetailsResult>();
-  let refreshingMemberAtom: TaskDetailsAtom | null = null;
-  // Keeps polling strictly bound to an observed personal task panel without
-  // overlapping slow in-flight reads or clearing existing links mid-refresh.
-  const scheduleMemberRefresh = Atom.family((memberAtom: TaskDetailsAtom) => {
-    const trigger: Atom.Atom<void> = Atom.transform(memberAtom, (get): void => {
-      if (get(memberAtom).waiting) return;
-      let active = true;
-      let handle: ReturnType<typeof setTimeout> | undefined;
-      get.addFinalizer(() => {
-        active = false;
-        if (handle !== undefined) clearTimeout(handle);
-      });
-      // oxlint-disable-next-line effecttsgo/global-timers -- Mirrors `Atom.withRefresh`, outside an Effect runtime.
-      handle = setTimeout(() => {
-        handle = undefined;
-        if (!active || !isNodeObserved(get.registry.getNodes().get(trigger))) return;
-        if (get.once(memberAtom).waiting) return;
-        refreshingMemberAtom = memberAtom;
-        try {
-          get.refresh(memberAtom);
-          const next = get.once(memberAtom);
-          if (next._tag === "Success" && next.waiting) ownRefreshWaiting.add(next);
-        } finally {
-          refreshingMemberAtom = null;
-        }
-        if (active) get.refreshSelf();
-      }, TASK_WORKER_REFRESH_INTERVAL_MS);
-    }).pipe(Atom.setIdleTTL(0));
-    return trigger;
-  });
+  // Recheck only the current member task. The host can stay "working" while another
+  // project thread starts. A pending refresh may keep the last confirmed value of this query.
+  const refreshMember = Atom.family((details: TaskDetailsAtom) =>
+    Atom.transform(details, (get): PavraTaskDetails | null => {
+      const current = get(details);
+      if (current.waiting) return Option.getOrNull(get.self<PavraTaskDetails | null>());
+      // oxlint-disable-next-line effecttsgo/global-timers -- Mirrors Atom.withRefresh outside the Effect runtime.
+      const timer = setTimeout(() => get.refresh(details), TASK_WORKER_REFRESH_INTERVAL_MS);
+      get.addFinalizer(() => clearTimeout(timer));
+      return current._tag === "Success" ? current.value : null;
+    }).pipe(Atom.setIdleTTL(0)),
+  );
   const links = Atom.family((key: string) => {
     const [environmentId, threadId, sourceLookup, summaryMachineId, machineRemoved] = JSON.parse(
       key,
@@ -316,23 +289,15 @@ export function createTaskWorkerLinksAtom(deps: {
       if (!get(deps.canRead(target.environmentId))) return [];
       const memberAtom = deps.details(target, memberLookup);
       const memberResult = get(memberAtom);
-      const keepDuringOwnRefresh =
-        memberResult._tag === "Success" &&
-        memberResult.waiting &&
-        (refreshingMemberAtom === memberAtom || ownRefreshWaiting.has(memberResult));
-      if (keepDuringOwnRefresh) ownRefreshWaiting.add(memberResult);
-
       if (memberResult._tag === "Failure") {
         if (sourceCanRefresh && isTransientMemberTransportFailure(memberResult.cause)) {
-          get(scheduleMemberRefresh(memberAtom));
+          get(refreshMember(memberAtom));
         }
         return [];
       }
 
       const member =
-        memberResult._tag === "Success" &&
-        (!memberResult.waiting || keepDuringOwnRefresh) &&
-        memberResult.value?.id === taskId
+        memberResult._tag === "Success" && memberResult.value?.id === taskId
           ? memberResult.value
           : null;
       // Member supervisor projections normally omit machineId; reject only an explicit contradiction.
@@ -343,12 +308,11 @@ export function createTaskWorkerLinksAtom(deps: {
       ) {
         return [];
       }
-      if (
-        sourceCanRefresh &&
-        (member.status === undefined || isDeliveredActiveStatus(member.status))
-      ) {
-        get(scheduleMemberRefresh(memberAtom));
-      }
+      const confirmed =
+        sourceCanRefresh && (member.status === undefined || isDeliveredActiveStatus(member.status))
+          ? get(refreshMember(memberAtom))
+          : null;
+      if (memberResult.waiting && confirmed !== member) return [];
       return toWorkerLinks(target.environmentId, member.workers);
     }).pipe(Atom.setIdleTTL(0), Atom.withEquality(sameData));
   });

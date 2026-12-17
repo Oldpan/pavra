@@ -13,6 +13,7 @@ import {
 import type { PavraResultChange, PavraTaskSummary, PavraWorkResult } from "@t3tools/contracts";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
@@ -38,6 +39,7 @@ import {
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 const noReports: readonly PavraTaskSummary[] = [];
+const noOverview = Atom.make(AsyncResult.initial<never, never>());
 const UNLINK_GOAL_ID = "__pavra_unlink_goal__";
 const ALL_GOALS_ID = "__pavra_all_goals__";
 
@@ -66,22 +68,12 @@ export function AssistantResults({
   );
   const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
   if (!hasResults) return null;
-  if (tasksSupported && session.tasksSupported === true && canReadOverview) {
-    return (
-      <ResultsWithOverview
-        key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
-        session={session}
-        messages={messages}
-      />
-    );
-  }
   return (
-    <ResultsBody
+    <ResultsWithOverview
       key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
       session={session}
       messages={messages}
-      reports={noReports}
-      overviewState={null}
+      enabled={tasksSupported && session.tasksSupported === true && canReadOverview}
     />
   );
 }
@@ -89,18 +81,23 @@ export function AssistantResults({
 function ResultsWithOverview({
   session,
   messages,
+  enabled,
 }: {
   readonly session: AssistantSession;
   readonly messages: readonly AssistantMessage[];
+  readonly enabled: boolean;
 }) {
   const [cursors, setCursors] = useState<readonly (string | undefined)[]>([undefined]);
   const currentCursor = cursors[cursors.length - 1];
-  const overviewAtom = projectEnvironment.pavraWorkOverviewAtom(session.threadRef, currentCursor);
+  // Opening a project thread suspends reads without losing the selected filter or report page.
+  const overviewAtom = enabled
+    ? projectEnvironment.pavraWorkOverviewAtom(session.threadRef, currentCursor)
+    : noOverview;
   const progress = useAtomValue(overviewAtom);
   const retry = useAtomRefresh(overviewAtom);
 
   const overview =
-    progress._tag === "Success"
+    enabled && progress._tag === "Success"
       ? matchingWorkOverview(progress.value, session.threadRef.threadId)
       : null;
   const failed = progress._tag === "Failure" || (progress._tag === "Success" && overview === null);
@@ -127,7 +124,7 @@ function ResultsWithOverview({
       session={session}
       messages={messages}
       reports={overview?.reports ?? noReports}
-      overviewState={overviewState}
+      overviewState={enabled ? overviewState : null}
     />
   );
 }

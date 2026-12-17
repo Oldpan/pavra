@@ -526,6 +526,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
               setSelectedTask(null);
               // The T3 inspector can open beside this chat without taking focus.
               if (reason === "open-worker") {
+                setDrawer(null);
                 setSelectedGoalId(null);
                 setActivitySheet(null);
               }

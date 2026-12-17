@@ -204,3 +204,31 @@ export const PavraFamilyErrorResponse = Schema.Struct({
   error: PavraFamilyErrorCode,
 });
 export type PavraFamilyErrorResponse = typeof PavraFamilyErrorResponse.Type;
+
+/** Family administration failures retain the reason for localized clients. */
+export class PavraFamilyFailure extends Schema.TaggedError<PavraFamilyFailure>()(
+  "PavraFamilyFailure",
+  { code: PavraFamilyErrorCode },
+) {
+  override get message(): string {
+    switch (this.code) {
+      case "denied":
+        return "Family management is only available on the coordinator.";
+      case "limit":
+        return "Family invite or member limit reached.";
+      case "conflict":
+        return "Family state conflict.";
+      case "expired":
+        return "Family invitation has expired.";
+      case "revoked":
+        return "Family access has been revoked.";
+      case "used":
+        return "Family invitation was already used.";
+      case "invalid":
+      case "invalidCode":
+        return "Invalid family management request.";
+      case "unavailable":
+        return "Family service is currently unavailable.";
+    }
+  }
+}

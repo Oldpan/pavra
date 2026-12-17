@@ -76,7 +76,11 @@ import {
   PavraSpacePage,
   PavraSpacePageUpdate,
 } from "./pavraJournal.ts";
-import { PavraFamilyAdminInput, PavraFamilyAdminResult } from "./pavraFamily.ts";
+import {
+  PavraFamilyAdminInput,
+  PavraFamilyAdminResult,
+  PavraFamilyFailure,
+} from "./pavraFamily.ts";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import {
@@ -1978,7 +1982,7 @@ const WsPavraCancelTaskRpc = Rpc.make(WS_METHODS.pavraCancelTask, {
 const WsPavraFamilyAdminRpc = Rpc.make(WS_METHODS.pavraFamilyAdmin, {
   payload: PavraFamilyAdminInput,
   success: PavraFamilyAdminResult,
-  error: PavraError,
+  error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
 });
 
 const WsProjectsEnsureScratchRpc = Rpc.make(WS_METHODS.projectsEnsureScratch, {

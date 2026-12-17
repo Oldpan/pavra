@@ -3,7 +3,7 @@ import {
   GitCommandError,
   isPavraAgentThread,
   isPavraAssistantProject,
-  type PavraFamilyErrorCode,
+  PavraFamilyFailure,
   type PavraWorkspace,
   type PavraWorkspaceFrame,
   type OrchestrationV2CreationSource,
@@ -3607,28 +3607,6 @@ export const layerTerminalWsRpc = TerminalWsRpcGroup.toLayer(
   }),
 );
 
-const familyAdminFailureMessage = (code: PavraFamilyErrorCode): string => {
-  switch (code) {
-    case "denied":
-      return "Family management is only available on the coordinator.";
-    case "limit":
-      return "Family invite or member limit reached.";
-    case "conflict":
-      return "Family state conflict.";
-    case "expired":
-      return "Family invitation has expired.";
-    case "revoked":
-      return "Family access has been revoked.";
-    case "used":
-      return "Family invitation was already used.";
-    case "invalid":
-    case "invalidCode":
-      return "Invalid family management request.";
-    case "unavailable":
-      return "Family service is currently unavailable.";
-  }
-};
-
 export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
   Effect.gen(function* () {
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
@@ -3723,14 +3701,8 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
       [WS_METHODS.pavraFamilyAdmin]: (input) =>
         startup.enqueueCommand(pavraFamily.admin(input)).pipe(
           Effect.catchTags({
-            PavraFamilyFailure: (error) =>
-              Effect.fail(
-                new OrchestrationDispatchCommandError({
-                  message: error.message.trim() || familyAdminFailureMessage(error.code),
-                }),
-              ),
-            ServerRuntimeStartupError: (cause) =>
-              Effect.fail(new OrchestrationDispatchCommandError({ message: cause.message, cause })),
+            ServerRuntimeStartupError: () =>
+              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
           }),
         ),
     });

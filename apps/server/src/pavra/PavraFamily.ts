@@ -3,7 +3,8 @@ import {
   PAVRA_FAMILY_NAME_MAX,
   PavraFamilyAdminInput,
   type PavraFamilyAdminResult,
-  PavraFamilyErrorCode,
+  type PavraFamilyErrorCode,
+  PavraFamilyFailure,
   type PavraFamilyInvitation,
   PavraFamilyRequest,
   type PavraFamilySession,
@@ -57,16 +58,7 @@ import {
   type StoredPendingDevice,
 } from "./familyStore.ts";
 
-export class PavraFamilyFailure extends Schema.TaggedError<PavraFamilyFailure>()(
-  "PavraFamilyFailure",
-  {
-    code: PavraFamilyErrorCode,
-  },
-) {
-  override get message(): string {
-    return `Pavra family operation failed (${this.code}).`;
-  }
-}
+export { PavraFamilyFailure };
 
 export class PavraFamily extends Context.Service<
   PavraFamily,

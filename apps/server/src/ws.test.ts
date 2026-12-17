@@ -5598,11 +5598,15 @@ it.effect(
         AuthFilesystemReadScope,
         AuthFilesystemWriteScope,
       ]);
-      // Unbound standalone host denies family management cleanly via PavraFamilyFailure mapping.
+      // The client needs the typed denial to render the translated explanation.
       const unboundFamilyError = yield* fullOwner[WS_METHODS.pavraFamilyAdmin]({
         action: "list",
       }).pipe(Effect.flip);
-      assert.equal(unboundFamilyError._tag, "OrchestrationDispatchCommandError");
+      assert.include(unboundFamilyError, { _tag: "PavraFamilyFailure", code: "denied" });
+      assert.equal(
+        unboundFamilyError.message,
+        "Family management is only available on the coordinator.",
+      );
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );
 

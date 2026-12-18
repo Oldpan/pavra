@@ -344,6 +344,20 @@ export function applyWorkspaceChange(
         },
       };
     }
+    case "reorderGoal": {
+      const result = updateGoals(current.goals, change, threadId, now);
+      if (!result.ok) return result;
+      if (result.goals === current.goals) return { ok: true, changed: false, next: current };
+      return {
+        ok: true,
+        changed: true,
+        next: {
+          ...current,
+          revision: current.revision + 1,
+          goals: result.goals,
+        },
+      };
+    }
     case "goal":
     case "planGoal":
     case "goalReminder":

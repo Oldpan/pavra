@@ -15,7 +15,7 @@ type Goal = Goals[number];
 type Reminder = NonNullable<Goal["followUp"]>;
 type Change = Extract<
   PavraWorkspaceChange,
-  { action: "goal" | "planGoal" | "removeGoal" | "goalReminder" }
+  { action: "goal" | "planGoal" | "removeGoal" | "goalReminder" | "reorderGoal" }
 >;
 type Result =
   | { readonly ok: true; readonly goals: Goals }
@@ -117,6 +117,85 @@ function respond(
 
 export function updateGoals(goals: Goals, change: Change, threadId: ThreadId, now: string): Result {
   const existing = goals.find((row) => row.id === change.id);
+  if (change.action === "reorderGoal") {
+    if (!existing) return { ok: false, message: "Choose an existing goal." };
+    if (change.beforeId === change.id) return { ok: false, message: "Invalid goal position." };
+    const targetParentId = change.parentId;
+    let targetParent: Goal | undefined;
+    if (targetParentId !== null) {
+      if (targetParentId === change.id) {
+        return { ok: false, message: "A goal cannot be nested inside itself." };
+      }
+      targetParent = goals.find((row) => row.id === targetParentId);
+      if (
+        !targetParent ||
+        targetParent.parentId ||
+        (targetParent.completed && !existing.completed)
+      ) {
+        return { ok: false, message: "Choose an active top-level parent goal." };
+      }
+      if (goals.some((row) => row.parentId === change.id)) {
+        return { ok: false, message: "Cannot nest a goal that already has subgoals." };
+      }
+    }
+    if (change.beforeId !== null) {
+      const anchor = goals.find((row) => row.id === change.beforeId);
+      if (
+        !anchor ||
+        (anchor.parentId ?? null) !== targetParentId ||
+        (targetParentId === null && anchor.completed !== existing.completed)
+      ) {
+        return { ok: false, message: "Choose a sibling in the same goal group." };
+      }
+    }
+    const nextSpaceId = targetParent ? targetParent.spaceId : existing.spaceId;
+    const parentChanged = (existing.parentId ?? null) !== targetParentId;
+    const spaceChanged = existing.spaceId !== nextSpaceId;
+    if (!parentChanged && !spaceChanged) {
+      const siblings = goals.filter(
+        (row) =>
+          (row.parentId ?? null) === targetParentId &&
+          (targetParentId !== null || row.completed === existing.completed),
+      );
+      const currentIdx = siblings.findIndex((row) => row.id === existing.id);
+      if (
+        (change.beforeId === null && currentIdx === siblings.length - 1) ||
+        (change.beforeId !== null && siblings[currentIdx + 1]?.id === change.beforeId)
+      ) {
+        return { ok: true, goals };
+      }
+    }
+    const { parentId: _previousParent, ...base } = existing;
+    const moved: Goal = {
+      ...base,
+      spaceId: nextSpaceId,
+      ...(targetParentId !== null ? { parentId: targetParentId } : {}),
+      updatedAt: parentChanged || spaceChanged ? now : existing.updatedAt,
+    };
+    const remaining = goals.filter((row) => row.id !== change.id);
+    let insertAt: number;
+    if (change.beforeId !== null) {
+      insertAt = remaining.findIndex((row) => row.id === change.beforeId);
+    } else if (targetParentId !== null) {
+      let lastSibling = -1;
+      for (let index = remaining.length - 1; index >= 0; index -= 1) {
+        if (remaining[index]!.parentId === targetParentId) {
+          lastSibling = index;
+          break;
+        }
+      }
+      if (lastSibling >= 0) {
+        insertAt = lastSibling + 1;
+      } else {
+        const parentIndex = remaining.findIndex((row) => row.id === targetParentId);
+        insertAt = parentIndex >= 0 ? parentIndex + 1 : remaining.length;
+      }
+    } else {
+      insertAt = remaining.length;
+    }
+    const nextGoals = [...remaining.slice(0, insertAt), moved, ...remaining.slice(insertAt)];
+    return { ok: true, goals: nextGoals };
+  }
   if (change.action === "removeGoal") {
     if (!existing) return { ok: true, goals };
     // Keep child goals, their source links and their own reminders.

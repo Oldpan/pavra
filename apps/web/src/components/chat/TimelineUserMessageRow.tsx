@@ -1150,9 +1150,7 @@ function UserTimelineRow({
       <div
         className={cn(
           "relative min-w-0 text-message-foreground",
-          personalUserBubble
-            ? "max-w-[88%] rounded-3xl rounded-br-md sm:max-w-[78%]"
-            : "max-w-[80%] rounded-2xl",
+          personalUserBubble ? "max-w-[88%] rounded-3xl sm:max-w-[78%]" : "max-w-[80%] rounded-2xl",
           (mediaAboveText || filesAboveText || row.groupedWithPrevious) && "rounded-tr-md",
           row.groupedWithNext && "rounded-br-md",
           BUBBLE_CHIP_CLASS_NAME,

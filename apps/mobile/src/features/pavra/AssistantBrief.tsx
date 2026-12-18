@@ -1,3 +1,4 @@
+import * as Haptics from "expo-haptics";
 import type { MenuAction } from "@react-native-menu/menu";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
@@ -24,6 +25,7 @@ import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
+import Animated, { LinearTransition, ReduceMotion } from "react-native-reanimated";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
@@ -510,6 +512,7 @@ export function BriefItemRow({
   const openSource = () => openBriefItemSource(item, session, copy.unavailable);
 
   const toggleSave = () => {
+    void Haptics.selectionAsync();
     if (activity) void session.save(saveChange(activity.source, activity.text, saved));
   };
 
@@ -643,7 +646,14 @@ export function BriefItemRow({
   }
 
   return (
-    <View className="border-b border-border-subtle pt-4 pb-2.5">
+    <Animated.View
+      layout={LinearTransition.duration(180).reduceMotion(ReduceMotion.System)}
+      className="mb-2.5 rounded-2xl border px-3.5 pt-3.5 pb-2"
+      style={{
+        backgroundColor: theme.assistantBubble,
+        borderColor: theme.assistantBubbleBorder,
+      }}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={isUnread ? `${item.title} · ${bCopy.unread}` : item.title}
@@ -855,7 +865,7 @@ export function BriefItemRow({
           </>
         )}
       </View>
-    </View>
+    </Animated.View>
   );
 }
 

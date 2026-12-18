@@ -448,7 +448,7 @@ function AuthorizedJournalFeedPage({
                   <p className="my-8 text-muted-foreground">{briefEmptyCopy}</p>
                 ) : (
                   <>
-                    <div className="divide-y divide-border">
+                    <div className="flex flex-col gap-3">
                       {briefItems.slice(0, limit).map((item) => {
                         const activeFeedback = feedbackMap.get(item.id) ?? null;
                         const itemIsIdea =

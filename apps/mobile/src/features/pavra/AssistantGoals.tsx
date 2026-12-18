@@ -1,3 +1,4 @@
+import * as Haptics from "expo-haptics";
 import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
@@ -10,6 +11,10 @@ import {
 } from "@t3tools/client-runtime/pavra/tracking";
 import {
   applyGoalAction,
+  canNestGoal,
+  canPromoteGoal,
+  canReorderGoals,
+  computeSiblingReorderTarget,
   defaultGoalSchedule,
   localGoalTime,
   goalActions,
@@ -30,9 +35,19 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
+import { useGT, useMessages } from "gt-react-native";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Keyboard, Pressable, View } from "react-native";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import Animated, {
+  Easing,
+  LinearTransition,
+  ReduceMotion,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withTiming,
+} from "react-native-reanimated";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
@@ -87,6 +102,112 @@ export function GoalProgressBadge({ progress }: { readonly progress: PavraGoalCh
   );
 }
 
+interface GoalDragState {
+  readonly id: string;
+  readonly groupKey: string;
+  readonly parentId: string | null;
+  readonly orderedIds: readonly string[];
+  readonly fromIndex: number;
+  readonly targetIndex: number;
+  readonly offsetY: number;
+}
+
+function GoalDisclosureChevron({ collapsed }: { readonly collapsed: boolean }) {
+  const rotation = useSharedValue(collapsed ? -90 : 0);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Rotates subgoal disclosure chevron 200ms between collapsed (-90deg) and expanded (0deg).
+  useEffect(() => {
+    rotation.set(
+      withTiming(collapsed ? -90 : 0, {
+        duration: 200,
+        easing: Easing.out(Easing.cubic),
+        reduceMotion: ReduceMotion.System,
+      }),
+    );
+  }, [collapsed, rotation]);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${rotation.value}deg` }],
+  }));
+
+  return (
+    <Animated.View style={animatedStyle}>
+      <SymbolView name="chevron.down" size={12} tintColorClassName="accent-foreground-muted" />
+    </Animated.View>
+  );
+}
+
+function GoalDragHandle(props: {
+  readonly title: string;
+  readonly disabled?: boolean;
+  readonly canMoveUp: boolean;
+  readonly canMoveDown: boolean;
+  readonly onStart: () => void;
+  readonly onMove: (translationY: number) => void;
+  readonly onEnd: (translationY: number, cancelled: boolean) => void;
+  readonly onStep: (direction: "up" | "down") => void;
+}) {
+  const gt = useGT();
+  const activeRef = useRef(false);
+  const onStart = useEffectEvent(() => {
+    if (props.disabled) return;
+    activeRef.current = true;
+    props.onStart();
+  });
+  const onMove = useEffectEvent((translationY: number) => {
+    if (!activeRef.current) return;
+    props.onMove(translationY);
+  });
+  const onEnd = useEffectEvent((translationY: number, cancelled: boolean) => {
+    if (!activeRef.current) return;
+    activeRef.current = false;
+    props.onEnd(translationY, cancelled);
+  });
+  const [gesture] = useState(() =>
+    Gesture.Pan()
+      .minDistance(4)
+      .shouldCancelWhenOutside(false)
+      .runOnJS(true)
+      .onStart(() => onStart())
+      .onUpdate((event) => onMove(event.translationY))
+      .onFinalize((event, success) => onEnd(event.translationY, !success)),
+  );
+  return (
+    <GestureDetector gesture={gesture}>
+      <View
+        collapsable={false}
+        accessible
+        accessibilityRole="adjustable"
+        accessibilityState={{ disabled: props.disabled === true }}
+        accessibilityLabel={gt`Reorder ${{ item: props.title }}`}
+        accessibilityActions={
+          props.disabled
+            ? []
+            : [
+                ...(props.canMoveUp ? [{ name: "decrement", label: gt`Move up` }] : []),
+                ...(props.canMoveDown ? [{ name: "increment", label: gt`Move down` }] : []),
+              ]
+        }
+        onAccessibilityAction={({ nativeEvent }) => {
+          if (props.disabled) return;
+          if (nativeEvent.actionName === "decrement" && props.canMoveUp) props.onStep("up");
+          if (nativeEvent.actionName === "increment" && props.canMoveDown) props.onStep("down");
+        }}
+        className={cn(
+          "h-12 w-8 items-center justify-center",
+          props.disabled ? "opacity-25" : "opacity-55",
+        )}
+      >
+        <SymbolView
+          name="line.3.horizontal"
+          size={16}
+          tintColorClassName="accent-foreground-muted"
+        />
+      </View>
+    </GestureDetector>
+  );
+}
+
 export function AssistantGoals({
   session,
   tasksSupported = false,
@@ -96,18 +217,93 @@ export function AssistantGoals({
   readonly tasksSupported?: boolean;
   readonly tasks?: readonly PavraTaskSummary[];
 }) {
+  const gt = useGT();
   const copy = pavraWorkspaceCopy(useMessages());
+  const theme = usePersonalChatTheme();
   const [limit, setLimit] = useState(8);
+  const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => new Set());
+  const [drag, setDrag] = useState<GoalDragState | null>(null);
+  const [reordering, setReordering] = useState(false);
+  const rowHeightsRef = useRef<Map<string, number>>(new Map());
   const canLinkTasks =
     tasksSupported && session.workspace.activity?.threadId === session.threadRef.threadId;
   const links = canLinkTasks ? (session.workspace.activity?.links ?? noLinks) : noLinks;
   const archived = session.workspace.chats.some(
     (row) => row.threadId === session.threadRef.threadId && row.archived,
   );
+  const reorderCapable = canReorderGoals(session);
   const visibleTasks = canLinkTasks ? tasks : noTasks;
+
+  const commitReorder = async (
+    id: string,
+    parentId: string | null,
+    orderedIds: readonly string[],
+    fromIndex: number,
+    toIndex: number,
+  ) => {
+    const target = computeSiblingReorderTarget(orderedIds, fromIndex, toIndex);
+    if (!target) return;
+    setReordering(true);
+    await session
+      .save({
+        action: "reorderGoal",
+        id,
+        parentId,
+        beforeId: target.beforeId,
+      })
+      .catch(() => false);
+    setReordering(false);
+  };
+
+  const computeTargetIndex = (
+    orderedIds: readonly string[],
+    fromIndex: number,
+    translationY: number,
+  ) => {
+    if (orderedIds.length <= 1) return fromIndex;
+    let accumulated = 0;
+    let cursor = fromIndex;
+    if (translationY > 0) {
+      while (cursor < orderedIds.length - 1) {
+        const nextHeight = rowHeightsRef.current.get(orderedIds[cursor + 1]!) ?? 64;
+        if (translationY >= accumulated + nextHeight * 0.5) {
+          accumulated += nextHeight;
+          cursor += 1;
+        } else {
+          break;
+        }
+      }
+    } else if (translationY < 0) {
+      while (cursor > 0) {
+        const prevHeight = rowHeightsRef.current.get(orderedIds[cursor - 1]!) ?? 64;
+        if (-translationY >= accumulated + prevHeight * 0.5) {
+          accumulated += prevHeight;
+          cursor -= 1;
+        } else {
+          break;
+        }
+      }
+    }
+    return cursor;
+  };
+
+  const toggleSubgoals = (parentId: string) => {
+    void Haptics.selectionAsync();
+    setCollapsedParents((current) => {
+      const next = new Set(current);
+      if (next.has(parentId)) next.delete(parentId);
+      else next.add(parentId);
+      return next;
+    });
+  };
+
   return [false, true].map((completed) => {
     const groups = goalGroups(session.workspace, completed);
     if (!groups.length) return null;
+    const visibleGroups = groups.slice(0, limit);
+    const groupKey = completed ? "done" : "active";
+    const allTopIds = groups.map((item) => item.goal.id);
+    const visibleTopIds = visibleGroups.map((item) => item.goal.id);
     return (
       <View key={String(completed)} className="mb-4">
         <View className="mb-2 min-h-11 flex-row items-center gap-2">
@@ -127,37 +323,259 @@ export function AssistantGoals({
           </Text>
           <Text className="text-sm text-foreground-muted">{groups.length}</Text>
         </View>
-        {groups.slice(0, limit).map(({ goal, subgoals, done, locked }) => (
-          <View key={goal.id} className="mb-3">
-            <GoalRow
-              session={session}
-              goal={goal}
-              locked={locked}
-              progress={subgoals.length ? done + " / " + subgoals.length : null}
-              canLinkTasks={canLinkTasks}
-              archived={archived}
-              links={links}
-              tasks={visibleTasks}
-            />
-            {subgoals.length ? (
-              <View className="ml-3 border-l border-border-subtle pl-3">
-                {subgoals.map((child) => (
-                  <GoalRow
-                    key={child.id}
-                    session={session}
-                    goal={child}
-                    locked={completed}
-                    progress={null}
-                    canLinkTasks={canLinkTasks}
-                    archived={archived}
-                    links={links}
-                    tasks={visibleTasks}
-                  />
-                ))}
-              </View>
-            ) : null}
-          </View>
-        ))}
+        {visibleGroups.map(({ goal, subgoals, done, locked }, index) => {
+          const isCollapsed = collapsedParents.has(goal.id);
+          const isDraggingThis = drag?.id === goal.id;
+          const showDropBefore =
+            drag !== null &&
+            drag.groupKey === groupKey &&
+            drag.id !== goal.id &&
+            drag.targetIndex === index &&
+            drag.fromIndex > index;
+          const showDropAfter =
+            drag !== null &&
+            drag.groupKey === groupKey &&
+            drag.id !== goal.id &&
+            drag.targetIndex === index &&
+            drag.fromIndex < index;
+          const subgoalIds = subgoals.map((child) => child.id);
+          return (
+            <Animated.View
+              key={goal.id}
+              layout={
+                drag === null
+                  ? LinearTransition.duration(200).reduceMotion(ReduceMotion.System)
+                  : undefined
+              }
+              onLayout={(event) => {
+                rowHeightsRef.current.set(goal.id, event.nativeEvent.layout.height);
+              }}
+              className="relative mb-3"
+              style={
+                isDraggingThis
+                  ? {
+                      zIndex: 20,
+                      transform: [{ translateY: drag.offsetY }, { scale: 1.02 }],
+                      backgroundColor: theme.assistantBubble,
+                      borderRadius: 16,
+                      paddingHorizontal: 6,
+                      shadowColor: "#000000",
+                      shadowOpacity: 0.18,
+                      shadowRadius: 10,
+                      shadowOffset: { width: 0, height: 4 },
+                      elevation: 6,
+                    }
+                  : undefined
+              }
+            >
+              {showDropBefore ? (
+                <View
+                  pointerEvents="none"
+                  className="absolute inset-x-0 -top-1.5 h-0.5 rounded-full bg-primary"
+                />
+              ) : null}
+              <GoalRow
+                session={session}
+                goal={goal}
+                locked={locked}
+                progress={null}
+                canLinkTasks={canLinkTasks}
+                archived={archived}
+                links={links}
+                tasks={visibleTasks}
+                reorderEnabled={reorderCapable && visibleTopIds.length > 1}
+                reorderBusy={reordering}
+                canMoveUp={index > 0}
+                canMoveDown={index < visibleTopIds.length - 1}
+                onDragStart={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  setDrag({
+                    id: goal.id,
+                    groupKey,
+                    parentId: null,
+                    orderedIds: visibleTopIds,
+                    fromIndex: index,
+                    targetIndex: index,
+                    offsetY: 0,
+                  });
+                }}
+                onDragMove={(translationY) => {
+                  setDrag((current) => {
+                    if (!current || current.id !== goal.id) return current;
+                    const nextTarget = computeTargetIndex(
+                      current.orderedIds,
+                      current.fromIndex,
+                      translationY,
+                    );
+                    if (nextTarget !== current.targetIndex) {
+                      void Haptics.selectionAsync();
+                    }
+                    return { ...current, targetIndex: nextTarget, offsetY: translationY };
+                  });
+                }}
+                onDragEnd={(translationY, cancelled) => {
+                  const targetIndex = computeTargetIndex(visibleTopIds, index, translationY);
+                  setDrag(null);
+                  if (!cancelled && targetIndex !== index) {
+                    void commitReorder(goal.id, null, allTopIds, index, targetIndex);
+                  }
+                }}
+                onStepMove={(direction) => {
+                  const nextIndex = direction === "up" ? index - 1 : index + 1;
+                  void commitReorder(goal.id, null, allTopIds, index, nextIndex);
+                }}
+              />
+              {subgoals.length ? (
+                <View className="ml-3">
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: !isCollapsed }}
+                    accessibilityLabel={isCollapsed ? gt`Show subgoals` : gt`Hide subgoals`}
+                    onPress={() => toggleSubgoals(goal.id)}
+                    className="mb-1 flex-row items-center gap-1.5 py-1 pl-2 active:opacity-60"
+                  >
+                    <GoalDisclosureChevron collapsed={isCollapsed} />
+                    <Text className="font-t3-medium text-xs text-foreground-muted tabular-nums">
+                      {`${done} / ${subgoals.length}`}
+                    </Text>
+                  </Pressable>
+                  {!isCollapsed ? (
+                    <View className="border-l border-border-subtle pl-3">
+                      {subgoals.map((child, childIndex) => {
+                        const childGroupKey = `sub:${goal.id}`;
+                        const isDraggingChild = drag?.id === child.id;
+                        const childDropBefore =
+                          drag !== null &&
+                          drag.groupKey === childGroupKey &&
+                          drag.id !== child.id &&
+                          drag.targetIndex === childIndex &&
+                          drag.fromIndex > childIndex;
+                        const childDropAfter =
+                          drag !== null &&
+                          drag.groupKey === childGroupKey &&
+                          drag.id !== child.id &&
+                          drag.targetIndex === childIndex &&
+                          drag.fromIndex < childIndex;
+                        return (
+                          <View
+                            key={child.id}
+                            className="relative"
+                            onLayout={(event) => {
+                              rowHeightsRef.current.set(child.id, event.nativeEvent.layout.height);
+                            }}
+                            style={
+                              isDraggingChild
+                                ? {
+                                    zIndex: 20,
+                                    transform: [{ translateY: drag.offsetY }, { scale: 1.02 }],
+                                    backgroundColor: theme.assistantBubble,
+                                    borderRadius: 14,
+                                    paddingHorizontal: 4,
+                                    elevation: 5,
+                                  }
+                                : undefined
+                            }
+                          >
+                            {childDropBefore ? (
+                              <View
+                                pointerEvents="none"
+                                className="absolute inset-x-0 -top-0.5 h-0.5 rounded-full bg-primary"
+                              />
+                            ) : null}
+                            <GoalRow
+                              session={session}
+                              goal={child}
+                              locked={completed}
+                              progress={null}
+                              canLinkTasks={canLinkTasks}
+                              archived={archived}
+                              links={links}
+                              tasks={visibleTasks}
+                              reorderEnabled={reorderCapable && subgoalIds.length > 1}
+                              reorderBusy={reordering}
+                              canMoveUp={childIndex > 0}
+                              canMoveDown={childIndex < subgoalIds.length - 1}
+                              onDragStart={() => {
+                                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                setDrag({
+                                  id: child.id,
+                                  groupKey: childGroupKey,
+                                  parentId: goal.id,
+                                  orderedIds: subgoalIds,
+                                  fromIndex: childIndex,
+                                  targetIndex: childIndex,
+                                  offsetY: 0,
+                                });
+                              }}
+                              onDragMove={(translationY) => {
+                                setDrag((current) => {
+                                  if (!current || current.id !== child.id) return current;
+                                  const nextTarget = computeTargetIndex(
+                                    current.orderedIds,
+                                    current.fromIndex,
+                                    translationY,
+                                  );
+                                  if (nextTarget !== current.targetIndex) {
+                                    void Haptics.selectionAsync();
+                                  }
+                                  return {
+                                    ...current,
+                                    targetIndex: nextTarget,
+                                    offsetY: translationY,
+                                  };
+                                });
+                              }}
+                              onDragEnd={(translationY, cancelled) => {
+                                const targetIndex = computeTargetIndex(
+                                  subgoalIds,
+                                  childIndex,
+                                  translationY,
+                                );
+                                setDrag(null);
+                                if (!cancelled && targetIndex !== childIndex) {
+                                  void commitReorder(
+                                    child.id,
+                                    goal.id,
+                                    subgoalIds,
+                                    childIndex,
+                                    targetIndex,
+                                  );
+                                }
+                              }}
+                              onStepMove={(direction) => {
+                                const nextIndex =
+                                  direction === "up" ? childIndex - 1 : childIndex + 1;
+                                void commitReorder(
+                                  child.id,
+                                  goal.id,
+                                  subgoalIds,
+                                  childIndex,
+                                  nextIndex,
+                                );
+                              }}
+                            />
+                            {childDropAfter ? (
+                              <View
+                                pointerEvents="none"
+                                className="absolute inset-x-0 -bottom-0.5 h-0.5 rounded-full bg-primary"
+                              />
+                            ) : null}
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+              {showDropAfter ? (
+                <View
+                  pointerEvents="none"
+                  className="absolute inset-x-0 -bottom-1.5 h-0.5 rounded-full bg-primary"
+                />
+              ) : null}
+            </Animated.View>
+          );
+        })}
         {groups.length > limit ? (
           <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 12)} />
         ) : null}
@@ -167,6 +585,8 @@ export function AssistantGoals({
 }
 
 const TASK_LINK_EVENT_PREFIX = "pavra-goal-task:";
+const GOAL_NEST_EVENT_PREFIX = "pavra-goal-nest:";
+const GOAL_PROMOTE_EVENT = "pavra-goal-promote";
 const GOAL_DETAIL_EVENT = "pavra-goal-detail";
 
 function GoalRow({
@@ -178,6 +598,14 @@ function GoalRow({
   archived,
   links,
   tasks,
+  reorderEnabled = false,
+  reorderBusy = false,
+  canMoveUp = false,
+  canMoveDown = false,
+  onDragStart,
+  onDragMove,
+  onDragEnd,
+  onStepMove,
 }: {
   readonly session: AssistantSession;
   readonly goal: AssistantGoal;
@@ -187,7 +615,16 @@ function GoalRow({
   readonly archived: boolean;
   readonly links: readonly PavraGoalTaskLink[];
   readonly tasks: readonly PavraTaskSummary[];
+  readonly reorderEnabled?: boolean;
+  readonly reorderBusy?: boolean;
+  readonly canMoveUp?: boolean;
+  readonly canMoveDown?: boolean;
+  readonly onDragStart?: () => void;
+  readonly onDragMove?: (translationY: number) => void;
+  readonly onDragEnd?: (translationY: number, cancelled: boolean) => void;
+  readonly onStepMove?: (direction: "up" | "down") => void;
 }) {
+  const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const aCopy = pavraActivityCopy(m);
@@ -197,6 +634,11 @@ function GoalRow({
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
   const mounted = useRef(false);
+  const checkScale = useSharedValue(1);
+
+  const checkAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: checkScale.value }],
+  }));
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async save completions after navigating away from the goals tab.
   useEffect(() => {
@@ -237,6 +679,16 @@ function GoalRow({
 
   const submit = async (action: (typeof actions)[number] | "toggle") => {
     if (inFlight.current) return;
+    if (action === "toggle") {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      checkScale.set(
+        withSequence(
+          withTiming(0.84, { duration: 75, reduceMotion: ReduceMotion.System }),
+          withTiming(1.1, { duration: 110, reduceMotion: ReduceMotion.System }),
+          withTiming(1, { duration: 100, reduceMotion: ReduceMotion.System }),
+        ),
+      );
+    }
     inFlight.current = true;
     setPending(true);
     await Promise.resolve(
@@ -244,6 +696,20 @@ function GoalRow({
         ? session.save(toggleGoal(goal))
         : applyGoalAction(session, goal, action, copy),
     )
+      .catch(() => false)
+      .finally(() => {
+        inFlight.current = false;
+        if (mounted.current) setPending(false);
+      });
+  };
+
+  const reparentGoal = async (parentId: string | null) => {
+    if (inFlight.current || !canReorderGoals(session)) return;
+    void Haptics.selectionAsync();
+    inFlight.current = true;
+    setPending(true);
+    await session
+      .save({ action: "reorderGoal", id: goal.id, parentId, beforeId: null })
       .catch(() => false)
       .finally(() => {
         inFlight.current = false;
@@ -264,10 +730,35 @@ function GoalRow({
       });
   };
 
+  const canReparent = canReorderGoals(session);
+  const nestTargets = canReparent
+    ? session.workspace.goals.filter((candidate) =>
+        canNestGoal(session.workspace, goal.id, candidate.id),
+      )
+    : [];
+
   const menuActions: MenuAction[] = [
     ...(session.openGoal ? [{ id: GOAL_DETAIL_EVENT, title: tCopy.detail }] : []),
     ...actions.map((action) => ({ id: action, title: copy[action] })),
   ];
+  if (canReparent && canPromoteGoal(goal)) {
+    menuActions.push({
+      id: GOAL_PROMOTE_EVENT,
+      title: gt`Move to top level`,
+      image: "arrow.turn.left.up",
+    });
+  }
+  if (nestTargets.length > 0) {
+    menuActions.push({
+      id: "pavra-goal-nest-menu",
+      title: gt`Move into goal`,
+      image: "arrow.uturn.forward",
+      subactions: nestTargets.map((target) => ({
+        id: GOAL_NEST_EVENT_PREFIX + target.id,
+        title: target.title,
+      })),
+    });
+  }
   if (linkableTasks.length > 0) {
     menuActions.push({
       id: "pavra-goal-link-menu",
@@ -283,6 +774,18 @@ function GoalRow({
 
   return (
     <View className="flex-row items-start">
+      {reorderEnabled && onDragStart && onDragMove && onDragEnd && onStepMove ? (
+        <GoalDragHandle
+          title={goal.title}
+          disabled={reorderBusy}
+          canMoveUp={canMoveUp}
+          canMoveDown={canMoveDown}
+          onStart={onDragStart}
+          onMove={onDragMove}
+          onEnd={onDragEnd}
+          onStep={onStepMove}
+        />
+      ) : null}
       <Pressable
         accessibilityRole="checkbox"
         accessibilityState={{ checked: goal.completed, disabled: locked || pending }}
@@ -292,7 +795,9 @@ function GoalRow({
         disabled={locked || pending}
         onPress={() => void submit("toggle")}
       >
-        <Check color={theme.timestampColor} size={24} />
+        <Animated.View style={checkAnimatedStyle}>
+          <Check color={theme.timestampColor} size={24} />
+        </Animated.View>
       </Pressable>
       <View className="min-w-0 flex-1">
         <Pressable
@@ -447,6 +952,17 @@ function GoalRow({
         onPressAction={({ nativeEvent: { event } }) => {
           if (event === GOAL_DETAIL_EVENT) {
             openGoal();
+            return;
+          }
+          if (event === GOAL_PROMOTE_EVENT) {
+            void reparentGoal(null);
+            return;
+          }
+          if (event.startsWith(GOAL_NEST_EVENT_PREFIX)) {
+            const parentId = event.slice(GOAL_NEST_EVENT_PREFIX.length);
+            if (nestTargets.some((target) => target.id === parentId)) {
+              void reparentGoal(parentId);
+            }
             return;
           }
           if (event.startsWith(TASK_LINK_EVENT_PREFIX)) {

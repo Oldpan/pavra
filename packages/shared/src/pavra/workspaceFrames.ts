@@ -90,6 +90,7 @@ export function workspaceFrame(
     !previous ||
     previous.mainThreadId !== next.mainThreadId ||
     previous.goalTracking !== next.goalTracking ||
+    previous.goalReorder !== next.goalReorder ||
     previous.activity?.threadId !== next.activity?.threadId ||
     previous.tracking?.threadId !== next.tracking?.threadId ||
     !!previous.tracking?.suggestions !== !!next.tracking?.suggestions ||

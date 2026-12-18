@@ -1,4 +1,4 @@
-export const PERSONAL_FEED_TIMESTAMP_GAP_MS = 5 * 60 * 1000;
+export const PERSONAL_FEED_TIMESTAMP_GAP_MS = 30 * 60 * 1000;
 
 export interface PersonalTimestampRowCandidate {
   readonly id: string;
@@ -6,7 +6,7 @@ export interface PersonalTimestampRowCandidate {
   readonly isVisibleMessage: boolean;
 }
 
-/** Returns row IDs that begin a new centered time group (first message, day change, or 5m gap). */
+/** Returns row IDs that begin a new centered time group (first message, day change, or 30m gap). */
 export function computePersonalTimestampRowIds(
   rows: ReadonlyArray<PersonalTimestampRowCandidate>,
   options?: { readonly gapMs?: number; readonly timeZone?: string },

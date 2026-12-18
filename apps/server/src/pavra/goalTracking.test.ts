@@ -151,4 +151,90 @@ describe("Pavra goal tracking", () => {
     expect(markGoalsDue(ack, "2026-12-01T00:00:00.000Z")).toBe(ack);
     expect(updateGoals(ack, { ...control, response: "resume" }, owner, first).ok).toBe(false);
   });
+
+  it("reorders siblings, reparents one-level subgoals, inherits parent space and rejects invalid moves", () => {
+    const g1 = write([], { ...root, id: "g1", title: "一", spaceId: "s1" });
+    const g2 = write(g1, { ...root, id: "g2", title: "二", spaceId: "s2" });
+    const g3 = write(g2, { ...root, id: "g3", title: "三", spaceId: "s1" });
+
+    // Reorder top-level siblings: move g3 before g1.
+    const movedUp = write(g3, { action: "reorderGoal", id: "g3", parentId: null, beforeId: "g1" });
+    expect(movedUp.map((g) => g.id)).toEqual(["g3", "g1", "g2"]);
+    // No-op when already in exact same position.
+    expect(
+      write(movedUp, { action: "reorderGoal", id: "g3", parentId: null, beforeId: "g1" }),
+    ).toBe(movedUp);
+    expect(
+      write(movedUp, { action: "reorderGoal", id: "g2", parentId: null, beforeId: null }),
+    ).toBe(movedUp);
+
+    // Move g2 into g1 as a subgoal -> inherits g1's spaceId ("s1").
+    const nested = write(
+      movedUp,
+      { action: "reorderGoal", id: "g2", parentId: "g1", beforeId: null },
+      first,
+    );
+    const g2Nested = nested.find((g) => g.id === "g2")!;
+    expect(g2Nested.parentId).toBe("g1");
+    expect(g2Nested.spaceId).toBe("s1");
+    expect(g2Nested.updatedAt).toBe(first);
+
+    // Cannot nest into a subgoal, into self, or nest a goal that already has children.
+    for (const invalid of [
+      { action: "reorderGoal" as const, id: "g3", parentId: "g2", beforeId: null },
+      { action: "reorderGoal" as const, id: "g3", parentId: "g3", beforeId: null },
+      { action: "reorderGoal" as const, id: "g1", parentId: "g3", beforeId: null },
+      { action: "reorderGoal" as const, id: "g3", parentId: null, beforeId: "g3" },
+      { action: "reorderGoal" as const, id: "g3", parentId: null, beforeId: "g2" },
+      { action: "reorderGoal" as const, id: "missing", parentId: null, beforeId: null },
+    ]) {
+      expect(updateGoals(nested, invalid, owner, now).ok).toBe(false);
+    }
+
+    // Cannot nest an active goal under a completed parent.
+    const completedG3 = write(nested, {
+      ...root,
+      id: "g3",
+      title: "三",
+      spaceId: "s1",
+      completed: true,
+    });
+    expect(
+      updateGoals(
+        completedG3,
+        { action: "reorderGoal", id: "g2", parentId: "g3", beforeId: null },
+        owner,
+        now,
+      ).ok,
+    ).toBe(false);
+
+    // Reject cross-completion-group beforeId on top-level reorder.
+    expect(
+      updateGoals(
+        completedG3,
+        { action: "reorderGoal", id: "g2", parentId: null, beforeId: "g3" },
+        owner,
+        now,
+      ).ok,
+    ).toBe(false);
+
+    // Promote subgoal back to top-level before g1.
+    const promoted = write(
+      nested,
+      { action: "reorderGoal", id: "g2", parentId: null, beforeId: "g1" },
+      first,
+    );
+    expect(promoted.find((g) => g.id === "g2")?.parentId).toBeUndefined();
+    expect(promoted.map((g) => g.id)).toEqual(["g3", "g2", "g1"]);
+
+    // Repeating an already-satisfied reorder is an idempotent no-op.
+    const repeated = updateGoals(
+      promoted,
+      { action: "reorderGoal", id: "g2", parentId: null, beforeId: "g1" },
+      owner,
+      now,
+    );
+    expect(repeated.ok).toBe(true);
+    if (repeated.ok) expect(repeated.goals).toBe(promoted);
+  });
 });

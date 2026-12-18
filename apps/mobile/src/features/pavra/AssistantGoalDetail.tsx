@@ -2,6 +2,7 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
+import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
 import {
   applyGoalAction,
@@ -22,7 +23,7 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState } from "react";
 import { Keyboard, Pressable, View } from "react-native";
 
@@ -716,29 +717,13 @@ export function AssistantGoalDetailSheet({
         </View>
 
         {checks.length > 0 ? (
-          <View className="gap-2">
-            <DetailSectionHeader title={tCopy.history} count={checks.length} />
-            {keyedGoalChecks(checks)
-              .slice(0, checksLimit)
-              .map(({ key, check }) => (
-                <View key={key} className="gap-1.5 border-b border-border-subtle py-2.5">
-                  <View className="flex-row flex-wrap items-center justify-between gap-2">
-                    <GoalProgressBadge progress={check.progress} />
-                    <Text className="text-xs text-foreground-muted tabular-nums">
-                      {`${check.scheduledFor ? tCopy.scheduled : tCopy.manual} · ${format(check.at)}`}
-                    </Text>
-                  </View>
-                  <CheckEvidenceList check={check} />
-                </View>
-              ))}
-            {checks.length > checksLimit ? (
-              <Button
-                tone="text"
-                label={tCopy.more}
-                onPress={() => setChecksLimit(checksLimit + 10)}
-              />
-            ) : null}
-          </View>
+          <GoalChecksHistorySection
+            checks={checks}
+            checksLimit={checksLimit}
+            onLoadMore={() => setChecksLimit(checksLimit + 10)}
+            format={format}
+            locale={locale}
+          />
         ) : null}
 
         {children.length > 0 ? (
@@ -1120,5 +1105,58 @@ function SubgoalDetailRow({
       </View>
       <SymbolView name="chevron.right" size={13} tintColorClassName="accent-foreground-muted" />
     </Pressable>
+  );
+}
+
+function GoalChecksHistorySection({
+  checks,
+  checksLimit,
+  onLoadMore,
+  format,
+  locale,
+}: {
+  readonly checks: readonly PavraGoalCheck[];
+  readonly checksLimit: number;
+  readonly onLoadMore: () => void;
+  readonly format: (iso: string) => string;
+  readonly locale: string;
+}) {
+  const gt = useGT();
+  const tCopy = pavraTrackingCopy(useMessages());
+  const groups = groupEntriesByDate(
+    keyedGoalChecks(checks).slice(0, checksLimit),
+    ({ check }) => check.at,
+    {
+      locale,
+      labels: {
+        today: gt`Today`,
+        yesterday: gt`Yesterday`,
+        undated: gt`Earlier`,
+      },
+    },
+  );
+  return (
+    <View className="gap-2">
+      <DetailSectionHeader title={tCopy.history} count={checks.length} />
+      {groups.map((group) => (
+        <View key={group.key} className="gap-1">
+          <Text className="mt-1 font-t3-medium text-xs text-foreground-muted">{group.label}</Text>
+          {group.items.map(({ key, check }) => (
+            <View key={key} className="gap-1.5 border-b border-border-subtle py-2.5">
+              <View className="flex-row flex-wrap items-center justify-between gap-2">
+                <GoalProgressBadge progress={check.progress} />
+                <Text className="text-xs text-foreground-muted tabular-nums">
+                  {`${check.scheduledFor ? tCopy.scheduled : tCopy.manual} · ${format(check.at)}`}
+                </Text>
+              </View>
+              <CheckEvidenceList check={check} />
+            </View>
+          ))}
+        </View>
+      ))}
+      {checks.length > checksLimit ? (
+        <Button tone="text" label={tCopy.more} onPress={onLoadMore} />
+      ) : null}
+    </View>
   );
 }

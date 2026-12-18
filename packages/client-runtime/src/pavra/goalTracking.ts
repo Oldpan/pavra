@@ -59,6 +59,49 @@ export function canScheduleGoal(session: AssistantSession) {
   );
 }
 
+export function canReorderGoals(
+  session: Pick<AssistantSession, "workspace" | "threadRef">,
+): boolean {
+  const { workspace, threadRef } = session;
+  return (
+    workspace.goalReorder === true &&
+    !workspace.chats.some((chat) => chat.threadId === threadRef.threadId && chat.archived)
+  );
+}
+
+export function canNestGoal(workspace: PavraWorkspace, goalId: string, parentId: string): boolean {
+  if (goalId === parentId) return false;
+  const goal = workspace.goals.find((row) => row.id === goalId);
+  const parent = workspace.goals.find((row) => row.id === parentId);
+  if (!goal || !parent || parent.parentId) return false;
+  if (goal.parentId === parentId) return false;
+  if (parent.completed && !goal.completed) return false;
+  return !workspace.goals.some((row) => row.parentId === goalId);
+}
+
+export function canPromoteGoal(goal: AssistantGoal): boolean {
+  return Boolean(goal.parentId);
+}
+
+/** Compute `beforeId` when moving an item inside a flat sibling list from `fromIndex` to `toIndex`. */
+export function computeSiblingReorderTarget(
+  orderedIds: readonly string[],
+  fromIndex: number,
+  toIndex: number,
+): { readonly beforeId: string | null } | null {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= orderedIds.length ||
+    toIndex >= orderedIds.length
+  ) {
+    return null;
+  }
+  const remaining = orderedIds.filter((_, index) => index !== fromIndex);
+  return { beforeId: remaining[toIndex] ?? null };
+}
+
 export function goalActions(session: AssistantSession, goal: AssistantGoal): readonly GoalAction[] {
   const actions: GoalAction[] = ["editGoal"];
   if (session.workspace.goalTracking && !goal.completed && !goal.parentId)

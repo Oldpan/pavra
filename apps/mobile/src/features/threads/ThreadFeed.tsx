@@ -419,11 +419,23 @@ import {
   THREAD_FEED_MAINTAIN_SCROLL_AT_END,
   THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD,
 } from "./threadFeedEndFollow";
-import { useMessageTimeFormatter } from "./useMessageTimeFormatter";
+import { useMessageTimeFormatter, useSystem24HourClock } from "./useMessageTimeFormatter";
 import { PersonalAssistantActiveGate } from "../pavra/PersonalAssistantGate";
 import { usePersonalChatTheme } from "../pavra/PersonalChatTheme";
 import { computePersonalTimestampRowIds } from "@t3tools/client-runtime/pavra/personalFeedTimestamps";
+import {
+  computePersonalBubbleLayout,
+  type PersonalBubbleLayout,
+} from "@t3tools/client-runtime/pavra/personalBubbleLayout";
+import { useAssistantActions } from "../pavra/AssistantActions";
 import { PersonalMessageReactionControl } from "../pavra/PersonalMessageReaction";
+import { usePersonalPendingPhase } from "../pavra/PersonalPendingState";
+import {
+  PersonalSwipeTimestampRow,
+  PersonalSwipeTimestampScope,
+} from "../pavra/PersonalSwipeTimestamp";
+import { formatSwipeClockTime } from "../pavra/PersonalSwipeTimestamp.logic";
+import { PersonalTypingBubble } from "../pavra/PersonalTypingBubble";
 import { perfProbe, type PerfProbe } from "../development/perf-probe-hooks";
 
 // iOS interactive dismissal starts only once the finger reaches the keyboard, below the floating
@@ -448,7 +460,7 @@ const FEED_PADDING_TOP = 12;
 const VIEWED_IMAGE_GAP = 8;
 const USER_BUBBLE_HORIZONTAL_PADDING = 3.5 * 3.5;
 const PERSONAL_BUBBLE_HORIZONTAL_PADDING = 14;
-const PERSONAL_BUBBLE_MAX_WIDTH_RATIO = 0.88;
+const PERSONAL_BUBBLE_MAX_WIDTH_RATIO = 0.84;
 const PERSONAL_FEED_HORIZONTAL_PADDING = 15;
 const PERSONAL_REPLY_ACTION_SIZE = { button: 32, icon: 15 } as const;
 const ASSISTANT_ROW_HORIZONTAL_PADDING = 3.5;
@@ -2269,6 +2281,9 @@ function renderFeedEntry(
     readonly themeAppearance: "light" | "dark";
     readonly duoColumns: boolean;
     readonly personalUi: boolean;
+    readonly personalBubbleLayout: PersonalBubbleLayout | null;
+    readonly isLatestPersonalAssistant: boolean;
+    readonly personalHasReaction: boolean;
     readonly personalAssistantBubbleColor: string;
     readonly personalAssistantBubbleBorderColor: string;
     readonly userBubbleMaxWidth: number;
@@ -2386,6 +2401,9 @@ function renderFeedEntry(
   }
 
   if (entry.type === "thinking") {
+    if (props.personalUi) {
+      return <PersonalTypingBubble label={entry.label} />;
+    }
     const personal = isPavraPersonalThread(props.threadId);
     return (
       <ThreadThinkingRow
@@ -2722,10 +2740,227 @@ function renderFeedEntry(
         (foldRowId !== null ||
           renderedText.trim().length > 0 ||
           visibleAttachments.length + pendingBubbleAttachments.length > 0);
+      const isPersonalPending =
+        props.personalUi &&
+        Boolean(entry.pendingMessage) &&
+        !entry.acknowledged &&
+        entry.id !== props.pendingFoldMessageId;
+      const canEditPending =
+        props.onEditPendingMessage !== null &&
+        entry.pendingMessage !== undefined &&
+        !entry.acknowledged &&
+        !entry.pendingMessage.creation &&
+        entry.pendingMessage.messageId !== props.dispatchingMessageId;
+      const personalRadiusStyle = props.personalUi
+        ? {
+            borderTopLeftRadius: props.personalBubbleLayout?.radii.topLeft ?? 22,
+            borderTopRightRadius: props.personalBubbleLayout?.radii.topRight ?? 22,
+            borderBottomLeftRadius: props.personalBubbleLayout?.radii.bottomLeft ?? 22,
+            borderBottomRightRadius: props.personalBubbleLayout?.radii.bottomRight ?? 22,
+          }
+        : undefined;
+      const handlePersonalUserCopy = () => {
+        props.onCancelPendingWorkRowCopy();
+        if (message.context && presentation.attribution !== "guest") {
+          void writeComposerContextClipboard(message.text, {
+            version: 1,
+            source: { environmentId: props.environmentId, messageId: message.id },
+            records: message.context.records,
+          });
+          return;
+        }
+        void copyTextWithHaptic(renderedText);
+      };
+      const userBubbleElement = hasBubble ? (
+        <View
+          className={props.personalUi ? "min-w-0" : "min-w-0 rounded-[20px]"}
+          style={{
+            ...personalRadiusStyle,
+            backgroundColor: voiceOnly ? undefined : userBubbleColor,
+            maxWidth: props.duoColumns
+              ? props.personalUi
+                ? "84%"
+                : "85%"
+              : props.userBubbleMaxWidth,
+            ...(!bubbleBodyVisible
+              ? null
+              : hasReviewCommentContext
+                ? { width: props.reviewCommentBubbleWidth }
+                : hasWideBlock || foldExpanded
+                  ? {
+                      width: props.duoColumns
+                        ? props.personalUi
+                          ? "84%"
+                          : "85%"
+                        : props.userBubbleMaxWidth,
+                    }
+                  : null),
+          }}
+        >
+          {presentation.attribution === "guest" ? <GuestBubbleTint /> : null}
+          {foldRowId !== null ? (
+            <AgentMessageFoldHeader
+              environmentId={senderRef?.environmentId ?? props.environmentId}
+              senderThreadId={senderRef?.threadId}
+              {...(message.linkedSender
+                ? { senderTitle: message.linkedSender.title }
+                : presentation.agentLabel
+                  ? { senderTitle: presentation.agentLabel }
+                  : {})}
+              summary={composerFileLinksToPlainText(
+                replaceComposerContextReferences(renderedText, (ref) => ref.label)
+                  .split(/\r?\n/)
+                  .find((line) => line.trim().length > 0)
+                  ?.trim() ?? "",
+              ).trim()}
+              expanded={foldExpanded}
+              onToggle={() => props.onToggleWorkRow(foldRowId, entry.id)}
+              iconSubtleColor={iconSubtleColor}
+            />
+          ) : null}
+          {bubbleBodyVisible ? (
+            <View
+              className={
+                voiceOnly || props.personalUi
+                  ? "gap-2"
+                  : cn("gap-2 px-3.5 pb-2.5", foldRowId === null && "pt-2.5")
+              }
+              style={
+                props.personalUi && !voiceOnly
+                  ? {
+                      paddingHorizontal: PERSONAL_BUBBLE_HORIZONTAL_PADDING,
+                      paddingTop: foldRowId === null ? 10.5 : 0,
+                      paddingBottom: 10.5,
+                    }
+                  : undefined
+              }
+            >
+              {pendingBubbleAttachments.map((attachment) =>
+                attachment.type === "image" && attachment.uploadedAttachmentId ? (
+                  <MessageAttachmentImage
+                    key={attachment.id}
+                    environmentId={props.environmentId}
+                    attachmentId={attachment.uploadedAttachmentId}
+                    name={attachment.name}
+                    mimeType={attachment.mimeType}
+                    className="h-[140px] w-[180px] rounded-[14px]"
+                    onPressPreview={props.onPressPreview}
+                  />
+                ) : attachment.type === "image" ? (
+                  <Pressable
+                    key={attachment.id}
+                    accessibilityRole="imagebutton"
+                    accessibilityLabel={m(msg`Open ${{ name: attachment.name }}`)}
+                    onPress={() => {
+                      const source = composerImageGallery([attachment])[0];
+                      if (source)
+                        props.onPressPreview({
+                          ...source,
+                          gallery: composerImageGallery(
+                            entry.pendingMessage?.attachments ?? [],
+                            props.environmentId,
+                          ),
+                        });
+                    }}
+                  >
+                    <Image
+                      source={{ uri: attachment.previewUri }}
+                      style={{ width: 180, height: 140, borderRadius: 14 }}
+                    />
+                  </Pressable>
+                ) : voiceMessageDuration(attachment) !== null ? (
+                  <ThreadInlineFilePreview
+                    key={attachment.id}
+                    source={{ kind: "document", attachment }}
+                    voiceDuration={voiceMessageDuration(attachment)}
+                    onPlaybackStart={props.onPlaybackStart}
+                  />
+                ) : (
+                  <MessageAttachmentUnknown key={attachment.id} name={attachment.name} />
+                ),
+              )}
+              {/* An empty container still takes a gap, which pads every attachment-free bubble. */}
+              {visibleAttachments.length > 0 ? (
+                <View className={inlineAttachmentIds.size ? "flex-row flex-wrap gap-2" : "gap-2"}>
+                  {visibleAttachments.map((attachment) => {
+                    return isImageAttachment(attachment) ? (
+                      <MessageAttachmentImage
+                        key={attachment.id}
+                        environmentId={props.environmentId}
+                        attachmentId={attachment.id}
+                        name={attachment.name}
+                        mimeType={attachment.mimeType}
+                        className={
+                          inlineAttachmentIds.size
+                            ? "h-24 w-24 rounded-[14px] bg-user-bubble-foreground/15"
+                            : "aspect-[1.3] w-full rounded-[14px] bg-user-bubble-foreground/15"
+                        }
+                        onPressPreview={props.onPressPreview}
+                      />
+                    ) : isFileAttachment(attachment) ? (
+                      <MessageAttachmentFile
+                        key={attachment.id}
+                        environmentId={props.environmentId}
+                        attachment={attachment}
+                        onPressPreview={props.onPressPreview}
+                        onPlaybackStart={props.onPlaybackStart}
+                      />
+                    ) : (
+                      <MessageAttachmentUnknown key={attachment.id} name={attachment.name} />
+                    );
+                  })}
+                </View>
+              ) : null}
+              {renderedText.trim().length > 0 ? (
+                <MarkdownImageAvailableWidthContext
+                  value={
+                    props.userBubbleMaxWidth -
+                    (props.personalUi
+                      ? PERSONAL_BUBBLE_HORIZONTAL_PADDING
+                      : USER_BUBBLE_HORIZONTAL_PADDING) *
+                      2
+                  }
+                >
+                  <CollapsibleUserMessageBody
+                    collapsible={foldRowId === null}
+                    expanded={props.expandedWorkRows[`message:${message.id}`] ?? false}
+                    onToggle={() => props.onToggleUserMessage(`message:${message.id}`, entry.id)}
+                    bubbleColor={userBubbleColor}
+                  >
+                    <UserMessageContent
+                      text={renderedText}
+                      environmentId={props.environmentId}
+                      context={message.context}
+                      markdownStyles={styles}
+                      reviewCommentColors={props.reviewCommentColors}
+                      skills={props.skills}
+                      linkHandlers={props.markdownLinkHandlers}
+                      renderImage={props.renderMarkdownImage}
+                      onCancelPendingWorkRowCopy={props.onCancelPendingWorkRowCopy}
+                    />
+                  </CollapsibleUserMessageBody>
+                </MarkdownImageAvailableWidthContext>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null;
       return (
         <Animated.View
           // A prompt sits close to its own response; the answer's margin separates turns.
-          className={cn("items-end", props.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2")}
+          className={cn(
+            "items-end",
+            props.personalUi
+              ? undefined
+              : props.userMessageGrouping.groupedWithNext
+                ? "mb-1"
+                : "mb-2",
+          )}
+          style={
+            props.personalUi
+              ? { marginBottom: props.personalBubbleLayout?.marginBottomPx ?? 16 }
+              : undefined
+          }
           {...(enterAnimated ? { entering: FadeInDown.duration(220) } : {})}
         >
           {presentation.attribution === "t3code" ? (
@@ -2742,7 +2977,7 @@ function renderFeedEntry(
               style={{
                 width: props.duoColumns
                   ? props.personalUi
-                    ? "88%"
+                    ? "84%"
                     : "85%"
                   : props.userBubbleMaxWidth,
               }}
@@ -2764,7 +2999,7 @@ function renderFeedEntry(
               style={{
                 maxWidth: props.duoColumns
                   ? props.personalUi
-                    ? "88%"
+                    ? "84%"
                     : "85%"
                   : props.userBubbleMaxWidth,
               }}
@@ -2793,282 +3028,181 @@ function renderFeedEntry(
               })}
             </View>
           ) : null}
-          {hasBubble ? (
-            <View
-              className={props.personalUi ? "min-w-0 rounded-[22px]" : "min-w-0 rounded-[20px]"}
-              style={{
-                backgroundColor: voiceOnly ? undefined : userBubbleColor,
-                maxWidth: props.duoColumns
-                  ? props.personalUi
-                    ? "88%"
-                    : "85%"
-                  : props.userBubbleMaxWidth,
-                ...(!bubbleBodyVisible
-                  ? null
-                  : hasReviewCommentContext
-                    ? { width: props.reviewCommentBubbleWidth }
-                    : hasWideBlock || foldExpanded
-                      ? {
-                          width: props.duoColumns
-                            ? props.personalUi
-                              ? "88%"
-                              : "85%"
-                            : props.userBubbleMaxWidth,
-                        }
-                      : null),
-              }}
+          {props.personalUi ? (
+            <PersonalPendingBubbleContainer
+              isPending={isPersonalPending}
+              createdAt={message.createdAt}
+              stillSendingLabel={m(msg("Still sending"))}
             >
-              {presentation.attribution === "guest" ? <GuestBubbleTint /> : null}
-              {foldRowId !== null ? (
-                <AgentMessageFoldHeader
-                  environmentId={senderRef?.environmentId ?? props.environmentId}
-                  senderThreadId={senderRef?.threadId}
-                  {...(message.linkedSender
-                    ? { senderTitle: message.linkedSender.title }
-                    : presentation.agentLabel
-                      ? { senderTitle: presentation.agentLabel }
-                      : {})}
-                  summary={composerFileLinksToPlainText(
-                    replaceComposerContextReferences(renderedText, (ref) => ref.label)
-                      .split(/\r?\n/)
-                      .find((line) => line.trim().length > 0)
-                      ?.trim() ?? "",
-                  ).trim()}
-                  expanded={foldExpanded}
-                  onToggle={() => props.onToggleWorkRow(foldRowId, entry.id)}
-                  iconSubtleColor={iconSubtleColor}
-                />
-              ) : null}
-              {bubbleBodyVisible ? (
-                <View
-                  className={
-                    voiceOnly || props.personalUi
-                      ? "gap-2"
-                      : cn("gap-2 px-3.5 pb-2.5", foldRowId === null && "pt-2.5")
-                  }
-                  style={
-                    props.personalUi && !voiceOnly
-                      ? {
-                          paddingHorizontal: PERSONAL_BUBBLE_HORIZONTAL_PADDING,
-                          paddingTop: foldRowId === null ? 10.5 : 0,
-                          paddingBottom: 10.5,
-                        }
-                      : undefined
-                  }
-                >
-                  {pendingBubbleAttachments.map((attachment) =>
-                    attachment.type === "image" && attachment.uploadedAttachmentId ? (
-                      <MessageAttachmentImage
-                        key={attachment.id}
-                        environmentId={props.environmentId}
-                        attachmentId={attachment.uploadedAttachmentId}
-                        name={attachment.name}
-                        mimeType={attachment.mimeType}
-                        className="h-[140px] w-[180px] rounded-[14px]"
-                        onPressPreview={props.onPressPreview}
-                      />
-                    ) : attachment.type === "image" ? (
-                      <Pressable
-                        key={attachment.id}
-                        accessibilityRole="imagebutton"
-                        accessibilityLabel={m(msg`Open ${{ name: attachment.name }}`)}
-                        onPress={() => {
-                          const source = composerImageGallery([attachment])[0];
-                          if (source)
-                            props.onPressPreview({
-                              ...source,
-                              gallery: composerImageGallery(
-                                entry.pendingMessage?.attachments ?? [],
-                                props.environmentId,
-                              ),
-                            });
-                        }}
-                      >
-                        <Image
-                          source={{ uri: attachment.previewUri }}
-                          style={{ width: 180, height: 140, borderRadius: 14 }}
-                        />
-                      </Pressable>
-                    ) : voiceMessageDuration(attachment) !== null ? (
-                      <ThreadInlineFilePreview
-                        key={attachment.id}
-                        source={{ kind: "document", attachment }}
-                        voiceDuration={voiceMessageDuration(attachment)}
-                        onPlaybackStart={props.onPlaybackStart}
-                      />
-                    ) : (
-                      <MessageAttachmentUnknown key={attachment.id} name={attachment.name} />
-                    ),
-                  )}
-                  {/* An empty container still takes a gap, which pads every attachment-free bubble. */}
-                  {visibleAttachments.length > 0 ? (
-                    <View
-                      className={inlineAttachmentIds.size ? "flex-row flex-wrap gap-2" : "gap-2"}
-                    >
-                      {visibleAttachments.map((attachment) => {
-                        return isImageAttachment(attachment) ? (
-                          <MessageAttachmentImage
-                            key={attachment.id}
-                            environmentId={props.environmentId}
-                            attachmentId={attachment.id}
-                            name={attachment.name}
-                            mimeType={attachment.mimeType}
-                            className={
-                              inlineAttachmentIds.size
-                                ? "h-24 w-24 rounded-[14px] bg-user-bubble-foreground/15"
-                                : "aspect-[1.3] w-full rounded-[14px] bg-user-bubble-foreground/15"
+              <View className="flex-row items-end justify-end gap-1">
+                {(canReact || canEditPending || renderedText.trim().length > 0) &&
+                bubbleBodyVisible &&
+                !props.personalHasReaction ? (
+                  <PersonalMessageReactionControl
+                    messageId={message.id}
+                    text={presentation.text}
+                    align="right"
+                    canReact={canReact}
+                    showTrigger={
+                      !entry.pendingMessage || Boolean(entry.acknowledged) || canEditPending
+                    }
+                    triggerOnly
+                    triggerIcon="ellipsis"
+                    timestampLabel={props.formatMessageTime(message.createdAt)}
+                    onCopy={renderedText.trim().length > 0 ? handlePersonalUserCopy : undefined}
+                    onEditPending={
+                      canEditPending
+                        ? () => {
+                            if (entry.pendingMessage && props.onEditPendingMessage) {
+                              props.onEditPendingMessage(entry.pendingMessage);
                             }
-                            onPressPreview={props.onPressPreview}
-                          />
-                        ) : isFileAttachment(attachment) ? (
-                          <MessageAttachmentFile
-                            key={attachment.id}
-                            environmentId={props.environmentId}
-                            attachment={attachment}
-                            onPressPreview={props.onPressPreview}
-                            onPlaybackStart={props.onPlaybackStart}
-                          />
-                        ) : (
-                          <MessageAttachmentUnknown key={attachment.id} name={attachment.name} />
-                        );
-                      })}
+                          }
+                        : undefined
+                    }
+                    buttonSize={26}
+                    iconSize={14}
+                    iconColor={iconSubtleColor}
+                  />
+                ) : null}
+                <View className="items-end">
+                  {userBubbleElement}
+                  {canReact && bubbleBodyVisible && props.personalHasReaction ? (
+                    <PersonalMessageReactionControl
+                      messageId={message.id}
+                      text={presentation.text}
+                      align="right"
+                      showTrigger={false}
+                      overlapPill
+                      timestampLabel={props.formatMessageTime(message.createdAt)}
+                      onCopy={renderedText.trim().length > 0 ? handlePersonalUserCopy : undefined}
+                      onEditPending={
+                        canEditPending
+                          ? () => {
+                              if (entry.pendingMessage && props.onEditPendingMessage) {
+                                props.onEditPendingMessage(entry.pendingMessage);
+                              }
+                            }
+                          : undefined
+                      }
+                      buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                      iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+                      iconColor={iconSubtleColor}
+                    />
+                  ) : null}
+                </View>
+              </View>
+              {bubbleBodyVisible && ((foldRowId !== null && senderRef) || intentBadge) ? (
+                <View className="mt-1 flex-row items-center justify-end gap-1 pr-0.5">
+                  {foldRowId !== null && senderRef ? (
+                    <OpenSenderThreadButton
+                      environmentId={senderRef.environmentId}
+                      senderThreadId={senderRef.threadId}
+                      linked={message.linkedSender !== undefined}
+                    />
+                  ) : null}
+                  {intentBadge ? (
+                    <View
+                      accessible
+                      accessibilityLabel={intentBadge.accessibilityLabel}
+                      className="flex-row items-center gap-1"
+                    >
+                      <SymbolView
+                        name="arrow.uturn.forward"
+                        size={12}
+                        tintColor={iconSubtleColor}
+                      />
+                      <Text className="font-t3-medium text-xs text-foreground-secondary">
+                        {intentBadge.label}
+                      </Text>
                     </View>
                   ) : null}
-                  {renderedText.trim().length > 0 ? (
-                    <MarkdownImageAvailableWidthContext
-                      value={
-                        props.userBubbleMaxWidth -
-                        (props.personalUi
-                          ? PERSONAL_BUBBLE_HORIZONTAL_PADDING
-                          : USER_BUBBLE_HORIZONTAL_PADDING) *
-                          2
-                      }
+                </View>
+              ) : null}
+            </PersonalPendingBubbleContainer>
+          ) : (
+            <>
+              {userBubbleElement}
+              {bubbleBodyVisible ? (
+                <View className="mt-1 flex-row items-center justify-end gap-1 pr-0.5">
+                  {foldRowId !== null && senderRef ? (
+                    <OpenSenderThreadButton
+                      environmentId={senderRef.environmentId}
+                      senderThreadId={senderRef.threadId}
+                      linked={message.linkedSender !== undefined}
+                    />
+                  ) : null}
+                  {intentBadge ? (
+                    <View
+                      accessible
+                      accessibilityLabel={intentBadge.accessibilityLabel}
+                      className="flex-row items-center gap-1"
                     >
-                      <CollapsibleUserMessageBody
-                        collapsible={foldRowId === null}
-                        expanded={props.expandedWorkRows[`message:${message.id}`] ?? false}
-                        onToggle={() =>
-                          props.onToggleUserMessage(`message:${message.id}`, entry.id)
+                      <SymbolView
+                        name="arrow.uturn.forward"
+                        size={12}
+                        tintColor={iconSubtleColor}
+                      />
+                      <Text className="font-t3-medium text-xs text-foreground-secondary">
+                        {intentBadge.label}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {intentBadge ? (
+                    <Text
+                      accessible={false}
+                      accessibilityElementsHidden
+                      importantForAccessibility="no"
+                      className="font-t3-medium text-xs text-foreground-secondary"
+                    >
+                      ·
+                    </Text>
+                  ) : null}
+                  <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
+                    {entry.pendingMessage &&
+                    !entry.acknowledged &&
+                    entry.id !== props.pendingFoldMessageId
+                      ? m(msg({ context: "message not yet sent" })`Pending`)
+                      : props.formatMessageTime(message.createdAt)}
+                  </Text>
+                  {canEditPending ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={m(msg("Edit pending message"))}
+                      hitSlop={8}
+                      className="size-7 items-center justify-center"
+                      onPress={() => {
+                        if (entry.pendingMessage && props.onEditPendingMessage) {
+                          props.onEditPendingMessage(entry.pendingMessage);
                         }
-                        bubbleColor={userBubbleColor}
-                      >
-                        <UserMessageContent
-                          text={renderedText}
-                          environmentId={props.environmentId}
-                          context={message.context}
-                          markdownStyles={styles}
-                          reviewCommentColors={props.reviewCommentColors}
-                          skills={props.skills}
-                          linkHandlers={props.markdownLinkHandlers}
-                          renderImage={props.renderMarkdownImage}
-                          onCancelPendingWorkRowCopy={props.onCancelPendingWorkRowCopy}
-                        />
-                      </CollapsibleUserMessageBody>
-                    </MarkdownImageAvailableWidthContext>
+                      }}
+                    >
+                      <SymbolView name="pencil" size={14} tintColor={iconSubtleColor} />
+                    </Pressable>
+                  ) : null}
+                  {renderedText.trim().length > 0 ? (
+                    <UserMessageCopyButton
+                      text={renderedText}
+                      onBeforeCopy={props.onCancelPendingWorkRowCopy}
+                      onCopy={
+                        message.context && presentation.attribution !== "guest"
+                          ? () =>
+                              writeComposerContextClipboard(message.text, {
+                                version: 1,
+                                source: {
+                                  environmentId: props.environmentId,
+                                  messageId: message.id,
+                                },
+                                records: message.context!.records,
+                              })
+                          : undefined
+                      }
+                      tintColor={iconSubtleColor}
+                    />
                   ) : null}
                 </View>
               ) : null}
-            </View>
-          ) : null}
-          {bubbleBodyVisible ? (
-            <View
-              className={cn(
-                "mt-1 flex-row items-center justify-end pr-0.5",
-                props.personalUi ? "gap-0.5" : "gap-1",
-              )}
-            >
-              {foldRowId !== null && senderRef ? (
-                <OpenSenderThreadButton
-                  environmentId={senderRef.environmentId}
-                  senderThreadId={senderRef.threadId}
-                  linked={message.linkedSender !== undefined}
-                />
-              ) : null}
-              {intentBadge ? (
-                <View
-                  accessible
-                  accessibilityLabel={intentBadge.accessibilityLabel}
-                  className="flex-row items-center gap-1"
-                >
-                  <SymbolView name="arrow.uturn.forward" size={12} tintColor={iconSubtleColor} />
-                  <Text className="font-t3-medium text-xs text-foreground-secondary">
-                    {intentBadge.label}
-                  </Text>
-                </View>
-              ) : null}
-              {intentBadge && !props.personalUi ? (
-                <Text
-                  accessible={false}
-                  accessibilityElementsHidden
-                  importantForAccessibility="no"
-                  className="font-t3-medium text-xs text-foreground-secondary"
-                >
-                  ·
-                </Text>
-              ) : null}
-              {!props.personalUi ||
-              (entry.pendingMessage &&
-                !entry.acknowledged &&
-                entry.id !== props.pendingFoldMessageId) ? (
-                <Text className="font-t3-medium text-xs tabular-nums text-foreground-secondary">
-                  {entry.pendingMessage &&
-                  !entry.acknowledged &&
-                  entry.id !== props.pendingFoldMessageId
-                    ? m(msg({ context: "message not yet sent" })`Pending`)
-                    : props.formatMessageTime(message.createdAt)}
-                </Text>
-              ) : null}
-              {props.onEditPendingMessage !== null &&
-              entry.pendingMessage &&
-              !entry.acknowledged &&
-              !entry.pendingMessage.creation &&
-              entry.pendingMessage.messageId !== props.dispatchingMessageId ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={m(msg("Edit pending message"))}
-                  hitSlop={8}
-                  className="size-7 items-center justify-center"
-                  onPress={() => {
-                    if (entry.pendingMessage && props.onEditPendingMessage) {
-                      props.onEditPendingMessage(entry.pendingMessage);
-                    }
-                  }}
-                >
-                  <SymbolView name="pencil" size={14} tintColor={iconSubtleColor} />
-                </Pressable>
-              ) : null}
-              {renderedText.trim().length > 0 ? (
-                <UserMessageCopyButton
-                  text={renderedText}
-                  onBeforeCopy={props.onCancelPendingWorkRowCopy}
-                  onCopy={
-                    message.context && presentation.attribution !== "guest"
-                      ? () =>
-                          writeComposerContextClipboard(message.text, {
-                            version: 1,
-                            source: { environmentId: props.environmentId, messageId: message.id },
-                            records: message.context!.records,
-                          })
-                      : undefined
-                  }
-                  tintColor={iconSubtleColor}
-                  buttonSize={props.personalUi ? PERSONAL_REPLY_ACTION_SIZE.button : undefined}
-                  iconSize={props.personalUi ? PERSONAL_REPLY_ACTION_SIZE.icon : undefined}
-                />
-              ) : null}
-              {canReact ? (
-                <PersonalMessageReactionControl
-                  messageId={message.id}
-                  text={presentation.text}
-                  align="right"
-                  showTrigger={!entry.pendingMessage || Boolean(entry.acknowledged)}
-                  buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
-                  iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
-                  iconColor={iconSubtleColor}
-                />
-              ) : null}
-            </View>
-          ) : null}
+            </>
+          )}
         </Animated.View>
       );
     }
@@ -3080,63 +3214,123 @@ function renderFeedEntry(
     const readAloudId = `${props.environmentId}:${props.threadId}:${message.id}`;
     const enterAnimated = isFreshTimestamp(message.createdAt);
     if (props.personalUi) {
+      const showLatestActionStrip = showAssistantMeta && props.isLatestPersonalAssistant;
+      const assistantRadiusStyle = {
+        borderTopLeftRadius: props.personalBubbleLayout?.radii.topLeft ?? 22,
+        borderTopRightRadius: props.personalBubbleLayout?.radii.topRight ?? 22,
+        borderBottomLeftRadius: props.personalBubbleLayout?.radii.bottomLeft ?? 22,
+        borderBottomRightRadius: props.personalBubbleLayout?.radii.bottomRight ?? 22,
+      };
+      const assistantMarginBottom =
+        props.personalBubbleLayout?.marginBottomPx ??
+        (showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId)) ? 16 : 6);
+      const handleAssistantCopy = () => {
+        props.onCancelPendingWorkRowCopy();
+        void copyTextWithHaptic(renderedText);
+      };
       return (
         <Animated.View
-          className={cn(
-            "items-start",
-            showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId))
-              ? "mb-3.5"
-              : "mb-1.5",
-          )}
+          className="items-start"
+          style={{ marginBottom: assistantMarginBottom }}
           {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
         >
-          <View
-            className="min-w-0 rounded-[22px]"
-            style={{
-              backgroundColor: props.personalAssistantBubbleColor,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: props.personalAssistantBubbleBorderColor,
-              paddingHorizontal: PERSONAL_BUBBLE_HORIZONTAL_PADDING,
-              paddingVertical: 11,
-              maxWidth: props.duoColumns ? "88%" : props.assistantBubbleMaxWidth,
-              ...(hasWideBlock
-                ? { width: props.duoColumns ? "88%" : props.assistantBubbleMaxWidth }
-                : null),
-            }}
-          >
-            {renderedText.trim().length > 0 ? (
-              <MarkdownImageAvailableWidthContext value={props.assistantBubbleContentWidth}>
-                <AssistantMarkdownContent
-                  markdown={renderedText}
+          <View className="flex-row items-end gap-1">
+            <View className="items-start">
+              <View
+                className="min-w-0"
+                style={{
+                  ...assistantRadiusStyle,
+                  backgroundColor: props.personalAssistantBubbleColor,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: props.personalAssistantBubbleBorderColor,
+                  paddingHorizontal: PERSONAL_BUBBLE_HORIZONTAL_PADDING,
+                  paddingVertical: 11,
+                  maxWidth: props.duoColumns ? "84%" : props.assistantBubbleMaxWidth,
+                  ...(hasWideBlock
+                    ? { width: props.duoColumns ? "84%" : props.assistantBubbleMaxWidth }
+                    : null),
+                }}
+              >
+                {renderedText.trim().length > 0 ? (
+                  <MarkdownImageAvailableWidthContext value={props.assistantBubbleContentWidth}>
+                    <AssistantMarkdownContent
+                      markdown={renderedText}
+                      environmentId={props.environmentId}
+                      citationSource={{ threadId: props.threadId, messageId: message.id }}
+                      onCiteAssistantText={props.onCiteAssistantText}
+                      markdownStyles={styles}
+                      linkHandlers={props.markdownLinkHandlers}
+                      reply={message.projectedItem}
+                      onUseArtifactTemplate={props.onUseArtifactTemplate}
+                      renderImage={props.renderMarkdownImage}
+                      skills={props.skills}
+                      readAloudId={readAloudId}
+                      readAloudReadable={showAssistantMeta}
+                    />
+                  </MarkdownImageAvailableWidthContext>
+                ) : null}
+                <MessageAttachmentList
+                  attachments={attachments}
                   environmentId={props.environmentId}
-                  citationSource={{ threadId: props.threadId, messageId: message.id }}
-                  onCiteAssistantText={props.onCiteAssistantText}
-                  markdownStyles={styles}
-                  linkHandlers={props.markdownLinkHandlers}
-                  reply={message.projectedItem}
-                  onUseArtifactTemplate={props.onUseArtifactTemplate}
-                  renderImage={props.renderMarkdownImage}
-                  skills={props.skills}
-                  readAloudId={readAloudId}
-                  readAloudReadable={showAssistantMeta}
+                  onPressPreview={props.onPressPreview}
+                  onPlaybackStart={props.onPlaybackStart}
                 />
-              </MarkdownImageAvailableWidthContext>
+              </View>
+              {canReact && !message.streaming && props.personalHasReaction ? (
+                <PersonalMessageReactionControl
+                  messageId={message.id}
+                  text={renderedText}
+                  align="left"
+                  showTrigger={false}
+                  overlapPill
+                  timestampLabel={props.formatMessageTime(message.createdAt)}
+                  onCopy={handleAssistantCopy}
+                  allowShare
+                  buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
+                  iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
+                  iconColor={iconSubtleColor}
+                />
+              ) : null}
+            </View>
+            {(canReact || renderedText.trim().length > 0) &&
+            !message.streaming &&
+            !showLatestActionStrip &&
+            !props.personalHasReaction ? (
+              <PersonalMessageReactionControl
+                messageId={message.id}
+                text={renderedText}
+                align="left"
+                canReact={canReact}
+                showTrigger
+                triggerOnly
+                triggerIcon="ellipsis"
+                timestampLabel={props.formatMessageTime(message.createdAt)}
+                onCopy={handleAssistantCopy}
+                allowShare
+                buttonSize={26}
+                iconSize={14}
+                iconColor={iconSubtleColor}
+              />
             ) : null}
-            <MessageAttachmentList
-              attachments={attachments}
-              environmentId={props.environmentId}
-              onPressPreview={props.onPressPreview}
-              onPlaybackStart={props.onPlaybackStart}
-            />
           </View>
-          {showAssistantMeta ? (
-            <View className="mt-1 flex-row items-center gap-0.5 pl-1">
-              {canReact ? (
+          {showLatestActionStrip ? (
+            <View
+              className={cn(
+                "flex-row items-center gap-0.5 pl-1",
+                props.personalHasReaction ? "mt-0.5" : "mt-1",
+              )}
+            >
+              {canReact && !props.personalHasReaction ? (
                 <PersonalMessageReactionControl
                   messageId={message.id}
                   text={renderedText}
                   align="left"
                   showTrigger
+                  triggerOnly
+                  triggerIcon="face.smiling"
+                  timestampLabel={props.formatMessageTime(message.createdAt)}
+                  onCopy={handleAssistantCopy}
+                  allowShare
                   buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
                   iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
                   iconColor={iconSubtleColor}
@@ -3161,18 +3355,6 @@ function renderFeedEntry(
                 text={renderedText}
                 buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
                 iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
-              />
-            </View>
-          ) : canReact && !message.streaming ? (
-            <View className="pl-1">
-              <PersonalMessageReactionControl
-                messageId={message.id}
-                text={renderedText}
-                align="left"
-                showTrigger={false}
-                buttonSize={PERSONAL_REPLY_ACTION_SIZE.button}
-                iconSize={PERSONAL_REPLY_ACTION_SIZE.icon}
-                iconColor={iconSubtleColor}
               />
             </View>
           ) : null}
@@ -3553,6 +3735,25 @@ function UserMessageMarkdownContent(props: UserMessageContentProps) {
   );
 }
 
+function PersonalPendingBubbleContainer(props: {
+  readonly isPending: boolean;
+  readonly createdAt: string;
+  readonly stillSendingLabel: string;
+  readonly children: ReactNode;
+}) {
+  const phase = usePersonalPendingPhase(props.isPending, props.createdAt);
+  return (
+    <View className="items-end">
+      <View style={phase !== "fresh" ? { opacity: 0.6 } : undefined}>{props.children}</View>
+      {phase === "stillSending" ? (
+        <Text className="mt-1 pr-1 font-t3-medium text-2xs text-foreground-muted">
+          {props.stillSendingLabel}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 function PersonalFeedTimestampDivider(props: {
   readonly label: string;
   readonly first: boolean;
@@ -3560,7 +3761,7 @@ function PersonalFeedTimestampDivider(props: {
 }) {
   if (props.label.length === 0) return null;
   return (
-    <View className={props.first ? "mb-2.5 mt-1 items-center" : "mb-2.5 mt-3 items-center"}>
+    <View className={props.first ? "mb-3 mt-3 items-center" : "mb-3 mt-5 items-center"}>
       <Text className="font-t3-medium text-2xs tabular-nums" style={{ color: props.color }}>
         {props.label}
       </Text>
@@ -3755,10 +3956,12 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
 ) {
   const personalUi = props.personalUi;
   const personalTheme = usePersonalChatTheme();
+  const assistantActions = useAssistantActions();
   const gt = useGT();
   const locale = useLocale();
   const m = useMessages();
   const formatMessageTime = useMessageTimeFormatter();
+  const is24Hour = useSystem24HourClock();
   // Reading stops on leaving the thread: when another thread shows, or this one closes. Screens
   // opened over it, such as a file preview, keep it reading.
   const readsHere = useCallback(
@@ -4737,6 +4940,51 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
         })),
       )
     : null;
+  const personalBubbleLayouts = personalUi
+    ? computePersonalBubbleLayout(
+        groupedFeed.map((row) => {
+          const isVisibleMessage =
+            row.type === "message" &&
+            !isCompactionCommandFeedEntry(row) &&
+            !(row.message.role === "user" && workflowOpening?.messageId === row.message.id) &&
+            !(row.message.role === "user" && isThreadMoveMessage(row.message)) &&
+            (row.message.role === "user" ||
+              row.message.text.trim().length > 0 ||
+              (row.message.attachments?.length ?? 0) > 0);
+          if (!isVisibleMessage) {
+            return { id: row.id, createdAt: row.createdAt, side: null };
+          }
+          const hasReaction =
+            isLocalWorkspaceMessage(row.message.projectedItem, props.threadId) &&
+            assistantActions?.reactionFor(row.message.id) != null;
+          return {
+            id: row.id,
+            createdAt: row.createdAt,
+            side: row.message.role,
+            hasTimestampBefore: personalTimestampRowIds?.has(row.id) ?? false,
+            hasReaction,
+          };
+        }),
+      )
+    : null;
+  const terminalAssistantMessageIds = (() => {
+    const terminalIdsByTurn = new Map<RunId, string>();
+    for (const entry of props.feed) {
+      if (entry.type === "message" && entry.message.role === "assistant" && entry.message.runId) {
+        terminalIdsByTurn.set(entry.message.runId, entry.message.id);
+      }
+    }
+    return new Set(terminalIdsByTurn.values());
+  })();
+  const latestPersonalAssistantId = personalUi
+    ? (groupedFeed.findLast(
+        (row): row is Extract<GroupedThreadFeedRow, { readonly type: "message" }> =>
+          row.type === "message" &&
+          row.message.role === "assistant" &&
+          terminalAssistantMessageIds.has(row.message.id) &&
+          (row.message.text.trim().length > 0 || (row.message.attachments?.length ?? 0) > 0),
+      )?.message.id ?? null)
+    : null;
   const gapSeamsByRow = historyGapSeamsByRow(
     props.historyControls?.gaps,
     groupedFeed,
@@ -4750,9 +4998,19 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
   const historyLoading = props.historyControls?.loading ?? false;
   const personalTimestampKey =
     personalTimestampRowIds === null ? "" : [...personalTimestampRowIds].join(",");
+  const personalLayoutKey =
+    personalBubbleLayouts === null
+      ? ""
+      : `${latestPersonalAssistantId ?? ""}|${Array.from(personalBubbleLayouts.entries())
+          .map(
+            ([id, layout]) =>
+              `${id}:${layout.radii.topLeft},${layout.radii.topRight},${layout.radii.bottomLeft},${layout.radii.bottomRight}:${layout.marginBottomPx}`,
+          )
+          .join(";")}`;
   const listExtraData = {
     appearance: listAppearanceData,
     personalTimestampKey,
+    personalLayoutKey,
     gapRowsKey,
     gapLoading: gapSeamsByRow.size > 0 && historyLoading,
   };
@@ -5042,15 +5300,6 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
     historyLoading,
   ]);
   const failedRunIds = failedFeedRunIds(props.feed, props.latestRun);
-  const terminalAssistantMessageIds = (() => {
-    const terminalIdsByTurn = new Map<RunId, string>();
-    for (const entry of props.feed) {
-      if (entry.type === "message" && entry.message.role === "assistant" && entry.message.runId) {
-        terminalIdsByTurn.set(entry.message.runId, entry.message.id);
-      }
-    }
-    return new Set(terminalIdsByTurn.values());
-  })();
   // An interrupted run unfolds; a run that is no longer latest folds back.
   const [previousLatestRun, setPreviousLatestRun] = useState(props.latestRun);
   if (previousLatestRun !== props.latestRun) {
@@ -5472,66 +5721,91 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
               color={personalTheme.timestampColor}
             />
           ) : null}
-          {renderFeedEntry(info, {
-            m,
-            userMessageGrouping: info.item.userMessageGrouping,
-            formatMessageTime,
-            environmentId: props.environmentId,
-            dispatchingMessageId: props.dispatchingMessageId,
-            pendingFoldMessageId,
-            setupFoldRowId,
-            worktreeSetup: props.worktreeSetup,
-            setupDetailsOpen,
-            onOpenSetupDetails: openSetupDetails,
-            onEditPendingMessage: props.onEditPendingMessage,
-            onOpenAgents: props.onOpenAgents,
-            onUseArtifactTemplate: props.onUseArtifactTemplate,
-            onCiteAssistantText: props.onCiteAssistantText,
-            threadId: props.threadId,
-            copiedRowId,
-            expandedWorkRows,
-            workRowSizing,
-            workGroupScrollPositions,
-            terminalAssistantMessageIds,
-            unsettledTurnId,
-            compactionLabelsByEntryId,
-            locale,
-            failedRunIds,
-            onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
-            onCopyWorkRow,
-            onToggleWorkGroup,
-            onToggleWorkRow,
-            onToggleToolRow,
-            onToggleUserMessage,
-            onToggleTurnFold,
-            onPressPreview,
-            onPlaybackStart: onInlinePlaybackStart,
-            markdownLinkHandlers,
-            renderMarkdownImage,
-            renderViewedImage,
-            renderReasoning,
-            iconSubtleColor,
-            replyActionSize,
-            screenColor,
-            userBubbleColor,
-            markdownStyles,
-            reviewCommentColors,
-            reviewCommentBubbleWidth,
-            themeAppearance,
-            duoColumns,
-            personalUi,
-            personalAssistantBubbleColor: personalTheme.assistantBubble,
-            personalAssistantBubbleBorderColor: personalTheme.assistantBubbleBorder,
-            userBubbleMaxWidth,
-            assistantBubbleMaxWidth,
-            assistantBubbleContentWidth,
-            markdownContentWidth,
-            contentWidth,
-            threadTitle: props.threadTitle,
-            skills: props.skills,
-            workspaceRoot: props.workspaceRoot,
-            workflowOpening,
-          })}
+          {(() => {
+            const personalLayout = personalBubbleLayouts?.get(info.item.id) ?? null;
+            const personalHasReaction =
+              personalUi &&
+              info.item.type === "message" &&
+              isLocalWorkspaceMessage(info.item.message.projectedItem, props.threadId) &&
+              assistantActions?.reactionFor(info.item.message.id) != null;
+            const renderedEntry = renderFeedEntry(info, {
+              m,
+              userMessageGrouping: info.item.userMessageGrouping,
+              formatMessageTime,
+              environmentId: props.environmentId,
+              dispatchingMessageId: props.dispatchingMessageId,
+              pendingFoldMessageId,
+              setupFoldRowId,
+              worktreeSetup: props.worktreeSetup,
+              setupDetailsOpen,
+              onOpenSetupDetails: openSetupDetails,
+              onEditPendingMessage: props.onEditPendingMessage,
+              onOpenAgents: props.onOpenAgents,
+              onUseArtifactTemplate: props.onUseArtifactTemplate,
+              onCiteAssistantText: props.onCiteAssistantText,
+              threadId: props.threadId,
+              copiedRowId,
+              expandedWorkRows,
+              workRowSizing,
+              workGroupScrollPositions,
+              terminalAssistantMessageIds,
+              unsettledTurnId,
+              compactionLabelsByEntryId,
+              locale,
+              failedRunIds,
+              onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
+              onCopyWorkRow,
+              onToggleWorkGroup,
+              onToggleWorkRow,
+              onToggleToolRow,
+              onToggleUserMessage,
+              onToggleTurnFold,
+              onPressPreview,
+              onPlaybackStart: onInlinePlaybackStart,
+              markdownLinkHandlers,
+              renderMarkdownImage,
+              renderViewedImage,
+              renderReasoning,
+              iconSubtleColor,
+              replyActionSize,
+              screenColor,
+              userBubbleColor,
+              markdownStyles,
+              reviewCommentColors,
+              reviewCommentBubbleWidth,
+              themeAppearance,
+              duoColumns,
+              personalUi,
+              personalBubbleLayout: personalLayout,
+              isLatestPersonalAssistant:
+                personalUi &&
+                info.item.type === "message" &&
+                info.item.message.id === latestPersonalAssistantId,
+              personalHasReaction,
+              personalAssistantBubbleColor: personalTheme.assistantBubble,
+              personalAssistantBubbleBorderColor: personalTheme.assistantBubbleBorder,
+              userBubbleMaxWidth,
+              assistantBubbleMaxWidth,
+              assistantBubbleContentWidth,
+              markdownContentWidth,
+              contentWidth,
+              threadTitle: props.threadTitle,
+              skills: props.skills,
+              workspaceRoot: props.workspaceRoot,
+              workflowOpening,
+            });
+            if (personalUi && personalLayout !== null && info.item.type === "message") {
+              return (
+                <PersonalSwipeTimestampRow
+                  timestampLabel={formatSwipeClockTime(info.item.createdAt, locale, is24Hour)}
+                  timestampColor={personalTheme.timestampColor}
+                >
+                  {renderedEntry}
+                </PersonalSwipeTimestampRow>
+              );
+            }
+            return renderedEntry;
+          })()}
           {props.worktreeSetup && info.index === setupAnchorIndex ? (
             <WorktreeSetupCard
               key={props.threadId}
@@ -5587,149 +5861,151 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
           {perfProbe && !settling && props.feed.length > 0 ? (
             <PerfContentMark key={feedThreadKey} probe={perfProbe} thread={feedThreadKey} />
           ) : null}
-          {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- ThreadFeedScrollView is passed through the iOS-only spread below; the prop rejects undefined. */}
-          <KeyboardAwareLegendList
-            ref={attachList}
-            dataKey={feedThreadKey}
-            style={settling ? { flex: 1, opacity: 0 } : { flex: 1 }}
-            // RN 0.81+ drops inset-area touches (facebook/react-native#54123), making blank post-send space unscrollable.
-            applyWorkaroundForContentInsetHitTestBug
-            {...(Platform.OS === "ios" ? { ScrollViewComponent: ThreadFeedScrollView } : {})}
-            contentInsetAdjustmentBehavior="never"
-            automaticallyAdjustsScrollIndicatorInsets={usesNativeAutomaticInsets}
-            scrollIndicatorInsets={{ top: anchorTopInset, bottom: 0 }}
-            {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
-            contentInsetEndAdjustment={props.contentInsetEndAdjustment}
-            keyboardOffset={props.keyboardOffset}
-            {...(usesNativeAutomaticInsets ? { contentInset: { top: anchorTopInset } } : {})}
-            freeze={props.freeze}
-            // A send with the keyboard open scrolls to the end once the keyboard has closed; following
-            // the new row while it closes jumps the feed against the keyboard.
-            maintainScrollAtEnd={
-              jumpReady || props.sendingWithKeyboard ? false : THREAD_FEED_MAINTAIN_SCROLL_AT_END
-            }
-            maintainScrollAtEndThreshold={THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD}
-            maintainVisibleContentPosition
-            data={groupedFeed}
-            extraData={listExtraData}
-            renderItem={renderItem}
-            viewabilityConfig={THREAD_MEDIA_VIEWABILITY_CONFIG}
-            keyExtractor={(entry) => entry.id}
-            getItemType={(entry) => {
-              // Same container as the live fold that replaces it.
-              if (entry.type === "pending-fold") return "run-fold";
-              if (entry.type !== "message") return entry.type;
-              if (isCompactionCommandFeedEntry(entry)) return "message:compaction";
-              if (
-                entry.message.role === "assistant" &&
-                !terminalAssistantMessageIds.has(entry.message.id)
-              ) {
-                return "message:assistant-progress";
+          <PersonalSwipeTimestampScope enabled={personalUi}>
+            {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- ThreadFeedScrollView is passed through the iOS-only spread below; the prop rejects undefined. */}
+            <KeyboardAwareLegendList
+              ref={attachList}
+              dataKey={feedThreadKey}
+              style={settling ? { flex: 1, opacity: 0 } : { flex: 1 }}
+              // RN 0.81+ drops inset-area touches (facebook/react-native#54123), making blank post-send space unscrollable.
+              applyWorkaroundForContentInsetHitTestBug
+              {...(Platform.OS === "ios" ? { ScrollViewComponent: ThreadFeedScrollView } : {})}
+              contentInsetAdjustmentBehavior="never"
+              automaticallyAdjustsScrollIndicatorInsets={usesNativeAutomaticInsets}
+              scrollIndicatorInsets={{ top: anchorTopInset, bottom: 0 }}
+              {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
+              contentInsetEndAdjustment={props.contentInsetEndAdjustment}
+              keyboardOffset={props.keyboardOffset}
+              {...(usesNativeAutomaticInsets ? { contentInset: { top: anchorTopInset } } : {})}
+              freeze={props.freeze}
+              // A send with the keyboard open scrolls to the end once the keyboard has closed; following
+              // the new row while it closes jumps the feed against the keyboard.
+              maintainScrollAtEnd={
+                jumpReady || props.sendingWithKeyboard ? false : THREAD_FEED_MAINTAIN_SCROLL_AT_END
               }
-              const { attribution } = resolveUserMessagePresentation(entry.message);
-              return attribution === "automation" || attribution === "agent"
-                ? `message:${attribution}`
-                : `message:${entry.message.role}`;
-            }}
-            getFixedItemSize={getFixedItemSize}
-            drawDistance={500}
-            {...(retainedMediaRowId ? { alwaysRender: { keys: [retainedMediaRowId] } } : {})}
-            keyboardShouldPersistTaps="always"
-            keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "none"}
-            // Android scrolls a tapped selectable message into view when it takes focus, which reads
-            // as a user scroll and drops end following before the keyboard closes.
-            scrollsChildToFocus={false}
-            keyboardLiftBehavior={props.sendingWithKeyboard ? "persistent" : "whenAtEnd"}
-            // Seed the initial viewport before native onLayout.
-            {...(viewportHeight > 0 && viewportWidth > 0
-              ? { estimatedListSize: { height: viewportHeight, width: viewportWidth } }
-              : {})}
-            scrollToOverflowEnabled
-            estimatedItemSize={180}
-            alignItemsAtEnd
-            initialScrollAtEnd
-            onReady={() => {
-              setLoadedListKey(feedThreadKey);
-              reportMetrics(true);
-              // Never leave the feed hidden if end following stalls short of the end.
-              landingFallback.current = setTimeout(() => setLandedListKey(feedThreadKey), 1000);
-            }}
-            onLayout={handleMetricsChange}
-            onMetricsChange={({ headerSize }) => {
-              if (Number.isFinite(headerSize)) {
-                headerSizeRef.current = headerSize;
-              }
-            }}
-            onItemSizeChanged={handleItemSizeChanged}
-            onScroll={handleScroll}
-            onScrollBeginDrag={(event) => {
-              isDraggingRef.current = true;
-              keyboardDismissDragOriginRef.current =
-                Platform.OS === "ios" && KeyboardController.isVisible()
-                  ? event.nativeEvent.contentOffset.y
-                  : null;
-              reflowAnchorRef.current = null;
-              markReadAloudUserScroll();
-              reflowScrollPendingRef.current = false;
-              if (reflowSettleFrameRef.current !== null) {
-                cancelAnimationFrame(reflowSettleFrameRef.current);
-                reflowSettleFrameRef.current = null;
-              }
-            }}
-            onScrollEndDrag={() => {
-              isDraggingRef.current = false;
-              keyboardDismissDragOriginRef.current = null;
-            }}
-            scrollEventThrottle={16}
-            ListHeaderComponent={
-              <>
-                {usesNativeAutomaticInsets ? null : <View style={{ height: topContentInset }} />}
-                {setupAnchorIndex < 0 && props.worktreeSetup ? (
-                  <WorktreeSetupCard
-                    key={props.threadId}
-                    {...props.worktreeSetup}
-                    chipCarried={setupFoldRowId !== null}
-                    detailsOpen={setupDetailsOpen}
-                    onOpenDetails={openSetupDetails}
-                  />
-                ) : setupAnchorIndex < 0 && props.preparingWorktree ? (
-                  <WorktreePreparingHeader />
-                ) : null}
-                {props.historyControls ? (
-                  <ThreadFeedLoadEarlierControl {...props.historyControls} />
-                ) : null}
-              </>
-            }
-            ListFooterComponent={
-              props.pendingHandoff ||
-              props.statusLines?.length ||
-              gapSeamsByRow.has(null) ||
-              props.footer ? (
+              maintainScrollAtEndThreshold={THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD}
+              maintainVisibleContentPosition
+              data={groupedFeed}
+              extraData={listExtraData}
+              renderItem={renderItem}
+              viewabilityConfig={THREAD_MEDIA_VIEWABILITY_CONFIG}
+              keyExtractor={(entry) => entry.id}
+              getItemType={(entry) => {
+                // Same container as the live fold that replaces it.
+                if (entry.type === "pending-fold") return "run-fold";
+                if (entry.type !== "message") return entry.type;
+                if (isCompactionCommandFeedEntry(entry)) return "message:compaction";
+                if (
+                  entry.message.role === "assistant" &&
+                  !terminalAssistantMessageIds.has(entry.message.id)
+                ) {
+                  return "message:assistant-progress";
+                }
+                const { attribution } = resolveUserMessagePresentation(entry.message);
+                return attribution === "automation" || attribution === "agent"
+                  ? `message:${attribution}`
+                  : `message:${entry.message.role}`;
+              }}
+              getFixedItemSize={getFixedItemSize}
+              drawDistance={500}
+              {...(retainedMediaRowId ? { alwaysRender: { keys: [retainedMediaRowId] } } : {})}
+              keyboardShouldPersistTaps="always"
+              keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "none"}
+              // Android scrolls a tapped selectable message into view when it takes focus, which reads
+              // as a user scroll and drops end following before the keyboard closes.
+              scrollsChildToFocus={false}
+              keyboardLiftBehavior={props.sendingWithKeyboard ? "persistent" : "whenAtEnd"}
+              // Seed the initial viewport before native onLayout.
+              {...(viewportHeight > 0 && viewportWidth > 0
+                ? { estimatedListSize: { height: viewportHeight, width: viewportWidth } }
+                : {})}
+              scrollToOverflowEnabled
+              estimatedItemSize={180}
+              alignItemsAtEnd
+              initialScrollAtEnd
+              onReady={() => {
+                setLoadedListKey(feedThreadKey);
+                reportMetrics(true);
+                // Never leave the feed hidden if end following stalls short of the end.
+                landingFallback.current = setTimeout(() => setLandedListKey(feedThreadKey), 1000);
+              }}
+              onLayout={handleMetricsChange}
+              onMetricsChange={({ headerSize }) => {
+                if (Number.isFinite(headerSize)) {
+                  headerSizeRef.current = headerSize;
+                }
+              }}
+              onItemSizeChanged={handleItemSizeChanged}
+              onScroll={handleScroll}
+              onScrollBeginDrag={(event) => {
+                isDraggingRef.current = true;
+                keyboardDismissDragOriginRef.current =
+                  Platform.OS === "ios" && KeyboardController.isVisible()
+                    ? event.nativeEvent.contentOffset.y
+                    : null;
+                reflowAnchorRef.current = null;
+                markReadAloudUserScroll();
+                reflowScrollPendingRef.current = false;
+                if (reflowSettleFrameRef.current !== null) {
+                  cancelAnimationFrame(reflowSettleFrameRef.current);
+                  reflowSettleFrameRef.current = null;
+                }
+              }}
+              onScrollEndDrag={() => {
+                isDraggingRef.current = false;
+                keyboardDismissDragOriginRef.current = null;
+              }}
+              scrollEventThrottle={16}
+              ListHeaderComponent={
                 <>
-                  {gapControls(null)}
-                  {props.pendingHandoff ? (
-                    <ThreadHandoffDivider
-                      environmentId={props.environmentId}
-                      endpoints={props.pendingHandoff}
-                      iconColor={iconSubtleColor}
-                      surfaceColor={screenColor}
-                      label={gt`Context handoff pending`}
+                  {usesNativeAutomaticInsets ? null : <View style={{ height: topContentInset }} />}
+                  {setupAnchorIndex < 0 && props.worktreeSetup ? (
+                    <WorktreeSetupCard
+                      key={props.threadId}
+                      {...props.worktreeSetup}
+                      chipCarried={setupFoldRowId !== null}
+                      detailsOpen={setupDetailsOpen}
+                      onOpenDetails={openSetupDetails}
                     />
+                  ) : setupAnchorIndex < 0 && props.preparingWorktree ? (
+                    <WorktreePreparingHeader />
                   ) : null}
-                  {props.statusLines?.map((line) => (
-                    <ThreadStatusLine key={line.key} line={line} iconColor={iconSubtleColor} />
-                  ))}
-                  {props.footer}
+                  {props.historyControls ? (
+                    <ThreadFeedLoadEarlierControl {...props.historyControls} />
+                  ) : null}
                 </>
-              ) : null
-            }
-            contentContainerStyle={{
-              ...(props.fitShortFeedToViewport ? { minHeight: "100%" } : {}),
-              paddingTop: FEED_PADDING_TOP,
-              paddingLeft: contentHorizontalPadding + contentLeftInset,
-              paddingRight: contentHorizontalPadding + contentRightInset,
-            }}
-          />
+              }
+              ListFooterComponent={
+                props.pendingHandoff ||
+                props.statusLines?.length ||
+                gapSeamsByRow.has(null) ||
+                props.footer ? (
+                  <>
+                    {gapControls(null)}
+                    {props.pendingHandoff ? (
+                      <ThreadHandoffDivider
+                        environmentId={props.environmentId}
+                        endpoints={props.pendingHandoff}
+                        iconColor={iconSubtleColor}
+                        surfaceColor={screenColor}
+                        label={gt`Context handoff pending`}
+                      />
+                    ) : null}
+                    {props.statusLines?.map((line) => (
+                      <ThreadStatusLine key={line.key} line={line} iconColor={iconSubtleColor} />
+                    ))}
+                    {props.footer}
+                  </>
+                ) : null
+              }
+              contentContainerStyle={{
+                ...(props.fitShortFeedToViewport ? { minHeight: "100%" } : {}),
+                paddingTop: FEED_PADDING_TOP,
+                paddingLeft: contentHorizontalPadding + contentLeftInset,
+                paddingRight: contentHorizontalPadding + contentRightInset,
+              }}
+            />
+          </PersonalSwipeTimestampScope>
         </View>
         {presentedFeed.length === 0 &&
         !props.worktreeSetup &&

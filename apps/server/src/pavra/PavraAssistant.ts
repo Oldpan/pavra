@@ -747,6 +747,7 @@ export const make = Effect.gen(function* () {
       revision: stored.revision,
       mainThreadId: binding.threadId,
       goalTracking: true,
+      goalReorder: true,
       displayName: stored.displayName,
       preferences: stored.preferences,
       reactions: stored.reactions,

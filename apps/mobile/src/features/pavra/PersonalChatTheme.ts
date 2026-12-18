@@ -66,7 +66,7 @@ export function usePersonalChatTheme(): PersonalChatTheme {
   const reactionTray = usesDefaultDark
     ? "#222225"
     : flattenThemeColor(theme["--color-card"], surface);
-  const reactionPillBg = usesDefaultDark ? "#1c1c1e" : controlFill;
+  const reactionPillBg = usesDefaultDark ? "#26262a" : "#ffffff";
   const reactionPillBorder = usesDefaultDark
     ? "rgba(255, 255, 255, 0.14)"
     : theme["--color-border"];

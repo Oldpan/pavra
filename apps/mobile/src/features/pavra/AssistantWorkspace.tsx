@@ -1,4 +1,7 @@
+import * as Haptics from "expo-haptics";
+import { computeAssistantTabBadges } from "@t3tools/client-runtime/pavra/assistantTabBadges";
 import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { isQuiet } from "@t3tools/client-runtime/pavra/journal";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { useChatRoutines } from "./useAssistantAttention";
@@ -43,6 +46,13 @@ import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Keyboard, Pressable, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
+import Animated, {
+  FadeIn,
+  ReduceMotion,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -106,6 +116,15 @@ const icons = {
   goals: IconCheckbox,
   library: IconApps,
 };
+const idleJournalAtom = Atom.make(AsyncResult.initial<never, never>());
+const PAGE_ENTERING = FadeIn.duration(160).reduceMotion(ReduceMotion.System);
+const TAB_PILL_WIDTH = 56;
+const TAB_PILL_SPRING = {
+  damping: 22,
+  stiffness: 320,
+  mass: 0.65,
+  reduceMotion: ReduceMotion.System,
+} as const;
 
 function PersonalWorkspace({ header, children, screen }: Props) {
   const copy = pavraWorkspaceCopy(useMessages());
@@ -222,6 +241,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setActivitySheet(resolvedActivitySheet);
   }
   const show = (next: AssistantTab) => {
+    if (next !== tab) void Haptics.selectionAsync();
     if (next !== "chat") Keyboard.dismiss();
     setTab(next);
     if (next !== "feed") setOpenPreferencesNonce(0);
@@ -381,6 +401,44 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     : null;
   const reading = session !== null && tab !== "chat";
   const showTabs = session !== null && (!keyboard || reading);
+  const journalBadgeAtom =
+    session?.journalSupported === true
+      ? projectEnvironment.pavraJournalAtom(threadRef)
+      : idleJournalAtom;
+  const journalBadgeState = useAtomValue(journalBadgeAtom);
+  const badgeJournal =
+    session?.journalSupported === true &&
+    journalBadgeState._tag === "Success" &&
+    journalBadgeState.value.threadId === threadId
+      ? journalBadgeState.value
+      : null;
+  const tabBadges = computeAssistantTabBadges({
+    workspace,
+    journal: badgeJournal,
+    threadId,
+  });
+  const [tabBarInnerWidth, setTabBarInnerWidth] = useState(0);
+  const activeTabIndex = assistantTabs.indexOf(tab);
+  const pillTranslateX = useSharedValue(0);
+  const pillInitializedRef = useRef(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Drives the Reanimated sliding pill beneath the 5 assistant tabs.
+  useEffect(() => {
+    if (tabBarInnerWidth <= 0) return;
+    const slotWidth = tabBarInnerWidth / assistantTabs.length;
+    const targetX = slotWidth * activeTabIndex + (slotWidth - TAB_PILL_WIDTH) / 2;
+    if (!pillInitializedRef.current) {
+      pillInitializedRef.current = true;
+      pillTranslateX.set(targetX);
+    } else {
+      pillTranslateX.set(withSpring(targetX, TAB_PILL_SPRING));
+    }
+  }, [activeTabIndex, pillTranslateX, tabBarInnerWidth]);
+
+  const pillAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: pillTranslateX.value }],
+  }));
+
   const routine = routineForReview(session, useChatRoutines(session));
   const workCopy = pavraWorkCopy(useMessages());
   const canReview = session && focused && !keyboard && tab === "chat" && hasActivity;
@@ -482,7 +540,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
               </AssistantDraftContext>
             </View>
             {session && tab !== "chat" ? (
-              <View
+              <Animated.View
+                key={`page-container:${tab}`}
+                entering={PAGE_ENTERING}
                 className="absolute inset-0"
                 style={{
                   backgroundColor: surface,
@@ -498,46 +558,76 @@ function PersonalWorkspace({ header, children, screen }: Props) {
                   openPreferencesNonce={openPreferencesNonce}
                   openMemoryNonce={openMemoryNonce}
                 />
-              </View>
+              </Animated.View>
             ) : null}
           </View>
           {showTabs ? (
             <View
               accessibilityRole="tablist"
-              className="w-full max-w-[520px] flex-row items-center self-center"
+              className="w-full max-w-[520px] self-center"
               style={{
                 paddingBottom: Math.max(6, insets.bottom),
                 paddingLeft: Math.max(12, insets.left),
                 paddingRight: Math.max(12, insets.right),
               }}
             >
-              {assistantTabs.map((name) => {
-                const Icon = icons[name];
-                const selected = tab === name;
-                const color = selected ? foreground : timestampColor;
-                return (
-                  <Pressable
-                    key={name}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected }}
-                    accessibilityLabel={copy[name]}
-                    className="min-h-[52px] flex-1 items-center justify-center active:opacity-60"
-                    onPress={() => show(name)}
-                  >
-                    <View
-                      className="h-8 w-14 max-w-full items-center justify-center rounded-full"
-                      style={{ backgroundColor: selected ? controlFill : undefined }}
+              <View
+                className="relative flex-row items-center"
+                onLayout={(event) => setTabBarInnerWidth(event.nativeEvent.layout.width)}
+              >
+                {tabBarInnerWidth > 0 ? (
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      {
+                        position: "absolute",
+                        left: 0,
+                        top: 10,
+                        height: 32,
+                        width: TAB_PILL_WIDTH,
+                        borderRadius: 16,
+                        backgroundColor: controlFill,
+                      },
+                      pillAnimatedStyle,
+                    ]}
+                  />
+                ) : null}
+                {assistantTabs.map((name) => {
+                  const Icon = icons[name];
+                  const selected = tab === name;
+                  const color = selected ? foreground : timestampColor;
+                  const hasUnreadDot =
+                    !selected &&
+                    ((name === "feed" && tabBadges.feed) ||
+                      (name === "ideas" && tabBadges.ideas) ||
+                      (name === "goals" && tabBadges.goals));
+                  return (
+                    <Pressable
+                      key={name}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected }}
+                      accessibilityLabel={copy[name]}
+                      className="min-h-[52px] flex-1 items-center justify-center active:opacity-60"
+                      onPress={() => show(name)}
                     >
-                      <Icon
-                        size={25}
-                        color={color}
-                        strokeWidth={selected ? 2.45 : 1.9}
-                        fill={selected && (name === "chat" || name === "ideas") ? color : "none"}
-                      />
-                    </View>
-                  </Pressable>
-                );
-              })}
+                      <View className="relative h-8 w-14 max-w-full items-center justify-center rounded-full">
+                        <Icon
+                          size={25}
+                          color={color}
+                          strokeWidth={selected ? 2.45 : 1.9}
+                          fill={selected && (name === "chat" || name === "ideas") ? color : "none"}
+                        />
+                        {hasUnreadDot ? (
+                          <View
+                            pointerEvents="none"
+                            className="absolute right-2.5 top-0.5 h-2 w-2 rounded-full bg-primary"
+                          />
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
           ) : null}
         </View>

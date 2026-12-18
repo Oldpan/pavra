@@ -251,6 +251,7 @@ import { ThreadSideChatsRow } from "./ThreadSideChatsRow";
 import { AssistantDraftContext, AssistantNameContext } from "../pavra/AssistantActions";
 import { AssistantWelcome } from "../pavra/AssistantWelcome";
 import { PavraTaskProgressCard } from "../pavra/PavraTaskProgressCard";
+import { PersonalScrollToLatestPill } from "../pavra/PersonalScrollToLatestPill";
 import { ReadAloudBar } from "../read-aloud/ReadAloudBar";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
@@ -1678,6 +1679,56 @@ function ThreadDetailBody(
   };
 
   const showScrollToEndButton = !props.draftMode && contentPresentationKind === "ready" && !isAtEnd;
+  const isPersonalAssistantChat = isPavraPersonalThread(props.selectedThread.id);
+  let latestFeedMessageId: string | null = null;
+  if (isPersonalAssistantChat) {
+    for (let i = props.selectedThreadFeed.length - 1; i >= 0; i -= 1) {
+      const entry = props.selectedThreadFeed[i];
+      if (entry?.type === "message") {
+        latestFeedMessageId = entry.message.id;
+        break;
+      }
+    }
+  }
+  const [scrolledUpAnchor, setScrolledUpAnchor] = useState<{
+    readonly threadId: string;
+    readonly tailMessageId: string | null;
+  } | null>(null);
+  if (isPersonalAssistantChat && showScrollToEndButton) {
+    if (scrolledUpAnchor === null || scrolledUpAnchor.threadId !== props.selectedThread.id) {
+      setScrolledUpAnchor({
+        threadId: props.selectedThread.id,
+        tailMessageId: latestFeedMessageId,
+      });
+    }
+  } else if (scrolledUpAnchor !== null) {
+    setScrolledUpAnchor(null);
+  }
+  let personalUnreadBelowCount = 0;
+  if (
+    isPersonalAssistantChat &&
+    scrolledUpAnchor !== null &&
+    scrolledUpAnchor.threadId === props.selectedThread.id
+  ) {
+    for (let i = props.selectedThreadFeed.length - 1; i >= 0; i -= 1) {
+      const entry = props.selectedThreadFeed[i];
+      if (entry?.type !== "message") continue;
+      if (
+        scrolledUpAnchor.tailMessageId !== null &&
+        entry.message.id === scrolledUpAnchor.tailMessageId
+      ) {
+        break;
+      }
+      personalUnreadBelowCount += 1;
+    }
+  }
+  const usePersonalScrollPill =
+    isPersonalAssistantChat &&
+    showScrollToEndButton &&
+    floatingStatus === null &&
+    queuedCount === 0 &&
+    devicePreviewCount === 0 &&
+    browserTabCount === 0;
   const { themeAppearance, themeVariables } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
 
@@ -1953,6 +2004,14 @@ function ThreadDetailBody(
                 pushes the resting content floor up by the same amount. */}
               <View onLayout={handleComposerOverlayLayout} className="w-full">
                 <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>
+                  {usePersonalScrollPill ? (
+                    <PersonalScrollToLatestPill
+                      visible
+                      unreadCount={personalUnreadBelowCount}
+                      onPress={handleScrollToEnd}
+                      lift={floatingControlLift}
+                    />
+                  ) : null}
                   <FloatingWorkingControl
                     colorScheme={isDarkMode ? "dark" : "light"}
                     status={floatingStatus}
@@ -1972,7 +2031,7 @@ function ThreadDetailBody(
                         ? { count: browserTabCount, onPress: () => openBrowserPreview() }
                         : null
                     }
-                    showScrollToEnd={showScrollToEndButton}
+                    showScrollToEnd={showScrollToEndButton && !usePersonalScrollPill}
                     onScrollToEnd={handleScrollToEnd}
                     queuedCount={queuedCount}
                     onOpenQueue={() => {

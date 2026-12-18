@@ -211,6 +211,7 @@ export const PavraWorkspace = Schema.Struct({
   revision,
   mainThreadId: ThreadId,
   goalTracking: Schema.optionalKey(Schema.Literal(true)),
+  goalReorder: Schema.optionalKey(Schema.Literal(true)),
   tracking: Schema.optionalKey(PavraGoalTracking),
   results: Schema.optionalKey(PavraWorkResults),
   activity: Schema.optionalKey(PavraActivity),
@@ -310,6 +311,13 @@ export const PavraWorkspaceChange = Schema.Union([
     response: Schema.Literals(["acknowledge", "snooze", "pause", "resume", "cancel"]),
   }),
   Schema.Struct({ action: Schema.Literal("removeGoal"), id }),
+  // Explicit ordering/reparenting stays optional for older clients and servers.
+  Schema.Struct({
+    action: Schema.Literal("reorderGoal"),
+    id,
+    parentId: Schema.NullOr(id),
+    beforeId: Schema.NullOr(id),
+  }),
   Schema.Struct({
     action: Schema.Literal("setGoalWatch"),
     goalId: id,

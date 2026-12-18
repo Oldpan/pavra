@@ -1,3 +1,4 @@
+import * as Haptics from "expo-haptics";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
@@ -18,7 +19,7 @@ import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { View, ScrollView, Pressable } from "react-native";
 
@@ -188,16 +189,28 @@ function Note({ children }: { readonly children: ReactNode }) {
 }
 
 function Goals({ session, tasks, tasksSupported }: PageProps) {
+  const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const activityCopy = pavraActivityCopy(m);
   const taskCopy = pavraTaskCopy(m);
+  const theme = usePersonalChatTheme();
   const format = useMessageTimeFormatter();
   const { workspace, edit, openSource, threadRef } = session;
   const [limit, setLimit] = useState(8);
   const [linkingBusy, setLinkingBusy] = useState(false);
   const linkInFlight = useRef(false);
   const mounted = useRef(false);
+
+  const goalCategoryStarters = [
+    { id: "health", label: gt`Health`, title: gt`Health` },
+    { id: "relationships", label: gt`Relationships`, title: gt`Relationships` },
+    { id: "finance", label: gt`Finance`, title: gt`Finance` },
+    { id: "career", label: gt`Career`, title: gt`Career` },
+    { id: "interests", label: gt`Interests`, title: gt`Interests` },
+    { id: "productivity", label: gt`Productivity`, title: gt`Productivity` },
+    { id: "other", label: gt`Something else`, title: "" },
+  ] as const;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async save completions after leaving the goals tab.
   useEffect(() => {
@@ -229,8 +242,32 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
   return (
     <>
       {!workspace.goals.length ? (
-        <View className="mb-4">
+        <View className="mb-4 gap-3">
           <Note>{copy.emptyGoals}</Note>
+          <View className="flex-row flex-wrap gap-2">
+            {goalCategoryStarters.map((starter) => (
+              <Pressable
+                key={starter.id}
+                accessibilityRole="button"
+                accessibilityLabel={starter.label}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  edit(
+                    starter.title
+                      ? { type: "goal", newsDraft: { title: starter.title, detail: "" } }
+                      : { type: "goal" },
+                  );
+                }}
+                className="min-h-10 items-center justify-center rounded-full border px-3.5 py-2 active:opacity-70"
+                style={{
+                  backgroundColor: theme.controlFill,
+                  borderColor: theme.controlBorder,
+                }}
+              >
+                <Text className="font-t3-medium text-sm text-foreground">{starter.label}</Text>
+              </Pressable>
+            ))}
+          </View>
           <Button label={copy.newGoal} icon="plus" onPress={() => edit({ type: "goal" })} />
         </View>
       ) : null}
@@ -408,12 +445,14 @@ function Library({
   readonly tasksSupported: boolean;
   readonly openMemoryNonce: number;
 }) {
+  const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const tCopy = pavraTrackingCopy(m);
   const theme = usePersonalChatTheme();
   const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
   const [segment, setSegment] = useState<LibrarySegment>("files");
+  const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [prevMemoryNonce, setPrevMemoryNonce] = useState(openMemoryNonce);
   const [limit, setLimit] = useState(24);
   if (prevMemoryNonce !== openMemoryNonce) {
@@ -433,34 +472,60 @@ function Library({
   const visible = files.filter((file) => file.media === isMedia);
   return (
     <>
-      <View
-        accessibilityRole="tablist"
-        className="mb-4 flex-row rounded-full p-1"
-        style={{ backgroundColor: theme.controlFill }}
-      >
-        {segments.map((value) => {
-          const selected = activeSegment === value;
-          return (
-            <Pressable
-              key={value}
-              accessibilityRole="tab"
-              accessibilityState={{ selected }}
-              onPress={() => setSegment(value)}
-              className="min-h-12 flex-1 items-center justify-center rounded-full px-2 active:opacity-60"
-              style={{ backgroundColor: selected ? theme.userBubble : "transparent" }}
-            >
-              <Text
-                numberOfLines={1}
-                className={cn(
-                  hasResults ? "text-sm" : "text-base",
-                  selected ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
-                )}
+      <View className="mb-4 flex-row items-center gap-2">
+        <View
+          accessibilityRole="tablist"
+          className="flex-1 flex-row rounded-full p-1"
+          style={{ backgroundColor: theme.controlFill }}
+        >
+          {segments.map((value) => {
+            const selected = activeSegment === value;
+            return (
+              <Pressable
+                key={value}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setSegment(value);
+                }}
+                className="min-h-12 flex-1 items-center justify-center rounded-full px-2 active:opacity-60"
+                style={{ backgroundColor: selected ? theme.userBubble : "transparent" }}
               >
-                {segmentLabels[value]}
-              </Text>
-            </Pressable>
-          );
-        })}
+                <Text
+                  numberOfLines={1}
+                  className={cn(
+                    hasResults ? "text-sm" : "text-base",
+                    selected ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
+                  )}
+                >
+                  {segmentLabels[value]}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {activeSegment !== "results" ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={layoutMode === "list" ? gt`Grid view` : gt`List view`}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              setLayoutMode((current) => (current === "list" ? "grid" : "list"));
+            }}
+            className="h-12 w-12 items-center justify-center rounded-full border active:opacity-70"
+            style={{
+              backgroundColor: theme.controlFill,
+              borderColor: theme.controlBorder,
+            }}
+          >
+            <SymbolView
+              name={layoutMode === "list" ? "square.grid.2x2" : "line.3.horizontal"}
+              size={18}
+              tintColorClassName="accent-foreground"
+            />
+          </Pressable>
+        ) : null}
       </View>
       {activeSegment === "results" ? (
         <AssistantResults session={session} messages={messages} tasksSupported={tasksSupported} />
@@ -501,31 +566,61 @@ function Library({
                 </View>
               ))
             : null}
-          {visible.slice(0, limit).map(({ attachment, source }) => (
-            <Pressable
-              key={attachment.id}
-              accessibilityRole="button"
-              className="min-h-16 flex-row items-center gap-4 py-2 active:opacity-60"
-              onPress={() => session.openSource(source, attachment.name)}
-            >
-              <SymbolView
-                name={isMedia ? "photo" : "doc.text"}
-                size={25}
-                tintColorClassName="accent-foreground-secondary"
-              />
-              <View className="min-w-0 flex-1">
-                <Text numberOfLines={1} className="font-t3-medium text-base">
-                  {attachment.name}
-                </Text>
-                <Text className="text-sm text-foreground-muted">{copy.attach}</Text>
-              </View>
-              <SymbolView
-                name="chevron.right"
-                size={14}
-                tintColorClassName="accent-foreground-muted"
-              />
-            </Pressable>
-          ))}
+          {layoutMode === "grid" ? (
+            <View className="mt-1 flex-row flex-wrap gap-2.5">
+              {visible.slice(0, limit).map(({ attachment, source }) => (
+                <Pressable
+                  key={attachment.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={attachment.name}
+                  className="min-w-[46%] flex-1 gap-2 rounded-2xl border p-3.5 active:opacity-70"
+                  style={{
+                    backgroundColor: theme.assistantBubble,
+                    borderColor: theme.assistantBubbleBorder,
+                  }}
+                  onPress={() => session.openSource(source, attachment.name)}
+                >
+                  <SymbolView
+                    name={isMedia ? "photo" : "doc.text"}
+                    size={26}
+                    tintColorClassName="accent-foreground-secondary"
+                  />
+                  <Text numberOfLines={2} className="font-t3-medium text-sm text-foreground">
+                    {attachment.name}
+                  </Text>
+                  <Text numberOfLines={1} className="text-xs text-foreground-muted">
+                    {copy.attach}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          ) : (
+            visible.slice(0, limit).map(({ attachment, source }) => (
+              <Pressable
+                key={attachment.id}
+                accessibilityRole="button"
+                className="min-h-16 flex-row items-center gap-4 py-2 active:opacity-60"
+                onPress={() => session.openSource(source, attachment.name)}
+              >
+                <SymbolView
+                  name={isMedia ? "photo" : "doc.text"}
+                  size={25}
+                  tintColorClassName="accent-foreground-secondary"
+                />
+                <View className="min-w-0 flex-1">
+                  <Text numberOfLines={1} className="font-t3-medium text-base">
+                    {attachment.name}
+                  </Text>
+                  <Text className="text-sm text-foreground-muted">{copy.attach}</Text>
+                </View>
+                <SymbolView
+                  name="chevron.right"
+                  size={14}
+                  tintColorClassName="accent-foreground-muted"
+                />
+              </Pressable>
+            ))
+          )}
           {!visible.length ? <Note>{copy.emptyFiles}</Note> : null}
           {visible.length > limit ? (
             <Button label={copy.more} tone="text" onPress={() => setLimit(limit + 24)} />

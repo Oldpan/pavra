@@ -32,7 +32,6 @@ import {
   CalendarClockIcon,
   ChevronRightIcon,
   ClipboardCheckIcon,
-  ChevronUpIcon,
   ExternalLinkIcon,
   MonitorIcon,
   PaperclipIcon,
@@ -95,7 +94,10 @@ function PavraTaskStatusBadge({ status }: { readonly status: PavraTaskStatus }) 
       aria-live="polite"
       className={cn("inline-flex shrink-0 items-center gap-1 font-medium", STATUS_TONE_CLASS[tone])}
     >
-      <ComposerBanner.Dot aria-hidden />
+      <ComposerBanner.Dot
+        aria-hidden
+        data-pavra-working-dot={tone === "working" ? "" : undefined}
+      />
       <span>{pavraTaskStatusLabel(status, m)}</span>
     </span>
   );
@@ -698,7 +700,13 @@ function ProgressList({ review, ...props }: Props & { readonly review: ReactNode
             {tasks.length}
           </span>
         )}
-        {isExpanded ? <ChevronDownIcon aria-hidden /> : <ChevronUpIcon aria-hidden />}
+        <ChevronDownIcon
+          aria-hidden
+          className={cn(
+            "motion-safe:transition-transform motion-safe:duration-200",
+            isExpanded ? "rotate-0" : "-rotate-90",
+          )}
+        />
       </SharedTooltipTrigger>
     ) : null;
   return (

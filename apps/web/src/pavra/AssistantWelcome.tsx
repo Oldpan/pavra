@@ -41,16 +41,21 @@ export function AssistantWelcome({ showMachines, onPickPrompt }: AssistantWelcom
       </EmptyHeader>
       <EmptyContent className="max-w-lg">
         <div className="flex w-full flex-wrap items-center justify-center gap-2">
-          {starters.map((starter) => (
-            <Button
+          {starters.map((starter, index) => (
+            <div
               key={starter.key}
-              size="sm-multiline"
-              variant="outline"
-              onClick={() => onPickPrompt(starter.prompt)}
+              data-pavra-page-enter=""
+              style={{ animationDelay: `${index * 45}ms` }}
             >
-              <starter.icon aria-hidden />
-              <span>{starter.label}</span>
-            </Button>
+              <Button
+                size="sm-multiline"
+                variant="outline"
+                onClick={() => onPickPrompt(starter.prompt)}
+              >
+                <starter.icon aria-hidden />
+                <span>{starter.label}</span>
+              </Button>
+            </div>
           ))}
         </div>
       </EmptyContent>

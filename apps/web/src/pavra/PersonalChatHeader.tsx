@@ -111,17 +111,18 @@ export function PersonalChatHeader({
         >
           <span className="relative shrink-0">
             <AssistantAvatar
-              className={
+              className={cn(
+                "motion-safe:transition-[width,height,border-radius] motion-safe:duration-200",
                 actions.compactHeader
                   ? "size-8 rounded-lg"
-                  : "size-15 rounded-2xl sm:size-12 sm:rounded-xl"
-              }
+                  : "size-15 rounded-2xl sm:size-12 sm:rounded-xl",
+              )}
             />
             {!actions.compactHeader && badge}
           </span>
           <span
             className={cn(
-              "relative flex max-w-full min-w-0 items-baseline gap-1 rounded-full bg-secondary ring-2 ring-background px-3 py-1 text-base leading-5 font-semibold sm:py-0.5 sm:text-sm group-hover:bg-accent dark:bg-white/15 dark:group-hover:bg-white/20",
+              "relative flex max-w-full min-w-0 items-baseline gap-1 rounded-full bg-secondary ring-2 ring-background px-3 py-1 text-base leading-5 font-semibold motion-safe:transition-[padding,margin,background-color] motion-safe:duration-200 sm:py-0.5 sm:text-sm group-hover:bg-accent dark:bg-white/15 dark:group-hover:bg-white/20",
               actions.compactHeader ? "px-2 text-sm" : "-mt-0.5",
               actions.compactHeader && attention > 0 && "pe-4",
             )}

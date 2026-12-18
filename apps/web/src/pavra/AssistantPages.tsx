@@ -14,7 +14,7 @@ import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import {
   ChevronRightIcon,
   EllipsisIcon,
@@ -23,7 +23,9 @@ import {
   HeartIcon,
   ImageIcon,
   InfoIcon,
+  LayoutGridIcon,
   LightbulbIcon,
+  ListIcon,
   MessageCircleIcon,
   MonitorIcon,
   PlusIcon,
@@ -112,14 +114,25 @@ function Pages({
   pageFocus,
   tasks,
 }: Props & { readonly tasks: readonly PavraTaskSummary[] }) {
+  const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const { workspace, edit, openSource } = session;
   const [section, setSection] = useState<LibrarySection>("files");
+  const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [limit, setLimit] = useState(12);
   const [savedOnly, setSavedOnly] = useState(false);
+  const goalCategoryStarters = [
+    { id: "health", label: gt`Health`, title: gt`Health` },
+    { id: "relationships", label: gt`Relationships`, title: gt`Relationships` },
+    { id: "finance", label: gt`Finance`, title: gt`Finance` },
+    { id: "career", label: gt`Career`, title: gt`Career` },
+    { id: "interests", label: gt`Interests`, title: gt`Interests` },
+    { id: "productivity", label: gt`Productivity`, title: gt`Productivity` },
+    { id: "other", label: gt`Something else`, title: "" },
+  ] as const;
   const rows = useThreadVisibleTurnItems(tab === "goals" ? null : session.threadRef);
   const messages = assistantMessages(rows);
   const content = workspaceContent(session.threadRef.threadId, workspace, messages, tasks);
@@ -176,7 +189,27 @@ function Pages({
         {tab === "goals" ? (
           <>
             {!workspace.goals.length && (
-              <p className="my-8 text-muted-foreground">{copy.emptyGoals}</p>
+              <div className="my-6 flex flex-col gap-3">
+                <p className="text-muted-foreground">{copy.emptyGoals}</p>
+                <div className="flex flex-wrap gap-2">
+                  {goalCategoryStarters.map((starter) => (
+                    <Button
+                      key={starter.id}
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        edit(
+                          starter.title
+                            ? { type: "goal", newsDraft: { title: starter.title, detail: "" } }
+                            : { type: "goal" },
+                        )
+                      }
+                    >
+                      {starter.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
             )}
             <AssistantGoals session={session} />
             {tasks.length > 0 && (
@@ -226,21 +259,39 @@ function Pages({
             tasks={tasks}
             timestampFormat={timestampFormat}
           >
-            <div className="mb-4 flex rounded-full bg-muted p-1">
-              {sections.map((value) => (
-                <button
-                  type="button"
-                  key={value}
-                  aria-pressed={activeSection === value}
-                  onClick={() => setSection(value)}
-                  className={cn(
-                    "min-h-10 min-w-0 flex-auto cursor-pointer truncate rounded-full px-1 text-sm font-medium",
-                    activeSection === value ? "bg-background shadow-xs" : "text-muted-foreground",
-                  )}
+            <div className="mb-4 flex items-center gap-2">
+              <div className="flex flex-1 rounded-full bg-muted p-1">
+                {sections.map((value) => (
+                  <button
+                    type="button"
+                    key={value}
+                    aria-pressed={activeSection === value}
+                    onClick={() => setSection(value)}
+                    className={cn(
+                      "min-h-10 min-w-0 flex-auto cursor-pointer truncate rounded-full px-1 text-sm font-medium motion-safe:transition-[background-color,color,box-shadow] motion-safe:duration-150",
+                      activeSection === value
+                        ? "bg-background shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {sectionLabels[value]}
+                  </button>
+                ))}
+              </div>
+              {activeSection !== "results" && (
+                <Button
+                  size="icon"
+                  variant="outline"
+                  aria-label={layoutMode === "list" ? gt`Grid view` : gt`List view`}
+                  onClick={() => setLayoutMode((current) => (current === "list" ? "grid" : "list"))}
                 >
-                  {sectionLabels[value]}
-                </button>
-              ))}
+                  {layoutMode === "list" ? (
+                    <LayoutGridIcon aria-hidden />
+                  ) : (
+                    <ListIcon aria-hidden />
+                  )}
+                </Button>
+              )}
             </div>
             {activeSection === "results" ? (
               <AssistantLibraryResults
@@ -282,25 +333,48 @@ function Pages({
                       </Button>
                     </div>
                   ))}
-                {files.slice(0, limit).map(({ attachment, source }) => (
-                  <button
-                    key={attachment.id}
-                    type="button"
-                    className="flex min-h-16 w-full cursor-pointer items-center gap-4 rounded-xl py-2 text-start hover:bg-accent"
-                    onClick={() => openSource(source, attachment.name)}
-                  >
-                    {media ? (
-                      <ImageIcon className="size-6 shrink-0" />
-                    ) : (
-                      <FileTextIcon className="size-6 shrink-0" />
-                    )}
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium">{attachment.name}</span>
-                      <span className="block text-xs text-muted-foreground">{copy.attach}</span>
-                    </span>
-                    <ChevronRightIcon className="size-4 text-muted-foreground" />
-                  </button>
-                ))}
+                {layoutMode === "grid" ? (
+                  <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                    {files.slice(0, limit).map(({ attachment, source }) => (
+                      <button
+                        key={attachment.id}
+                        type="button"
+                        className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-border/80 bg-card/70 p-3.5 text-start motion-safe:transition-colors hover:border-border hover:bg-accent/50"
+                        onClick={() => openSource(source, attachment.name)}
+                      >
+                        {media ? (
+                          <ImageIcon className="size-6 shrink-0 text-muted-foreground" />
+                        ) : (
+                          <FileTextIcon className="size-6 shrink-0 text-muted-foreground" />
+                        )}
+                        <span className="line-clamp-2 text-sm font-medium wrap-anywhere">
+                          {attachment.name}
+                        </span>
+                        <span className="text-xs text-muted-foreground">{copy.attach}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  files.slice(0, limit).map(({ attachment, source }) => (
+                    <button
+                      key={attachment.id}
+                      type="button"
+                      className="flex min-h-16 w-full cursor-pointer items-center gap-4 rounded-xl py-2 text-start hover:bg-accent"
+                      onClick={() => openSource(source, attachment.name)}
+                    >
+                      {media ? (
+                        <ImageIcon className="size-6 shrink-0" />
+                      ) : (
+                        <FileTextIcon className="size-6 shrink-0" />
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{attachment.name}</span>
+                        <span className="block text-xs text-muted-foreground">{copy.attach}</span>
+                      </span>
+                      <ChevronRightIcon className="size-4 text-muted-foreground" />
+                    </button>
+                  ))
+                )}
                 {files.length > limit && (
                   <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
                     {copy.more}

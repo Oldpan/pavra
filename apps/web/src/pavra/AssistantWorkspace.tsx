@@ -1,4 +1,6 @@
+import { computeAssistantTabBadges } from "@t3tools/client-runtime/pavra/assistantTabBadges";
 import { routineFailures, pendingReviewsForChat } from "@t3tools/client-runtime/pavra/workspace";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { isQuiet } from "@t3tools/client-runtime/pavra/journal";
 import { useChatRoutines } from "./useAssistantAttention";
 import { AssistantWorkNotice } from "./AssistantWorkNotice";
@@ -92,6 +94,7 @@ const icons = {
   goals: SquareCheckBigIcon,
   library: BlocksIcon,
 };
+const idleJournalAtom = Atom.make(AsyncResult.initial<never, never>());
 const WorkspaceContext = createContext<{
   readonly session: AssistantSession;
   readonly tab: AssistantTab;
@@ -690,6 +693,24 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
   const copy = pavraWorkspaceCopy(useMessages());
   const gt = useGT();
   const reading = model !== null && model.tab !== "chat";
+  const journalAtom =
+    model?.session.journalSupported === true
+      ? projectEnvironment.pavraJournalAtom(model.session.threadRef)
+      : idleJournalAtom;
+  const journalState = useAtomValue(journalAtom);
+  const badgeJournal =
+    model?.session.journalSupported === true &&
+    journalState._tag === "Success" &&
+    journalState.value.threadId === model.session.threadRef.threadId
+      ? journalState.value
+      : null;
+  const tabBadges = model
+    ? computeAssistantTabBadges({
+        workspace: model.session.workspace,
+        journal: badgeJournal,
+        threadId: model.session.threadRef.threadId,
+      })
+    : { feed: false, ideas: false, goals: false };
   return (
     <>
       {model?.tab === "chat" && model.session.journalSupported && (
@@ -704,13 +725,19 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
       {model && (
         <>
           {model.tab !== "chat" && (
-            <AssistantPages
-              tab={model.tab}
-              session={model.session}
-              pageFocus={model.pageFocus}
-              tasksSupported={model.tasksSupported}
-              timestampFormat={model.timestampFormat}
-            />
+            <div
+              key={model.tab}
+              data-pavra-page-enter=""
+              className="flex min-h-0 min-w-0 flex-1 flex-col"
+            >
+              <AssistantPages
+                tab={model.tab}
+                session={model.session}
+                pageFocus={model.pageFocus}
+                tasksSupported={model.tasksSupported}
+                timestampFormat={model.timestampFormat}
+              />
+            </div>
           )}
           <nav
             aria-label={model.session.workspace.displayName}
@@ -720,6 +747,11 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
             {assistantTabs.map((tab) => {
               const Icon = icons[tab];
               const active = model.tab === tab;
+              const hasUnreadDot =
+                !active &&
+                ((tab === "feed" && tabBadges.feed) ||
+                  (tab === "ideas" && tabBadges.ideas) ||
+                  (tab === "goals" && tabBadges.goals));
               return (
                 <button
                   key={tab}
@@ -727,7 +759,7 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
                   aria-label={copy[tab]}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
+                    "flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none motion-safe:transition-[background-color,color] motion-safe:duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
                     active
                       ? "font-medium text-foreground @min-[28rem]:bg-foreground/8"
                       : "text-muted-foreground",
@@ -736,7 +768,7 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
                 >
                   <span
                     className={cn(
-                      "inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full @min-[28rem]:size-auto",
+                      "relative inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full motion-safe:transition-colors motion-safe:duration-150 @min-[28rem]:size-auto",
                       active && "@max-[28rem]:bg-foreground/10",
                     )}
                   >
@@ -746,6 +778,13 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
                       strokeWidth={active ? 2.6 : 1.8}
                       fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
                     />
+                    {hasUnreadDot && (
+                      <span
+                        aria-hidden="true"
+                        data-pavra-tab-badge={tab}
+                        className="absolute right-2.5 top-0.5 size-2 rounded-full bg-primary @min-[28rem]:-right-1 @min-[28rem]:-top-0.5"
+                      />
+                    )}
                   </span>
                   <span className="hidden @min-[28rem]:inline">
                     {tab === "feed"

@@ -1,9 +1,11 @@
+import * as Haptics from "expo-haptics";
 import { useAssistantActions } from "./AssistantActions";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
 import { useMessages } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
+import Animated, { FadeInDown, ReduceMotion } from "react-native-reanimated";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -143,25 +145,34 @@ export function AssistantWelcome(props: AssistantWelcomeProps) {
           onTouchEnd={(event) => event.stopPropagation()}
           className="w-full flex-row flex-wrap justify-center gap-2"
         >
-          {starters.map((item) => (
-            <Pressable
+          {starters.map((item, index) => (
+            <Animated.View
               key={item.id}
-              accessibilityRole="button"
-              accessibilityLabel={item.label}
-              accessibilityHint={item.prompt}
-              hitSlop={4}
-              onPress={() => props.onSelectStarter(item.prompt)}
-              className="min-h-11 max-w-full flex-row items-center gap-1.5 rounded-full border border-border-subtle bg-card px-3.5 py-2 active:opacity-70"
+              entering={FadeInDown.delay(index * 45)
+                .duration(200)
+                .reduceMotion(ReduceMotion.System)}
             >
-              <SymbolView name={item.icon} size={15} tintColorClassName="accent-icon-muted" />
-              <Text
-                textRole="footnote"
-                numberOfLines={1}
-                className="shrink font-t3-medium text-foreground"
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={item.label}
+                accessibilityHint={item.prompt}
+                hitSlop={4}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  props.onSelectStarter(item.prompt);
+                }}
+                className="min-h-11 max-w-full flex-row items-center gap-1.5 rounded-full border border-border-subtle bg-card px-3.5 py-2 active:scale-95 active:opacity-70"
               >
-                {item.label}
-              </Text>
-            </Pressable>
+                <SymbolView name={item.icon} size={15} tintColorClassName="accent-icon-muted" />
+                <Text
+                  textRole="footnote"
+                  numberOfLines={1}
+                  className="shrink font-t3-medium text-foreground"
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            </Animated.View>
           ))}
         </View>
       </View>

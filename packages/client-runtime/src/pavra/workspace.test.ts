@@ -26,7 +26,11 @@ import {
   routineFailures,
   assistantMessages,
   applyGoalAction,
+  canNestGoal,
+  canPromoteGoal,
+  canReorderGoals,
   canScheduleGoal,
+  computeSiblingReorderTarget,
   defaultGoalSchedule,
   goalActions,
   goalGroups,
@@ -1101,9 +1105,87 @@ describe("personal assistant workspace", () => {
     for (const change of [
       { action: "controlGoalWatch", goalId, response: "stop" },
       { action: "removeResult", id: "c".repeat(64) },
+      { action: "reorderGoal", id: goalId, parentId: null, beforeId: null },
     ] as const) {
       expect(await saveWorkspaceChange(current, change, () => raced, write)).toBe(false);
     }
-    expect(attempts).toEqual([5, 5, 5, 5, 5]);
+    expect(attempts).toEqual([5, 5, 5, 5, 5, 5]);
+  });
+
+  it("gates goal reorder on capability and computes sibling reorder targets", () => {
+    const g1 = {
+      id: "10000000-0000-4000-8000-000000000001",
+      title: "A",
+      spaceId: null,
+      completed: false,
+      detail: "",
+      source: null,
+      updatedAt,
+    };
+    const g2 = {
+      id: "10000000-0000-4000-8000-000000000002",
+      title: "B",
+      spaceId: null,
+      completed: false,
+      detail: "",
+      source: null,
+      updatedAt,
+    };
+    const g3 = {
+      id: "10000000-0000-4000-8000-000000000003",
+      title: "C",
+      spaceId: null,
+      completed: false,
+      detail: "",
+      source: null,
+      parentId: g1.id,
+      updatedAt,
+    };
+    const wsLegacy: PavraWorkspace = { ...workspace, goals: [g1, g2, g3] };
+    const wsCapable: PavraWorkspace = { ...wsLegacy, goalReorder: true };
+    const archivedChat = {
+      threadId: side,
+      title: "Archived",
+      spaceId: null,
+      archived: true,
+      updatedAt,
+    };
+    const envId = EnvironmentId.make("local");
+    expect(
+      canReorderGoals({ workspace: wsLegacy, threadRef: { environmentId: envId, threadId: main } }),
+    ).toBe(false);
+    expect(
+      canReorderGoals({
+        workspace: wsCapable,
+        threadRef: { environmentId: envId, threadId: main },
+      }),
+    ).toBe(true);
+    expect(
+      canReorderGoals({
+        workspace: { ...wsCapable, chats: [archivedChat] },
+        threadRef: { environmentId: envId, threadId: side },
+      }),
+    ).toBe(false);
+    expect(canNestGoal(wsCapable, g2.id, g1.id)).toBe(true);
+    expect(canNestGoal(wsCapable, g1.id, g2.id)).toBe(false); // g1 has subgoal g3
+    expect(canNestGoal(wsCapable, g2.id, g3.id)).toBe(false); // g3 is already a subgoal
+    expect(canPromoteGoal(g3)).toBe(true);
+    expect(canPromoteGoal(g1)).toBe(false);
+
+    expect(computeSiblingReorderTarget(["a", "b", "c"], 0, 1)).toEqual({ beforeId: "c" });
+    expect(computeSiblingReorderTarget(["a", "b", "c"], 0, 2)).toEqual({ beforeId: null });
+    expect(computeSiblingReorderTarget(["a", "b", "c"], 2, 0)).toEqual({ beforeId: "a" });
+    expect(computeSiblingReorderTarget(["a", "b", "c"], 2, 1)).toEqual({ beforeId: "b" });
+    expect(computeSiblingReorderTarget(["a", "b", "c"], 1, 1)).toBeNull();
+
+    // Workspace frame falls back to full snapshot when goalReorder capability changes.
+    const nextWs: PavraWorkspace = {
+      ...wsLegacy,
+      revision: wsLegacy.revision + 1,
+      goalReorder: true,
+    };
+    const frame = workspaceFrame(wsLegacy, nextWs);
+    expect("version" in frame).toBe(true);
+    expect(applyWorkspaceFrame(wsLegacy, frame)?.goalReorder).toBe(true);
   });
 });

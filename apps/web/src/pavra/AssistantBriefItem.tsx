@@ -432,7 +432,7 @@ export function AssistantBriefItem({
     <article
       id={`brief-item-${item.id}`}
       tabIndex={-1}
-      className="flex py-4 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:gap-4 sm:py-5"
+      className="flex rounded-2xl border border-border/75 bg-card/70 p-4 outline-none motion-safe:transition-colors hover:border-border focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:gap-4 sm:p-5"
     >
       <div className="mt-0.5 hidden size-10 shrink-0 items-center justify-center rounded-xl text-muted-foreground sm:flex">
         {isNews ? (

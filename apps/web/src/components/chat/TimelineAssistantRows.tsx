@@ -45,11 +45,18 @@ import {
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
+  const m = useMessages();
   const assistantActions = useAssistantActions();
   const personalAssistant =
     assistantActions !== null &&
     ctx.threadRef !== null &&
     isPavraPersonalThread(ctx.threadRef.threadId);
+  const activePersonalReaction = personalAssistant
+    ? assistantActions.reactionFor(row.message.id)
+    : null;
+  const personalTimestampLabel = personalAssistant
+    ? formatChatTimestampTooltip(row.message.updatedAt, ctx.timestampFormat, m)
+    : undefined;
   // The timeline holds a streaming message's row while only its text grows.
   const liveText = useAssistantMessageText(
     row.message.streaming ? ctx.threadRef : null,
@@ -151,11 +158,17 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
           </div>
         ) : null}
         {showInlineReactionOnly ? (
-          <div className="mt-1.5 ps-1">
+          <div
+            className={cn(
+              activePersonalReaction !== null ? "relative -mt-2.5 z-10 ms-3" : "mt-1.5 ps-1",
+            )}
+          >
             <PersonalMessageReactionMenu
               actions={assistantActions}
               message={row.message}
               text={text}
+              overlap={activePersonalReaction !== null}
+              {...(personalTimestampLabel ? { timestampLabel: personalTimestampLabel } : {})}
             />
           </div>
         ) : null}
@@ -166,6 +179,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             message={row.message}
             showCopyButton={row.showAssistantCopyButton}
             copyStreaming={row.assistantCopyStreaming}
+            overlapEligible={personalAssistant}
           />
         ) : null}
       </div>
@@ -320,6 +334,7 @@ function AssistantMessageMeta({
   showCopyButton,
   copyStreaming,
   alwaysVisible = false,
+  overlapEligible = false,
 }: {
   className?: string;
   projectedItem?: Extract<TimelineRow, { kind: "message" }>["projectedItem"];
@@ -327,6 +342,7 @@ function AssistantMessageMeta({
   showCopyButton: boolean;
   copyStreaming: boolean;
   alwaysVisible?: boolean;
+  overlapEligible?: boolean;
 }) {
   const ctx = use(TimelineRowCtx);
   const m = useMessages();
@@ -372,16 +388,27 @@ function AssistantMessageMeta({
   );
 
   if (showReaction) {
+    const activeReaction = assistantActions.reactionFor(message.id);
+    const shouldOverlap = overlapEligible && activeReaction !== null;
+    const reactionTimestamp = formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m);
     return (
-      <div className={cn("flex flex-wrap items-center gap-1.5 text-xs tabular-nums", className)}>
+      <div
+        className={cn(
+          "flex flex-wrap items-center gap-1.5 text-xs tabular-nums",
+          shouldOverlap ? "relative -mt-2.5 z-10 ps-3" : className,
+        )}
+      >
         <PersonalMessageReactionMenu
           actions={assistantActions}
           message={message}
           text={message.text}
+          overlap={shouldOverlap}
+          timestampLabel={reactionTimestamp}
         />
         <div
           className={cn(
             "flex items-center gap-2 transition-opacity duration-200",
+            shouldOverlap && "pt-2.5",
             alwaysVisible
               ? "opacity-100"
               : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",

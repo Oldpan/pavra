@@ -1,6 +1,8 @@
 import { familyErrorCode } from "@t3tools/client-runtime/pavra/family";
 import type { FamilyChatOutboxEntry } from "@t3tools/client-runtime/pavra/familyChatStore";
 import { splitPlainTextMentions } from "@t3tools/client-runtime/pavra/familyMentions";
+import { computePersonalBubbleLayout } from "@t3tools/client-runtime/pavra/personalBubbleLayout";
+import { computePersonalTimestampRowIds } from "@t3tools/client-runtime/pavra/personalFeedTimestamps";
 import type {
   EnvironmentId,
   PavraFamilyDirectoryEntry,
@@ -60,6 +62,9 @@ import { FamilyComposer } from "./FamilyComposer";
 import { FamilyCreateRoomSheet } from "./FamilyCreateRoomSheet";
 import { useFamilyRevokedNotice } from "./familySessionStore";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
+import { PersonalSwipeTimestampRow, PersonalSwipeTimestampScope } from "./PersonalSwipeTimestamp";
+import { formatSwipeClockTime } from "./PersonalSwipeTimestamp.logic";
+import { useSystem24HourClock } from "../threads/useMessageTimeFormatter";
 
 type SettledResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -89,6 +94,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
   const focused = useIsFocused();
   useSuppressAndroidHomeFab(focused);
   const theme = usePersonalChatTheme();
+  const is24Hour = useSystem24HourClock();
 
   const { roomId, role, environmentId } = route.params;
   const session = useFamilyChatSession({ role, environmentId: environmentId ?? null });
@@ -297,6 +303,29 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
     directoryById,
   );
 
+  const familyTimestampRowIds = computePersonalTimestampRowIds(
+    messages.map((message) => ({
+      id: message.id,
+      createdAt: message.createdAt,
+      isVisibleMessage: true,
+    })),
+  );
+  const familyBubbleLayouts = computePersonalBubbleLayout(
+    messages.map((message) => {
+      const isSelf = selfActorId !== null && message.author.id === selfActorId;
+      return {
+        id: message.id,
+        side: isSelf ? "user" : "assistant",
+        createdAt: message.createdAt,
+        hasTimestampBefore:
+          familyTimestampRowIds.has(message.id) || newMessagesBoundarySeq === message.seq,
+        isReply: message.replyToMessageId !== null,
+        senderKey: message.author.id,
+      };
+    }),
+    { turnGapPx: 14 },
+  );
+
   const handleLoadOlder = async () => {
     if (!controller || pagination?.loadingMore) return;
     const outcome = await settleAsync(() => controller.loadOlderMessages(roomId));
@@ -397,7 +426,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
   const renderOutboxBubble = (entry: FamilyChatOutboxEntry) => {
     const isFailed = entry.status === "failed";
     return (
-      <View key={entry.clientMessageId} className="items-end gap-1">
+      <View key={entry.clientMessageId} className="mb-3 items-end gap-1">
         <View
           className="max-w-[84%] rounded-2xl px-3.5 py-2.5 opacity-80"
           style={{ backgroundColor: theme.userBubble }}
@@ -483,311 +512,338 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
         </View>
       ) : null}
 
-      <ScrollViewMarker style={{ flex: 1 }}>
-        <ScrollView
-          ref={scrollRef}
-          className="flex-1"
-          contentInsetAdjustmentBehavior="automatic"
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="interactive"
-          showsVerticalScrollIndicator={false}
-          contentContainerClassName="gap-3 px-4 py-3"
-          contentContainerStyle={{ paddingBottom: 16 }}
-        >
-          {roomError ? (
-            <Notice
-              tone="danger"
-              icon="exclamationmark.triangle"
-              message={roomError}
-              onDismiss={() => setRoomError(null)}
-            />
-          ) : null}
+      <PersonalSwipeTimestampScope enabled>
+        <ScrollViewMarker style={{ flex: 1 }}>
+          <ScrollView
+            ref={scrollRef}
+            className="flex-1"
+            contentInsetAdjustmentBehavior="automatic"
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="interactive"
+            showsVerticalScrollIndicator={false}
+            contentContainerClassName="px-4 py-3"
+            contentContainerStyle={{ paddingBottom: 16 }}
+          >
+            {roomError ? (
+              <View className="mb-3">
+                <Notice
+                  tone="danger"
+                  icon="exclamationmark.triangle"
+                  message={roomError}
+                  onDismiss={() => setRoomError(null)}
+                />
+              </View>
+            ) : null}
 
-          {pagination?.hasMore ? (
-            <View className="items-center py-1">
-              <Button
-                size="compact"
-                tone="secondary"
-                label={gt`Load older messages`}
-                loading={pagination.loadingMore}
-                disabled={pagination.loadingMore}
-                onPress={() => void handleLoadOlder()}
-              />
-            </View>
-          ) : null}
+            {pagination?.hasMore ? (
+              <View className="items-center py-1">
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  label={gt`Load older messages`}
+                  loading={pagination.loadingMore}
+                  disabled={pagination.loadingMore}
+                  onPress={() => void handleLoadOlder()}
+                />
+              </View>
+            ) : null}
 
-          {roomDetail?.origin ? (
-            <View className="gap-2.5 rounded-2xl border border-border bg-card p-3.5">
-              {roomDetail.origin.kind === "room-topic" ? (
-                <>
-                  <View className="flex-row items-center gap-1.5">
-                    <SymbolView
-                      name="quote.bubble"
-                      size={14}
-                      tintColorClassName="accent-icon-muted"
-                    />
-                    <Text textRole="caption" className="font-t3-semibold text-foreground-muted">
-                      {gt`Topic from ${{ room: roomDetail.origin.sourceRoomTitle }}`}
-                    </Text>
-                  </View>
-                  {roomDetail.origin.seedQuote ? (
-                    <View className="rounded-xl border-l-2 border-primary bg-subtle px-3 py-2">
-                      <Text selectable textRole="footnote" className="text-foreground">
-                        {roomDetail.origin.seedQuote}
-                      </Text>
-                    </View>
-                  ) : null}
-                </>
-              ) : (
-                <>
-                  <View className="flex-row items-center gap-1.5">
-                    <SymbolView
-                      name="square.and.arrow.up"
-                      size={14}
-                      tintColorClassName="accent-icon-muted"
-                    />
-                    <Text textRole="caption" className="font-t3-semibold text-foreground-muted">
-                      <T>Shared excerpts</T>
-                    </Text>
-                  </View>
-                  {roomDetail.origin.excerpts.map((excerpt) => (
-                    <View
-                      key={excerpt.id}
-                      className="gap-1 rounded-xl border border-border-subtle bg-subtle px-3 py-2.5"
-                    >
+            {roomDetail?.origin ? (
+              <View className="mb-3 gap-2.5 rounded-2xl border border-border bg-card p-3.5">
+                {roomDetail.origin.kind === "room-topic" ? (
+                  <>
+                    <View className="flex-row items-center gap-1.5">
+                      <SymbolView
+                        name="quote.bubble"
+                        size={14}
+                        tintColorClassName="accent-icon-muted"
+                      />
                       <Text textRole="caption" className="font-t3-semibold text-foreground-muted">
-                        {excerpt.label}
-                      </Text>
-                      <Text
-                        selectable
-                        textRole="footnote"
-                        className="leading-relaxed text-foreground"
-                      >
-                        {excerpt.text}
+                        {gt`Topic from ${{ room: roomDetail.origin.sourceRoomTitle }}`}
                       </Text>
                     </View>
-                  ))}
-                  {roomDetail.origin.files.length > 0 ? (
-                    <View className="gap-2">
-                      {roomDetail.origin.files.map((file) => (
-                        <View
-                          key={file.id}
-                          className="flex-row items-center justify-between gap-2 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2.5"
-                        >
-                          <View className="min-w-0 flex-1 flex-row items-center gap-2">
-                            <SymbolView
-                              name="doc.text"
-                              size={17}
-                              tintColorClassName="accent-icon"
-                            />
-                            <View className="min-w-0 flex-1">
-                              <Text
-                                textRole="footnote"
-                                className="font-t3-medium text-foreground"
-                                numberOfLines={1}
-                              >
-                                {file.name}
-                              </Text>
-                              <Text textRole="caption" className="text-foreground-muted">
-                                {formatBytes(file.sizeBytes)}
-                              </Text>
-                            </View>
-                          </View>
-                          <Button
-                            size="compact"
-                            tone="secondary"
-                            icon="tray.and.arrow.down"
-                            label={gt`Download`}
-                            loading={downloadingFileId === file.id}
-                            disabled={downloadingFileId !== null && downloadingFileId !== file.id}
-                            onPress={() => void handleDownloadFile(file)}
-                          />
-                        </View>
-                      ))}
-                    </View>
-                  ) : null}
-                </>
-              )}
-            </View>
-          ) : null}
-
-          {pagination?.loading && messages.length === 0 ? (
-            <View className="items-center py-10">
-              <AppActivityIndicator />
-            </View>
-          ) : messages.length === 0 && outbox.length === 0 ? (
-            <View className="items-center py-10">
-              <Text textRole="footnote" className="text-center text-foreground-muted">
-                {activeRoom?.kind === "direct-pavra" ? (
-                  <T>Ask Pavra anything. Replies here stay private to this chat.</T>
-                ) : (
-                  <T>No messages yet. Say hello to start the conversation.</T>
-                )}
-              </Text>
-            </View>
-          ) : null}
-
-          {messages.map((message) => {
-            const isSelf = selfActorId !== null && message.author.id === selfActorId;
-            const isPavra = message.author.kind === "pavra";
-            const isOwnerAuthor = message.author.kind === "owner";
-            const replied =
-              message.replyToMessageId !== null
-                ? messagesById.get(message.replyToMessageId)
-                : undefined;
-            const invocation = invocationByTriggerId.get(message.id);
-            const showNewDivider = newMessagesBoundarySeq === message.seq;
-            const isLatestSelf = latestReadReceipt?.messageId === message.id;
-
-            return (
-              <View key={message.id} className="gap-1.5">
-                {showNewDivider ? (
-                  <View className="my-2 flex-row items-center gap-3">
-                    <View className="h-px flex-1 bg-primary/40" />
-                    <Text textRole="caption" className="font-t3-semibold text-primary-text">
-                      {copy.newMessages}
-                    </Text>
-                    <View className="h-px flex-1 bg-primary/40" />
-                  </View>
-                ) : null}
-
-                <View className={cn("gap-1", isSelf ? "items-end" : "items-start")}>
-                  {!isSelf ? (
-                    <View className="flex-row items-center gap-1.5 px-1">
-                      <View className="size-6 items-center justify-center rounded-full bg-subtle">
-                        {isPavra ? (
-                          <AssistantAvatar size={22} />
-                        ) : message.author.avatar ? (
-                          <Text style={{ fontSize: 13 }}>{message.author.avatar}</Text>
-                        ) : (
-                          <SymbolView
-                            name="person.crop.circle"
-                            size={15}
-                            tintColorClassName="accent-icon"
-                          />
-                        )}
-                      </View>
-                      <Text
-                        textRole="caption"
-                        className="font-t3-semibold text-foreground-muted"
-                        numberOfLines={1}
-                      >
-                        {message.author.name}
-                      </Text>
-                      {isOwnerAuthor ? (
-                        <View className="rounded-full bg-subtle px-1.5 py-0.5">
-                          <Text textRole="caption" className="text-foreground-muted">
-                            {copy.ownerBadge}
-                          </Text>
-                        </View>
-                      ) : isPavra ? (
-                        <View className="rounded-full bg-primary/15 px-1.5 py-0.5">
-                          <Text textRole="caption" className="font-t3-semibold text-primary-text">
-                            <T>AI</T>
-                          </Text>
-                        </View>
-                      ) : null}
-                      <Text textRole="caption" className="text-foreground-muted">
-                        {formatFamilyTimestamp(message.createdAt, locale)}
-                      </Text>
-                    </View>
-                  ) : null}
-
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityHint={gt`Open message actions`}
-                    onLongPress={() => setActionMessage(message)}
-                    className="max-w-[84%] rounded-2xl border px-3.5 py-2.5 active:opacity-85"
-                    style={{
-                      backgroundColor: isSelf ? theme.userBubble : theme.assistantBubble,
-                      borderColor: isSelf ? "transparent" : theme.assistantBubbleBorder,
-                    }}
-                  >
-                    {replied ? (
-                      <View className="mb-1.5 rounded-lg border-l-2 border-primary bg-subtle/80 px-2.5 py-1.5">
-                        <Text
-                          textRole="caption"
-                          className="font-t3-semibold text-foreground-muted"
-                          numberOfLines={1}
-                        >
-                          {replied.author.name}
-                        </Text>
-                        <Text
-                          textRole="caption"
-                          className="text-foreground-muted"
-                          numberOfLines={2}
-                        >
-                          {replied.text}
+                    {roomDetail.origin.seedQuote ? (
+                      <View className="rounded-xl border-l-2 border-primary bg-subtle px-3 py-2">
+                        <Text selectable textRole="footnote" className="text-foreground">
+                          {roomDetail.origin.seedQuote}
                         </Text>
                       </View>
                     ) : null}
-                    {renderPlainTextBody(message, isSelf)}
-                  </Pressable>
+                  </>
+                ) : (
+                  <>
+                    <View className="flex-row items-center gap-1.5">
+                      <SymbolView
+                        name="square.and.arrow.up"
+                        size={14}
+                        tintColorClassName="accent-icon-muted"
+                      />
+                      <Text textRole="caption" className="font-t3-semibold text-foreground-muted">
+                        <T>Shared excerpts</T>
+                      </Text>
+                    </View>
+                    {roomDetail.origin.excerpts.map((excerpt) => (
+                      <View
+                        key={excerpt.id}
+                        className="gap-1 rounded-xl border border-border-subtle bg-subtle px-3 py-2.5"
+                      >
+                        <Text textRole="caption" className="font-t3-semibold text-foreground-muted">
+                          {excerpt.label}
+                        </Text>
+                        <Text
+                          selectable
+                          textRole="footnote"
+                          className="leading-relaxed text-foreground"
+                        >
+                          {excerpt.text}
+                        </Text>
+                      </View>
+                    ))}
+                    {roomDetail.origin.files.length > 0 ? (
+                      <View className="gap-2">
+                        {roomDetail.origin.files.map((file) => (
+                          <View
+                            key={file.id}
+                            className="flex-row items-center justify-between gap-2 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2.5"
+                          >
+                            <View className="min-w-0 flex-1 flex-row items-center gap-2">
+                              <SymbolView
+                                name="doc.text"
+                                size={17}
+                                tintColorClassName="accent-icon"
+                              />
+                              <View className="min-w-0 flex-1">
+                                <Text
+                                  textRole="footnote"
+                                  className="font-t3-medium text-foreground"
+                                  numberOfLines={1}
+                                >
+                                  {file.name}
+                                </Text>
+                                <Text textRole="caption" className="text-foreground-muted">
+                                  {formatBytes(file.sizeBytes)}
+                                </Text>
+                              </View>
+                            </View>
+                            <Button
+                              size="compact"
+                              tone="secondary"
+                              icon="tray.and.arrow.down"
+                              label={gt`Download`}
+                              loading={downloadingFileId === file.id}
+                              disabled={downloadingFileId !== null && downloadingFileId !== file.id}
+                              onPress={() => void handleDownloadFile(file)}
+                            />
+                          </View>
+                        ))}
+                      </View>
+                    ) : null}
+                  </>
+                )}
+              </View>
+            ) : null}
 
-                  {isSelf ? (
-                    <View className="flex-row items-center gap-2 px-1">
-                      <Text textRole="caption" className="text-foreground-muted">
+            {pagination?.loading && messages.length === 0 ? (
+              <View className="items-center py-10">
+                <AppActivityIndicator />
+              </View>
+            ) : messages.length === 0 && outbox.length === 0 ? (
+              <View className="items-center py-10">
+                <Text textRole="footnote" className="text-center text-foreground-muted">
+                  {activeRoom?.kind === "direct-pavra" ? (
+                    <T>Ask Pavra anything. Replies here stay private to this chat.</T>
+                  ) : (
+                    <T>No messages yet. Say hello to start the conversation.</T>
+                  )}
+                </Text>
+              </View>
+            ) : null}
+
+            {messages.map((message, index) => {
+              const isSelf = selfActorId !== null && message.author.id === selfActorId;
+              const isPavra = message.author.kind === "pavra";
+              const isOwnerAuthor = message.author.kind === "owner";
+              const replied =
+                message.replyToMessageId !== null
+                  ? messagesById.get(message.replyToMessageId)
+                  : undefined;
+              const invocation = invocationByTriggerId.get(message.id);
+              const showNewDivider = newMessagesBoundarySeq === message.seq;
+              const showTimestampDivider = familyTimestampRowIds.has(message.id);
+              const bubbleLayout = familyBubbleLayouts.get(message.id);
+              const isLatestSelf = latestReadReceipt?.messageId === message.id;
+              const showAuthorHeader = !isSelf && bubbleLayout?.groupedWithPrevious !== true;
+
+              return (
+                <View key={message.id} style={{ marginBottom: bubbleLayout?.marginBottomPx ?? 14 }}>
+                  {showNewDivider ? (
+                    <View className="my-2 flex-row items-center gap-3">
+                      <View className="h-px flex-1 bg-primary/40" />
+                      <Text textRole="caption" className="font-t3-semibold text-primary-text">
+                        {copy.newMessages}
+                      </Text>
+                      <View className="h-px flex-1 bg-primary/40" />
+                    </View>
+                  ) : null}
+
+                  {showTimestampDivider ? (
+                    <View
+                      className={index === 0 ? "mb-3 mt-1 items-center" : "mb-3 mt-4 items-center"}
+                    >
+                      <Text
+                        className="font-t3-medium text-2xs tabular-nums"
+                        style={{ color: theme.timestampColor }}
+                      >
                         {formatFamilyTimestamp(message.createdAt, locale)}
                       </Text>
-                      {isLatestSelf && latestReadReceipt !== null ? (
-                        activeRoom?.kind === "group" || activeRoom?.kind === "topic" ? (
-                          latestReadReceipt.readers.length > 0 ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              onPress={() => setReadersOpen(true)}
-                              className="active:opacity-65"
-                            >
-                              <Text textRole="caption" className="font-t3-medium text-primary-text">
-                                {gt`Read by ${{ count: latestReadReceipt.readers.length }}`}
+                    </View>
+                  ) : null}
+
+                  <PersonalSwipeTimestampRow
+                    timestampLabel={formatSwipeClockTime(message.createdAt, locale, is24Hour)}
+                    timestampColor={theme.timestampColor}
+                  >
+                    <View className={cn("gap-1", isSelf ? "items-end" : "items-start")}>
+                      {showAuthorHeader ? (
+                        <View className="flex-row items-center gap-1.5 px-1">
+                          <View className="size-6 items-center justify-center rounded-full bg-subtle">
+                            {isPavra ? (
+                              <AssistantAvatar size={22} />
+                            ) : message.author.avatar ? (
+                              <Text style={{ fontSize: 13 }}>{message.author.avatar}</Text>
+                            ) : (
+                              <SymbolView
+                                name="person.crop.circle"
+                                size={15}
+                                tintColorClassName="accent-icon"
+                              />
+                            )}
+                          </View>
+                          <Text
+                            textRole="caption"
+                            className="font-t3-semibold text-foreground-muted"
+                            numberOfLines={1}
+                          >
+                            {message.author.name}
+                          </Text>
+                          {isOwnerAuthor ? (
+                            <View className="rounded-full bg-subtle px-1.5 py-0.5">
+                              <Text textRole="caption" className="text-foreground-muted">
+                                {copy.ownerBadge}
                               </Text>
-                            </Pressable>
+                            </View>
+                          ) : isPavra ? (
+                            <View className="rounded-full bg-primary/15 px-1.5 py-0.5">
+                              <Text
+                                textRole="caption"
+                                className="font-t3-semibold text-primary-text"
+                              >
+                                <T>AI</T>
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
+
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityHint={gt`Open message actions`}
+                        onLongPress={() => setActionMessage(message)}
+                        className="max-w-[84%] border px-3.5 py-2.5 active:opacity-85"
+                        style={{
+                          borderTopLeftRadius: bubbleLayout?.radii.topLeft ?? 22,
+                          borderTopRightRadius: bubbleLayout?.radii.topRight ?? 22,
+                          borderBottomLeftRadius: bubbleLayout?.radii.bottomLeft ?? 22,
+                          borderBottomRightRadius: bubbleLayout?.radii.bottomRight ?? 22,
+                          backgroundColor: isSelf ? theme.userBubble : theme.assistantBubble,
+                          borderColor: isSelf ? "transparent" : theme.assistantBubbleBorder,
+                        }}
+                      >
+                        {replied ? (
+                          <View className="mb-1.5 rounded-lg border-l-2 border-primary bg-subtle/80 px-2.5 py-1.5">
+                            <Text
+                              textRole="caption"
+                              className="font-t3-semibold text-foreground-muted"
+                              numberOfLines={1}
+                            >
+                              {replied.author.name}
+                            </Text>
+                            <Text
+                              textRole="caption"
+                              className="text-foreground-muted"
+                              numberOfLines={2}
+                            >
+                              {replied.text}
+                            </Text>
+                          </View>
+                        ) : null}
+                        {renderPlainTextBody(message, isSelf)}
+                      </Pressable>
+
+                      {isSelf && isLatestSelf && latestReadReceipt !== null ? (
+                        <View className="flex-row items-center gap-2 px-1">
+                          {activeRoom?.kind === "group" || activeRoom?.kind === "topic" ? (
+                            latestReadReceipt.readers.length > 0 ? (
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => setReadersOpen(true)}
+                                className="active:opacity-65"
+                              >
+                                <Text
+                                  textRole="caption"
+                                  className="font-t3-medium text-primary-text"
+                                >
+                                  {gt`Read by ${{ count: latestReadReceipt.readers.length }}`}
+                                </Text>
+                              </Pressable>
+                            ) : (
+                              <Text textRole="caption" className="text-foreground-muted">
+                                {copy.sentReceipt}
+                              </Text>
+                            )
                           ) : (
                             <Text textRole="caption" className="text-foreground-muted">
-                              {copy.sentReceipt}
+                              {latestReadReceipt.readByOther ? copy.readReceipt : copy.sentReceipt}
                             </Text>
-                          )
-                        ) : (
-                          <Text textRole="caption" className="text-foreground-muted">
-                            {latestReadReceipt.readByOther ? copy.readReceipt : copy.sentReceipt}
+                          )}
+                        </View>
+                      ) : null}
+
+                      {invocation && invocation.status !== "completed" ? (
+                        <View className="flex-row items-center gap-1.5 px-1 pt-0.5">
+                          {invocation.status === "queued" || invocation.status === "running" ? (
+                            <AppActivityIndicator size="small" />
+                          ) : (
+                            <SymbolView
+                              name="exclamationmark.triangle"
+                              size={13}
+                              tintColorClassName="accent-danger-foreground"
+                            />
+                          )}
+                          <Text
+                            textRole="caption"
+                            className={
+                              invocation.status === "failed"
+                                ? "text-danger-foreground"
+                                : "text-foreground-muted"
+                            }
+                          >
+                            {invocation.status === "failed" && invocation.errorCode !== null
+                              ? `${pavraFamilyChatInvocationStatusLabel("failed", m)} · ${pavraFamilyChatErrorMessage(invocation.errorCode, m)}`
+                              : pavraFamilyChatInvocationStatusLabel(invocation.status, m)}
                           </Text>
-                        )
+                        </View>
                       ) : null}
                     </View>
-                  ) : null}
-
-                  {invocation && invocation.status !== "completed" ? (
-                    <View className="flex-row items-center gap-1.5 px-1 pt-0.5">
-                      {invocation.status === "queued" || invocation.status === "running" ? (
-                        <AppActivityIndicator size="small" />
-                      ) : (
-                        <SymbolView
-                          name="exclamationmark.triangle"
-                          size={13}
-                          tintColorClassName="accent-danger-foreground"
-                        />
-                      )}
-                      <Text
-                        textRole="caption"
-                        className={
-                          invocation.status === "failed"
-                            ? "text-danger-foreground"
-                            : "text-foreground-muted"
-                        }
-                      >
-                        {invocation.status === "failed" && invocation.errorCode !== null
-                          ? `${pavraFamilyChatInvocationStatusLabel("failed", m)} · ${pavraFamilyChatErrorMessage(invocation.errorCode, m)}`
-                          : pavraFamilyChatInvocationStatusLabel(invocation.status, m)}
-                      </Text>
-                    </View>
-                  ) : null}
+                  </PersonalSwipeTimestampRow>
                 </View>
-              </View>
-            );
-          })}
+              );
+            })}
 
-          {outbox.map(renderOutboxBubble)}
-        </ScrollView>
-      </ScrollViewMarker>
+            {outbox.map(renderOutboxBubble)}
+          </ScrollView>
+        </ScrollViewMarker>
+      </PersonalSwipeTimestampScope>
 
       <FamilyComposer
         key={roomId}

@@ -1095,6 +1095,7 @@ it.effect(
         revision: 0,
         mainThreadId: opened.threadId,
         goalTracking: true,
+        goalReorder: true,
         tracking: { threadId: opened.threadId, watches: [], checks: [], suggestions: [] },
         results: { threadId: opened.threadId, items: [] },
         activity: { threadId: opened.threadId, proposals: [], events: [], links: [] },
@@ -3973,4 +3974,88 @@ it.effect(
       const after = yield* firstWorkspace(reboot, side).pipe(Effect.map(Option.getOrThrow));
       expect(after.results).toEqual((yield* read()).results);
     }),
+);
+
+const LegacyWorkspaceWithoutReorderSchema = Schema.Struct({
+  version: PavraWorkspace.fields.version,
+  revision: PavraWorkspace.fields.revision,
+  mainThreadId: PavraWorkspace.fields.mainThreadId,
+  goalTracking: PavraWorkspace.fields.goalTracking,
+  displayName: PavraWorkspace.fields.displayName,
+  preferences: PavraWorkspace.fields.preferences,
+  reactions: PavraWorkspace.fields.reactions,
+  spaces: PavraWorkspace.fields.spaces,
+  chats: PavraWorkspace.fields.chats,
+  goals: PavraWorkspace.fields.goals,
+  saved: PavraWorkspace.fields.saved,
+});
+const encodePavraWorkspace = Schema.encodeEffect(PavraWorkspace);
+const decodeLegacyWorkspace = Schema.decodeEffect(LegacyWorkspaceWithoutReorderSchema);
+
+it.effect("reorders and reparents goals while remaining decodable by older clients", () =>
+  Effect.gen(function* () {
+    const stateDir = yield* Effect.promise(makeTempStateDir);
+    const harness = makeHarness({ stateDir });
+    const assistant = yield* harness.buildAssistant();
+    const opened = yield* assistant.request({ action: "open" });
+
+    const read = () =>
+      firstWorkspace(assistant, opened.threadId).pipe(Effect.map(Option.getOrThrow));
+    const write = (change: PavraWorkspaceUpdate["change"]) =>
+      Effect.gen(function* () {
+        const current = yield* read();
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: current.revision,
+          change,
+        });
+      });
+
+    yield* write({
+      action: "goal",
+      id: UUID_1,
+      title: "First goal",
+      spaceId: null,
+      completed: false,
+      detail: "",
+      source: null,
+    });
+    yield* write({
+      action: "goal",
+      id: UUID_2,
+      title: "Second goal",
+      spaceId: null,
+      completed: false,
+      detail: "",
+      source: null,
+    });
+    yield* write({
+      action: "goal",
+      id: UUID_3,
+      title: "Third goal",
+      spaceId: null,
+      completed: false,
+      detail: "",
+      source: null,
+    });
+
+    const before = yield* read();
+    expect(before.goalReorder).toBe(true);
+    expect(before.goals.map((g) => g.id)).toEqual([UUID_1, UUID_2, UUID_3]);
+
+    yield* write({ action: "reorderGoal", id: UUID_3, parentId: null, beforeId: UUID_1 });
+    const reordered = yield* read();
+    expect(reordered.goals.map((g) => g.id)).toEqual([UUID_3, UUID_1, UUID_2]);
+
+    // Nest UUID_2 under UUID_3.
+    yield* write({ action: "reorderGoal", id: UUID_2, parentId: UUID_3, beforeId: null });
+    const nested = yield* read();
+    expect(nested.goals.find((g) => g.id === UUID_2)?.parentId).toBe(UUID_3);
+
+    // An older client schema without `goalReorder` still decodes the wire payload cleanly.
+    const encoded = yield* encodePavraWorkspace(nested);
+    const decodedByLegacy = yield* decodeLegacyWorkspace(encoded);
+    expect(decodedByLegacy.goals.map((g) => g.id)).toEqual([UUID_3, UUID_2, UUID_1]);
+    expect(decodedByLegacy.goals.find((g) => g.id === UUID_2)?.parentId).toBe(UUID_3);
+  }),
 );

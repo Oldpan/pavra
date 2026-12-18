@@ -1,3 +1,4 @@
+import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
 import {
   goalTrackingFor,
@@ -24,7 +25,7 @@ import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import {
   ActivityIcon,
   BellIcon,
@@ -110,6 +111,7 @@ export function AssistantGoalDetailDialog({
   readonly timestampFormat: TimestampFormat;
   readonly onClose: () => void;
 }) {
+  const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const acopy = pavraActivityCopy(m);
@@ -727,15 +729,35 @@ export function AssistantGoalDetailDialog({
                   <p className="text-xs text-muted-foreground">{tcopy.noCheck}</p>
                 ) : (
                   <>
-                    <ul className="m-0 flex list-none flex-col divide-y divide-border/60 p-0">
-                      {keyedGoalChecks(checks.slice(0, checksLimit)).map(({ key, check }) => (
-                        <CheckHistoryRow
-                          key={key}
-                          check={check}
-                          timestampFormat={timestampFormat}
-                        />
+                    <div className="flex flex-col gap-3">
+                      {groupEntriesByDate(
+                        keyedGoalChecks(checks.slice(0, checksLimit)),
+                        ({ check }) => check.at,
+                        {
+                          locale,
+                          labels: {
+                            today: gt`Today`,
+                            yesterday: gt`Yesterday`,
+                            undated: gt`Earlier`,
+                          },
+                        },
+                      ).map((group) => (
+                        <div key={group.key} className="flex flex-col gap-1">
+                          <p className="m-0 text-xs font-medium text-muted-foreground/80">
+                            {group.label}
+                          </p>
+                          <ul className="m-0 flex list-none flex-col divide-y divide-border/60 p-0">
+                            {group.items.map(({ key, check }) => (
+                              <CheckHistoryRow
+                                key={key}
+                                check={check}
+                                timestampFormat={timestampFormat}
+                              />
+                            ))}
+                          </ul>
+                        </div>
                       ))}
-                    </ul>
+                    </div>
                     {checks.length > checksLimit && (
                       <div className="self-start">
                         <Button

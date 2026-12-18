@@ -11425,6 +11425,8 @@
   "94085cbbb38a0351": "Alargar painel",
   "d80ba0b64baf79e6": "Estreitar painel",
   "8451b629b604f32b": [["width"], " pontos de largura"],
+  "481c4287ed5320ed": "Yesterday",
+  "6df1ea6bc820ea5f": "Earlier",
   "f5e7433b460e2114": "Projeto não adicionado",
   "3b89afbe41e33667": "Caminho da pasta",
   "d9d9a3d7a0cf8739": ["PR #", ["number"]],
@@ -13689,6 +13691,19 @@
   "288deff2475e5b17": ["Rastreadores de issues · ", ["environment"]],
   "3c6e7b02cb4c62de": "Prompt",
   "640ef61ba6165793": ["Reordenar ", ["item"]],
+  "f3b2ab6e9c1c91f7": "Show subgoals",
+  "5435de7f6e6b33e1": "Hide subgoals",
+  "7d7ac887e18608c0": "Move to top level",
+  "5fcffacfd9741b59": "Move into goal",
+  "5ed05240027442f0": "Health",
+  "94d8bea7a63ef1db": "Relationships",
+  "c383bd973a731291": "Finance",
+  "1a26e678b49b3a18": "Career",
+  "f3373c393573a161": "Interests",
+  "44ea66c9de919e18": "Productivity",
+  "2663bbc810320164": "Something else",
+  "be7aa6291684e216": "Grid view",
+  "15f5f03f58a86ce7": "List view",
   "cad1b4daa85f3b10": "Filtrar ambientes e projetos das configurações",
   "2cc08647bf57a097": [
     [
@@ -14721,6 +14736,7 @@
   "0b7e489f907bdf1a": "Carregar versão mais recente",
   "e871a2740cf53513": "Manter meu rascunho",
   "c68e17105384190e": "Enviado pelo Pavra",
+  "b5b1864402d7278a": "Still sending",
   "d3acf50609bc5c48": "Relay criptografado do Pavra",
   "b6f246a4b6091c37": "Use o relay criptografado do Pavra ou um endereço local. As credenciais do modelo ficam na máquina.",
   "3a3ae2f4f40d974f": "Não foi possível carregar a memória",
@@ -14858,6 +14874,17 @@
   "a0494094dc384fdf": "Abrir menu",
   "b72fabac88ade055": "Reações",
   "29382ac14b5a289f": ["Remover ", ["emoji"]],
+  "78e8af3a67515669": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " more message"],
+        "other": [["count"], " more messages"]
+      }
+    ]
+  ],
+  "69ac8e85cf38f12f": "Jump to latest",
   "c0ba47005958b502": "Refresh family status",
   "b706fb159dcb5475": "Connected environments",
   "74009f44cd07b472": "Optional: pair your own computer only if you want full T3 workspace access.",
@@ -15244,6 +15271,8 @@
   "7a9b22c8bedd71c1": "Family profile",
   "e0701d685c5bbd63": "Family access works without pairing a computer.",
   "39eca5ea70dc1a2e": ["Needs review (", ["count"], ")"],
+  "2d8e477314c871e8": "Quote reply",
+  "bdfb316219f1fdff": "Edit message",
   "5f012a7654153e55": ["You enabled news searches for “", ["topic"], "”."],
   "45db5f8d98df3828": ["A task on ", ["machine"], " needed input, so this update took priority."],
   "d0b844e49ea955a3": "A task needed input, so this update took priority.",

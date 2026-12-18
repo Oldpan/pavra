@@ -1,4 +1,5 @@
 import type { MenuAction } from "@react-native-menu/menu";
+import * as Haptics from "expo-haptics";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useGT, useMessages } from "gt-react-native";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
@@ -6,6 +7,7 @@ import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { use, type ReactNode } from "react";
 import { Pressable, View, useWindowDimensions } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
+import Animated, { LinearTransition, ReduceMotion } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { AppBarMenu } from "../../components/ui/AppBar.types";
@@ -257,8 +259,11 @@ export function PersonalAssistantHeader(props: {
               accessibilityRole="button"
               accessibilityLabel={gt`Open menu`}
               hitSlop={4}
-              onPress={actions.openDrawer}
-              className="items-center justify-center active:opacity-70"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                actions.openDrawer();
+              }}
+              className="items-center justify-center active:scale-95 active:opacity-70"
               style={{ width: slotSize, height: slotSize }}
             >
               <View
@@ -281,7 +286,10 @@ export function PersonalAssistantHeader(props: {
             </Pressable>
           </View>
 
-          <View className="min-w-0 flex-1 items-center justify-center px-2">
+          <Animated.View
+            layout={LinearTransition.duration(200).reduceMotion(ReduceMotion.System)}
+            className="min-w-0 flex-1 items-center justify-center px-2"
+          >
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={
@@ -298,19 +306,25 @@ export function PersonalAssistantHeader(props: {
                     : copy.rename
               }
               hitSlop={4}
-              onPress={actions.openActivity ?? actions.editIdentity}
-              className="max-w-full items-center justify-center active:opacity-75"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                (actions.openActivity ?? actions.editIdentity)();
+              }}
+              className="max-w-full items-center justify-center active:scale-95 active:opacity-75"
               style={{
                 minHeight: slotSize,
                 flexDirection: compact ? "row" : "column",
                 gap: compact ? 6 : 0,
               }}
             >
-              <View>
+              <Animated.View
+                layout={LinearTransition.duration(200).reduceMotion(ReduceMotion.System)}
+              >
                 <AssistantAvatar size={brandSize} />
                 {!compact && badge}
-              </View>
-              <View
+              </Animated.View>
+              <Animated.View
+                layout={LinearTransition.duration(200).reduceMotion(ReduceMotion.System)}
                 className="max-w-full shrink flex-row items-center justify-center rounded-full px-3"
                 style={{
                   backgroundColor: personalTheme.controlFill,
@@ -338,9 +352,9 @@ export function PersonalAssistantHeader(props: {
                   </Text>
                 ) : null}
                 {compact && badge}
-              </View>
+              </Animated.View>
             </Pressable>
-          </View>
+          </Animated.View>
 
           <View
             className="items-end justify-center"

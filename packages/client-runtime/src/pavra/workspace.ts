@@ -33,6 +33,10 @@ import { resolveThreadListStatus, type ThreadListStatusInput } from "../state/th
 import { sameReminder } from "./goalTracking.ts";
 export {
   canScheduleGoal,
+  canReorderGoals,
+  canNestGoal,
+  canPromoteGoal,
+  computeSiblingReorderTarget,
   goalGroups,
   goalActions,
   applyGoalAction,
@@ -638,6 +642,7 @@ function canReplayChange(
     case "controlGoalWatch":
     case "decidePlan":
     case "goalTask":
+    case "reorderGoal":
       return false;
     case "rename":
       return !workspaceEditConflict(after, { type: "rename" }, before);

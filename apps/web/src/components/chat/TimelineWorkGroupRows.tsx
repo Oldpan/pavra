@@ -1,7 +1,9 @@
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import { WorkLogButton, WorkLogList, WorkLogRow } from "./WorkLog";
 import type { WorktreeSetupSnapshot } from "@t3tools/contracts";
-import { type ToolActivityIcon } from "@t3tools/contracts";
+import { isPavraPersonalThread, type ToolActivityIcon } from "@t3tools/contracts";
+import { useAssistantActions } from "~/pavra/AssistantActions";
+import { PersonalTypingBubble } from "~/pavra/PersonalTypingBubble";
 import {
   liveThoughtLine,
   resolveViewedImageAsset,
@@ -396,10 +398,22 @@ export function WorkDisclosure({
 }
 
 export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
-  const { onToggleWorkGroup } = use(TimelineRowCtx);
+  const { onToggleWorkGroup, threadRef } = use(TimelineRowCtx);
   const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
     use(TimelineRowActivityCtx);
+  const assistantActions = useAssistantActions();
   const compacting = row.compacting === true || isCompacting;
+  const personalAssistant =
+    assistantActions !== null && threadRef !== null && isPavraPersonalThread(threadRef.threadId);
+  if (
+    personalAssistant &&
+    !compacting &&
+    !isPreparingWorktree &&
+    !row.agents &&
+    !backgroundWorktreeSetup
+  ) {
+    return <PersonalTypingBubble />;
+  }
   const shimmer = isPreparingWorktree || compacting;
   const label = isPreparingWorktree ? (
     <T>Setting up worktree…</T>

@@ -74,3 +74,90 @@
 [data-chat-column]:has(> [data-chat-header] [data-pavra-reading]) {
   --workspace-topbar-height: max(64px, 4rem);
 }
+
+@keyframes pavra-typing-dot {
+  0%,
+  100% {
+    opacity: 0.32;
+    transform: translateY(0);
+  }
+  50% {
+    opacity: 0.94;
+    transform: translateY(-2.5px);
+  }
+}
+
+@keyframes pavra-reaction-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.5);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes pavra-reaction-burst {
+  0% {
+    opacity: 0.95;
+    transform: translate(0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--pavra-burst-x), var(--pavra-burst-y)) scale(0.25);
+  }
+}
+
+@keyframes pavra-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pavra-working-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+[data-pavra-typing-dot] {
+  animation: pavra-typing-dot 920ms ease-in-out infinite;
+}
+
+[data-pavra-reaction-pop] {
+  animation: pavra-reaction-pop 120ms cubic-bezier(0.2, 0.9, 0.3, 1.1) both;
+}
+
+[data-pavra-reaction-burst-dot] {
+  animation: pavra-reaction-burst 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+[data-pavra-page-enter] {
+  animation: pavra-page-enter 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+[data-pavra-working-dot] {
+  animation: pavra-working-pulse 1.3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-pavra-typing-dot],
+  [data-pavra-reaction-pop],
+  [data-pavra-page-enter],
+  [data-pavra-working-dot] {
+    animation: none;
+  }
+  [data-pavra-reaction-burst-dot] {
+    display: none;
+  }
+}

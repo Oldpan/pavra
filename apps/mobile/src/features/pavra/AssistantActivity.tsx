@@ -1,3 +1,4 @@
+import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
 import { AssistantWorkNotice } from "./AssistantWorkNotice";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
@@ -33,7 +34,7 @@ import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskP
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import { Keyboard, Pressable, View } from "react-native";
 
@@ -216,6 +217,8 @@ export function AssistantActivitySheet({
   const routineItems = routinesSnapshot ? sortRoutines(routinesSnapshot.items) : noRoutineItems;
   const failures = routineFailures(routinesSnapshot, session.threadRef.threadId);
   const routineProposals = routinesSnapshot ? routinesSnapshot.proposals : noRoutineProposals;
+  const gt = useGT();
+  const locale = useFormattingLocale();
   const m = useMessages();
   const aCopy = pavraActivityCopy(m);
   const wCopy = pavraWorkspaceCopy(m);
@@ -725,42 +728,54 @@ export function AssistantActivitySheet({
                 ) : null}
 
                 {data.timeline.length > 0 ? (
-                  <View className="gap-1">
+                  <View className="gap-2">
                     <SectionHeader title={aCopy.recent} />
-                    {data.timeline
-                      .slice(0, recentLimit)
-                      .map((entry) =>
-                        entry.kind === "task" ? (
-                          <ActivityTaskRow
-                            key={`task:${entry.task.id}`}
-                            task={entry.task}
-                            time={entry.at ? format(entry.at) : null}
-                            showReportPreview
-                            onPress={() =>
-                              session.openSource(
-                                { kind: "task", taskId: entry.task.id },
-                                entry.task.title,
-                              )
-                            }
-                          />
-                        ) : (
-                          <GoalTimelineRow
-                            key={`goal:${entry.event.revision}:${entry.event.goalId}:${entry.event.action}:${entry.event.taskId ?? ""}`}
-                            goal={entry.goal}
-                            event={entry.event}
-                            time={format(entry.at)}
-                            linkedTaskTitle={
-                              tasksSupported && entry.event.taskId
-                                ? (data.links.find((item) => item.taskId === entry.event.taskId)
-                                    ?.title ??
-                                  tasks.find((item) => item.id === entry.event.taskId)?.title ??
-                                  null)
-                                : null
-                            }
-                            onPress={() => openGoal(entry.goal)}
-                          />
-                        ),
-                      )}
+                    {groupEntriesByDate(data.timeline.slice(0, recentLimit), (entry) => entry.at, {
+                      locale,
+                      labels: {
+                        today: gt`Today`,
+                        yesterday: gt`Yesterday`,
+                        undated: gt`Earlier`,
+                      },
+                    }).map((group) => (
+                      <View key={group.key} className="gap-1">
+                        <Text className="mt-1 font-t3-medium text-xs text-foreground-muted">
+                          {group.label}
+                        </Text>
+                        {group.items.map((entry) =>
+                          entry.kind === "task" ? (
+                            <ActivityTaskRow
+                              key={`task:${entry.task.id}`}
+                              task={entry.task}
+                              time={entry.at ? format(entry.at) : null}
+                              showReportPreview
+                              onPress={() =>
+                                session.openSource(
+                                  { kind: "task", taskId: entry.task.id },
+                                  entry.task.title,
+                                )
+                              }
+                            />
+                          ) : (
+                            <GoalTimelineRow
+                              key={`goal:${entry.event.revision}:${entry.event.goalId}:${entry.event.action}:${entry.event.taskId ?? ""}`}
+                              goal={entry.goal}
+                              event={entry.event}
+                              time={format(entry.at)}
+                              linkedTaskTitle={
+                                tasksSupported && entry.event.taskId
+                                  ? (data.links.find((item) => item.taskId === entry.event.taskId)
+                                      ?.title ??
+                                    tasks.find((item) => item.id === entry.event.taskId)?.title ??
+                                    null)
+                                  : null
+                              }
+                              onPress={() => openGoal(entry.goal)}
+                            />
+                          ),
+                        )}
+                      </View>
+                    ))}
                     {data.timeline.length > recentLimit ? (
                       <Button
                         tone="text"

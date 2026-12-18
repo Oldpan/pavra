@@ -27,6 +27,18 @@ import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Keyboard, Pressable, ScrollView, View } from "react-native";
+import Animated, {
+  cancelAnimation,
+  Easing,
+  LinearTransition,
+  ReduceMotion,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withTiming,
+} from "react-native-reanimated";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -88,6 +100,77 @@ const STATUS_TEXT_CLASS = {
   cancelled: "text-foreground-muted",
 } as const satisfies Record<PavraTaskTone, string>;
 
+function TaskWorkingPulseDot({ className }: { readonly className: string }) {
+  const reducedMotion = Boolean(useReducedMotion());
+  const opacity = useSharedValue(1);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Pulses status dot only while task is actively working; cancelled on unmount/settle.
+  useEffect(() => {
+    if (reducedMotion) {
+      opacity.set(1);
+      return;
+    }
+    opacity.set(
+      withRepeat(
+        withSequence(
+          withTiming(0.35, {
+            duration: 650,
+            easing: Easing.inOut(Easing.ease),
+            reduceMotion: ReduceMotion.System,
+          }),
+          withTiming(1, {
+            duration: 650,
+            easing: Easing.inOut(Easing.ease),
+            reduceMotion: ReduceMotion.System,
+          }),
+        ),
+        -1,
+        false,
+      ),
+    );
+    return () => {
+      cancelAnimation(opacity);
+    };
+  }, [opacity, reducedMotion]);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    opacity: opacity.value,
+  }));
+
+  return <Animated.View className={className} style={animatedStyle} />;
+}
+
+function TaskExpandChevron({
+  expanded,
+  tintColorClassName,
+}: {
+  readonly expanded: boolean;
+  readonly tintColorClassName: string;
+}) {
+  const rotation = useSharedValue(expanded ? 0 : -90);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Smoothly rotates disclosure chevron 200ms between collapsed (-90deg) and expanded (0deg).
+  useEffect(() => {
+    rotation.set(
+      withTiming(expanded ? 0 : -90, {
+        duration: 200,
+        easing: Easing.out(Easing.cubic),
+        reduceMotion: ReduceMotion.System,
+      }),
+    );
+  }, [expanded, rotation]);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${rotation.value}deg` }],
+  }));
+
+  return (
+    <Animated.View style={animatedStyle}>
+      <SymbolView name="chevron.down" size={11} tintColorClassName={tintColorClassName} />
+    </Animated.View>
+  );
+}
+
 export function PavraTaskStatusBadge(props: {
   readonly status: PavraTaskSummary["status"];
   readonly label: string;
@@ -100,7 +183,13 @@ export function PavraTaskStatusBadge(props: {
         STATUS_PILL_CLASS[tone],
       )}
     >
-      <View className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT_CLASS[tone])} />
+      {tone === "working" ? (
+        <TaskWorkingPulseDot
+          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT_CLASS[tone])}
+        />
+      ) : (
+        <View className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT_CLASS[tone])} />
+      )}
       <Text className={cn("font-t3-bold text-2xs", STATUS_TEXT_CLASS[tone])}>{props.label}</Text>
     </View>
   );
@@ -139,11 +228,14 @@ function TaskPanel({
 }) {
   if (!review && !children) return null;
   return (
-    <View className="mx-3 mb-2 overflow-hidden rounded-2xl border border-border-subtle bg-card">
+    <Animated.View
+      layout={LinearTransition.duration(200).reduceMotion(ReduceMotion.System)}
+      className="mx-3 mb-2 overflow-hidden rounded-2xl border border-border-subtle bg-card"
+    >
       {review}
       {review && children ? <View className="mx-3 border-t border-border-subtle" /> : null}
       {children}
-    </View>
+    </Animated.View>
   );
 }
 
@@ -426,11 +518,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
             <Text className="font-t3-medium text-xs text-primary-text">
               {expanded ? copy.less : copy.more}
             </Text>
-            <SymbolView
-              name={expanded ? "chevron.up" : "chevron.down"}
-              size={11}
-              tintColorClassName="accent-primary-text"
-            />
+            <TaskExpandChevron expanded={expanded} tintColorClassName="accent-primary-text" />
           </Pressable>
         ) : null}
         {compactToggle ? (

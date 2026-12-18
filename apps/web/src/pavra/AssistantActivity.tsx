@@ -1,3 +1,4 @@
+import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
 import { AssistantWorkNotice } from "./AssistantWorkNotice";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
@@ -735,27 +736,43 @@ function ActivityDialogView({
               {timeline.length > 0 && (
                 <section aria-label={acopy.recent} className="flex min-w-0 flex-col gap-2">
                   <h3 className="text-xs font-medium text-muted-foreground">{acopy.recent}</h3>
-                  <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-                    {timeline.map((entry) =>
-                      entry.kind === "task" ? (
-                        <ActivityTaskRow
-                          key={`task:${entry.task.id}`}
-                          session={session}
-                          task={entry.task}
-                          timestampFormat={timestampFormat}
-                          onOpen={() => openTask(entry.task.id, entry.task.title)}
-                        />
-                      ) : (
-                        <TimelineGoalRow
-                          key={`goal:${entry.event.revision}:${entry.event.goalId}:${entry.event.action}:${entry.at}`}
-                          goal={entry.goal}
-                          event={entry.event}
-                          timestampFormat={timestampFormat}
-                          onOpen={() => openGoal(entry.goal)}
-                        />
-                      ),
-                    )}
-                  </ul>
+                  <div className="flex min-w-0 flex-col gap-3">
+                    {groupEntriesByDate(timeline, (entry) => entry.at, {
+                      locale,
+                      labels: {
+                        today: gt`Today`,
+                        yesterday: gt`Yesterday`,
+                        undated: gt`Earlier`,
+                      },
+                    }).map((group) => (
+                      <div key={group.key} className="flex min-w-0 flex-col gap-1.5">
+                        <p className="m-0 text-xs font-medium text-muted-foreground/80">
+                          {group.label}
+                        </p>
+                        <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                          {group.items.map((entry) =>
+                            entry.kind === "task" ? (
+                              <ActivityTaskRow
+                                key={`task:${entry.task.id}`}
+                                session={session}
+                                task={entry.task}
+                                timestampFormat={timestampFormat}
+                                onOpen={() => openTask(entry.task.id, entry.task.title)}
+                              />
+                            ) : (
+                              <TimelineGoalRow
+                                key={`goal:${entry.event.revision}:${entry.event.goalId}:${entry.event.action}:${entry.at}`}
+                                goal={entry.goal}
+                                event={entry.event}
+                                timestampFormat={timestampFormat}
+                                onOpen={() => openGoal(entry.goal)}
+                              />
+                            ),
+                          )}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
                 </section>
               )}
 

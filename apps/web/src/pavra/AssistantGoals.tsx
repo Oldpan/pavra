@@ -1,5 +1,9 @@
 import {
   applyGoalAction,
+  canNestGoal,
+  canPromoteGoal,
+  canReorderGoals,
+  computeSiblingReorderTarget,
   defaultGoalSchedule,
   goalActions,
   goalGroups,
@@ -20,22 +24,37 @@ import type { PavraGoalCheck, PavraGoalSchedule } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import {
   ActivityIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
   BellIcon,
   BotIcon,
   CheckSquare2Icon,
+  ChevronDownIcon,
   ClockPlusIcon,
+  CornerDownRightIcon,
+  CornerLeftUpIcon,
   EllipsisIcon,
   FolderIcon,
+  GripVerticalIcon,
   SquareIcon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useRef, useState, type DragEvent } from "react";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
+  MenuTrigger,
+} from "~/components/ui/menu";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
@@ -56,12 +75,117 @@ export function GoalProgressBadge({ progress }: { readonly progress: PavraGoalCh
   );
 }
 
+type DropZone = "before" | "after" | "inside";
+
+interface GoalDropIndicator {
+  readonly targetId: string;
+  readonly zone: DropZone;
+}
+
 export function AssistantGoals({ session }: { readonly session: AssistantSession }) {
+  const gt = useGT();
   const copy = pavraWorkspaceCopy(useMessages());
   const [limit, setLimit] = useState(12);
+  const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => new Set());
+  const [draggedGoalId, setDraggedGoalId] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<GoalDropIndicator | null>(null);
+  const [reordering, setReordering] = useState(false);
+
+  const reorderAllowed = canReorderGoals(session) && !reordering;
+
+  const toggleParentCollapsed = (parentId: string) => {
+    setCollapsedParents((current) => {
+      const next = new Set(current);
+      if (next.has(parentId)) next.delete(parentId);
+      else next.add(parentId);
+      return next;
+    });
+  };
+
+  const commitReorder = async (id: string, parentId: string | null, beforeId: string | null) => {
+    if (!canReorderGoals(session)) return;
+    setReordering(true);
+    await session.save({ action: "reorderGoal", id, parentId, beforeId }).catch(() => false);
+    setReordering(false);
+  };
+
+  const commitSiblingStep = (
+    orderedIds: readonly string[],
+    fromIndex: number,
+    toIndex: number,
+    parentId: string | null,
+  ) => {
+    const id = orderedIds[fromIndex];
+    if (!id) return;
+    const target = computeSiblingReorderTarget(orderedIds, fromIndex, toIndex);
+    if (!target) return;
+    void commitReorder(id, parentId, target.beforeId);
+  };
+
+  const resolveDropZone = (
+    event: DragEvent<HTMLDivElement>,
+    targetGoal: AssistantGoal,
+  ): DropZone | null => {
+    if (!draggedGoalId || draggedGoalId === targetGoal.id) return null;
+    const draggedGoal = session.workspace.goals.find((row) => row.id === draggedGoalId);
+    if (!draggedGoal) return null;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const ratio = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5;
+    const allowNest =
+      !targetGoal.parentId && canNestGoal(session.workspace, draggedGoalId, targetGoal.id);
+    if (allowNest && ratio > 0.28 && ratio < 0.72) {
+      return "inside";
+    }
+    const sameParent = (draggedGoal.parentId ?? null) === (targetGoal.parentId ?? null);
+    const sameCompletion =
+      targetGoal.parentId !== undefined || draggedGoal.completed === targetGoal.completed;
+    const canMoveToTopLevel =
+      !targetGoal.parentId && draggedGoal.parentId !== undefined && sameCompletion;
+    const canMoveIntoTargetParent =
+      targetGoal.parentId !== undefined &&
+      canNestGoal(session.workspace, draggedGoalId, targetGoal.parentId);
+    if (!sameParent && !canMoveToTopLevel && !canMoveIntoTargetParent) {
+      return allowNest ? "inside" : null;
+    }
+    if (!sameCompletion && !targetGoal.parentId) {
+      return allowNest ? "inside" : null;
+    }
+    return ratio < 0.5 ? "before" : "after";
+  };
+
+  const handleDropOnGoal = (
+    event: DragEvent<HTMLDivElement>,
+    targetGoal: AssistantGoal,
+    siblingIds: readonly string[],
+  ) => {
+    event.preventDefault();
+    const sourceId = draggedGoalId ?? event.dataTransfer.getData("text/plain");
+    const zone = resolveDropZone(event, targetGoal);
+    setDraggedGoalId(null);
+    setDropIndicator(null);
+    if (!sourceId || !zone || sourceId === targetGoal.id) return;
+    if (zone === "inside") {
+      void commitReorder(sourceId, targetGoal.id, null);
+      return;
+    }
+    const targetParentId = targetGoal.parentId ?? null;
+    const targetIdx = siblingIds.indexOf(targetGoal.id);
+    if (zone === "before") {
+      void commitReorder(sourceId, targetParentId, targetGoal.id);
+    } else {
+      const nextSibling = siblingIds
+        .slice(targetIdx + 1)
+        .find((siblingId) => siblingId !== sourceId);
+      void commitReorder(sourceId, targetParentId, nextSibling ?? null);
+    }
+  };
+
   return [false, true].map((completed) => {
     const groups = goalGroups(session.workspace, completed);
     if (!groups.length) return null;
+    const visibleGroups = groups.slice(0, limit);
+    const allTopIds = groups.map(({ goal }) => goal.id);
+    const visibleTopIds = visibleGroups.map(({ goal }) => goal.id);
     return (
       <div key={String(completed)} className="mb-6">
         <h3
@@ -74,29 +198,174 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
           {completed ? copy.done : copy.tracking}
           <span className="text-xs tabular-nums text-muted-foreground">{groups.length}</span>
         </h3>
-        {groups.slice(0, limit).map(({ goal, subgoals, done, locked }) => (
-          <div key={goal.id}>
-            <GoalRow
-              session={session}
-              goal={goal}
-              locked={locked}
-              progress={subgoals.length ? done + " / " + subgoals.length : null}
-            />
-            {subgoals.length > 0 && (
-              <div className="mb-2 ml-4 border-l border-border pl-2">
-                {subgoals.map((child) => (
-                  <GoalRow
-                    key={child.id}
-                    session={session}
-                    goal={child}
-                    locked={completed}
-                    progress={null}
+        {visibleGroups.map(({ goal, subgoals, done, locked }, index) => {
+          const isCollapsed = collapsedParents.has(goal.id);
+          const subgoalIds = subgoals.map((child) => child.id);
+          const indicator = dropIndicator?.targetId === goal.id ? dropIndicator.zone : null;
+          return (
+            <div key={goal.id}>
+              <div
+                draggable={reorderAllowed}
+                onDragStart={(event) => {
+                  if (!reorderAllowed) return;
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("text/plain", goal.id);
+                  setDraggedGoalId(goal.id);
+                }}
+                onDragEnd={() => {
+                  setDraggedGoalId(null);
+                  setDropIndicator(null);
+                }}
+                onDragOver={(event) => {
+                  if (!reorderAllowed || !draggedGoalId) return;
+                  const zone = resolveDropZone(event, goal);
+                  if (!zone) return;
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                  if (dropIndicator?.targetId !== goal.id || dropIndicator.zone !== zone) {
+                    setDropIndicator({ targetId: goal.id, zone });
+                  }
+                }}
+                onDragLeave={(event) => {
+                  if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+                  if (dropIndicator?.targetId === goal.id) setDropIndicator(null);
+                }}
+                onDrop={(event) => handleDropOnGoal(event, goal, allTopIds)}
+                className={cn(
+                  "relative rounded-xl motion-safe:transition-[background-color,box-shadow,opacity] motion-safe:duration-150",
+                  draggedGoalId === goal.id && "opacity-50",
+                  indicator === "inside" && "bg-primary/5 ring-2 ring-inset ring-primary/50",
+                )}
+              >
+                {indicator === "before" && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-2 -top-0.5 h-0.5 rounded-full bg-primary"
                   />
-                ))}
+                )}
+                <GoalRow
+                  session={session}
+                  goal={goal}
+                  locked={locked}
+                  progress={null}
+                  reorderEnabled={reorderAllowed}
+                  canMoveUp={index > 0}
+                  canMoveDown={index < visibleTopIds.length - 1}
+                  onMoveUp={() => commitSiblingStep(allTopIds, index, index - 1, null)}
+                  onMoveDown={() => commitSiblingStep(allTopIds, index, index + 1, null)}
+                  onReparent={(parentId) => void commitReorder(goal.id, parentId, null)}
+                />
+                {indicator === "after" && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-2 -bottom-0.5 h-0.5 rounded-full bg-primary"
+                  />
+                )}
               </div>
-            )}
-          </div>
-        ))}
+              {subgoals.length > 0 && (
+                <div className="mb-2 ml-4">
+                  <button
+                    type="button"
+                    aria-expanded={!isCollapsed}
+                    aria-label={isCollapsed ? gt`Show subgoals` : gt`Hide subgoals`}
+                    onClick={() => toggleParentCollapsed(goal.id)}
+                    className="mb-1 inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className={cn(
+                        "size-3.5 motion-safe:transition-transform motion-safe:duration-200",
+                        isCollapsed ? "-rotate-90" : "rotate-0",
+                      )}
+                    />
+                    <span className="tabular-nums">
+                      {done} / {subgoals.length}
+                    </span>
+                  </button>
+                  {!isCollapsed && (
+                    <div className="border-l border-border pl-2">
+                      {subgoals.map((child, childIndex) => {
+                        const childIndicator =
+                          dropIndicator?.targetId === child.id ? dropIndicator.zone : null;
+                        return (
+                          <div
+                            key={child.id}
+                            draggable={reorderAllowed}
+                            onDragStart={(event) => {
+                              if (!reorderAllowed) return;
+                              event.stopPropagation();
+                              event.dataTransfer.effectAllowed = "move";
+                              event.dataTransfer.setData("text/plain", child.id);
+                              setDraggedGoalId(child.id);
+                            }}
+                            onDragEnd={() => {
+                              setDraggedGoalId(null);
+                              setDropIndicator(null);
+                            }}
+                            onDragOver={(event) => {
+                              if (!reorderAllowed || !draggedGoalId) return;
+                              const zone = resolveDropZone(event, child);
+                              if (!zone || zone === "inside") return;
+                              event.preventDefault();
+                              event.dataTransfer.dropEffect = "move";
+                              if (
+                                dropIndicator?.targetId !== child.id ||
+                                dropIndicator.zone !== zone
+                              ) {
+                                setDropIndicator({ targetId: child.id, zone });
+                              }
+                            }}
+                            onDragLeave={(event) => {
+                              if (event.currentTarget.contains(event.relatedTarget as Node | null))
+                                return;
+                              if (dropIndicator?.targetId === child.id) setDropIndicator(null);
+                            }}
+                            onDrop={(event) => handleDropOnGoal(event, child, subgoalIds)}
+                            className={cn(
+                              "relative rounded-xl motion-safe:transition-opacity",
+                              draggedGoalId === child.id && "opacity-50",
+                            )}
+                          >
+                            {childIndicator === "before" && (
+                              <div
+                                aria-hidden="true"
+                                className="pointer-events-none absolute inset-x-2 -top-0.5 h-0.5 rounded-full bg-primary"
+                              />
+                            )}
+                            <GoalRow
+                              session={session}
+                              goal={child}
+                              locked={completed}
+                              progress={null}
+                              reorderEnabled={reorderAllowed}
+                              canMoveUp={childIndex > 0}
+                              canMoveDown={childIndex < subgoalIds.length - 1}
+                              onMoveUp={() =>
+                                commitSiblingStep(subgoalIds, childIndex, childIndex - 1, goal.id)
+                              }
+                              onMoveDown={() =>
+                                commitSiblingStep(subgoalIds, childIndex, childIndex + 1, goal.id)
+                              }
+                              onReparent={(parentId) =>
+                                void commitReorder(child.id, parentId, null)
+                              }
+                            />
+                            {childIndicator === "after" && (
+                              <div
+                                aria-hidden="true"
+                                className="pointer-events-none absolute inset-x-2 -bottom-0.5 h-0.5 rounded-full bg-primary"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
         {groups.length > limit && (
           <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>
             {copy.more}
@@ -112,12 +381,25 @@ function GoalRow({
   goal,
   locked,
   progress,
+  reorderEnabled = false,
+  canMoveUp = false,
+  canMoveDown = false,
+  onMoveUp,
+  onMoveDown,
+  onReparent,
 }: {
   readonly session: AssistantSession;
   readonly goal: AssistantGoal;
   readonly locked: boolean;
   readonly progress: string | null;
+  readonly reorderEnabled?: boolean;
+  readonly canMoveUp?: boolean;
+  readonly canMoveDown?: boolean;
+  readonly onMoveUp?: () => void;
+  readonly onMoveDown?: () => void;
+  readonly onReparent?: (parentId: string | null) => void;
 }) {
+  const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const tcopy = pavraTrackingCopy(m);
@@ -125,6 +407,15 @@ function GoalRow({
   const [pending, setPending] = useState(false);
   const inFlightRef = useRef(false);
   const actions = goalActions(session, goal);
+  const nestTargets =
+    reorderEnabled && onReparent
+      ? session.workspace.goals.filter((candidate) =>
+          canNestGoal(session.workspace, goal.id, candidate.id),
+        )
+      : [];
+  const showPromote = reorderEnabled && onReparent !== undefined && canPromoteGoal(goal);
+  const hasReorderMenuItems =
+    reorderEnabled && (canMoveUp || canMoveDown || showPromote || nestTargets.length > 0);
   const hasTracking = session.workspace.tracking?.threadId === session.threadRef.threadId;
   const tracking = hasTracking ? goalTrackingFor(session, goal.id) : null;
   const watch = tracking?.watch ?? null;
@@ -158,7 +449,15 @@ function GoalRow({
     setPending(false);
   };
   return (
-    <div className="flex items-start gap-2 py-2">
+    <div className="group/goal flex items-start gap-1.5 py-2">
+      {reorderEnabled && (
+        <span
+          aria-hidden="true"
+          className="mt-2.5 flex size-5 shrink-0 cursor-grab items-center justify-center text-muted-foreground/45 opacity-0 motion-safe:transition-opacity group-hover/goal:opacity-100 group-focus-within/goal:opacity-100 pointer-coarse:opacity-100 active:cursor-grabbing"
+        >
+          <GripVerticalIcon className="size-4" />
+        </span>
+      )}
       <Button
         size="icon"
         variant="ghost-muted"
@@ -267,6 +566,44 @@ function GoalRow({
               {copy[action]}
             </MenuItem>
           ))}
+          {hasReorderMenuItems && (
+            <>
+              <MenuSeparator />
+              {canMoveUp && onMoveUp && (
+                <MenuItem onClick={onMoveUp}>
+                  <ArrowUpIcon aria-hidden />
+                  {gt`Move up`}
+                </MenuItem>
+              )}
+              {canMoveDown && onMoveDown && (
+                <MenuItem onClick={onMoveDown}>
+                  <ArrowDownIcon aria-hidden />
+                  {gt`Move down`}
+                </MenuItem>
+              )}
+              {showPromote && onReparent && (
+                <MenuItem onClick={() => onReparent(null)}>
+                  <CornerLeftUpIcon aria-hidden />
+                  {gt`Move to top level`}
+                </MenuItem>
+              )}
+              {nestTargets.length > 0 && onReparent && (
+                <MenuSub>
+                  <MenuSubTrigger>
+                    <CornerDownRightIcon aria-hidden />
+                    {gt`Move into goal`}
+                  </MenuSubTrigger>
+                  <MenuSubPopup>
+                    {nestTargets.map((target) => (
+                      <MenuItem key={target.id} onClick={() => onReparent(target.id)}>
+                        {target.title}
+                      </MenuItem>
+                    ))}
+                  </MenuSubPopup>
+                </MenuSub>
+              )}
+            </>
+          )}
         </MenuPopup>
       </Menu>
     </div>

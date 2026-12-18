@@ -56,8 +56,8 @@ it.each([
     expect(config.scheme).toBe(expectedScheme);
     expect(config.ios?.bundleIdentifier).toBe(expectedId);
     expect(config.android?.package).toBe(expectedId);
-    expect(config.version).toBe("2.8.0");
-    expect(config.android?.versionCode).toBe(7);
+    expect(config.version).toBe("2.9.0");
+    expect(config.android?.versionCode).toBe(8);
     expect(
       config.android?.permissions?.includes("android.permission.REQUEST_INSTALL_PACKAGES") ?? false,
     ).toBe(expectedId === PAVRA.mobileId);
@@ -106,7 +106,7 @@ it("ignores external T3CODE_* environment variables when building Pavra config",
   expect(config.android?.package).toBe(`${PAVRA.mobileId}.dev`);
   expect(config.ios?.bundleIdentifier).toBe(`${PAVRA.mobileId}.dev`);
   expect(config.android?.googleServicesFile).toBeUndefined();
-  expect(config.version).toBe("2.8.0");
+  expect(config.version).toBe("2.9.0");
   expect(config.updates?.enabled).toBe(false);
   expect(config.extra?.relay?.url).toBeNull();
   expect(config.extra?.clerk?.publishableKey).toBeNull();

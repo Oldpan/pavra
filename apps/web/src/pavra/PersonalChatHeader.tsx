@@ -1,17 +1,26 @@
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { isPavraPersonalThread, type ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react";
-import { EllipsisIcon, EqualIcon, SearchIcon, Share2Icon } from "lucide-react";
+import {
+  EllipsisIcon,
+  EqualIcon,
+  PanelLeftCloseIcon,
+  PanelLeftIcon,
+  SearchIcon,
+  Share2Icon,
+} from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
 
 import { useAssistantAttention } from "./useAssistantAttention";
 import { AssistantAvatar } from "./AssistantAvatar";
+import { ASSISTANT_DESKTOP_MEDIA_QUERY, ASSISTANT_NAV_PANEL_ID } from "./assistantPanelState";
 import { useFamilyShareAction } from "./FamilyShareExcerptDialog";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { GuestShareIndicator } from "~/components/chat/GuestShareControls";
 import { Button } from "~/components/ui/button";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 import type { useAssistantActions } from "~/pavra/AssistantActions";
 import { textDirection } from "~/textDirection";
@@ -41,6 +50,7 @@ export function PersonalChatHeader({
 }: PersonalChatHeaderProps) {
   const gt = useGT();
   const m = useMessages();
+  const isDesktop = useMediaQuery(ASSISTANT_DESKTOP_MEDIA_QUERY);
   const openFamilyShare = useFamilyShareAction();
   const canShareToFamily =
     openFamilyShare !== null && isPavraPersonalThread(activeThreadRef.threadId);
@@ -51,7 +61,12 @@ export function PersonalChatHeader({
   const activityCopy = pavraActivityCopy(m);
   const trimmedTitle = actions.chatTitle ?? "";
   const showSideChatTitle = trimmedTitle.length > 0;
-  const drawerLabel = gt`Open ${{ name: displayName }} menu`;
+  const drawerOpen = actions.drawerOpen === true;
+  const drawerLabel = drawerOpen
+    ? gt`Close ${{ name: displayName }} menu`
+    : gt`Open ${{ name: displayName }} menu`;
+  const navContextLabel =
+    actions.activeSpaceTitle?.trim() || (showSideChatTitle ? copy.sideChats : copy.main);
   const avatarLabel = actions.openActivity
     ? activityCopy.status
     : showSideChatTitle
@@ -76,37 +91,71 @@ export function PersonalChatHeader({
     <div
       data-pavra-personal-header="true"
       data-pavra-reading={actions.compactHeader || undefined}
-      className="grid min-w-0 flex-1 grid-cols-[3rem_minmax(0,1fr)_3rem] items-center gap-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] sm:gap-2"
+      className="grid min-w-0 flex-1 grid-cols-[3rem_minmax(0,1fr)_3rem] items-center gap-1 sm:h-full sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] sm:gap-2"
       onContextMenu={onHeaderContextMenu}
     >
-      <div className="flex min-w-0 shrink-0 items-center justify-start">
-        <SharedTooltipTrigger
-          render={
-            <Button
-              type="button"
-              size="icon-sm-pill"
-              variant="secondary"
-              aria-label={drawerLabel}
-              onClick={actions.openDrawer}
-            />
-          }
-          label={drawerLabel}
-          side="bottom"
-        >
-          <EqualIcon aria-hidden="true" />
-        </SharedTooltipTrigger>
+      <div className="@container/nav-toggle flex min-w-0 items-center justify-start sm:h-[var(--pavra-titlebar-rail-height,52px)] sm:self-start">
+        {isDesktop ? (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                size="sm"
+                variant={drawerOpen ? "secondary" : "ghost"}
+                className="max-w-full min-w-0"
+                data-pavra-nav-toggle=""
+                aria-label={drawerLabel}
+                aria-expanded={drawerOpen}
+                aria-controls={drawerOpen ? ASSISTANT_NAV_PANEL_ID : undefined}
+                onClick={actions.openDrawer}
+              />
+            }
+            label={drawerLabel}
+            side="bottom"
+          >
+            {drawerOpen ? (
+              <PanelLeftCloseIcon aria-hidden="true" />
+            ) : (
+              <PanelLeftIcon aria-hidden="true" />
+            )}
+            <span
+              dir={textDirection(navContextLabel)}
+              className="hidden min-w-0 truncate @[7rem]/nav-toggle:inline"
+            >
+              {navContextLabel}
+            </span>
+          </SharedTooltipTrigger>
+        ) : (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                size="icon-sm-pill"
+                variant="secondary"
+                data-pavra-nav-toggle=""
+                aria-label={drawerLabel}
+                aria-expanded={drawerOpen}
+                onClick={actions.openDrawer}
+              />
+            }
+            label={drawerLabel}
+            side="bottom"
+          >
+            <EqualIcon aria-hidden="true" />
+          </SharedTooltipTrigger>
+        )}
       </div>
 
       {/* Center on the chat column despite asymmetric window controls. The grid cell caps the title width. */}
-      <div className="@container flex min-w-0 items-center justify-center">
+      <div className="@container flex min-w-0 items-center justify-center sm:h-full">
         <button
           type="button"
           aria-label={avatarLabel + " · " + (trimmedTitle || displayName)}
           aria-description={attentionLabel}
           onClick={onAvatarClick}
           className={cn(
-            "group inline-flex min-h-11 max-w-full min-w-0 cursor-pointer items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:absolute sm:left-1/2 sm:max-w-[100cqi] sm:-translate-x-1/2",
-            actions.compactHeader ? "gap-1.5" : "flex-col",
+            "group inline-flex min-h-11 max-w-full min-w-0 cursor-pointer items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:absolute sm:top-1/2 sm:left-1/2 sm:max-w-[100cqi] sm:-translate-x-1/2 sm:-translate-y-1/2",
+            actions.compactHeader ? "gap-1.5 sm:min-h-9" : "flex-col",
           )}
         >
           <span className="relative shrink-0">
@@ -165,7 +214,7 @@ export function PersonalChatHeader({
 
       <div
         className={cn(
-          "flex min-w-0 shrink-0 items-center justify-end gap-0.5 sm:gap-1",
+          "flex min-w-0 shrink-0 items-center justify-end gap-0.5 sm:h-[var(--pavra-titlebar-rail-height,52px)] sm:self-start sm:gap-1",
           rightPanelOpen ? "sm:pr-10" : "sm:pr-25",
         )}
       >
@@ -175,7 +224,7 @@ export function PersonalChatHeader({
             render={
               <Button
                 type="button"
-                size="icon-sm-pill"
+                size={isDesktop ? "icon-sm" : "icon-sm-pill"}
                 variant="ghost-muted"
                 aria-label={gt`Share to family topic`}
                 onClick={() =>
@@ -198,7 +247,7 @@ export function PersonalChatHeader({
               render={
                 <Button
                   type="button"
-                  size="icon-sm-pill"
+                  size={isDesktop ? "icon-sm" : "icon-sm-pill"}
                   variant="ghost-muted"
                   aria-label={gt`Find in thread`}
                   onClick={() => onFindInThread(activeThreadRef)}
@@ -216,8 +265,8 @@ export function PersonalChatHeader({
             <Button
               ref={actionMenuButtonRef}
               type="button"
-              size="icon-sm-pill"
-              variant="secondary"
+              size={isDesktop ? "icon-sm" : "icon-sm-pill"}
+              variant={isDesktop ? "ghost-muted" : "secondary"}
               aria-label={gt`Thread actions for ${{ title: activeThreadTitle }}`}
               aria-haspopup="menu"
               onClick={onOpenActionMenu}

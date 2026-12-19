@@ -47,10 +47,11 @@ import {
   NewspaperIcon,
   SquareCheckBigIcon,
 } from "lucide-react";
-import { createContext, useContext, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { openThreadFindOnQuery } from "~/components/chat/threadFindStore";
 import { Button } from "~/components/ui/button";
+import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { toastManager } from "~/components/ui/toast";
 import { cn } from "~/lib/utils";
@@ -59,7 +60,15 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { useNavigate } from "@tanstack/react-router";
 import { AssistantActionsContext, AssistantSessionContext } from "./AssistantActions";
 import { AssistantActivityDialog } from "./AssistantActivity";
-import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
+import { AssistantDesktopPanel, AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
+import {
+  ASSISTANT_DESKTOP_MEDIA_QUERY,
+  clearAssistantPanelHandOff,
+  isAssistantBodyWideForInlineDock,
+  peekAssistantPanelHandOff,
+  setAssistantPanelHandOff,
+  type AssistantPanelState,
+} from "./assistantPanelState";
 import { AssistantGoalDetailDialog, WatchNotice } from "./AssistantGoalDetail";
 import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages, type AssistantPageFocus } from "./AssistantPages";
@@ -102,7 +111,16 @@ const WorkspaceContext = createContext<{
   readonly pageFocus: AssistantPageFocus | null;
   readonly tasksSupported: boolean;
   readonly timestampFormat: TimestampFormat;
+  readonly isDesktop: boolean;
+  readonly drawer: AssistantPanelState | null;
+  readonly onSelectSpace: (spaceId: string | null) => void;
+  readonly onPageOpenChange: (open: boolean) => void;
+  readonly onSettings: () => void;
+  readonly onCloseDrawer: () => void;
 } | null>(null);
+const AssistantBodyElementContext = createContext<((node: HTMLDivElement | null) => void) | null>(
+  null,
+);
 
 export function AssistantWorkspace(props: Props) {
   const allowed = useAtomValue(
@@ -152,13 +170,25 @@ function PersonalWorkspace({
   const canUseJournal = useAtomValue(
     projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId),
   );
+  const isDesktop = useMediaQuery(ASSISTANT_DESKTOP_MEDIA_QUERY);
+  const assistantBodyRef = useRef<HTMLDivElement>(null);
   const threadKey = scopedThreadKey(threadRef);
   const [tab, show] = useState<AssistantTab>("chat");
   const [pageFocus, setPageFocus] = useState<
     (AssistantPageFocus & { readonly threadKey: string }) | null
   >(null);
   const focusTokenRef = useRef(0);
-  const [drawer, setDrawer] = useState<{ spaceId: string | null } | null>(null);
+  const [drawer, setDrawer] = useState<AssistantPanelState | null>(() =>
+    peekAssistantPanelHandOff(threadRef),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the one-shot desktop panel handoff after commit so StrictMode double-init reads the same initial state
+  useEffect(() => {
+    clearAssistantPanelHandOff(threadRef);
+  }, [threadRef]);
+  const closeDrawer = () => {
+    clearAssistantPanelHandOff();
+    setDrawer(null);
+  };
   const [editor, setEditor] = useState<WorkspaceEditor | null>(null);
   const [activityThread, setActivityThread] = useState<string | null>(null);
   const [goalDetail, setGoalDetail] = useState<{
@@ -192,7 +222,7 @@ function PersonalWorkspace({
     select(null);
     setActivityThread(null);
     setGoalDetail(null);
-    setDrawer(null);
+    closeDrawer();
     setWork({ draft: draft ?? null });
   };
   const activeGoalId =
@@ -211,14 +241,14 @@ function PersonalWorkspace({
     show(next);
   };
   const openActivity = () => {
-    setDrawer(null);
+    closeDrawer();
     setGoalDetail(null);
     setEditor(null);
     setActivityThread(threadKey);
   };
   const closeActivity = () => setActivityThread(null);
   const openGoal = (goalId: string) => {
-    setDrawer(null);
+    closeDrawer();
     setActivityThread(null);
     setEditor(null);
     select(null);
@@ -226,7 +256,7 @@ function PersonalWorkspace({
   };
   const openFeedPreferences = () => {
     focusTokenRef.current += 1;
-    setDrawer(null);
+    closeDrawer();
     setActivityThread(null);
     setGoalDetail(null);
     setPageFocus({ target: "feed-prefs", token: focusTokenRef.current, threadKey });
@@ -234,7 +264,7 @@ function PersonalWorkspace({
   };
   const openLibraryMemory = () => {
     focusTokenRef.current += 1;
-    setDrawer(null);
+    closeDrawer();
     setActivityThread(null);
     setGoalDetail(null);
     setPageFocus({ target: "library-memory", token: focusTokenRef.current, threadKey });
@@ -264,12 +294,38 @@ function PersonalWorkspace({
   };
   const openChat = (id: ThreadId) => {
     setWork(null);
-    setDrawer(null);
     setActivityThread(null);
     setGoalDetail(null);
     setPageFocus(null);
     show("chat");
+    const viewingPage =
+      journalSupported === true &&
+      canUseJournal &&
+      drawer !== null &&
+      drawer.spaceId !== null &&
+      drawer.pageOpen;
+    const preserveDesktopPanel =
+      isDesktop &&
+      drawer !== null &&
+      isAssistantBodyWideForInlineDock(assistantBodyRef.current, viewingPage);
+    if (preserveDesktopPanel) {
+      if (threadRef.threadId !== id) {
+        setAssistantPanelHandOff({ environmentId: threadRef.environmentId, threadId: id }, drawer);
+      }
+    } else {
+      closeDrawer();
+    }
     if (threadRef.threadId !== id) onOpenThread(id, threadRef.environmentId);
+  };
+  const openSettings = () => {
+    closeDrawer();
+    onSettings();
+  };
+  const selectDrawerSpace = (spaceId: string | null) => {
+    setDrawer((current) => (current ? { spaceId, pageOpen: false } : null));
+  };
+  const setDrawerPageOpen = (pageOpen: boolean) => {
+    setDrawer((current) => (current ? { ...current, pageOpen } : null));
   };
   const session: AssistantSession | null = workspace
     ? {
@@ -287,7 +343,7 @@ function PersonalWorkspace({
         openSpace: (spaceId) => {
           setActivityThread(null);
           setGoalDetail(null);
-          setDrawer({ spaceId });
+          setDrawer({ spaceId, pageOpen: false });
         },
         draft(text) {
           flushSync(() => showTab("chat"));
@@ -337,7 +393,8 @@ function PersonalWorkspace({
         () => {
           setActivityThread(null);
           setGoalDetail(null);
-          setDrawer({ spaceId: null });
+          clearAssistantPanelHandOff();
+          setDrawer((current) => (current ? null : { spaceId: null, pageOpen: false }));
         },
         () => showTab("library"),
         save,
@@ -345,49 +402,62 @@ function PersonalWorkspace({
       )
     : null;
   const actions = baseActions
-    ? hasActivity
-      ? { ...baseActions, openActivity, compactHeader: tab !== "chat" }
-      : baseActions
+    ? {
+        ...baseActions,
+        drawerOpen: drawer !== null,
+        ...(hasActivity ? { openActivity, compactHeader: tab !== "chat" } : {}),
+      }
     : null;
   const openFamilyShare = (request: FamilyShareTriggerRequest) => {
     if (!canShareToFamily) return;
-    setDrawer(null);
+    closeDrawer();
     setEditor(null);
     setActivityThread(null);
     setGoalDetail(null);
     setFamilyShare(request);
   };
+  const onBodyElement = (node: HTMLDivElement | null) => {
+    assistantBodyRef.current = node;
+  };
   return (
     <AssistantActionsContext value={actions}>
       <AssistantSessionContext value={session}>
         <FamilyShareActionContext value={canShareToFamily ? openFamilyShare : null}>
-          <WorkspaceContext
-            value={
-              session
-                ? {
-                    session,
-                    tab,
-                    show: showTab,
-                    pageFocus: activePageFocus,
-                    tasksSupported: tasksSupported && canReadTasks,
-                    timestampFormat,
-                  }
-                : null
-            }
-          >
-            {children}
-            {!session && progress._tag !== "Initial" && (
-              <div
-                className="absolute inset-x-0 top-16 z-10 mx-auto flex w-fit max-w-full items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2 text-sm"
-                role="alert"
-              >
-                {copy.loadError}
-                <Button size="sm" variant="outline" onClick={retry}>
-                  {copy.reload}
-                </Button>
-              </div>
-            )}
-          </WorkspaceContext>
+          <AssistantBodyElementContext value={onBodyElement}>
+            <WorkspaceContext
+              value={
+                session
+                  ? {
+                      session,
+                      tab,
+                      show: showTab,
+                      pageFocus: activePageFocus,
+                      tasksSupported: tasksSupported && canReadTasks,
+                      timestampFormat,
+                      isDesktop,
+                      drawer,
+                      onSelectSpace: selectDrawerSpace,
+                      onPageOpenChange: setDrawerPageOpen,
+                      onSettings: openSettings,
+                      onCloseDrawer: closeDrawer,
+                    }
+                  : null
+              }
+            >
+              {children}
+              {!session && progress._tag !== "Initial" && (
+                <div
+                  className="absolute inset-x-0 top-16 z-10 mx-auto flex w-fit max-w-full items-center justify-center gap-2 rounded-xl border border-border bg-background px-3 py-2 text-sm"
+                  role="alert"
+                >
+                  {copy.loadError}
+                  <Button size="sm" variant="outline" onClick={retry}>
+                    {copy.reload}
+                  </Button>
+                </div>
+              )}
+            </WorkspaceContext>
+          </AssistantBodyElementContext>
           {session && canWork && work && (
             <AssistantWorkDialog
               session={session}
@@ -395,15 +465,15 @@ function PersonalWorkspace({
               onClose={() => setWork(null)}
             />
           )}
-          {session && drawer && (
+          {session && !isDesktop && drawer && (
             <AssistantDrawer
-              initialSpaceId={drawer.spaceId}
+              spaceId={drawer.spaceId}
+              pageOpen={drawer.pageOpen}
+              onSelectSpace={selectDrawerSpace}
+              onPageOpenChange={setDrawerPageOpen}
               session={session}
-              onSettings={() => {
-                setDrawer(null);
-                onSettings();
-              }}
-              onClose={() => setDrawer(null)}
+              onSettings={openSettings}
+              onClose={closeDrawer}
             />
           )}
           {session && actions && activityOpen && (
@@ -690,6 +760,7 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
 
 export function AssistantChatBody({ children }: { readonly children: ReactNode }) {
   const model = useContext(WorkspaceContext);
+  const onBodyElement = useContext(AssistantBodyElementContext);
   const copy = pavraWorkspaceCopy(useMessages());
   const gt = useGT();
   const reading = model !== null && model.tab !== "chat";
@@ -711,92 +782,108 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
         threadId: model.session.threadRef.threadId,
       })
     : { feed: false, ideas: false, goals: false };
+  if (!model) {
+    return <div className="relative flex min-h-0 min-w-0 flex-1">{children}</div>;
+  }
   return (
-    <>
-      {model?.tab === "chat" && model.session.journalSupported && (
-        <JournalNotice session={model.session} />
+    <div
+      ref={onBodyElement}
+      data-pavra-assistant-body=""
+      className="@container/assistant-body relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+    >
+      {model.isDesktop && model.drawer !== null && (
+        <AssistantDesktopPanel
+          session={model.session}
+          spaceId={model.drawer.spaceId}
+          pageOpen={model.drawer.pageOpen}
+          onSelectSpace={model.onSelectSpace}
+          onPageOpenChange={model.onPageOpenChange}
+          onSettings={model.onSettings}
+          onClose={model.onCloseDrawer}
+        />
       )}
-      <div
-        className={cn("relative flex min-h-0 min-w-0 flex-1", reading && "hidden")}
-        inert={reading}
-      >
-        {children}
-      </div>
-      {model && (
-        <>
-          {model.tab !== "chat" && (
-            <div
-              key={model.tab}
-              data-pavra-page-enter=""
-              className="flex min-h-0 min-w-0 flex-1 flex-col"
-            >
-              <AssistantPages
-                tab={model.tab}
-                session={model.session}
-                pageFocus={model.pageFocus}
-                tasksSupported={model.tasksSupported}
-                timestampFormat={model.timestampFormat}
-              />
-            </div>
-          )}
-          <nav
-            aria-label={model.session.workspace.displayName}
-            className="@container mx-auto grid w-full max-w-lg shrink-0 grid-cols-5 items-center gap-1 px-3 pt-1"
-            style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {model.tab === "chat" && model.session.journalSupported && (
+          <JournalNotice session={model.session} />
+        )}
+        <div
+          className={cn("relative flex min-h-0 min-w-0 flex-1", reading && "hidden")}
+          inert={reading}
+        >
+          {children}
+        </div>
+        {model.tab !== "chat" && (
+          <div
+            key={model.tab}
+            data-pavra-page-enter=""
+            className="flex min-h-0 min-w-0 flex-1 flex-col"
           >
-            {assistantTabs.map((tab) => {
-              const Icon = icons[tab];
-              const active = model.tab === tab;
-              const hasUnreadDot =
-                !active &&
-                ((tab === "feed" && tabBadges.feed) ||
-                  (tab === "ideas" && tabBadges.ideas) ||
-                  (tab === "goals" && tabBadges.goals));
-              return (
-                <button
-                  key={tab}
-                  type="button"
-                  aria-label={copy[tab]}
-                  aria-current={active ? "page" : undefined}
+            <AssistantPages
+              tab={model.tab}
+              session={model.session}
+              pageFocus={model.pageFocus}
+              tasksSupported={model.tasksSupported}
+              timestampFormat={model.timestampFormat}
+            />
+          </div>
+        )}
+        <nav
+          aria-label={model.session.workspace.displayName}
+          className="@container mx-auto grid w-full max-w-lg shrink-0 grid-cols-5 items-center gap-1 px-3 pt-1"
+          style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
+        >
+          {assistantTabs.map((tab) => {
+            const Icon = icons[tab];
+            const active = model.tab === tab;
+            const hasUnreadDot =
+              !active &&
+              ((tab === "feed" && tabBadges.feed) ||
+                (tab === "ideas" && tabBadges.ideas) ||
+                (tab === "goals" && tabBadges.goals));
+            return (
+              <button
+                key={tab}
+                type="button"
+                aria-label={copy[tab]}
+                aria-current={active ? "page" : undefined}
+                className={cn(
+                  "flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none motion-safe:transition-[background-color,color] motion-safe:duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
+                  active
+                    ? "font-medium text-foreground @min-[28rem]:bg-foreground/8"
+                    : "text-muted-foreground",
+                )}
+                onClick={() => model.show(tab)}
+              >
+                <span
                   className={cn(
-                    "flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none motion-safe:transition-[background-color,color] motion-safe:duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
-                    active
-                      ? "font-medium text-foreground @min-[28rem]:bg-foreground/8"
-                      : "text-muted-foreground",
+                    "relative inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full motion-safe:transition-colors motion-safe:duration-150 @min-[28rem]:size-auto",
+                    active && "@max-[28rem]:bg-foreground/10",
                   )}
-                  onClick={() => model.show(tab)}
                 >
-                  <span
-                    className={cn(
-                      "relative inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full motion-safe:transition-colors motion-safe:duration-150 @min-[28rem]:size-auto",
-                      active && "@max-[28rem]:bg-foreground/10",
-                    )}
-                  >
-                    <Icon
-                      aria-hidden
-                      className="size-5.5 @min-[28rem]:size-4.5"
-                      strokeWidth={active ? 2.6 : 1.8}
-                      fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
+                  <Icon
+                    aria-hidden
+                    className="size-5.5 @min-[28rem]:size-4.5"
+                    strokeWidth={active ? 2.6 : 1.8}
+                    fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
+                  />
+                  {hasUnreadDot && (
+                    <span
+                      aria-hidden="true"
+                      data-pavra-tab-badge={tab}
+                      className="absolute right-2.5 top-0.5 size-2 rounded-full bg-primary @min-[28rem]:-right-1 @min-[28rem]:-top-0.5"
                     />
-                    {hasUnreadDot && (
-                      <span
-                        aria-hidden="true"
-                        data-pavra-tab-badge={tab}
-                        className="absolute right-2.5 top-0.5 size-2 rounded-full bg-primary @min-[28rem]:-right-1 @min-[28rem]:-top-0.5"
-                      />
-                    )}
-                  </span>
-                  <span className="hidden @min-[28rem]:inline">
-                    {tab === "feed"
-                      ? gt({ context: "short label for the assistant activity feed" })`Feed`
-                      : copy[tab]}
-                  </span>
-                </button>
-              );
-            })}
-          </nav>
-        </>
-      )}
-    </>
+                  )}
+                </span>
+                <span className="hidden @min-[28rem]:inline">
+                  {tab === "feed"
+                    ? gt({ context: "short label for the assistant activity feed" })`Feed`
+                    : copy[tab]}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+    </div>
   );
 }

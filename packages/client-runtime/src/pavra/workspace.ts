@@ -83,6 +83,8 @@ export type AssistantProject = { readonly id: ProjectId; readonly title: string 
 
 export interface AssistantActions {
   readonly compactHeader?: boolean;
+  readonly drawerOpen?: boolean;
+  readonly activeSpaceTitle?: string | null;
   readonly openActivity?: () => void;
   readonly openDrawer: () => void;
   readonly displayName: string;
@@ -391,12 +393,16 @@ export function workspaceActions(
       reactions.set(source.messageId, reaction);
   }
   const side = workspace.chats.find((chat) => chat.threadId === threadId);
+  const activeSpace = side?.spaceId
+    ? workspace.spaces.find((space) => space.id === side.spaceId)
+    : undefined;
   return {
     editIdentity: () => edit(side ? { type: "chat", chat: side } : { type: "rename" }),
     openDrawer,
     openLibrary,
     displayName: workspace.displayName,
     chatTitle: side?.title ?? null,
+    activeSpaceTitle: activeSpace?.title ?? null,
     reactionFor: (id) => reactions.get(id) ?? null,
     isSaved: (messageId) => saved.has(messageId),
     toggleSave: (messageId, text) => {

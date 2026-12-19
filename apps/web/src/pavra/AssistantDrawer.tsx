@@ -29,8 +29,10 @@ import {
   SettingsIcon,
   Share2Icon,
   SquarePenIcon,
+  XIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { ESCAPE_LAYER_SELECTOR } from "~/components/chat/composerFocusRedirect";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
@@ -46,49 +48,105 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "~/components/ui/
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
 import { useMobileSidebarOpener } from "~/components/ui/sidebar";
 import { Textarea } from "~/components/ui/textarea";
-import { cn, randomUUID } from "~/lib/utils";
+import { isElectron } from "~/env";
+import { useNowMinute } from "~/hooks/useNowMinute";
+import { useStableCallback } from "~/hooks/useStableCallback";
+import { useOwnerWindow } from "~/lib/ownerWindow";
+import { cn, isMacPlatform, randomUUID } from "~/lib/utils";
 import { useProjects } from "~/state/entities";
+import { ASSISTANT_NAV_PANEL_ID } from "./assistantPanelState";
 import { AssistantSpacePageBoundary } from "./AssistantSpacePage";
 import { useFamilyShareAction } from "./FamilyShareExcerptDialog";
 import { GoalScheduleEditor } from "./AssistantGoals";
 import { GoalLinkedTasks } from "./AssistantGoalTasks";
-import { useNowMinute } from "~/hooks/useNowMinute";
 
 type CommonProps = { readonly session: AssistantSession; readonly onClose: () => void };
 
-export function AssistantDrawer({
+export interface AssistantNavigationProps extends CommonProps {
+  readonly onSettings: () => void;
+  readonly initialSpaceId?: string | null;
+  readonly spaceId?: string | null;
+  readonly pageOpen?: boolean;
+  readonly onSelectSpace?: (spaceId: string | null) => void;
+  readonly onPageOpenChange?: (open: boolean) => void;
+}
+
+function useAssistantNavigationModel(props: AssistantNavigationProps) {
+  const [localSpaceId, setLocalSpaceId] = useState(props.initialSpaceId ?? null);
+  const [localPageOpen, setLocalPageOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const [showArchived, setArchived] = useState(false);
+  const spaceId = props.spaceId !== undefined ? props.spaceId : localSpaceId;
+  const pageOpen = props.pageOpen !== undefined ? props.pageOpen : localPageOpen;
+  const selectSpace = (next: string | null) => {
+    if (props.onSelectSpace) props.onSelectSpace(next);
+    else setLocalSpaceId(next);
+  };
+  const setPageOpen = (next: boolean) => {
+    if (props.onPageOpenChange) props.onPageOpenChange(next);
+    else setLocalPageOpen(next);
+  };
+  const rows = workspaceDrawerRows(props.session.workspace, spaceId, search, showArchived);
+  const viewingPage =
+    props.session.journalSupported === true && rows.space !== undefined && pageOpen;
+  return {
+    rows,
+    viewingPage,
+    search,
+    setSearch,
+    showArchived,
+    setArchived,
+    selectSpace,
+    setPageOpen,
+  };
+}
+
+function AssistantNavigationInterior({
   session,
-  initialSpaceId,
+  model,
+  variant,
   onSettings,
   onClose,
-}: CommonProps & { readonly onSettings: () => void; readonly initialSpaceId: string | null }) {
+  onDismiss,
+}: {
+  readonly session: AssistantSession;
+  readonly model: ReturnType<typeof useAssistantNavigationModel>;
+  readonly variant: "desktop" | "mobile";
+  readonly onSettings: () => void;
+  readonly onClose: () => void;
+  readonly onDismiss: () => void;
+}) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
-  const { workspace, openChat, edit } = session;
   const gt = useGT();
   const openFamilyShare = useFamilyShareAction();
   const openSidebar = useMobileSidebarOpener();
   const projects = projectChoices(session.threadRef.environmentId, useProjects());
-  const [search, setSearch] = useState("");
-  const [spaceId, selectSpace] = useState(initialSpaceId);
-  const [showArchived, setArchived] = useState(false);
-  const [pageOpen, setPageOpen] = useState(false);
-  const { space, spaces, chats, goals, archived, hasArchive, emptySearch } = workspaceDrawerRows(
-    workspace,
-    spaceId,
+  const { workspace, openChat, edit } = session;
+  const {
+    rows: { space, spaces, chats, goals, archived, hasArchive, emptySearch },
+    viewingPage,
     search,
-    showArchived,
-  );
-  const viewingPage = session.journalSupported === true && space !== undefined && pageOpen;
+    setSearch,
+    setArchived,
+    selectSpace,
+    setPageOpen,
+  } = model;
+  const desktop = variant === "desktop";
   const linkedProject = space?.projectId
     ? (projects.find((project) => project.id === space.projectId)?.title ?? copy.unavailable)
     : null;
   const create = () => edit({ type: "chat", ...(space ? { spaceId: space.id } : {}) });
+  const rowRadius = desktop ? "rounded-lg text-sm" : "rounded-xl";
+  const rowHeight = desktop ? "min-h-9" : "min-h-11";
+  const actionButtonSize = desktop ? "icon-xs" : "icon";
+
   const spaceOverviewBeforeCard = (
     <>
       {space && (
         <Button
+          size={desktop ? "sm" : "default"}
           variant="ghost"
           onClick={() => {
             setPageOpen(false);
@@ -102,7 +160,10 @@ export function AssistantDrawer({
       {space && linkedProject && (
         <button
           type="button"
-          className="mt-1 flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-xl px-3 text-start text-xs text-muted-foreground hover:bg-accent"
+          className={cn(
+            "mt-1 flex min-h-9 w-full cursor-pointer items-center gap-2 px-3 text-start text-xs text-muted-foreground outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            desktop ? "rounded-lg" : "rounded-xl",
+          )}
           onClick={() => edit({ type: "space", space })}
         >
           <FolderIcon aria-hidden className="size-3.5 shrink-0" />
@@ -113,25 +174,28 @@ export function AssistantDrawer({
       <button
         type="button"
         className={cn(
-          "flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-left hover:bg-accent",
+          "flex w-full cursor-pointer items-center gap-2.5 px-3 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          rowHeight,
+          rowRadius,
           session.threadRef.threadId === workspace.mainThreadId && "bg-muted font-medium",
         )}
         onClick={() => openChat(workspace.mainThreadId)}
       >
-        <MessageCircleIcon className="size-4" />
-        {copy.main}
+        <MessageCircleIcon className="size-4 shrink-0" />
+        <span className="min-w-0 truncate">{copy.main}</span>
       </button>
     </>
   );
+
   const spaceOverviewAfterCard = (
     <>
       {space && (
         <>
           <div className="mt-4 flex items-center justify-between px-3">
-            <h3 className="text-xs text-muted-foreground">{copy.goals}</h3>
+            <h3 className="text-xs font-medium text-muted-foreground">{copy.goals}</h3>
             <Button
               variant="ghost-muted"
-              size="icon"
+              size={actionButtonSize}
               aria-label={copy.newGoal}
               onClick={() => edit({ type: "goal", spaceId: space.id })}
             >
@@ -142,7 +206,8 @@ export function AssistantDrawer({
             <button
               type="button"
               className={cn(
-                "block min-h-10 w-full cursor-pointer truncate rounded-lg px-3 text-start hover:bg-accent",
+                "block w-full cursor-pointer truncate rounded-lg px-3 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                desktop ? "min-h-8.5 text-sm" : "min-h-10",
                 goal.completed && "text-muted-foreground line-through",
               )}
               key={goal.id}
@@ -160,13 +225,13 @@ export function AssistantDrawer({
           ))}
         </>
       )}
-      <div className="mt-4 flex items-center justify-between border-t border-border pt-4 ps-3">
+      <div className="mt-4 flex items-center justify-between border-t border-border/70 pt-3.5 ps-3">
         <h3 className="text-xs font-medium text-muted-foreground">
           {archived ? copy.archived : copy.sideChats}
         </h3>
         {hasArchive && (
           <Button
-            size="icon"
+            size={actionButtonSize}
             variant={archived ? "secondary" : "ghost-muted"}
             aria-label={archived ? copy.sideChats : copy.archived}
             aria-pressed={archived}
@@ -181,7 +246,9 @@ export function AssistantDrawer({
           <button
             type="button"
             className={cn(
-              "min-h-11 min-w-0 flex-1 cursor-pointer truncate rounded-xl px-3 text-start hover:bg-accent",
+              "min-w-0 flex-1 cursor-pointer truncate px-3 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              rowHeight,
+              rowRadius,
               session.threadRef.threadId === chat.threadId && "bg-muted font-medium",
             )}
             onClick={() => (archived ? edit({ type: "chat", chat }) : openChat(chat.threadId))}
@@ -190,7 +257,7 @@ export function AssistantDrawer({
           </button>
           {!archived && openFamilyShare !== null ? (
             <Button
-              size="icon"
+              size={actionButtonSize}
               variant="ghost-muted"
               aria-label={gt`Share to family topic` + " · " + chat.title}
               onClick={() =>
@@ -204,7 +271,7 @@ export function AssistantDrawer({
             </Button>
           ) : null}
           <Button
-            size="icon"
+            size={actionButtonSize}
             variant="ghost-muted"
             aria-label={copy.editChat + " · " + chat.title}
             onClick={() => edit({ type: "chat", chat })}
@@ -216,128 +283,298 @@ export function AssistantDrawer({
       {emptySearch ? <p className="p-4 text-sm text-muted-foreground">{copy.emptySearch}</p> : null}
     </>
   );
+
+  const titleText = space?.title ?? workspace.displayName;
+  const headerAccessory = viewingPage ? (
+    <Badge size="sm" variant="secondary">
+      {jcopy.privatePage}
+    </Badge>
+  ) : (
+    <Button
+      size={desktop ? "icon-xs" : "icon-sm"}
+      variant="ghost-muted"
+      aria-label={space ? copy.editSpace : copy.rename}
+      onClick={() => edit(space ? { type: "space", space } : { type: "rename" })}
+    >
+      <PencilIcon />
+    </Button>
+  );
+
+  return (
+    <>
+      {desktop ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
+              {titleText}
+            </h2>
+            {headerAccessory}
+          </div>
+          <Button size="icon-xs" variant="ghost-muted" aria-label={copy.close} onClick={onDismiss}>
+            <XIcon />
+          </Button>
+        </div>
+      ) : (
+        <SheetHeader>
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <SheetTitle>
+              <span className="flex min-w-0 items-center gap-2">
+                <span className="truncate">{titleText}</span>
+                {headerAccessory}
+              </span>
+            </SheetTitle>
+            <Button size="icon-sm" variant="ghost" aria-label={copy.close} onClick={onDismiss}>
+              <XIcon />
+            </Button>
+          </div>
+        </SheetHeader>
+      )}
+      <div
+        className={cn(
+          "min-h-0 flex-1 overflow-y-auto overscroll-contain",
+          desktop ? "px-2.5 py-2.5" : "px-3 pb-4",
+        )}
+      >
+        {space && session.journalSupported === true ? (
+          <AssistantSpacePageBoundary
+            key={space.id}
+            session={session}
+            space={space}
+            viewingPage={viewingPage}
+            onOpenPage={() => setPageOpen(true)}
+            onClosePage={() => setPageOpen(false)}
+            overviewBeforeCard={spaceOverviewBeforeCard}
+            overviewAfterCard={spaceOverviewAfterCard}
+          />
+        ) : (
+          <>
+            {spaceOverviewBeforeCard}
+            {!desktop && openSidebar && !space && (
+              <button
+                type="button"
+                className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-start hover:bg-accent"
+                onClick={() => {
+                  onClose();
+                  openSidebar();
+                }}
+              >
+                <PanelLeftIcon className="size-4" />
+                {gt`Projects`} · {gt`Threads`}
+              </button>
+            )}
+            {!space && (
+              <>
+                <div className="mt-4 flex items-center justify-between px-3">
+                  <h3 className="text-xs font-medium text-muted-foreground">{copy.spaces}</h3>
+                </div>
+                {spaces.map((item) => (
+                  <div key={item.id} className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      className={cn(
+                        "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-3 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        rowHeight,
+                        rowRadius,
+                      )}
+                      onClick={() => {
+                        selectSpace(item.id);
+                        setPageOpen(false);
+                        setSearch("");
+                        setArchived(false);
+                      }}
+                    >
+                      <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="truncate">{item.title}</span>
+                      <ChevronRightIcon className="ms-auto size-3.5 shrink-0 text-muted-foreground" />
+                    </button>
+                    <Button
+                      size={actionButtonSize}
+                      variant="ghost-muted"
+                      aria-label={copy.editSpace + " · " + item.title}
+                      onClick={() => edit({ type: "space", space: item })}
+                    >
+                      <EllipsisIcon />
+                    </Button>
+                  </div>
+                ))}
+                {!search && (
+                  <Button
+                    size={desktop ? "sm" : "default"}
+                    variant="ghost-muted"
+                    onClick={() => edit({ type: "space" })}
+                  >
+                    <PlusIcon />
+                    {copy.newSpace}
+                  </Button>
+                )}
+              </>
+            )}
+            {spaceOverviewAfterCard}
+          </>
+        )}
+      </div>
+      {!viewingPage && (
+        <div
+          className={cn(
+            "flex shrink-0 items-center border-t border-border/70 px-3",
+            desktop ? "gap-1.5 py-2.5" : "gap-2 py-3",
+          )}
+        >
+          <Button
+            variant="secondary"
+            size={desktop ? "icon-sm" : "icon"}
+            aria-label={copy.settings}
+            onClick={onSettings}
+          >
+            <SettingsIcon />
+          </Button>
+          <Input
+            type="search"
+            size={desktop ? "sm" : "default"}
+            placeholder={copy.search}
+            aria-label={copy.search}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <Button
+            variant="secondary"
+            size={desktop ? "icon-sm" : "icon"}
+            aria-label={copy.newChat}
+            onClick={create}
+          >
+            <SquarePenIcon />
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
+export function AssistantDesktopPanel(props: AssistantNavigationProps) {
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const ownerWindow = useOwnerWindow();
+  const panelRef = useRef<HTMLElement>(null);
+  const model = useAssistantNavigationModel(props);
+  const panelTitle = model.rows.space?.title ?? props.session.workspace.displayName;
+
+  const closeAndRestoreFocus = () => {
+    const doc = ownerWindow.document;
+    const shouldRestoreFocus = Boolean(panelRef.current?.contains(doc.activeElement));
+    if (shouldRestoreFocus) {
+      const scope = panelRef.current?.closest("[data-chat-column]") ?? doc;
+      scope.querySelector<HTMLElement>("[data-pavra-nav-toggle]")?.focus({ preventScroll: true });
+    }
+    props.onClose();
+  };
+  const closeAndRestoreFocusStable = useStableCallback(closeAndRestoreFocus);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the docked navigation panel on open and handles Escape dismissal without colliding with nested dialogs or thread find
+  useEffect(() => {
+    const doc = ownerWindow.document;
+    if (!panelRef.current?.contains(doc.activeElement)) {
+      panelRef.current?.focus({ preventScroll: true });
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (doc.querySelector(ESCAPE_LAYER_SELECTOR) !== null) return;
+      if (doc.querySelector("[data-thread-find-bar]") !== null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeAndRestoreFocusStable();
+    };
+    doc.addEventListener("keydown", onKeyDown);
+    return () => doc.removeEventListener("keydown", onKeyDown);
+  }, [closeAndRestoreFocusStable, ownerWindow]);
+
+  return (
+    <>
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={copy.close}
+        data-pavra-panel-backdrop=""
+        className={cn(
+          "absolute inset-0 z-20 cursor-default bg-background/50 backdrop-blur-xs",
+          model.viewingPage
+            ? "@min-[50rem]/assistant-body:hidden"
+            : "@min-[44rem]/assistant-body:hidden",
+        )}
+        onClick={closeAndRestoreFocus}
+      />
+      <aside
+        ref={panelRef}
+        id={ASSISTANT_NAV_PANEL_ID}
+        tabIndex={-1}
+        aria-label={panelTitle}
+        data-pavra-assistant-panel="desktop"
+        data-pavra-panel-enter=""
+        data-pavra-viewing-page={model.viewingPage ? "true" : undefined}
+        className={cn(
+          "flex min-h-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground outline-none motion-safe:transition-[width] motion-safe:duration-200 motion-safe:ease-out",
+          "absolute inset-y-0 start-0 z-30 mb-3 ms-3 shadow-lg/10 dark:shadow-black/25",
+          model.viewingPage
+            ? "w-[min(36rem,calc(100cqi-1.5rem))] @min-[50rem]/assistant-body:relative @min-[50rem]/assistant-body:inset-auto @min-[50rem]/assistant-body:z-20 @min-[50rem]/assistant-body:w-[min(36rem,55cqi)] @min-[50rem]/assistant-body:shrink-0 @min-[50rem]/assistant-body:shadow-xs/5"
+            : "w-[min(18rem,calc(100cqi-1.5rem))] @min-[44rem]/assistant-body:relative @min-[44rem]/assistant-body:inset-auto @min-[44rem]/assistant-body:z-20 @min-[44rem]/assistant-body:w-72 @min-[44rem]/assistant-body:shrink-0 @min-[44rem]/assistant-body:shadow-xs/5",
+        )}
+      >
+        <AssistantNavigationInterior
+          session={props.session}
+          model={model}
+          variant="desktop"
+          onSettings={props.onSettings}
+          onClose={props.onClose}
+          onDismiss={closeAndRestoreFocus}
+        />
+      </aside>
+    </>
+  );
+}
+
+export function AssistantDrawer(props: AssistantNavigationProps) {
+  const model = useAssistantNavigationModel(props);
+  const isMacosDesktop =
+    isElectron && typeof navigator !== "undefined" && isMacPlatform(navigator.platform);
   return (
     <Sheet
       open
-      onOpenChange={(open) => {
-        if (!open) onClose();
+      onOpenChange={(open, eventDetails) => {
+        if (open) return;
+        if (eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
+          return eventDetails.cancel();
+        }
+        props.onClose();
       }}
     >
       <SheetPopup
         side="left"
+        showCloseButton={false}
+        data-pavra-assistant-sheet="mobile"
         className={cn(
-          viewingPage && "w-[calc(100%-(--spacing(6)))] sm:w-[min(92vw,38rem)] sm:max-w-[38rem]",
+          model.viewingPage &&
+            "w-[calc(100%-(--spacing(6)))] sm:w-[min(92vw,38rem)] sm:max-w-[38rem]",
         )}
       >
-        <SheetHeader>
-          <SheetTitle>
-            <span className="flex min-w-0 items-center gap-2 pe-8">
-              <span className="truncate">{space?.title ?? workspace.displayName}</span>
-              {viewingPage ? (
-                <Badge size="sm" variant="secondary">
-                  {jcopy.privatePage}
-                </Badge>
-              ) : (
-                <Button
-                  size="icon-sm"
-                  variant="ghost-muted"
-                  aria-label={space ? copy.editSpace : copy.rename}
-                  onClick={() => edit(space ? { type: "space", space } : { type: "rename" })}
-                >
-                  <PencilIcon />
-                </Button>
-              )}
-            </span>
-          </SheetTitle>
-        </SheetHeader>
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
-          {space && session.journalSupported === true ? (
-            <AssistantSpacePageBoundary
-              key={space.id}
-              session={session}
-              space={space}
-              viewingPage={viewingPage}
-              onOpenPage={() => setPageOpen(true)}
-              onClosePage={() => setPageOpen(false)}
-              overviewBeforeCard={spaceOverviewBeforeCard}
-              overviewAfterCard={spaceOverviewAfterCard}
-            />
-          ) : (
-            <>
-              {spaceOverviewBeforeCard}
-              {openSidebar && !space && (
-                <button
-                  type="button"
-                  className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-start hover:bg-accent"
-                  onClick={() => {
-                    onClose();
-                    openSidebar();
-                  }}
-                >
-                  <PanelLeftIcon className="size-4" />
-                  {gt`Projects`} · {gt`Threads`}
-                </button>
-              )}
-              {!space && (
-                <>
-                  <div className="mt-5 flex items-center justify-between px-3">
-                    <h3 className="text-xs font-medium text-muted-foreground">{copy.spaces}</h3>
-                  </div>
-                  {spaces.map((item) => (
-                    <div key={item.id} className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        className="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-xl px-3 hover:bg-accent"
-                        onClick={() => {
-                          selectSpace(item.id);
-                          setPageOpen(false);
-                          setSearch("");
-                          setArchived(false);
-                        }}
-                      >
-                        <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="truncate">{item.title}</span>
-                        <ChevronRightIcon className="ms-auto size-3.5 shrink-0 text-muted-foreground" />
-                      </button>
-                      <Button
-                        size="icon"
-                        variant="ghost-muted"
-                        aria-label={copy.editSpace + " · " + item.title}
-                        onClick={() => edit({ type: "space", space: item })}
-                      >
-                        <EllipsisIcon />
-                      </Button>
-                    </div>
-                  ))}
-                  {!search && (
-                    <Button variant="ghost-muted" onClick={() => edit({ type: "space" })}>
-                      <PlusIcon />
-                      {copy.newSpace}
-                    </Button>
-                  )}
-                </>
-              )}
-              {spaceOverviewAfterCard}
-            </>
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 flex-col pb-safe pl-safe",
+            isMacosDesktop
+              ? "pt-(--pavra-sheet-top-inset)"
+              : "pt-safe wco:pt-(--pavra-sheet-top-inset)",
           )}
+        >
+          <AssistantNavigationInterior
+            session={props.session}
+            model={model}
+            variant="mobile"
+            onSettings={props.onSettings}
+            onClose={props.onClose}
+            onDismiss={props.onClose}
+          />
         </div>
-        {!viewingPage && (
-          <div className="flex items-center gap-2 border-t border-border px-3 py-3">
-            <Button variant="secondary" size="icon" aria-label={copy.settings} onClick={onSettings}>
-              <SettingsIcon />
-            </Button>
-            <Input
-              type="search"
-              placeholder={copy.search}
-              aria-label={copy.search}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <Button variant="secondary" size="icon" aria-label={copy.newChat} onClick={create}>
-              <SquarePenIcon />
-            </Button>
-          </div>
-        )}
       </SheetPopup>
     </Sheet>
   );

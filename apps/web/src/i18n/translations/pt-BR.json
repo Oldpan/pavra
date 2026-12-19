@@ -24748,6 +24748,7 @@
   "e51af8573a3ea07b": "Permission required to manage machine work.",
   "588e16c00ede0c70": ["Recurring work limit reached (", ["limit"], ")."],
   "39eca5ea70dc1a2e": ["Needs review (", ["count"], ")"],
+  "3638f7a15e9bfdbf": ["Close ", ["name"], " menu"],
   "5f012a7654153e55": ["You enabled news searches for “", ["topic"], "”."],
   "45db5f8d98df3828": ["A task on ", ["machine"], " needed input, so this update took priority."],
   "d0b844e49ea955a3": "A task needed input, so this update took priority.",

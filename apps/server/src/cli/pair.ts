@@ -521,7 +521,14 @@ class PavraRelayPairingError extends Schema.TaggedError<PavraRelayPairingError>(
 
 const pavraRelayFlag = Flag.Boolean("pavra-relay").pipe(
   Flag.withDescription(
-    "Use this machine's pinned Pavra relay address. Scan in Pavra or paste in Add server.",
+    "Require this machine's pinned Pavra relay address (automatic when bound). Scan in Pavra or paste in Add environment.",
+  ),
+  Flag.withDefault(false),
+);
+
+const localFlag = Flag.Boolean("local").pipe(
+  Flag.withDescription(
+    "Use this machine's direct local or LAN address even when bound to a Pavra relay.",
   ),
   Flag.withDefault(false),
 );
@@ -545,6 +552,7 @@ export const pairCommand = Command.make("pair", {
   ttl: ttlFlag,
   label: labelFlag,
   pavraRelay: pavraRelayFlag,
+  local: localFlag,
   tailscale: tailscaleFlag,
   tailscaleServePort: tailscaleServePortFlag,
 }).pipe(
@@ -556,9 +564,11 @@ export const pairCommand = Command.make("pair", {
       const cliLogLevel = yield* GlobalFlag.LogLevel;
       const logLevel = Option.getOrElse(cliLogLevel, () => "Warn" as const);
 
-      if (flags.pavraRelay && flags.tailscale) {
+      const selectedTransports = [flags.pavraRelay, flags.local, flags.tailscale].filter(Boolean);
+      if (selectedTransports.length > 1) {
         return yield* new PavraRelayPairingError({
-          message: "Choose one pairing address. --pavra-relay cannot be combined with --tailscale.",
+          message:
+            "Choose one pairing address. --pavra-relay, --local, and --tailscale cannot be combined.",
         });
       }
       const explicitBaseDir = Option.getOrUndefined(flags.baseDir);
@@ -582,6 +592,15 @@ export const pairCommand = Command.make("pair", {
 
       const notes: Array<string> = [];
       const config = yield* makePairServerConfig({ target, logLevel });
+      const readBoundNetwork = () =>
+        Effect.tryPromise({
+          try: () => readNetwork(config.stateDir),
+          catch: () =>
+            new PavraRelayPairingError({
+              message:
+                "Cannot read this private Pavra binding. Check its contents and permissions.",
+            }),
+        });
       let pairingBaseUrl: string;
       if (flags.pavraRelay) {
         const policy = yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer));
@@ -591,21 +610,14 @@ export const pairCommand = Command.make("pair", {
             "so Pavra relay pairing is unavailable",
           );
         }
-        const network = yield* Effect.tryPromise({
-          try: () => readNetwork(config.stateDir),
-          catch: () =>
-            new PavraRelayPairingError({
-              message:
-                "Cannot read this private Pavra binding. Check its contents and permissions.",
-            }),
-        });
+        const network = yield* readBoundNetwork();
         if (!network)
           return yield* new PavraRelayPairingError({
             message: "This option needs a bound Pavra machine. Check --base-dir.",
           });
         pairingBaseUrl = network.origin;
         notes.push(
-          "Scan in Pavra or paste the pairing URL into Add server. Keep this single-use link private.",
+          "Using this machine's Pavra encrypted relay. Scan in Pavra or paste the pairing URL into Add environment. Keep this single-use link private.",
         );
       } else if (flags.tailscale) {
         // Serve stays on after this command exits, so refuse before turning it on.
@@ -623,20 +635,36 @@ export const pairCommand = Command.make("pair", {
         pairingBaseUrl = resolved.baseUrl;
         notes.push(...resolved.notes);
       } else {
-        pairingBaseUrl = resolveDirectPairingBaseUrl(target.state, yield* HostProcess.Platform);
-        if (isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
+        const defaultNetwork = flags.local ? null : yield* readBoundNetwork();
+        const defaultPolicy =
+          defaultNetwork !== null
+            ? yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer))
+            : null;
+        if (
+          defaultNetwork !== null &&
+          defaultPolicy !== null &&
+          ManagedLimits.allowsRemoteClients(defaultPolicy)
+        ) {
+          pairingBaseUrl = defaultNetwork.origin;
           notes.push(
-            "This URL is only reachable from this machine. For another device, use a private connection to this Pavra server.",
+            "Using this machine's Pavra encrypted relay. Scan in Pavra or paste the pairing URL into Add environment. Pass --local for a direct address. Keep this single-use link private.",
           );
-        } else if (target.state.privateNetworkOnly) {
-          notes.push(
-            "This URL works only from this machine's local network. Use the same private network to connect.",
-          );
-        }
-        if (target.variant === "dev" && target.state.devUrl === undefined) {
-          notes.push(
-            "This dev server did not record its web URL; restart it so pairing can go through the web origin.",
-          );
+        } else {
+          pairingBaseUrl = resolveDirectPairingBaseUrl(target.state, yield* HostProcess.Platform);
+          if (isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
+            notes.push(
+              "This URL is only reachable from this machine. For another device, use a private connection to this Pavra server.",
+            );
+          } else if (target.state.privateNetworkOnly) {
+            notes.push(
+              "This URL works only from this machine's local network. Use the same private network to connect.",
+            );
+          }
+          if (target.variant === "dev" && target.state.devUrl === undefined) {
+            notes.push(
+              "This dev server did not record its web URL; restart it so pairing can go through the web origin.",
+            );
+          }
         }
       }
 

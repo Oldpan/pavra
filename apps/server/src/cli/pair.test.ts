@@ -387,6 +387,24 @@ describe("pavra-next pair", () => {
           assert.notInclude(output, binding.relayUrl);
           assert.notInclude(output, "only reachable from this machine");
           assert.include(output, "App link: pavra-next://");
+
+          // Plain `pair` on a bound Pavra machine automatically uses its encrypted relay.
+          const autoOutput = yield* captureStdout(runCli(["pair", "--base-dir", baseDir]));
+          assert.include(autoOutput, `Pairing URL: ${pinned}/pair#token=`);
+          assert.include(autoOutput, "Pass --local for a direct address.");
+
+          // `--local` explicitly opts out of the relay to pair via the direct origin.
+          const localOutput = yield* captureStdout(
+            runCli(["pair", "--base-dir", baseDir, "--local"]),
+          );
+          assert.include(localOutput, `Pairing URL: ${origin}/pair#token=`);
+          assert.include(localOutput, "only reachable from this machine");
+
+          // Conflicting transport flags fail cleanly.
+          const localRelayConflict = yield* provideCliTestLayers(
+            runCli(["pair", "--base-dir", baseDir, "--pavra-relay", "--local"]).pipe(Effect.flip),
+          );
+          assert.include(String(localRelayConflict), "--local");
         }),
       ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );

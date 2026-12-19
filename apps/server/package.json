@@ -9,6 +9,7 @@
     "directory": "apps/server"
   },
   "bin": {
+    "pavra": "./dist/bin.mjs",
     "pavra-next": "./dist/bin.mjs"
   },
   "files": [

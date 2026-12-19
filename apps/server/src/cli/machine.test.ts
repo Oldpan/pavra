@@ -1,0 +1,318 @@
+// oxlint-disable effecttsgo/node-builtin-import -- CLI tests inspect private profile files and permissions.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NetService from "@t3tools/shared/Net";
+import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import { FetchHttpClient } from "effect/http";
+import * as TestConsole from "effect/testing/TestConsole";
+import { Command } from "effect/cli";
+
+import { cli } from "../binCli.ts";
+import {
+  PAVRA_MACHINE_ADMIN_ERROR_MESSAGE,
+  PavraMachineAdminError,
+  type PavraMachineSummary,
+} from "../pavra/machineAdmin.ts";
+
+const layerCliRuntime = Layer.mergeAll(
+  NodeServices.layer,
+  NodeCrypto.layer,
+  NetService.layer,
+  FetchHttpClient.layer,
+);
+
+const runCli = (args: ReadonlyArray<string>) => Command.runWith(cli, { version: "0.0.0" })(args);
+
+const runAndCaptureJson = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  env: Record<string, string> = {},
+) =>
+  Effect.gen(function* () {
+    yield* effect;
+    const line =
+      (yield* TestConsole.logLines).findLast(
+        (entry): entry is string => typeof entry === "string",
+      ) ?? "";
+    return { raw: line, json: JSON.parse(line) as PavraMachineSummary };
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        layerCliRuntime,
+        TestConsole.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+      ),
+    ),
+  );
+
+const runForExit = <A, E, R>(effect: Effect.Effect<A, E, R>, env: Record<string, string> = {}) =>
+  Effect.exit(effect).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        layerCliRuntime,
+        TestConsole.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+      ),
+    ),
+  );
+
+const withTempDir = <A, E, R>(run: (dir: string) => Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "pavra-machine-cli-"))),
+    run,
+    (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+  );
+
+describe("pavra machine", () => {
+  it.effect(
+    "initializes, shows, invites, links, manages projects, and revokes machines without leaking secrets",
+    () =>
+      withTempDir((root) =>
+        Effect.gen(function* () {
+          const coordinatorHome = NodePath.join(root, "coordinator");
+          const memberHome = NodePath.join(root, "member");
+          const privateDir = NodePath.join(root, "private");
+          NodeFS.mkdirSync(privateDir, { mode: 0o700, recursive: true });
+          const grantPath = NodePath.join(privateDir, "member-grant.json");
+          const relayUrl = "wss://relay.example";
+
+          // Unbound profile returns a clean message on show.
+          const unboundExit = yield* runForExit(
+            runCli(["machine", "show", "--base-dir", coordinatorHome]),
+          );
+          expect(Exit.isFailure(unboundExit)).toBe(true);
+          if (Exit.isFailure(unboundExit)) {
+            const failure = Cause.squash(unboundExit.cause);
+            expect(failure).toBeInstanceOf(PavraMachineAdminError);
+            expect((failure as PavraMachineAdminError).message).toContain(
+              "No Pavra machine binding found",
+            );
+          }
+
+          // Initialize coordinator via --base-dir.
+          const coordInit = yield* runAndCaptureJson(
+            runCli([
+              "machine",
+              "init",
+              "--base-dir",
+              coordinatorHome,
+              "--role",
+              "coordinator",
+              "--name",
+              "Spark",
+              "--relay",
+              relayUrl,
+            ]),
+          );
+          expect(coordInit.json.name).toBe("Spark");
+          expect(coordInit.json.role).toBe("coordinator");
+          expect(coordInit.json.linked).toEqual([]);
+          expect(coordInit.json.projects).toEqual([]);
+
+          const coordSecretFile = JSON.parse(
+            NodeFS.readFileSync(
+              NodePath.join(coordinatorHome, "userdata", "secrets", "pavra-network.json"),
+              "utf8",
+            ),
+          ) as { secretKey: string; registrationKey: string };
+          expect(coordInit.raw).not.toContain(coordSecretFile.secretKey);
+          expect(coordInit.raw).not.toContain(coordSecretFile.registrationKey);
+
+          // Initialize member via PAVRA_HOME env var and initial project grant.
+          const memberInit = yield* runAndCaptureJson(
+            runCli([
+              "machine",
+              "init",
+              "--role",
+              "member",
+              "--name",
+              "MacBook",
+              "--relay",
+              relayUrl,
+              "--project",
+              "proj-alpha",
+            ]),
+            { PAVRA_HOME: memberHome },
+          );
+          expect(memberInit.json.name).toBe("MacBook");
+          expect(memberInit.json.role).toBe("member");
+          expect(memberInit.json.projects).toEqual(["proj-alpha"]);
+          expect(memberInit.json.linked).toBe(false);
+
+          // Show via --home alias and PAVRA_HOME env var.
+          const shownViaHomeAlias = yield* runAndCaptureJson(
+            runCli(["machine", "show", "--home", memberHome]),
+          );
+          expect(shownViaHomeAlias.json).toEqual(memberInit.json);
+
+          const shownViaEnv = yield* runAndCaptureJson(runCli(["machine", "show"]), {
+            PAVRA_HOME: coordinatorHome,
+          });
+          expect(shownViaEnv.json).toEqual(coordInit.json);
+
+          // Existing identity cannot be overwritten.
+          const reinitExit = yield* runForExit(
+            runCli([
+              "machine",
+              "init",
+              "--base-dir",
+              memberHome,
+              "--role",
+              "member",
+              "--name",
+              "MacBook2",
+              "--relay",
+              relayUrl,
+            ]),
+          );
+          expect(Exit.isFailure(reinitExit)).toBe(true);
+
+          // Invite on member -> writes owner-only grant -> link on coordinator.
+          const inviteResult = yield* runAndCaptureJson(
+            runCli(["machine", "invite", "--grant", grantPath]),
+            { PAVRA_HOME: memberHome },
+          );
+          expect(inviteResult.json.linked).toBe(true);
+          const grantStat = NodeFS.statSync(grantPath);
+          expect(grantStat.mode & 0o077).toBe(0);
+          const grantPayload = JSON.parse(NodeFS.readFileSync(grantPath, "utf8")) as {
+            token: string;
+          };
+          expect(inviteResult.raw).not.toContain(grantPayload.token);
+
+          const linkResult = yield* runAndCaptureJson(
+            runCli(["machine", "link", "--base-dir", coordinatorHome, "--grant", grantPath]),
+          );
+          expect(linkResult.json.linked).toEqual([{ name: "MacBook", id: memberInit.json.id }]);
+          expect(linkResult.raw).not.toContain(grantPayload.token);
+
+          // Update and clear member projects.
+          const updatedProjects = yield* runAndCaptureJson(
+            runCli(["machine", "projects", "--project", "proj-a", "--project", "proj-b"]),
+            { PAVRA_HOME: memberHome },
+          );
+          expect(updatedProjects.json.projects).toEqual(["proj-a", "proj-b"]);
+
+          const wildcardProjects = yield* runAndCaptureJson(
+            runCli(["machine", "projects", "--project", "*"]),
+            { PAVRA_HOME: memberHome },
+          );
+          expect(wildcardProjects.json.projects).toEqual(["*"]);
+
+          const clearedProjects = yield* runAndCaptureJson(runCli(["machine", "projects"]), {
+            PAVRA_HOME: memberHome,
+          });
+          expect(clearedProjects.json.projects).toEqual([]);
+
+          // Coordinator rejects projects command.
+          const coordProjectsExit = yield* runForExit(
+            runCli(["machine", "projects", "--base-dir", coordinatorHome, "--project", "*"]),
+          );
+          expect(Exit.isFailure(coordProjectsExit)).toBe(true);
+
+          // Member rejects revoke --machine.
+          const badMemberRevoke = yield* runForExit(
+            runCli([
+              "machine",
+              "revoke",
+              "--base-dir",
+              memberHome,
+              "--machine",
+              memberInit.json.id,
+            ]),
+          );
+          expect(Exit.isFailure(badMemberRevoke)).toBe(true);
+
+          // Revoke on both sides.
+          const revokedCoord = yield* runAndCaptureJson(
+            runCli([
+              "machine",
+              "revoke",
+              "--base-dir",
+              coordinatorHome,
+              "--machine",
+              memberInit.json.id,
+            ]),
+          );
+          expect(revokedCoord.json.linked).toEqual([]);
+
+          const revokedMember = yield* runAndCaptureJson(
+            runCli(["machine", "revoke", "--base-dir", memberHome]),
+          );
+          expect(revokedMember.json.linked).toBe(false);
+        }),
+      ),
+  );
+
+  it.effect(
+    "refuses unmarked foreign profiles and sanitizes schema failures without leaking keys",
+    () =>
+      withTempDir((root) =>
+        Effect.gen(function* () {
+          const foreignHome = NodePath.join(root, "foreign");
+          NodeFS.mkdirSync(NodePath.join(foreignHome, "userdata"), { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(foreignHome, "userdata", "settings.json"), "{}\n");
+
+          const foreignExit = yield* runForExit(
+            runCli([
+              "machine",
+              "init",
+              "--base-dir",
+              foreignHome,
+              "--role",
+              "coordinator",
+              "--name",
+              "Bad",
+              "--relay",
+              "wss://relay.example",
+            ]),
+          );
+          expect(Exit.isFailure(foreignExit)).toBe(true);
+          if (Exit.isFailure(foreignExit)) {
+            const failure = Cause.squash(foreignExit.cause);
+            expect(failure).toBeInstanceOf(PavraMachineAdminError);
+            expect((failure as PavraMachineAdminError).message).toBe(
+              PAVRA_MACHINE_ADMIN_ERROR_MESSAGE,
+            );
+          }
+
+          // Corrupted binding containing a secret key must never leak the secret key in error text.
+          const corruptHome = NodePath.join(root, "corrupt");
+          const secretSentinel = "a".repeat(64);
+          NodeFS.mkdirSync(NodePath.join(corruptHome, ".pavra-profile-v1"), {
+            recursive: true,
+            mode: 0o700,
+          });
+          const secretsDir = NodePath.join(corruptHome, "userdata", "secrets");
+          NodeFS.mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
+          NodeFS.writeFileSync(
+            NodePath.join(secretsDir, "pavra-network.json"),
+            JSON.stringify({ version: 1, secretKey: secretSentinel, role: "invalid-role" }),
+            { mode: 0o600 },
+          );
+
+          const corruptExit = yield* runForExit(
+            runCli(["machine", "show", "--base-dir", corruptHome]),
+          );
+          expect(Exit.isFailure(corruptExit)).toBe(true);
+          if (Exit.isFailure(corruptExit)) {
+            const pretty = Cause.pretty(corruptExit.cause);
+            expect(pretty).not.toContain(secretSentinel);
+            const failure = Cause.squash(corruptExit.cause);
+            expect(failure).toBeInstanceOf(PavraMachineAdminError);
+            expect((failure as PavraMachineAdminError).message).toBe(
+              PAVRA_MACHINE_ADMIN_ERROR_MESSAGE,
+            );
+          }
+        }),
+      ),
+  );
+});

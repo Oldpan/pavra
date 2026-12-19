@@ -5,6 +5,7 @@
   "scripts": {
     "prepare": "vp config --no-agent",
     "pavra:mac": "node scripts/pavra-mac.mjs",
+    "pavra:install-cli": "node scripts/pavra-cli.ts install",
     "pavra:release:apk": "node scripts/pavra-android-release.ts",
     "dev": "node scripts/dev-runner.ts dev",
     "profile:startup": "node scripts/profile-startup.mjs",

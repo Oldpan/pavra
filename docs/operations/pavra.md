@@ -64,15 +64,15 @@ Unpaired family members get **Chats, Tasks and Me** (`聊天、任务、我的`)
 
 Use environment pairing for access to the personal assistant or a machine's T3 workspace. You can connect without a cloud account. Pair each client separately with the coordinator and with any member machine whose supervisor, projects or files you want to open directly. A member machine can receive work from the coordinator even when the phone has no direct pairing with that machine.
 
-1. On the machine you want to connect to, open **Settings → Sharing & access**. Create a pairing link, review the permissions and choose **Pavra encrypted relay**. A headless host can issue the same kind of link in a private terminal with the command below. Use its own installation, profile and runtime.
+1. On the machine you want to connect to, open **Settings → Sharing & access**. Create a pairing link, review the permissions and choose **Pavra encrypted relay**. A headless host can issue the same kind of link in a private terminal with the `pavra` command below. Install the wrapper once per machine (`pnpm run pavra:install-cli` on Mac, or `node scripts/pavra-cli.ts install --home "$PAVRA_HOME" --entry /path/to/apps/server/dist/bin.mjs` on a headless host).
 2. On Android, open **Add environment**. Scan the QR code in Pavra or paste the full pairing URL into the address field. On Mac, open **Add server** and paste that URL. Check the target before you connect. An Android system link opens the form without supplying credentials.
 3. Issue a new link for the next device. Each code is single-use and the CLI default lifetime is five minutes. Revoke an unused link or remove a connected client in **Sharing & access**. If a device is lost, revoke it on every server it used.
 
 ```sh
-node apps/server/dist/bin.mjs pair --base-dir "$PAVRA_HOME" --pavra-relay
+pavra pair
 ```
 
-Set `PAVRA_HOME` to the running host's absolute profile path. The QR code and URL carry a credential. Keep them out of chat, logs and public QR services. A `.pavra.invalid` address contains the pinned host public key and relay address. Use it in Pavra. A normal browser cannot resolve it. The public tunnel hostname alone cannot identify the host.
+On a bound machine, `pavra pair` automatically uses its Pavra encrypted relay. Pass `--local` for a direct address or `--pavra-relay` to require the relay. Override the profile path with `PAVRA_HOME` or `--base-dir`. The QR code and URL carry a credential. Keep them out of chat, logs and public QR services. A `.pavra.invalid` address contains the pinned host public key and relay address. Use it in Pavra. A normal browser cannot resolve it. The public tunnel hostname alone cannot identify the host.
 
 Device proofs (DPoP) bind the session to the client. The app refuses unsigned pairing through the encrypted relay. Noise NK protects the inner requests, including credentials and files, through the TLS endpoint. The relay can observe host identifiers, timing, traffic sizes and connection status. It can disrupt service. Use the original pairing address from a trusted source.
 
@@ -186,26 +186,26 @@ In **Library → Files**, review private notes with their sources. Edit the summ
 
 ## Bind machines
 
-Stop only the Pavra host whose binding you are changing. For a new network, use the same reserved relay endpoint on both machines. Run each command from its own checkout with `PAVRA_HOME` set explicitly. Use the absolute path to `.pavra-next/mac` for the source launcher.
+Stop only the Pavra host whose binding you are changing. For a new network, use the same reserved relay endpoint on both machines. With the `pavra` CLI installed for each host's profile (or with `PAVRA_HOME` / `--base-dir` set explicitly; use the absolute path to `.pavra-next/mac` for the Mac source launcher), manage bindings through `pavra machine`. The standalone `node apps/server/dist/pavra-machine.mjs ... --home "$PAVRA_HOME"` script remains supported.
 
 ```sh
 # On the coordinator
-node apps/server/dist/pavra-machine.mjs init --home "$PAVRA_HOME" --role coordinator --name Coordinator --relay wss://relay.example
+pavra machine init --role coordinator --name Coordinator --relay wss://relay.example
 
 # On a member
-node apps/server/dist/pavra-machine.mjs init --home "$PAVRA_HOME" --role member --name Laptop --relay wss://relay.example
-node apps/server/dist/pavra-machine.mjs invite --home "$PAVRA_HOME" --grant "$PRIVATE_DIR/member.json"
+pavra machine init --role member --name Laptop --relay wss://relay.example
+pavra machine invite --grant "$PRIVATE_DIR/member.json"
 
 # On the coordinator, after transferring the private invitation over an authenticated channel
-node apps/server/dist/pavra-machine.mjs link --home "$PAVRA_HOME" --grant "$PRIVATE_DIR/member.json"
+pavra machine link --grant "$PRIVATE_DIR/member.json"
 ```
 
 Create `PRIVATE_DIR` with mode 0700. The invitation authorizes delivery of tasks. Keep the file owner-only, remove both copies after linking, and never put it in the repository. Generating a new invitation replaces the previous member authorization.
 
-- Use `show --home "$PAVRA_HOME"` on each host to check its role, project grants and machine links. Put only each public `id` and `registrationPublicKey` in the [relay host table](../../infra/pavra-relay/README.md). Keep the private binding in `userdata/secrets/pavra-network.json` on its original machine. A copied identity cannot register twice.
-- Grant project access separately on each member. The coordinator ignores legacy local grants. Run `projects --home "$PAVRA_HOME" --project "$PROJECT_ID"` with the local project ID, repeating `--project` for every permitted project. Each call replaces the list. Omitting all projects clears it. The explicit wildcard `--project '*'` includes current and future active projects added to that server. Assistant homes, deleted projects and archived projects stay excluded.
-- To disconnect a member, run `revoke --home "$PAVRA_HOME"` on the member and `revoke --home "$PAVRA_HOME" --machine "$MEMBER_ID"` on the coordinator. Remove the public entry from the relay and reload it to block the host itself. Revoke individual device sessions separately.
-- Start a standalone host with `node apps/server/dist/bin.mjs serve --host 127.0.0.1 --no-browser --base-dir "$PAVRA_HOME"` in a dedicated working directory. The desktop launcher already runs its own backend. Supervisor provisioning happens at startup. Restart the affected Pavra host after changing its binding.
+- Use `pavra machine show` on each host to check its role, project grants and machine links. Put only each public `id` and `registrationPublicKey` in the [relay host table](../../infra/pavra-relay/README.md). Keep the private binding in `userdata/secrets/pavra-network.json` on its original machine. A copied identity cannot register twice.
+- Grant project access separately on each member. The coordinator ignores legacy local grants. Run `pavra machine projects --project "$PROJECT_ID"` with the local project ID, repeating `--project` for every permitted project. Each call replaces the list. Omitting all projects clears it. The explicit wildcard `--project '*'` includes current and future active projects added to that server. Assistant homes, deleted projects and archived projects stay excluded.
+- To disconnect a member, run `pavra machine revoke` on the member and `pavra machine revoke --machine "$MEMBER_ID"` on the coordinator. Remove the public entry from the relay and reload it to block the host itself. Revoke individual device sessions separately.
+- Start a standalone host with `pavra serve --host 127.0.0.1 --no-browser` in a dedicated working directory. The desktop launcher already runs its own backend. Supervisor provisioning happens at startup. Restart the affected Pavra host after changing its binding.
 
 The relay uses one loopback listener and an outbound tunnel. The optional [cpolar launcher](../../infra/pavra-relay/cpolar.mjs) takes the absolute relay configuration path, cpolar executable, private cpolar configuration path, region and reserved subdomain in that order. Give it a dedicated tunnel and owner-only configuration. It forwards the port the relay actually acquired. Do not forward a guessed port or modify an existing tunnel. Tailscale can carry administrative traffic independently of client connections.
 

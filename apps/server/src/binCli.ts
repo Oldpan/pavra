@@ -20,6 +20,7 @@ import { mcpCommand } from "./cli/connect.ts";
 import { environmentCommand } from "./cli/environment.ts";
 import { appCommand } from "./cli/app.ts";
 import { browserCommand } from "./cli/browser.ts";
+import { machineCommand } from "./cli/machine.ts";
 import { pairCommand } from "./cli/pair.ts";
 import { extendConnectionAttemptTimeout, keepOutboundFetchOnHttp1 } from "./outboundHttp.ts";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
@@ -73,6 +74,7 @@ export const makeCli = (_options?: { readonly cloudEnabled?: boolean }) =>
       serveCommand,
       appCommand,
       pairCommand,
+      machineCommand,
       authCommand,
       environmentCommand,
       mcpCommand,

@@ -7,6 +7,8 @@ import * as Schema from "effect/Schema";
 import * as Electron from "electron";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import { createProfileSafeStorage } from "./profileSafeStorage.ts";
+
 const electronSafeStorageErrorFields = {
   cause: Schema.Defect(),
 };
@@ -68,6 +70,40 @@ export class ElectronSafeStorage extends Context.Service<
 /** @public */
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
+  const env = yield* HostProcess.Environment;
+  if (env.PAVRA_PROFILE_SAFE_STORAGE === "1") {
+    const profileHome = env.PAVRA_HOME?.trim() ?? "";
+    const profileStorage = profileHome.length > 0 ? createProfileSafeStorage(profileHome) : null;
+    return ElectronSafeStorage.of({
+      isEncryptionAvailable: Effect.try({
+        try: () => profileStorage?.isEncryptionAvailable() ?? false,
+        catch: (cause) => new ElectronSafeStorageAvailabilityError({ cause }),
+      }),
+      encryptString: Effect.fn("ElectronSafeStorage.encryptString")(function (value) {
+        return Effect.try({
+          try: () => {
+            if (profileStorage === null) {
+              throw new Error("PAVRA_HOME is required when PAVRA_PROFILE_SAFE_STORAGE=1.");
+            }
+            return profileStorage.encryptString(value);
+          },
+          catch: (cause) => new ElectronSafeStorageEncryptError({ cause }),
+        });
+      }),
+      decryptString: Effect.fn("ElectronSafeStorage.decryptString")(function (value) {
+        return Effect.try({
+          try: () => {
+            if (profileStorage === null) {
+              throw new Error("PAVRA_HOME is required when PAVRA_PROFILE_SAFE_STORAGE=1.");
+            }
+            return profileStorage.decryptString(value);
+          },
+          catch: (cause) => new ElectronSafeStorageDecryptError({ cause }),
+        });
+      }),
+      selectedStorageBackend: Effect.succeedSome("pavra-profile-key"),
+    });
+  }
 
   return ElectronSafeStorage.of({
     isEncryptionAvailable: Effect.try({

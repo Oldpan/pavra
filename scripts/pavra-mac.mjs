@@ -50,6 +50,7 @@ const env = {
   SHELL: "/bin/zsh",
   LANG: process.env.LANG ?? "en_US.UTF-8",
   PAVRA_HOME: profile,
+  PAVRA_PROFILE_SAFE_STORAGE: "1",
   PAVRA_SKIP_PROTOCOL_REGISTRATION: "1",
   PAVRA_HOST: "127.0.0.1",
   PAVRA_NO_BROWSER: "1",

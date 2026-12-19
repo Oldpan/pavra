@@ -19371,6 +19371,8 @@
   "dfabc4c20ab78d41": "Żadna licencja nie pasuje do tego wyszukiwania.",
   "a6f0345697704afa": "Wczytywanie uwag open source…",
   "b52370a0dcac31a2": "Podgląd animacji panelu powtórek",
+  "ef47854ab3206640": "Pairing…",
+  "af729dbe4b8b78f4": "Pairing disabled",
   "1ecf552066a9867c": ["Wyślij ", ["signal"]],
   "7048eb1a797cac72": [
     "Wyślij ",
@@ -19604,6 +19606,7 @@
   "dee7577532a78229": "Zmień konto",
   "8be9d7f3874364ef": "Ponów logowanie",
   "54696ff0d5fe1b8e": "Połącz",
+  "caf653928dee4789": ["Via ", ["coordinator"]],
   "71aecae4e088c882": [
     "Wylogować ",
     ["provider"],
@@ -20124,6 +20127,10 @@
   "c5dc359ae97ce1e9": "Konfiguracja niedostępna",
   "a7480b33edca5a5a": "Konfiguracja dostawcy jest tylko do odczytu.",
   "4a5322248e3eb6a1": "Wymagana aktualizacja",
+  "956adcc722552806": "Removed",
+  "63429c8b9b9ee532": "Synced from coordinator",
+  "8f761dd2e82d6d3d": "Syncing…",
+  "368eb73a01ecd1b4": "Sync",
   "fb86ececef091faa": ["Zaktualizuj to środowisko, aby zarządzać ", ["name"], "."],
   "4737b0dad5c901c7": ["Sprawdzanie ", ["name"], "."],
   "194825587b4774fd": ["Pobieranie ", ["downloaded"], " MB z ", ["total"], " MB."],

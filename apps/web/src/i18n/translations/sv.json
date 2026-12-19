@@ -17811,6 +17811,8 @@
   "dfabc4c20ab78d41": "Inga licenser matchar sökningen.",
   "a6f0345697704afa": "Läser in meddelanden om öppen källkod…",
   "b52370a0dcac31a2": "Spela upp förhandsvisningen av panelanimeringen igen",
+  "ef47854ab3206640": "Pairing…",
+  "af729dbe4b8b78f4": "Pairing disabled",
   "1ecf552066a9867c": ["Skicka ", ["signal"]],
   "7048eb1a797cac72": [
     "Skicka ",
@@ -18049,6 +18051,7 @@
   "dee7577532a78229": "Byt konto",
   "8be9d7f3874364ef": "Försök logga in igen",
   "54696ff0d5fe1b8e": "Anslut",
+  "caf653928dee4789": ["Via ", ["coordinator"]],
   "71aecae4e088c882": [
     "Logga ut från ",
     ["provider"],
@@ -18566,6 +18569,10 @@
   "c5dc359ae97ce1e9": "Konfigurationen är inte tillgänglig",
   "a7480b33edca5a5a": "Leverantörskonfigurationen är skrivskyddad.",
   "4a5322248e3eb6a1": "Uppdatering krävs",
+  "956adcc722552806": "Removed",
+  "63429c8b9b9ee532": "Synced from coordinator",
+  "8f761dd2e82d6d3d": "Syncing…",
+  "368eb73a01ecd1b4": "Sync",
   "fb86ececef091faa": ["Uppdatera den här miljön för att hantera ", ["name"], "."],
   "4737b0dad5c901c7": ["Kontrollerar ", ["name"], "."],
   "194825587b4774fd": ["Laddar ned ", ["downloaded"], " MB av ", ["total"], " MB."],

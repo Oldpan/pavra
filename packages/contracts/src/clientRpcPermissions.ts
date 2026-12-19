@@ -12,6 +12,7 @@ import {
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
+  AuthStandardClientScopes,
   AuthTerminalOperateScope,
   type AuthEnvironmentScope,
   mcpClientScopes,
@@ -37,6 +38,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraFamilyAdmin]: AuthAccessWriteScope,
   [WS_METHODS.pavraFamilyChatCommand]: AuthAccessWriteScope,
   [WS_METHODS.pavraFamilyChatSubscribe]: AuthAccessWriteScope,
+  [WS_METHODS.pavraFleetList]: AuthAccessWriteScope,
+  [WS_METHODS.pavraFleetIssuePairing]: AuthAccessWriteScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
@@ -145,11 +148,19 @@ const assistantScopes = [
   AuthFilesystemWriteScope,
 ] as const;
 
+const fleetIssuePairingScopes = [
+  AuthAccessWriteScope,
+  ...AuthStandardClientScopes.filter((scope) => scope !== AuthAccessWriteScope),
+] as const;
+
 export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
   if (method === WS_METHODS.pavraAssistant) return assistantScopes;
+  if (method === WS_METHODS.pavraFleetIssuePairing) {
+    return fleetIssuePairingScopes;
+  }
   if (
     method === WS_METHODS.pavraFamilyAdmin ||
     method === WS_METHODS.pavraFamilyChatCommand ||

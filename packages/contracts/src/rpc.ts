@@ -86,6 +86,12 @@ import {
   PavraFamilyChatOwnerEvent,
   PavraFamilyChatOwnerResult,
 } from "./pavraFamilyChat.ts";
+import {
+  PavraFleetFailure,
+  PavraFleetIssuePairingInput,
+  PavraFleetIssuePairingResult,
+  PavraFleetListResult,
+} from "./pavraFleet.ts";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import {
@@ -595,6 +601,8 @@ export const WS_METHODS = {
   pavraFamilyAdmin: "pavra.familyAdmin",
   pavraFamilyChatCommand: "pavra.familyChatCommand",
   pavraFamilyChatSubscribe: "pavra.familyChatSubscribe",
+  pavraFleetList: "pavra.fleetList",
+  pavraFleetIssuePairing: "pavra.fleetIssuePairing",
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
   projectsCreateFromThread: "projects.createFromThread",
@@ -2002,6 +2010,16 @@ const WsPavraFamilyChatSubscribeRpc = Rpc.make(WS_METHODS.pavraFamilyChatSubscri
   error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
   stream: true,
 });
+const WsPavraFleetListRpc = Rpc.make(WS_METHODS.pavraFleetList, {
+  payload: Schema.Struct({}),
+  success: PavraFleetListResult,
+  error: Schema.Union([PavraFleetFailure, EnvironmentAuthorizationError]),
+});
+const WsPavraFleetIssuePairingRpc = Rpc.make(WS_METHODS.pavraFleetIssuePairing, {
+  payload: PavraFleetIssuePairingInput,
+  success: PavraFleetIssuePairingResult,
+  error: Schema.Union([PavraFleetFailure, EnvironmentAuthorizationError]),
+});
 
 const WsProjectsEnsureScratchRpc = Rpc.make(WS_METHODS.projectsEnsureScratch, {
   payload: Schema.Struct({}),
@@ -3102,6 +3120,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraFamilyAdminRpc,
   WsPavraFamilyChatCommandRpc,
   WsPavraFamilyChatSubscribeRpc,
+  WsPavraFleetListRpc,
+  WsPavraFleetIssuePairingRpc,
   WsProjectsEnsureScratchRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,

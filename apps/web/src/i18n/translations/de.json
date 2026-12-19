@@ -17987,6 +17987,8 @@
   "dfabc4c20ab78d41": "Keine Lizenzen entsprechen dieser Suche.",
   "a6f0345697704afa": "Open-Source-Hinweise werden geladen…",
   "b52370a0dcac31a2": "Vorschau der Panel-Animation erneut abspielen",
+  "ef47854ab3206640": "Pairing…",
+  "af729dbe4b8b78f4": "Pairing disabled",
   "1ecf552066a9867c": [["signal"], " senden"],
   "7048eb1a797cac72": [
     {
@@ -18225,6 +18227,7 @@
   "dee7577532a78229": "Konto wechseln",
   "8be9d7f3874364ef": "Anmeldung wiederholen",
   "54696ff0d5fe1b8e": "Verbinden",
+  "caf653928dee4789": ["Via ", ["coordinator"]],
   "71aecae4e088c882": [
     "Von ",
     ["provider"],
@@ -18742,6 +18745,10 @@
   "c5dc359ae97ce1e9": "Einrichtung nicht verfügbar",
   "a7480b33edca5a5a": "Anbietereinrichtung ist schreibgeschützt.",
   "4a5322248e3eb6a1": "Update erforderlich",
+  "956adcc722552806": "Removed",
+  "63429c8b9b9ee532": "Synced from coordinator",
+  "8f761dd2e82d6d3d": "Syncing…",
+  "368eb73a01ecd1b4": "Sync",
   "fb86ececef091faa": ["Aktualisiere diese Umgebung, um ", ["name"], " zu verwalten."],
   "4737b0dad5c901c7": [["name"], " wird geprüft."],
   "194825587b4774fd": [["downloaded"], " MB von ", ["total"], " MB werden heruntergeladen."],

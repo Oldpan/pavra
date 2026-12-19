@@ -14,6 +14,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { CloudEnvironmentRows } from "../connection/CloudEnvironmentRows";
 import { LocalEnvironmentList } from "../connection/LocalEnvironmentList";
+import { PavraFleetRows } from "../connection/PavraFleetRows";
 import { PullRequestRoutingSettings } from "../connection/PullRequestRoutingSettings";
 import { splitEnvironmentSections } from "../connection/environmentSections";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
@@ -204,6 +205,7 @@ export function SettingsEnvironmentsRouteScreen() {
               }
             : {})}
         />
+        <PavraFleetRows />
         <PullRequestRoutingSettings />
       </ScrollView>
     </SettingsScreen>

@@ -4,7 +4,12 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { checkPavraDirectory, checkPavraProfile } from "@t3tools/shared/pavraProfile";
 import * as Schema from "effect/Schema";
-import { parseNetwork, type PavraNetwork } from "./network.ts";
+import {
+  parseNetwork,
+  PAVRA_CLIENT_PAIRING_POLICY_FILE,
+  readClientPairingPolicySync,
+  type PavraNetwork,
+} from "./network.ts";
 import { registrationPublicKey } from "./registration.ts";
 
 const PAVRA_MACHINE_ADMIN_ACTIONS = [
@@ -14,6 +19,7 @@ const PAVRA_MACHINE_ADMIN_ACTIONS = [
   "link",
   "revoke",
   "projects",
+  "pairing",
 ] as const;
 
 export type PavraMachineAdminAction = (typeof PAVRA_MACHINE_ADMIN_ACTIONS)[number];
@@ -43,6 +49,7 @@ export interface PavraMachineAdminInput {
   readonly projects?: ReadonlyArray<string> | undefined;
   readonly grant?: string | undefined;
   readonly machine?: string | undefined;
+  readonly allowClientPairing?: boolean | undefined;
 }
 
 export interface PavraMachineSummary {
@@ -52,6 +59,7 @@ export interface PavraMachineSummary {
   readonly origin: string;
   readonly registrationPublicKey: string;
   readonly projects: ReadonlyArray<string>;
+  readonly allowClientPairing?: boolean | undefined;
   readonly linked: boolean | ReadonlyArray<{ readonly name: string; readonly id: string }>;
 }
 
@@ -101,6 +109,7 @@ const summarizeNetwork = (config: PavraNetwork): PavraMachineSummary => ({
   origin: config.origin,
   registrationPublicKey: registrationPublicKey(config.registrationKey),
   projects: config.projects,
+  ...(config.role === "member" ? { allowClientPairing: config.allowClientPairing } : {}),
   linked:
     config.role === "member"
       ? Boolean(config.coordinatorDigest)
@@ -150,9 +159,44 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       }
       throw error;
     }
-    const config = parseNetwork(original);
+    const baseConfig = parseNetwork(original);
+    const allowClientPairing =
+      baseConfig.role === "member" ? readClientPairingPolicySync(dir) : false;
+    const config =
+      baseConfig.role === "member" ? parseNetwork(original, { allowClientPairing }) : baseConfig;
     if (input.action === "init" || input.action === "show") {
       return summarizeNetwork(config);
+    }
+
+    // Pairing policy lives in its own sibling private file so `pavra-network.json`
+    // stays unchanged and rollback-compatible with older Pavra releases.
+    if (
+      input.action === "pairing" &&
+      config.role === "member" &&
+      typeof input.allowClientPairing === "boolean"
+    ) {
+      const policyFile = NodePath.join(dir, PAVRA_CLIENT_PAIRING_POLICY_FILE);
+      if (input.allowClientPairing) {
+        try {
+          const stat = NodeFS.lstatSync(policyFile);
+          if (stat.isDirectory()) {
+            throw new Error("Invalid client pairing policy path.");
+          }
+          NodeFS.unlinkSync(policyFile);
+        } catch (error) {
+          if (!isEnoent(error)) throw error;
+        }
+      } else {
+        const temp = `${policyFile}.${NodeCrypto.randomUUID()}.tmp`;
+        try {
+          writePrivateFile(temp, { version: 1, allowClientPairing: false });
+          NodeFS.renameSync(temp, policyFile);
+        } finally {
+          NodeFS.rmSync(temp, { force: true });
+        }
+      }
+      const nextAllow = readClientPairingPolicySync(dir);
+      return summarizeNetwork(parseNetwork(original, { allowClientPairing: nextAllow }));
     }
 
     const next = JSON.parse(original) as Record<string, unknown>;
@@ -164,8 +208,9 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       input.grant &&
       NodePath.isAbsolute(input.grant)
     ) {
-      // The transport of this file must already be authenticated. It authorizes task delivery,
-      // not an environment login. A new invitation supersedes the previous coordinator.
+      // The transport of this file must already be authenticated. It authorizes task delivery
+      // and, unless `pavra machine pairing off` is set on this member, coordinator-brokered
+      // client pairing. A new invitation supersedes the previous coordinator.
       const token = randomHex32();
       next.coordinatorDigest = NodeCrypto.createHash("sha256").update(token).digest("hex");
       checkPavraDirectory(NodePath.dirname(input.grant));
@@ -201,7 +246,7 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       throw new Error("Unsupported machine action or role.");
     }
 
-    const validated = parseNetwork(JSON.stringify(next));
+    const validated = parseNetwork(JSON.stringify(next), { allowClientPairing });
     const temp = `${file}.${NodeCrypto.randomUUID()}.tmp`;
     try {
       writePrivateFile(temp, next);

@@ -17949,6 +17949,8 @@
   "dfabc4c20ab78d41": "Nenhuma licença corresponde a essa pesquisa.",
   "a6f0345697704afa": "Carregando avisos de código aberto…",
   "b52370a0dcac31a2": "Repetir a pré-visualização da animação do painel",
+  "ef47854ab3206640": "Pairing…",
+  "af729dbe4b8b78f4": "Pairing disabled",
   "1ecf552066a9867c": ["Enviar ", ["signal"]],
   "7048eb1a797cac72": [
     "Enviar ",
@@ -18184,6 +18186,7 @@
   "dee7577532a78229": "Trocar de conta",
   "8be9d7f3874364ef": "Tentar entrar novamente",
   "54696ff0d5fe1b8e": "Conectar",
+  "caf653928dee4789": ["Via ", ["coordinator"]],
   "71aecae4e088c882": [
     "Sair de ",
     ["provider"],
@@ -18701,6 +18704,10 @@
   "c5dc359ae97ce1e9": "Configuração indisponível",
   "a7480b33edca5a5a": "A configuração do provedor é somente leitura.",
   "4a5322248e3eb6a1": "Atualização necessária",
+  "956adcc722552806": "Removed",
+  "63429c8b9b9ee532": "Synced from coordinator",
+  "8f761dd2e82d6d3d": "Syncing…",
+  "368eb73a01ecd1b4": "Sync",
   "fb86ececef091faa": ["Atualize este ambiente para gerenciar o ", ["name"], "."],
   "4737b0dad5c901c7": ["Verificando o ", ["name"], "."],
   "194825587b4774fd": ["Baixando ", ["downloaded"], " MB de ", ["total"], " MB."],

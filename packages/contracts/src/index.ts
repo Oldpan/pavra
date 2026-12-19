@@ -8,6 +8,7 @@ export * from "./pavraRoutines.ts";
 export * from "./pavraWork.ts";
 export * from "./pavraFamily.ts";
 export * from "./pavraFamilyChat.ts";
+export * from "./pavraFleet.ts";
 export * from "./composerContext.ts";
 export * from "./composerContextClipboard.ts";
 export * from "./background.ts";

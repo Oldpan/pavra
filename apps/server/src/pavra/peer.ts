@@ -2,11 +2,19 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Outbound peer requests use the same pinned Noise channel as the clients.
 import * as NodeCrypto from "node:crypto";
 import * as NodeTimers from "node:timers";
+import * as Schema from "effect/Schema";
 import { WebSocket } from "ws";
 import { createClientHandshake, type PavraCipher } from "@t3tools/shared/pavra/noise";
 import { createPavraCodec } from "@t3tools/shared/pavra/relay";
 import type { PavraNetwork } from "./network.ts";
 import { PAVRA_PEER_DELIVERY_MAX_REPLY_BYTES, isPeerDeliveryRequest } from "./taskDelivery.ts";
+
+export class PavraPeerRejectedError extends Schema.TaggedError<PavraPeerRejectedError>()(
+  "PavraPeerRejectedError",
+  { message: Schema.String },
+) {}
+
+export const isPavraPeerRejectedError = Schema.is(PavraPeerRejectedError);
 
 export function sendPeer(peer: PavraNetwork["members"][number], body: string, signal: AbortSignal) {
   return new Promise<string>((resolve, reject) => {
@@ -23,14 +31,14 @@ export function sendPeer(peer: PavraNetwork["members"][number], body: string, si
     let done = false;
     const timeout = NodeTimers.setTimeout(() => finish(), delivery ? 30_000 : 20_000);
     const abort = () => finish();
-    function finish(result?: string) {
+    function finish(result?: string, error?: Error) {
       if (done) return;
       done = true;
       NodeTimers.clearTimeout(timeout);
       signal.removeEventListener("abort", abort);
       cipher?.destroy();
       socket.terminate();
-      if (result === undefined) reject(new Error("Pavra supervisor is unreachable."));
+      if (result === undefined) reject(error ?? new Error("Pavra supervisor is unreachable."));
       else resolve(result);
     }
     socket.on("error", abort);
@@ -50,8 +58,18 @@ export function sendPeer(peer: PavraNetwork["members"][number], body: string, si
         }
         const reply = codec.push(frame);
         if (reply) {
-          if (delivery) finish(reply.type === "text" ? reply.data : undefined);
-          else finish(reply.type === "peerResult" ? reply.body : undefined);
+          if (reply.type === "error") {
+            finish(
+              undefined,
+              new PavraPeerRejectedError({
+                message: reply.message || "Pavra peer rejected this request.",
+              }),
+            );
+          } else if (delivery) {
+            finish(reply.type === "text" ? reply.data : undefined);
+          } else {
+            finish(reply.type === "peerResult" ? reply.body : undefined);
+          }
         }
       } catch {
         finish();

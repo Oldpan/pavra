@@ -18,12 +18,14 @@ const args = NodeUtil.parseArgs({
     project: { type: "string", multiple: true },
     grant: { type: "string" },
     machine: { type: "string" },
+    allow: { type: "boolean" },
+    deny: { type: "boolean" },
   },
 });
 const [action] = args.positionals;
 const options = args.values;
 const usage =
-  "Use pavra-machine init|show|invite|link|revoke|projects --home /absolute/pavra-profile. Stop this Pavra host before editing its binding.";
+  "Use pavra-machine init|show|invite|link|revoke|projects|pairing --home /absolute/pavra-profile. Stop this Pavra host before editing its binding.";
 if (
   !action ||
   args.positionals.length !== 1 ||
@@ -31,6 +33,15 @@ if (
   !options.home ||
   !NodePath.isAbsolute(options.home)
 ) {
+  throw new Error(usage);
+}
+if (action === "pairing") {
+  if (Boolean(options.allow) === Boolean(options.deny)) {
+    throw new Error(
+      "Use pavra-machine pairing --home /absolute/pavra-profile --allow|--deny. Stop this Pavra host before editing its binding.",
+    );
+  }
+} else if (options.allow || options.deny) {
   throw new Error(usage);
 }
 
@@ -44,6 +55,7 @@ try {
     projects: options.project,
     grant: options.grant,
     machine: options.machine,
+    allowClientPairing: action === "pairing" ? Boolean(options.allow) : undefined,
   });
   process.stdout.write(JSON.stringify(summary) + "\n");
 } catch (error) {

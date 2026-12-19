@@ -5,6 +5,7 @@ import { HttpServer } from "effect/http";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraFamilyChat } from "./PavraFamilyChat.ts";
+import { isMemberPeerPairingRequest, makeMemberPeerPairingHandler } from "./PavraFleet.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
 import { startPavraRelayHost } from "./relayHost.ts";
@@ -28,6 +29,8 @@ export const layer = Layer.effectDiscard(
     }
     const destination = { address: host, port: listener.port } as const;
     const engine = yield* PavraTaskEngine;
+    const handleMemberPeerPairing =
+      network.role === "member" ? yield* makeMemberPeerPairingHandler(network) : null;
     const familyChat = network.role === "coordinator" ? yield* PavraFamilyChat : null;
     const run = Effect.runPromiseWith(yield* Effect.context<never>());
     const serve = Effect.gen(function* () {
@@ -42,7 +45,13 @@ export const layer = Layer.effectDiscard(
           startPavraRelayHost({
             network,
             destination,
-            receivePeer: (body) => run(engine.receive(body), { signal }),
+            receivePeer: (body) =>
+              run(
+                handleMemberPeerPairing && isMemberPeerPairingRequest(body)
+                  ? handleMemberPeerPairing(body)
+                  : engine.receive(body),
+                { signal },
+              ),
           }),
         ),
         (close) =>

@@ -157,6 +157,7 @@ import {
   LocalEnvironmentMcpUrlRow,
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
+import { PavraFleetSection } from "./PavraFleetRows";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
   composePairingAdvertisedEndpoints,
@@ -2047,6 +2048,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
           </>
         )}
       </SettingsSection>
+      <PavraFleetSection />
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog
           environmentLabel={pendingT3ConnectRemoval?.label ?? null}

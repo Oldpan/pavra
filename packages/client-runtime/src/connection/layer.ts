@@ -13,6 +13,7 @@ import * as ConnectionResolver from "./resolver.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import * as ConnectionOnboarding from "./onboarding.ts";
+import * as PavraFleetSync from "./pavraFleetSync.ts";
 import { connectionRoutes, hasRelayRoute, isRelayLearnedRoute } from "./routes.ts";
 import * as PlatformConnectionSource from "../platform/source.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
@@ -206,15 +207,20 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
   );
   const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
   const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
+  const layerPavraFleetSync = PavraFleetSync.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerRegistry, layerOnboarding)),
+  );
   const layerConnectionServices = Layer.mergeAll(
     layerRegistry,
     RelayEnvironmentDiscovery.layer,
     layerOnboarding,
+    layerPavraFleetSync,
     ConnectionResolver.layer,
   );
   const layerConnectionStartup = Layer.effectDiscard(
     Effect.gen(function* () {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+      const pavraFleetSync = yield* PavraFleetSync.PavraFleetSync;
       const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
       yield* registry.start;
@@ -231,6 +237,11 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
             .pipe(Effect.andThen(registrations.length > 0 ? markPlatformApplied : Effect.void)),
         ),
         Effect.ensuring(markPlatformApplied),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(platformApplied).pipe(
+        Effect.timeoutOption("15 seconds"),
+        Effect.andThen(pavraFleetSync.start),
         Effect.forkScoped,
       );
       yield* Deferred.await(platformApplied).pipe(

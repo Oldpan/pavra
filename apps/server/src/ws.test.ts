@@ -21,6 +21,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   AuthSessionId,
+  AuthStandardClientScopes,
   CALM_HOST_PRESSURE,
   CheckpointId,
   CheckpointRef,
@@ -124,6 +125,7 @@ import { PavraAssistant, layer as layerPavraAssistant } from "./pavra/PavraAssis
 import * as PavraFamily from "./pavra/PavraFamily.ts";
 import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./pavra/PavraFamilyResponder.ts";
+import * as PavraFleet from "./pavra/PavraFleet.ts";
 import { parseNetwork } from "./pavra/network.ts";
 import * as PavraJournalService from "./pavra/PavraJournalService.ts";
 import * as PavraRoutines from "./pavra/PavraRoutines.ts";
@@ -5561,6 +5563,7 @@ it.effect(
         PavraRoutines.layer,
         PavraDeliveries.layer,
         PavraFamilyChat.layer,
+        PavraFleet.layer,
       ).pipe(
         Layer.provideMerge(PavraFamily.layer),
         Layer.provideMerge(
@@ -5726,7 +5729,20 @@ it.effect(
       const coordinatorFull = yield* getConfigFor("coordinator", allFamilyScopes);
       assert.equal(coordinatorFull.pavraFamily, true);
       assert.equal(coordinatorFull.pavraFamilyChat, true);
+      assert.isUndefined(coordinatorFull.pavraFleet);
       assert.equal(coordinatorFull.pavraHost?.role, "coordinator");
+
+      // Coordinator advertises pavraFleet: "coordinator" only when the session holds every scope
+      // required to issue standard client pairing links (prevents scope escalation).
+      const coordinatorStandard = yield* getConfigFor("coordinator", AuthStandardClientScopes);
+      assert.equal(coordinatorStandard.pavraFleet, "coordinator");
+      for (const missing of AuthStandardClientScopes) {
+        const partial = yield* getConfigFor(
+          "coordinator",
+          AuthStandardClientScopes.filter((scope) => scope !== missing),
+        );
+        assert.isUndefined(partial.pavraFleet);
+      }
 
       // Missing any single required scope must omit config.pavraFamily and config.pavraFamilyChat.
       for (const missing of allFamilyScopes) {
@@ -5736,15 +5752,22 @@ it.effect(
         );
         assert.isUndefined(partial.pavraFamily);
         assert.isUndefined(partial.pavraFamilyChat);
+        assert.isUndefined(partial.pavraFleet);
       }
 
-      // Unbound and member hosts never advertise config.pavraFamily or config.pavraFamilyChat even with full scopes.
-      const unboundFull = yield* getConfigFor("unbound", allFamilyScopes);
+      // Unbound hosts never advertise pavraFamily, pavraFamilyChat, or pavraFleet even with full scopes.
+      const unboundFull = yield* getConfigFor("unbound", AuthStandardClientScopes);
       assert.isUndefined(unboundFull.pavraFamily);
       assert.isUndefined(unboundFull.pavraFamilyChat);
+      assert.isUndefined(unboundFull.pavraFleet);
 
-      const memberFull = yield* getConfigFor("member", allFamilyScopes);
+      // Member hosts advertise pavraFleet: "member" only when access:write is granted, never pavraFamily.
+      const memberFull = yield* getConfigFor("member", AuthStandardClientScopes);
       assert.isUndefined(memberFull.pavraFamily);
       assert.isUndefined(memberFull.pavraFamilyChat);
+      assert.equal(memberFull.pavraFleet, "member");
+
+      const memberReadOnly = yield* getConfigFor("member", [AuthOrchestrationReadScope]);
+      assert.isUndefined(memberReadOnly.pavraFleet);
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );

@@ -19,6 +19,7 @@ import {
   AuthOrchestrationReadScope,
   AuthFilesystemWriteScope,
   AuthSourceControlWriteScope,
+  AuthStandardClientScopes,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
   CommandId,
@@ -603,6 +604,98 @@ it.effect(
       expect(events).toEqual([{ type: "directory.updated", directory: [] }]);
       expect(commandCalls).toBe(1);
       expect(subscribeCalls).toBe(1);
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "guards pavra.fleetList behind access:write and pavra.fleetIssuePairing behind access:write plus full standard scopes",
+  () =>
+    Effect.gen(function* () {
+      const fleetMethods = [WS_METHODS.pavraFleetList, WS_METHODS.pavraFleetIssuePairing] as const;
+      expect(requiredScopeForRpcMethod(WS_METHODS.pavraFleetList)).toBe(AuthAccessWriteScope);
+      expect(requiredScopeForRpcMethod(WS_METHODS.pavraFleetIssuePairing)).toBe(
+        AuthAccessWriteScope,
+      );
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof fleetMethods)[number]> =>
+            !(fleetMethods as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      const machineId = "a".repeat(64);
+      let listCalls = 0;
+      let issueCalls = 0;
+      const handlers = group.toLayer({
+        [WS_METHODS.pavraFleetList]: () =>
+          Effect.sync(() => {
+            listCalls += 1;
+            return { role: "standalone" as const, members: [] };
+          }),
+        [WS_METHODS.pavraFleetIssuePairing]: () =>
+          Effect.sync(() => {
+            issueCalls += 1;
+            return {
+              machineId,
+              name: "MacBook",
+              origin: `https://${"b".repeat(32)}.${"c".repeat(32)}.6578616d706c65.pavra.invalid`,
+              environmentId: EnvironmentId.make("env-mac"),
+              label: "MacBook",
+              token: "one-time-token",
+              expiresAt: "2026-12-19T00:02:00.000Z",
+            };
+          }),
+      });
+
+      // Read-only, operate-only, and broad MCP clients are strictly denied both fleet RPCs.
+      for (const deniedScopes of [
+        [AuthOrchestrationReadScope],
+        [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessReadScope],
+        mcpClientScopes("full-access"),
+      ]) {
+        const deniedClient = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(deniedScopes))),
+        );
+        expect(yield* deniedClient[WS_METHODS.pavraFleetList]({}).pipe(Effect.flip)).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthAccessWriteScope,
+        });
+        expect(
+          yield* deniedClient[WS_METHODS.pavraFleetIssuePairing]({ machineId }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthAccessWriteScope,
+        });
+      }
+      expect(listCalls).toBe(0);
+      expect(issueCalls).toBe(0);
+
+      // A partial session with access:write alone can list the fleet, but cannot escalate to minting
+      // an AuthStandardClientScopes pairing credential on a member.
+      const accessWriteOnly = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthAccessWriteScope]))),
+      );
+      expect(yield* accessWriteOnly[WS_METHODS.pavraFleetList]({})).toEqual({
+        role: "standalone",
+        members: [],
+      });
+      expect(
+        yield* accessWriteOnly[WS_METHODS.pavraFleetIssuePairing]({ machineId }).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+      });
+      expect(listCalls).toBe(1);
+      expect(issueCalls).toBe(0);
+
+      // An owner client holding AuthStandardClientScopes is authorized for both.
+      const ownerClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(AuthStandardClientScopes))),
+      );
+      expect((yield* ownerClient[WS_METHODS.pavraFleetList]({})).role).toBe("standalone");
+      expect((yield* ownerClient[WS_METHODS.pavraFleetIssuePairing]({ machineId })).machineId).toBe(
+        machineId,
+      );
+      expect(listCalls).toBe(2);
+      expect(issueCalls).toBe(1);
     }).pipe(Effect.scoped),
 );
 

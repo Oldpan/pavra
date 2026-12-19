@@ -436,6 +436,10 @@
       "types": "./src/state/relayDiscovery.ts",
       "default": "./src/state/relayDiscovery.ts"
     },
+    "./state/pavra-fleet": {
+      "types": "./src/state/pavraFleet.ts",
+      "default": "./src/state/pavraFleet.ts"
+    },
     "./state/review": {
       "types": "./src/state/review.ts",
       "default": "./src/state/review.ts"

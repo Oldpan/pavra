@@ -4,6 +4,7 @@ import {
   isPavraAgentThread,
   isPavraAssistantProject,
   PavraFamilyFailure,
+  pavraFleetFailure,
   type PavraWorkspace,
   type PavraWorkspaceFrame,
   type OrchestrationV2CreationSource,
@@ -299,6 +300,7 @@ import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
 import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
+import * as PavraFleet from "./pavra/PavraFleet.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import { PavraRoutines } from "./pavra/PavraRoutines.ts";
 import { PavraDeliveries } from "./pavra/PavraDeliveries.ts";
@@ -429,7 +431,7 @@ const withLateConfigDiscovery = <E, R>(
     readonly boundPavra:
       | Effect.Effect<
           ReturnType<PavraAssistant["Service"]["features"]> &
-            Pick<ClientServerConfig, "pavraFamily" | "pavraFamilyChat">
+            Pick<ClientServerConfig, "pavraFamily" | "pavraFamilyChat" | "pavraFleet">
         >
       | undefined;
   },
@@ -1354,6 +1356,8 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraFamilyAdmin,
   WS_METHODS.pavraFamilyChatCommand,
   WS_METHODS.pavraFamilyChatSubscribe,
+  WS_METHODS.pavraFleetList,
+  WS_METHODS.pavraFleetIssuePairing,
 ] as const;
 export const PavraWsRpcGroup = pickServerWsRpcGroup(PAVRA_WS_RPC_TAGS);
 
@@ -2369,6 +2373,16 @@ export const layerServerConfigWsRpc = (options: {
         clientRpcRequiredScopes(WS_METHODS.pavraFamilyAdmin, undefined).every((scope) =>
           currentSession.scopes.includes(scope),
         );
+      const canUsePavraFleetCoordinator =
+        pavraAssistant.network?.role === "coordinator" &&
+        clientRpcRequiredScopes(WS_METHODS.pavraFleetIssuePairing, undefined).every((scope) =>
+          currentSession.scopes.includes(scope),
+        );
+      const canUsePavraFleetMember =
+        pavraAssistant.network?.role === "member" &&
+        clientRpcRequiredScopes(WS_METHODS.pavraFleetList, undefined).every((scope) =>
+          currentSession.scopes.includes(scope),
+        );
       const pavraFeaturesForClient = () => {
         const features = pavraAssistant.features();
         return {
@@ -2376,6 +2390,11 @@ export const layerServerConfigWsRpc = (options: {
           ...(canUsePavraFamily && features.pavraHost?.role === "coordinator"
             ? { pavraFamily: true as const, pavraFamilyChat: true as const }
             : {}),
+          ...(canUsePavraFleetCoordinator
+            ? { pavraFleet: "coordinator" as const }
+            : canUsePavraFleetMember
+              ? { pavraFleet: "member" as const }
+              : {}),
         };
       };
       const waitForPavra =
@@ -3616,6 +3635,7 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
     const pavraAssistant = yield* PavraAssistant;
     const pavraFamily = yield* PavraFamily.PavraFamily;
     const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
+    const pavraFleet = yield* PavraFleet.PavraFleet;
     const journal = yield* PavraJournalService;
     const routines = yield* PavraRoutines;
     const deliveries = yield* PavraDeliveries;
@@ -3725,6 +3745,20 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
                 Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
             }),
           ),
+        ),
+      [WS_METHODS.pavraFleetList]: () =>
+        startup.awaitCommandReady.pipe(
+          Effect.andThen(pavraFleet.list),
+          Effect.catchTags({
+            ServerRuntimeStartupError: () => Effect.fail(pavraFleetFailure("unavailable")),
+          }),
+        ),
+      [WS_METHODS.pavraFleetIssuePairing]: (input) =>
+        startup.awaitCommandReady.pipe(
+          Effect.andThen(pavraFleet.issueMemberPairing(input)),
+          Effect.catchTags({
+            ServerRuntimeStartupError: () => Effect.fail(pavraFleetFailure("unavailable")),
+          }),
         ),
     });
   }),
@@ -5389,6 +5423,7 @@ export const layer = Layer.unwrap(
     const sql = yield* SqlClient.SqlClient;
     const pavraFamily = yield* PavraFamily.PavraFamily;
     const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
+    const pavraFleet = yield* PavraFleet.PavraFleet;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5438,8 +5473,13 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
-              Layer.provide(Layer.succeed(PavraFamily.PavraFamily, pavraFamily)),
-              Layer.provide(Layer.succeed(PavraFamilyChat.PavraFamilyChat, pavraFamilyChat)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(PavraFamily.PavraFamily, pavraFamily),
+                  Layer.succeed(PavraFamilyChat.PavraFamilyChat, pavraFamilyChat),
+                  Layer.succeed(PavraFleet.PavraFleet, pavraFleet),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

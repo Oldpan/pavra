@@ -16,8 +16,10 @@ const NetworkFile = Schema.Struct({
   secretKey: secret,
   registrationKey: secret,
   projects: Schema.Array(Schema.String),
-  // A member accepts only messages authenticated by its coordinator. A relay credential
-  // has no authority to deliver work or to access any T3 environment.
+  // A member accepts only messages authenticated by its coordinator (task delivery and,
+  // unless opted out via `pavra-client-pairing.json` / `pavra machine pairing off`,
+  // coordinator-brokered client pairing). A relay credential has no authority to deliver
+  // work or to access any T3 environment.
   coordinatorDigest: Schema.optionalKey(secret),
   members: Schema.Array(Schema.Struct({ name, origin: Schema.String, token: secret })),
 });
@@ -26,7 +28,27 @@ const decodeNetwork = Schema.decodeUnknownSync(Schema.fromJsonString(NetworkFile
   onExcessProperty: "error",
 });
 
-export function parseNetwork(contents: string) {
+// Stored separately from `pavra-network.json` so rolling back to an older Pavra server
+// that rejects unknown keys in `pavra-network.json` continues to work cleanly.
+export const PAVRA_CLIENT_PAIRING_POLICY_FILE = "pavra-client-pairing.json";
+
+const ClientPairingPolicyFile = Schema.Struct({
+  version: Schema.Literal(1),
+  allowClientPairing: Schema.Boolean,
+});
+const decodeClientPairingPolicy = Schema.decodeUnknownSync(
+  Schema.fromJsonString(ClientPairingPolicyFile),
+  { errors: "first", onExcessProperty: "error" },
+);
+
+function parseClientPairingPolicy(contents: string): boolean {
+  return decodeClientPairingPolicy(contents).allowClientPairing;
+}
+
+export function parseNetwork(
+  contents: string,
+  options?: { readonly allowClientPairing?: boolean | undefined },
+) {
   const config = decodeNetwork(contents);
   if (
     !config.name.trim() ||
@@ -58,9 +80,76 @@ export function parseNetwork(contents: string) {
   // Older profiles could name local projects on a coordinator. Such entries
   // confer no authority on the personal assistant, even after a host upgrade.
   const projects = config.role === "member" ? config.projects : [];
-  return { ...config, projects, id, secretKey, members, origin, relayUrl: route.relayUrl };
+  const allowClientPairing =
+    config.role === "member" ? (options?.allowClientPairing ?? true) : false;
+  return {
+    ...config,
+    projects,
+    allowClientPairing,
+    id,
+    secretKey,
+    members,
+    origin,
+    relayUrl: route.relayUrl,
+  };
 }
 export type PavraNetwork = ReturnType<typeof parseNetwork>;
+
+const isStrictPrivateRegularFile = (stat: NodeFS.Stats, maxBytes: number): boolean =>
+  stat.isFile() &&
+  stat.nlink === 1 &&
+  stat.size <= maxBytes &&
+  (process.getuid === undefined || ((stat.mode & 0o077) === 0 && stat.uid === process.getuid()));
+
+/**
+ * Reads `<secretsDir>/pavra-client-pairing.json` synchronously for offline CLI administration.
+ * Absent file defaults to `true`; any unreadable, symlinked, insecure, or malformed file fails closed.
+ */
+export function readClientPairingPolicySync(secretsDir: string): boolean {
+  const filePath = NodePath.join(secretsDir, PAVRA_CLIENT_PAIRING_POLICY_FILE);
+  let fd: number;
+  try {
+    fd = NodeFS.openSync(
+      filePath,
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+    );
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return true;
+    throw cause;
+  }
+  try {
+    const stat = NodeFS.fstatSync(fd);
+    if (!isStrictPrivateRegularFile(stat, 4096)) {
+      throw new TypeError("Insecure Pavra client pairing policy file.");
+    }
+    return parseClientPairingPolicy(NodeFS.readFileSync(fd, "utf8"));
+  } finally {
+    NodeFS.closeSync(fd);
+  }
+}
+
+async function readClientPairingPolicy(secretsDir: string): Promise<boolean> {
+  const filePath = NodePath.join(secretsDir, PAVRA_CLIENT_PAIRING_POLICY_FILE);
+  let handle: NodeFSP.FileHandle;
+  try {
+    handle = await NodeFSP.open(
+      filePath,
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+    );
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return true;
+    throw cause;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!isStrictPrivateRegularFile(stat, 4096)) {
+      throw new TypeError("Insecure Pavra client pairing policy file.");
+    }
+    return parseClientPairingPolicy(await handle.readFile("utf8"));
+  } finally {
+    await handle.close();
+  }
+}
 
 // No fallback to an unbound personal assistant if a configured network file is unreadable.
 // Never attach the Schema error to logs. It can include key material.
@@ -73,21 +162,24 @@ export async function readNetwork(stateDir: string): Promise<PavraNetwork | null
       NodePath.join(directory, "pavra-network.json"),
       NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
     );
+    let rawNetwork: string;
     try {
       const stat = await handle.stat();
-      if (
-        !stat.isFile() ||
-        stat.nlink !== 1 ||
-        stat.size > 65536 ||
-        (process.getuid !== undefined &&
-          ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()))
-      ) {
+      if (!isStrictPrivateRegularFile(stat, 65536)) {
         throw new TypeError();
       }
-      return parseNetwork(await handle.readFile("utf8"));
+      rawNetwork = await handle.readFile("utf8");
     } finally {
       await handle.close();
     }
+    const parsed = parseNetwork(rawNetwork);
+    if (parsed.role !== "member") {
+      return parsed;
+    }
+    const allowClientPairing = await readClientPairingPolicy(directory);
+    return allowClientPairing === parsed.allowClientPairing
+      ? parsed
+      : parseNetwork(rawNetwork, { allowClientPairing });
   } catch (cause) {
     if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return null;
     // oxlint-disable-next-line preserve-caught-error -- A failed schema includes the private key.

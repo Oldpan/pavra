@@ -152,6 +152,7 @@ import * as PavraRuntime from "./pavra/runtime.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
 import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./pavra/PavraFamilyResponder.ts";
+import * as PavraFleet from "./pavra/PavraFleet.ts";
 import * as FamilyHttp from "./pavra/familyHttp.ts";
 import * as FamilyChatWs from "./pavra/familyChatWs.ts";
 import * as FamilyFileHttp from "./pavra/familyFileHttp.ts";
@@ -1478,6 +1479,8 @@ const layerMakeServer = Layer.unwrap(
     return layerServerApplication.pipe(
       // Share one family ledger + chat hub across HTTP routes, WS RPCs, and PavraRuntime startup.
       Layer.provide(layerPavraFamily),
+      // Share one fleet service cache across all WS RPC connections.
+      Layer.provide(PavraFleet.layer),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
       // Serve and session recovery can shut down together while the HTTP listener still owns its port.

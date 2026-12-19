@@ -233,6 +233,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.pavraFamilyAdmin]: "orchestration",
   [WS_METHODS.pavraFamilyChatCommand]: "orchestration",
   [WS_METHODS.pavraFamilyChatSubscribe]: "orchestration",
+  [WS_METHODS.pavraFleetList]: "orchestration",
+  [WS_METHODS.pavraFleetIssuePairing]: "orchestration",
   [WS_METHODS.projectsEnsureScratch]: "orchestration",
   [WS_METHODS.projectsCreateNew]: "orchestration",
   [WS_METHODS.projectsCreateFromThread]: "orchestration",

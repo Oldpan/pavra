@@ -116,6 +116,7 @@ describe("pavra machine", () => {
           expect(coordInit.json.role).toBe("coordinator");
           expect(coordInit.json.linked).toEqual([]);
           expect(coordInit.json.projects).toEqual([]);
+          expect(coordInit.json.allowClientPairing).toBeUndefined();
 
           const coordSecretFile = JSON.parse(
             NodeFS.readFileSync(
@@ -145,6 +146,7 @@ describe("pavra machine", () => {
           expect(memberInit.json.name).toBe("MacBook");
           expect(memberInit.json.role).toBe("member");
           expect(memberInit.json.projects).toEqual(["proj-alpha"]);
+          expect(memberInit.json.allowClientPairing).toBe(true);
           expect(memberInit.json.linked).toBe(false);
 
           // Show via --home alias and PAVRA_HOME env var.
@@ -217,6 +219,46 @@ describe("pavra machine", () => {
             runCli(["machine", "projects", "--base-dir", coordinatorHome, "--project", "*"]),
           );
           expect(Exit.isFailure(coordProjectsExit)).toBe(true);
+
+          // Toggle coordinator-brokered client pairing on member (stored in sibling policy file so
+          // pavra-network.json stays unchanged and rollback-compatible).
+          const memberSecretsDir = NodePath.join(memberHome, "userdata", "secrets");
+          const networkBeforePairing = NodeFS.readFileSync(
+            NodePath.join(memberSecretsDir, "pavra-network.json"),
+            "utf8",
+          );
+          const policyFilePath = NodePath.join(memberSecretsDir, "pavra-client-pairing.json");
+
+          const pairingOff = yield* runAndCaptureJson(runCli(["machine", "pairing", "off"]), {
+            PAVRA_HOME: memberHome,
+          });
+          expect(pairingOff.json.allowClientPairing).toBe(false);
+          expect(
+            NodeFS.readFileSync(NodePath.join(memberSecretsDir, "pavra-network.json"), "utf8"),
+          ).toBe(networkBeforePairing);
+          expect(NodeFS.existsSync(policyFilePath)).toBe(true);
+          expect(NodeFS.statSync(policyFilePath).mode & 0o077).toBe(0);
+
+          const shownAfterOff = yield* runAndCaptureJson(
+            runCli(["machine", "show", "--base-dir", memberHome]),
+          );
+          expect(shownAfterOff.json.allowClientPairing).toBe(false);
+
+          const pairingOn = yield* runAndCaptureJson(
+            runCli(["machine", "pairing", "on", "--base-dir", memberHome]),
+          );
+          expect(pairingOn.json.allowClientPairing).toBe(true);
+          expect(NodeFS.existsSync(policyFilePath)).toBe(false);
+
+          // Coordinator rejects pairing toggle.
+          const coordPairingOff = yield* runForExit(
+            runCli(["machine", "pairing", "off", "--base-dir", coordinatorHome]),
+          );
+          expect(Exit.isFailure(coordPairingOff)).toBe(true);
+          const coordPairingOn = yield* runForExit(
+            runCli(["machine", "pairing", "on", "--base-dir", coordinatorHome]),
+          );
+          expect(Exit.isFailure(coordPairingOn)).toBe(true);
 
           // Member rejects revoke --machine.
           const badMemberRevoke = yield* runForExit(

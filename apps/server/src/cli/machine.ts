@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import { Command, Flag } from "effect/cli";
+import { Argument, Command, Flag } from "effect/cli";
 
 import { expandHomePath } from "../os-jank.ts";
 import {
@@ -187,6 +187,29 @@ const revokeCommand = Command.make("revoke", {
   ),
 );
 
+const pairingCommand = Command.make("pairing", {
+  baseDir: machineBaseDirFlag,
+  state: Argument.Literals("state", ["on", "off"]).pipe(
+    Argument.withDescription(
+      "Allow ('on') or deny ('off') automatic client pairing brokered by the coordinator.",
+    ),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Enable or disable coordinator-brokered client pairing on a member machine. Stop this Pavra host before editing its binding.",
+  ),
+  Command.withHandler(
+    Effect.fn("machine.pairing")(function* (args) {
+      const home = yield* resolveMachineHome(args.baseDir);
+      yield* runAdminAndPrint({
+        action: "pairing",
+        home,
+        allowClientPairing: args.state === "on",
+      });
+    }),
+  ),
+);
+
 export const machineCommand = Command.make("machine").pipe(
   Command.withDescription("Manage Pavra machine identities, relay bindings, and project grants."),
   Command.withSubcommands([
@@ -195,6 +218,7 @@ export const machineCommand = Command.make("machine").pipe(
     inviteCommand,
     linkCommand,
     projectsCommand,
+    pairingCommand,
     revokeCommand,
   ]),
 );

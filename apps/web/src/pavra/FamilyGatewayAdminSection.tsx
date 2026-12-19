@@ -266,8 +266,8 @@ export function FamilyGatewayAdminSection({
           </h3>
           <p className="text-xs leading-relaxed text-muted-foreground">
             <T>
-              Share OpenAI Responses API channels with approved family members. API keys stay on
-              this coordinator and never leave the host.
+              Share OpenAI Responses API channels with approved family members. API keys stay on the
+              coordinator and are never shared with family devices.
             </T>
           </p>
         </div>
@@ -598,12 +598,20 @@ function FamilyGatewayChannelDialog({
       setFormError(gt`Enter an OpenAI API base URL.`);
       return;
     }
-    if (draft.id === undefined && !draft.allowLoopbackUpstream && trimmedKey.length === 0) {
-      setFormError(gt`Enter an API key for this channel.`);
+    if (!draft.allowLoopbackUpstream && !draft.hasExistingKey && trimmedKey.length === 0) {
+      setFormError(
+        draft.id !== undefined
+          ? gt`An API key is required when switching away from a local loopback upstream.`
+          : gt`Enter an API key for this channel.`,
+      );
       return;
     }
     if (draft.models.length === 0) {
       setFormError(gt`Add at least one allowed model.`);
+      return;
+    }
+    if (draft.memberScope === "selected" && draft.selectedMemberIds.length === 0) {
+      setFormError(gt`Select at least one family member, or choose All family members.`);
       return;
     }
     const defaultModel = draft.models.some((model) => model.id === draft.defaultModel)

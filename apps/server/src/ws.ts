@@ -354,7 +354,11 @@ import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import { isDirectRouteRequest, isTailscalePeerRequest } from "./auth/utils.ts";
+import {
+  isDirectRouteRequest,
+  isLocalLoopbackRequest,
+  isTailscalePeerRequest,
+} from "./auth/utils.ts";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import { isNetworkPath } from "@t3tools/shared/path";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -3640,156 +3644,168 @@ export const layerTerminalWsRpc = TerminalWsRpcGroup.toLayer(
   }),
 );
 
-export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
-  Effect.gen(function* () {
-    const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
-    const pavraAssistant = yield* PavraAssistant;
-    const pavraFamily = yield* PavraFamily.PavraFamily;
-    const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
-    const pavraFamilyGateway = yield* PavraFamilyGateway.PavraFamilyGateway;
-    const pavraFamilyGatewayBridge = yield* PavraFamilyGatewayBridge.PavraFamilyGatewayBridge;
-    const pavraFleet = yield* PavraFleet.PavraFleet;
-    const journal = yield* PavraJournalService;
-    const routines = yield* PavraRoutines;
-    const deliveries = yield* PavraDeliveries;
-    const pavraTasks = yield* PavraTaskEngine.PavraTaskEngine;
-    const taskDispatchError = ({ message }: { readonly message: string }) =>
-      new OrchestrationDispatchCommandError({ message });
-    return PavraWsRpcGroup.of({
-      [WS_METHODS.pavraAssistant]: (input) =>
-        startup.enqueueCommand(pavraAssistant.request(input)).pipe(
-          Effect.catchTags({
-            ServerRuntimeStartupError: (cause) =>
-              Effect.fail(new OrchestrationDispatchCommandError({ message: cause.message, cause })),
-          }),
-        ),
-      [WS_METHODS.pavraSubscribeWorkspace]: ({ threadId, incremental }) => {
-        const snapshots = Stream.unwrap(
-          startup.awaitCommandReady.pipe(Effect.as(pavraAssistant.subscribeWorkspace(threadId))),
-        ).pipe(Stream.mapError(taskDispatchError));
-        if (!incremental) return snapshots;
-        return snapshots.pipe(
-          Stream.mapAccum(
-            (): PavraWorkspace | null => null,
-            (previous, next): readonly [PavraWorkspace, readonly PavraWorkspaceFrame[]] => [
-              next,
-              [workspaceFrame(previous, next)],
-            ],
+export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolean }) =>
+  PavraWsRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const isLocalSession = options?.isLocalSession === true;
+      const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      const pavraAssistant = yield* PavraAssistant;
+      const pavraFamily = yield* PavraFamily.PavraFamily;
+      const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
+      const pavraFamilyGateway = yield* PavraFamilyGateway.PavraFamilyGateway;
+      const pavraFamilyGatewayBridge = yield* PavraFamilyGatewayBridge.PavraFamilyGatewayBridge;
+      const pavraFleet = yield* PavraFleet.PavraFleet;
+      const journal = yield* PavraJournalService;
+      const routines = yield* PavraRoutines;
+      const deliveries = yield* PavraDeliveries;
+      const pavraTasks = yield* PavraTaskEngine.PavraTaskEngine;
+      const taskDispatchError = ({ message }: { readonly message: string }) =>
+        new OrchestrationDispatchCommandError({ message });
+      return PavraWsRpcGroup.of({
+        [WS_METHODS.pavraAssistant]: (input) =>
+          startup.enqueueCommand(pavraAssistant.request(input)).pipe(
+            Effect.catchTags({
+              ServerRuntimeStartupError: (cause) =>
+                Effect.fail(
+                  new OrchestrationDispatchCommandError({ message: cause.message, cause }),
+                ),
+            }),
           ),
-        );
-      },
-      [WS_METHODS.pavraUpdateWorkspace]: (input) =>
-        startup
-          .enqueueCommand(pavraAssistant.updateWorkspace(input))
-          .pipe(Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraSubscribeRoutines]: ({ threadId }) =>
-        Stream.unwrap(startup.awaitCommandReady.pipe(Effect.as(routines.subscribe(threadId)))).pipe(
-          Stream.mapError(taskDispatchError),
-        ),
-      [WS_METHODS.pavraUpdateRoutine]: (input) =>
-        startup.enqueueCommand(routines.update(input)).pipe(Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraDispatchTask]: ({ threadId, machineId, text, requestId }) =>
-        startup
-          .enqueueCommand(
-            pavraTasks.run(threadId, { action: "notify", machineId, text, requestId }),
-          )
-          .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraAuthorizeDelivery]: (input) =>
-        startup.awaitCommandReady.pipe(
-          Effect.andThen(deliveries.authorize(input)),
-          Effect.mapError(taskDispatchError),
-        ),
-      [WS_METHODS.pavraReadMemberDelivery]: (input) =>
-        startup.awaitCommandReady.pipe(
-          Effect.andThen(deliveries.readMember(input)),
-          Effect.mapError(taskDispatchError),
-        ),
-      [WS_METHODS.pavraFetchDelivery]: (input) =>
-        startup.awaitCommandReady.pipe(
-          Effect.andThen(deliveries.fetch(input)),
-          Effect.mapError(taskDispatchError),
-        ),
-      [WS_METHODS.pavraSubscribeJournal]: ({ threadId }) =>
-        Stream.unwrap(startup.awaitCommandReady.pipe(Effect.as(journal.subscribe(threadId)))).pipe(
-          Stream.mapError(taskDispatchError),
-        ),
-      [WS_METHODS.pavraUpdateJournal]: (input) =>
-        startup.enqueueCommand(journal.update(input)).pipe(Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraSubscribeSpacePage]: ({ threadId, spaceId }) =>
-        Stream.unwrap(
-          startup.awaitCommandReady.pipe(Effect.as(journal.subscribePage(threadId, spaceId))),
-        ).pipe(Stream.mapError(taskDispatchError)),
-      [WS_METHODS.pavraUpdateSpacePage]: (input) =>
-        startup.enqueueCommand(journal.updatePage(input)).pipe(Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraSubscribeTasks]: ({ threadId }) =>
-        Stream.unwrap(
-          startup.awaitCommandReady.pipe(Effect.as(pavraTasks.subscribe(threadId))),
-        ).pipe(Stream.mapError(taskDispatchError)),
-      [WS_METHODS.pavraTaskDetails]: ({ threadId, taskId }) =>
-        startup
-          .enqueueCommand(pavraTasks.details(threadId, taskId))
-          .pipe(Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraWorkOverview]: (input) =>
-        startup.enqueueCommand(pavraTasks.overview(input)).pipe(Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraCancelTask]: ({ threadId, taskId }) =>
-        startup
-          .enqueueCommand(pavraTasks.run(threadId, { action: "cancel", taskId }))
-          .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
-      [WS_METHODS.pavraFamilyAdmin]: (input) =>
-        startup.enqueueCommand(pavraFamily.admin(input)).pipe(
-          Effect.catchTags({
-            ServerRuntimeStartupError: () =>
-              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
-          }),
-        ),
-      [WS_METHODS.pavraFamilyChatCommand]: (input) =>
-        startup.enqueueCommand(pavraFamilyChat.ownerCommand(input)).pipe(
-          Effect.catchTags({
-            ServerRuntimeStartupError: () =>
-              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
-          }),
-        ),
-      [WS_METHODS.pavraFamilyChatSubscribe]: () =>
-        Stream.unwrap(
+        [WS_METHODS.pavraSubscribeWorkspace]: ({ threadId, incremental }) => {
+          const snapshots = Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(pavraAssistant.subscribeWorkspace(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError));
+          if (!incremental) return snapshots;
+          return snapshots.pipe(
+            Stream.mapAccum(
+              (): PavraWorkspace | null => null,
+              (previous, next): readonly [PavraWorkspace, readonly PavraWorkspaceFrame[]] => [
+                next,
+                [workspaceFrame(previous, next)],
+              ],
+            ),
+          );
+        },
+        [WS_METHODS.pavraUpdateWorkspace]: (input) =>
+          startup
+            .enqueueCommand(pavraAssistant.updateWorkspace(input))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeRoutines]: ({ threadId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(routines.subscribe(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraUpdateRoutine]: (input) =>
+          startup.enqueueCommand(routines.update(input)).pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraDispatchTask]: ({ threadId, machineId, text, requestId }) =>
+          startup
+            .enqueueCommand(
+              pavraTasks.run(threadId, { action: "notify", machineId, text, requestId }),
+            )
+            .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraAuthorizeDelivery]: (input) =>
           startup.awaitCommandReady.pipe(
-            Effect.as(pavraFamilyChat.subscribeOwnerEvents()),
+            Effect.andThen(deliveries.authorize(input)),
+            Effect.mapError(taskDispatchError),
+          ),
+        [WS_METHODS.pavraReadMemberDelivery]: (input) =>
+          startup.awaitCommandReady.pipe(
+            Effect.andThen(deliveries.readMember(input)),
+            Effect.mapError(taskDispatchError),
+          ),
+        [WS_METHODS.pavraFetchDelivery]: (input) =>
+          startup.awaitCommandReady.pipe(
+            Effect.andThen(deliveries.fetch(input)),
+            Effect.mapError(taskDispatchError),
+          ),
+        [WS_METHODS.pavraSubscribeJournal]: ({ threadId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(journal.subscribe(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraUpdateJournal]: (input) =>
+          startup.enqueueCommand(journal.update(input)).pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeSpacePage]: ({ threadId, spaceId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(journal.subscribePage(threadId, spaceId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraUpdateSpacePage]: (input) =>
+          startup
+            .enqueueCommand(journal.updatePage(input))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeTasks]: ({ threadId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(pavraTasks.subscribe(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraTaskDetails]: ({ threadId, taskId }) =>
+          startup
+            .enqueueCommand(pavraTasks.details(threadId, taskId))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraWorkOverview]: (input) =>
+          startup
+            .enqueueCommand(pavraTasks.overview(input))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraCancelTask]: ({ threadId, taskId }) =>
+          startup
+            .enqueueCommand(pavraTasks.run(threadId, { action: "cancel", taskId }))
+            .pipe(Effect.asVoid, Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraFamilyAdmin]: (input) =>
+          startup.enqueueCommand(pavraFamily.admin(input)).pipe(
             Effect.catchTags({
               ServerRuntimeStartupError: () =>
                 Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
             }),
           ),
-        ),
-      [WS_METHODS.pavraFamilyGatewayAdmin]: (input) =>
-        startup.enqueueCommand(pavraFamilyGateway.admin(input)).pipe(
-          Effect.catchTags({
-            ServerRuntimeStartupError: () =>
-              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
-          }),
-        ),
-      [WS_METHODS.pavraFamilyGatewayLocal]: (input) =>
-        startup.enqueueCommand(pavraFamilyGatewayBridge.handleLocal(input)).pipe(
-          Effect.catchTags({
-            ServerRuntimeStartupError: () =>
-              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
-          }),
-        ),
-      [WS_METHODS.pavraFleetList]: () =>
-        startup.awaitCommandReady.pipe(
-          Effect.andThen(pavraFleet.list),
-          Effect.catchTags({
-            ServerRuntimeStartupError: () => Effect.fail(pavraFleetFailure("unavailable")),
-          }),
-        ),
-      [WS_METHODS.pavraFleetIssuePairing]: (input) =>
-        startup.awaitCommandReady.pipe(
-          Effect.andThen(pavraFleet.issueMemberPairing(input)),
-          Effect.catchTags({
-            ServerRuntimeStartupError: () => Effect.fail(pavraFleetFailure("unavailable")),
-          }),
-        ),
-    });
-  }),
-);
+        [WS_METHODS.pavraFamilyChatCommand]: (input) =>
+          startup.enqueueCommand(pavraFamilyChat.ownerCommand(input)).pipe(
+            Effect.catchTags({
+              ServerRuntimeStartupError: () =>
+                Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+            }),
+          ),
+        [WS_METHODS.pavraFamilyChatSubscribe]: () =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(
+              Effect.as(pavraFamilyChat.subscribeOwnerEvents()),
+              Effect.catchTags({
+                ServerRuntimeStartupError: () =>
+                  Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+              }),
+            ),
+          ),
+        [WS_METHODS.pavraFamilyGatewayAdmin]: (input) =>
+          startup.enqueueCommand(pavraFamilyGateway.admin(input)).pipe(
+            Effect.catchTags({
+              ServerRuntimeStartupError: () =>
+                Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+            }),
+          ),
+        [WS_METHODS.pavraFamilyGatewayLocal]: (input) =>
+          isLocalSession
+            ? startup.enqueueCommand(pavraFamilyGatewayBridge.handleLocal(input)).pipe(
+                Effect.catchTags({
+                  ServerRuntimeStartupError: () =>
+                    Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+                }),
+              )
+            : Effect.fail(new PavraFamilyFailure({ code: "denied" })),
+        [WS_METHODS.pavraFleetList]: () =>
+          startup.awaitCommandReady.pipe(
+            Effect.andThen(pavraFleet.list),
+            Effect.catchTags({
+              ServerRuntimeStartupError: () => Effect.fail(pavraFleetFailure("unavailable")),
+            }),
+          ),
+        [WS_METHODS.pavraFleetIssuePairing]: (input) =>
+          startup.awaitCommandReady.pipe(
+            Effect.andThen(pavraFleet.issueMemberPairing(input)),
+            Effect.catchTags({
+              ServerRuntimeStartupError: () => Effect.fail(pavraFleetFailure("unavailable")),
+            }),
+          ),
+      });
+    }),
+  );
+
+export const layerPavraWsRpc = makeLayerPavraWsRpc({ isLocalSession: true });
 
 const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
@@ -3799,6 +3815,7 @@ const layerWsRpc = (
   settingsClient: ServerSettings.SettingsClient,
   /** Set for a socket from this machine or over Tailscale: its uploads may pass the usual cap. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
+  isLocalSession = false,
 ) =>
   Layer.mergeAll(
     layerServerConfigWsRpc({
@@ -3815,7 +3832,7 @@ const layerWsRpc = (
     }),
     layerVcsStatusAndWorkspaceWsRpc,
     layerTerminalWsRpc,
-    layerPavraWsRpc,
+    makeLayerPavraWsRpc({ isLocalSession }),
     Layer.effectContext(
       Effect.gen(function* () {
         const currentSessionId = currentSession.sessionId;
@@ -5300,6 +5317,7 @@ export interface WsConnectionContext {
   readonly clientAnalyticsProps: Readonly<Record<string, unknown>>;
   readonly settingsClient: ServerSettings.SettingsClient;
   readonly directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"] | undefined;
+  readonly isLocalSession: boolean;
   readonly middleware: Layer.Layer<RpcScopeAuthorization | RpcInstrumentation.RpcInstrumentation>;
 }
 
@@ -5373,6 +5391,11 @@ export const makeWsRoute = <E, R>(
           surface: clientAnalyticsProps.surface,
         }),
       );
+      const isLocalSession =
+        session.subject === "desktop-bootstrap" ||
+        (isDirectRouteRequest(request) &&
+          !isTailscalePeerRequest(request) &&
+          isLocalLoopbackRequest(request));
       const connection: WsConnectionContext = {
         session,
         clientAnalyticsProps,
@@ -5383,6 +5406,7 @@ export const makeWsRoute = <E, R>(
               ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
             }
           : undefined,
+        isLocalSession,
         middleware,
       };
       const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
@@ -5467,6 +5491,7 @@ export const layer = Layer.unwrap(
                   reportProfiles,
                   connection.settingsClient,
                   connection.directFileAttachments,
+                  connection.isLocalSession,
                 ),
               ),
             ).pipe(

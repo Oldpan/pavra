@@ -143,6 +143,7 @@ import {
   resolveSelectedProviderEnvironmentId,
 } from "./ProviderSettingsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { readStoredFamilyLocation } from "../../pavra/familyStorage";
 import { useFamilyGatewaySyncState } from "../../pavra/useFamilyGatewaySync";
 
 function providerInstanceName(instance: ProviderInstanceConfig): string {
@@ -1038,6 +1039,13 @@ export function EnvironmentProviderSettings({
         isDefault={row.isDefault}
         isDirty={row.isDirty === true}
         isFamilyManaged={row.isFamilyManaged === true}
+        familyGatewayOrigin={
+          row.isFamilyManaged
+            ? (familyGatewaySync.snapshot.status?.origin ??
+              readStoredFamilyLocation()?.origin ??
+              null)
+            : null
+        }
         onSyncFamilyGateway={
           row.isFamilyManaged && showFamilyGatewaySyncAction
             ? () => void familyGatewaySync.syncNow()
@@ -1372,6 +1380,7 @@ function ProviderInstanceRow({
   isDefault,
   isDirty,
   isFamilyManaged,
+  familyGatewayOrigin,
   onSyncFamilyGateway,
   familyGatewaySyncing,
   mode,
@@ -1395,6 +1404,7 @@ function ProviderInstanceRow({
   readonly isDefault: boolean;
   readonly isDirty: boolean;
   readonly isFamilyManaged: boolean;
+  readonly familyGatewayOrigin?: string | null | undefined;
   readonly onSyncFamilyGateway?: (() => void) | undefined;
   readonly familyGatewaySyncing: boolean;
   readonly mode: "list" | "editor";
@@ -1472,6 +1482,7 @@ function ProviderInstanceRow({
       onSelect={mode === "list" ? () => actions.selectInstance(instanceId) : undefined}
       readOnly={readOnly || isFamilyManaged}
       familyManaged={isFamilyManaged}
+      familyGatewayOrigin={familyGatewayOrigin}
       onSyncFamilyGateway={onSyncFamilyGateway}
       familyGatewaySyncing={familyGatewaySyncing}
       runtime={

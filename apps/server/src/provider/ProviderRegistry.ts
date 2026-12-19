@@ -1,5 +1,6 @@
 import {
   defaultInstanceIdForDriver,
+  isPavraFamilyProviderInstanceId,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
   ProviderDriverKind,
@@ -340,7 +341,9 @@ const mergeProviderModels = (
 
   const previousBySlug = new Map(previousModels.map((model) => [model.slug, model] as const));
   const preserveDefault =
-    nextModels.length > 0 && !nextModels.some((model) => model.isDefault === true);
+    !isPavraFamilyProviderInstanceId(provider.instanceId) &&
+    nextModels.length > 0 &&
+    !nextModels.some((model) => model.isDefault === true);
   const mergedModels = nextModels.map((model) => {
     const previousModel = previousBySlug.get(model.slug);
     if (!previousModel) {
@@ -1244,7 +1247,12 @@ export const layer = Layer.effect(
               const previous = published.get(instance.instanceId);
               if (
                 previous?.displayName !== provider.displayName ||
-                previous?.accentColor !== provider.accentColor
+                previous?.accentColor !== provider.accentColor ||
+                (isPavraFamilyProviderInstanceId(instance.instanceId) &&
+                  (previous === undefined ||
+                    !Equal.equals(previous.models, provider.models) ||
+                    !Equal.equals(previous.auth, provider.auth) ||
+                    previous.status !== provider.status))
               ) {
                 yield* syncProvider(provider);
               }
@@ -1262,17 +1270,43 @@ export const layer = Layer.effect(
         }
         yield* Ref.set(liveSubsRef, nextSubs);
 
-        const [previousProviders, providers] = yield* Ref.modify(
+        const [previousProviders, providers, removedFamilyIds] = yield* Ref.modify(
           providersRef,
           (previousProviders) => {
+            const removedFamilyIds: Array<ProviderInstanceId> = [];
+            for (const provider of previousProviders) {
+              const key = snapshotInstanceKey(provider);
+              if (!knownInstanceIds.has(key) && isPavraFamilyProviderInstanceId(key)) {
+                removedFamilyIds.push(key);
+              }
+            }
             const providers = orderProviderSnapshots(
               previousProviders.filter((provider) =>
                 knownInstanceIds.has(snapshotInstanceKey(provider)),
               ),
             );
-            return [[previousProviders, providers] as const, providers];
+            return [[previousProviders, providers, removedFamilyIds] as const, providers];
           },
         );
+        if (removedFamilyIds.length > 0) {
+          yield* Effect.forEach(
+            removedFamilyIds,
+            (instanceId) =>
+              resolveProviderStatusCachePath({
+                cacheDir: config.providerStatusCacheDir,
+                instanceId,
+              }).pipe(
+                Effect.provideService(Path.Path, path),
+                Effect.flatMap((filePath) =>
+                  fileSystem
+                    .remove(filePath, { force: true })
+                    .pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)),
+                ),
+                Effect.ignore,
+              ),
+            { concurrency: "unbounded", discard: true },
+          );
+        }
         if (haveProvidersChanged(previousProviders, providers)) {
           yield* PubSub.publish(changesPubSub, providers);
         }

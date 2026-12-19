@@ -90,6 +90,8 @@ import {
   providerAuthLabel,
 } from "./providerStatus";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { FamilyOriginSummary } from "../../pavra/FamilySharedUi";
+import { describeFamilyOrigin } from "../../pavra/familyLogic";
 
 const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
@@ -773,6 +775,7 @@ interface ProviderInstanceCardProps {
   readonly onSelect?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
   readonly familyManaged?: boolean | undefined;
+  readonly familyGatewayOrigin?: string | null | undefined;
   readonly onSyncFamilyGateway?: (() => void) | undefined;
   readonly familyGatewaySyncing?: boolean | undefined;
   readonly canWriteSettings?: boolean;
@@ -850,6 +853,7 @@ export function ProviderInstanceCard({
   onSelect,
   readOnly = false,
   familyManaged = false,
+  familyGatewayOrigin,
   onSyncFamilyGateway,
   familyGatewaySyncing = false,
   canWriteSettings = true,
@@ -884,6 +888,8 @@ export function ProviderInstanceCard({
   const summary = enabled
     ? getProviderSummary(effectiveProvider, m)
     : { headline: gt({ context: "provider status" })`Disabled`, detail: null };
+  const familyOriginInfo =
+    familyManaged && familyGatewayOrigin ? describeFamilyOrigin(familyGatewayOrigin) : null;
   const authEmail = liveProvider?.auth.email?.trim();
   const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
   const authLabel =
@@ -1293,6 +1299,7 @@ export function ProviderInstanceCard({
                     <>
                       {summary.headline}
                       {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
+                      {familyOriginInfo ? ` · ${familyOriginInfo.hostFingerprint}` : null}
                     </>
                   )}
                 </span>
@@ -1486,7 +1493,19 @@ export function ProviderInstanceCard({
                 </Button>
               ) : null
             }
-          />
+          >
+            {familyGatewayOrigin ? (
+              <div className="mt-2">
+                {familyOriginInfo ? (
+                  <FamilyOriginSummary origin={familyGatewayOrigin} compact />
+                ) : (
+                  <p className="truncate font-mono text-2xs text-muted-foreground">
+                    {familyGatewayOrigin}
+                  </p>
+                )}
+              </div>
+            ) : null}
+          </SettingsRow>
         </SettingsSection>
 
         {setup ? <SettingsSection title={gt`Setup`}>{setup}</SettingsSection> : null}

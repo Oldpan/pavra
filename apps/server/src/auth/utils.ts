@@ -213,6 +213,19 @@ export function isTailscalePeerRequest(request: HttpServerRequest.HttpServerRequ
   );
 }
 
+/**
+ * Whether the client connects strictly from loopback on this machine (never via relay, Cloudflare,
+ * LAN/WAN, direct Tailscale, or Tailscale Serve reverse proxy).
+ */
+export function isLocalLoopbackRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  if (request.headers["cf-ray"] !== undefined) return false;
+  if (isTailscalePeerRequest(request)) return false;
+  const peer = readRemoteAddressFromSource(request.source);
+  if (!peer || !isLoopbackIpAddress(peer)) return false;
+  const clientAddress = resolveClientIpAddress(request);
+  return clientAddress !== undefined && isLocalLoopbackHost(clientAddress);
+}
+
 export function deriveAuthClientMetadata(input: {
   readonly request: HttpServerRequest.HttpServerRequest;
   readonly presented?: AuthClientPresentationMetadata;

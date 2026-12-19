@@ -14,7 +14,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import * as DpopProof from "../relay/dpopProof.ts";
 import { PavraFamilyError } from "./family.ts";
-import { fetchPavraFamilyGatewayCatalog } from "./familyGateway.ts";
+import {
+  fetchPavraFamilyGatewayCatalog,
+  isPavraFamilyGatewayUnsupportedError,
+} from "./familyGateway.ts";
 
 const decodePublicJwkSync = Schema.decodeUnknownSync(DpopPublicJwk);
 const isPavraFamilyError = Schema.is(PavraFamilyError);
@@ -175,6 +178,29 @@ describe("fetchPavraFamilyGatewayCatalog", () => {
         fetch: async () => new Response("Forbidden", { status: 403 }),
       }),
     ).rejects.toSatisfy((error: unknown) => isPavraFamilyError(error) && error.code === "denied");
+
+    // Plain 404 from an older r10 coordinator maps to PavraFamilyGatewayUnsupportedError.
+    await expect(
+      fetchPavraFamilyGatewayCatalog({
+        location: { origin: HOST_ORIGIN, deviceId: DEVICE_ID },
+        loadKey: () => Effect.succeed(key),
+        fetch: async () => new Response("Not Found", { status: 404 }),
+      }),
+    ).rejects.toSatisfy((error: unknown) => isPavraFamilyGatewayUnsupportedError(error));
+
+    // 503 still maps to transient unavailable (distinct from unsupported).
+    await expect(
+      fetchPavraFamilyGatewayCatalog({
+        location: { origin: HOST_ORIGIN, deviceId: DEVICE_ID },
+        loadKey: () => Effect.succeed(key),
+        fetch: async () => new Response("Service Unavailable", { status: 503 }),
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        isPavraFamilyError(error) &&
+        error.code === "unavailable" &&
+        !isPavraFamilyGatewayUnsupportedError(error),
+    );
 
     // Excess properties on catalog payload are rejected strictly.
     await expect(

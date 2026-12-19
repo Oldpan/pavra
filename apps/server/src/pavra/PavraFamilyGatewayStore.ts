@@ -79,12 +79,26 @@ const StoredGatewayLedgerSchema = Schema.Struct({
 });
 export type StoredGatewayLedger = typeof StoredGatewayLedgerSchema.Type;
 
+const StoredGatewayUsageLedgerSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  coordinatorId: hex64,
+  usage: Schema.Array(StoredGatewayUsageSchema).check(Schema.isMaxLength(MAX_STORED_USAGE_ROWS)),
+});
+export type StoredGatewayUsageLedger = typeof StoredGatewayUsageLedgerSchema.Type;
+
 const ledgerJson = Schema.fromJsonString(StoredGatewayLedgerSchema);
 const decodeStoredLedger = Schema.decodeUnknownSync(ledgerJson, {
   errors: "first",
   onExcessProperty: "error",
 });
 const encodeStoredLedger = Schema.encodeSync(ledgerJson);
+
+const usageLedgerJson = Schema.fromJsonString(StoredGatewayUsageLedgerSchema);
+const decodeStoredUsageLedger = Schema.decodeUnknownSync(usageLedgerJson, {
+  errors: "first",
+  onExcessProperty: "error",
+});
+const encodeStoredUsageLedger = Schema.encodeSync(usageLedgerJson);
 
 class GatewayStoreError extends Schema.TaggedError<GatewayStoreError>()("GatewayStoreError", {}) {
   override get message(): string {
@@ -108,9 +122,8 @@ export function utcDayKey(epochMs: number): string {
 export function maskApiKeyHint(apiKey: string): string | null {
   const trimmed = apiKey.trim();
   if (trimmed.length === 0) return null;
-  if (trimmed.length <= 8) return "••••";
-  const prefix = trimmed.startsWith("sk-") ? "sk-" : trimmed.slice(0, 2);
-  return `${prefix}…${trimmed.slice(-4)}`;
+  if (trimmed.length < 12) return "••••";
+  return `••••${trimmed.slice(-4)}`;
 }
 
 function parseIpv4Octets(address: string): readonly [number, number, number, number] | null {
@@ -126,7 +139,13 @@ function parseIpv4Octets(address: string): readonly [number, number, number, num
   return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
 }
 
-function isBlockedIpv4Octets(a: number, b: number, c: number, _d: number): boolean {
+function isBlockedIpv4Octets(
+  a: number,
+  b: number,
+  c: number,
+  _d: number,
+  allowFakeIp = false,
+): boolean {
   if (a === 0) return true; // 0.0.0.0/8 unspecified
   if (a === 10) return true; // 10.0.0.0/8 RFC1918
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
@@ -136,7 +155,9 @@ function isBlockedIpv4Octets(a: number, b: number, c: number, _d: number): boole
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  // 198.18.0.0/15 (RFC 2544) is always blocked as a literal, and only permitted for DNS-resolved
+  // public HTTPS hostnames (e.g. Clash/Surge TUN fake-IP) where full TLS SNI + cert verification applies.
+  if (!allowFakeIp && a === 198 && (b === 18 || b === 19)) return true;
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
   if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
@@ -227,24 +248,42 @@ function isBlockedIpv6Groups(groups: readonly number[]): boolean {
   if ((g0 & 0xff00) === 0xff00) return true;
   // Discard 100::/64
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  // Teredo 2001::/32
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
   // Documentation 2001:db8::/32
   if (g0 === 0x2001 && g1 === 0x0db8) return true;
   return false;
 }
 
-export function isBlockedIpAddress(rawAddress: string): boolean {
+export function isBlockedIpAddress(
+  rawAddress: string,
+  options?: { readonly allowFakeIp?: boolean },
+): boolean {
   const bare =
     rawAddress.startsWith("[") && rawAddress.endsWith("]") ? rawAddress.slice(1, -1) : rawAddress;
   const family = NodeNet.isIP(bare);
   if (family === 4) {
     const octets = parseIpv4Octets(bare);
-    return octets === null ? true : isBlockedIpv4Octets(...octets);
+    return octets === null
+      ? true
+      : isBlockedIpv4Octets(
+          octets[0],
+          octets[1],
+          octets[2],
+          octets[3],
+          options?.allowFakeIp === true,
+        );
   }
   if (family === 6) {
     const groups = parseIpv6Groups(bare);
     return groups === null ? true : isBlockedIpv6Groups(groups);
   }
   return true;
+}
+
+export function isIpLiteralHostname(hostname: string): boolean {
+  const bare = stripIpv6Brackets(hostname.toLowerCase());
+  return NodeNet.isIP(bare) !== 0;
 }
 
 function stripIpv6Brackets(hostname: string): string {
@@ -357,6 +396,7 @@ export async function resolveAndValidateGatewayUpstream(
   | {
       readonly ok: true;
       readonly validated: ValidatedGatewayUpstreamUrl;
+      readonly resolvedAddresses: ReadonlyArray<GatewayDnsRecord>;
       readonly resolvedAddress?: GatewayDnsRecord | undefined;
     }
   | { readonly ok: false }
@@ -364,15 +404,23 @@ export async function resolveAndValidateGatewayUpstream(
   const validated = validateGatewayUpstreamUrl(upstreamBaseUrl, allowLoopbackUpstream);
   if (validated === null) return { ok: false };
   if (validated.isLoopback) {
-    return { ok: true, validated };
+    return { ok: true, validated, resolvedAddresses: [] };
   }
 
   const bareHost = stripIpv6Brackets(validated.url.hostname.toLowerCase());
   const literalFamily = NodeNet.isIP(bareHost);
   if (literalFamily !== 0) {
-    return isBlockedIpAddress(bareHost)
-      ? { ok: false }
-      : { ok: true, validated, resolvedAddress: { address: bareHost, family: literalFamily } };
+    // Raw IP literals always block 198.18.0.0/15 and all other reserved/private ranges.
+    if (isBlockedIpAddress(bareHost, { allowFakeIp: false })) {
+      return { ok: false };
+    }
+    const literalRecord: GatewayDnsRecord = { address: bareHost, family: literalFamily };
+    return {
+      ok: true,
+      validated,
+      resolvedAddresses: [literalRecord],
+      resolvedAddress: literalRecord,
+    };
   }
 
   let records: ReadonlyArray<GatewayDnsRecord>;
@@ -382,12 +430,29 @@ export async function resolveAndValidateGatewayUpstream(
     return { ok: false };
   }
   if (records.length === 0) return { ok: false };
+  const validatedRecords: GatewayDnsRecord[] = [];
   for (const record of records) {
-    if (isBlockedIpAddress(record.address)) {
+    const detectedFamily = NodeNet.isIP(record.address);
+    if (detectedFamily !== 4 && detectedFamily !== 6) {
       return { ok: false };
     }
+    // For DNS-resolved IPv4 of a validated public HTTPS hostname, permit RFC 2544 (198.18.0.0/15)
+    // used by Clash/Surge TUN fake-IP proxies because TLS SNI + cert verification protects the target.
+    if (
+      isBlockedIpAddress(record.address, {
+        allowFakeIp: detectedFamily === 4 && validated.url.protocol === "https:",
+      })
+    ) {
+      return { ok: false };
+    }
+    validatedRecords.push({ address: record.address, family: detectedFamily });
   }
-  return { ok: true, validated, resolvedAddress: records[0] };
+  return {
+    ok: true,
+    validated,
+    resolvedAddresses: validatedRecords,
+    resolvedAddress: validatedRecords[0],
+  };
 }
 
 export function projectChannelPublic(
@@ -478,6 +543,80 @@ function validateStoredGatewayLedger(
 
 export function familyGatewayStorePath(secretsDir: string): string {
   return NodePath.join(secretsDir, "pavra-family-gateway.json");
+}
+
+export function familyGatewayUsageStorePath(stateDir: string): string {
+  return NodePath.join(stateDir, "pavra-family-gateway-usage.json");
+}
+
+function validateStoredGatewayUsageLedger(
+  data: StoredGatewayUsageLedger,
+  expectedCoordinatorId: string,
+): boolean {
+  if (data.version !== 1 || data.coordinatorId !== expectedCoordinatorId) return false;
+  if (data.usage.length > MAX_STORED_USAGE_ROWS) return false;
+  const usageKeys = new Set<string>();
+  for (const row of data.usage) {
+    if (!validInstant(row.lastUsedAt)) return false;
+    const key = `${row.channelId}\0${row.memberId}\0${row.model}`;
+    if (usageKeys.has(key)) return false;
+    usageKeys.add(key);
+  }
+  return true;
+}
+
+export function familyGatewayUsageStore(stateDir: string) {
+  const path = familyGatewayUsageStorePath(stateDir);
+
+  async function read(coordinatorId: string): Promise<ReadonlyArray<StoredGatewayUsage> | null> {
+    try {
+      await ensureLocalDirectory(stateDir, false);
+      const raw = await readPrivateFile(path, {
+        maxBytes: MAX_GATEWAY_STORE_BYTES,
+        privateMode: true,
+      });
+      if (utf8Encoder.encode(raw).length > MAX_GATEWAY_STORE_BYTES) {
+        return null;
+      }
+      const parsed = decodeStoredUsageLedger(raw);
+      if (!validateStoredGatewayUsageLedger(parsed, coordinatorId)) {
+        return null;
+      }
+      return parsed.usage;
+    } catch (cause) {
+      if (isMissingFileError(cause)) {
+        return null;
+      }
+      return null;
+    }
+  }
+
+  async function write(
+    coordinatorId: string,
+    usage: ReadonlyArray<StoredGatewayUsage>,
+  ): Promise<void> {
+    const ledger: StoredGatewayUsageLedger = {
+      version: 1,
+      coordinatorId,
+      usage: [...usage],
+    };
+    if (!validateStoredGatewayUsageLedger(ledger, coordinatorId)) {
+      throw new GatewayStoreError();
+    }
+    const raw = encodeStoredUsageLedger(ledger);
+    if (utf8Encoder.encode(raw).length > MAX_GATEWAY_STORE_BYTES) {
+      throw new GatewayStoreError();
+    }
+    try {
+      await ensureLocalDirectory(stateDir, true);
+      await assertSafeExistingTarget(path);
+      await replacePrivateFile(path, raw, { syncDir: false });
+    } catch {
+      throw new GatewayStoreError();
+    }
+  }
+
+  return { read, write };
 }
 
 async function assertSafeExistingTarget(path: string): Promise<void> {

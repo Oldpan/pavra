@@ -19,6 +19,7 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthSessionId,
   AuthStandardClientScopes,
@@ -116,6 +117,7 @@ import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
+import { isLocalLoopbackRequest } from "./auth/utils.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
@@ -5645,6 +5647,63 @@ it.effect(
         {},
       ).pipe(Stream.runCollect, Effect.flip);
       assert.include(unboundFamilyChatSubError, { _tag: "PavraFamilyFailure", code: "denied" });
+
+      // Remote / relay / Tailscale sessions must be denied pavraFamilyGatewayLocal even with full scopes.
+      const makeGatewayLocalClient = (isLocalSession: boolean) =>
+        RpcTest.makeClient(pickWsRpcs([WS_METHODS.pavraFamilyGatewayLocal])).pipe(
+          Effect.provide(
+            Ws.makeLayerPavraWsRpc({ isLocalSession }).pipe(
+              Layer.provide(services),
+              Layer.merge(
+                RpcAuthorization.layer([
+                  AuthAccessWriteScope,
+                  AuthAccessReadScope,
+                  AuthOrchestrationReadScope,
+                  AuthOrchestrationOperateScope,
+                  AuthFilesystemReadScope,
+                  AuthFilesystemWriteScope,
+                  AuthProvidersManageScope,
+                ]),
+              ),
+            ),
+          ),
+        );
+
+      const remoteGatewayClient = yield* makeGatewayLocalClient(false);
+      const remoteStatusError = yield* remoteGatewayClient[WS_METHODS.pavraFamilyGatewayLocal]({
+        action: "status",
+      }).pipe(Effect.flip);
+      assert.include(remoteStatusError, { _tag: "PavraFamilyFailure", code: "denied" });
+      const remoteClearError = yield* remoteGatewayClient[WS_METHODS.pavraFamilyGatewayLocal]({
+        action: "clear",
+      }).pipe(Effect.flip);
+      assert.include(remoteClearError, { _tag: "PavraFamilyFailure", code: "denied" });
+
+      const localGatewayClient = yield* makeGatewayLocalClient(true);
+      const localStatus = yield* localGatewayClient[WS_METHODS.pavraFamilyGatewayLocal]({
+        action: "status",
+      });
+      assert.equal(localStatus.active, false);
+
+      // Verify isLocalLoopbackRequest strictly distinguishes local loopback from relay/Cloudflare/Tailscale/LAN.
+      const fakeReq = (remoteAddress: string, headers: Record<string, string> = {}) =>
+        ({
+          headers,
+          source: { socket: { remoteAddress } },
+        }) as unknown as Parameters<typeof isLocalLoopbackRequest>[0];
+      assert.equal(isLocalLoopbackRequest(fakeReq("127.0.0.1")), true);
+      assert.equal(isLocalLoopbackRequest(fakeReq("::1")), true);
+      assert.equal(
+        isLocalLoopbackRequest(fakeReq("127.0.0.1", { "x-forwarded-for": "192.0.2.1" })),
+        false,
+      );
+      assert.equal(isLocalLoopbackRequest(fakeReq("127.0.0.1", { "cf-ray": "abc123" })), false);
+      assert.equal(isLocalLoopbackRequest(fakeReq("100.64.1.2")), false);
+      assert.equal(
+        isLocalLoopbackRequest(fakeReq("127.0.0.1", { "x-forwarded-for": "100.64.1.2" })),
+        false,
+      );
+      assert.equal(isLocalLoopbackRequest(fakeReq("192.168.1.50")), false);
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );
 

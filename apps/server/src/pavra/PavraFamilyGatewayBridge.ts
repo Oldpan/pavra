@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/global-timers -- Imperative WebSocket handshake timeouts must arm and clear synchronously.
-// oxlint-disable effecttsgo/node-builtin-import -- Local loopback HTTP bridge and outbound Noise NK WebSocket tunnel run directly on Node primitives.
+// oxlint-disable effecttsgo/node-builtin-import -- Local loopback HTTP bridge, isolated CODEX_HOME dirs, and outbound Noise NK WebSocket tunnel run directly on Node primitives.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 import * as NodeTimers from "node:timers";
@@ -9,6 +10,7 @@ import {
   PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES,
   PAVRA_FAMILY_GATEWAY_MAX_REQUEST_BYTES,
   PAVRA_FAMILY_GATEWAY_WS_PATH,
+  PAVRA_FAMILY_PROVIDER_PREFIX,
   PavraFamilyFailure,
   type PavraFamilyGatewayChannelPublic,
   PavraFamilyGatewayLocalInput,
@@ -23,8 +25,10 @@ import {
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderModel,
+  isAllowedPavraFamilyGatewayMethodPath,
   pavraFamilyProviderInstanceId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createClientHandshake, type PavraCipher } from "@t3tools/shared/pavra/noise";
 import { createPavraCodec, parsePavraRelayUrl, pavraHostId } from "@t3tools/shared/pavra/relay";
 import { codexModelFamily, createModelCapabilities } from "@t3tools/shared/model";
@@ -42,11 +46,14 @@ import * as Stream from "effect/Stream";
 import { WebSocket } from "ws";
 
 import * as ServerConfig from "../config.ts";
+import { ensureLocalDirectory, isMissingFileError } from "./assistantHome.ts";
 import { timingSafeEqualUtf8 } from "./familyLogic.ts";
 
 const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
-const BRIDGE_PATH_PATTERN =
-  /^\/c\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(\/v1\/(?:responses|chat\/completions|models))$/;
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const BRIDGE_CHANNEL_PATH_PATTERN =
+  /^\/c\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(\/[^?#]*)$/;
 
 const decodeLocalInput = Schema.decodeUnknownOption(PavraFamilyGatewayLocalInput, {
   errors: "first",
@@ -93,6 +100,8 @@ export function buildFamilyGatewayCodexLaunchArgs(port: number, channelId: strin
 export interface FamilyGatewayOverlayMetadata {
   readonly channel: PavraFamilyGatewayChannelPublic;
   readonly coordinatorName: string | null;
+  readonly origin: string;
+  readonly hostId: string;
 }
 
 function projectAuthorizedModels(
@@ -260,19 +269,122 @@ function isAuthorizedBearer(header: string | undefined, expectedToken: string | 
   return timingSafeEqualUtf8(match[1]!, expectedToken);
 }
 
+async function ensurePrivateDirectory(dirPath: string, isPosix: boolean): Promise<void> {
+  await ensureLocalDirectory(dirPath, true);
+  if (isPosix) {
+    await NodeFSP.chmod(dirPath, 0o700);
+  }
+}
+
+export function familyGatewayCodexHomePath(stateDir: string, channelId: string): string {
+  return NodePath.join(stateDir, "pavra-family-gateway", "codex", channelId);
+}
+
 const make = Effect.gen(function* () {
-  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const { stateDir, providerStatusCacheDir } = yield* ServerConfig.ServerConfig;
   const random = yield* SecureRandom.SecureRandom;
+  const isPosix = (yield* HostProcess.Platform) !== "win32";
   const serial = yield* Semaphore.make(1);
   const lock = serial.withPermits(1);
   const overlayChanges = yield* PubSub.unbounded<void>();
 
+  const gatewayRootDir = NodePath.join(stateDir, "pavra-family-gateway");
+  const codexHomesRoot = NodePath.join(gatewayRootDir, "codex");
+
   let syncedState: SyncedGatewayState | null = null;
   let lastError: string | null = null;
+  let needsResync = false;
+  let resyncNonce = 0;
   let bridgeServer: NodeHttp.Server | null = null;
   let bridgePort: number | null = null;
   let bridgeToken: string | null = null;
   const activeTunnelAborts = new Set<() => void>();
+
+  const markNeedsResync = (): void => {
+    needsResync = true;
+    resyncNonce += 1;
+  };
+
+  const ensureCodexHomes = async (channelIds: ReadonlyArray<string>): Promise<void> => {
+    if (channelIds.length === 0) return;
+    await ensurePrivateDirectory(gatewayRootDir, isPosix);
+    await ensurePrivateDirectory(codexHomesRoot, isPosix);
+    for (const channelId of channelIds) {
+      if (!UUID_PATTERN.test(channelId)) {
+        throw new Error("Invalid family gateway channel identifier.");
+      }
+      await ensurePrivateDirectory(NodePath.join(codexHomesRoot, channelId), isPosix);
+    }
+  };
+
+  const cleanupCodexHomes = async (
+    activeChannelIds: ReadonlySet<string>,
+    removedChannelIds: ReadonlySet<string>,
+  ): Promise<void> => {
+    let entries: ReadonlyArray<string>;
+    try {
+      const rootStat = await NodeFSP.lstat(codexHomesRoot);
+      if (!rootStat.isDirectory()) return;
+      entries = await NodeFSP.readdir(codexHomesRoot);
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      return;
+    }
+
+    for (const entry of entries) {
+      if (!UUID_PATTERN.test(entry) || activeChannelIds.has(entry)) continue;
+      const entryPath = NodePath.join(codexHomesRoot, entry);
+      try {
+        const stat = await NodeFSP.lstat(entryPath);
+        if (!stat.isDirectory()) continue;
+        if (removedChannelIds.has(entry)) {
+          await NodeFSP.rm(entryPath, { recursive: true, force: true });
+        } else {
+          const children = await NodeFSP.readdir(entryPath);
+          if (children.length === 0) {
+            await NodeFSP.rmdir(entryPath);
+          }
+        }
+      } catch {
+        // Best-effort cleanup of stale directories; active channels remain untouched.
+      }
+    }
+  };
+
+  const cleanupStaleStatusCaches = async (
+    removedChannelIds: ReadonlySet<string>,
+    sweepAllFamilyCaches: boolean,
+  ): Promise<void> => {
+    if (typeof providerStatusCacheDir !== "string" || providerStatusCacheDir.length === 0) {
+      return;
+    }
+    const targetFilenames = new Set<string>();
+    for (const channelId of removedChannelIds) {
+      if (UUID_PATTERN.test(channelId)) {
+        targetFilenames.add(`${pavraFamilyProviderInstanceId(channelId)}.json`);
+      }
+    }
+    if (sweepAllFamilyCaches) {
+      try {
+        const entries = await NodeFSP.readdir(providerStatusCacheDir);
+        for (const entry of entries) {
+          if (entry.startsWith(PAVRA_FAMILY_PROVIDER_PREFIX) && entry.endsWith(".json")) {
+            targetFilenames.add(entry);
+          }
+        }
+      } catch {
+        // Cache directory may not exist yet.
+      }
+    }
+    for (const filename of targetFilenames) {
+      const filePath = NodePath.join(providerStatusCacheDir, filename);
+      try {
+        await NodeFSP.rm(filePath, { force: true });
+      } catch {
+        // Best-effort stale cache removal.
+      }
+    }
+  };
 
   const abortAllTunnels = (): void => {
     for (const abort of Array.from(activeTunnelAborts)) {
@@ -299,25 +411,24 @@ const make = Effect.gen(function* () {
     res: NodeHttp.ServerResponse,
   ): void => {
     const rawUrl = req.url ?? "";
-    const match = BRIDGE_PATH_PATTERN.exec(rawUrl);
+    if (rawUrl.includes("?") || rawUrl.includes("#")) {
+      writeJsonError(res, 403, "denied", "Gateway request is not permitted.");
+      return;
+    }
+    const match = BRIDGE_CHANNEL_PATH_PATTERN.exec(rawUrl);
     if (!match) {
       writeJsonError(res, 404, "not_found", "Unsupported gateway endpoint.");
       return;
     }
     const channelId = match[1]!;
-    const gatewayPath = match[2]! as PavraFamilyGatewayPath;
+    const rawSubPath = match[2]!;
     const rawMethod = (req.method ?? "").toUpperCase();
-    const method: PavraFamilyGatewayMethod | null =
-      rawMethod === "GET" && gatewayPath === "/v1/models"
-        ? "GET"
-        : rawMethod === "POST" &&
-            (gatewayPath === "/v1/responses" || gatewayPath === "/v1/chat/completions")
-          ? "POST"
-          : null;
-    if (method === null) {
-      writeJsonError(res, 405, "invalid_request_error", "Method not allowed.");
+    if (!isAllowedPavraFamilyGatewayMethodPath(rawMethod, rawSubPath)) {
+      writeJsonError(res, 403, "denied", "Gateway request is not permitted.");
       return;
     }
+    const method = rawMethod as PavraFamilyGatewayMethod;
+    const gatewayPath = rawSubPath as PavraFamilyGatewayPath;
 
     if (!isAuthorizedBearer(req.headers.authorization, bridgeToken)) {
       writeJsonError(res, 401, "authentication_error", "Invalid gateway bridge token.");
@@ -332,6 +443,7 @@ const make = Effect.gen(function* () {
     // oxlint-disable-next-line effecttsgo/global-date -- Imperative Node HTTP callback checks lease expiration against epoch ms.
     if (Date.now() >= current.leaseExpiresAtMs) {
       lastError = "Family gateway lease has expired.";
+      markNeedsResync();
       writeJsonError(res, 401, "authentication_error", "Family gateway lease has expired.");
       return;
     }
@@ -375,6 +487,9 @@ const make = Effect.gen(function* () {
         let codec: ReturnType<typeof createPavraCodec> | undefined;
         let tunnelReady = false;
         let settled = false;
+        let draining = false;
+        let pendingEnd = false;
+        const pendingChunks: Buffer[] = [];
 
         const handshakeTimer = NodeTimers.setTimeout(() => {
           if (!tunnelReady) {
@@ -387,6 +502,10 @@ const make = Effect.gen(function* () {
           activeTunnelAborts.delete(abortTunnel);
           req.off("aborted", onLocalDisconnect);
           res.off("close", onLocalDisconnect);
+          res.off("drain", onResponseDrain);
+          pendingChunks.length = 0;
+          draining = false;
+          pendingEnd = false;
           cipher?.destroy();
           cipher = undefined;
           codec = undefined;
@@ -406,6 +525,9 @@ const make = Effect.gen(function* () {
           if (settled) return;
           settled = true;
           lastError = message.slice(0, 256);
+          if ((status === 401 || status === 403) && (code === "denied" || code === "expired")) {
+            markNeedsResync();
+          }
           cleanup();
           if (!res.writableEnded) {
             if (!res.headersSent) {
@@ -431,10 +553,6 @@ const make = Effect.gen(function* () {
           }
         };
 
-        activeTunnelAborts.add(abortTunnel);
-        req.once("aborted", onLocalDisconnect);
-        res.once("close", onLocalDisconnect);
-
         const sendTunnelPacket = (
           packet:
             | { readonly type: "ws"; readonly path: string; readonly protocols: readonly string[] }
@@ -451,11 +569,51 @@ const make = Effect.gen(function* () {
           sendTunnelPacket({ type: "text", data: JSON.stringify(frame) });
         };
 
+        const onResponseDrain = () => {
+          if (settled || res.writableEnded) return;
+          while (pendingChunks.length > 0 && !settled && !res.writableEnded) {
+            const nextChunk = pendingChunks.shift()!;
+            if (!res.write(nextChunk)) {
+              res.once("drain", onResponseDrain);
+              return;
+            }
+          }
+          draining = false;
+          if (pendingEnd && !settled) {
+            sendTunnelPacket({ type: "close", code: 1000, reason: "Done" });
+            finishSuccess();
+            return;
+          }
+          if (!settled && outer.readyState === WebSocket.OPEN) {
+            outer.resume();
+          }
+        };
+
+        const writeResponseChunk = (chunk: Buffer) => {
+          if (settled || res.writableEnded) return;
+          if (draining) {
+            pendingChunks.push(chunk);
+            return;
+          }
+          if (!res.write(chunk)) {
+            draining = true;
+            if (outer.readyState === WebSocket.OPEN) {
+              outer.pause();
+            }
+            res.once("drain", onResponseDrain);
+          }
+        };
+
+        activeTunnelAborts.add(abortTunnel);
+        req.once("aborted", onLocalDisconnect);
+        res.once("close", onLocalDisconnect);
+
         outer.on("error", () => {
           failBridge(502, "unavailable", "Could not reach family coordinator gateway.");
         });
         outer.once("close", () => {
           if (!settled) {
+            if (draining && pendingEnd) return;
             failBridge(502, "unavailable", "Family gateway connection closed unexpectedly.");
           }
         });
@@ -524,8 +682,15 @@ const make = Effect.gen(function* () {
             }
 
             if (packet.type === "close") {
-              if (res.headersSent) finishSuccess();
-              else failBridge(502, "unavailable", "Family gateway stream closed before response.");
+              if (res.headersSent) {
+                if (draining || pendingChunks.length > 0) {
+                  pendingEnd = true;
+                } else {
+                  finishSuccess();
+                }
+              } else {
+                failBridge(502, "unavailable", "Family gateway stream closed before response.");
+              }
               return;
             }
             if (packet.type === "error") {
@@ -555,12 +720,14 @@ const make = Effect.gen(function* () {
               }
               case "chunk": {
                 const decodedBytes = Buffer.from(serverFrame.data, "base64");
-                if (!res.writableEnded) {
-                  res.write(decodedBytes);
-                }
+                writeResponseChunk(decodedBytes);
                 return;
               }
               case "end": {
+                if (draining || pendingChunks.length > 0) {
+                  pendingEnd = true;
+                  return;
+                }
                 sendTunnelPacket({ type: "close", code: 1000, reason: "Done" });
                 finishSuccess();
                 return;
@@ -646,7 +813,7 @@ const make = Effect.gen(function* () {
           },
         ],
         config: {
-          homePath: NodePath.join(stateDir, "pavra-family-gateway", "codex", channel.id),
+          homePath: familyGatewayCodexHomePath(stateDir, channel.id),
           launchArgs: buildFamilyGatewayCodexLaunchArgs(bridgePort, channel.id),
           customModels: channel.models.map((model) => model.id),
         },
@@ -666,6 +833,8 @@ const make = Effect.gen(function* () {
         syncedInstanceIds: [],
         leaseExpiresAt: null,
         lastError,
+        needsResync,
+        resyncNonce,
       };
     }
     return {
@@ -676,6 +845,8 @@ const make = Effect.gen(function* () {
       syncedInstanceIds: [...current.syncedInstanceIds],
       leaseExpiresAt: current.leaseExpiresAt,
       lastError,
+      needsResync,
+      resyncNonce,
     };
   };
 
@@ -695,10 +866,16 @@ const make = Effect.gen(function* () {
             return currentStatus();
 
           case "clear": {
+            const removedChannelIds = new Set(
+              syncedState?.channels.map((channel) => channel.id) ?? [],
+            );
             syncedState = null;
             lastError = null;
+            needsResync = false;
             yield* Effect.promise(() => stopBridgeServer());
             yield* PubSub.publish(overlayChanges, undefined);
+            yield* Effect.promise(() => cleanupCodexHomes(new Set(), removedChannelIds));
+            yield* Effect.promise(() => cleanupStaleStatusCaches(removedChannelIds, true));
             return currentStatus();
           }
 
@@ -719,7 +896,21 @@ const make = Effect.gen(function* () {
               return yield* new PavraFamilyFailure({ code: "invalid" });
             }
 
+            const previousChannelIds = new Set(
+              syncedState?.channels.map((channel) => channel.id) ?? [],
+            );
             const enabledChannels = input.channels.filter((channel) => channel.enabled);
+            const activeChannelIds = new Set(enabledChannels.map((channel) => channel.id));
+            const removedChannelIds = new Set(
+              [...previousChannelIds].filter((channelId) => !activeChannelIds.has(channelId)),
+            );
+
+            // Create isolated 0o700 CODEX_HOME directories BEFORE reconciling into ProviderInstanceRegistry.
+            yield* Effect.tryPromise({
+              try: () => ensureCodexHomes(enabledChannels.map((channel) => channel.id)),
+              catch: () => new PavraFamilyFailure({ code: "unavailable" }),
+            });
+
             if (enabledChannels.length > 0) {
               yield* ensureBridgeRunning();
             } else {
@@ -745,7 +936,12 @@ const make = Effect.gen(function* () {
               syncedInstanceIds,
             };
             lastError = null;
+            needsResync = false;
             yield* PubSub.publish(overlayChanges, undefined);
+            yield* Effect.promise(() => cleanupCodexHomes(activeChannelIds, removedChannelIds));
+            yield* Effect.promise(() =>
+              cleanupStaleStatusCaches(removedChannelIds, enabledChannels.length === 0),
+            );
             return currentStatus();
           }
         }
@@ -760,7 +956,12 @@ const make = Effect.gen(function* () {
     if (current === null) return undefined;
     for (const channel of current.channels) {
       if (pavraFamilyProviderInstanceId(channel.id) === instanceId) {
-        return { channel, coordinatorName: current.coordinatorName };
+        return {
+          channel,
+          coordinatorName: current.coordinatorName,
+          origin: current.origin,
+          hostId: current.hostId,
+        };
       }
     }
     return undefined;

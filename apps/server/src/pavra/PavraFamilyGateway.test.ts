@@ -1,3 +1,11 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Real local HTTPS + CONNECT proxy tests bind ephemeral loopback sockets and inspect secrets/usage files on disk.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeHttps from "node:https";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -22,15 +30,24 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Socket from "effect/socket/Socket";
 import * as TestClock from "effect/testing/TestClock";
+import { fetch as undiciFetch } from "undici";
 
 import { makeDpopKey } from "../auth/dpop.testkit.ts";
 import { makeMcpTestBaseLayer } from "../../testkit/McpToolkitSupport.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraFamily from "./PavraFamily.ts";
 import * as PavraFamilyGateway from "./PavraFamilyGateway.ts";
+import { familyGatewayStorePath, familyGatewayUsageStorePath } from "./PavraFamilyGatewayStore.ts";
 import * as FamilyGatewayHttp from "./familyGatewayHttp.ts";
-import { runFamilyGatewaySocket } from "./familyGatewayWs.ts";
+import {
+  createPinnedDnsLookup,
+  createPinnedHttpsDispatcher,
+  runFamilyGatewaySocket,
+  sanitizeGatewayPostBody,
+  shouldUseExplicitEnvProxy,
+} from "./familyGatewayWs.ts";
 import type { PavraNetwork } from "./network.ts";
 
 const START_MS = Date.parse("2026-12-19T12:00:00.000Z");
@@ -96,10 +113,50 @@ const makeMockSocket = Effect.fn("TestGatewayWs.makeMockSocket")(function* () {
   };
 });
 
+async function generateSelfSignedCertForHost(hostname: string) {
+  const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-gw-tls-"));
+  const keyPath = NodePath.join(dir, "server.key");
+  const certPath = NodePath.join(dir, "server.crt");
+  const res = NodeChildProcess.spawnSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${hostname}`,
+      "-addext",
+      `subjectAltName=DNS:${hostname}`,
+    ],
+    { encoding: "utf8" },
+  );
+  if (res.status !== 0) {
+    await NodeFSP.rm(dir, { recursive: true, force: true });
+    throw new Error(`openssl failed: ${res.stderr}`);
+  }
+  const [key, cert] = await Promise.all([
+    NodeFSP.readFile(keyPath, "utf8"),
+    NodeFSP.readFile(certPath, "utf8"),
+  ]);
+  await NodeFSP.rm(dir, { recursive: true, force: true });
+  return { key, cert };
+}
+
 const makeGatewayHarness = Effect.fn("TestGateway.makeHarness")(function* (
   role: "coordinator" | "member" = "coordinator",
+  options?: { readonly useLiveClock?: boolean },
 ) {
-  yield* TestClock.setTime(START_MS);
+  if (options?.useLiveClock !== true) {
+    yield* TestClock.setTime(START_MS);
+  }
   const network = makeNetwork(role);
   const baseLayer = makeMcpTestBaseLayer({ prefix: "t3-pavra-gateway-" });
   const sharedLayer = Layer.mergeAll(
@@ -125,6 +182,7 @@ const makeGatewayHarness = Effect.fn("TestGateway.makeHarness")(function* (
   );
   const env = yield* Layer.build(sharedLayer);
   const requestContext = yield* Effect.context<never>();
+  const config = Context.get(env, ServerConfig.ServerConfig);
   const family = Context.get(env, PavraFamily.PavraFamily);
   const gateway = Context.get(env, PavraFamilyGateway.PavraFamilyGateway);
 
@@ -205,15 +263,20 @@ const makeGatewayHarness = Effect.fn("TestGateway.makeHarness")(function* (
   const runWsRequest = Effect.fn("TestGateway.runWsRequest")(function* (input: {
     readonly leaseToken: string;
     readonly channelId: string;
-    readonly method: "GET" | "POST";
-    readonly path: "/v1/responses" | "/v1/chat/completions" | "/v1/models";
+    readonly method: string;
+    readonly path: string;
+    readonly contentType?: string;
     readonly bodyText?: string;
-    readonly fetchImpl: typeof globalThis.fetch;
+    readonly fetchImpl?: typeof globalThis.fetch;
+    readonly proxyEnv?: Readonly<Record<string, string | undefined>>;
+    readonly tlsCa?: string | Buffer;
   }) {
     const mock = yield* makeMockSocket();
     const fiber = yield* runFamilyGatewaySocket(mock.socket, {
       hostId: network.id,
-      fetch: input.fetchImpl,
+      ...(input.fetchImpl !== undefined ? { fetch: input.fetchImpl } : {}),
+      ...(input.proxyEnv !== undefined ? { env: input.proxyEnv } : {}),
+      ...(input.tlsCa !== undefined ? { tlsCa: input.tlsCa } : {}),
       dnsLookup: async () => [{ address: "104.18.7.192", family: 4 }],
     }).pipe(Effect.provide(env), Effect.scoped, Effect.forkChild);
 
@@ -225,7 +288,7 @@ const makeGatewayHarness = Effect.fn("TestGateway.makeHarness")(function* (
       channelId: input.channelId,
       method: input.method,
       path: input.path,
-      ...(input.method === "POST" ? { contentType: "application/json" } : {}),
+      ...(input.method === "POST" ? { contentType: input.contentType ?? "application/json" } : {}),
       accept: "text/event-stream",
       totalBytes: bodyBytes.byteLength,
     });
@@ -244,12 +307,12 @@ const makeGatewayHarness = Effect.fn("TestGateway.makeHarness")(function* (
     return frames;
   });
 
-  return { env, network, family, gateway, joinMember, callCatalog, runWsRequest };
+  return { env, config, network, family, gateway, joinMember, callCatalog, runWsRequest };
 });
 
 describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
   it.effect(
-    "enforces DPoP binding, single-use replay rejection, active device checks, and admin key preservation",
+    "enforces DPoP binding, single-use replay rejection, active device checks, 60m lease TTL, and admin key preservation",
     () =>
       Effect.gen(function* () {
         const h = yield* makeGatewayHarness("coordinator");
@@ -273,7 +336,7 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
         expect(created.channels).toHaveLength(1);
         const channel = created.channels[0]!;
         expect(channel.hasApiKey).toBe(true);
-        expect(channel.apiKeyHint).toBe("sk-…7654");
+        expect(channel.apiKeyHint).toBe("••••7654");
         expect(JSON.stringify(created)).not.toContain(SECRET_API_KEY);
 
         // Edit without apiKey preserves stored apiKey.
@@ -292,9 +355,9 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
         });
         expect(edited.channels[0]!.name).toBe("Spark OpenAI Pro");
         expect(edited.channels[0]!.hasApiKey).toBe(true);
-        expect(edited.channels[0]!.apiKeyHint).toBe("sk-…7654");
+        expect(edited.channels[0]!.apiKeyHint).toBe("••••7654");
 
-        // Alice receives authorized channel + lease.
+        // Alice receives authorized channel + 60-minute RAM lease.
         const aliceCatalog = yield* h.callCatalog({ key: alice.key, deviceId: alice.deviceId });
         expect(aliceCatalog.status).toBe(200);
         const payload = aliceCatalog.json as PavraFamilyGatewayCatalogResponse;
@@ -302,6 +365,9 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
         expect(payload.channels).toHaveLength(1);
         expect(payload.channels[0]!.id).toBe(channel.id);
         expect(payload.lease.token.startsWith("pfgw_")).toBe(true);
+        expect(Date.parse(payload.lease.expiresAt) - START_MS).toBe(
+          PavraFamilyGateway.PAVRA_FAMILY_GATEWAY_LEASE_TTL_MS,
+        );
         expect(JSON.stringify(payload)).not.toContain(SECRET_API_KEY);
         expect(JSON.stringify(payload)).not.toContain("api.openai.com");
 
@@ -344,7 +410,7 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
   );
 
   it.effect(
-    "streams upstream SSE chunks, enforces model allowlist, RPM/daily limits, instant revocation, and hides secrets on failure",
+    "binds methods to paths, synthesizes GET /v1/models locally, supports /v1/responses/compact, sanitizes POST bodies & 401/403 responses, and decouples usage from secrets file",
     () =>
       Effect.gen(function* () {
         const h = yield* makeGatewayHarness("coordinator");
@@ -356,20 +422,24 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
           protocol: "openai-responses",
           upstreamBaseUrl: "https://api.openai.com/v1",
           apiKey: SECRET_API_KEY,
-          models: [{ id: "gpt-5.4" }],
+          models: [{ id: "gpt-5.4" }, { id: "gpt-5.4-mini" }],
           defaultModel: "gpt-5.4",
           allowedMemberIds: "all",
-          rpmLimit: 2,
-          dailyRequestLimit: 3,
+          rpmLimit: 10,
+          dailyRequestLimit: 20,
           enabled: true,
         });
         const channelId = created.channels[0]!.id;
+        const secretsFilePath = familyGatewayStorePath(h.config.secretsDir);
+        const secretsStatBefore = yield* Effect.promise(() => NodeFSP.lstat(secretsFilePath));
+
         const catalog = yield* h.callCatalog({ key: alice.key, deviceId: alice.deviceId });
         const leaseToken = (catalog.json as PavraFamilyGatewayCatalogResponse).lease.token;
 
         const observedCalls: Array<{
           readonly url: string;
           readonly authHeader: string | null;
+          readonly contentType: string | null;
           readonly body: string;
         }> = [];
         const streamingFetch: typeof globalThis.fetch = async (input, init) => {
@@ -377,6 +447,7 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
           observedCalls.push({
             url: String(input),
             authHeader: headers.get("authorization"),
+            contentType: headers.get("content-type"),
             body: init?.body ? Buffer.from(init.body as Uint8Array).toString("utf8") : "",
           });
           const stream = new ReadableStream<Uint8Array>({
@@ -396,140 +467,410 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
           });
         };
 
-        // 1. Authorized streaming POST /v1/responses succeeds with real API key injected and allowlisted headers only.
+        // 1. GET /v1/models synthesizes local OpenAI list strictly from allowlist and NEVER calls upstream.
+        const modelsFrames = yield* h.runWsRequest({
+          leaseToken,
+          channelId,
+          method: "GET",
+          path: "/v1/models",
+          fetchImpl: async () => {
+            throw new Error("GET /v1/models must never touch upstream");
+          },
+        });
+        expect(modelsFrames[0]).toEqual({
+          type: "response",
+          status: 200,
+          headers: { "content-type": "application/json", "cache-control": "no-store" },
+        });
+        const modelsBody = JSON.parse(
+          modelsFrames
+            .filter(
+              (f): f is Extract<PavraFamilyGatewayWsServerFrame, { type: "chunk" }> =>
+                f.type === "chunk",
+            )
+            .map((f) => Buffer.from(f.data, "base64").toString("utf8"))
+            .join(""),
+        );
+        expect(modelsBody).toEqual({
+          object: "list",
+          data: [
+            { id: "gpt-5.4", object: "model", created: 0, owned_by: "pavra-family" },
+            { id: "gpt-5.4-mini", object: "model", created: 0, owned_by: "pavra-family" },
+          ],
+        });
+        expect(observedCalls).toHaveLength(0);
+
+        // 2. Disallowed (method, path) combinations and removed /v1/chat/completions return 403 denied.
+        for (const bad of [
+          { method: "GET", path: "/v1/responses" },
+          { method: "GET", path: "/v1/responses/compact" },
+          { method: "POST", path: "/v1/models" },
+          { method: "POST", path: "/v1/chat/completions" },
+          { method: "GET", path: "/v1/chat/completions" },
+          { method: "GET", path: "/v1/files" },
+        ]) {
+          const deniedFrames = yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: bad.method,
+            path: bad.path,
+            ...(bad.method === "POST"
+              ? { bodyText: JSON.stringify({ model: "gpt-5.4", input: "x" }) }
+              : {}),
+            fetchImpl: streamingFetch,
+          });
+          expect(deniedFrames[0], `${bad.method} ${bad.path}`).toEqual({
+            type: "error",
+            code: "denied",
+            status: 403,
+            message: "Gateway request is not permitted.",
+          });
+        }
+        expect(observedCalls).toHaveLength(0);
+
+        // 3. POST /v1/responses forces store:false, re-serializes JSON, forces content-type:application/json, and allows Codex tools + safe service_tier.
         const frames = yield* h.runWsRequest({
           leaseToken,
           channelId,
           method: "POST",
           path: "/v1/responses",
-          bodyText: JSON.stringify({ model: "gpt-5.4", input: "hi" }),
+          contentType: "text/plain; charset=utf-8",
+          bodyText: JSON.stringify({
+            model: "gpt-5.4",
+            store: true,
+            service_tier: "auto",
+            tools: [
+              { type: "function", name: "read_file" },
+              { type: "namespace", name: "ns", tools: [{ type: "custom", name: "c1" }] },
+              { type: "web_search" },
+              { type: "web_search_preview" },
+              { type: "web_search_preview_2025_03_11" },
+            ],
+            input: "hi",
+          }),
           fetchImpl: streamingFetch,
         });
         expect(observedCalls).toHaveLength(1);
         expect(observedCalls[0]!.url).toBe("https://api.openai.com/v1/responses");
         expect(observedCalls[0]!.authHeader).toBe(`Bearer ${SECRET_API_KEY}`);
+        expect(observedCalls[0]!.contentType).toBe("application/json");
+        expect(JSON.parse(observedCalls[0]!.body)).toMatchObject({
+          model: "gpt-5.4",
+          store: false,
+          service_tier: "auto",
+          input: "hi",
+        });
         expect(frames[0]).toEqual({
           type: "response",
           status: 200,
           headers: { "content-type": "text/event-stream", "x-request-id": "req_123" },
         });
-        const chunks = frames
-          .filter(
-            (f): f is Extract<PavraFamilyGatewayWsServerFrame, { type: "chunk" }> =>
-              f.type === "chunk",
-          )
-          .map((f) => Buffer.from(f.data, "base64").toString("utf8"))
-          .join("");
-        expect(chunks).toBe("data: hello\n\ndata: [DONE]\n\n");
         expect(frames.at(-1)).toEqual({ type: "end" });
 
-        // 2. Unauthorized model rejected with denied / 403 before hitting upstream.
-        const deniedModel = yield* h.runWsRequest({
+        // 4. POST /v1/responses/compact works with identical model allowlist + body sanitization.
+        const compactFrames = yield* h.runWsRequest({
           leaseToken,
           channelId,
           method: "POST",
-          path: "/v1/responses",
-          bodyText: JSON.stringify({ model: "o3-pro", input: "hi" }),
+          path: "/v1/responses/compact",
+          bodyText: JSON.stringify({ model: "gpt-5.4-mini", store: true, input: [] }),
           fetchImpl: streamingFetch,
         });
-        expect(deniedModel).toEqual([
+        expect(compactFrames.at(-1)).toEqual({ type: "end" });
+        expect(observedCalls[1]!.url).toBe("https://api.openai.com/v1/responses/compact");
+        expect(JSON.parse(observedCalls[1]!.body)).toEqual({
+          model: "gpt-5.4-mini",
+          store: false,
+          input: [],
+        });
+
+        // 5. Disallowed top-level fields, priority service_tier, and hosted owner-resource tools are rejected with 403 denied.
+        const disallowedBodies = [
+          { model: "gpt-5.4", previous_response_id: "resp_owner_1", input: "hi" },
+          { model: "gpt-5.4", conversation: "conv_owner_1", input: "hi" },
+          { model: "gpt-5.4", prompt: { id: "pmpt_owner_1" }, input: "hi" },
+          { model: "gpt-5.4", background: true, input: "hi" },
+          { model: "gpt-5.4", service_tier: "priority", input: "hi" },
+          { model: "gpt-5.4", tools: [{ type: "file_search" }], input: "hi" },
+          { model: "gpt-5.4", tools: [{ type: "code_interpreter" }], input: "hi" },
+          { model: "gpt-5.4", tools: [{ type: "mcp", server_url: "https://x" }], input: "hi" },
+          { model: "gpt-5.4", tools: [{ type: "image_generation" }], input: "hi" },
+          { model: "gpt-5.4", tools: [{ type: "computer_use_preview" }], input: "hi" },
+          { model: "gpt-5.4", tools: [{ type: "unknown_hosted_tool" }], input: "hi" },
           {
+            model: "gpt-5.4",
+            tools: [{ type: "namespace", name: "ns", tools: [{ type: "file_search" }] }],
+            input: "hi",
+          },
+          { model: "o3-pro", input: "hi" },
+          { input: "missing model" },
+        ];
+        for (const payloadObj of disallowedBodies) {
+          const rejected = yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: "POST",
+            path: "/v1/responses",
+            bodyText: JSON.stringify(payloadObj),
+            fetchImpl: streamingFetch,
+          });
+          expect(rejected[0], JSON.stringify(payloadObj)).toEqual({
+            type: "error",
+            code: "denied",
+            status: 403,
+            message: "Gateway request is not permitted.",
+          });
+        }
+        expect(observedCalls).toHaveLength(2);
+
+        // 6. Upstream 401/403 bodies are replaced with safe generic JSON error and never echo upstream key prefixes.
+        for (const status of [401, 403] as const) {
+          const authErrFrames = yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: "POST",
+            path: "/v1/responses",
+            bodyText: JSON.stringify({ model: "gpt-5.4", input: "auth-err" }),
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  error: {
+                    message: `Incorrect API key provided: sk-proj-leaked-prefix***7654`,
+                    type: "invalid_request_error",
+                  },
+                }),
+                { status, headers: { "content-type": "application/json" } },
+              ),
+          });
+          expect(authErrFrames[0]).toEqual({
+            type: "response",
+            status,
+            headers: { "content-type": "application/json", "cache-control": "no-store" },
+          });
+          const errBody = authErrFrames
+            .filter(
+              (f): f is Extract<PavraFamilyGatewayWsServerFrame, { type: "chunk" }> =>
+                f.type === "chunk",
+            )
+            .map((f) => Buffer.from(f.data, "base64").toString("utf8"))
+            .join("");
+          expect(JSON.parse(errBody)).toEqual({
+            error: {
+              message: "Upstream provider authentication failed.",
+              type: "gateway_error",
+            },
+          });
+          expect(errBody).not.toContain("sk-proj-leaked-prefix");
+          expect(authErrFrames.at(-1)).toEqual({ type: "end" });
+        }
+
+        // 7. POST requests must NOT rewrite secretsDir/pavra-family-gateway.json; usage flushes to stateDir/pavra-family-gateway-usage.json.
+        const secretsStatAfter = yield* Effect.promise(() => NodeFSP.lstat(secretsFilePath));
+        expect(secretsStatAfter.ino).toBe(secretsStatBefore.ino);
+        expect(secretsStatAfter.mtimeMs).toBe(secretsStatBefore.mtimeMs);
+
+        const adminState = yield* h.gateway.admin({ action: "list" });
+        expect(adminState.usage).toHaveLength(2);
+        const gpt54Usage = adminState.usage.find((row) => row.model === "gpt-5.4");
+        expect(gpt54Usage).toMatchObject({ requestsToday: 3, requestsTotal: 3 });
+
+        // Debounced flush writes usage to stateDir/pavra-family-gateway-usage.json after 5s.
+        yield* TestClock.adjust("5 seconds");
+        const usagePath = familyGatewayUsageStorePath(h.config.stateDir);
+        yield* Effect.promise(() =>
+          expect
+            .poll(() => NodeFSP.readFile(usagePath, "utf8").catch(() => null), { timeout: 2_000 })
+            .not.toBeNull(),
+        );
+        const usageFileRaw = yield* Effect.promise(() => NodeFSP.readFile(usagePath, "utf8"));
+        expect(usageFileRaw).toContain("gpt-5.4");
+        expect(usageFileRaw).not.toContain(SECRET_API_KEY);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "authenticates open frame BEFORE reading body chunks, enforces 12-stream cap without charging usage, and enforces RPM/daily limits + 60m lease expiry",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeGatewayHarness("coordinator");
+        const alice = yield* h.joinMember("Alice");
+
+        const created = yield* h.gateway.admin({
+          action: "upsert",
+          name: "Cap & Limits",
+          protocol: "openai-responses",
+          upstreamBaseUrl: "https://api.openai.com/v1",
+          apiKey: SECRET_API_KEY,
+          models: [{ id: "gpt-5.4" }],
+          defaultModel: "gpt-5.4",
+          allowedMemberIds: "all",
+          rpmLimit: 2,
+          dailyRequestLimit: 3,
+          enabled: true,
+        });
+        const channelId = created.channels[0]!.id;
+        const catalog = yield* h.callCatalog({ key: alice.key, deviceId: alice.deviceId });
+        const leaseToken = (catalog.json as PavraFamilyGatewayCatalogResponse).lease.token;
+
+        // 1. Unauthorized caller is rejected immediately after `open` WITHOUT ever sending chunk/end!
+        const badAuthMock = yield* makeMockSocket();
+        const badAuthFiber = yield* runFamilyGatewaySocket(badAuthMock.socket, {
+          hostId: h.network.id,
+          fetch: async () => {
+            throw new Error("must not call upstream");
+          },
+          dnsLookup: async () => [{ address: "104.18.7.192", family: 4 }],
+        }).pipe(Effect.provide(h.env), Effect.scoped, Effect.forkChild);
+
+        yield* badAuthMock.sendJson({
+          type: "open",
+          hostId: h.network.id,
+          leaseToken: "pfgw_invalid_lease_token",
+          channelId,
+          method: "POST",
+          path: "/v1/responses",
+          contentType: "application/json",
+          totalBytes: 1024 * 1024,
+        });
+        const immediateErr = yield* badAuthMock.nextOut();
+        expect(immediateErr).toEqual({
+          kind: "frame",
+          frame: {
             type: "error",
             code: "denied",
             status: 403,
             message: "Gateway request is not permitted.",
           },
-        ]);
-        expect(observedCalls).toHaveLength(1);
+        });
+        const immediateClose = yield* badAuthMock.nextOut();
+        expect(immediateClose).toMatchObject({ kind: "close", code: 1008 });
+        yield* Fiber.await(badAuthFiber);
 
-        // 3. Missing model rejected with denied / 403.
-        const missingModel = yield* h.runWsRequest({
+        // 2. Total concurrent stream budget is capped at 12 (< 32 relay family cap) and 4 per member.
+        const heldSlots: Array<PavraFamilyGateway.GatewayStreamSlot> = [];
+        const membersToFill =
+          PavraFamilyGateway.PAVRA_FAMILY_GATEWAY_MAX_TOTAL_STREAMS /
+          PavraFamilyGateway.PAVRA_FAMILY_GATEWAY_MAX_CONCURRENT_STREAMS_PER_MEMBER;
+        for (let m = 0; m < membersToFill; m += 1) {
+          for (
+            let s = 0;
+            s < PavraFamilyGateway.PAVRA_FAMILY_GATEWAY_MAX_CONCURRENT_STREAMS_PER_MEMBER;
+            s += 1
+          ) {
+            const slot = h.gateway.acquireStreamSlot({
+              memberId: `member-${m}`,
+              deviceId: `device-${m}`,
+              onRevoked: () => undefined,
+            });
+            expect(slot).not.toBeNull();
+            heldSlots.push(slot!);
+          }
+          // 5th slot for same member is rejected even if global slots remain.
+          expect(
+            h.gateway.acquireStreamSlot({
+              memberId: `member-${m}`,
+              deviceId: `device-${m}`,
+              onRevoked: () => undefined,
+            }),
+          ).toBeNull();
+        }
+        expect(heldSlots).toHaveLength(PavraFamilyGateway.PAVRA_FAMILY_GATEWAY_MAX_TOTAL_STREAMS);
+        // 13th global stream (even for a 4th member, Alice!) is rejected with 429 and records zero usage!
+        const cappedFrames = yield* h.runWsRequest({
           leaseToken,
           channelId,
           method: "POST",
           path: "/v1/responses",
-          bodyText: JSON.stringify({ input: "hi" }),
-          fetchImpl: streamingFetch,
+          bodyText: JSON.stringify({ model: "gpt-5.4", input: "capped" }),
+          fetchImpl: async () => new Response("ok"),
         });
-        expect(missingModel[0]).toMatchObject({ type: "error", code: "denied", status: 403 });
+        expect(cappedFrames[0]).toMatchObject({ type: "error", code: "limit", status: 429 });
+        expect((yield* h.gateway.admin({ action: "list" })).usage).toEqual([]);
 
-        // 4. Upstream error never leaks apiKey or upstreamBaseUrl.
-        const upstreamFailFrames = yield* h.runWsRequest({
-          leaseToken,
-          channelId,
-          method: "POST",
-          path: "/v1/responses",
-          bodyText: JSON.stringify({ model: "gpt-5.4", input: "fail" }),
-          fetchImpl: async () => {
-            throw new Error(`connect failed to https://api.openai.com/v1 with ${SECRET_API_KEY}`);
-          },
-        });
-        expect(upstreamFailFrames[0]).toMatchObject({
-          type: "error",
-          code: "unavailable",
-          status: 502,
-        });
-        expect(JSON.stringify(upstreamFailFrames)).not.toContain(SECRET_API_KEY);
-        expect(JSON.stringify(upstreamFailFrames)).not.toContain("api.openai.com");
+        for (const slot of heldSlots) h.gateway.releaseStreamSlot(slot);
 
-        // 5. RPM limit (2/min) blocks 3rd request in same minute with limit / 429.
-        const rpmLimited = yield* h.runWsRequest({
-          leaseToken,
-          channelId,
-          method: "POST",
-          path: "/v1/responses",
-          bodyText: JSON.stringify({ model: "gpt-5.4", input: "3rd" }),
-          fetchImpl: streamingFetch,
-        });
-        expect(rpmLimited[0]).toMatchObject({ type: "error", code: "limit", status: 429 });
+        // 3. RPM (2/min) & daily (3/day) limits enforced cleanly.
+        const okFetch: typeof globalThis.fetch = async () =>
+          new Response("data: [DONE]\n\n", {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        expect(
+          (yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: "POST",
+            path: "/v1/responses",
+            bodyText: JSON.stringify({ model: "gpt-5.4", input: "1" }),
+            fetchImpl: okFetch,
+          })).at(-1),
+        ).toEqual({ type: "end" });
+        expect(
+          (yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: "POST",
+            path: "/v1/responses",
+            bodyText: JSON.stringify({ model: "gpt-5.4", input: "2" }),
+            fetchImpl: okFetch,
+          })).at(-1),
+        ).toEqual({ type: "end" });
+        expect(
+          (yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: "POST",
+            path: "/v1/responses",
+            bodyText: JSON.stringify({ model: "gpt-5.4", input: "3-rpm" }),
+            fetchImpl: okFetch,
+          }))[0],
+        ).toMatchObject({ type: "error", code: "limit", status: 429 });
 
-        // 6. Advance clock 61s -> RPM resets, 3rd daily request succeeds, 4th hits dailyRequestLimit (3).
         yield* TestClock.adjust("61 seconds");
-        const thirdOk = yield* h.runWsRequest({
-          leaseToken,
-          channelId,
-          method: "POST",
-          path: "/v1/responses",
-          bodyText: JSON.stringify({ model: "gpt-5.4", input: "3rd-daily" }),
-          fetchImpl: streamingFetch,
-        });
-        expect(thirdOk.at(-1)).toEqual({ type: "end" });
+        expect(
+          (yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: "POST",
+            path: "/v1/responses",
+            bodyText: JSON.stringify({ model: "gpt-5.4", input: "3-daily" }),
+            fetchImpl: okFetch,
+          })).at(-1),
+        ).toEqual({ type: "end" });
 
         yield* TestClock.adjust("61 seconds");
-        const dailyLimited = yield* h.runWsRequest({
-          leaseToken,
-          channelId,
-          method: "POST",
-          path: "/v1/responses",
-          bodyText: JSON.stringify({ model: "gpt-5.4", input: "4th-daily" }),
-          fetchImpl: streamingFetch,
-        });
-        expect(dailyLimited[0]).toMatchObject({ type: "error", code: "limit", status: 429 });
+        expect(
+          (yield* h.runWsRequest({
+            leaseToken,
+            channelId,
+            method: "POST",
+            path: "/v1/responses",
+            bodyText: JSON.stringify({ model: "gpt-5.4", input: "4-daily" }),
+            fetchImpl: okFetch,
+          }))[0],
+        ).toMatchObject({ type: "error", code: "limit", status: 429 });
 
-        // Usage ledger recorded 3 requests for Alice + gpt-5.4.
-        const adminState = yield* h.gateway.admin({ action: "list" });
-        expect(adminState.usage).toHaveLength(1);
-        expect(adminState.usage[0]).toMatchObject({
-          channelId,
-          memberId: alice.memberId,
-          model: "gpt-5.4",
-          requestsToday: 3,
-          requestsTotal: 3,
-        });
-
-        // 7. Instant revocation mid-lease rejects immediately even before lease TTL expires.
-        yield* h.family.admin({
-          action: "revokeMember",
-          memberId: alice.memberId,
-        });
-        const afterRevoke = yield* h.runWsRequest({
+        // 4. Lease remains valid at 55m, expires at 60m.
+        yield* TestClock.adjust("53 minutes");
+        const modelsBeforeExpiry = yield* h.runWsRequest({
           leaseToken,
           channelId,
           method: "GET",
           path: "/v1/models",
-          fetchImpl: streamingFetch,
+          fetchImpl: okFetch,
         });
-        expect(afterRevoke[0]).toMatchObject({ type: "error", code: "revoked", status: 403 });
+        // Daily limit hit on GET /v1/models confirms lease is still valid (not expired) at 55m.
+        expect(modelsBeforeExpiry[0]).toMatchObject({ type: "error", code: "limit", status: 429 });
+
+        yield* TestClock.adjust("6 minutes");
+        const afterExpiry = yield* h.runWsRequest({
+          leaseToken,
+          channelId,
+          method: "GET",
+          path: "/v1/models",
+          fetchImpl: okFetch,
+        });
+        expect(afterExpiry[0]).toMatchObject({ type: "error", code: "expired", status: 401 });
       }).pipe(Effect.scoped),
   );
 
@@ -598,11 +939,12 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
   );
 
   it.effect(
-    "rejects disallowed paths and immediately aborts in-flight streams when a device is revoked mid-stream",
+    "immediately aborts requests when a device is revoked between open and body end or mid-stream",
     () =>
       Effect.gen(function* () {
         const h = yield* makeGatewayHarness("coordinator");
         const alice = yield* h.joinMember("Alice");
+        const bob = yield* h.joinMember("Bob");
         const created = yield* h.gateway.admin({
           action: "upsert",
           name: "Midstream Revoke Test",
@@ -617,44 +959,56 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
           enabled: true,
         });
         const channelId = created.channels[0]!.id;
-        const catalog = yield* h.callCatalog({ key: alice.key, deviceId: alice.deviceId });
-        const leaseToken = (catalog.json as PavraFamilyGatewayCatalogResponse).lease.token;
+        const aliceCatalog = yield* h.callCatalog({ key: alice.key, deviceId: alice.deviceId });
+        const aliceLease = (aliceCatalog.json as PavraFamilyGatewayCatalogResponse).lease.token;
+        const bobCatalog = yield* h.callCatalog({ key: bob.key, deviceId: bob.deviceId });
+        const bobLease = (bobCatalog.json as PavraFamilyGatewayCatalogResponse).lease.token;
 
-        // Disallowed path (/v1/files) is rejected on open frame without touching upstream.
-        let upstreamCalled = false;
-        const badPathMock = yield* makeMockSocket();
-        const badPathFiber = yield* runFamilyGatewaySocket(badPathMock.socket, {
+        // 1. Revocation arriving between `open` auth and `end` aborts before upstream is ever called.
+        let upstreamCalledForBob = false;
+        const bobMock = yield* makeMockSocket();
+        const bobFiber = yield* runFamilyGatewaySocket(bobMock.socket, {
           hostId: h.network.id,
           fetch: async () => {
-            upstreamCalled = true;
+            upstreamCalledForBob = true;
             return new Response("ok");
           },
           dnsLookup: async () => [{ address: "104.18.7.192", family: 4 }],
         }).pipe(Effect.provide(h.env), Effect.scoped, Effect.forkChild);
 
-        yield* badPathMock.sendJson({
+        const bobBody = Buffer.from(JSON.stringify({ model: "gpt-5.4", input: "bob" }), "utf8");
+        yield* bobMock.sendJson({
           type: "open",
           hostId: h.network.id,
-          leaseToken,
+          leaseToken: bobLease,
           channelId,
-          method: "GET",
-          path: "/v1/files",
-          totalBytes: 0,
+          method: "POST",
+          path: "/v1/responses",
+          contentType: "application/json",
+          totalBytes: bobBody.byteLength,
         });
-        const badPathOut = yield* badPathMock.nextOut();
-        expect(badPathOut).toEqual({
+        yield* Effect.yieldNow;
+        yield* h.family.admin({
+          action: "revokeDevice",
+          memberId: bob.memberId,
+          deviceId: bob.deviceId,
+        });
+        yield* bobMock.sendJson({ type: "chunk", data: bobBody.toString("base64") });
+        yield* bobMock.sendJson({ type: "end" });
+        const bobOut = yield* bobMock.nextOut();
+        expect(bobOut).toEqual({
           kind: "frame",
           frame: {
             type: "error",
-            code: "invalid",
-            status: 400,
-            message: "Gateway open frame is required.",
+            code: "revoked",
+            status: 403,
+            message: "Family access has been revoked.",
           },
         });
-        expect(upstreamCalled).toBe(false);
-        yield* Fiber.await(badPathFiber);
+        expect(upstreamCalledForBob).toBe(false);
+        yield* Fiber.await(bobFiber);
 
-        // Mid-stream device revocation aborts the active upstream fetch and emits revoked error frame.
+        // 2. Mid-stream device revocation aborts the active upstream fetch and emits revoked error frame.
         const upstreamStarted = yield* Deferred.make<void>();
         const upstreamAborted = yield* Deferred.make<void>();
         const stallingFetch: typeof globalThis.fetch = (_input, init) =>
@@ -681,7 +1035,7 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
         yield* mock.sendJson({
           type: "open",
           hostId: h.network.id,
-          leaseToken,
+          leaseToken: aliceLease,
           channelId,
           method: "POST",
           path: "/v1/responses",
@@ -711,4 +1065,238 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
         yield* Fiber.await(fiber);
       }).pipe(Effect.scoped),
   );
+
+  it.live(
+    "verifies real HTTPS TLS SNI, certificate validation, pinned DNS lookup ({ all: true } and single), and EnvHttpProxyAgent CONNECT tunneling",
+    () =>
+      Effect.gen(function* () {
+        const targetHost = "api.gateway.test";
+        const { key, cert } = yield* Effect.promise(() =>
+          generateSelfSignedCertForHost(targetHost),
+        );
+
+        let observedSni: string | undefined;
+        let observedBody = "";
+        let observedContentType: string | undefined;
+        const httpsServer = NodeHttps.createServer({ key, cert }, (req, res) => {
+          observedSni = (req.socket as { servername?: string }).servername;
+          observedContentType = req.headers["content-type"];
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            observedBody = Buffer.concat(chunks).toString("utf8");
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, sni: observedSni }));
+          });
+        });
+        yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<void>((resolve) => httpsServer.listen(0, "127.0.0.1", () => resolve())),
+          ),
+          () =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  httpsServer.close(() => resolve());
+                  httpsServer.closeAllConnections();
+                }),
+            ),
+        );
+        const httpsPort = (httpsServer.address() as { port: number }).port;
+
+        // 1. Verify pinned lookup callback handles both `{ all: true }` and single-address callers.
+        const pinnedLookup = createPinnedDnsLookup([
+          { address: "127.0.0.1", family: 4 },
+          { address: "198.18.0.5", family: 4 },
+        ]);
+        const allResult = yield* Effect.promise(
+          () =>
+            new Promise<unknown>((resolve, reject) =>
+              pinnedLookup(targetHost, { all: true }, (err, addresses) =>
+                err ? reject(err) : resolve(addresses),
+              ),
+            ),
+        );
+        expect(allResult).toEqual([
+          { address: "127.0.0.1", family: 4 },
+          { address: "198.18.0.5", family: 4 },
+        ]);
+        const singleResult = yield* Effect.promise(
+          () =>
+            new Promise<unknown>((resolve, reject) =>
+              pinnedLookup(targetHost, undefined, (err, address, family) =>
+                err ? reject(err) : resolve({ address, family }),
+              ),
+            ),
+        );
+        expect(singleResult).toEqual({ address: "127.0.0.1", family: 4 });
+
+        // 2. Real undiciFetch + createPinnedHttpsDispatcher verifies SNI + CA cert + pinned lookup (`{ all: true }`).
+        const dispatcher = createPinnedHttpsDispatcher([{ address: "127.0.0.1", family: 4 }], {
+          ca: cert,
+        });
+        try {
+          const okRes = yield* Effect.promise(() =>
+            undiciFetch(`https://${targetHost}:${httpsPort}/v1/responses`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ model: "gpt-5.4", store: false }),
+              redirect: "error",
+              dispatcher,
+            }),
+          );
+          expect(okRes.status).toBe(200);
+          expect(yield* Effect.promise(() => okRes.json())).toEqual({
+            ok: true,
+            sni: targetHost,
+          });
+          expect(observedSni).toBe(targetHost);
+
+          // Wrong hostname against the same cert/IP MUST fail TLS verification.
+          const wrongHostFailed = yield* Effect.promise(() =>
+            undiciFetch(`https://wrong.gateway.test:${httpsPort}/v1/responses`, {
+              method: "POST",
+              body: "{}",
+              redirect: "error",
+              dispatcher,
+            }).then(
+              () => false,
+              () => true,
+            ),
+          );
+          expect(wrongHostFailed).toBe(true);
+        } finally {
+          yield* Effect.promise(() => dispatcher.close());
+        }
+
+        // Untrusted cert (without test CA) MUST fail TLS verification.
+        const untrustedDispatcher = createPinnedHttpsDispatcher([
+          { address: "127.0.0.1", family: 4 },
+        ]);
+        try {
+          const untrustedFailed = yield* Effect.promise(() =>
+            undiciFetch(`https://${targetHost}:${httpsPort}/v1/responses`, {
+              method: "POST",
+              body: "{}",
+              redirect: "error",
+              dispatcher: untrustedDispatcher,
+            }).then(
+              () => false,
+              () => true,
+            ),
+          );
+          expect(untrustedFailed).toBe(true);
+        } finally {
+          yield* Effect.promise(() => untrustedDispatcher.close());
+        }
+
+        // 3. Explicit HTTP CONNECT proxy + EnvHttpProxyAgent + NO_PROXY handling end-to-end through runFamilyGatewaySocket.
+        let observedConnectTarget: string | undefined;
+        const proxyServer = NodeHttp.createServer((_req, res) => {
+          res.writeHead(405);
+          res.end();
+        });
+        proxyServer.on("connect", (req, clientSocket, head) => {
+          observedConnectTarget = req.url;
+          const upstreamSocket = NodeNet.connect(httpsPort, "127.0.0.1", () => {
+            clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            if (head.length > 0) upstreamSocket.write(head);
+            upstreamSocket.pipe(clientSocket);
+            clientSocket.pipe(upstreamSocket);
+          });
+          upstreamSocket.on("error", () => clientSocket.destroy());
+          clientSocket.on("error", () => upstreamSocket.destroy());
+        });
+        yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve())),
+          ),
+          () =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  proxyServer.close(() => resolve());
+                  proxyServer.closeAllConnections();
+                }),
+            ),
+        );
+        const proxyPort = (proxyServer.address() as { port: number }).port;
+        const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+        expect(
+          shouldUseExplicitEnvProxy(new URL(`https://${targetHost}/v1/responses`), {
+            HTTPS_PROXY: proxyUrl,
+          }),
+        ).toBe(true);
+        expect(
+          shouldUseExplicitEnvProxy(new URL(`https://${targetHost}/v1/responses`), {
+            HTTPS_PROXY: proxyUrl,
+            NO_PROXY: targetHost,
+          }),
+        ).toBe(false);
+        expect(
+          shouldUseExplicitEnvProxy(new URL("https://93.184.216.34/v1/responses"), {
+            HTTPS_PROXY: proxyUrl,
+          }),
+        ).toBe(false);
+
+        const h = yield* makeGatewayHarness("coordinator", { useLiveClock: true });
+        const alice = yield* h.joinMember("Alice");
+        const created = yield* h.gateway.admin({
+          action: "upsert",
+          name: "Proxied HTTPS",
+          protocol: "openai-responses",
+          upstreamBaseUrl: `https://${targetHost}/v1`,
+          apiKey: SECRET_API_KEY,
+          models: [{ id: "gpt-5.4" }],
+          defaultModel: "gpt-5.4",
+          allowedMemberIds: "all",
+          rpmLimit: 30,
+          dailyRequestLimit: 100,
+          enabled: true,
+        });
+        const catalog = yield* h.callCatalog({ key: alice.key, deviceId: alice.deviceId });
+        const leaseToken = (catalog.json as PavraFamilyGatewayCatalogResponse).lease.token;
+
+        const proxyFrames = yield* h.runWsRequest({
+          leaseToken,
+          channelId: created.channels[0]!.id,
+          method: "POST",
+          path: "/v1/responses",
+          bodyText: JSON.stringify({ model: "gpt-5.4", store: true, input: "via-proxy" }),
+          proxyEnv: { HTTPS_PROXY: proxyUrl },
+          tlsCa: cert,
+        });
+        expect(observedConnectTarget).toBe(`${targetHost}:443`);
+        expect(observedContentType).toBe("application/json");
+        expect(JSON.parse(observedBody)).toEqual({
+          model: "gpt-5.4",
+          store: false,
+          input: "via-proxy",
+        });
+        expect(proxyFrames[0]).toMatchObject({ type: "response", status: 200 });
+        expect(proxyFrames.at(-1)).toEqual({ type: "end" });
+      }).pipe(Effect.scoped),
+  );
+
+  it("sanitizes duplicate-key/whitespace JSON and rejects malformed bodies cleanly", () => {
+    const ok = sanitizeGatewayPostBody(
+      Buffer.from('  { "model": "gpt-5.4", "store": true, "input": "hello" }  ', "utf8"),
+    );
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.model).toBe("gpt-5.4");
+      expect(ok.bodyBytes.toString("utf8")).toBe(
+        '{"model":"gpt-5.4","store":false,"input":"hello"}',
+      );
+    }
+
+    const badJson = sanitizeGatewayPostBody(Buffer.from("{bad", "utf8"));
+    expect(badJson).toMatchObject({ ok: false, code: "invalid", status: 400 });
+
+    const arrayBody = sanitizeGatewayPostBody(Buffer.from("[]", "utf8"));
+    expect(arrayBody).toMatchObject({ ok: false, code: "invalid", status: 400 });
+  });
 });

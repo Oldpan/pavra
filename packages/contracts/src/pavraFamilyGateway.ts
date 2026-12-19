@@ -7,16 +7,16 @@ import { ProviderInstanceId } from "./providerInstance.ts";
 
 export const PAVRA_FAMILY_GATEWAY_CATALOG_PATH = "/api/pavra/family/gateway/catalog";
 export const PAVRA_FAMILY_GATEWAY_WS_PATH = "/api/pavra/family/gateway/ws";
-export const PAVRA_FAMILY_PROVIDER_PREFIX = "pavra-family:";
+export const PAVRA_FAMILY_PROVIDER_PREFIX = "pavra-family-";
 export const PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES = 8 * 1024;
-export const PAVRA_FAMILY_GATEWAY_MAX_REQUEST_BYTES = 4 * 1024 * 1024;
+export const PAVRA_FAMILY_GATEWAY_MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 export const PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES = 256 * 1024;
 export const PAVRA_FAMILY_GATEWAY_MAX_CHUNK_BYTES = 64 * 1024;
 export const PAVRA_FAMILY_GATEWAY_MAX_CHANNELS = 32;
 export const PAVRA_FAMILY_GATEWAY_MAX_MODELS = 50;
 const PAVRA_FAMILY_GATEWAY_ALLOWED_PATHS = [
   "/v1/responses",
-  "/v1/chat/completions",
+  "/v1/responses/compact",
   "/v1/models",
 ] as const;
 
@@ -118,6 +118,16 @@ export type PavraFamilyGatewayPath = typeof PavraFamilyGatewayPath.Type;
 
 export const PavraFamilyGatewayMethod = Schema.Literals(["GET", "POST"]);
 export type PavraFamilyGatewayMethod = typeof PavraFamilyGatewayMethod.Type;
+
+export function isAllowedPavraFamilyGatewayMethodPath(
+  method: string,
+  path: string,
+): path is PavraFamilyGatewayPath {
+  return (
+    (method === "POST" && (path === "/v1/responses" || path === "/v1/responses/compact")) ||
+    (method === "GET" && path === "/v1/models")
+  );
+}
 
 export const PavraFamilyGatewayModel = Schema.Struct({
   id: gatewayModelId,
@@ -294,6 +304,8 @@ export const PavraFamilyGatewayLocalResult = Schema.Struct({
   syncedInstanceIds: Schema.Array(ProviderInstanceId),
   leaseExpiresAt: Schema.NullOr(gatewayUtcTime),
   lastError: Schema.NullOr(Schema.String.check(Schema.isMaxLength(256))),
+  needsResync: Schema.optionalKey(Schema.Boolean),
+  resyncNonce: Schema.optionalKey(NonNegativeInt),
 });
 export type PavraFamilyGatewayLocalResult = typeof PavraFamilyGatewayLocalResult.Type;
 

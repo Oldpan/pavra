@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   familyGatewayStore,
   familyGatewayStorePath,
+  familyGatewayUsageStore,
+  familyGatewayUsageStorePath,
   isBlockedIpAddress,
   maskApiKeyHint,
   projectChannelAdmin,
@@ -93,9 +95,36 @@ describe("PavraFamilyGatewayStore", () => {
 
     const adminView = projectChannelAdmin(reloaded.channels[0]!);
     expect(adminView.hasApiKey).toBe(true);
+    expect(adminView.apiKeyHint).toBe("••••7890");
     expect(adminView.apiKeyHint).toBe(maskApiKeyHint(channel.apiKey));
     expect("apiKey" in adminView).toBe(false);
     expect(JSON.stringify(adminView)).not.toContain(channel.apiKey);
+
+    // Keys shorter than 12 chars reveal zero characters; >= 12 chars show only last 4 without prefix.
+    expect(maskApiKeyHint("")).toBeNull();
+    expect(maskApiKeyHint("   ")).toBeNull();
+    expect(maskApiKeyHint("sk-short")).toBe("••••");
+    expect(maskApiKeyHint("12345678901")).toBe("••••");
+    expect(maskApiKeyHint("123456789012")).toBe("••••9012");
+
+    // Separate usage store persists in stateDir independently of secretsDir.
+    const stateDir = NodePath.dirname(secretsDir);
+    const usageStore = familyGatewayUsageStore(stateDir);
+    expect(await usageStore.read(COORDINATOR_ID)).toBeNull();
+    await usageStore.write(COORDINATOR_ID, [
+      {
+        channelId: CHANNEL_ID,
+        memberId: "22222222-2222-4222-8222-222222222222",
+        model: "gpt-5.4",
+        dayKey: "2026-12-19",
+        requestsToday: 2,
+        requestsTotal: 5,
+        lastUsedAt: NOW_ISO,
+      },
+    ]);
+    const usageStat = await NodeFSP.lstat(familyGatewayUsageStorePath(stateDir));
+    expect(usageStat.mode & 0o777).toBe(0o600);
+    expect(await usageStore.read(COORDINATOR_ID)).toHaveLength(1);
 
     const publicView = projectChannelPublic(reloaded.channels[0]!);
     expect("apiKey" in publicView).toBe(false);
@@ -191,6 +220,9 @@ describe("PavraFamilyGateway SSRF validation", () => {
       "https://[fe80::1]/v1",
       "https://[::ffff:127.0.0.1]/v1",
       "https://[::ffff:169.254.169.254]/v1",
+      "https://198.18.0.1/v1",
+      "https://198.19.255.254/v1",
+      "https://[2001::1]/v1",
       "https://2130706433/v1",
     ];
     for (const candidate of disallowed) {
@@ -199,8 +231,13 @@ describe("PavraFamilyGateway SSRF validation", () => {
 
     expect(isBlockedIpAddress("93.184.216.34")).toBe(false);
     expect(isBlockedIpAddress("2606:4700:4700::1111")).toBe(false);
+    expect(isBlockedIpAddress("198.18.0.1")).toBe(true);
+    expect(isBlockedIpAddress("198.19.12.34", { allowFakeIp: true })).toBe(false);
+    expect(isBlockedIpAddress("::ffff:198.18.0.1", { allowFakeIp: true })).toBe(true);
     expect(isBlockedIpAddress("::ffff:10.0.0.1")).toBe(true);
     expect(isBlockedIpAddress("64:ff9b::169.254.169.254")).toBe(true);
+    expect(isBlockedIpAddress("2001:0:4136:e378:8000:63bf:3fff:fdd2")).toBe(true);
+    expect(isBlockedIpAddress("2001::1")).toBe(true);
   });
 
   it("permits explicit http://127.0.0.1:<port> and http://[::1]:<port> only when allowLoopbackUpstream is true", () => {
@@ -233,14 +270,52 @@ describe("PavraFamilyGateway SSRF validation", () => {
     );
     expect(blockedV6Mapped.ok).toBe(false);
 
+    const blockedTeredo = await resolveAndValidateGatewayUpstream(
+      "https://teredo.example.com/v1",
+      false,
+      async () => [{ address: "2001:0:4136:e378:8000:63bf:3fff:fdd2", family: 6 }],
+    );
+    expect(blockedTeredo.ok).toBe(false);
+
+    // DNS-resolved 198.18.0.0/15 (Clash/Surge TUN fake-IP) is permitted ONLY for a valid public
+    // HTTPS named hostname, never as a raw literal or IPv6-mapped address.
+    const fakeIpAllowed = await resolveAndValidateGatewayUpstream(
+      "https://api.openai.com/v1",
+      false,
+      async () => [{ address: "198.18.0.42", family: 4 }],
+    );
+    expect(fakeIpAllowed.ok).toBe(true);
+    if (fakeIpAllowed.ok) {
+      expect(fakeIpAllowed.resolvedAddresses).toEqual([{ address: "198.18.0.42", family: 4 }]);
+    }
+    const fakeIpLiteralBlocked = await resolveAndValidateGatewayUpstream(
+      "https://198.18.0.42/v1",
+      false,
+    );
+    expect(fakeIpLiteralBlocked.ok).toBe(false);
+    const fakeIpMappedV6Blocked = await resolveAndValidateGatewayUpstream(
+      "https://api.openai.com/v1",
+      false,
+      async () => [{ address: "::ffff:198.18.0.42", family: 6 }],
+    );
+    expect(fakeIpMappedV6Blocked.ok).toBe(false);
+
+    // Multi-record DNS responses pin ALL validated addresses.
     const allowed = await resolveAndValidateGatewayUpstream(
       "https://api.openai.com/v1",
       false,
-      async () => [{ address: "104.18.7.192", family: 4 }],
+      async () => [
+        { address: "104.18.7.192", family: 4 },
+        { address: "2606:4700::6812:7c0", family: 6 },
+      ],
     );
     expect(allowed.ok).toBe(true);
     if (allowed.ok) {
       expect(allowed.resolvedAddress).toEqual({ address: "104.18.7.192", family: 4 });
+      expect(allowed.resolvedAddresses).toEqual([
+        { address: "104.18.7.192", family: 4 },
+        { address: "2606:4700::6812:7c0", family: 6 },
+      ]);
     }
   });
 });

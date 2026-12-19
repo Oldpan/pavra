@@ -27,6 +27,17 @@ const DEFAULT_CRYPTO_LAYER: Layer.Layer<Digest.Digest | SecureRandom.SecureRando
   SecureRandom.layerWebCrypto,
 );
 
+export class PavraFamilyGatewayUnsupportedError extends Schema.TaggedError<PavraFamilyGatewayUnsupportedError>()(
+  "PavraFamilyGatewayUnsupportedError",
+  {},
+) {
+  override get message(): string {
+    return "Coordinator does not support shared models yet.";
+  }
+}
+
+export const isPavraFamilyGatewayUnsupportedError = Schema.is(PavraFamilyGatewayUnsupportedError);
+
 const isPavraFamilyError = Schema.is(PavraFamilyError);
 const isValidOriginSyntax = Schema.is(PavraFamilyInvitation.fields.origin);
 const isValidUuid = Schema.is(Schema.String.check(Schema.isUUID()));
@@ -178,9 +189,15 @@ export async function fetchPavraFamilyGatewayCatalog<KeyError = unknown>(
     if (Option.isSome(decodedError)) {
       throw new PavraFamilyError({ code: decodedError.value.error });
     }
+    if (response.status === 404 || response.status === 405) {
+      throw new PavraFamilyGatewayUnsupportedError();
+    }
     if (response.status === 401 || response.status === 403) {
       throw new PavraFamilyError({ code: "denied" });
     }
+  }
+  if (response.status === 501) {
+    throw new PavraFamilyGatewayUnsupportedError();
   }
   throw new PavraFamilyError({ code: "unavailable" });
 }

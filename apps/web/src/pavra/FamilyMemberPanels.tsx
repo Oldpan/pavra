@@ -603,9 +603,11 @@ export function FamilySharedModelsSection({
 
   const channelCount = snapshot.status?.channelCount ?? 0;
   const active = snapshot.status?.active === true;
+  const unsupported = snapshot.unsupported === true;
   const coordinatorName = snapshot.status?.coordinatorName ?? null;
-  const errorText =
-    snapshot.errorCode !== null
+  const errorText = unsupported
+    ? null
+    : snapshot.errorCode !== null
       ? familyErrorMessage(snapshot.errorCode, m)
       : (snapshot.status?.lastError ?? null);
 
@@ -633,7 +635,9 @@ export function FamilySharedModelsSection({
                         other: part`${{ count: channelCount }} channels`,
                       },
                     )}`
-                  : gt`Not synced`}
+                  : unsupported
+                    ? gt`Unavailable`
+                    : gt`Not synced`}
             </Badge>
           </div>
           <p className="text-xs leading-relaxed text-muted-foreground">
@@ -646,6 +650,8 @@ export function FamilySharedModelsSection({
               ) : (
                 <T>Shared family Codex model channels are ready on this computer.</T>
               )
+            ) : unsupported ? (
+              <T>Coordinator does not support shared models yet.</T>
             ) : (
               <T>
                 Sync shared OpenAI model channels from your family coordinator to use Codex CLI
@@ -678,7 +684,7 @@ export function FamilySharedModelsSection({
             }
           >
             <CpuIcon aria-hidden />
-            <T>Providers settings</T>
+            <T>Provider settings</T>
           </Button>
         </div>
       </div>

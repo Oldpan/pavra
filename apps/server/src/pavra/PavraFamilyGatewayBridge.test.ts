@@ -1,6 +1,7 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Full end-to-end loopback test runs real Noise NK relay, HTTP SSE server, and gateway bridge.
+// oxlint-disable effecttsgo/node-builtin-import -- Full end-to-end loopback test runs real Noise NK relay, HTTP SSE server, isolated CODEX_HOME checks, and codex app-server smoke test.
 // oxlint-disable effecttsgo/global-fetch-in-effect -- Tests raw HTTP fetch streaming against the loopback bridge listener.
 // oxlint-disable effecttsgo/abort-controller-in-effect -- Tests client HTTP disconnect abort propagation across Noise NK.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
@@ -8,6 +9,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as CodexClient from "effect-codex-app-server/client";
 import { describe, expect, it } from "@effect/vitest";
 import {
   PAVRA_FAMILY_GATEWAY_WS_PATH,
@@ -15,26 +17,37 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  type ServerSettings as ServerSettingsContract,
   pavraFamilyProviderInstanceId,
 } from "@t3tools/contracts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServer } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 
 import { makeDpopKey } from "../auth/dpop.testkit.ts";
 import { ServerConfig } from "../config.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryHydration from "../provider/ProviderInstanceRegistryHydration.ts";
+import * as ProviderInstanceRegistryMutator from "../provider/ProviderInstanceRegistryMutator.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { codexAppServerArgs } from "../provider/codexLaunchArgs.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
@@ -145,9 +158,17 @@ async function startLoopbackRelayServer(hostId: string) {
   };
 }
 
+function resolveCodexBinary(): string | null {
+  const probe = NodeChildProcess.spawnSync("codex", ["--version"], {
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  return probe.status === 0 ? "codex" : null;
+}
+
 describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderInstanceRegistry overlay", () => {
   it.live(
-    "streams SSE responses end-to-end through Noise NK relayHost + familyGatewayWs, rejects bad bridgeToken, and aborts upstream on client disconnect",
+    "streams SSE + compact + local /v1/models + backpressure end-to-end, enforces method/path bindings, signals needsResync on denied/expired, and aborts upstream on client disconnect",
     () =>
       Effect.gen(function* () {
         const tempRoot = yield* Effect.acquireRelease(
@@ -161,6 +182,7 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
 
         // 1. Start mock upstream OpenAI Responses SSE server (loopback opt-in).
         let upstreamReceivedAuth: string | undefined;
+        const upstreamPathsSeen: string[] = [];
         let resolveSlowStarted: (() => void) | null = null;
         const slowStarted = new Promise<void>((resolve) => {
           resolveSlowStarted = resolve;
@@ -172,12 +194,19 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
 
         const upstreamServer = NodeHttp.createServer((req, res) => {
           upstreamReceivedAuth = req.headers.authorization;
+          upstreamPathsSeen.push(`${req.method} ${req.url}`);
           const chunks: Buffer[] = [];
           req.on("data", (chunk: Buffer) => chunks.push(chunk));
           req.on("end", () => {
             const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
               readonly input?: string;
+              readonly store?: boolean;
             };
+            if (req.url === "/v1/responses/compact") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ compacted: true, store: parsed.store }));
+              return;
+            }
             if (parsed.input === "slow-abort") {
               res.writeHead(200, { "content-type": "text/event-stream" });
               res.flushHeaders();
@@ -188,6 +217,16 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
                   resolveSlowAborted?.();
                 }
               });
+              return;
+            }
+            if (parsed.input === "big-backpressure") {
+              res.writeHead(200, { "content-type": "application/octet-stream" });
+              res.flushHeaders();
+              const chunk = Buffer.alloc(64 * 1024, 0x42);
+              for (let i = 0; i < 32; i += 1) {
+                res.write(chunk);
+              }
+              res.end();
               return;
             }
             res.writeHead(200, {
@@ -332,6 +371,7 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
 
         // 6. Start Family Mac PavraFamilyGatewayBridge and sync catalog + lease.
         const macStateDir = NodePath.join(tempRoot, "mac");
+        const macCacheDir = NodePath.join(macStateDir, "provider-status-cache");
         const macEnv = yield* Layer.build(
           PavraFamilyGatewayBridge.layer.pipe(
             Layer.provide(
@@ -339,6 +379,7 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
                 Layer.succeed(ServerConfig, {
                   stateDir: macStateDir,
                   secretsDir: NodePath.join(macStateDir, "secrets"),
+                  providerStatusCacheDir: macCacheDir,
                 } as unknown as ServerConfig["Service"]),
                 EffectNodeCrypto.layer,
               ),
@@ -362,6 +403,18 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
         expect(synced.active).toBe(true);
         expect(synced.channelCount).toBe(1);
         expect(synced.syncedInstanceIds).toEqual([pavraFamilyProviderInstanceId(channelId)]);
+        expect(synced.needsResync).toBe(false);
+
+        // Verify isolated CODEX_HOME directory was created with 0o700 mode!
+        const codexHome = PavraFamilyGatewayBridge.familyGatewayCodexHomePath(
+          macStateDir,
+          channelId,
+        );
+        const homeStat = yield* Effect.promise(() => NodeFSP.lstat(codexHome));
+        expect(homeStat.isDirectory()).toBe(true);
+        if ((yield* HostProcess.Platform) !== "win32") {
+          expect(homeStat.mode & 0o777).toBe(0o700);
+        }
 
         const port = yield* bridge.bridgePort;
         expect(port).not.toBeNull();
@@ -384,7 +437,44 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
         );
         expect(badAuthRes.status).toBe(401);
 
-        // 7b. Valid request streams SSE chunks end-to-end over real Noise NK relayHost + familyGatewayWs!
+        // 7b. Disallowed (method, path) pairs and removed /v1/chat/completions return 403 denied on the bridge.
+        for (const bad of [
+          { method: "POST", path: "/v1/chat/completions" },
+          { method: "GET", path: "/v1/chat/completions" },
+          { method: "GET", path: "/v1/responses" },
+          { method: "GET", path: "/v1/responses/compact" },
+          { method: "POST", path: "/v1/models" },
+        ]) {
+          const deniedRes = yield* Effect.promise(() =>
+            fetch(`http://127.0.0.1:${port}/c/${channelId}${bad.path}`, {
+              method: bad.method,
+              headers: {
+                authorization: `Bearer ${bridgeToken}`,
+                "content-type": "application/json",
+              },
+              ...(bad.method === "POST"
+                ? { body: JSON.stringify({ model: "gpt-5.4", input: "x" }) }
+                : {}),
+            }),
+          );
+          expect(deniedRes.status, `${bad.method} ${bad.path}`).toBe(403);
+        }
+
+        // 7c. GET /v1/models returns coordinator-synthesized allowlist without touching upstream!
+        const modelsRes = yield* Effect.promise(() =>
+          fetch(`http://127.0.0.1:${port}/c/${channelId}/v1/models`, {
+            method: "GET",
+            headers: { authorization: `Bearer ${bridgeToken}` },
+          }),
+        );
+        expect(modelsRes.status).toBe(200);
+        expect(yield* Effect.promise(() => modelsRes.json())).toEqual({
+          object: "list",
+          data: [{ id: "gpt-5.4", object: "model", created: 0, owned_by: "pavra-family" }],
+        });
+        expect(upstreamPathsSeen).toEqual([]);
+
+        // 7d. POST /v1/responses streams SSE chunks end-to-end over real Noise NK!
         const okRes = yield* Effect.promise(() =>
           fetch(`http://127.0.0.1:${port}/c/${channelId}/v1/responses`, {
             method: "POST",
@@ -405,7 +495,56 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
         expect(sseText).toContain("[DONE]");
         expect(upstreamReceivedAuth).toBe("Bearer sk-real-spark-secret-key");
 
-        // 7c. Local client disconnect aborts the upstream OpenAI SSE request through Noise NK!
+        // 7e. POST /v1/responses/compact works end-to-end with forced store:false!
+        const compactRes = yield* Effect.promise(() =>
+          fetch(`http://127.0.0.1:${port}/c/${channelId}/v1/responses/compact`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${bridgeToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "gpt-5.4", store: true, input: [] }),
+          }),
+        );
+        expect(compactRes.status).toBe(200);
+        expect(yield* Effect.promise(() => compactRes.json())).toEqual({
+          compacted: true,
+          store: false,
+        });
+
+        // 7f. Backpressure: slow local HTTP reader receives 2 MiB streamed payload completely intact.
+        const slowReadTotal = yield* Effect.promise(
+          () =>
+            new Promise<number>((resolve, reject) => {
+              const req = NodeHttp.request(
+                {
+                  host: "127.0.0.1",
+                  port: port!,
+                  path: `/c/${channelId}/v1/responses`,
+                  method: "POST",
+                  headers: {
+                    authorization: `Bearer ${bridgeToken}`,
+                    "content-type": "application/json",
+                  },
+                },
+                (res) => {
+                  let total = 0;
+                  res.on("data", (chunk: Buffer) => {
+                    total += chunk.byteLength;
+                    res.pause();
+                    queueMicrotask(() => res.resume());
+                  });
+                  res.on("end", () => resolve(total));
+                  res.on("error", reject);
+                },
+              );
+              req.on("error", reject);
+              req.end(JSON.stringify({ model: "gpt-5.4", input: "big-backpressure" }));
+            }),
+        );
+        expect(slowReadTotal).toBe(32 * 64 * 1024);
+
+        // 7g. Local client disconnect aborts the upstream OpenAI SSE request through Noise NK!
         const abortController = new AbortController();
         const abortFetchPromise = fetch(`http://127.0.0.1:${port}/c/${channelId}/v1/responses`, {
           method: "POST",
@@ -422,28 +561,94 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
         yield* Effect.promise(() => slowAborted);
         yield* Effect.promise(() => abortFetchPromise);
 
-        // 7d. Clear stops loopback listener and clears overlay cleanly.
+        // 7h. Spark rejecting a stale RAM lease (403 denied after Spark restart) marks needsResync + increments resyncNonce.
+        yield* bridge.handleLocal({
+          action: "sync",
+          origin,
+          hostId,
+          coordinatorName: "Spark",
+          deviceId: joined.deviceId,
+          leaseToken: "pfgw_stale_lease_after_spark_restart",
+          expiresAt: catalog.lease.expiresAt,
+          channels: catalog.channels,
+        });
+        const staleRes = yield* Effect.promise(() =>
+          fetch(`http://127.0.0.1:${port}/c/${channelId}/v1/responses`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${bridgeToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "gpt-5.4", input: "stale" }),
+          }),
+        );
+        expect(staleRes.status).toBe(403);
+        const statusAfterStale = yield* bridge.handleLocal({ action: "status" });
+        expect(statusAfterStale.needsResync).toBe(true);
+        expect(statusAfterStale.resyncNonce).toBeGreaterThanOrEqual(1);
+
+        // Re-syncing with a valid lease clears needsResync while preserving session files inside CODEX_HOME.
+        const sessionSentinel = NodePath.join(codexHome, "history.jsonl");
+        yield* Effect.promise(() => NodeFSP.writeFile(sessionSentinel, '{"turn":1}\n'));
+        const resynced = yield* bridge.handleLocal({
+          action: "sync",
+          origin,
+          hostId,
+          coordinatorName: "Spark",
+          deviceId: joined.deviceId,
+          leaseToken: catalog.lease.token,
+          expiresAt: catalog.lease.expiresAt,
+          channels: catalog.channels,
+        });
+        expect(resynced.needsResync).toBe(false);
+        expect(yield* Effect.promise(() => NodeFSP.readFile(sessionSentinel, "utf8"))).toBe(
+          '{"turn":1}\n',
+        );
+
+        // 7i. Clear stops loopback listener, removes channel CODEX_HOME, and sweeps stale status cache files.
+        yield* Effect.promise(() => NodeFSP.mkdir(macCacheDir, { recursive: true }));
+        const staleCacheFile = NodePath.join(
+          macCacheDir,
+          `${pavraFamilyProviderInstanceId(channelId)}.json`,
+        );
+        yield* Effect.promise(() => NodeFSP.writeFile(staleCacheFile, "{}"));
         const cleared = yield* bridge.handleLocal({ action: "clear" });
         expect(cleared.active).toBe(false);
         expect(cleared.channelCount).toBe(0);
         expect(yield* bridge.bridgePort).toBeNull();
+        expect(
+          yield* Effect.promise(() =>
+            NodeFSP.lstat(codexHome).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        ).toBe(false);
+        expect(
+          yield* Effect.promise(() =>
+            NodeFSP.lstat(staleCacheFile).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        ).toBe(false);
         expect(PAVRA_FAMILY_GATEWAY_WS_PATH).toBe("/api/pavra/family/gateway/ws");
       }).pipe(Effect.scoped),
   );
 
-  it.effect(
-    "overlays managed providers in ProviderInstanceRegistry with strict model projection without writing settings.json, and blocks user mutations for pavra-family:*",
+  it.live(
+    "creates 0o700 CODEX_HOME and initializes real codex app-server cleanly against it when codex is installed",
     () =>
       Effect.gen(function* () {
-        const tempDir = yield* Effect.acquireRelease(
-          Effect.promise(() =>
-            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-gw-overlay-")),
-          ),
+        const codexBin = resolveCodexBinary();
+        if (codexBin === null) return;
+
+        const tempRoot = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-gw-codex-"))),
           (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
         );
         const channelId = "11111111-1111-4111-8111-111111111111";
-        const instanceId = pavraFamilyProviderInstanceId(channelId);
-        const secretKey = new Uint8Array(32).fill(4);
+        const secretKey = new Uint8Array(32).fill(7);
         const publicKey = noisePublicKey(secretKey);
         const origin = pavraRelayOrigin("ws://127.0.0.1:24931", publicKey);
         const hostId = pavraHostId(publicKey);
@@ -453,8 +658,9 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
             Layer.provide(
               Layer.mergeAll(
                 Layer.succeed(ServerConfig, {
-                  stateDir: tempDir,
-                  secretsDir: NodePath.join(tempDir, "secrets"),
+                  stateDir: tempRoot,
+                  secretsDir: NodePath.join(tempRoot, "secrets"),
+                  providerStatusCacheDir: NodePath.join(tempRoot, "cache"),
                 } as unknown as ServerConfig["Service"]),
                 EffectNodeCrypto.layer,
               ),
@@ -462,6 +668,141 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
           ),
         );
         const bridge = Context.get(bridgeEnv, PavraFamilyGatewayBridge.PavraFamilyGatewayBridge);
+        yield* bridge.handleLocal({
+          action: "sync",
+          origin,
+          hostId,
+          coordinatorName: "Spark",
+          deviceId: "22222222-2222-4222-8222-222222222222",
+          leaseToken: "pfgw_codex_smoke",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          channels: [
+            {
+              id: channelId,
+              name: "Shared Codex",
+              protocol: "openai-responses",
+              targetDriver: "codex",
+              models: [{ id: "gpt-5.4" }],
+              defaultModel: "gpt-5.4",
+              enabled: true,
+              rpmLimit: 30,
+              dailyRequestLimit: 500,
+            },
+          ],
+        });
+
+        const port = yield* bridge.bridgePort;
+        const overlayMap = yield* bridge.getOverlayConfigMap;
+        const instanceConfig = overlayMap[pavraFamilyProviderInstanceId(channelId)]!;
+        const cfg = instanceConfig.config as {
+          readonly homePath: string;
+          readonly launchArgs: string;
+        };
+        const bridgeToken = instanceConfig.environment!.find(
+          (v) => v.name === "PAVRA_FAMILY_GATEWAY_TOKEN",
+        )!.value as string;
+
+        const homeStat = yield* Effect.promise(() => NodeFSP.lstat(cfg.homePath));
+        expect(homeStat.isDirectory()).toBe(true);
+        if ((yield* HostProcess.Platform) !== "win32") {
+          expect(homeStat.mode & 0o777).toBe(0o700);
+        }
+
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const hostEnv = yield* HostProcess.Environment;
+        const handle = yield* spawner.spawn(
+          ChildProcess.make(codexBin, codexAppServerArgs(cfg.launchArgs), {
+            cwd: tempRoot,
+            shell: false,
+            env: {
+              PATH: hostEnv.PATH ?? "",
+              HOME: tempRoot,
+              CODEX_HOME: cfg.homePath,
+              PAVRA_FAMILY_GATEWAY_TOKEN: bridgeToken,
+            },
+          }),
+        );
+        const layerCodex = CodexClient.layerChildProcess(handle);
+        yield* Effect.gen(function* () {
+          const client = yield* CodexClient.CodexAppServerClient;
+          yield* client.request("initialize", {
+            clientInfo: {
+              name: "pavra-gateway-smoke",
+              title: "Pavra Gateway Smoke",
+              version: "0.0.0",
+            },
+            capabilities: {
+              experimentalApi: true,
+              optOutNotificationMethods: null,
+            },
+          });
+          yield* client.notify("initialized", undefined);
+
+          const account = yield* client.request("account/read", {});
+          expect(account.requiresOpenaiAuth).toBe(false);
+
+          const configRead = yield* client.request("config/read", {
+            cwd: tempRoot,
+            includeLayers: false,
+          });
+          const providers = (
+            configRead.config as {
+              readonly model_providers?: Record<string, { readonly base_url?: string }>;
+            }
+          ).model_providers;
+          expect(providers?.pavra_family?.base_url).toBe(
+            `http://127.0.0.1:${port}/c/${channelId}/v1`,
+          );
+        }).pipe(Effect.provide(layerCodex));
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "overlays pavra-family-<uuid> providers, propagates defaultModel & displayName changes via ProviderRegistry, serializes hydration reconciliation, and blocks settings.json mutations",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-gw-overlay-")),
+          ),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const channelId = "11111111-1111-4111-8111-111111111111";
+        const secondChannelId = "33333333-3333-4333-8333-333333333333";
+        const instanceId = pavraFamilyProviderInstanceId(channelId);
+        expect(instanceId).toBe(`pavra-family-${channelId}`);
+        const secretKey = new Uint8Array(32).fill(4);
+        const publicKey = noisePublicKey(secretKey);
+        const origin = pavraRelayOrigin("ws://127.0.0.1:24931", publicKey);
+        const hostId = pavraHostId(publicKey);
+
+        const cacheDir = NodePath.join(tempDir, "provider-status-cache");
+        const serverConfigService = {
+          stateDir: tempDir,
+          secretsDir: NodePath.join(tempDir, "secrets"),
+          providerStatusCacheDir: cacheDir,
+        } as unknown as ServerConfig["Service"];
+
+        const bridgeEnv = yield* Layer.build(
+          PavraFamilyGatewayBridge.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig, serverConfigService),
+                EffectNodeCrypto.layer,
+              ),
+            ),
+          ),
+        );
+        const bridge = Context.get(bridgeEnv, PavraFamilyGatewayBridge.PavraFamilyGatewayBridge);
+
+        // Pre-create an empty unused leftover channel dir to verify safe cleanup during sync.
+        const emptyUnusedDir = PavraFamilyGatewayBridge.familyGatewayCodexHomePath(
+          tempDir,
+          secondChannelId,
+        );
+        yield* Effect.promise(() =>
+          NodeFSP.mkdir(emptyUnusedDir, { recursive: true, mode: 0o700 }),
+        );
 
         yield* bridge.handleLocal({
           action: "sync",
@@ -486,7 +827,16 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
           ],
         });
 
-        // Build a test Codex driver that advertises extra unauthorized models + sign-in enabled.
+        // Empty unused dir cleaned up; active channel dir created with 0o700.
+        expect(
+          yield* Effect.promise(() =>
+            NodeFSP.lstat(emptyUnusedDir).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        ).toBe(false);
+
         const nowIso = "2026-12-19T12:00:00.000Z";
         const fakeCodexDriver: AnyProviderDriver<never> = {
           driverKind: ProviderDriverKind.make("codex"),
@@ -553,7 +903,7 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
         };
 
         const overlayConfigMap = yield* bridge.getOverlayConfigMap;
-        const { registry } = yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
+        const { registry, mutator } = yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
           drivers: [fakeCodexDriver],
           configMap: overlayConfigMap,
           transformSnapshot: (id, snapshot) => bridge.projectProviderSnapshot(id, snapshot),
@@ -564,28 +914,6 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
           } as unknown as SecretResolver.SecretResolver["Service"]),
         );
 
-        const mounted = yield* registry.getInstance(instanceId);
-        expect(mounted).toBeDefined();
-        const snap = yield* mounted!.snapshot.getSnapshot;
-        expect(snap.displayName).toBe("Family OpenAI · Spark");
-        expect(snap.status).toBe("ready");
-        expect(snap.setup).toEqual({ canAuthenticate: false, canInstall: true });
-        expect(snap.auth).toEqual({
-          status: "authenticated",
-          type: "apiKey",
-          label: "Shared via Spark",
-        });
-        expect(snap.models.map((m) => m.slug)).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
-        expect(snap.models[0]!.name).toBe("GPT-5.4 Shared");
-        expect(snap.models[0]!.capabilities?.optionDescriptors?.[0]?.id).toBe("reasoningEffort");
-        expect(snap.models[0]!.isDefault).toBeUndefined();
-        expect(snap.models[1]!.isDefault).toBe(true);
-        expect(snap.models.some((m) => m.slug === "unauthorized-secret-model")).toBe(false);
-
-        const cwdSnap = yield* mounted!.snapshotForCwd!("/tmp");
-        expect(cwdSnap.workspaceModels?.map((m) => m.slug)).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
-
-        // ServerSettingsService must reject user mutations targeting pavra-family:* IDs.
         const settingsEnv = yield* Layer.build(
           ServerSettings.layerTest().pipe(
             Layer.provide(ManagedPolicy.layerTest()),
@@ -593,6 +921,136 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
           ),
         );
         const settingsService = Context.get(settingsEnv, ServerSettings.ServerSettingsService);
+
+        const providerRegistryEnv = yield* Layer.build(
+          ProviderRegistry.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, registry),
+                Layer.succeed(
+                  ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                  mutator,
+                ),
+                Layer.succeed(ServerSettings.ServerSettingsService, settingsService),
+                Layer.succeed(ServerConfig, serverConfigService),
+                ModelManifest.layerTest,
+                ProviderLatestVersions.layer,
+                Layer.succeed(HostProcess.Environment, {}),
+                NodeServices.layer,
+              ),
+            ),
+          ),
+        );
+        const providerRegistry = Context.get(
+          providerRegistryEnv,
+          ProviderRegistry.ProviderRegistry,
+        );
+
+        // Wire hydration settings + overlay watcher so updates flow end-to-end.
+        const settingsChangesPubSub = yield* PubSub.unbounded<ServerSettingsContract>();
+        const overlayChangesStream = yield* bridge.subscribeOverlayChanges;
+        yield* Layer.build(
+          ProviderInstanceRegistryHydration.layerSettingsWatcher(
+            Stream.fromPubSub(settingsChangesPubSub),
+            yield* settingsService.getSettings,
+            { bridge, changes: overlayChangesStream },
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(
+                  ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+                  mutator,
+                ),
+                Layer.succeed(ServerSettings.ServerSettingsService, settingsService),
+              ),
+            ),
+          ),
+        );
+
+        const initialProviders = yield* providerRegistry.getProviders;
+        const mountedSnap = initialProviders.find((p) => p.instanceId === instanceId)!;
+        expect(mountedSnap).toBeDefined();
+        expect(mountedSnap.displayName).toBe("Family OpenAI · Spark");
+        expect(mountedSnap.status).toBe("ready");
+        expect(mountedSnap.setup).toEqual({ canAuthenticate: false, canInstall: true });
+        expect(mountedSnap.auth).toEqual({
+          status: "authenticated",
+          type: "apiKey",
+          label: "Shared via Spark",
+        });
+        expect(mountedSnap.models.map((m) => m.slug)).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
+        expect(mountedSnap.models[0]!.name).toBe("GPT-5.4 Shared");
+        expect(mountedSnap.models[0]!.isDefault).toBeUndefined();
+        expect(mountedSnap.models[1]!.isDefault).toBe(true);
+        expect(mountedSnap.models.some((m) => m.slug === "unauthorized-secret-model")).toBe(false);
+
+        // P3-2: Updating ONLY defaultModel and model displayName (keeping same model IDs & instance live)
+        // must immediately propagate into ProviderRegistry snapshots!
+        const updatedChangeFiber = yield* providerRegistry.streamChanges.pipe(
+          Stream.filter((providers) =>
+            providers.some(
+              (p) => p.instanceId === instanceId && p.models[0]?.name === "GPT-5.4 Renamed",
+            ),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+        yield* bridge.handleLocal({
+          action: "sync",
+          origin,
+          hostId,
+          coordinatorName: "Spark",
+          deviceId: "22222222-2222-4222-8222-222222222222",
+          leaseToken: "pfgw_test_lease_2",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          channels: [
+            {
+              id: channelId,
+              name: "Family OpenAI",
+              protocol: "openai-responses",
+              targetDriver: "codex",
+              models: [
+                { id: "gpt-5.4", displayName: "GPT-5.4 Renamed" },
+                { id: "gpt-5.4-mini", displayName: "GPT-5.4 Mini Renamed" },
+              ],
+              defaultModel: "gpt-5.4",
+              enabled: true,
+              rpmLimit: 30,
+              dailyRequestLimit: 500,
+            },
+          ],
+        });
+        yield* Fiber.join(updatedChangeFiber);
+        const updatedSnap = (yield* providerRegistry.getProviders).find(
+          (p) => p.instanceId === instanceId,
+        )!;
+        expect(updatedSnap.models[0]!.name).toBe("GPT-5.4 Renamed");
+        expect(updatedSnap.models[0]!.isDefault).toBe(true);
+        expect(updatedSnap.models[1]!.name).toBe("GPT-5.4 Mini Renamed");
+        expect(updatedSnap.models[1]!.isDefault).toBeUndefined();
+
+        // P3-1: Concurrent settings change + overlay clear must serialize cleanly and never restore a cleared overlay.
+        const clearedChangeFiber = yield* providerRegistry.streamChanges.pipe(
+          Stream.filter((providers) => !providers.some((p) => p.instanceId === instanceId)),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+        const currentSettings = yield* settingsService.getSettings;
+        yield* Effect.all(
+          [
+            PubSub.publish(settingsChangesPubSub, currentSettings),
+            bridge.handleLocal({ action: "clear" }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        yield* Fiber.join(clearedChangeFiber);
+        expect(
+          (yield* providerRegistry.getProviders).some((p) => p.instanceId === instanceId),
+        ).toBe(false);
+
+        // ServerSettingsService must reject user mutations targeting pavra-family-* IDs.
         const mutError = yield* settingsService
           .updateProviderInstance({
             operation: "upsert",
@@ -615,9 +1073,9 @@ describe("PavraFamilyGatewayBridge end-to-end Noise NK streaming and ProviderIns
         expect(patchError._tag).toBe("ServerSettingsError");
         expect(patchError.operation).toBe("write-managed-setting");
 
-        // Regular settings never contain pavra-family:* entries.
-        const currentSettings = yield* settingsService.getSettings;
-        expect(Object.keys(currentSettings.providerInstances)).not.toContain(instanceId);
+        // Regular settings never contain pavra-family-* entries.
+        const latestSettings = yield* settingsService.getSettings;
+        expect(Object.keys(latestSettings.providerInstances)).not.toContain(instanceId);
       }).pipe(Effect.scoped),
   );
 });

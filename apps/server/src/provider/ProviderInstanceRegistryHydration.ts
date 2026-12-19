@@ -18,6 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ManagedProviders from "../policy/managedProviders.ts";
@@ -157,29 +158,32 @@ export const layerSettingsWatcher = (
     Effect.gen(function* () {
       const mutator = yield* ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator;
       const serverSettings = yield* Settings.ServerSettingsService;
+      const reconcileLock = yield* Semaphore.make(1);
       let secretProviders = initialSettings && vaultConfigs(initialSettings);
       const reconcileLatest = (forceNotify = false) =>
-        serverSettings.getSettings.pipe(
-          Effect.flatMap((current) =>
-            Effect.gen(function* () {
-              const overlayConfigMap = overlay
-                ? yield* overlay.bridge.getOverlayConfigMap
-                : undefined;
-              yield* mutator.reconcile(
-                deriveProviderInstanceConfigMap(current, overlayConfigMap),
-                forceNotify ? { forceNotify: true } : undefined,
-              );
-              // Reconcile leaves instances parked on an unreadable secret alone,
-              // and a corrected secret provider is what can make them readable.
-              const next = vaultConfigs(current);
-              if (!NodeUtil.isDeepStrictEqual(secretProviders, next)) {
-                secretProviders = next;
-                yield* mutator.reloadSecrets();
-              }
-            }),
-          ),
-          Effect.catchCause((cause) =>
-            Effect.logError("ProviderInstanceRegistry reconcile failed", cause),
+        reconcileLock.withPermits(1)(
+          serverSettings.getSettings.pipe(
+            Effect.flatMap((current) =>
+              Effect.gen(function* () {
+                const overlayConfigMap = overlay
+                  ? yield* overlay.bridge.getOverlayConfigMap
+                  : undefined;
+                yield* mutator.reconcile(
+                  deriveProviderInstanceConfigMap(current, overlayConfigMap),
+                  forceNotify ? { forceNotify: true } : undefined,
+                );
+                // Reconcile leaves instances parked on an unreadable secret alone,
+                // and a corrected secret provider is what can make them readable.
+                const next = vaultConfigs(current);
+                if (!NodeUtil.isDeepStrictEqual(secretProviders, next)) {
+                  secretProviders = next;
+                  yield* mutator.reloadSecrets();
+                }
+              }),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logError("ProviderInstanceRegistry reconcile failed", cause),
+            ),
           ),
         );
       yield* settingsChanges.pipe(

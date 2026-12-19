@@ -20,6 +20,7 @@ import {
   PavraFamilyGatewayWsClientFrame,
   PavraFamilyGatewayWsServerFrame,
   ProviderInstanceId,
+  isAllowedPavraFamilyGatewayMethodPath,
   pavraFamilyGatewayProofInput,
   pavraFamilyProviderInstanceId,
 } from "./index.ts";
@@ -34,20 +35,34 @@ describe("Pavra family gateway contracts", () => {
   it("exposes exact endpoint paths, byte limits, proof prefix, and managed provider prefix", () => {
     expect(PAVRA_FAMILY_GATEWAY_CATALOG_PATH).toBe("/api/pavra/family/gateway/catalog");
     expect(PAVRA_FAMILY_GATEWAY_WS_PATH).toBe("/api/pavra/family/gateway/ws");
-    expect(PAVRA_FAMILY_PROVIDER_PREFIX).toBe("pavra-family:");
+    expect(PAVRA_FAMILY_PROVIDER_PREFIX).toBe("pavra-family-");
     expect(PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES).toBe(8 * 1024);
-    expect(PAVRA_FAMILY_GATEWAY_MAX_REQUEST_BYTES).toBe(4 * 1024 * 1024);
+    expect(PAVRA_FAMILY_GATEWAY_MAX_REQUEST_BYTES).toBe(16 * 1024 * 1024);
     expect(PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES).toBe(256 * 1024);
     expect(pavraFamilyGatewayProofInput('{"a":1}')).toBe('pavra-family-gateway-v1:{"a":1}');
   });
 
-  it("allows pavra-family:<uuid> ProviderInstanceId while still rejecting arbitrary colons", () => {
+  it("uses pavra-family-<uuid> ProviderInstanceId compatible with strict slug schema and rejects colons", () => {
     const decodeId = Schema.decodeUnknownExit(ProviderInstanceId);
     const id = pavraFamilyProviderInstanceId(UUID_A);
-    expect(id).toBe(`pavra-family:${UUID_A}`);
+    expect(id).toBe(`pavra-family-${UUID_A}`);
+    expect(id.length).toBe(49);
     expect(Exit.isSuccess(decodeId(id))).toBe(true);
-    expect(Exit.isFailure(decodeId("pavra-family:not-a-uuid"))).toBe(true);
+    expect(Exit.isFailure(decodeId(`pavra-family:${UUID_A}`))).toBe(true);
     expect(Exit.isFailure(decodeId("other:11111111-1111-4111-8111-111111111111"))).toBe(true);
+  });
+
+  it("binds allowed gateway HTTP methods strictly to paths and removes /v1/chat/completions", () => {
+    expect(isAllowedPavraFamilyGatewayMethodPath("POST", "/v1/responses")).toBe(true);
+    expect(isAllowedPavraFamilyGatewayMethodPath("POST", "/v1/responses/compact")).toBe(true);
+    expect(isAllowedPavraFamilyGatewayMethodPath("GET", "/v1/models")).toBe(true);
+
+    expect(isAllowedPavraFamilyGatewayMethodPath("GET", "/v1/responses")).toBe(false);
+    expect(isAllowedPavraFamilyGatewayMethodPath("GET", "/v1/responses/compact")).toBe(false);
+    expect(isAllowedPavraFamilyGatewayMethodPath("POST", "/v1/models")).toBe(false);
+    expect(isAllowedPavraFamilyGatewayMethodPath("POST", "/v1/chat/completions")).toBe(false);
+    expect(isAllowedPavraFamilyGatewayMethodPath("GET", "/v1/chat/completions")).toBe(false);
+    expect(isAllowedPavraFamilyGatewayMethodPath("DELETE", "/v1/responses")).toBe(false);
   });
 
   it("enforces admin upsert apiKey, defaultModel membership, and rate limits", () => {
@@ -176,6 +191,8 @@ describe("Pavra family gateway contracts", () => {
             syncedInstanceIds: [pavraFamilyProviderInstanceId(UUID_A)],
             leaseExpiresAt: "2026-12-19T12:15:00.000Z",
             lastError: null,
+            needsResync: true,
+            resyncNonce: 2,
           },
           STRICT,
         ),
@@ -206,7 +223,39 @@ describe("Pavra family gateway contracts", () => {
       ),
     ).toBe(true);
 
-    // Disallowed path rejected.
+    // Compact endpoint is allowed; removed /v1/chat/completions and /v1/files are rejected.
+    expect(
+      Exit.isSuccess(
+        decodeClient(
+          {
+            type: "open",
+            hostId: HEX64,
+            leaseToken: "pfgw_token",
+            channelId: UUID_A,
+            method: "POST",
+            path: "/v1/responses/compact",
+            totalBytes: 64,
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeClient(
+          {
+            type: "open",
+            hostId: HEX64,
+            leaseToken: "pfgw_token",
+            channelId: UUID_A,
+            method: "POST",
+            path: "/v1/chat/completions",
+            totalBytes: 0,
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
     expect(
       Exit.isFailure(
         decodeClient(

@@ -6,6 +6,7 @@ import {
   type PavraFamilyErrorCode,
   PavraFamilyGatewayWsClientFrame,
   PavraFamilyGatewayWsServerFrame,
+  isAllowedPavraFamilyGatewayMethodPath,
 } from "@t3tools/contracts";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import * as Duration from "effect/Duration";
@@ -18,7 +19,13 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Socket from "effect/socket/Socket";
-import { Agent as UndiciAgent } from "undici";
+import {
+  Agent as UndiciAgent,
+  EnvHttpProxyAgent,
+  fetch as undiciFetch,
+  type Dispatcher,
+  type RequestInit as UndiciRequestInit,
+} from "undici";
 
 import { requestUrl } from "../requestUrl.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
@@ -27,8 +34,11 @@ import * as PavraFamilyGateway from "./PavraFamilyGateway.ts";
 import {
   defaultGatewayDnsLookup,
   type GatewayDnsLookup,
+  type GatewayDnsRecord,
+  isIpLiteralHostname,
   resolveAndValidateGatewayUpstream,
   resolveGatewayUpstreamRequestUrl,
+  validateGatewayUpstreamUrl,
 } from "./PavraFamilyGatewayStore.ts";
 
 const DEFAULT_BODY_TIMEOUT = Duration.seconds(30);
@@ -47,6 +57,34 @@ const ALLOWED_UPSTREAM_RESPONSE_HEADERS = new Set([
   "openai-processing-ms",
   "retry-after",
 ]);
+
+const DISALLOWED_POST_TOP_LEVEL_FIELDS = [
+  "previous_response_id",
+  "conversation",
+  "prompt",
+  "background",
+] as const;
+
+const ALLOWED_SERVICE_TIERS = new Set(["auto", "default", "flex"]);
+
+const ALLOWED_RESPONSES_TOOL_TYPES = new Set([
+  "function",
+  "namespace",
+  "custom",
+  "web_search",
+  "web_search_preview",
+  "web_search_preview_2025_03_11",
+]);
+
+const UPSTREAM_AUTH_ERROR_BODY = Buffer.from(
+  JSON.stringify({
+    error: {
+      message: "Upstream provider authentication failed.",
+      type: "gateway_error",
+    },
+  }),
+  "utf8",
+);
 
 const decodeClientFrame = Schema.decodeUnknownOption(
   Schema.fromJsonString(PavraFamilyGatewayWsClientFrame),
@@ -92,24 +130,268 @@ function gatewayFailureResponse(code: PavraFamilyErrorCode): {
   }
 }
 
-function parseRequestedModelFromJson(body: Uint8Array): string | null {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function areAllowedTools(tools: unknown, depth = 0): boolean {
+  if (!Array.isArray(tools) || depth > 4) return false;
+  for (const entry of tools) {
+    if (!isPlainRecord(entry)) return false;
+    const type = entry.type;
+    if (typeof type !== "string" || !ALLOWED_RESPONSES_TOOL_TYPES.has(type)) {
+      return false;
+    }
+    if (type === "namespace" && entry.tools !== undefined && entry.tools !== null) {
+      if (!areAllowedTools(entry.tools, depth + 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export type SanitizedGatewayPostBodyResult =
+  | { readonly ok: true; readonly model: string; readonly bodyBytes: Buffer }
+  | {
+      readonly ok: false;
+      readonly code: PavraFamilyErrorCode;
+      readonly status: number;
+      readonly message: string;
+    };
+
+export function sanitizeGatewayPostBody(body: Uint8Array): SanitizedGatewayPostBodyResult {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(body);
   } catch {
-    return null;
+    return {
+      ok: false,
+      code: "invalid",
+      status: 400,
+      message: "Gateway request body must be valid UTF-8 JSON.",
+    };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return null;
+    return {
+      ok: false,
+      code: "invalid",
+      status: 400,
+      message: "Gateway request body must be valid JSON.",
+    };
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return null;
+  if (!isPlainRecord(parsed)) {
+    return {
+      ok: false,
+      code: "invalid",
+      status: 400,
+      message: "Gateway request body must be a JSON object.",
+    };
   }
-  const model = (parsed as { readonly model?: unknown }).model;
-  return typeof model === "string" && model.trim().length > 0 ? model.trim() : null;
+
+  const rawModel = parsed.model;
+  if (typeof rawModel !== "string" || rawModel.trim().length === 0) {
+    return {
+      ok: false,
+      code: "denied",
+      status: 403,
+      message: "Gateway request is not permitted.",
+    };
+  }
+  const model = rawModel.trim();
+
+  for (const field of DISALLOWED_POST_TOP_LEVEL_FIELDS) {
+    if (Object.hasOwn(parsed, field) && parsed[field] !== undefined) {
+      return {
+        ok: false,
+        code: "denied",
+        status: 403,
+        message: "Gateway request is not permitted.",
+      };
+    }
+  }
+
+  if (
+    Object.hasOwn(parsed, "service_tier") &&
+    parsed.service_tier !== undefined &&
+    parsed.service_tier !== null
+  ) {
+    if (
+      typeof parsed.service_tier !== "string" ||
+      !ALLOWED_SERVICE_TIERS.has(parsed.service_tier)
+    ) {
+      return {
+        ok: false,
+        code: "denied",
+        status: 403,
+        message: "Gateway request is not permitted.",
+      };
+    }
+  }
+
+  if (Object.hasOwn(parsed, "tools") && parsed.tools !== undefined && parsed.tools !== null) {
+    if (!areAllowedTools(parsed.tools)) {
+      return {
+        ok: false,
+        code: "denied",
+        status: 403,
+        message: "Gateway request is not permitted.",
+      };
+    }
+  }
+
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (key === "service_tier" && value === null) continue;
+    sanitized[key] = value;
+  }
+  sanitized.model = model;
+  sanitized.store = false;
+
+  return {
+    ok: true,
+    model,
+    bodyBytes: Buffer.from(JSON.stringify(sanitized), "utf8"),
+  };
+}
+
+function isHostnameBypassedByNoProxy(
+  hostname: string,
+  port: number,
+  noProxyValue: string,
+): boolean {
+  const normalizedHost = hostname
+    .replace(/^\[(.+)\]$/, "$1")
+    .replace(/\.$/, "")
+    .toLowerCase();
+  const entries = noProxyValue.split(/[,\s]+/).filter((entry) => entry.length > 0);
+  for (const rawEntry of entries) {
+    let entryHost: string;
+    let entryPort = 0;
+    const ipv6WithPort = /^\[(.+)\]:(\d+)$/.exec(rawEntry);
+    if (ipv6WithPort) {
+      entryHost = ipv6WithPort[1]!;
+      entryPort = Number.parseInt(ipv6WithPort[2]!, 10);
+    } else {
+      const unbracketed = rawEntry.replace(/^\[(.+)\]$/, "$1");
+      const colonCount = (unbracketed.match(/:/g) ?? []).length;
+      const hostWithPort = colonCount === 1 ? /^(.+):(\d+)$/.exec(unbracketed) : null;
+      if (hostWithPort) {
+        entryHost = hostWithPort[1]!;
+        entryPort = Number.parseInt(hostWithPort[2]!, 10);
+      } else {
+        entryHost = unbracketed;
+      }
+    }
+    const wildcard = entryHost.startsWith("*");
+    const cleaned = entryHost
+      .replace(/^\*?\./, "")
+      .replace(/\.$/, "")
+      .toLowerCase();
+
+    if (entryPort !== 0 && entryPort !== port) continue;
+    if (cleaned === "*") return true;
+    if (!wildcard && normalizedHost === cleaned) return true;
+    if (normalizedHost.endsWith(`.${cleaned}`)) return true;
+  }
+  return false;
+}
+
+export function shouldUseExplicitEnvProxy(
+  targetUrl: URL,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (targetUrl.protocol !== "https:") return false;
+  if (isIpLiteralHostname(targetUrl.hostname)) return false;
+  const proxyUri = (
+    env.https_proxy ??
+    env.HTTPS_PROXY ??
+    env.http_proxy ??
+    env.HTTP_PROXY ??
+    ""
+  ).trim();
+  if (proxyUri.length === 0) return false;
+  const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 443;
+  const noProxy = env.no_proxy ?? env.NO_PROXY ?? "";
+  return !isHostnameBypassedByNoProxy(targetUrl.hostname, port, noProxy);
+}
+
+type PinnedLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address?: string | ReadonlyArray<{ readonly address: string; readonly family: number }>,
+  family?: number,
+) => void;
+
+export function createPinnedDnsLookup(resolvedAddresses: ReadonlyArray<GatewayDnsRecord>) {
+  const pinned = resolvedAddresses.map((record) => ({
+    address: record.address,
+    family: record.family,
+  }));
+  return (
+    _hostname: string,
+    lookupOptions:
+      | number
+      | { readonly all?: boolean | undefined; readonly family?: number | string | undefined }
+      | undefined,
+    callback: PinnedLookupCallback,
+  ): void => {
+    const wantAll =
+      typeof lookupOptions === "object" && lookupOptions !== null && lookupOptions.all === true;
+    const rawFamily =
+      typeof lookupOptions === "number"
+        ? lookupOptions
+        : typeof lookupOptions === "object" && lookupOptions !== null
+          ? lookupOptions.family
+          : 0;
+    const requestedFamily =
+      rawFamily === 4 || rawFamily === "IPv4" ? 4 : rawFamily === 6 || rawFamily === "IPv6" ? 6 : 0;
+    const matching =
+      requestedFamily === 0 ? pinned : pinned.filter((entry) => entry.family === requestedFamily);
+    if (matching.length === 0) {
+      const error = Object.assign(new Error("No pinned DNS address matched requested family."), {
+        code: "ENOTFOUND",
+      }) as NodeJS.ErrnoException;
+      callback(error);
+      return;
+    }
+    if (wantAll) {
+      callback(null, matching);
+      return;
+    }
+    const first = matching[0]!;
+    callback(null, first.address, first.family);
+  };
+}
+
+const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+function normalizeTlsCa(
+  ca: string | Buffer | ReadonlyArray<string | Buffer>,
+): string | Buffer | Array<string | Buffer> {
+  return Array.isArray(ca) ? [...ca] : (ca as string | Buffer);
+}
+
+export function createPinnedHttpsDispatcher(
+  resolvedAddresses: ReadonlyArray<GatewayDnsRecord>,
+  tlsOptions?: { readonly ca?: string | Buffer | ReadonlyArray<string | Buffer> | undefined },
+): UndiciAgent {
+  const lookup = createPinnedDnsLookup(resolvedAddresses);
+  return new UndiciAgent({
+    connect: {
+      lookup: lookup as unknown as NonNullable<
+        NonNullable<ConstructorParameters<typeof UndiciAgent>[0]>["connect"]
+      > extends { readonly lookup?: infer L }
+        ? L
+        : never,
+      rejectUnauthorized: true,
+      ...(tlsOptions?.ca !== undefined ? { ca: normalizeTlsCa(tlsOptions.ca) } : {}),
+    },
+  });
 }
 
 export interface FamilyGatewaySocketOptions {
@@ -117,6 +399,8 @@ export interface FamilyGatewaySocketOptions {
   readonly bodyTimeout?: Duration.Input | undefined;
   readonly fetch?: typeof globalThis.fetch | undefined;
   readonly dnsLookup?: GatewayDnsLookup | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly tlsCa?: string | Buffer | ReadonlyArray<string | Buffer> | undefined;
 }
 
 export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket")(function* (
@@ -174,39 +458,146 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
       Effect.andThen(closeSocket(1008, code)),
     );
 
+  const sendBufferedJsonResponse = Effect.fn("PavraFamilyGatewayWs.sendBufferedJsonResponse")(
+    function* (status: number, bodyBytes: Buffer) {
+      const headerSent = yield* sendFrame({
+        type: "response",
+        status,
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        },
+      });
+      if (!headerSent) return;
+      for (
+        let offset = 0;
+        offset < bodyBytes.byteLength && !closed;
+        offset += PAVRA_FAMILY_GATEWAY_MAX_CHUNK_BYTES
+      ) {
+        const slice = bodyBytes.subarray(
+          offset,
+          Math.min(bodyBytes.byteLength, offset + PAVRA_FAMILY_GATEWAY_MAX_CHUNK_BYTES),
+        );
+        const sent = yield* sendFrame({
+          type: "chunk",
+          data: slice.toString("base64"),
+        });
+        if (!sent) return;
+      }
+      if (!closed) {
+        yield* sendFrame({ type: "end" });
+        yield* closeSocket(1000, "Done");
+      }
+    },
+  );
+
   const bodyTimeout = options.bodyTimeout ?? DEFAULT_BODY_TIMEOUT;
 
-  const readRequest = Effect.gen(function* () {
-    const firstOpt = yield* nextFrame();
-    if (Option.isNone(firstOpt)) return null;
-    const firstRaw = firstOpt.value;
+  // Step 1: Read and validate ONLY the open frame before accepting any body chunks.
+  const timedOpen = yield* nextFrame().pipe(Effect.timeoutOption(bodyTimeout));
+  if (Option.isNone(timedOpen)) {
+    yield* failAndClose("invalid", 408, "Timed out reading gateway open frame.");
+    return;
+  }
+  const firstOpt = timedOpen.value;
+  if (Option.isNone(firstOpt)) return;
+  const firstRaw = firstOpt.value;
+  if (
+    typeof firstRaw !== "string" ||
+    Buffer.byteLength(firstRaw, "utf8") > PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES
+  ) {
+    yield* failAndClose("invalid", 400, "Invalid gateway open frame.");
+    return;
+  }
+  const parsedOpen = decodeClientFrame(firstRaw);
+  if (Option.isNone(parsedOpen) || parsedOpen.value.type !== "open") {
+    const rawJsonOpt = decodeUnknownJson(firstRaw);
     if (
-      typeof firstRaw !== "string" ||
-      Buffer.byteLength(firstRaw, "utf8") > PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES
+      Option.isSome(rawJsonOpt) &&
+      isPlainRecord(rawJsonOpt.value) &&
+      rawJsonOpt.value.type === "open" &&
+      typeof rawJsonOpt.value.method === "string" &&
+      typeof rawJsonOpt.value.path === "string" &&
+      !isAllowedPavraFamilyGatewayMethodPath(rawJsonOpt.value.method, rawJsonOpt.value.path)
     ) {
-      yield* failAndClose("invalid", 400, "Invalid gateway open frame.");
-      return null;
+      yield* failAndClose("denied", 403, "Gateway request is not permitted.");
+      return;
     }
-    const parsedOpen = decodeClientFrame(firstRaw);
-    if (Option.isNone(parsedOpen) || parsedOpen.value.type !== "open") {
-      yield* failAndClose("invalid", 400, "Gateway open frame is required.");
-      return null;
-    }
-    const open = parsedOpen.value;
-    if (open.hostId !== options.hostId) {
-      yield* failAndClose("denied", 403, "Gateway request host mismatch.");
-      return null;
-    }
-    if (open.method === "GET" && open.totalBytes > 0) {
-      yield* failAndClose("invalid", 400, "GET requests cannot include a body.");
-      return null;
-    }
+    yield* failAndClose("invalid", 400, "Gateway open frame is required.");
+    return;
+  }
+  const open = parsedOpen.value;
+  if (open.hostId !== options.hostId) {
+    yield* failAndClose("denied", 403, "Gateway request host mismatch.");
+    return;
+  }
+  if (!isAllowedPavraFamilyGatewayMethodPath(open.method, open.path)) {
+    yield* failAndClose("denied", 403, "Gateway request is not permitted.");
+    return;
+  }
+  if (open.method === "GET" && open.totalBytes > 0) {
+    yield* failAndClose("invalid", 400, "GET requests cannot include a body.");
+    return;
+  }
 
+  // Step 2: Authenticate caller, live device, and channel BEFORE reading any chunks or allocating buffers.
+  const openAuthResult = yield* gateway
+    .authenticateOpen({
+      hostId: open.hostId,
+      leaseToken: open.leaseToken,
+      channelId: open.channelId,
+      method: open.method,
+      path: open.path,
+    })
+    .pipe(Effect.result);
+
+  if (Result.isFailure(openAuthResult)) {
+    const info = gatewayFailureResponse(openAuthResult.failure.code);
+    yield* failAndClose(openAuthResult.failure.code, info.status, info.message);
+    return;
+  }
+  const openAuth = openAuthResult.success;
+
+  // Step 3: Register active stream slot + revocation abort handle BEFORE body buffering and upstream call.
+  // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- Imperative AbortController bridges synchronous revocation and disconnect callbacks to undici fetch.
+  const abortController = new AbortController();
+  let revokedMidStream = false;
+
+  const slot = gateway.acquireStreamSlot({
+    memberId: openAuth.memberId,
+    deviceId: openAuth.deviceId,
+    onRevoked: () => {
+      revokedMidStream = true;
+      abortController.abort();
+    },
+  });
+  if (slot === null) {
+    yield* failAndClose("limit", 429, "Too many concurrent gateway requests.");
+    return;
+  }
+
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      abortController.abort();
+      gateway.releaseStreamSlot(slot);
+    }),
+  );
+
+  // Step 4: Read body chunks and end frame.
+  const readBody = Effect.gen(function* () {
     const chunks: Buffer[] = [];
     let receivedBytes = 0;
     while (true) {
+      if (revokedMidStream) {
+        yield* failAndClose("revoked", 403, "Family access has been revoked.");
+        return null;
+      }
       const frameOpt = yield* nextFrame();
       if (Option.isNone(frameOpt)) return null;
+      if (revokedMidStream) {
+        yield* failAndClose("revoked", 403, "Family access has been revoked.");
+        return null;
+      }
       const raw = frameOpt.value;
       if (
         typeof raw !== "string" ||
@@ -251,76 +642,133 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
       yield* failAndClose("invalid", 400, "Gateway request body length mismatch.");
       return null;
     }
-    return { open, body: Buffer.concat(chunks, receivedBytes) };
+    return Buffer.concat(chunks, receivedBytes);
   });
 
-  const timedRequest = yield* readRequest.pipe(Effect.timeoutOption(bodyTimeout));
-  if (Option.isNone(timedRequest)) {
+  const timedBody = yield* readBody.pipe(Effect.timeoutOption(bodyTimeout));
+  if (Option.isNone(timedBody)) {
     yield* failAndClose("invalid", 408, "Timed out reading gateway request body.");
     return;
   }
-  const request = timedRequest.value;
-  if (request === null) return;
+  const body = timedBody.value;
+  if (body === null) return;
 
-  const { open, body } = request;
-  const requestedModel = open.method === "POST" ? parseRequestedModelFromJson(body) : null;
+  if (revokedMidStream || abortController.signal.aborted) {
+    yield* failAndClose("revoked", 403, "Family access has been revoked.");
+    return;
+  }
 
-  const authorized = yield* gateway
-    .authorizeRequest({
+  // Step 5: Synthesize GET /v1/models locally on the coordinator; NEVER forward upstream.
+  if (open.method === "GET" && open.path === "/v1/models") {
+    const committed = yield* gateway
+      .commitAuthorizedRequest({
+        hostId: open.hostId,
+        leaseToken: open.leaseToken,
+        channelId: open.channelId,
+        method: open.method,
+        path: open.path,
+        model: null,
+      })
+      .pipe(Effect.result);
+
+    if (Result.isFailure(committed)) {
+      const info = gatewayFailureResponse(committed.failure.code);
+      yield* failAndClose(committed.failure.code, info.status, info.message);
+      return;
+    }
+    if (revokedMidStream || abortController.signal.aborted) {
+      yield* failAndClose("revoked", 403, "Family access has been revoked.");
+      return;
+    }
+    const payload = Buffer.from(
+      encodeUnknownJson({
+        object: "list",
+        data: committed.success.models.map((model) => ({
+          id: model.id,
+          object: "model",
+          created: 0,
+          owned_by: "pavra-family",
+        })),
+      }),
+      "utf8",
+    );
+    yield* sendBufferedJsonResponse(200, payload);
+    return;
+  }
+
+  // Step 6: Sanitize POST JSON body, enforce model allowlist, validate upstream/proxy, then commit quota & usage.
+  const sanitized = sanitizeGatewayPostBody(body);
+  if (!sanitized.ok) {
+    yield* failAndClose(sanitized.code, sanitized.status, sanitized.message);
+    return;
+  }
+  if (!openAuth.models.some((candidate) => candidate.id === sanitized.model)) {
+    yield* failAndClose("denied", 403, "Gateway request is not permitted.");
+    return;
+  }
+
+  const validatedUrl = validateGatewayUpstreamUrl(
+    openAuth.upstreamBaseUrl,
+    openAuth.allowLoopbackUpstream,
+  );
+  if (validatedUrl === null) {
+    yield* failAndClose("denied", 403, "Upstream endpoint is not permitted.");
+    return;
+  }
+  const targetUrl = resolveGatewayUpstreamRequestUrl(validatedUrl.normalizedUrl, open.path);
+  const proxyEnv = options.env ?? process.env;
+  const useExplicitProxy =
+    options.fetch === undefined &&
+    !validatedUrl.isLoopback &&
+    shouldUseExplicitEnvProxy(targetUrl, proxyEnv);
+
+  let pinnedAddresses: ReadonlyArray<GatewayDnsRecord> = [];
+  if (!useExplicitProxy) {
+    const upstreamCheck = yield* Effect.tryPromise({
+      try: () =>
+        resolveAndValidateGatewayUpstream(
+          openAuth.upstreamBaseUrl,
+          openAuth.allowLoopbackUpstream,
+          options.dnsLookup ?? defaultGatewayDnsLookup,
+        ),
+      catch: () => ({ ok: false as const }),
+    }).pipe(Effect.orElseSucceed(() => ({ ok: false as const })));
+
+    if (!upstreamCheck.ok) {
+      yield* failAndClose("denied", 403, "Upstream endpoint is not permitted.");
+      return;
+    }
+    pinnedAddresses = upstreamCheck.resolvedAddresses;
+  }
+
+  const committedResult = yield* gateway
+    .commitAuthorizedRequest({
       hostId: open.hostId,
       leaseToken: open.leaseToken,
       channelId: open.channelId,
       method: open.method,
       path: open.path,
-      model: requestedModel,
+      model: sanitized.model,
     })
     .pipe(Effect.result);
 
-  if (Result.isFailure(authorized)) {
-    const info = gatewayFailureResponse(authorized.failure.code);
-    yield* failAndClose(authorized.failure.code, info.status, info.message);
+  if (Result.isFailure(committedResult)) {
+    const info = gatewayFailureResponse(committedResult.failure.code);
+    yield* failAndClose(committedResult.failure.code, info.status, info.message);
     return;
   }
-
-  const auth = authorized.success;
-  const upstreamCheck = yield* Effect.tryPromise({
-    try: () =>
-      resolveAndValidateGatewayUpstream(
-        auth.upstreamBaseUrl,
-        auth.allowLoopbackUpstream,
-        options.dnsLookup ?? defaultGatewayDnsLookup,
-      ),
-    catch: () => ({ ok: false as const }),
-  }).pipe(Effect.orElseSucceed(() => ({ ok: false as const })));
-
-  if (!upstreamCheck.ok) {
-    yield* failAndClose("denied", 403, "Upstream endpoint is not permitted.");
+  const auth = committedResult.success;
+  if (
+    auth.upstreamBaseUrl !== openAuth.upstreamBaseUrl ||
+    auth.allowLoopbackUpstream !== openAuth.allowLoopbackUpstream
+  ) {
+    yield* failAndClose("unavailable", 503, "Channel upstream changed during request.");
     return;
   }
-
-  // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- Imperative AbortController bridges synchronous revocation and disconnect callbacks to global fetch.
-  const abortController = new AbortController();
-  let revokedMidStream = false;
-
-  const slot = gateway.acquireStreamSlot({
-    memberId: auth.memberId,
-    deviceId: auth.deviceId,
-    onRevoked: () => {
-      revokedMidStream = true;
-      abortController.abort();
-    },
-  });
-  if (slot === null) {
-    yield* failAndClose("limit", 429, "Too many concurrent gateway requests.");
+  if (revokedMidStream || abortController.signal.aborted) {
+    yield* failAndClose("revoked", 403, "Family access has been revoked.");
     return;
   }
-
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
-      abortController.abort();
-      gateway.releaseStreamSlot(slot);
-    }),
-  );
 
   // Abort upstream immediately if the family Mac bridge closes the WebSocket mid-stream.
   const disconnectWatcher = yield* Effect.gen(function* () {
@@ -334,48 +782,81 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
     }
   }).pipe(Effect.forkIn(socketScope));
 
-  const targetUrl = resolveGatewayUpstreamRequestUrl(
-    upstreamCheck.validated.normalizedUrl,
-    open.path,
-  );
   const upstreamHeaders = new Headers();
   if (auth.apiKey.length > 0) {
     upstreamHeaders.set("authorization", `Bearer ${auth.apiKey}`);
   }
-  if (open.method === "POST") {
-    upstreamHeaders.set("content-type", open.contentType ?? "application/json");
-  }
+  upstreamHeaders.set("content-type", "application/json");
   if (open.accept !== undefined) {
     upstreamHeaders.set("accept", open.accept);
   }
 
-  const pinnedAddress = upstreamCheck.resolvedAddress;
-  const dispatcher =
-    options.fetch === undefined &&
-    !upstreamCheck.validated.isLoopback &&
-    pinnedAddress !== undefined
-      ? new UndiciAgent({
-          connect: {
-            lookup: (_hostname, _lookupOptions, callback) => {
-              callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
+  let dispatcher: Dispatcher | undefined;
+  if (options.fetch === undefined) {
+    const dispatcherResult = yield* Effect.try({
+      try: (): Dispatcher | undefined => {
+        if (useExplicitProxy) {
+          const httpProxy = proxyEnv.http_proxy?.trim() || proxyEnv.HTTP_PROXY?.trim();
+          const httpsProxy = proxyEnv.https_proxy?.trim() || proxyEnv.HTTPS_PROXY?.trim();
+          const noProxy = proxyEnv.no_proxy?.trim() || proxyEnv.NO_PROXY?.trim();
+          return new EnvHttpProxyAgent({
+            ...(httpProxy ? { httpProxy } : {}),
+            ...(httpsProxy ? { httpsProxy } : {}),
+            ...(noProxy ? { noProxy } : {}),
+            requestTls: {
+              rejectUnauthorized: true,
+              ...(options.tlsCa !== undefined ? { ca: normalizeTlsCa(options.tlsCa) } : {}),
             },
-          },
-        })
-      : undefined;
-
-  const fetchImpl = options.fetch ?? globalThis.fetch;
+          });
+        }
+        if (!validatedUrl.isLoopback && pinnedAddresses.length > 0) {
+          return createPinnedHttpsDispatcher(
+            pinnedAddresses,
+            options.tlsCa !== undefined ? { ca: options.tlsCa } : undefined,
+          );
+        }
+        if (validatedUrl.isLoopback && options.tlsCa !== undefined) {
+          return new UndiciAgent({
+            connect: {
+              ca: normalizeTlsCa(options.tlsCa),
+              rejectUnauthorized: true,
+            },
+          });
+        }
+        return undefined;
+      },
+      catch: () => "dispatcher-failed" as const,
+    }).pipe(Effect.result);
+    if (Result.isFailure(dispatcherResult)) {
+      yield* failAndClose("unavailable", 502, "Upstream model service request failed.");
+      yield* Fiber.interrupt(disconnectWatcher).pipe(Effect.ignore);
+      return;
+    }
+    dispatcher = dispatcherResult.success;
+  }
 
   const streamUpstream = Effect.gen(function* () {
-    const init: Record<string, unknown> = {
-      method: open.method,
-      headers: upstreamHeaders,
-      redirect: "error",
-      signal: abortController.signal,
-      ...(open.method === "POST" ? { body } : {}),
-      ...(dispatcher !== undefined ? { dispatcher } : {}),
-    };
     const response = yield* Effect.tryPromise({
-      try: () => fetchImpl(targetUrl.href, init as RequestInit),
+      try: async () => {
+        if (options.fetch !== undefined) {
+          return await options.fetch(targetUrl.href, {
+            method: "POST",
+            headers: upstreamHeaders,
+            body: sanitized.bodyBytes,
+            redirect: "error",
+            signal: abortController.signal,
+          });
+        }
+        const undiciInit: UndiciRequestInit = {
+          method: "POST",
+          headers: Object.fromEntries(upstreamHeaders.entries()),
+          body: sanitized.bodyBytes,
+          redirect: "error",
+          signal: abortController.signal,
+          ...(dispatcher !== undefined ? { dispatcher } : {}),
+        };
+        return await undiciFetch(targetUrl.href, undiciInit);
+      },
       catch: () => "upstream-failed" as const,
     });
 
@@ -384,6 +865,16 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
         try: () => response.body?.cancel() ?? Promise.resolve(),
         catch: () => undefined,
       }).pipe(Effect.ignore);
+      return;
+    }
+
+    // Never forward raw upstream 401/403 bodies, which can echo masked owner API key prefixes.
+    if (response.status === 401 || response.status === 403) {
+      yield* Effect.tryPromise({
+        try: () => response.body?.cancel() ?? Promise.resolve(),
+        catch: () => undefined,
+      }).pipe(Effect.ignore);
+      yield* sendBufferedJsonResponse(response.status, UPSTREAM_AUTH_ERROR_BODY);
       return;
     }
 
@@ -414,7 +905,7 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
             catch: () => "upstream-failed" as const,
           });
           if (step.done) break;
-          const value = step.value;
+          const value = step.value as Uint8Array | undefined;
           if (!value || value.byteLength === 0) continue;
           for (
             let offset = 0;

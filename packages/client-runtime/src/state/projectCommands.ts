@@ -414,6 +414,24 @@ export function createProjectEnvironmentAtoms<R, E>(
       label: "environment-data:pavra:family-chat-subscribe",
       tag: WS_METHODS.pavraFamilyChatSubscribe,
     }),
+    pavraFamilyGatewayAdmin: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:family-gateway-admin",
+      tag: WS_METHODS.pavraFamilyGatewayAdmin,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId }) => `pavra-family-gateway:${environmentId}`,
+      },
+    }),
+    pavraFamilyGatewayLocal: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:family-gateway-local",
+      tag: WS_METHODS.pavraFamilyGatewayLocal,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId }) => `pavra-family-gateway-local:${environmentId}`,
+      },
+    }),
     createNew: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:create-new",
       tag: WS_METHODS.projectsCreateNew,

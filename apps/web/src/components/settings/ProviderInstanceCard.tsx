@@ -772,6 +772,9 @@ interface ProviderInstanceCardProps {
   readonly selected?: boolean | undefined;
   readonly onSelect?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
+  readonly familyManaged?: boolean | undefined;
+  readonly onSyncFamilyGateway?: (() => void) | undefined;
+  readonly familyGatewaySyncing?: boolean | undefined;
   readonly canWriteSettings?: boolean;
   readonly onUpdate: (nextInstance: ProviderInstanceConfig) => Promise<boolean>;
   readonly onDelete?: (() => void) | undefined;
@@ -846,6 +849,9 @@ export function ProviderInstanceCard({
   selected = false,
   onSelect,
   readOnly = false,
+  familyManaged = false,
+  onSyncFamilyGateway,
+  familyGatewaySyncing = false,
   canWriteSettings = true,
   onUpdate,
   onDelete,
@@ -931,7 +937,10 @@ export function ProviderInstanceCard({
       : onRunUpdate;
   const urlAuthAction = liveProvider?.auth.action;
   const displayName =
-    instance.displayName?.trim() || driverOption?.label || String(instance.driver);
+    (familyManaged ? liveProvider?.displayName?.trim() : undefined) ||
+    instance.displayName?.trim() ||
+    driverOption?.label ||
+    String(instance.driver);
   const accentColor = normalizeProviderAccentColor(instance.accentColor);
   const managedPolicy = useManagedPolicy(environmentId);
   const instanceLocks = managedInstanceLocks(managedPolicy, instance.driver, m);
@@ -1256,6 +1265,11 @@ export function ProviderInstanceCard({
               <span dir="auto" className="truncate text-sm font-medium text-foreground">
                 {displayName}
               </span>
+              {familyManaged ? (
+                <Badge size="sm" variant="info" className="shrink-0">
+                  <T>Family shared</T>
+                </Badge>
+              ) : null}
               {versionLabel ? (
                 <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
                   {versionLabel}
@@ -1287,33 +1301,37 @@ export function ProviderInstanceCard({
           </span>
         </div>
         <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
-          {projectOverride?.value !== undefined ? (
-            <span className="flex items-center">
-              <ProjectOverrideInheritance
-                projectEnabled={projectOverride.value}
-                deviceEnabled={resolveProviderInstanceEnabled(instance)}
-              />
-              <SettingResetButton
-                ariaLabel={gt`Reset ${{ provider: displayName }} enablement to default`}
-                tooltip={gt`Reset to the device setting`}
-                disabled={readOnly || !canWriteSettings}
-                onClick={projectOverride.onReset}
-              />
-            </span>
-          ) : null}
-          {/* The policy refuses switching it on; switching it off stays the user's call. */}
-          <ManagedControl reason={enabled ? undefined : managedDriverReason}>
-            <Switch
-              checked={enabled}
-              disabled={
-                instance.driver === "grok" ||
-                readOnly ||
-                (projectOverride !== undefined && !canWriteSettings)
-              }
-              onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
-              aria-label={gt`Enable ${{ provider: displayName }}`}
-            />
-          </ManagedControl>
+          {familyManaged ? null : (
+            <>
+              {projectOverride?.value !== undefined ? (
+                <span className="flex items-center">
+                  <ProjectOverrideInheritance
+                    projectEnabled={projectOverride.value}
+                    deviceEnabled={resolveProviderInstanceEnabled(instance)}
+                  />
+                  <SettingResetButton
+                    ariaLabel={gt`Reset ${{ provider: displayName }} enablement to default`}
+                    tooltip={gt`Reset to the device setting`}
+                    disabled={readOnly || !canWriteSettings}
+                    onClick={projectOverride.onReset}
+                  />
+                </span>
+              ) : null}
+              {/* The policy refuses switching it on; switching it off stays the user's call. */}
+              <ManagedControl reason={enabled ? undefined : managedDriverReason}>
+                <Switch
+                  checked={enabled}
+                  disabled={
+                    instance.driver === "grok" ||
+                    readOnly ||
+                    (projectOverride !== undefined && !canWriteSettings)
+                  }
+                  onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
+                  aria-label={gt`Enable ${{ provider: displayName }}`}
+                />
+              </ManagedControl>
+            </>
+          )}
         </span>
       </div>
     );
@@ -1321,6 +1339,11 @@ export function ProviderInstanceCard({
 
   const editorHeaderAction = (
     <div className="flex shrink-0 items-center gap-1.5">
+      {familyManaged ? (
+        <Badge variant="info" size="sm" className="shrink-0">
+          <T>Family shared</T>
+        </Badge>
+      ) : null}
       {driverOption?.badgeLabel ? (
         <Badge variant="warning" size="sm" className="shrink-0">
           {driverOption.badgeLabel}
@@ -1328,26 +1351,28 @@ export function ProviderInstanceCard({
       ) : null}
       {versionCodeNode}
       {versionAdvisoryNode}
-      <span
-        inert={readOnly}
-        aria-disabled={readOnly || undefined}
-        // Empty, it would still add a flex gap and pull the version off the column edge.
-        className={cn("inline-flex items-center gap-1 empty:hidden", readOnly && "opacity-50")}
-      >
-        {titleTailNode}
-        {onDelete ? (
-          <Button
-            type="button"
-            size="icon-xs"
-            variant="ghost-destructive"
-            disabled={readOnly}
-            onClick={onDelete}
-            aria-label={gt`Delete instance ${{ instanceId }}`}
-          >
-            <Trash2Icon />
-          </Button>
-        ) : null}
-      </span>
+      {familyManaged ? null : (
+        <span
+          inert={readOnly}
+          aria-disabled={readOnly || undefined}
+          // Empty, it would still add a flex gap and pull the version off the column edge.
+          className={cn("inline-flex items-center gap-1 empty:hidden", readOnly && "opacity-50")}
+        >
+          {titleTailNode}
+          {onDelete ? (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost-destructive"
+              disabled={readOnly}
+              onClick={onDelete}
+              aria-label={gt`Delete instance ${{ instanceId }}`}
+            >
+              <Trash2Icon />
+            </Button>
+          ) : null}
+        </span>
+      )}
     </div>
   );
 
@@ -1434,6 +1459,66 @@ export function ProviderInstanceCard({
       }
     />
   );
+
+  if (familyManaged) {
+    return (
+      <>
+        <SettingsSection title={displayName} icon={titleIconNode} headerAction={editorHeaderAction}>
+          <SettingsRow title={gt`Status`} status={statusContent} />
+          <SettingsRow
+            title={gt`Managed by Pavra Family`}
+            description={
+              authLabel
+                ? gt`${{ source: authLabel }}. Models, access, and credentials are managed on the family coordinator.`
+                : gt`Models, access, and credentials are managed on the family coordinator.`
+            }
+            control={
+              onSyncFamilyGateway ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={familyGatewaySyncing}
+                  aria-busy={familyGatewaySyncing}
+                  onClick={onSyncFamilyGateway}
+                >
+                  {familyGatewaySyncing ? gt`Syncing…` : gt`Sync shared models`}
+                </Button>
+              ) : null
+            }
+          />
+        </SettingsSection>
+
+        {setup ? <SettingsSection title={gt`Setup`}>{setup}</SettingsSection> : null}
+
+        {driverOption !== undefined ? (
+          <SettingsSection title={gt`Models`}>
+            <div className="px-3 py-3 sm:px-4">
+              <p className="mb-3 text-xs text-muted-foreground">
+                <T>These models are authorized by your family coordinator for this channel.</T>
+              </p>
+              <ProviderModelsSection
+                canManageCustomModels={false}
+                canWritePreferences={canWriteSettings}
+                instanceId={instanceId}
+                driverKind={driverKind}
+                models={modelsForDisplay}
+                customModels={NO_CUSTOM_MODELS}
+                hiddenModels={hiddenModels}
+                favoriteModels={favoriteModels}
+                modelOrder={modelOrder}
+                onChange={() => Promise.resolve(false)}
+                onHiddenModelsChange={onHiddenModelsChange}
+                onFavoriteModelsChange={onFavoriteModelsChange}
+                onToggleFavorite={onToggleFavorite}
+                onModelOrderChange={onModelOrderChange}
+              />
+            </div>
+          </SettingsSection>
+        ) : null}
+      </>
+    );
+  }
 
   return (
     <>

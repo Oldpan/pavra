@@ -16,6 +16,7 @@
     "./pavra/deliveryAccess": "./src/pavra/deliveryAccess.ts",
     "./pavra/deliveryRoute": "./src/pavra/deliveryRoute.ts",
     "./pavra/family": "./src/pavra/family.ts",
+    "./pavra/familyGateway": "./src/pavra/familyGateway.ts",
     "./pavra/familyHosts": "./src/pavra/familyHosts.ts",
     "./pavra/familyMentions": "./src/pavra/familyMentions.ts",
     "./pavra/familyChatTransport": "./src/pavra/familyChatTransport.ts",

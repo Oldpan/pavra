@@ -22,6 +22,7 @@ import {
   defaultInstanceIdForDriver,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
+  isPavraFamilyProviderInstanceId,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ProjectId,
@@ -142,6 +143,7 @@ import {
   resolveSelectedProviderEnvironmentId,
 } from "./ProviderSettingsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { useFamilyGatewaySyncState } from "../../pavra/useFamilyGatewaySync";
 
 function providerInstanceName(instance: ProviderInstanceConfig): string {
   return (
@@ -615,6 +617,10 @@ export function EnvironmentProviderSettings({
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
   const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
+  const familyGatewaySync = useFamilyGatewaySyncState();
+  const showFamilyGatewaySyncAction =
+    familyGatewaySync.snapshot.hasFamilyLocation &&
+    familyGatewaySync.snapshot.localEnvironmentId === environmentId;
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | null>(
     targetInstanceId ?? null,
   );
@@ -755,6 +761,7 @@ export function EnvironmentProviderSettings({
     readonly driver: ProviderDriverKind;
     readonly isDefault: boolean;
     readonly isDirty?: boolean;
+    readonly isFamilyManaged?: boolean;
   }
 
   const instancesByDriver = new Map<
@@ -819,6 +826,22 @@ export function EnvironmentProviderSettings({
         isDefault: false,
       });
     }
+  }
+  // Surface in-memory Pavra family shared provider channels without writing them into settings.json.
+  for (const live of serverProviders) {
+    if (!isPavraFamilyProviderInstanceId(live.instanceId)) continue;
+    if (rows.some((row) => row.instanceId === live.instanceId)) continue;
+    rows.push({
+      instanceId: live.instanceId,
+      explicitInstance: {
+        driver: live.driver,
+        ...(live.displayName ? { displayName: live.displayName } : {}),
+        enabled: live.enabled,
+      },
+      driver: live.driver,
+      isDefault: false,
+      isFamilyManaged: true,
+    });
   }
 
   const targetInstanceMissing =
@@ -1001,7 +1024,9 @@ export function EnvironmentProviderSettings({
   const representativeProjectId = projectIds[0];
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const showProjectOverride =
-      representativeProjectId !== undefined && supportsProjectProviderOverrides;
+      !row.isFamilyManaged &&
+      representativeProjectId !== undefined &&
+      supportsProjectProviderOverrides;
     return (
       <ProviderInstanceRow
         key={row.instanceId}
@@ -1012,6 +1037,13 @@ export function EnvironmentProviderSettings({
         explicitInstance={row.explicitInstance}
         isDefault={row.isDefault}
         isDirty={row.isDirty === true}
+        isFamilyManaged={row.isFamilyManaged === true}
+        onSyncFamilyGateway={
+          row.isFamilyManaged && showFamilyGatewaySyncAction
+            ? () => void familyGatewaySync.syncNow()
+            : undefined
+        }
+        familyGatewaySyncing={familyGatewaySync.snapshot.syncing}
         mode={mode}
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
         readOnly={readOnly}
@@ -1071,6 +1103,19 @@ export function EnvironmentProviderSettings({
         headerAction={
           // The ghost button's padding would inset its label, so pull the text to the card edge.
           <div className="-me-2 flex min-w-0 items-center gap-2">
+            {showFamilyGatewaySyncAction ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={familyGatewaySync.snapshot.syncing}
+                aria-busy={familyGatewaySync.snapshot.syncing}
+                onClick={() => void familyGatewaySync.syncNow()}
+              >
+                <RefreshIcon refreshing={familyGatewaySync.snapshot.syncing} />
+                <T>Sync shared models</T>
+              </Button>
+            ) : null}
             <ProviderUpdatesAction />
             <SharedTooltipTrigger
               render={
@@ -1326,6 +1371,9 @@ function ProviderInstanceRow({
   explicitInstance,
   isDefault,
   isDirty,
+  isFamilyManaged,
+  onSyncFamilyGateway,
+  familyGatewaySyncing,
   mode,
   selected,
   readOnly,
@@ -1346,6 +1394,9 @@ function ProviderInstanceRow({
   readonly explicitInstance: ProviderInstanceConfig | undefined;
   readonly isDefault: boolean;
   readonly isDirty: boolean;
+  readonly isFamilyManaged: boolean;
+  readonly onSyncFamilyGateway?: (() => void) | undefined;
+  readonly familyGatewaySyncing: boolean;
   readonly mode: "list" | "editor";
   readonly selected: boolean;
   readonly readOnly: boolean;
@@ -1408,7 +1459,9 @@ function ProviderInstanceRow({
       acpProjects={acpProjects}
       projectOverride={projectOverride}
       onAcceptUrlAuth={
-        readOnly ? undefined : (action) => actions.acceptUrlAuthentication(instanceId, action)
+        readOnly || isFamilyManaged
+          ? undefined
+          : (action) => actions.acceptUrlAuthentication(instanceId, action)
       }
       instanceId={instanceId}
       instance={instance}
@@ -1417,9 +1470,12 @@ function ProviderInstanceRow({
       mode={mode}
       selected={selected}
       onSelect={mode === "list" ? () => actions.selectInstance(instanceId) : undefined}
-      readOnly={readOnly}
+      readOnly={readOnly || isFamilyManaged}
+      familyManaged={isFamilyManaged}
+      onSyncFamilyGateway={onSyncFamilyGateway}
+      familyGatewaySyncing={familyGatewaySyncing}
       runtime={
-        mode === "editor" && codexSetupMode === "managed" ? (
+        mode === "editor" && !isFamilyManaged && codexSetupMode === "managed" ? (
           <CodexManagedRuntimeFields
             environmentId={environmentId}
             instanceId={instanceId}
@@ -1429,7 +1485,23 @@ function ProviderInstanceRow({
       }
       canWriteSettings={canWriteSettings}
       setup={
-        mode === "editor" && driver === "antigravity" ? (
+        isFamilyManaged ? (
+          mode === "editor" &&
+          !readOnly &&
+          liveProvider?.setup?.canInstall &&
+          !liveProvider.installed ? (
+            <ProviderSetupSection
+              environmentId={environmentId}
+              environmentLabel={environmentLabel}
+              instanceId={instanceId}
+              provider={liveProvider}
+              enabled={true}
+              readOnly={readOnly}
+              onEnable={() => Promise.resolve(true)}
+              displayName={driverOption?.label ?? liveProvider.displayName ?? String(driver)}
+            />
+          ) : null
+        ) : mode === "editor" && driver === "antigravity" ? (
           <ProviderSetupSection
             environmentId={environmentId}
             environmentLabel={environmentLabel}
@@ -1502,12 +1574,12 @@ function ProviderInstanceRow({
       }
       onUpdate={(next) => actions.updateInstance(instanceId, instance, next)}
       onDelete={
-        mode === "editor" && !isDefault
+        mode === "editor" && !isDefault && !isFamilyManaged
           ? () => actions.deleteInstance(instanceId, instance)
           : undefined
       }
       headerAction={
-        mode === "editor" && isDefault && isDirty ? (
+        mode === "editor" && isDefault && isDirty && !isFamilyManaged ? (
           <SettingResetButton
             ariaLabel={gt`Reset ${{ provider: resetLabel }} provider settings to default`}
             onClick={() => actions.resetDefaultInstance(driver)}

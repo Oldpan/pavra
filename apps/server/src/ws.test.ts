@@ -124,6 +124,8 @@ import * as SessionStore from "./auth/SessionStore.ts";
 import { PavraAssistant, layer as layerPavraAssistant } from "./pavra/PavraAssistant.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
 import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
+import * as PavraFamilyGateway from "./pavra/PavraFamilyGateway.ts";
+import * as PavraFamilyGatewayBridge from "./pavra/PavraFamilyGatewayBridge.ts";
 import * as PavraFamilyResponder from "./pavra/PavraFamilyResponder.ts";
 import * as PavraFleet from "./pavra/PavraFleet.ts";
 import { parseNetwork } from "./pavra/network.ts";
@@ -5563,6 +5565,8 @@ it.effect(
         PavraRoutines.layer,
         PavraDeliveries.layer,
         PavraFamilyChat.layer,
+        PavraFamilyGateway.layer,
+        PavraFamilyGatewayBridge.layer,
         PavraFleet.layer,
       ).pipe(
         Layer.provideMerge(PavraFamily.layer),

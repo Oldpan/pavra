@@ -87,6 +87,12 @@ import {
   PavraFamilyChatOwnerResult,
 } from "./pavraFamilyChat.ts";
 import {
+  PavraFamilyGatewayAdminInput,
+  PavraFamilyGatewayAdminResult,
+  PavraFamilyGatewayLocalInput,
+  PavraFamilyGatewayLocalResult,
+} from "./pavraFamilyGateway.ts";
+import {
   PavraFleetFailure,
   PavraFleetIssuePairingInput,
   PavraFleetIssuePairingResult,
@@ -601,6 +607,8 @@ export const WS_METHODS = {
   pavraFamilyAdmin: "pavra.familyAdmin",
   pavraFamilyChatCommand: "pavra.familyChatCommand",
   pavraFamilyChatSubscribe: "pavra.familyChatSubscribe",
+  pavraFamilyGatewayAdmin: "pavra.familyGatewayAdmin",
+  pavraFamilyGatewayLocal: "pavra.familyGatewayLocal",
   pavraFleetList: "pavra.fleetList",
   pavraFleetIssuePairing: "pavra.fleetIssuePairing",
   projectsEnsureScratch: "projects.ensureScratch",
@@ -2010,6 +2018,16 @@ const WsPavraFamilyChatSubscribeRpc = Rpc.make(WS_METHODS.pavraFamilyChatSubscri
   error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
   stream: true,
 });
+const WsPavraFamilyGatewayAdminRpc = Rpc.make(WS_METHODS.pavraFamilyGatewayAdmin, {
+  payload: PavraFamilyGatewayAdminInput,
+  success: PavraFamilyGatewayAdminResult,
+  error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
+});
+const WsPavraFamilyGatewayLocalRpc = Rpc.make(WS_METHODS.pavraFamilyGatewayLocal, {
+  payload: PavraFamilyGatewayLocalInput,
+  success: PavraFamilyGatewayLocalResult,
+  error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
+});
 const WsPavraFleetListRpc = Rpc.make(WS_METHODS.pavraFleetList, {
   payload: Schema.Struct({}),
   success: PavraFleetListResult,
@@ -3120,6 +3138,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraFamilyAdminRpc,
   WsPavraFamilyChatCommandRpc,
   WsPavraFamilyChatSubscribeRpc,
+  WsPavraFamilyGatewayAdminRpc,
+  WsPavraFamilyGatewayLocalRpc,
   WsPavraFleetListRpc,
   WsPavraFleetIssuePairingRpc,
   WsProjectsEnsureScratchRpc,

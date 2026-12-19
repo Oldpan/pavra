@@ -38,6 +38,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraFamilyAdmin]: AuthAccessWriteScope,
   [WS_METHODS.pavraFamilyChatCommand]: AuthAccessWriteScope,
   [WS_METHODS.pavraFamilyChatSubscribe]: AuthAccessWriteScope,
+  [WS_METHODS.pavraFamilyGatewayAdmin]: AuthAccessWriteScope,
+  [WS_METHODS.pavraFamilyGatewayLocal]: AuthProvidersManageScope,
   [WS_METHODS.pavraFleetList]: AuthAccessWriteScope,
   [WS_METHODS.pavraFleetIssuePairing]: AuthAccessWriteScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
@@ -164,9 +166,19 @@ export function clientRpcRequiredScopes(
   if (
     method === WS_METHODS.pavraFamilyAdmin ||
     method === WS_METHODS.pavraFamilyChatCommand ||
-    method === WS_METHODS.pavraFamilyChatSubscribe
+    method === WS_METHODS.pavraFamilyChatSubscribe ||
+    method === WS_METHODS.pavraFamilyGatewayAdmin
   ) {
     return [
+      AuthAccessWriteScope,
+      AuthAccessReadScope,
+      AuthOrchestrationReadScope,
+      ...assistantScopes,
+    ];
+  }
+  if (method === WS_METHODS.pavraFamilyGatewayLocal) {
+    return [
+      AuthProvidersManageScope,
       AuthAccessWriteScope,
       AuthAccessReadScope,
       AuthOrchestrationReadScope,

@@ -151,11 +151,15 @@ import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as PavraRuntime from "./pavra/runtime.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
 import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
+import * as PavraFamilyGateway from "./pavra/PavraFamilyGateway.ts";
+import * as PavraFamilyGatewayBridge from "./pavra/PavraFamilyGatewayBridge.ts";
 import * as PavraFamilyResponder from "./pavra/PavraFamilyResponder.ts";
 import * as PavraFleet from "./pavra/PavraFleet.ts";
 import * as FamilyHttp from "./pavra/familyHttp.ts";
 import * as FamilyChatWs from "./pavra/familyChatWs.ts";
 import * as FamilyFileHttp from "./pavra/familyFileHttp.ts";
+import * as FamilyGatewayHttp from "./pavra/familyGatewayHttp.ts";
+import * as FamilyGatewayWs from "./pavra/familyGatewayWs.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
@@ -899,7 +903,9 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
   // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
   // reference, so the runtime layer shares it.
-  Layer.provideMerge(ProviderInstallationGate.layer),
+  Layer.provideMerge(
+    Layer.mergeAll(PavraFamilyGatewayBridge.layer, ProviderInstallationGate.layer),
+  ),
   // Provider hydration builds the Claude runner, which reports agents to the same scanner the
   // terminal and preview layers share.
   Layer.provideMerge(layerPortScanner),
@@ -1014,6 +1020,8 @@ const layerMakeRoutes = Layer.mergeAll(
     FamilyHttp.layer,
     FamilyChatWs.layer,
     FamilyFileHttp.layer,
+    FamilyGatewayHttp.layer,
+    FamilyGatewayWs.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
@@ -1452,7 +1460,7 @@ const layerMakeServer = Layer.unwrap(
       ).pipe(Effect.asVoid),
     }).pipe(Layer.provideMerge(layerRuntimeDependencies), Layer.provide(layerLauncher));
 
-    const layerPavraFamily = PavraFamilyChat.layer.pipe(
+    const layerPavraFamily = Layer.mergeAll(PavraFamilyChat.layer, PavraFamilyGateway.layer).pipe(
       Layer.provideMerge(PavraFamily.layer),
       Layer.provide(PavraFamilyResponder.layer),
     );

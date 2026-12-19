@@ -9,6 +9,7 @@ import {
   codexExecLaunchArgs,
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
+import { buildFamilyGatewayCodexLaunchArgs } from "../pavra/PavraFamilyGatewayBridge.ts";
 
 const decodeCodexSettings = Schema.decodeUnknownSync(CodexSettings);
 
@@ -67,5 +68,33 @@ describe("codexExecLaunchArgs", () => {
       codexExecLaunchArgs('--strict-config --enable foo --listen off --config model="gpt 5"'),
       ["--strict-config", "--enable", "foo", "--config", "model=gpt 5"],
     );
+  });
+
+  it("preserves all pavra_family gateway -c flags intact for both app-server and exec", () => {
+    const channelId = "11111111-1111-4111-8111-111111111111";
+    const launchArgs = buildFamilyGatewayCodexLaunchArgs(43210, channelId);
+    const expectedFlags = [
+      "-c",
+      'model_provider="pavra_family"',
+      "-c",
+      'model_providers.pavra_family.name="Pavra Family"',
+      "-c",
+      `model_providers.pavra_family.base_url="http://127.0.0.1:43210/c/${channelId}/v1"`,
+      "-c",
+      'model_providers.pavra_family.wire_api="responses"',
+      "-c",
+      'model_providers.pavra_family.env_key="PAVRA_FAMILY_GATEWAY_TOKEN"',
+      "-c",
+      "model_providers.pavra_family.requires_openai_auth=false",
+      "-c",
+      "model_providers.pavra_family.supports_websockets=false",
+    ];
+    NodeAssert.deepStrictEqual(codexAppServerArgs(launchArgs), [
+      "app-server",
+      "-c",
+      "thread_unload_delay_secs=0",
+      ...expectedFlags,
+    ]);
+    NodeAssert.deepStrictEqual(codexExecLaunchArgs(launchArgs), expectedFlags);
   });
 });

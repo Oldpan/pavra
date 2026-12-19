@@ -37,10 +37,12 @@ import {
   EditProfileDialog,
   FamilyAddDeviceSection,
   FamilyPendingPanel,
+  FamilySharedModelsSection,
   MemberConfirmDialog,
   type MemberConfirmAction,
 } from "./FamilyMemberPanels";
 import { FamilyAvatarBadge, FamilyOriginSummary } from "./FamilySharedUi";
+import { useFamilyGatewaySyncState } from "./useFamilyGatewaySync";
 
 type ActiveSession = Extract<PavraFamilySession, { readonly state: "active" }>;
 type StoredActiveSession = Omit<ActiveSession, "invitation">;
@@ -712,6 +714,7 @@ export function FamilyMemberSessionBody({
   const gt = useGT();
   const m = useMessages();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const gatewaySync = useFamilyGatewaySyncState();
   const {
     view,
     transientError,
@@ -922,6 +925,11 @@ export function FamilyMemberSessionBody({
           </T>
         </p>
       </section>
+
+      <FamilySharedModelsSection
+        snapshot={gatewaySync.snapshot}
+        onSyncNow={() => void gatewaySync.syncNow()}
+      />
 
       <FamilyAddDeviceSection
         invites={invites}

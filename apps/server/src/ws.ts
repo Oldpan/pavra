@@ -300,6 +300,8 @@ import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import { PavraAssistant } from "./pavra/PavraAssistant.ts";
 import * as PavraFamily from "./pavra/PavraFamily.ts";
 import * as PavraFamilyChat from "./pavra/PavraFamilyChat.ts";
+import * as PavraFamilyGateway from "./pavra/PavraFamilyGateway.ts";
+import * as PavraFamilyGatewayBridge from "./pavra/PavraFamilyGatewayBridge.ts";
 import * as PavraFleet from "./pavra/PavraFleet.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
 import { PavraRoutines } from "./pavra/PavraRoutines.ts";
@@ -431,7 +433,10 @@ const withLateConfigDiscovery = <E, R>(
     readonly boundPavra:
       | Effect.Effect<
           ReturnType<PavraAssistant["Service"]["features"]> &
-            Pick<ClientServerConfig, "pavraFamily" | "pavraFamilyChat" | "pavraFleet">
+            Pick<
+              ClientServerConfig,
+              "pavraFamily" | "pavraFamilyChat" | "pavraFamilyGateway" | "pavraFleet"
+            >
         >
       | undefined;
   },
@@ -1356,6 +1361,8 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraFamilyAdmin,
   WS_METHODS.pavraFamilyChatCommand,
   WS_METHODS.pavraFamilyChatSubscribe,
+  WS_METHODS.pavraFamilyGatewayAdmin,
+  WS_METHODS.pavraFamilyGatewayLocal,
   WS_METHODS.pavraFleetList,
   WS_METHODS.pavraFleetIssuePairing,
 ] as const;
@@ -2388,7 +2395,11 @@ export const layerServerConfigWsRpc = (options: {
         return {
           ...features,
           ...(canUsePavraFamily && features.pavraHost?.role === "coordinator"
-            ? { pavraFamily: true as const, pavraFamilyChat: true as const }
+            ? {
+                pavraFamily: true as const,
+                pavraFamilyChat: true as const,
+                pavraFamilyGateway: true as const,
+              }
             : {}),
           ...(canUsePavraFleetCoordinator
             ? { pavraFleet: "coordinator" as const }
@@ -3635,6 +3646,8 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
     const pavraAssistant = yield* PavraAssistant;
     const pavraFamily = yield* PavraFamily.PavraFamily;
     const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
+    const pavraFamilyGateway = yield* PavraFamilyGateway.PavraFamilyGateway;
+    const pavraFamilyGatewayBridge = yield* PavraFamilyGatewayBridge.PavraFamilyGatewayBridge;
     const pavraFleet = yield* PavraFleet.PavraFleet;
     const journal = yield* PavraJournalService;
     const routines = yield* PavraRoutines;
@@ -3745,6 +3758,20 @@ export const layerPavraWsRpc = PavraWsRpcGroup.toLayer(
                 Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
             }),
           ),
+        ),
+      [WS_METHODS.pavraFamilyGatewayAdmin]: (input) =>
+        startup.enqueueCommand(pavraFamilyGateway.admin(input)).pipe(
+          Effect.catchTags({
+            ServerRuntimeStartupError: () =>
+              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+          }),
+        ),
+      [WS_METHODS.pavraFamilyGatewayLocal]: (input) =>
+        startup.enqueueCommand(pavraFamilyGatewayBridge.handleLocal(input)).pipe(
+          Effect.catchTags({
+            ServerRuntimeStartupError: () =>
+              Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
+          }),
         ),
       [WS_METHODS.pavraFleetList]: () =>
         startup.awaitCommandReady.pipe(
@@ -5423,6 +5450,8 @@ export const layer = Layer.unwrap(
     const sql = yield* SqlClient.SqlClient;
     const pavraFamily = yield* PavraFamily.PavraFamily;
     const pavraFamilyChat = yield* PavraFamilyChat.PavraFamilyChat;
+    const pavraFamilyGateway = yield* PavraFamilyGateway.PavraFamilyGateway;
+    const pavraFamilyGatewayBridge = yield* PavraFamilyGatewayBridge.PavraFamilyGatewayBridge;
     const pavraFleet = yield* PavraFleet.PavraFleet;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5477,6 +5506,11 @@ export const layer = Layer.unwrap(
                 Layer.mergeAll(
                   Layer.succeed(PavraFamily.PavraFamily, pavraFamily),
                   Layer.succeed(PavraFamilyChat.PavraFamilyChat, pavraFamilyChat),
+                  Layer.succeed(PavraFamilyGateway.PavraFamilyGateway, pavraFamilyGateway),
+                  Layer.succeed(
+                    PavraFamilyGatewayBridge.PavraFamilyGatewayBridge,
+                    pavraFamilyGatewayBridge,
+                  ),
                   Layer.succeed(PavraFleet.PavraFleet, pavraFleet),
                 ),
               ),

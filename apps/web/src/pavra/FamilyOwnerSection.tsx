@@ -71,6 +71,7 @@ import {
 import { familyErrorMessage } from "./familyCopy";
 import { isIsoExpired, isLastMemberDevice, isRevealedInvitationStillActive } from "./familyLogic";
 import { FAMILY_CHATS_PAGE_PATH } from "./familyRoutes";
+import { FamilyGatewayAdminSection } from "./FamilyGatewayAdminSection";
 import { FamilyAvatarBadge, FamilyConfirmAlertDialog, FamilyQrCodeCard } from "./FamilySharedUi";
 
 type OwnerConfirmAction =
@@ -855,6 +856,9 @@ function FamilyOwnerCoordinatorPanel({
               </ul>
             )}
           </div>
+          {coordinator.gatewaySupported ? (
+            <FamilyGatewayAdminSection coordinator={coordinator} members={members} />
+          ) : null}
         </>
       ) : null}
 

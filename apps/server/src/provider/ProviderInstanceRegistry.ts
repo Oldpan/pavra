@@ -83,12 +83,18 @@ const withoutPresentation = ({
 const runtimeEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
   Equal.equals(withoutPresentation(a), withoutPresentation(b));
 
+type SnapshotTransformer = <S extends ServerProvider>(
+  instanceId: ProviderInstanceId,
+  snapshot: S,
+) => S;
+
 // Drivers stamp the presentation they were created with into every snapshot, so a renamed
 // instance kept live restamps what it reports. Clients learn `investigatesCheckout` here too.
 const withLivePresentation = (
   instance: ProviderInstance,
   created: ProviderInstanceConfig,
   defaultSnapshotDisplayName: string | undefined,
+  transformSnapshot?: SnapshotTransformer,
 ) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
@@ -103,7 +109,10 @@ const withLivePresentation = (
       if (stamped) next[key] = stamped;
       else delete next[key];
     }
-    return next;
+    const stampedSnapshot = next as S;
+    return transformSnapshot
+      ? transformSnapshot(instance.instanceId, stampedSnapshot)
+      : stampedSnapshot;
   };
   const { snapshot, snapshotForCwd } = instance;
   const wrapped: ProviderInstance = {
@@ -265,6 +274,7 @@ const isEntryEnabled = Effect.fn("ProviderInstanceRegistry.isEntryEnabled")(func
 const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R>(input: {
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
+  readonly transformSnapshot?: SnapshotTransformer | undefined;
   readonly parentScope: Scope.Scope;
   readonly instanceId: ProviderInstanceId;
   readonly rawInstanceId: string;
@@ -428,6 +438,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     },
     entry,
     driver.metadata.snapshotOmitsDisplayName ? undefined : driver.metadata.displayName,
+    input.transformSnapshot,
   );
   const setLiveEntry = (next: ProviderInstanceConfig) => {
     setPresentation(next);
@@ -443,15 +454,23 @@ const makeReconcile = <R>(input: {
   readonly state: RegistryState;
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
+  readonly transformSnapshot?: SnapshotTransformer | undefined;
   readonly parentScope: Scope.Scope;
 }): ((
   configMap: ProviderInstanceConfigMap,
   rebuild?: ReadonlySet<ProviderInstanceId>,
   deferSecrets?: boolean,
   carried?: ReadonlyMap<ProviderInstanceId, InstanceSecrets>,
+  forceNotify?: boolean,
 ) => Effect.Effect<void, never, R | SecretResolver.SecretResolver>) => {
-  const { state, driversById, blockedReason, parentScope } = input;
-  return (configMap, rebuild = new Set(), deferSecrets = false, carried = new Map()) =>
+  const { state, driversById, blockedReason, transformSnapshot, parentScope } = input;
+  return (
+    configMap,
+    rebuild = new Set(),
+    deferSecrets = false,
+    carried = new Map(),
+    forceNotify = false,
+  ) =>
     Effect.gen(function* () {
       const previousEntries = yield* Ref.get(state.entries);
       const previousUnavailable = yield* Ref.get(state.unavailable);
@@ -555,6 +574,7 @@ const makeReconcile = <R>(input: {
         const result = yield* buildEntry({
           driversById,
           blockedReason,
+          transformSnapshot,
           parentScope,
           instanceId,
           rawInstanceId,
@@ -599,7 +619,7 @@ const makeReconcile = <R>(input: {
       yield* Ref.set(state.unavailable, builtUnavailable);
       yield* Ref.set(state.secretsUnreadable, builtSecretsUnreadable);
 
-      if (entriesChanged || unavailableChanged) {
+      if (forceNotify || entriesChanged || unavailableChanged) {
         yield* PubSub.publish(state.changes, undefined);
       }
     });
@@ -612,6 +632,7 @@ export const makeProviderInstanceRegistry = Effect.fn(
   readonly configMap: ProviderInstanceConfigMap;
   /** A reason to show instead of running a driver, such as an administrator's policy. */
   readonly blockedReason?: BlockedReason | undefined;
+  readonly transformSnapshot?: SnapshotTransformer | undefined;
 }): Effect.fn.Return<
   {
     readonly registry: ProviderInstanceRegistry["Service"];
@@ -645,15 +666,18 @@ export const makeProviderInstanceRegistry = Effect.fn(
     state,
     driversById,
     blockedReason: input.blockedReason ?? (() => undefined),
+    transformSnapshot: input.transformSnapshot,
     parentScope,
   });
   const configMapRef = yield* Ref.make(input.configMap);
   const semaphore = yield* Semaphore.make(1);
   const reconcile: ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutatorShape["reconcile"] =
-    (configMap) =>
+    (configMap, options) =>
       semaphore.withPermits(1)(
         Ref.set(configMapRef, configMap).pipe(
-          Effect.andThen(reconcileWithR(configMap)),
+          Effect.andThen(
+            reconcileWithR(configMap, new Set(), false, new Map(), options?.forceNotify === true),
+          ),
           Effect.provideContext(driverContext),
         ),
       );
@@ -823,6 +847,7 @@ export const layer = <R>(input: {
   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;
   readonly configMap: ProviderInstanceConfigMap;
   readonly blockedReason?: BlockedReason | undefined;
+  readonly transformSnapshot?: SnapshotTransformer | undefined;
 }): Layer.Layer<
   ProviderInstanceRegistry | ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
   never,

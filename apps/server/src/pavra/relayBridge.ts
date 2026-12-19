@@ -6,6 +6,10 @@ import {
   PAVRA_FAMILY_DEVICE_PATH,
   PAVRA_FAMILY_FILE_PATH,
   PAVRA_FAMILY_FILE_REQ_MAX_BYTES,
+  PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES,
+  PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
+  PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES,
+  PAVRA_FAMILY_GATEWAY_WS_PATH,
   PAVRA_FAMILY_MAX_BODY_BYTES,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES,
@@ -18,6 +22,7 @@ const socketRoutes = new Set([
   "/ws",
   "/ws/voice",
   PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_GATEWAY_WS_PATH,
   "/api/preview-stream/ws",
   "/api/preview/tunnel",
 ]);
@@ -86,7 +91,8 @@ export function validateRoute(origin: string, packet: HttpPacket | SocketPacket)
       !socketRoutes.has(url.pathname) ||
       packet.protocols.length > 8 ||
       packet.protocols.some((p) => p.length > 256) ||
-      (url.pathname === PAVRA_FAMILY_CHAT_WS_PATH &&
+      ((url.pathname === PAVRA_FAMILY_CHAT_WS_PATH ||
+        url.pathname === PAVRA_FAMILY_GATEWAY_WS_PATH) &&
         (url.search !== "" || packet.protocols.length > 0))
     )
       throw new TypeError("Unsupported socket route.");
@@ -97,6 +103,14 @@ export function validateRoute(origin: string, packet: HttpPacket | SocketPacket)
     }
   } else if (url.pathname === PAVRA_FAMILY_FILE_PATH) {
     if (packet.method !== "POST" || url.search || packet.size > PAVRA_FAMILY_FILE_REQ_MAX_BYTES) {
+      throw new TypeError("Unsupported HTTP route.");
+    }
+  } else if (url.pathname === PAVRA_FAMILY_GATEWAY_CATALOG_PATH) {
+    if (
+      packet.method !== "POST" ||
+      url.search ||
+      packet.size > PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES
+    ) {
       throw new TypeError("Unsupported HTTP route.");
     }
   } else {
@@ -123,7 +137,9 @@ function localHeaders(url: URL, source: Readonly<Record<string, string>> = {}) {
     if (requestHeaders.has(name)) headers[name] = value;
   }
   const isFamilyHttp =
-    url.pathname === PAVRA_FAMILY_DEVICE_PATH || url.pathname === PAVRA_FAMILY_FILE_PATH;
+    url.pathname === PAVRA_FAMILY_DEVICE_PATH ||
+    url.pathname === PAVRA_FAMILY_FILE_PATH ||
+    url.pathname === PAVRA_FAMILY_GATEWAY_CATALOG_PATH;
   if (
     ((url.pathname === "/oauth/token" || isFamilyHttp) && !headers.dpop) ||
     (isFamilyHttp && headers.authorization !== undefined) ||
@@ -214,7 +230,9 @@ export function socketBridge(
   const maxPayload =
     url.pathname === PAVRA_FAMILY_CHAT_WS_PATH
       ? PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES
-      : PAVRA_MAX_BODY;
+      : url.pathname === PAVRA_FAMILY_GATEWAY_WS_PATH
+        ? PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES
+        : PAVRA_MAX_BODY;
   const ws = new WebSocket(
     "ws://" + listener + ":" + target.port + packet.path,
     [...packet.protocols],

@@ -11,8 +11,9 @@ import {
   type PavraFamilyInviteInfo,
   type PavraFamilySession,
 } from "@t3tools/contracts";
-import { msg, T, useGT, useMessages } from "gt-react";
-import { CheckIcon, CopyIcon, PlusIcon } from "lucide-react";
+import { msg, part, plural, T, useGT, useMessages, Var } from "gt-react";
+import { CheckIcon, CopyIcon, CpuIcon, PlusIcon } from "lucide-react";
+import { Link } from "@tanstack/react-router";
 import { useId, useState } from "react";
 
 import { Alert, AlertDescription } from "~/components/ui/alert";
@@ -35,7 +36,8 @@ import { toastManager } from "~/components/ui/toast";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useNowSecond } from "~/hooks/useNowSecond";
 import { formatExpiresInLabel } from "~/timestampFormat";
-import { familyNameValidationMessage } from "./familyCopy";
+import { familyErrorMessage, familyNameValidationMessage } from "./familyCopy";
+import type { FamilyGatewaySyncSnapshot } from "./useFamilyGatewaySync";
 import { formatFamilyConfirmationCode, isIsoExpired, validateFamilyName } from "./familyLogic";
 import {
   FamilyAvatarPicker,
@@ -583,5 +585,109 @@ export function MemberConfirmDialog({
         if (!open) onClose();
       }}
     />
+  );
+}
+
+export function FamilySharedModelsSection({
+  snapshot,
+  onSyncNow,
+}: {
+  readonly snapshot: FamilyGatewaySyncSnapshot;
+  readonly onSyncNow: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  if (snapshot.localEnvironmentId === null) {
+    return null;
+  }
+
+  const channelCount = snapshot.status?.channelCount ?? 0;
+  const active = snapshot.status?.active === true;
+  const coordinatorName = snapshot.status?.coordinatorName ?? null;
+  const errorText =
+    snapshot.errorCode !== null
+      ? familyErrorMessage(snapshot.errorCode, m)
+      : (snapshot.status?.lastError ?? null);
+
+  return (
+    <section className="grid gap-3 rounded-xl border border-border/80 bg-card/40 p-4">
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-medium text-foreground">
+              <T>Shared models</T>
+            </h3>
+            <Badge
+              size="sm"
+              variant={
+                snapshot.syncing ? "info" : active ? "success" : errorText ? "warning" : "secondary"
+              }
+            >
+              {snapshot.syncing
+                ? gt`Syncing…`
+                : active
+                  ? gt`${plural(
+                      { count: channelCount },
+                      {
+                        one: part`${{ count: channelCount }} channel`,
+                        other: part`${{ count: channelCount }} channels`,
+                      },
+                    )}`
+                  : gt`Not synced`}
+            </Badge>
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {active ? (
+              coordinatorName ? (
+                <T>
+                  Shared Codex model channels from <Var>{coordinatorName}</Var> are ready on this
+                  computer.
+                </T>
+              ) : (
+                <T>Shared family Codex model channels are ready on this computer.</T>
+              )
+            ) : (
+              <T>
+                Sync shared OpenAI model channels from your family coordinator to use Codex CLI
+                without manual API key setup.
+              </T>
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={snapshot.syncing}
+            aria-busy={snapshot.syncing}
+            onClick={onSyncNow}
+          >
+            <RefreshIcon refreshing={snapshot.syncing} size="md" />
+            <T>Sync shared models</T>
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            render={
+              <Link
+                to="/settings/providers"
+                search={{ environmentId: snapshot.localEnvironmentId }}
+              />
+            }
+          >
+            <CpuIcon aria-hidden />
+            <T>Providers settings</T>
+          </Button>
+        </div>
+      </div>
+
+      {errorText ? (
+        <Alert variant="warning">
+          <AlertDescription>{errorText}</AlertDescription>
+        </Alert>
+      ) : null}
+    </section>
   );
 }

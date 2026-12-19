@@ -15,11 +15,13 @@ import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as ManagedProviders from "../policy/managedProviders.ts";
+import * as PavraFamilyGatewayBridge from "../pavra/PavraFamilyGatewayBridge.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SecretResolver from "../secrets/SecretResolver.ts";
 import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
@@ -54,6 +56,7 @@ type ProviderInstanceRegistryHydrationEnv =
 
 export const deriveProviderInstanceConfigMap = (
   settings: ServerSettings,
+  overlayConfigMap?: ProviderInstanceConfigMap,
 ): ProviderInstanceConfigMap => {
   const merged: Record<string, ProviderInstanceConfig> = { ...settings.providerInstances };
 
@@ -80,6 +83,13 @@ export const deriveProviderInstanceConfigMap = (
           ? { config: { ...(existing.config as Record<string, unknown>), enabled: true } }
           : {}),
       };
+    }
+  }
+
+  // Runtime-managed family gateway overlays live strictly in memory on top of user settings.
+  if (overlayConfigMap !== undefined) {
+    for (const [instanceId, overlayEntry] of Object.entries(overlayConfigMap)) {
+      merged[instanceId] = overlayEntry;
     }
   }
 
@@ -138,36 +148,50 @@ export const layerSettingsWatcher = (
   settingsChanges: Stream.Stream<ServerSettings>,
   // The settings the registry was built from: a change queued during startup differs from these.
   initialSettings: ServerSettings | undefined,
+  overlay?: {
+    readonly bridge: PavraFamilyGatewayBridge.PavraFamilyGatewayBridge["Service"];
+    readonly changes: Stream.Stream<void>;
+  },
 ) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const mutator = yield* ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator;
       const serverSettings = yield* Settings.ServerSettingsService;
       let secretProviders = initialSettings && vaultConfigs(initialSettings);
-      yield* settingsChanges.pipe(
-        Stream.runForEach(() =>
-          // The subscription predates the seed read, so a queued change can be
-          // older than the seed. A failed current read must leave the registry intact.
-          serverSettings.getSettings.pipe(
-            Effect.flatMap((current) =>
-              Effect.gen(function* () {
-                yield* mutator.reconcile(deriveProviderInstanceConfigMap(current));
-                // Reconcile leaves instances parked on an unreadable secret alone,
-                // and a corrected secret provider is what can make them readable.
-                const next = vaultConfigs(current);
-                if (!NodeUtil.isDeepStrictEqual(secretProviders, next)) {
-                  secretProviders = next;
-                  yield* mutator.reloadSecrets();
-                }
-              }),
-            ),
-            Effect.catchCause((cause) =>
-              Effect.logError("ProviderInstanceRegistry reconcile failed", cause),
-            ),
+      const reconcileLatest = (forceNotify = false) =>
+        serverSettings.getSettings.pipe(
+          Effect.flatMap((current) =>
+            Effect.gen(function* () {
+              const overlayConfigMap = overlay
+                ? yield* overlay.bridge.getOverlayConfigMap
+                : undefined;
+              yield* mutator.reconcile(
+                deriveProviderInstanceConfigMap(current, overlayConfigMap),
+                forceNotify ? { forceNotify: true } : undefined,
+              );
+              // Reconcile leaves instances parked on an unreadable secret alone,
+              // and a corrected secret provider is what can make them readable.
+              const next = vaultConfigs(current);
+              if (!NodeUtil.isDeepStrictEqual(secretProviders, next)) {
+                secretProviders = next;
+                yield* mutator.reloadSecrets();
+              }
+            }),
           ),
-        ),
+          Effect.catchCause((cause) =>
+            Effect.logError("ProviderInstanceRegistry reconcile failed", cause),
+          ),
+        );
+      yield* settingsChanges.pipe(
+        Stream.runForEach(() => reconcileLatest(false)),
         Effect.forkScoped,
       );
+      if (overlay !== undefined) {
+        yield* overlay.changes.pipe(
+          Stream.runForEach(() => reconcileLatest(true)),
+          Effect.forkScoped,
+        );
+      }
     }),
   );
 
@@ -179,18 +203,30 @@ export const layer: Layer.Layer<
 > = Layer.unwrap(
   Effect.gen(function* () {
     const serverSettings = yield* Settings.ServerSettingsService;
+    const gatewayBridgeOption = yield* Effect.serviceOption(
+      PavraFamilyGatewayBridge.PavraFamilyGatewayBridge,
+    );
     yield* seedDevReplayInstance().pipe(
       Effect.catchCause((cause) => Effect.logWarning("Dev replay agent unavailable", cause)),
     );
     // Subscribe before the seed read so saves during registry construction are queued.
     const settingsChanges = yield* serverSettings.subscribeChanges;
+    const gatewayOverlay = Option.isSome(gatewayBridgeOption)
+      ? {
+          bridge: gatewayBridgeOption.value,
+          changes: yield* gatewayBridgeOption.value.subscribeOverlayChanges,
+        }
+      : undefined;
     const initialSettings: ServerSettings | undefined = yield* serverSettings.getSettings.pipe(
       Effect.orElseSucceed(() => undefined),
     );
+    const initialOverlayConfigMap = gatewayOverlay
+      ? yield* gatewayOverlay.bridge.getOverlayConfigMap
+      : undefined;
     const initialConfigMap =
       initialSettings === undefined
-        ? ({} as ProviderInstanceConfigMap)
-        : deriveProviderInstanceConfigMap(initialSettings);
+        ? (initialOverlayConfigMap ?? ({} as ProviderInstanceConfigMap))
+        : deriveProviderInstanceConfigMap(initialSettings, initialOverlayConfigMap);
 
     // Drivers launch from the host environment, minus launch overrides a policy ignores.
     const hostEnvironment = ManagedProviders.providerHostEnvironment(
@@ -204,6 +240,12 @@ export const layer: Layer.Layer<
       configMap: initialConfigMap,
       blockedReason: (driver) =>
         ManagedProviders.disallowedDriverReason(serverSettings.managedPolicy, driver),
+      ...(gatewayOverlay
+        ? {
+            transformSnapshot: (instanceId, snapshot) =>
+              gatewayOverlay.bridge.projectProviderSnapshot(instanceId, snapshot),
+          }
+        : {}),
     }).pipe(
       Layer.provide(ProviderOrchestrationAdapterInfrastructure.layer),
       Layer.provide(AcpRegistrySupport.layerFromHost),
@@ -212,7 +254,7 @@ export const layer: Layer.Layer<
       Layer.provide(SecretResolver.layer),
     );
 
-    return layerSettingsWatcher(settingsChanges, initialSettings).pipe(
+    return layerSettingsWatcher(settingsChanges, initialSettings, gatewayOverlay).pipe(
       Layer.provideMerge(layerMutable),
     );
   }),

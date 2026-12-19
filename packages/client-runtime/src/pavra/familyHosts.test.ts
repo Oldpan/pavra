@@ -40,6 +40,7 @@ function makeCoordinatorCandidate(
     readonly relayOrigin?: string;
     readonly pavraFamily?: true;
     readonly pavraFamilyChat?: true;
+    readonly pavraFamilyGateway?: true;
     readonly legacy?: boolean;
   },
 ): FamilyCoordinatorCandidate {
@@ -58,6 +59,7 @@ function makeCoordinatorCandidate(
             },
             ...(overrides.pavraFamily ? { pavraFamily: true as const } : {}),
             ...(overrides.pavraFamilyChat ? { pavraFamilyChat: true as const } : {}),
+            ...(overrides.pavraFamilyGateway ? { pavraFamilyGateway: true as const } : {}),
           }
         : {
             pavraHost: {
@@ -68,6 +70,7 @@ function makeCoordinatorCandidate(
             },
             ...(overrides.pavraFamily ? { pavraFamily: true as const } : {}),
             ...(overrides.pavraFamilyChat ? { pavraFamilyChat: true as const } : {}),
+            ...(overrides.pavraFamilyGateway ? { pavraFamilyGateway: true as const } : {}),
           };
 
   return {
@@ -387,6 +390,38 @@ describe("resolveFamilyCoordinators", () => {
       expect(activePhase3.coordinator.environmentId).toBe(ENV_A);
       expect(activePhase3.chatSupported).toBe(true);
     }
+  });
+
+  it("surfaces gatewaySupported only when pavraFamilyGateway pairs with pavraFamily and authorization", () => {
+    const resolved = resolveFamilyCoordinators([
+      makeCoordinatorCandidate({
+        environmentId: ENV_A,
+        hostName: "Spark Gateway",
+        hostId: HOST_ID_A,
+        pavraFamily: true,
+        pavraFamilyGateway: true,
+      }),
+      makeCoordinatorCandidate({
+        environmentId: ENV_B,
+        hostName: "Spark No Gateway",
+        hostId: HOST_ID_B,
+        pavraFamily: true,
+      }),
+      makeCoordinatorCandidate({
+        environmentId: ENV_C,
+        hostName: "Denied Gateway",
+        hostId: HOST_ID_A,
+        pavraFamily: true,
+        pavraFamilyGateway: true,
+        canAdmin: false,
+      }),
+    ]);
+
+    expect(resolved.eligible.map((host) => [host.environmentId, host.gatewaySupported])).toEqual([
+      [ENV_A, true],
+      [ENV_B, false],
+    ]);
+    expect(resolved.denied.every((host) => !host.gatewaySupported)).toBe(true);
   });
 });
 

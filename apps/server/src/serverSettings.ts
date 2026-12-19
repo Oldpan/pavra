@@ -3,6 +3,7 @@ import {
   type McpServerName,
   type McpServerProjectOverride,
   ModelSelection,
+  PAVRA_FAMILY_PROVIDER_PREFIX,
   ProjectId,
   ProjectScript,
   PROVIDER_DISPLAY_NAMES,
@@ -317,11 +318,42 @@ function ensureSecretProviderWritesAllowed(
   return Effect.void;
 }
 
+function ensurePatchProviderInstancesAllowed(
+  patch: ServerSettingsPatch,
+  settingsPath: string,
+): Effect.Effect<void, ServerSettingsError> {
+  for (const instanceId of Object.keys(patch.providerInstances ?? {})) {
+    if (instanceId.startsWith(PAVRA_FAMILY_PROVIDER_PREFIX)) {
+      return Effect.fail(
+        new ServerSettingsError({
+          settingsPath,
+          operation: "write-managed-setting",
+          providerInstanceId: instanceId,
+          managedSetting: `providerInstances.${instanceId}`,
+          managedBy: "Pavra Family",
+        }),
+      );
+    }
+  }
+  return Effect.void;
+}
+
 function ensureProviderInstanceMutationAllowed(
   settings: ServerSettings,
   mutation: ProviderInstanceMutation,
   settingsPath: string,
 ): Effect.Effect<void, ServerSettingsError> {
+  if (mutation.instanceId.startsWith(PAVRA_FAMILY_PROVIDER_PREFIX)) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "write-managed-setting",
+        providerInstanceId: mutation.instanceId,
+        managedSetting: `providerInstances.${mutation.instanceId}`,
+        managedBy: "Pavra Family",
+      }),
+    );
+  }
   if (
     mutation.operation === "create" &&
     Object.hasOwn(settings.providerInstances, mutation.instanceId)
@@ -422,11 +454,14 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     getSettings,
     updateSettings: (patch) =>
       updateTestSettings((currentSettings) =>
-        Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        ensurePatchProviderInstancesAllowed(patch, "test settings").pipe(
+          Effect.as(applyServerSettingsPatch(currentSettings, patch)),
+        ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
+          yield* ensurePatchProviderInstancesAllowed(patch, "test settings");
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
@@ -1738,6 +1773,7 @@ const make = Effect.gen(function* () {
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
+          Effect.andThen(ensurePatchProviderInstancesAllowed(patch, settingsPath)),
           Effect.as(applyServerSettingsPatch(current, patch)),
         ),
       ),
@@ -1745,6 +1781,7 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+          yield* ensurePatchProviderInstancesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);

@@ -11267,6 +11267,11 @@
   "5a0125dd9241cdec": "Wczytywanie…",
   "292cccd1075abd6e": "Dostawca nie ma zapisu, które subagenty uruchomiło to wywołanie.",
   "893bb44a7b9c9094": "Odśwież",
+  "d90ba5c1e07608e0": "Add channel",
+  "c3e1e598452e161c": "Shared model gateway error",
+  "5f69cec8c08fab64": "Loading shared model channels…",
+  "0359e7f06871fa23": "No shared model channels configured yet. Add an OpenAI API channel to let family members run Codex CLI with zero local key setup.",
+  "a040e36ee64e5a66": "Local loopback",
   "c30fb4f0a65cceb1": "Edit profile",
   "0638fea7a6aac2f8": "This is a Pavra family membership on this device. The host owner can view and intervene in tasks run through the family service.",
   "8070df08effbd61b": "Your devices",
@@ -13153,6 +13158,27 @@
   "ad797bc56094cf47": "Przywróć widok 3D",
   "1b47646e9cbdde4c": "Mały",
   "bfe26ebd9eb97d4f": "Domyślny",
+  "43186447920ec1d8": "Shared model channel updated",
+  "76356327d27a5a56": "Shared model channel added",
+  "1e9fba25fb10aa6c": ["Delete ", ["channel"], "?"],
+  "9f1358d054eb474b": "Family members will immediately lose access to models shared through this channel.",
+  "730eb9c92d704c80": "Delete channel",
+  "69bf810cbbbbb8ca": "Shared model channel deleted",
+  "3e7f867a2d3cba2c": "Model IDs may contain only letters, numbers, and . _ : @ / - characters.",
+  "9062547b948fb79e": "That model is already in this channel.",
+  "9385f987daca11fb": "A channel can include at most 50 models.",
+  "75a422a39deb2a25": "Enter a channel name between 1 and 64 characters.",
+  "fa334923fa4a6f3d": "Enter an OpenAI API base URL.",
+  "9a74e2e545e30651": "Enter an API key for this channel.",
+  "6e56ee44ebdc6719": "Add at least one allowed model.",
+  "14a499fe66e96951": "Requests per minute must be an integer between 1 and 600.",
+  "57fca25c7bc9be2a": "Daily request limit must be an integer between 1 and 100,000.",
+  "c0a1410eadce5d34": "Family OpenAI",
+  "92e56b20f278c094": "Leave blank to keep the saved API key",
+  "718079d312da190e": "Optional for local loopback upstream",
+  "df69ff1ad48e4cb1": "sk-...",
+  "35c99d2cd316f64e": "e.g. gpt-5.4",
+  "927ad58400635723": ["Remove model ", ["model"]],
   "29d01a21b68f3db0": "Duży",
   "fe5152e353840f46": "Bardzo duży",
   "316ac452c3c225a4": "Pionowo",
@@ -18244,6 +18270,48 @@
   "d12a179efc5bf053": [["platform"], " niedostępne"],
   "66d57dda38bd60f6": "Nie skonfigurowano na tym komputerze.",
   "f5b66c481aa3e4df": "Edytuj",
+  "aba29e77e52bca46": "Delete",
+  "3ab39136b7e6555c": [
+    "Access: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "77646fb25087c524": [
+    "Limits: ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "/min ·",
+    " ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    "/day"
+  ],
+  "1bd1bbc6c75e1f02": [
+    "Today: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "c918189d2c964afd": [
+    "Total: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "cc22c48143a6c688": "Add shared model channel",
+  "196f741474fdd53f": "Edit shared model channel",
+  "25ccbd8e560b6dac": "Configure an OpenAI Responses API upstream for Codex CLI. The API key is stored only on this coordinator.",
+  "8f1f7654d0d546fc": "Channel name",
+  "032cc67c58885536": "OpenAI base URL",
+  "206ad48193d1ad34": "Allow local loopback upstream (http://127.0.0.1 or http://[::1])",
   "3b20ef0670ae4b0b": "Komputer przez SSH",
   "121ccffacb6b8c6d": "Symulatory Expo",
   "130b55a1410a8030": "Pula Simlock (alfa)",
@@ -19485,6 +19553,14 @@
   "111a44209dc6e701": "Usuń",
   "daafb41c2b3c066f": "W pliku workspace",
   "2c5c798252f91fdc": "Dodaj",
+  "50c5f751095dd276": "Default model",
+  "4bf1e5bbb4ae2148": "Member access",
+  "93f1e29f1be2c25b": "All family members",
+  "b2c695a71480b772": "Selected members",
+  "9fe4de1dc5081b92": "No family members have joined yet.",
+  "33918e8f30faa86d": "Requests / minute",
+  "81cf7e40e7781ced": "Daily request limit",
+  "d53bec18861dda9c": "Channel enabled",
   "7e4d1ce9725c2327": "Śledź repozytorium lub folder w dowolnym miejscu na komputerze tego projektu.",
   "477d4252dc7c3df4": "Ścieżka folderu",
   "d00aa47a947923ee": "Wczytywanie folderów…",
@@ -19660,6 +19736,19 @@
   "dbed3c233baae147": "Confirm a waiting device with its 8-digit code",
   "eaf445b4ffe27da6": "Edit family profile",
   "2bf8b85242a64c7a": "Update the nickname or optional avatar shown to your family.",
+  "08165cc5e4edbf80": "Shared models",
+  "05d6518ba6d07ff7": [
+    "Shared Codex model channels from ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " are ready on this computer."
+  ],
+  "75e4388c8d5cd88f": "Shared family Codex model channels are ready on this computer.",
+  "030fa0c0b8b7678f": "Sync shared OpenAI model channels from your family coordinator to use Codex CLI without manual API key setup.",
+  "ad3a48d35a2a844b": "Sync shared models",
+  "f0d7d2460f330b74": "Providers settings",
   "8fc2e75fea977bf5": "Family coordinator host",
   "601a21420fb8708e": "Choose a family coordinator",
   "b755358c7e456ad7": "Select which connected coordinator host to open family chats on.",
@@ -19925,6 +20014,13 @@
   "edf15df3ca3a5494": ["Usuń instancję ", ["instanceId"]],
   "6b841ed86e53896b": "Sterownik",
   "2ae162803828606a": "Status",
+  "dbb5524a7385fff4": "Managed by Pavra Family",
+  "0d9c0b681cb75663": [
+    ["source"],
+    ". Models, access, and credentials are managed on the family coordinator."
+  ],
+  "391b8a41f911b1f7": "Models, access, and credentials are managed on the family coordinator.",
+  "23408f057e9ce7c8": "Sync shared models",
   "c2beebce85252a36": "Nazwa wyświetlana",
   "502e1de56ce98af5": "Etykieta instancji",
   "9cd256a649ccf009": "Dostęp do użycia",
@@ -19942,6 +20038,7 @@
     }
   ],
   "04f54f84318fea01": "albo zaktualizuj ręcznie, używając",
+  "df8b37dd7ff0008b": "Family shared",
   "8e728d2eab98cf3d": "Kontynuuj uwierzytelnianie",
   "a6f85db69fe94dc7": [
     "Ta instancja używa",
@@ -19956,6 +20053,7 @@
     },
     ", który nie jest dostępny w tym wydaniu. Jego konfiguracja zostaje zachowana."
   ],
+  "68ff35f25c93178a": "These models are authorized by your family coordinator for this channel.",
   "b534d4cd528ede39": "Preferencje modeli i modele niestandardowe są zapisywane na wybranym środowisku i współdzielone między połączonymi urządzeniami.",
   "7a011c17a2c1423b": "Tryb szybki",
   "5d6fbee1bb17357c": "Bez rozumowania",
@@ -20130,6 +20228,17 @@
   "956adcc722552806": "Removed",
   "63429c8b9b9ee532": "Synced from coordinator",
   "8f761dd2e82d6d3d": "Syncing…",
+  "a4ec171ab540e840": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " channel"],
+        "other": [["count"], " channels"]
+      }
+    ]
+  ],
+  "5bbf2eac46cb9e21": "Not synced",
   "368eb73a01ecd1b4": "Sync",
   "fb86ececef091faa": ["Zaktualizuj to środowisko, aby zarządzać ", ["name"], "."],
   "4737b0dad5c901c7": ["Sprawdzanie ", ["name"], "."],
@@ -20274,6 +20383,9 @@
   "422555fc3d8132fd": "Zasilanie zewnętrzne",
   "964dfac8128e3c84": "Tryb oszczędzania energii",
   "d5042c871aa6729a": "Włączone",
+  "4c44190c6693855f": ["Enable channel ", ["name"]],
+  "392762bbc837649d": "Channel enabled",
+  "35512030e6af7f1f": "Channel paused",
   "e42fd25c651cf773": "Wyłączone",
   "8d60a0a27c146cab": "Bezczynny",
   "2cca418a60f63106": "Aktywny",
@@ -20679,6 +20791,8 @@
   "a6163bffd6001d73": "Dodaj dostawcę 1Password",
   "bb3d45845cb2f870": "Osobiste",
   "bfea440b9c1f4c9d": "Zapisz zmiany",
+  "938175419cb349a7": "Shared model channels",
+  "ae827d5b0b056ae5": "Share OpenAI Responses API channels with approved family members. API keys stay on this coordinator and never leave the host.",
   "04bc1b806754cf12": ["Remove ", ["device"], "?"],
   "9b75e76e75f78a63": "This device will lose family access immediately and will need a new device invitation to sign in again.",
   "6d5f3501b5193f32": "Remove device",
@@ -25223,6 +25337,7 @@
     ", aby kontynuować."
   ],
   "b0900f4938210634": "Klucz API",
+  "2f0c43698b6ada26": "Allowed models",
   "d36051f565e7adbe": "Nie udało się pobrać modelu. Sprawdź połączenie środowiska i wolne miejsce na dysku.",
   "0a75e07822f0a9dc": "Nie udało się zmienić modelu. Spróbuj ponownie.",
   "71c234bec79ffadf": "Synchronizacja słów",
@@ -26459,6 +26574,9 @@
   "3a609f5031ae5371": "Family member",
   "ad651769a2b9066c": "Reopen your saved family profile without setting up local agents.",
   "9cf46409ecc349a2": "Join with a one-time invitation key without pairing a T3 environment.",
+  "ba297eecee09c2b5": "Could not reach the family gateway service.",
+  "905eb20384e858ff": "All family members",
+  "ce514e51db202759": "No members selected",
   "1e8fa0c90943baab": "Clipboard is unavailable on this browser.",
   "6e26ea5ebe55d053": "Could not copy the confirmation code.",
   "6a4c77f71a3baabc": "Access on this device was revoked. Ask for a new invitation to join again.",
@@ -26486,6 +26604,7 @@
       }
     ]
   ],
+  "ecc6bd61b660e279": "Add channel",
   "2cdfb48c268ee6fa": "Paste a PAVRA-FAMILY-1 invitation key",
   "d6852348e906ac9a": "How should your family see you?",
   "444faf957f94e17d": "Mac, Web, or another short label"

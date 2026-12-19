@@ -3,7 +3,12 @@ import {
   type PavraFamilyClient,
 } from "@t3tools/client-runtime/pavra/family";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, PavraFamilyAdminInput } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  PavraFamilyAdminInput,
+  PavraFamilyGatewayAdminInput,
+  PavraFamilyGatewayLocalInput,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type { AtomRegistry } from "effect/reactivity";
 
@@ -49,6 +54,44 @@ export function runPavraFamilyAdmin(
     { environmentId, input },
     {
       label: projectEnvironment.pavraFamilyAdmin.label,
+      reportFailure: false,
+      reportDefect: true,
+      ...(signal === undefined ? {} : { signal }),
+    },
+  );
+}
+
+export function runPavraFamilyGatewayAdmin(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  input: PavraFamilyGatewayAdminInput,
+  signal?: AbortSignal,
+) {
+  return runAtomCommand(
+    registry,
+    projectEnvironment.pavraFamilyGatewayAdmin,
+    { environmentId, input },
+    {
+      label: projectEnvironment.pavraFamilyGatewayAdmin.label,
+      reportFailure: false,
+      reportDefect: true,
+      ...(signal === undefined ? {} : { signal }),
+    },
+  );
+}
+
+export function runPavraFamilyGatewayLocal(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  input: PavraFamilyGatewayLocalInput,
+  signal?: AbortSignal,
+) {
+  return runAtomCommand(
+    registry,
+    projectEnvironment.pavraFamilyGatewayLocal,
+    { environmentId, input },
+    {
+      label: projectEnvironment.pavraFamilyGatewayLocal.label,
       reportFailure: false,
       reportDefect: true,
       ...(signal === undefined ? {} : { signal }),

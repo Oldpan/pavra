@@ -100,7 +100,8 @@ export const resolveProviderStatusCachePath = Effect.fn("resolveProviderStatusCa
     readonly instanceId: ProviderInstanceId;
   }): Effect.fn.Return<string, never, Path.Path> {
     const path = yield* Path.Path;
-    return path.join(input.cacheDir, `${input.instanceId}.json`);
+    const safeFilename = input.instanceId.replaceAll(":", "_");
+    return path.join(input.cacheDir, `${safeFilename}.json`);
   },
 );
 

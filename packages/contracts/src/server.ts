@@ -1163,6 +1163,7 @@ export const ServerConfig = Schema.Struct({
   pavraJournal: Schema.optionalKey(Schema.Literal(true)),
   pavraFamily: Schema.optionalKey(Schema.Literal(true)),
   pavraFamilyChat: Schema.optionalKey(Schema.Literal(true)),
+  pavraFamilyGateway: Schema.optionalKey(Schema.Literal(true)),
   pavraFleet: Schema.optionalKey(Schema.Literals(["coordinator", "member"])),
   pavraAssistantModelSettings: Schema.optionalKey(
     Schema.Struct({ projectId: Schema.NullOr(ProjectId) }),

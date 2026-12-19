@@ -5,6 +5,9 @@ import {
   PAVRA_FAMILY_DEVICE_PATH,
   PAVRA_FAMILY_FILE_PATH,
   PAVRA_FAMILY_FILE_REQ_MAX_BYTES,
+  PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES,
+  PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
+  PAVRA_FAMILY_GATEWAY_WS_PATH,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
 } from "@t3tools/contracts";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
@@ -376,5 +379,109 @@ describe("Pavra relayBridge family route whitelist", () => {
     }
     expect(budget.snapshot()).toEqual({ total: 96, preRoute: 16, family: 32 });
     expect(budget.openPreRoute()).toBe(false);
+  });
+
+  it("whitelists family gateway catalog HTTP and gateway WS routes with strict DPoP/query/size/protocol checks", () => {
+    expect(isFamilyRelayPath(PAVRA_FAMILY_GATEWAY_CATALOG_PATH)).toBe(true);
+    expect(isFamilyRelayPath(PAVRA_FAMILY_GATEWAY_WS_PATH)).toBe(true);
+
+    const catalogUrl = validateRoute(HOST_ORIGIN, {
+      type: "http",
+      method: "POST",
+      path: PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
+      headers: { dpop: "proof", "content-type": "application/json" },
+      size: 64,
+    });
+    expect(catalogUrl.pathname).toBe(PAVRA_FAMILY_GATEWAY_CATALOG_PATH);
+
+    expect(() =>
+      validateRoute(HOST_ORIGIN, {
+        type: "http",
+        method: "GET",
+        path: PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
+        headers: { dpop: "proof" },
+        size: 0,
+      }),
+    ).toThrow("Unsupported HTTP route.");
+
+    expect(() =>
+      validateRoute(HOST_ORIGIN, {
+        type: "http",
+        method: "POST",
+        path: `${PAVRA_FAMILY_GATEWAY_CATALOG_PATH}?q=1`,
+        headers: { dpop: "proof" },
+        size: 16,
+      }),
+    ).toThrow("Unsupported HTTP route.");
+
+    expect(() =>
+      validateRoute(HOST_ORIGIN, {
+        type: "http",
+        method: "POST",
+        path: PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
+        headers: { dpop: "proof" },
+        size: PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES + 1,
+      }),
+    ).toThrow("Unsupported HTTP route.");
+
+    // Gateway catalog enforces DPoP and rejects Authorization header.
+    const dummyTarget = { origin: HOST_ORIGIN, address: "127.0.0.1" as const, port: 1 };
+    const body = Buffer.from("{}", "utf8");
+    expect(() =>
+      httpBridge(
+        dummyTarget,
+        {
+          type: "http",
+          method: "POST",
+          path: PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
+          headers: { "content-type": "application/json" },
+          size: body.byteLength,
+        },
+        body,
+        () => {},
+        () => {},
+        () => {},
+      ),
+    ).toThrow("Pavra requires a signed device request.");
+    expect(() =>
+      httpBridge(
+        dummyTarget,
+        {
+          type: "http",
+          method: "POST",
+          path: PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
+          headers: { dpop: "proof", authorization: "Bearer nope" },
+          size: body.byteLength,
+        },
+        body,
+        () => {},
+        () => {},
+        () => {},
+      ),
+    ).toThrow("Pavra requires a signed device request.");
+
+    // Gateway WS allows exact path with no query and empty protocols.
+    const wsUrl = validateRoute(HOST_ORIGIN, {
+      type: "ws",
+      path: PAVRA_FAMILY_GATEWAY_WS_PATH,
+      protocols: [],
+    });
+    expect(wsUrl.pathname).toBe(PAVRA_FAMILY_GATEWAY_WS_PATH);
+
+    expect(() =>
+      validateRoute(HOST_ORIGIN, {
+        type: "ws",
+        path: `${PAVRA_FAMILY_GATEWAY_WS_PATH}?x=1`,
+        protocols: [],
+      }),
+    ).toThrow("Unsupported socket route.");
+
+    expect(() =>
+      validateRoute(HOST_ORIGIN, {
+        type: "ws",
+        path: PAVRA_FAMILY_GATEWAY_WS_PATH,
+        protocols: ["custom"],
+      }),
+    ).toThrow("Unsupported socket route.");
   });
 });

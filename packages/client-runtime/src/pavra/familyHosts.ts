@@ -62,7 +62,7 @@ export function describeFamilyHostOrigin(origin: string): FamilyHostOriginDescri
 
 export type FamilyCoordinatorServerConfig = Pick<
   ServerConfig,
-  "pavraHost" | "pavraMachine" | "pavraFamily" | "pavraFamilyChat"
+  "pavraHost" | "pavraMachine" | "pavraFamily" | "pavraFamilyChat" | "pavraFamilyGateway"
 >;
 
 export interface FamilyCoordinatorCandidate {
@@ -91,6 +91,7 @@ export interface FamilyCoordinatorHost {
   readonly status: FamilyCoordinatorStatus;
   readonly legacy: boolean;
   readonly chatSupported: boolean;
+  readonly gatewaySupported: boolean;
 }
 
 interface CandidateEnvironmentState {
@@ -240,6 +241,13 @@ export function resolveFamilyCoordinators(
       candidate.serverConfig?.pavraFamily === true &&
       candidate.serverConfig?.pavraFamilyChat === true;
 
+    const gatewaySupported =
+      !unsupportedEnvironment &&
+      candidate.canAdmin &&
+      coordinator.consistent &&
+      candidate.serverConfig?.pavraFamily === true &&
+      candidate.serverConfig?.pavraFamilyGateway === true;
+
     rawEntries.push({
       environmentId: candidate.environmentId,
       label: label || hostName,
@@ -250,6 +258,7 @@ export function resolveFamilyCoordinators(
       status,
       legacy: coordinator.legacy,
       chatSupported,
+      gatewaySupported,
     });
   }
 

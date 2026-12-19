@@ -5,6 +5,8 @@ import * as NodeTimers from "node:timers";
 import { WebSocket } from "ws";
 import {
   PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES,
+  PAVRA_FAMILY_GATEWAY_WS_PATH,
   PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
 } from "@t3tools/contracts";
 import { acceptHostHandshake, type PavraCipher } from "@t3tools/shared/pavra/noise";
@@ -175,6 +177,8 @@ function openChannel(
       if (!classify(isFamilyRelayPath(url.pathname) ? "family" : "general")) return fail();
       if (url.pathname === PAVRA_FAMILY_CHAT_WS_PATH) {
         socketReceiveLimit = PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES;
+      } else if (url.pathname === PAVRA_FAMILY_GATEWAY_WS_PATH) {
+        socketReceiveLimit = PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES;
       }
       NodeTimers.clearTimeout(timer);
       state = "socket";

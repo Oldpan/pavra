@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { PAVRA } from "../packages/shared/src/pavraIdentity.ts";
 import { checkPavraDirectory, checkPavraProfile } from "../packages/shared/src/pavraProfile.ts";
+import { installPavraCli } from "./pavra-cli.ts";
 
 const root = NodeURL.fileURLToPath(new URL("../", import.meta.url));
 const desktop = NodePath.join(root, "apps/desktop");
@@ -100,6 +101,21 @@ const identifier = NodeChildProcess.execFileSync(
 ).trim();
 if (identifier !== PAVRA.desktopId) throw new Error("Refusing to run a different desktop app.");
 if (build) {
+  if (process.env.PAVRA_SKIP_CLI_INSTALL !== "1") {
+    try {
+      const cliResult = installPavraCli({
+        binDir: NodePath.join(NodeOS.homedir(), ".local", "bin"),
+        nodePath: process.execPath,
+        entryPath: NodePath.join(root, "apps/server/dist/bin.mjs"),
+        pavraHome: profile,
+      });
+      console.log(`Pavra CLI ready at ${cliResult.shimPath}`);
+    } catch (error) {
+      console.warn(
+        `Warning: could not update Pavra CLI shim: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   console.log("Pavra is ready. Run node scripts/pavra-mac.mjs to open it.");
 } else {
   // Leave the port unset so DesktopApp checks availability before selecting the backend port.

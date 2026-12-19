@@ -22,7 +22,7 @@ node scripts/pavra-mac.mjs --prepare
 node scripts/pavra-mac.mjs
 ```
 
-The second command reopens the same profile. Quit with Command-Q. The launcher builds the backend and both parts of the desktop app inside the checkout. Keep `.pavra-next/mac` when cleaning it. This directory contains the server state under `userdata` and the private desktop home under `home`. The app picks a free loopback port starting at 24873. The source launcher skips OS protocol registration.
+The second command reopens the same profile. Quit with Command-Q. The launcher builds the backend and both parts of the desktop app inside the checkout, and refreshes `~/.local/bin/pavra` during `--prepare` (set `PAVRA_SKIP_CLI_INSTALL=1` to skip). Keep `.pavra-next/mac` when cleaning it. This directory contains the server state under `userdata` and the private desktop home under `home`. The app picks a free loopback port starting at 24873. The source launcher skips OS protocol registration.
 
 **Keep installations separate.** Start with a fresh, marked Pavra profile. Never import another app's database, credentials, provider sessions or pairings. The standalone backend uses `PAVRA_HOME` or `~/.pavra-next`. Keep upstream installers, service management, SSH bootstrap, database seeding and automatic updates disabled. Leave occupied ports and existing services alone.
 
@@ -64,7 +64,7 @@ Unpaired family members get **Chats, Tasks and Me** (`聊天、任务、我的`)
 
 Use environment pairing for access to the personal assistant or a machine's T3 workspace. You can connect without a cloud account. Pair each client separately with the coordinator and with any member machine whose supervisor, projects or files you want to open directly. A member machine can receive work from the coordinator even when the phone has no direct pairing with that machine.
 
-1. On the machine you want to connect to, open **Settings → Sharing & access**. Create a pairing link, review the permissions and choose **Pavra encrypted relay**. A headless host can issue the same kind of link in a private terminal with the `pavra` command below. Install the wrapper once per machine (`pnpm run pavra:install-cli` on Mac, or `node scripts/pavra-cli.ts install --home "$PAVRA_HOME" --entry /path/to/apps/server/dist/bin.mjs` on a headless host).
+1. On the machine you want to connect to, open **Settings → Sharing & access**. Create a pairing link, review the permissions and choose **Pavra encrypted relay**. A headless host can issue the same kind of link in a private terminal with the `pavra` command below. On Mac, `node scripts/pavra-mac.mjs --prepare` refreshes `~/.local/bin/pavra` automatically; on a headless host, install it once pointing at the active runtime symlink (`node scripts/pavra-cli.ts install --home "$PAVRA_HOME" --entry ~/.local/share/pavra-next/host/current/dist/bin.mjs`).
 2. On Android, open **Add environment**. Scan the QR code in Pavra or paste the full pairing URL into the address field. On Mac, open **Add server** and paste that URL. Check the target before you connect. An Android system link opens the form without supplying credentials.
 3. Issue a new link for the next device. Each code is single-use and the CLI default lifetime is five minutes. Revoke an unused link or remove a connected client in **Sharing & access**. If a device is lost, revoke it on every server it used.
 

@@ -153,6 +153,8 @@ const Outbox = Schema.Struct({
   turnSeq: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   activeGeneration: Schema.optionalKey(NonNegativeInt),
   activeRequestKey: Schema.optionalKey(PavraTaskId),
+  pendingSendKey: Schema.optionalKey(PavraTaskId),
+  pendingSendMinGeneration: Schema.optionalKey(NonNegativeInt),
   verbatimUserExcerpt: Schema.optionalKey(taskText),
   constraints: Schema.optionalKey(briefItemList),
   acceptance: Schema.optionalKey(briefItemList),
@@ -533,7 +535,13 @@ export function pruneSettledRoutineOutbox(
 ): readonly Outbox[] {
   const settledRoutine = rows
     .map((row, index) => ({ row, index }))
-    .filter(({ row }) => row.routine === true && row.returned && terminal(row.status));
+    .filter(
+      ({ row }) =>
+        row.routine === true &&
+        row.returned &&
+        row.pendingSendKey === undefined &&
+        terminal(row.status),
+    );
   if (settledRoutine.length <= maxSettledRoutine) return rows;
   settledRoutine.sort(
     (a, b) =>

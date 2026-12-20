@@ -45,19 +45,42 @@ const decodeClientPairingPolicy = Schema.decodeUnknownSync(
 const CoordinatorGrantsMarkerFile = Schema.Struct({
   version: Schema.Literal(2),
   machineId: secret,
+  projects: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const decodeCoordinatorGrantsMarker = Schema.decodeUnknownSync(
   Schema.fromJsonString(CoordinatorGrantsMarkerFile),
   { errors: "first", onExcessProperty: "error" },
 );
 
+export function normalizeCoordinatorGrantProjects(projects: readonly string[]): readonly string[] {
+  return Array.from(new Set(projects)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function sameNormalizedCoordinatorProjects(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  const a = normalizeCoordinatorGrantProjects(left);
+  const b = normalizeCoordinatorGrantProjects(right);
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
 function parseClientPairingPolicy(contents: string): boolean {
   return decodeClientPairingPolicy(contents).allowClientPairing;
 }
 
-function parseCoordinatorGrantsMarker(contents: string, expectedMachineId: string): boolean {
+function parseCoordinatorGrantsMarker(
+  contents: string,
+  expectedMachineId: string,
+  expectedProjects: readonly string[],
+): boolean {
   const marker = decodeCoordinatorGrantsMarker(contents);
-  return marker.version === 2 && marker.machineId === expectedMachineId;
+  return (
+    marker.version === 2 &&
+    marker.machineId === expectedMachineId &&
+    marker.projects !== undefined &&
+    sameNormalizedCoordinatorProjects(marker.projects, expectedProjects)
+  );
 }
 
 export function parseNetwork(
@@ -160,6 +183,7 @@ export function readClientPairingPolicySync(secretsDir: string): boolean {
 export function readCoordinatorGrantsMarkerSync(
   secretsDir: string,
   expectedMachineId: string,
+  expectedProjects: readonly string[],
 ): boolean {
   const filePath = NodePath.join(secretsDir, PAVRA_COORDINATOR_GRANTS_FILE);
   let fd: number;
@@ -174,10 +198,14 @@ export function readCoordinatorGrantsMarkerSync(
   }
   try {
     const stat = NodeFS.fstatSync(fd);
-    if (!isStrictPrivateRegularFile(stat, 4096)) {
+    if (!isStrictPrivateRegularFile(stat, 65536)) {
       throw new TypeError("Insecure Pavra coordinator grants marker file.");
     }
-    return parseCoordinatorGrantsMarker(NodeFS.readFileSync(fd, "utf8"), expectedMachineId);
+    return parseCoordinatorGrantsMarker(
+      NodeFS.readFileSync(fd, "utf8"),
+      expectedMachineId,
+      expectedProjects,
+    );
   } finally {
     NodeFS.closeSync(fd);
   }
@@ -209,6 +237,7 @@ async function readClientPairingPolicy(secretsDir: string): Promise<boolean> {
 async function readCoordinatorGrantsMarker(
   secretsDir: string,
   expectedMachineId: string,
+  expectedProjects: readonly string[],
 ): Promise<boolean> {
   const filePath = NodePath.join(secretsDir, PAVRA_COORDINATOR_GRANTS_FILE);
   let handle: NodeFSP.FileHandle;
@@ -223,10 +252,14 @@ async function readCoordinatorGrantsMarker(
   }
   try {
     const stat = await handle.stat();
-    if (!isStrictPrivateRegularFile(stat, 4096)) {
+    if (!isStrictPrivateRegularFile(stat, 65536)) {
       throw new TypeError("Insecure Pavra coordinator grants marker file.");
     }
-    return parseCoordinatorGrantsMarker(await handle.readFile("utf8"), expectedMachineId);
+    return parseCoordinatorGrantsMarker(
+      await handle.readFile("utf8"),
+      expectedMachineId,
+      expectedProjects,
+    );
   } finally {
     await handle.close();
   }
@@ -253,9 +286,14 @@ export async function readNetwork(stateDir: string): Promise<PavraNetwork | null
     } finally {
       await handle.close();
     }
+    const rawConfig = decodeNetwork(rawNetwork);
     const parsed = parseNetwork(rawNetwork);
     if (parsed.role === "coordinator") {
-      const coordinatorGrantsV2 = await readCoordinatorGrantsMarker(directory, parsed.id);
+      const coordinatorGrantsV2 = await readCoordinatorGrantsMarker(
+        directory,
+        parsed.id,
+        rawConfig.projects,
+      );
       return coordinatorGrantsV2 ? parseNetwork(rawNetwork, { coordinatorGrantsV2: true }) : parsed;
     }
     const allowClientPairing = await readClientPairingPolicy(directory);

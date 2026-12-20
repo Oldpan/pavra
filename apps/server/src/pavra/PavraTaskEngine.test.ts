@@ -950,6 +950,7 @@ it.effect(
           name: "Spark",
           role: "coordinator",
           isLocal: true,
+          reachable: true,
           directWorkers: true,
           machineNotes: true,
           probe: true,
@@ -959,6 +960,7 @@ it.effect(
           name: "Mac",
           role: "member",
           isLocal: false,
+          reachable: true,
           directWorkers: true,
           machineNotes: true,
           probe: true,
@@ -4903,6 +4905,7 @@ it.effect(
             name: "SoloSpark",
             role: "coordinator",
             isLocal: true,
+            reachable: true,
             directWorkers: true,
             machineNotes: true,
             probe: true,
@@ -6215,6 +6218,7 @@ it.effect(
             name: "Spark",
             role: "coordinator",
             isLocal: true,
+            reachable: true,
             directWorkers: true,
             machineNotes: true,
             probe: true,
@@ -6224,6 +6228,7 @@ it.effect(
             name: "Mac",
             role: "member",
             isLocal: false,
+            reachable: true,
             directWorkers: true,
             machineNotes: true,
             probe: true,
@@ -6233,6 +6238,7 @@ it.effect(
             name: "LegacyR11",
             role: "member",
             isLocal: false,
+            reachable: true,
             directWorkers: false,
             machineNotes: false,
             probe: false,
@@ -6725,6 +6731,675 @@ it.effect(
         expect(Result.isFailure(loserOutcome)).toBe(true);
         // Sandbox created by the loser was immediately cleaned up!
         expect(limitCoord.deletedProjects.length).toBe(deletedBeforeRaceLoss + 1);
+      }),
+    ),
+);
+
+it.effect(
+  "enforces Phase 1 sign-off fixes: lost directSend after returned, structured member notify permanent errors vs capacity retries, machines reachable flag, r11 rollback cache invalidation + cancel, concurrent same-requestId sandbox safety, and cleaned historical supervisor prompt",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProjId = ProjectId.make("proj-spark-signoff");
+        const macProjId = ProjectId.make("proj-mac-signoff");
+        const archivedMacProjId = ProjectId.make("proj-mac-archived");
+        const revokedMacProjId = ProjectId.make("proj-mac-revoked");
+        const macSecret = "21".repeat(32);
+        const offlineSecret = "22".repeat(32);
+        const rollbackSecret = "23".repeat(32);
+
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          coordinatorGrantsV2: true,
+          projects: [sparkProjId],
+          members: [
+            { name: "Mac", secretHex: macSecret },
+            { name: "OfflineNode", secretHex: offlineSecret },
+            { name: "RollbackNode", secretHex: rollbackSecret },
+          ],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const offlineNode = coordinatorNetwork.members[1]!;
+        const rollbackNode = coordinatorNetwork.members[2]!;
+
+        const macNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          coordinatorDigest: "44".repeat(32),
+          projects: [macProjId, archivedMacProjId],
+        });
+        const rollbackNetwork = buildNetwork({
+          role: "member",
+          name: "RollbackNode",
+          secretHex: rollbackSecret,
+          coordinatorDigest: "55".repeat(32),
+          projects: [macProjId],
+        });
+
+        const member = yield* makeHarness({
+          network: macNetwork,
+          supervisorBinding: null,
+          projects: [
+            { id: macProjId, title: "Mac Repo", deletedAt: null, archivedAt: null },
+            {
+              id: archivedMacProjId,
+              title: "Archived Repo",
+              deletedAt: null,
+              archivedAt: "2026-12-01T00:00:00.000Z",
+            },
+            { id: revokedMacProjId, title: "Revoked Repo", deletedAt: null, archivedAt: null },
+          ],
+        });
+        const rollbackMember = yield* makeHarness({
+          network: rollbackNetwork,
+          supervisorBinding: null,
+          projects: [{ id: macProjId, title: "Rollback Repo", deletedAt: null, archivedAt: null }],
+        });
+
+        // Simulates `relayHost.ts`: any rejected `receive` becomes a generic wire-level error
+        // `"Pavra could not forward this request."`, while resolved structured replies pass through!
+        const viaRelayHost = (
+          effect: Effect.Effect<string, OrchestratorMcpFailure>,
+        ): Effect.Effect<string, OrchestratorMcpFailure> =>
+          Effect.gen(function* () {
+            const outcome = yield* Effect.result(effect);
+            if (Result.isSuccess(outcome)) return outcome.success;
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Pavra could not forward this request.",
+            });
+          });
+
+        let rollbackToR11 = false;
+        const rollbackR11Notifies: string[] = [];
+        const rollbackR11Cancels: string[] = [];
+        const routeRollbackNode = (body: string): Effect.Effect<string, OrchestratorMcpFailure> => {
+          if (!rollbackToR11) {
+            return viaRelayHost(rollbackMember.engine.receive(body));
+          }
+          const req = decodeJson(body) as { readonly action: string; readonly id?: string };
+          if (req.action === "notify" && req.id) {
+            rollbackR11Notifies.push(req.id);
+            return Effect.succeed(encodeJson({ id: req.id, status: "received" }));
+          }
+          if (req.action === "cancel" && req.id) {
+            rollbackR11Cancels.push(req.id);
+            return Effect.succeed(encodeJson({ id: req.id, status: "cancelled" }));
+          }
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Pavra could not forward this request.",
+            }),
+          );
+        };
+
+        let macPeerOverride:
+          | ((body: string) => Effect.Effect<string, OrchestratorMcpFailure> | null)
+          | null = null;
+
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [{ id: sparkProjId, title: "Spark Repo", deletedAt: null, archivedAt: null }],
+          peerSender: (peer, body) => {
+            if (peer.id === offlineNode.id) {
+              return Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: "Target machine is offline or unreachable.",
+                }),
+              );
+            }
+            if (peer.id === rollbackNode.id) {
+              return routeRollbackNode(body);
+            }
+            const custom = macPeerOverride?.(body);
+            if (custom !== null && custom !== undefined) return custom;
+            return viaRelayHost(member.engine.receive(body));
+          },
+        });
+        const personal = coordinator.personalBinding!;
+
+        // 1. [P3-1] `machines` reports `reachable: true` for online hosts and `reachable: false`
+        //    for an offline member with no cache (not misleadingly like an online legacy r11 host).
+        const machinesList = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, { action: "machines" })).message,
+        );
+        expect(machinesList).toEqual([
+          {
+            machineId: coordinatorNetwork.id,
+            name: "Spark",
+            role: "coordinator",
+            isLocal: true,
+            reachable: true,
+            directWorkers: true,
+            machineNotes: true,
+            probe: true,
+          },
+          {
+            machineId: mac.id,
+            name: "Mac",
+            role: "member",
+            isLocal: false,
+            reachable: true,
+            directWorkers: true,
+            machineNotes: true,
+            probe: true,
+          },
+          {
+            machineId: offlineNode.id,
+            name: "OfflineNode",
+            role: "member",
+            isLocal: false,
+            reachable: false,
+            directWorkers: false,
+            machineNotes: false,
+            probe: false,
+          },
+          {
+            machineId: rollbackNode.id,
+            name: "RollbackNode",
+            role: "member",
+            isLocal: false,
+            reachable: true,
+            directWorkers: true,
+            machineNotes: true,
+            probe: true,
+          },
+        ]);
+
+        // 2. [P3-2] Rollback to r11 within 60s capability cache window:
+        //    RollbackNode was just cached as `directWorkers: true` by `machines` above.
+        //    Now it rolls back to r11 -> routine with explicit projectId hits r11 -> coordinator
+        //    fails the task, invalidates capability cache, and sends best-effort `cancel`!
+        rollbackToR11 = true;
+        const rollbackRoutine1 = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: rollbackNode.id,
+            projectId: macProjId,
+            requestId: "rollback-r11-1",
+            text: "Routine hitting rolled-back r11 within cache window",
+            routine: true,
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        expect(rollbackR11Notifies).toEqual([rollbackRoutine1.taskId]);
+        expect(rollbackR11Cancels).toEqual([rollbackRoutine1.taskId]);
+        const rollback1Details = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, rollbackRoutine1.taskId),
+        );
+        expect(rollback1Details.status).toBe("failed");
+        expect(rollback1Details.result).toContain("directWorkers");
+
+        // Because the capability cache was invalidated, an immediate second projectId routine
+        // (still within 60s!) probes fresh and rejects BEFORE sending `notify` to r11.
+        const rollbackRoutine2 = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: rollbackNode.id,
+            projectId: macProjId,
+            requestId: "rollback-r11-2",
+            text: "Second routine must not hit r11",
+            routine: true,
+          }),
+        );
+        expect(Result.isFailure(rollbackRoutine2)).toBe(true);
+        if (Result.isFailure(rollbackRoutine2)) {
+          expect(rollbackRoutine2.failure.message).toContain("directWorkers");
+        }
+        expect(rollbackR11Notifies).toEqual([rollbackRoutine1.taskId]);
+
+        // 3. [P2-a Test 1] Worker finishes & returns (`returned: true`) -> coordinator sends
+        //    follow-up -> member commits gen N+1 while `directSend` reply times out -> `sync`
+        //    polls `directStatus`, adopts N+1, and delivers the N+1 result to the assistant!
+        const returnedTask = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: mac.id,
+            requestId: "p2a-adopt-after-return",
+            workerName: "p2a-adopt-worker",
+            projectId: macProjId,
+            text: "Generation 0 work",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+        const gen0Key = taskKey("direct-start", returnedTask.taskId);
+        member.setRunStatus(returnedTask.threadId, gen0Key, "completed", "Gen 0 finished");
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick; // polls completed -> updates outbox
+        yield* coordinator.engine.tick; // delivers gen 0 to PA & sets returned: true!
+
+        const gen0Notices = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId && m.text.includes(returnedTask.taskId),
+        );
+        expect(gen0Notices).toHaveLength(1);
+        expect(gen0Notices[0]!.text).toContain("Gen 0 finished");
+        const returnedLedgerBeforeSend = (yield* coordinator.readRawLedger()) as {
+          readonly outbox: ReadonlyArray<{ readonly id: string; readonly returned: boolean }>;
+        };
+        expect(
+          returnedLedgerBeforeSend.outbox.find((row) => row.id === returnedTask.taskId)?.returned,
+        ).toBe(true);
+
+        // Also verify mid-flight `sync` seeing settled gen 0 does NOT prematurely clear pendingSendKey!
+        const sendReachedMember = yield* Deferred.make<void>();
+        const releaseSendTimeout = yield* Deferred.make<void>();
+        let interceptAdoptSend = true;
+        macPeerOverride = (body) => {
+          const parsed = decodeJson(body) as { readonly action: string; readonly id?: string };
+          if (
+            parsed.action === "directSend" &&
+            parsed.id === returnedTask.taskId &&
+            interceptAdoptSend
+          ) {
+            interceptAdoptSend = false;
+            return member.engine.receive(body).pipe(
+              Effect.tap(() => Deferred.succeed(sendReachedMember, undefined)),
+              Effect.tap(() => Deferred.await(releaseSendTimeout)),
+              Effect.andThen(
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Timed out waiting for directSend reply after member committed gen 1",
+                  }),
+                ),
+              ),
+            );
+          }
+          return null;
+        };
+
+        const sendFiber = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "send",
+            taskId: returnedTask.taskId,
+            requestId: "p2a-followup-1",
+            text: "Run generation 1 after return",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Deferred.await(sendReachedMember);
+        yield* Deferred.succeed(releaseSendTimeout, undefined);
+        const timedOutSend = yield* Fiber.join(sendFiber);
+        expect(Result.isFailure(timedOutSend)).toBe(true);
+        macPeerOverride = null;
+
+        // Finish gen 1 on member; coordinator still has returned: true & pendingSendKey persisted!
+        const gen1Key = taskKey("direct-send", returnedTask.taskId, "p2a-followup-1");
+        member.setRunStatus(returnedTask.threadId, gen1Key, "completed", "Gen 1 delivered!");
+        yield* member.engine.tick;
+
+        // Tick 1: `sync` polls `directStatus` despite `returned: true`, adopts gen 1 (`returned: false`, `turnSeq: 1`).
+        yield* coordinator.engine.tick;
+        const adoptedAfterReturn = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, returnedTask.taskId),
+        );
+        expect(adoptedAfterReturn.status).toBe("completed");
+        expect(adoptedAfterReturn.result).toBe("Gen 1 delivered!");
+
+        // Tick 2: `sync` delivers gen 1 result to the personal assistant and marks `returned: true`!
+        yield* coordinator.engine.tick;
+        const noticesAfterGen1 = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId && m.text.includes(returnedTask.taskId),
+        );
+        expect(noticesAfterGen1).toHaveLength(2);
+        expect(noticesAfterGen1[1]!.text).toContain("Gen 1 delivered!");
+
+        // 4. [P2-a Test 2] Worker finishes & returns (`returned: true`) -> coordinator sends
+        //    follow-up -> request drops BEFORE reaching member (member stays finished at N) ->
+        //    `sync` clears `pendingSendKey` cleanly without polling forever or duplicate-notifying N!
+        const noticesBeforeDrop = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId && m.text.includes(returnedTask.taskId),
+        ).length;
+        const dropGateEntered = yield* Deferred.make<void>();
+        const releaseDropSend = yield* Deferred.make<void>();
+        let dropStatusCountWhileInFlight = 0;
+        let statusPollCountAfterDrop = 0;
+
+        // Gate the dropped `directSend` while a mid-flight `tick` runs so we also verify
+        // mid-flight polls do NOT prematurely clear `pendingSendKey`.
+        macPeerOverride = (body) => {
+          const parsed = decodeJson(body) as { readonly action: string; readonly id?: string };
+          if (parsed.action === "directSend" && parsed.id === returnedTask.taskId) {
+            return Deferred.succeed(dropGateEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseDropSend)),
+              Effect.andThen(
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Request dropped before reaching member",
+                  }),
+                ),
+              ),
+            );
+          }
+          if (parsed.action === "directStatus" && parsed.id === returnedTask.taskId) {
+            dropStatusCountWhileInFlight += 1;
+            return viaRelayHost(member.engine.receive(body));
+          }
+          return null;
+        };
+
+        const droppedFiber = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "send",
+            taskId: returnedTask.taskId,
+            requestId: "p2a-dropped-before-member",
+            text: "Dropped before reaching member",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Deferred.await(dropGateEntered);
+        // Mid-flight tick sees settled gen 1, but directSend is still in flight -> keeps pendingSendKey!
+        yield* coordinator.engine.tick;
+        expect(dropStatusCountWhileInFlight).toBe(1);
+        const midFlightRow = (
+          (yield* coordinator.readRawLedger()) as {
+            readonly outbox: ReadonlyArray<{
+              readonly id: string;
+              readonly pendingSendKey?: string;
+            }>;
+          }
+        ).outbox.find((row) => row.id === returnedTask.taskId)!;
+        expect(midFlightRow.pendingSendKey).toBeDefined();
+
+        // Now finish the dropped directSend (fails with transport error, never reached member).
+        yield* Deferred.succeed(releaseDropSend, undefined);
+        const droppedOutcome = yield* Fiber.join(droppedFiber);
+        expect(Result.isFailure(droppedOutcome)).toBe(true);
+
+        macPeerOverride = (body) => {
+          const parsed = decodeJson(body) as { readonly action: string; readonly id?: string };
+          if (parsed.action === "directStatus" && parsed.id === returnedTask.taskId) {
+            statusPollCountAfterDrop += 1;
+            return viaRelayHost(member.engine.receive(body));
+          }
+          return null;
+        };
+
+        // First tick after drop polls `directStatus` once, observes settled gen 1 (< minGen 2),
+        // and clears `pendingSendKey` cleanly!
+        yield* coordinator.engine.tick;
+        expect(statusPollCountAfterDrop).toBe(1);
+        const clearedRow = (
+          (yield* coordinator.readRawLedger()) as {
+            readonly outbox: ReadonlyArray<{
+              readonly id: string;
+              readonly returned: boolean;
+              readonly pendingSendKey?: string;
+            }>;
+          }
+        ).outbox.find((row) => row.id === returnedTask.taskId)!;
+        expect(clearedRow.returned).toBe(true);
+        expect(clearedRow.pendingSendKey).toBeUndefined();
+
+        // Subsequent ticks make ZERO `directStatus` calls (no infinite polling!) and ZERO duplicate notices!
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(statusPollCountAfterDrop).toBe(1);
+        const noticesAfterDrop = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId && m.text.includes(returnedTask.taskId),
+        ).length;
+        expect(noticesAfterDrop).toBe(noticesBeforeDrop);
+
+        // Also verify permanent rejection on `send` after return clears `pendingSendKey` immediately
+        // without polling `directStatus` or re-notifying generation N!
+        let statusPollCountAfterPermReject = 0;
+        macPeerOverride = (body) => {
+          const parsed = decodeJson(body) as { readonly action: string; readonly id?: string };
+          if (parsed.action === "directSend" && parsed.id === returnedTask.taskId) {
+            return Effect.succeed(
+              encodeJson({
+                ok: false,
+                code: "capability_denied",
+                message: "Follow-up limit reached for this worker task.",
+              }),
+            );
+          }
+          if (parsed.action === "directStatus" && parsed.id === returnedTask.taskId) {
+            statusPollCountAfterPermReject += 1;
+            return viaRelayHost(member.engine.receive(body));
+          }
+          return null;
+        };
+        const permRejectSend = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: returnedTask.taskId,
+            requestId: "p2a-perm-reject-after-return",
+            text: "Rejected permanently before commit",
+          }),
+        );
+        expect(Result.isFailure(permRejectSend)).toBe(true);
+        const afterPermRejectRow = (
+          (yield* coordinator.readRawLedger()) as {
+            readonly outbox: ReadonlyArray<{
+              readonly id: string;
+              readonly returned: boolean;
+              readonly pendingSendKey?: string;
+            }>;
+          }
+        ).outbox.find((row) => row.id === returnedTask.taskId)!;
+        expect(afterPermRejectRow.returned).toBe(true);
+        expect(afterPermRejectRow.pendingSendKey).toBeUndefined();
+        yield* coordinator.engine.tick;
+        expect(statusPollCountAfterPermReject).toBe(0);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === personal.threadId && m.text.includes(returnedTask.taskId),
+          ).length,
+        ).toBe(noticesBeforeDrop);
+        macPeerOverride = null;
+
+        // 5. [P2-b Test 1] Routine targeting a revoked or archived project on a 2-tier member
+        //    (even behind `relayHost.ts` error flattening!) returns structured `"failed"` reply
+        //    and settles cleanly without infinite retries.
+        let revokedNotifyCalls = 0;
+        let archivedNotifyCalls = 0;
+        const revokedRoutine = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: mac.id,
+            projectId: revokedMacProjId,
+            requestId: "p2b-revoked-proj",
+            text: "Routine targeting revoked project",
+            routine: true,
+          })).message,
+        ) as { readonly taskId: string };
+        const archivedRoutine = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: mac.id,
+            projectId: archivedMacProjId,
+            requestId: "p2b-archived-proj",
+            text: "Routine targeting archived project",
+            routine: true,
+          })).message,
+        ) as { readonly taskId: string };
+
+        macPeerOverride = (body) => {
+          const parsed = decodeJson(body) as { readonly action: string; readonly id?: string };
+          if (parsed.action === "notify" && parsed.id === revokedRoutine.taskId) {
+            revokedNotifyCalls += 1;
+          }
+          if (parsed.action === "notify" && parsed.id === archivedRoutine.taskId) {
+            archivedNotifyCalls += 1;
+          }
+          return viaRelayHost(member.engine.receive(body));
+        };
+
+        yield* coordinator.engine.tick;
+        const revokedDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, revokedRoutine.taskId),
+        );
+        expect(revokedDetails.status).toBe("failed");
+        expect(revokedDetails.result).toContain("not authorized");
+        const archivedDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, archivedRoutine.taskId),
+        );
+        expect(archivedDetails.status).toBe("failed");
+        expect(archivedDetails.result).toContain("active local project");
+
+        // Subsequent ticks do NOT retry either permanently failed routine!
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(revokedNotifyCalls).toBe(1);
+        expect(archivedNotifyCalls).toBe(1);
+        macPeerOverride = null;
+
+        // 6. [P2-b Test 2] Routine hitting a capacity limit (`worker limit reached`) on a 2-tier
+        //    member throws through `relayHost`, stays `pending`, and retries cleanly once capacity frees!
+        const activeCapWorkers: Array<{ readonly taskId: string; readonly threadId: ThreadId }> =
+          [];
+        for (let i = 0; i < 8; i += 1) {
+          const res = decodeJson(
+            (yield* coordinator.engine.run(personal.threadId, {
+              action: "dispatch",
+              machineId: mac.id,
+              requestId: `p2b-cap-fill-${i}`,
+              workerName: `cap-fill-${i}`,
+              text: `Fill capacity slot ${i}`,
+            })).message,
+          ) as { readonly taskId: string; readonly threadId: ThreadId };
+          activeCapWorkers.push(res);
+        }
+        const capacityRoutine = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: mac.id,
+            projectId: macProjId,
+            requestId: "p2b-cap-routine",
+            text: "Must retry past worker limit",
+            routine: true,
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        expect(
+          decodeDetails(
+            yield* coordinator.engine.details(personal.threadId, capacityRoutine.taskId),
+          ).status,
+        ).toBe("pending");
+
+        // Free one active worker slot on member -> next coordinator tick succeeds!
+        const freed = activeCapWorkers[0]!;
+        member.setRunStatus(
+          freed.threadId,
+          taskKey("direct-start", freed.taskId),
+          "completed",
+          "Slot freed",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        const retriedDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, capacityRoutine.taskId),
+        );
+        expect(retriedDetails.status).toBe("working");
+        expect(retriedDetails.workerProjectId).toBe(macProjId);
+
+        // 7. [P3-4] Concurrent same-`requestId` `directDispatch` with mismatched payload cannot
+        //    delete the winning call's sandbox project or directory!
+        const sameIdEntered = yield* Deferred.make<void>();
+        const releaseSameId = yield* Deferred.make<void>();
+        let gateFirstSameId = true;
+        const raceNetwork = buildNetwork({ role: "coordinator", name: "RaceSpark", members: [] });
+        const raceCoord = yield* makeHarness({
+          network: raceNetwork,
+          onGetProject: () =>
+            Effect.suspend(() => {
+              if (!gateFirstSameId) return Effect.void;
+              gateFirstSameId = false;
+              return Deferred.succeed(sameIdEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseSameId)),
+              );
+            }),
+        });
+        const racePersonal = raceCoord.personalBinding!;
+        const winnerFiber = yield* raceCoord.engine
+          .run(racePersonal.threadId, {
+            action: "dispatch",
+            machineId: raceNetwork.id,
+            requestId: "same-id-sandbox-race",
+            workerName: "winner-sandbox",
+            text: "Winner payload A",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Deferred.await(sameIdEntered);
+        // Launch competing call with the EXACT SAME `requestId` and a mismatched payload while
+        // winner is mid-sandbox-creation.
+        const loserFiber = yield* raceCoord.engine
+          .run(racePersonal.threadId, {
+            action: "dispatch",
+            machineId: raceNetwork.id,
+            requestId: "same-id-sandbox-race",
+            workerName: "loser-sandbox",
+            text: "Mismatched payload B",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseSameId, undefined);
+        const winnerOutcome = yield* Fiber.join(winnerFiber);
+        const loserOutcome = yield* Fiber.join(loserFiber);
+        expect(Result.isSuccess(winnerOutcome)).toBe(true);
+        expect(Result.isFailure(loserOutcome)).toBe(true);
+        // Winner's sandbox project & directory were NEVER deleted by the losing mismatched call!
+        expect(raceCoord.deletedProjects).toEqual([]);
+
+        // 8. [P3-5] Historical legacy supervisor inbox prompt no longer instructs calling retired
+        //    `pavra_task report` or `fileNames`.
+        const legacySupSecret = "66".repeat(32);
+        const legacySupNetwork = buildNetwork({
+          role: "member",
+          name: "HistSup",
+          secretHex: legacySupSecret,
+          coordinatorDigest: "77".repeat(32),
+          projects: [macProjId],
+        });
+        const histSup = yield* makeHarness({
+          network: legacySupNetwork,
+          projects: [{ id: macProjId, title: "Hist Repo", deletedAt: null, archivedAt: null }],
+        });
+        const supBinding = histSup.supervisorBinding!;
+        const histTaskId = taskKey("hist-sup-prompt-check");
+        const histWorkerReq = taskKey(histTaskId, "w1");
+        const histWorkerThread = ThreadId.make(`pavra-worker-${histWorkerReq}`);
+        const histThread = histSup.ensureThread(histWorkerThread, macProjId, "Hist worker");
+        histThread.runs.push(
+          makeFakeRun(
+            histWorkerThread,
+            MessageId.make("pavra-message-" + histWorkerReq),
+            1,
+            "completed",
+          ),
+        );
+        yield* histSup.writeRawLedger({
+          version: 1,
+          machineId: legacySupNetwork.id,
+          outbox: [],
+          inbox: [
+            {
+              id: histTaskId,
+              text: "Historical task",
+              status: "working",
+              supervisor: supBinding.threadId,
+              notified: true,
+              workers: [
+                {
+                  request: histWorkerReq,
+                  threadId: histWorkerThread,
+                  projectId: macProjId,
+                  text: "Historical worker",
+                  started: true,
+                  returned: false,
+                },
+              ],
+            },
+          ],
+        });
+        yield* histSup.engine.tick;
+        const supMessage = histSup.sentMessages.find((m) => m.threadId === supBinding.threadId);
+        expect(supMessage).toBeDefined();
+        expect(supMessage!.text).not.toContain("pavra_task report");
+        expect(supMessage!.text).not.toContain("fileNames");
       }),
     ),
 );

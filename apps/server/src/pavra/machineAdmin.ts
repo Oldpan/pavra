@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import { checkPavraDirectory, checkPavraProfile } from "@t3tools/shared/pavraProfile";
 import * as Schema from "effect/Schema";
 import {
+  normalizeCoordinatorGrantProjects,
   parseNetwork,
   PAVRA_CLIENT_PAIRING_POLICY_FILE,
   PAVRA_COORDINATOR_GRANTS_FILE,
@@ -104,7 +105,11 @@ const writePrivateFile = (filePath: string, value: unknown): void => {
   NodeFS.writeFileSync(filePath, contents, { mode: 0o600, flag: "wx", flush: true });
 };
 
-const writeCoordinatorGrantsMarkerSync = (secretsDir: string, machineId: string): void => {
+const writeCoordinatorGrantsMarkerSync = (
+  secretsDir: string,
+  machineId: string,
+  projects: readonly string[],
+): void => {
   const markerFile = NodePath.join(secretsDir, PAVRA_COORDINATOR_GRANTS_FILE);
   try {
     const stat = NodeFS.lstatSync(markerFile);
@@ -116,7 +121,11 @@ const writeCoordinatorGrantsMarkerSync = (secretsDir: string, machineId: string)
   }
   const temp = `${markerFile}.${NodeCrypto.randomUUID()}.tmp`;
   try {
-    writePrivateFile(temp, { version: 2, machineId });
+    writePrivateFile(temp, {
+      version: 2,
+      machineId,
+      projects: normalizeCoordinatorGrantProjects(projects),
+    });
     NodeFS.renameSync(temp, markerFile);
   } finally {
     NodeFS.rmSync(temp, { force: true });
@@ -168,7 +177,7 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       NodeFS.mkdirSync(dir, { mode: 0o700, recursive: true });
       writePrivateFile(file, fresh);
       if (initialized.role === "coordinator" && projects.length > 0) {
-        writeCoordinatorGrantsMarkerSync(dir, initialized.id);
+        writeCoordinatorGrantsMarkerSync(dir, initialized.id, projects);
       }
     }
 
@@ -181,12 +190,12 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       }
       throw error;
     }
-    const baseConfig = parseNetwork(original);
+    const rawConfig = parseNetwork(original, { coordinatorGrantsV2: true });
     const allowClientPairing =
-      baseConfig.role === "member" ? readClientPairingPolicySync(dir) : false;
+      rawConfig.role === "member" ? readClientPairingPolicySync(dir) : false;
     const coordinatorGrantsV2 =
-      baseConfig.role === "coordinator"
-        ? readCoordinatorGrantsMarkerSync(dir, baseConfig.id)
+      rawConfig.role === "coordinator"
+        ? readCoordinatorGrantsMarkerSync(dir, rawConfig.id, rawConfig.projects)
         : false;
     const config = parseNetwork(original, { allowClientPairing, coordinatorGrantsV2 });
     if (input.action === "init" || input.action === "show") {
@@ -285,7 +294,7 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       NodeFS.rmSync(temp, { force: true });
     }
     if (config.role === "coordinator" && input.action === "projects") {
-      writeCoordinatorGrantsMarkerSync(dir, validated.id);
+      writeCoordinatorGrantsMarkerSync(dir, validated.id, validated.projects);
     }
     return summarizeNetwork(validated);
   } catch (error) {

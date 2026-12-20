@@ -258,10 +258,18 @@ describe("pavra machine", () => {
               "--base-dir",
               coordinatorHome,
               "--project",
-              "proj-coord",
+              "proj-coord-b",
+              "--project",
+              "proj-coord-a",
+              "--project",
+              "proj-coord-b",
             ]),
           );
-          expect(coordProjects.json.projects).toEqual(["proj-coord"]);
+          expect(coordProjects.json.projects).toEqual([
+            "proj-coord-b",
+            "proj-coord-a",
+            "proj-coord-b",
+          ]);
           const rawCoordNetworkAfterProjects = NodeFS.readFileSync(coordNetworkFile, "utf8");
           expect(() => decodeLegacyR11Network(rawCoordNetworkAfterProjects)).not.toThrow();
           expect("grantsVersion" in JSON.parse(rawCoordNetworkAfterProjects)).toBe(false);
@@ -270,24 +278,78 @@ describe("pavra machine", () => {
           expect(JSON.parse(NodeFS.readFileSync(coordGrantsMarkerFile, "utf8"))).toEqual({
             version: 2,
             machineId: coordProjects.json.id,
+            projects: ["proj-coord-a", "proj-coord-b"],
           });
+          expect(
+            (yield* Effect.promise(() => readNetwork(NodePath.join(coordinatorHome, "userdata"))))
+              ?.projects,
+          ).toEqual(["proj-coord-b", "proj-coord-a", "proj-coord-b"]);
+
+          // Simulating a rollback to r11 that edits `pavra-network.json` projects without updating
+          // `pavra-coordinator-grants.json` fails closed (`projects: []`) on re-upgrade.
+          const tamperedAfterRollback = JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8"));
+          tamperedAfterRollback.projects = ["proj-coord-a", "proj-coord-b", "proj-tampered"];
+          NodeFS.writeFileSync(
+            coordNetworkFile,
+            `${JSON.stringify(tamperedAfterRollback, null, 2)}\n`,
+          );
+          const tamperedShown = yield* runAndCaptureJson(
+            runCli(["machine", "show", "--base-dir", coordinatorHome]),
+          );
+          expect(tamperedShown.json.projects).toEqual([]);
+          expect(
+            (yield* Effect.promise(() => readNetwork(NodePath.join(coordinatorHome, "userdata"))))
+              ?.projects,
+          ).toEqual([]);
+
           const coordWildcard = yield* runAndCaptureJson(
             runCli(["machine", "projects", "--base-dir", coordinatorHome, "--project", "*"]),
           );
           expect(coordWildcard.json.projects).toEqual(["*"]);
+          expect(JSON.parse(NodeFS.readFileSync(coordGrantsMarkerFile, "utf8"))).toEqual({
+            version: 2,
+            machineId: coordWildcard.json.id,
+            projects: ["*"],
+          });
           const coordCleared = yield* runAndCaptureJson(
             runCli(["machine", "projects", "--base-dir", coordinatorHome]),
           );
           expect(coordCleared.json.projects).toEqual([]);
+          expect(JSON.parse(NodeFS.readFileSync(coordGrantsMarkerFile, "utf8"))).toEqual({
+            version: 2,
+            machineId: coordCleared.json.id,
+            projects: [],
+          });
 
           // Legacy coordinator files without sibling `pavra-coordinator-grants.json` (or with a
-          // mismatched machineId) fail closed (`projects: []`) until explicitly re-authorized.
+          // mismatched machineId, missing projects list, or mismatched projects) fail closed (`projects: []`).
           const legacyCoordPayload = JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8"));
           legacyCoordPayload.projects = ["*"];
           NodeFS.writeFileSync(
             coordNetworkFile,
             `${JSON.stringify(legacyCoordPayload, null, 2)}\n`,
           );
+          // Cleared marker (`projects: []`) does NOT authorize `projects: ["*"]` edited under r11.
+          const clearedMarkerMismatch = yield* runAndCaptureJson(
+            runCli(["machine", "show", "--base-dir", coordinatorHome]),
+          );
+          expect(clearedMarkerMismatch.json.projects).toEqual([]);
+
+          // Pre-binding marker missing `projects` field also fails closed (`projects: []`).
+          NodeFS.writeFileSync(
+            coordGrantsMarkerFile,
+            JSON.stringify({ version: 2, machineId: coordCleared.json.id }),
+            { mode: 0o600 },
+          );
+          const missingProjectsMarkerShown = yield* runAndCaptureJson(
+            runCli(["machine", "show", "--base-dir", coordinatorHome]),
+          );
+          expect(missingProjectsMarkerShown.json.projects).toEqual([]);
+          expect(
+            (yield* Effect.promise(() => readNetwork(NodePath.join(coordinatorHome, "userdata"))))
+              ?.projects,
+          ).toEqual([]);
+
           NodeFS.unlinkSync(coordGrantsMarkerFile);
           const legacyShown = yield* runAndCaptureJson(
             runCli(["machine", "show", "--base-dir", coordinatorHome]),
@@ -301,7 +363,7 @@ describe("pavra machine", () => {
           // Marker scoped to a different machineId also fails closed (`projects: []`).
           NodeFS.writeFileSync(
             coordGrantsMarkerFile,
-            JSON.stringify({ version: 2, machineId: "0".repeat(64) }),
+            JSON.stringify({ version: 2, machineId: "0".repeat(64), projects: ["*"] }),
             { mode: 0o600 },
           );
           const mismatchedMarkerShown = yield* runAndCaptureJson(
@@ -337,6 +399,7 @@ describe("pavra machine", () => {
           expect(JSON.parse(NodeFS.readFileSync(coordGrantsMarkerFile, "utf8"))).toEqual({
             version: 2,
             machineId: reauthorizedCoord.json.id,
+            projects: ["proj-reauthorized"],
           });
           expect(
             (yield* Effect.promise(() => readNetwork(NodePath.join(coordinatorHome, "userdata"))))
@@ -377,7 +440,11 @@ describe("pavra machine", () => {
                 "utf8",
               ),
             ),
-          ).toEqual({ version: 2, machineId: coordInitWithProj.json.id });
+          ).toEqual({
+            version: 2,
+            machineId: coordInitWithProj.json.id,
+            projects: ["proj-from-init"],
+          });
 
           // Toggle coordinator-brokered client pairing on member (stored in sibling policy file so
           // pavra-network.json stays unchanged and rollback-compatible).

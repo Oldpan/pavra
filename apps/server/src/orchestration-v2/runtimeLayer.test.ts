@@ -4941,7 +4941,7 @@ describe("Pavra assistant network", () => {
           );
           yield* fs.writeFileString(
             path.join(config.secretsDir, "pavra-coordinator-grants.json"),
-            JSON.stringify({ version: 2, machineId: coordId }),
+            JSON.stringify({ version: 2, machineId: coordId, projects: [coordProjectId] }),
             { mode: 0o600 },
           );
           const coordinator = yield* PavraAssistant.make;
@@ -4990,12 +4990,16 @@ describe("Pavra assistant network", () => {
         );
         const listedMachines = JSON.parse(
           (yield* coordEngine.run(personal.threadId, { action: "machines" })).message,
-        ) as Array<{ readonly machineId: string; readonly isLocal: boolean }>;
+        ) as Array<{
+          readonly machineId: string;
+          readonly isLocal: boolean;
+          readonly reachable: boolean;
+        }>;
         assert.deepEqual(
-          listedMachines.map((m) => [m.machineId, m.isLocal]),
+          listedMachines.map((m) => [m.machineId, m.isLocal, m.reachable]),
           [
-            [coordNetwork.id, true],
-            [memberNetwork.id, false],
+            [coordNetwork.id, true, true],
+            [memberNetwork.id, false, true],
           ],
         );
 

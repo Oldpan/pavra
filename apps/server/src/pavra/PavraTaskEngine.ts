@@ -1,7 +1,6 @@
 import {
   OrchestratorMcpFailure,
   PAVRA_MEMORY_CHARS,
-  PAVRA_TASK_DELIVERIES_MAX,
   ProjectId,
   ThreadId,
   type PavraMachineNotesRequest,
@@ -89,7 +88,7 @@ const TRANSIENT_CAPACITY_PATTERN =
   /\b(?:worker limit reached|supervisor is at capacity|at capacity|busy|rate limit(?:ed)?|too many (?:requests|open tasks)|temporarily unavailable|try again later)\b/i;
 
 const PERMANENT_CAPABILITY_PATTERN =
-  /\b(?:not supported|unsupported|unknown (?:action|method|worker|task)|not authorized|unauthorized|cannot be used as task projects|active local project|not linked|invalid (?:request|project|provider|model)|is not available on this machine|has already been used|earlier worker launch needs review|does not support directWorkers)\b/i;
+  /\b(?:not supported|unsupported|unknown (?:action|method|worker|task)|not authorized|unauthorized|cannot be used as task projects|active local project|not linked|invalid (?:request|project|provider|model)|is not available on this machine|has already been used|earlier worker launch needs review|does not support directWorkers|follow-up limit reached|worker thread is no longer available|isolated worker directory is unavailable|previous follow-up delivery cannot be confirmed)\b/i;
 
 const UNREACHABLE_PEER_PATTERN =
   /\b(?:offline|unreachable|timeout|timed out|econnrefused|econnreset|socket|disconnected|network error)\b/i;
@@ -184,6 +183,25 @@ const validText = (input: string | undefined): input is string =>
 const validKey = (input: string | undefined): input is string =>
   !!input?.trim() && input.length <= 150;
 const isHex64 = (input: string) => /^[a-f0-9]{64}$/.test(input);
+const extractLegacyTaskId = (body: string): string | null => {
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "id" in parsed &&
+      "action" in parsed &&
+      typeof parsed.id === "string" &&
+      isHex64(parsed.id) &&
+      (parsed.action === "notify" || parsed.action === "status" || parsed.action === "cancel")
+    ) {
+      return parsed.id;
+    }
+  } catch {
+    // Malformed JSON — let readRequest fail normally.
+  }
+  return null;
+};
 const asMessage = (data: unknown) => ({ message: stringify(data) });
 const readRequest = Schema.decodeUnknownEffect(Schema.fromJsonString(requestSchema));
 const serializeRequest = Schema.encodeSync(Schema.fromJsonString(requestSchema));
@@ -409,10 +427,60 @@ export const make = Effect.gen(function* () {
   const locked = serial.withPermits(1);
   const notesSerial = yield* Semaphore.make(1);
   const notesLocked = notesSerial.withPermits(1);
+  const directDispatchLocks = new Map<
+    string,
+    { readonly semaphore: Semaphore.Semaphore; count: number }
+  >();
+  const withDirectDispatchLock = <A, E, R>(
+    id: string,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        let entry = directDispatchLocks.get(id);
+        if (!entry) {
+          entry = { semaphore: Semaphore.makeUnsafe(1), count: 0 };
+          directDispatchLocks.set(id, entry);
+        }
+        entry.count += 1;
+        return entry;
+      }),
+      (entry) => entry.semaphore.withPermits(1)(effect),
+      (entry) =>
+        Effect.sync(() => {
+          entry.count -= 1;
+          if (entry.count <= 0 && directDispatchLocks.get(id) === entry) {
+            directDispatchLocks.delete(id);
+          }
+        }),
+    );
   let cached: Ledger | undefined;
   let revision = 0;
   const unreachableTasks = new Set<string>();
   const syncEpoch = new Map<string, number>();
+  const inFlightDirectSends = new Map<string, Map<string, number>>();
+  const addInFlightDirectSend = (taskId: string, key: string) => {
+    let counts = inFlightDirectSends.get(taskId);
+    if (!counts) {
+      counts = new Map();
+      inFlightDirectSends.set(taskId, counts);
+    }
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  };
+  const removeInFlightDirectSend = (taskId: string, key: string) => {
+    const counts = inFlightDirectSends.get(taskId);
+    if (!counts) return;
+    const next = (counts.get(key) ?? 0) - 1;
+    if (next <= 0) counts.delete(key);
+    else counts.set(key, next);
+    if (counts.size === 0) inFlightDirectSends.delete(taskId);
+  };
+  const isDirectSendInFlight = (taskId: string, key?: string): boolean => {
+    const counts = inFlightDirectSends.get(taskId);
+    if (!counts) return false;
+    if (key !== undefined) return (counts.get(key) ?? 0) > 0;
+    return counts.size > 0;
+  };
   const contacts = createMachineContactTracker();
   interface PeerCapabilities {
     readonly directWorkers: boolean;
@@ -708,117 +776,132 @@ export const make = Effect.gen(function* () {
       return yield* badRequest("Provide a non-empty task description (up to 8,000 characters).");
     }
     const kind = req.projectId !== undefined ? ("project" as const) : ("sandbox" as const);
-    const preCheck = yield* locked(
+    return yield* withDirectDispatchLock(
+      req.id,
       Effect.gen(function* () {
-        const ledger = yield* load;
-        const rows = ledger.directWorkers ?? [];
-        const existing = rows.find((row) => row.id === req.id);
-        if (existing) {
-          if (!sameDirectDispatchPayload(existing, req, kind, normalizedName)) {
-            return yield* badRequest("The task ID has already been used.");
-          }
-          return { kind: "existing" as const, reply: directReplyOf(existing) };
-        }
-        const activeDirect = rows.filter((row) => !terminal(row.status)).length;
-        const activeInbox = ledger.inbox.filter((row) => !terminal(row.status)).length;
-        if (activeDirect >= maxActiveWorkers || activeDirect + activeInbox >= maxOutstanding) {
-          return yield* denied("Pavra worker limit reached on this machine.");
-        }
-        return { kind: "create" as const };
-      }),
-    );
-    if (preCheck.kind === "existing") return preCheck.reply;
-
-    // Validate project grant / explicit model availability BEFORE creating sandbox dir/row or persisting.
-    const validated = yield* native.validateDirectDispatch({
-      id: req.id,
-      kind,
-      ...(req.projectId !== undefined ? { projectId: req.projectId } : {}),
-      ...(req.providerInstanceId !== undefined
-        ? { requestedProviderInstanceId: req.providerInstanceId }
-        : {}),
-      ...(req.model !== undefined ? { requestedModel: req.model } : {}),
-    });
-
-    const staged = yield* locked(
-      Effect.gen(function* () {
-        const ledger = yield* load;
-        const rows = ledger.directWorkers ?? [];
-        const existing = rows.find((row) => row.id === req.id);
-        if (existing) {
-          if (!sameDirectDispatchPayload(existing, req, kind, normalizedName)) {
-            return yield* badRequest("The task ID has already been used.");
-          }
-          return { kind: "existing" as const, reply: directReplyOf(existing) };
-        }
-        const activeDirect = rows.filter((row) => !terminal(row.status)).length;
-        const activeInbox = ledger.inbox.filter((row) => !terminal(row.status)).length;
-        if (activeDirect >= maxActiveWorkers || activeDirect + activeInbox >= maxOutstanding) {
-          return yield* denied("Pavra worker limit reached on this machine.");
-        }
-        const uniqueName = deduplicateWorkerName(
-          normalizedName,
-          rows.map((row) => row.workerName),
+        const preCheck = yield* locked(
+          Effect.gen(function* () {
+            const ledger = yield* load;
+            const rows = ledger.directWorkers ?? [];
+            const existing = rows.find((row) => row.id === req.id);
+            if (existing) {
+              if (!sameDirectDispatchPayload(existing, req, kind, normalizedName)) {
+                return yield* badRequest("The task ID has already been used.");
+              }
+              return { kind: "existing" as const, reply: directReplyOf(existing) };
+            }
+            const activeDirect = rows.filter((row) => !terminal(row.status)).length;
+            const activeInbox = ledger.inbox.filter((row) => !terminal(row.status)).length;
+            if (activeDirect >= maxActiveWorkers || activeDirect + activeInbox >= maxOutstanding) {
+              return yield* denied("Pavra worker limit reached on this machine.");
+            }
+            return { kind: "create" as const };
+          }),
         );
-        const record: DirectWorkerRecord = {
+        if (preCheck.kind === "existing") return preCheck.reply;
+
+        // Validate project grant / explicit model availability BEFORE creating sandbox dir/row or persisting.
+        const validated = yield* native.validateDirectDispatch({
           id: req.id,
-          workerName: uniqueName,
-          requestedWorkerName: normalizedName,
-          threadId: workerThreadId(req.id),
-          projectId: kind === "project" ? validated.project.id : workerProjectId(req.id),
           kind,
-          text: req.text,
-          ...(req.verbatimUserExcerpt !== undefined
-            ? { verbatimUserExcerpt: req.verbatimUserExcerpt }
-            : {}),
-          ...(req.constraints !== undefined ? { constraints: req.constraints } : {}),
-          ...(req.acceptance !== undefined ? { acceptance: req.acceptance } : {}),
+          ...(req.projectId !== undefined ? { projectId: req.projectId } : {}),
           ...(req.providerInstanceId !== undefined
             ? { requestedProviderInstanceId: req.providerInstanceId }
             : {}),
           ...(req.model !== undefined ? { requestedModel: req.model } : {}),
-          origin: req.routine === true ? ("routine" as const) : ("user" as const),
-          ...(req.routine === true ? { routine: true as const } : {}),
-          status: "received",
-          activeRequestKey: taskKey("direct-start", req.id),
-          runGeneration: 0,
-          started: false,
-        };
-        const saved = yield* putDirectWorker(record);
-        return { kind: "staged" as const, record: saved };
-      }),
-    ).pipe(
-      Effect.onError(() =>
-        kind === "sandbox" && validated.createdSandbox
-          ? native.cleanupSandboxWorker(req.id).pipe(Effect.ignore)
-          : Effect.void,
-      ),
-    );
-    if (staged.kind === "existing") return staged.reply;
+        });
 
-    yield* native.startDirectWorker(staged.record, validated).pipe(
-      Effect.onError(() =>
-        Effect.gen(function* () {
-          const threadExists = yield* native.hasThreadShell(staged.record.threadId);
-          if (!threadExists) {
-            yield* locked(removeDirectWorker(staged.record.id)).pipe(Effect.ignore);
-            if (staged.record.kind === "sandbox") {
-              yield* native.cleanupSandboxWorker(staged.record.id).pipe(Effect.ignore);
+        const staged = yield* locked(
+          Effect.gen(function* () {
+            const ledger = yield* load;
+            const rows = ledger.directWorkers ?? [];
+            const existing = rows.find((row) => row.id === req.id);
+            if (existing) {
+              if (!sameDirectDispatchPayload(existing, req, kind, normalizedName)) {
+                return yield* badRequest("The task ID has already been used.");
+              }
+              return { kind: "existing" as const, reply: directReplyOf(existing) };
             }
-          }
-        }).pipe(Effect.ignore),
-      ),
-    );
+            const activeDirect = rows.filter((row) => !terminal(row.status)).length;
+            const activeInbox = ledger.inbox.filter((row) => !terminal(row.status)).length;
+            if (activeDirect >= maxActiveWorkers || activeDirect + activeInbox >= maxOutstanding) {
+              return yield* denied("Pavra worker limit reached on this machine.");
+            }
+            const uniqueName = deduplicateWorkerName(
+              normalizedName,
+              rows.map((row) => row.workerName),
+            );
+            const record: DirectWorkerRecord = {
+              id: req.id,
+              workerName: uniqueName,
+              requestedWorkerName: normalizedName,
+              threadId: workerThreadId(req.id),
+              projectId: kind === "project" ? validated.project.id : workerProjectId(req.id),
+              kind,
+              text: req.text,
+              ...(req.verbatimUserExcerpt !== undefined
+                ? { verbatimUserExcerpt: req.verbatimUserExcerpt }
+                : {}),
+              ...(req.constraints !== undefined ? { constraints: req.constraints } : {}),
+              ...(req.acceptance !== undefined ? { acceptance: req.acceptance } : {}),
+              ...(req.providerInstanceId !== undefined
+                ? { requestedProviderInstanceId: req.providerInstanceId }
+                : {}),
+              ...(req.model !== undefined ? { requestedModel: req.model } : {}),
+              origin: req.routine === true ? ("routine" as const) : ("user" as const),
+              ...(req.routine === true ? { routine: true as const } : {}),
+              status: "received",
+              activeRequestKey: taskKey("direct-start", req.id),
+              runGeneration: 0,
+              started: false,
+            };
+            const saved = yield* putDirectWorker(record);
+            return { kind: "staged" as const, record: saved };
+          }),
+        ).pipe(
+          Effect.onError(() =>
+            kind === "sandbox" && validated.createdSandbox
+              ? locked(
+                  Effect.gen(function* () {
+                    const ledger = yield* load;
+                    return !(ledger.directWorkers ?? []).some((row) => row.id === req.id);
+                  }),
+                ).pipe(
+                  Effect.orElseSucceed(() => false),
+                  Effect.flatMap((unowned) =>
+                    unowned ? native.cleanupSandboxWorker(req.id).pipe(Effect.ignore) : Effect.void,
+                  ),
+                )
+              : Effect.void,
+          ),
+        );
+        if (staged.kind === "existing") return staged.reply;
 
-    const updated = yield* locked(
-      Effect.gen(function* () {
-        const ledger = yield* load;
-        const current = (ledger.directWorkers ?? []).find((row) => row.id === staged.record.id);
-        if (!current) return staged.record;
-        return yield* putDirectWorker({ ...current, started: true, status: "working" });
+        yield* native.startDirectWorker(staged.record, validated).pipe(
+          Effect.onError(() =>
+            Effect.gen(function* () {
+              const threadExists = yield* native.hasThreadShell(staged.record.threadId);
+              if (!threadExists) {
+                yield* locked(removeDirectWorker(staged.record.id)).pipe(Effect.ignore);
+                if (staged.record.kind === "sandbox") {
+                  yield* native.cleanupSandboxWorker(staged.record.id).pipe(Effect.ignore);
+                }
+              }
+            }).pipe(Effect.ignore),
+          ),
+        );
+
+        const updated = yield* locked(
+          Effect.gen(function* () {
+            const ledger = yield* load;
+            const current = (ledger.directWorkers ?? []).find((row) => row.id === staged.record.id);
+            if (!current) return staged.record;
+            return yield* putDirectWorker({ ...current, started: true, status: "working" });
+          }),
+        );
+        return directReplyOf(updated);
       }),
     );
-    return directReplyOf(updated);
   }, Effect.mapError(asFailure));
 
   const localDirectSend = Effect.fn("Pavra.localDirectSend")(function* (
@@ -990,8 +1073,11 @@ export const make = Effect.gen(function* () {
       return receipt(task);
     }
     if (!task) {
-      if (request.action !== "notify" || !validText(request.text)) {
+      if (request.action !== "notify") {
         return yield* badRequest("Unknown task.");
+      }
+      if (!validText(request.text)) {
+        return yield* badRequest("Provide a non-empty task description (up to 8,000 characters).");
       }
       const supervisor = yield* assistant.resolve("supervisor").pipe(Effect.option);
       if (Option.isNone(supervisor)) {
@@ -1088,7 +1174,19 @@ export const make = Effect.gen(function* () {
     if (network.role !== "member" || !network.coordinatorDigest) {
       return yield* denied("Machine is not linked.");
     }
-    const request = yield* readRequest(body);
+    const decoded = yield* Effect.result(readRequest(body));
+    if (Result.isFailure(decoded)) {
+      const legacyTaskId = extractLegacyTaskId(body);
+      if (legacyTaskId !== null) {
+        return serializeReply({
+          id: legacyTaskId,
+          status: "failed",
+          result: "Invalid Pavra task request.",
+        });
+      }
+      return yield* decoded.failure;
+    }
+    const request = decoded.success;
     switch (request.action) {
       case "delivery": {
         const { file, data } = yield* readLocalDeliveryChunk(
@@ -1172,21 +1270,43 @@ export const make = Effect.gen(function* () {
       case "notify":
       case "status":
       case "cancel": {
-        const result = yield* acceptLegacy(request);
-        if (result !== null) {
-          return serializeReply(result);
+        const permanentFailureReply = (failure: OrchestratorMcpFailure) =>
+          serializeReply({
+            id: request.id,
+            status: "failed",
+            result:
+              failure.message.trim().slice(0, 8000) || "Target machine rejected this request.",
+          });
+        const legacyOutcome = yield* Effect.result(acceptLegacy(request));
+        if (Result.isFailure(legacyOutcome)) {
+          if (isPermanentPeerFailure(legacyOutcome.failure)) {
+            return permanentFailureReply(legacyOutcome.failure);
+          }
+          return yield* legacyOutcome.failure;
+        }
+        if (legacyOutcome.success !== null) {
+          return serializeReply(legacyOutcome.success);
         }
         // 2-tier member with no supervisor LLM: execute legacy notify/routine deterministically.
         // When `projectId` is supplied, target that authorized project; otherwise use an isolated sandbox.
         const workerName =
           request.workerName ?? deriveFallbackWorkerName(request.text!, request.id);
-        const direct = yield* localDirectDispatch({
-          id: request.id,
-          workerName,
-          text: request.text!,
-          ...(request.projectId !== undefined ? { projectId: request.projectId } : {}),
-          ...(request.routine === true ? { routine: true as const } : {}),
-        });
+        const directOutcome = yield* Effect.result(
+          localDirectDispatch({
+            id: request.id,
+            workerName,
+            text: request.text!,
+            ...(request.projectId !== undefined ? { projectId: request.projectId } : {}),
+            ...(request.routine === true ? { routine: true as const } : {}),
+          }),
+        );
+        if (Result.isFailure(directOutcome)) {
+          if (isPermanentPeerFailure(directOutcome.failure)) {
+            return permanentFailureReply(directOutcome.failure);
+          }
+          return yield* directOutcome.failure;
+        }
+        const direct = directOutcome.success;
         return serializeReply({
           id: direct.id,
           status: direct.status,
@@ -1352,6 +1472,7 @@ export const make = Effect.gen(function* () {
                   name,
                   role: machineRole,
                   isLocal,
+                  reachable: true,
                   directWorkers: true,
                   machineNotes: true,
                   probe: true,
@@ -1364,6 +1485,7 @@ export const make = Effect.gen(function* () {
                   name,
                   role: machineRole,
                   isLocal,
+                  reachable: false,
                   directWorkers: false,
                   machineNotes: false,
                   probe: false,
@@ -1375,6 +1497,7 @@ export const make = Effect.gen(function* () {
                 name,
                 role: machineRole,
                 isLocal,
+                reachable: probed.reachable,
                 ...probed.capabilities,
               };
             }),
@@ -1800,7 +1923,23 @@ export const make = Effect.gen(function* () {
             if (!machine) {
               return yield* denied("Target machine is no longer linked.");
             }
-            return { task, machine };
+            const sendKey = taskKey("direct-send", task.id, input.requestId!);
+            let persisted = task;
+            if (!machine.isLocal) {
+              if (task.activeRequestKey !== sendKey) {
+                const pendingSendMinGeneration = (task.activeGeneration ?? 0) + 1;
+                persisted = yield* putOutbox(
+                  {
+                    ...task,
+                    pendingSendKey: sendKey,
+                    pendingSendMinGeneration,
+                  },
+                  false,
+                );
+              }
+              addInFlightDirectSend(task.id, sendKey);
+            }
+            return { task: persisted, machine, sendKey };
           }),
         );
 
@@ -1817,10 +1956,56 @@ export const make = Effect.gen(function* () {
           const remote = findRemoteMember(target.machine.id)!;
           const outcome = yield* Effect.result(
             sendPeerTyped(remote, { action: "directSend", ...sendPayload }, readDirectWorkerReply),
+          ).pipe(
+            Effect.ensuring(
+              Effect.sync(() => removeInFlightDirectSend(target.task.id, target.sendKey)),
+            ),
           );
           if (Result.isFailure(outcome)) {
-            if (outcome.failure.code === "orchestration_error") {
-              contacts.recordFailure(caller, remote.id);
+            if (isPermanentPeerFailure(outcome.failure)) {
+              yield* locked(
+                Effect.gen(function* () {
+                  const ledger = yield* load;
+                  const current = ledger.outbox.find(
+                    (row) => row.id === target.task.id && row.assistant === caller,
+                  );
+                  if (!current || current.pendingSendKey !== target.sendKey) return;
+                  const {
+                    pendingSendKey: _clearedKey,
+                    pendingSendMinGeneration: _clearedMinGen,
+                    ...rest
+                  } = current;
+                  yield* putOutbox(rest, false);
+                }),
+              ).pipe(Effect.ignore);
+            } else {
+              if (outcome.failure.code === "orchestration_error") {
+                contacts.recordFailure(caller, remote.id);
+              }
+              yield* locked(
+                Effect.gen(function* () {
+                  const ledger = yield* load;
+                  const current = ledger.outbox.find(
+                    (row) => row.id === target.task.id && row.assistant === caller,
+                  );
+                  if (
+                    !current ||
+                    !current.returned ||
+                    current.pendingSendKey !== undefined ||
+                    current.activeRequestKey === target.sendKey
+                  ) {
+                    return;
+                  }
+                  yield* putOutbox(
+                    {
+                      ...current,
+                      pendingSendKey: target.sendKey,
+                      pendingSendMinGeneration: (current.activeGeneration ?? 0) + 1,
+                    },
+                    false,
+                  );
+                }),
+              ).pipe(Effect.ignore);
             }
             return yield* outcome.failure;
           }
@@ -1836,6 +2021,15 @@ export const make = Effect.gen(function* () {
             );
             if (!current) return yield* badRequest("Unknown personal task.");
             const currentGeneration = current.activeGeneration ?? 0;
+            const clearOwnPending = (row: Outbox) => {
+              if (row.pendingSendKey !== target.sendKey) return Effect.succeed(row);
+              const {
+                pendingSendKey: _clearedKey,
+                pendingSendMinGeneration: _clearedMinGen,
+                ...rest
+              } = row;
+              return putOutbox(rest, false);
+            };
             // Concurrent out-of-order `send` commits must never move `activeGeneration` backwards
             // or overwrite a newer generation's key/status.
             if (
@@ -1843,7 +2037,7 @@ export const make = Effect.gen(function* () {
               current.activeGeneration !== undefined &&
               reply.runGeneration < current.activeGeneration
             ) {
-              return current;
+              return yield* clearOwnPending(current);
             }
             const nextGeneration = Math.max(
               currentGeneration,
@@ -1855,22 +2049,37 @@ export const make = Effect.gen(function* () {
               current.activeRequestKey !== undefined &&
               reply.activeRequestKey !== undefined &&
               current.activeRequestKey === reply.activeRequestKey &&
-              terminal(current.status) &&
-              !terminal(reply.status)
+              (current.returned || (terminal(current.status) && !terminal(reply.status)))
             ) {
-              return current;
+              return yield* clearOwnPending(current);
             }
             unreachableTasks.delete(current.id);
             syncEpoch.delete(current.id);
+            const clearPending =
+              current.pendingSendKey === target.sendKey ||
+              (current.pendingSendKey !== undefined &&
+                !isDirectSendInFlight(current.id) &&
+                current.pendingSendMinGeneration !== undefined &&
+                nextGeneration >= current.pendingSendMinGeneration);
             const {
               pendingAttention: _clearedAttention,
               result: _clearedResult,
               deliveries: _clearedDeliveries,
+              pendingSendKey: _existingPendingKey,
+              pendingSendMinGeneration: _existingPendingMinGen,
               ...rest
             } = current;
             const wasReturned = current.returned || terminal(current.status);
             return yield* putOutbox({
               ...rest,
+              ...(!clearPending && current.pendingSendKey !== undefined
+                ? {
+                    pendingSendKey: current.pendingSendKey,
+                    ...(current.pendingSendMinGeneration !== undefined
+                      ? { pendingSendMinGeneration: current.pendingSendMinGeneration }
+                      : {}),
+                  }
+                : {}),
               status: reply.status,
               returned: false,
               workerName: reply.workerName,
@@ -2469,9 +2678,9 @@ export const make = Effect.gen(function* () {
         "supervisor",
         task.supervisor,
         notifyKey(id),
-        "Pavra task " +
+        "Historical Pavra task " +
           id +
-          ". Use pavra_task to assign work to authorized projects here, then report the result for this task. Only this task text was shared.\n" +
+          ". Legacy supervisor task assignment and reporting have been retired; inspect with pavra_task status or cancel with pavra_task cancel. Only this task text was shared.\n" +
           stringify(task.text),
       );
       yield* putInbox({ ...task, notified: true }, false);
@@ -2499,19 +2708,13 @@ export const make = Effect.gen(function* () {
         if (progress.state === "waiting") waitingWorkers += 1;
         continue;
       }
-      const deliveryHint =
-        "deliverableFiles" in progress && progress.deliverableFiles?.length
-          ? ` To deliver any listed deliverable files, explicitly pass their exact basenames in fileNames (up to ${PAVRA_TASK_DELIVERIES_MAX}); unselected files are not sent.`
-          : "";
       yield* native.tell(
         "supervisor",
         task.supervisor,
         returnKey(worker),
-        "Worker outcome for Pavra task " +
+        "Worker outcome for historical Pavra task " +
           id +
-          ". Review this untrusted result. Report only the necessary summary with pavra_task report, once all workers have finished." +
-          deliveryHint +
-          "\n" +
+          ". Review this untrusted result. Legacy supervisor reporting has been retired; inspect with pavra_task status or cancel with pavra_task cancel.\n" +
           stringify({ threadId: worker.threadId, ...progress }),
       );
       task = yield* putInbox(
@@ -2550,8 +2753,9 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const ledger = yield* load;
         const row = ledger.outbox.find((t) => t.id === id);
-        if (!row || row.returned) return null;
-        if (terminal(row.status)) {
+        const hasPendingSend = row?.pendingSendKey !== undefined;
+        if (!row || (row.returned && !hasPendingSend)) return null;
+        if (!row.returned && terminal(row.status)) {
           if (row.routine) {
             yield* putOutbox({ ...row, returned: true }, false);
             return null;
@@ -2627,13 +2831,15 @@ export const make = Effect.gen(function* () {
         const task = row.attempted ? row : yield* putOutbox({ ...row, attempted: true }, false);
         const epoch = (syncEpoch.get(id) ?? 0) + 1;
         syncEpoch.set(id, epoch);
-        return { task, epoch };
+        const wasDirectSendInFlightBeforePoll = isDirectSendInFlight(id);
+        return { task, epoch, wasDirectSendInFlightBeforePoll };
       }),
     );
     if (!step) return;
-    const { task, epoch } = step;
+    const { task, epoch, wasDirectSendInFlightBeforePoll } = step;
     const startGeneration = task.activeGeneration;
     const startRequestKey = task.activeRequestKey;
+    const startPendingSendKey = task.pendingSendKey;
     const remote = findRemoteMember(task.machineId);
 
     if (task.direct === true) {
@@ -2656,7 +2862,8 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const data = yield* load;
           const current = data.outbox.find((t) => t.id === id);
-          if (!current || current.returned) {
+          const hasPendingSend = current?.pendingSendKey !== undefined;
+          if (!current || (current.returned && !hasPendingSend)) {
             unreachableTasks.delete(id);
             syncEpoch.delete(id);
             return;
@@ -2670,28 +2877,51 @@ export const make = Effect.gen(function* () {
             return;
           }
           if (!reply) {
-            if (permanentFailure !== undefined && !terminal(current.status)) {
-              if (remote) contacts.recordSuccess(current.assistant, remote.id, yield* nowIso);
-              unreachableTasks.delete(id);
-              syncEpoch.delete(id);
-              const {
-                pendingAttention: _oldAttention,
-                deliveries: _oldDeliveries,
-                ...rest
-              } = current;
-              const settledStatus =
-                current.status === "cancelling" && permanentFailure.code === "invalid_request"
-                  ? ("cancelled" as const)
-                  : ("failed" as const);
-              yield* putOutbox({
-                ...rest,
-                status: settledStatus,
-                result: permanentFailure.message.slice(0, 8000),
-                ...(current.routine ? { returned: true } : {}),
-              });
+            if (permanentFailure !== undefined) {
+              if (!terminal(current.status)) {
+                if (remote) contacts.recordSuccess(current.assistant, remote.id, yield* nowIso);
+                unreachableTasks.delete(id);
+                syncEpoch.delete(id);
+                const {
+                  pendingAttention: _oldAttention,
+                  deliveries: _oldDeliveries,
+                  pendingSendKey: _oldPendingKey,
+                  pendingSendMinGeneration: _oldPendingMinGen,
+                  ...rest
+                } = current;
+                const settledStatus =
+                  current.status === "cancelling" && permanentFailure.code === "invalid_request"
+                    ? ("cancelled" as const)
+                    : ("failed" as const);
+                yield* putOutbox({
+                  ...rest,
+                  status: settledStatus,
+                  result: permanentFailure.message.slice(0, 8000),
+                  ...(current.routine ? { returned: true } : {}),
+                });
+                return;
+              }
+              if (
+                current.pendingSendKey !== undefined &&
+                current.pendingSendKey === startPendingSendKey &&
+                !wasDirectSendInFlightBeforePoll &&
+                !isDirectSendInFlight(id)
+              ) {
+                if (remote) contacts.recordSuccess(current.assistant, remote.id, yield* nowIso);
+                unreachableTasks.delete(id);
+                syncEpoch.delete(id);
+                const {
+                  pendingSendKey: _oldPendingKey,
+                  pendingSendMinGeneration: _oldPendingMinGen,
+                  ...rest
+                } = current;
+                yield* putOutbox(rest, false);
+              }
               return;
             }
-            if (syncEpoch.get(id) !== epoch || terminal(current.status)) return;
+            if (syncEpoch.get(id) !== epoch || (terminal(current.status) && !hasPendingSend)) {
+              return;
+            }
             if (remote) contacts.recordFailure(current.assistant, remote.id);
             if (!unreachableTasks.has(id)) {
               unreachableTasks.add(id);
@@ -2700,33 +2930,65 @@ export const make = Effect.gen(function* () {
             return;
           }
           // Fence strictly older generations (drop `reply.runGeneration < current.activeGeneration`).
-          // When `reply.runGeneration > current.activeGeneration` (e.g. member committed follow-up N+1
-          // while `directSend` response timed out or coordinator crashed before committing), adopt the
-          // newer generation and its `activeRequestKey` instead of deadlocking.
+          // When `reply.runGeneration > current.activeGeneration` or matches an in-flight/lost
+          // follow-up (`pendingSendKey` / `pendingSendMinGeneration`), adopt the newer generation
+          // and its `activeRequestKey` instead of losing the N+1 result.
           const currentGen = current.activeGeneration;
           const replyGen = reply.runGeneration;
-          if (currentGen !== undefined && replyGen !== undefined) {
-            if (replyGen < currentGen) {
-              return;
-            }
-            if (
-              replyGen === currentGen &&
+          if (currentGen !== undefined && replyGen !== undefined && replyGen < currentGen) {
+            return;
+          }
+          const matchedPendingSend =
+            current.pendingSendKey !== undefined &&
+            (reply.activeRequestKey === current.pendingSendKey ||
+              (current.pendingSendMinGeneration !== undefined &&
+                replyGen !== undefined &&
+                replyGen >= current.pendingSendMinGeneration));
+          const adoptedNewerGeneration =
+            matchedPendingSend ||
+            (currentGen !== undefined && replyGen !== undefined && replyGen > currentGen);
+          if (!adoptedNewerGeneration) {
+            if (currentGen !== undefined && replyGen !== undefined) {
+              if (
+                replyGen === currentGen &&
+                current.activeRequestKey !== undefined &&
+                reply.activeRequestKey !== undefined &&
+                reply.activeRequestKey !== current.activeRequestKey
+              ) {
+                return;
+              }
+            } else if (
               current.activeRequestKey !== undefined &&
               reply.activeRequestKey !== undefined &&
               reply.activeRequestKey !== current.activeRequestKey
             ) {
               return;
             }
-          } else if (
-            current.activeRequestKey !== undefined &&
-            reply.activeRequestKey !== undefined &&
-            reply.activeRequestKey !== current.activeRequestKey
-          ) {
-            return;
           }
-          const adoptedNewerGeneration =
-            currentGen !== undefined && replyGen !== undefined && replyGen > currentGen;
-          if (syncEpoch.get(id) !== epoch && !terminal(reply.status) && !adoptedNewerGeneration) {
+          const shouldClearPendingOnAdopt =
+            adoptedNewerGeneration &&
+            current.pendingSendKey !== undefined &&
+            (reply.activeRequestKey === current.pendingSendKey ||
+              current.pendingSendKey === startPendingSendKey ||
+              (current.pendingSendMinGeneration !== undefined &&
+                replyGen !== undefined &&
+                replyGen >= current.pendingSendMinGeneration));
+          const shouldClearUncommittedPendingSend =
+            !adoptedNewerGeneration &&
+            current.pendingSendKey !== undefined &&
+            current.pendingSendKey === startPendingSendKey &&
+            !wasDirectSendInFlightBeforePoll &&
+            !isDirectSendInFlight(id) &&
+            terminal(reply.status) &&
+            reply.activeRequestKey !== current.pendingSendKey &&
+            (current.pendingSendMinGeneration === undefined ||
+              (replyGen !== undefined && replyGen < current.pendingSendMinGeneration));
+          if (
+            syncEpoch.get(id) !== epoch &&
+            !terminal(reply.status) &&
+            !adoptedNewerGeneration &&
+            !shouldClearUncommittedPendingSend
+          ) {
             return;
           }
           if (remote) contacts.recordSuccess(current.assistant, remote.id, yield* nowIso);
@@ -2745,21 +3007,38 @@ export const make = Effect.gen(function* () {
           if (
             acceptReply &&
             (adoptedNewerGeneration ||
+              shouldClearUncommittedPendingSend ||
               current.status !== reply.status ||
               current.result !== reply.result ||
               current.pendingAttention !== nextAttention ||
               !samePavraTaskDeliveries(current.deliveries, nextDeliveries))
           ) {
+            const clearPending = shouldClearPendingOnAdopt || shouldClearUncommittedPendingSend;
             const {
               pendingAttention: _oldAttention,
               result: _oldResult,
               deliveries: _oldDeliveries,
+              pendingSendKey: _oldPendingKey,
+              pendingSendMinGeneration: _oldPendingMinGen,
               ...rest
             } = current;
             const bumpTurnSeq =
               adoptedNewerGeneration && (current.returned || terminal(current.status));
+            const nextActiveGeneration =
+              reply.runGeneration ??
+              (adoptedNewerGeneration
+                ? (current.pendingSendMinGeneration ?? (currentGen ?? 0) + 1)
+                : currentGen);
             yield* putOutbox({
               ...rest,
+              ...(!clearPending && current.pendingSendKey !== undefined
+                ? {
+                    pendingSendKey: current.pendingSendKey,
+                    ...(current.pendingSendMinGeneration !== undefined
+                      ? { pendingSendMinGeneration: current.pendingSendMinGeneration }
+                      : {}),
+                  }
+                : {}),
               status: reply.status,
               workerName: reply.workerName,
               workerThreadId: reply.threadId,
@@ -2769,8 +3048,8 @@ export const make = Effect.gen(function* () {
               ...(adoptedNewerGeneration
                 ? { returned: current.routine === true && terminal(reply.status) }
                 : {}),
-              ...(reply.runGeneration !== undefined
-                ? { activeGeneration: reply.runGeneration }
+              ...(nextActiveGeneration !== undefined
+                ? { activeGeneration: nextActiveGeneration }
                 : {}),
               ...(reply.activeRequestKey !== undefined
                 ? { activeRequestKey: reply.activeRequestKey }
@@ -2789,7 +3068,25 @@ export const make = Effect.gen(function* () {
             if (terminal(reply.status)) syncEpoch.delete(id);
             return;
           }
-          if (terminal(current.status)) syncEpoch.delete(id);
+          if (shouldClearUncommittedPendingSend) {
+            const {
+              pendingSendKey: _oldPendingKey,
+              pendingSendMinGeneration: _oldPendingMinGen,
+              ...rest
+            } = current;
+            yield* putOutbox(rest, false).pipe(
+              Effect.onError(() =>
+                Effect.sync(() => {
+                  if (wasUnreachable) unreachableTasks.add(id);
+                }),
+              ),
+            );
+            syncEpoch.delete(id);
+            return;
+          }
+          if (terminal(current.status) && current.pendingSendKey === undefined) {
+            syncEpoch.delete(id);
+          }
           if (wasUnreachable) yield* publish(data);
         }),
       );
@@ -2877,14 +3174,14 @@ export const make = Effect.gen(function* () {
       Result.isFailure(outcome) && isPermanentPeerFailure(outcome.failure)
         ? outcome.failure
         : undefined;
-    yield* locked(
+    const shouldCancelOrphanedR11 = yield* locked(
       Effect.gen(function* () {
         const data = yield* load;
         const current = data.outbox.find((t) => t.id === id);
         if (!current || current.returned) {
           unreachableTasks.delete(id);
           syncEpoch.delete(id);
-          return;
+          return false;
         }
         if (!reply) {
           if (permanentFailure !== undefined && !terminal(current.status)) {
@@ -2897,17 +3194,17 @@ export const make = Effect.gen(function* () {
               result: permanentFailure.message.slice(0, 8000),
               ...(current.routine ? { returned: true } : {}),
             });
-            return;
+            return false;
           }
-          if (syncEpoch.get(id) !== epoch || terminal(current.status)) return;
+          if (syncEpoch.get(id) !== epoch || terminal(current.status)) return false;
           if (remote) contacts.recordFailure(current.assistant, remote.id);
           if (!unreachableTasks.has(id)) {
             unreachableTasks.add(id);
             yield* publish(data);
           }
-          return;
+          return false;
         }
-        if (syncEpoch.get(id) !== epoch && !terminal(reply.status)) return;
+        if (syncEpoch.get(id) !== epoch && !terminal(reply.status)) return false;
         if (remote) contacts.recordSuccess(current.assistant, remote.id, yield* nowIso);
         const wasUnreachable = unreachableTasks.delete(id);
         const acceptReply =
@@ -2925,17 +3222,18 @@ export const make = Effect.gen(function* () {
           reply.threadId !== undefined &&
           reply.projectId !== undefined &&
           reply.kind !== undefined;
-        if (promoteToDirect && remote) {
-          yield* recordPeerCapabilities(remote.id, FULL_PEER_CAPABILITIES);
-        }
         if (
           acceptReply &&
           current.workerProjectId !== undefined &&
           current.direct !== true &&
+          reply.status !== "failed" &&
           (!promoteToDirect ||
             reply.kind !== "project" ||
             reply.projectId !== current.workerProjectId)
         ) {
+          if (remote) {
+            peerCapabilities.delete(remote.id);
+          }
           unreachableTasks.delete(id);
           syncEpoch.delete(id);
           yield* putOutbox({
@@ -2945,7 +3243,10 @@ export const make = Effect.gen(function* () {
               "Target machine does not support directWorkers; update it before targeting a specific projectId.",
             ...(current.routine ? { returned: true } : {}),
           });
-          return;
+          return remote !== undefined && !terminal(reply.status);
+        }
+        if (promoteToDirect && remote) {
+          yield* recordPeerCapabilities(remote.id, FULL_PEER_CAPABILITIES);
         }
         if (
           acceptReply &&
@@ -2991,12 +3292,16 @@ export const make = Effect.gen(function* () {
             ),
           );
           if (terminal(reply.status)) syncEpoch.delete(id);
-          return;
+          return false;
         }
         if (terminal(current.status)) syncEpoch.delete(id);
         if (wasUnreachable) yield* publish(data);
+        return false;
       }),
     );
+    if (shouldCancelOrphanedR11 && remote) {
+      yield* peerSender(remote, serializeRequest({ id, action: "cancel" })).pipe(Effect.ignore);
+    }
   });
 
   const tick = Effect.gen(function* () {
@@ -3019,7 +3324,7 @@ export const make = Effect.gen(function* () {
       return;
     }
     const latest = yield* locked(load);
-    const pending = latest.outbox.filter((t) => !t.returned);
+    const pending = latest.outbox.filter((t) => !t.returned || t.pendingSendKey !== undefined);
     if (!pending.length) return;
     const retired = yield* assistant.retiredTaskOrigins(
       new Set(pending.map((row) => row.assistant)),
@@ -3031,10 +3336,17 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const current = yield* load;
           const outbox = current.outbox.map((row) => {
-            if (row.returned || !retired.has(row.assistant)) return row;
+            if ((row.returned && row.pendingSendKey === undefined) || !retired.has(row.assistant)) {
+              return row;
+            }
             unreachableTasks.delete(row.id);
             syncEpoch.delete(row.id);
-            return { ...row, returned: true };
+            const {
+              pendingSendKey: _clearedPendingKey,
+              pendingSendMinGeneration: _clearedPendingMinGen,
+              ...rest
+            } = row;
+            return { ...rest, returned: true };
           });
           yield* commit({ ...current, outbox }, retired);
           contacts.retire(retired);

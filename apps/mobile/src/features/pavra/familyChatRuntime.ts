@@ -203,16 +203,19 @@ export function resetOwnerFamilyChatRuntime(environmentId?: EnvironmentId): void
 function acquireOwnerRuntime(
   environmentId: EnvironmentId,
   chatSupported: boolean,
+  workersSupported: boolean,
 ): ManagedOwnerRuntime {
   const existing = activeOwnerRuntimes.get(environmentId);
   if (existing !== undefined) {
     existing.refCount += 1;
     existing.transport.setChatSupported(chatSupported);
+    existing.transport.setWorkersSupported(workersSupported);
     return existing;
   }
 
   const transport = createOwnerFamilyChatTransport({
     chatSupported,
+    workersSupported,
     cryptoLayer: mobileDpopCryptoLayer,
     executeCommand: async (command, options) => {
       const outcome = await runAtomCommand(
@@ -366,6 +369,7 @@ export function useOwnerFamilyChatCoordinators(): ResolvedFamilyCoordinators {
 export function useOwnerFamilyChat(
   environmentId: EnvironmentId | null,
   chatSupported: boolean,
+  workersSupported = false,
 ): {
   readonly controller: FamilyChatController | null;
   readonly snapshot: FamilyChatSnapshot | null;
@@ -373,11 +377,11 @@ export function useOwnerFamilyChat(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize external owner RPC stream controller with selected coordinator environment.
   useEffect(() => {
     if (environmentId === null) return;
-    const managed = acquireOwnerRuntime(environmentId, chatSupported);
+    const managed = acquireOwnerRuntime(environmentId, chatSupported, workersSupported);
     return () => {
       releaseOwnerRuntime(managed);
     };
-  }, [environmentId, chatSupported]);
+  }, [environmentId, chatSupported, workersSupported]);
 
   const controller = useSyncExternalStore(
     subscribeOwnerRuntimeHandle,
@@ -416,6 +420,7 @@ export function useFamilyChatSession(input: {
   const owner = useOwnerFamilyChat(
     input.role === "owner" ? (ownerCoordinator?.environmentId ?? null) : null,
     ownerCoordinator?.chatSupported === true,
+    ownerCoordinator?.workersSupported === true,
   );
 
   if (input.role === "owner") {

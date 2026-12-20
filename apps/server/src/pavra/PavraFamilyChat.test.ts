@@ -7,6 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   MessageId,
   OrchestrationDispatchCommandError,
+  type PavraFamilyAttachableWorker,
   type PavraFamilyChatEvent,
   type PavraFamilyChatOwnerEvent,
   type PavraFamilyErrorCode,
@@ -31,6 +32,10 @@ import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraFamily from "./PavraFamily.ts";
 import * as PavraFamilyChat from "./PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
+import {
+  PavraFamilyWorkerBridge,
+  type PavraFamilyWorkerBridgeService,
+} from "./familyWorkerBridge.ts";
 import type { PavraNetwork } from "./network.ts";
 
 const START_MS = Date.parse("2026-12-17T12:00:00.000Z");
@@ -69,6 +74,7 @@ const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?:
   readonly responder?: (
     context: PavraFamilyResponder.PavraFamilyReplyContext,
   ) => Effect.Effect<string, PavraFamilyFailure>;
+  readonly workerBridge?: PavraFamilyWorkerBridgeService;
   readonly attachments?: ReadonlyArray<{
     readonly id: string;
     readonly name: string;
@@ -175,6 +181,9 @@ const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?:
           : Effect.succeed(`Reply to ${context.triggerMessage.authorName}`);
       },
     }),
+    ...(options?.workerBridge
+      ? [Layer.succeed(PavraFamilyWorkerBridge, options.workerBridge)]
+      : []),
     NodeCrypto.layer,
   );
 
@@ -763,6 +772,408 @@ describe("PavraFamilyChat", () => {
           ),
         );
         expect(dmFileExists).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "supports 0-member multi-agent collaboration rooms, strict post-join history boundaries, owner-only controls, member mention permissions, name collisions, waiting-worker guards, and zero recursive loops",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_1 = "1".repeat(64);
+        const WORKER_2 = "2".repeat(64);
+        const WORKER_WAIT = "3".repeat(64);
+        const WORKER_COLLIDE_PAVRA = "4".repeat(64);
+        const WORKER_COLLIDE_ALICE = "5".repeat(64);
+        const WORKER_COLLIDE_CASE = "6".repeat(64);
+
+        const workers = new Map<string, PavraFamilyAttachableWorker>([
+          [
+            WORKER_1,
+            {
+              workerId: WORKER_1,
+              workerName: "前端",
+              machineName: "Mac",
+              status: "completed",
+              kind: "project",
+            },
+          ],
+          [
+            WORKER_2,
+            {
+              workerId: WORKER_2,
+              workerName: "测试",
+              machineName: "Spark",
+              status: "completed",
+              kind: "sandbox",
+            },
+          ],
+          [
+            WORKER_WAIT,
+            {
+              workerId: WORKER_WAIT,
+              workerName: "部署",
+              machineName: "Spark",
+              status: "waiting",
+              kind: "project",
+            },
+          ],
+          [
+            WORKER_COLLIDE_PAVRA,
+            {
+              workerId: WORKER_COLLIDE_PAVRA,
+              workerName: "pAvRa",
+              machineName: "Mac",
+              status: "completed",
+              kind: "sandbox",
+            },
+          ],
+          [
+            WORKER_COLLIDE_ALICE,
+            {
+              workerId: WORKER_COLLIDE_ALICE,
+              workerName: "alice",
+              machineName: "Mac",
+              status: "completed",
+              kind: "sandbox",
+            },
+          ],
+          [
+            WORKER_COLLIDE_CASE,
+            {
+              workerId: WORKER_COLLIDE_CASE,
+              workerName: "前端",
+              machineName: "Spark",
+              status: "completed",
+              kind: "sandbox",
+            },
+          ],
+        ]);
+        const invokedPrompts: Array<{
+          readonly workerId: string;
+          readonly requestId: string;
+          readonly prompt: string;
+        }> = [];
+
+        const workerBridge: PavraFamilyWorkerBridgeService = {
+          listAttachableWorkers: () => Effect.succeed([...workers.values()]),
+          getAttachableWorker: (id) => Effect.succeed(workers.get(id) ?? null),
+          invokeRoomWorker: (input) => {
+            invokedPrompts.push(input);
+            // Worker 1 deliberately outputs "@测试" to verify zero recursive AI-to-AI triggering!
+            if (input.workerId === WORKER_1) {
+              return Effect.succeed("前端已完成构建，请 @测试 复查。");
+            }
+            return Effect.succeed(`Worker ${input.workerId.slice(0, 4)} done.`);
+          },
+        };
+
+        const h = yield* makeHarness({ workerBridge });
+        const alice = yield* h.joinMember("Alice", "thumb-alice");
+
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents().pipe(
+          Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        // 1. Owner creates a 0-member multi-agent collaboration room (`participantIds: ["owner"]`).
+        const collabRes = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "多 Agent 协作室",
+          participantIds: ["owner"],
+        });
+        if (collabRes.command !== "createGroup") throw new Error("expected createGroup");
+        const collabRoomId = collabRes.room.id;
+        // Rooms without attached workers omit `workers` for 2.11.0 compatibility.
+        expect(collabRes.room.workers).toBeUndefined();
+
+        // Owner posts a PRE-JOIN message (seq 1) before pulling workers in.
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: collabRoomId,
+          clientMessageId: MSG_UUID_1,
+          text: "PRE_JOIN_SECRET_DO_NOT_LEAK",
+          mentions: [],
+        });
+
+        // Owner lists attachable workers and pulls 2 named workers into the collaboration room.
+        const listed = yield* h.chat.ownerCommand({ command: "listAttachableWorkers" });
+        if (listed.command !== "listAttachableWorkers") {
+          throw new Error("expected listAttachableWorkers");
+        }
+        expect(listed.workers.length).toBe(6);
+
+        const added1 = yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId: collabRoomId,
+          workerId: WORKER_1,
+        });
+        if (added1.command !== "addRoomWorker") throw new Error("expected addRoomWorker");
+        expect(added1.room.workers).toHaveLength(1);
+        expect(added1.room.workers?.[0]).toMatchObject({
+          workerId: WORKER_1,
+          workerName: "前端",
+          machineName: "Mac",
+          allowMemberMentions: false,
+          joinedAfterSeq: 1,
+        });
+
+        const added2 = yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId: collabRoomId,
+          workerId: WORKER_2,
+        });
+        if (added2.command !== "addRoomWorker") throw new Error("expected addRoomWorker");
+        expect(added2.room.workers).toHaveLength(2);
+
+        // Collision checks: cannot attach duplicate workerId, colliding Pavra name, or colliding workerName.
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "addRoomWorker",
+            roomId: collabRoomId,
+            workerId: WORKER_1,
+          }),
+          "conflict",
+        );
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "addRoomWorker",
+            roomId: collabRoomId,
+            workerId: WORKER_COLLIDE_PAVRA,
+          }),
+          "conflict",
+        );
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "addRoomWorker",
+            roomId: collabRoomId,
+            workerId: WORKER_COLLIDE_CASE,
+          }),
+          "conflict",
+        );
+
+        // Post-join message (seq 2) BEFORE triggering @前端 (seq 3).
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: collabRoomId,
+          clientMessageId: MSG_UUID_2,
+          text: "POST_JOIN_CONTEXT_VISIBLE",
+          mentions: [],
+        });
+
+        // Trigger @前端 (seq 3) -> replies with text containing "@测试" but mentions: [] -> ZERO recursive trigger of @测试!
+        const trigger1 = yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: collabRoomId,
+          clientMessageId: MSG_UUID_3,
+          text: "@前端 请汇报进度",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
+        });
+        if (trigger1.command !== "sendMessage") throw new Error("expected sendMessage");
+        expect(trigger1.invocation).toMatchObject({
+          targetKind: "worker",
+          workerId: WORKER_1,
+          workerName: "前端",
+        });
+
+        // Wait until worker reply message is broadcast.
+        let workerReply: PavraFamilyChatOwnerEvent | null = null;
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (ev.type === "message.created" && ev.message.author.kind === "worker") {
+            workerReply = ev;
+            break;
+          }
+        }
+        expect(workerReply?.type).toBe("message.created");
+        if (workerReply?.type !== "message.created") throw new Error("expected worker message");
+        expect(workerReply.message.author).toEqual({
+          kind: "worker",
+          id: WORKER_1,
+          name: "前端",
+          avatar: null,
+          machineName: "Mac",
+        });
+        expect(workerReply.message.mentions).toEqual([]);
+        expect(workerReply.message.text).toBe("前端已完成构建，请 @测试 复查。");
+
+        // Verify strict post-join boundary and zero recursion (only WORKER_1 was invoked, never WORKER_2!).
+        yield* Effect.yieldNow;
+        expect(invokedPrompts).toHaveLength(1);
+        expect(invokedPrompts[0]?.workerId).toBe(WORKER_1);
+        expect(invokedPrompts[0]?.prompt).not.toContain("PRE_JOIN_SECRET_DO_NOT_LEAK");
+        expect(invokedPrompts[0]?.prompt).toContain("POST_JOIN_CONTEXT_VISIBLE");
+        expect(invokedPrompts[0]?.prompt).toContain('"triggerAuthorKind":"owner"');
+
+        // 2. Waiting worker guard: attaching a worker in `waiting` status is allowed, but @mentioning it rejects with conflict without calling invokeRoomWorker.
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId: collabRoomId,
+          workerId: WORKER_WAIT,
+        });
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "sendMessage",
+            roomId: collabRoomId,
+            clientMessageId: MSG_UUID_4,
+            text: "@部署 开始发布",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_WAIT }, offset: 0, length: 3 }],
+          }),
+          "conflict",
+        );
+        expect(invokedPrompts).toHaveLength(1);
+
+        // 3. Family group room: member permission boundaries & collision with participant name.
+        const familyGroup = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "家庭协作群",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (familyGroup.command !== "createGroup") throw new Error("expected createGroup");
+        const familyRoomId = familyGroup.room.id;
+
+        // Cannot attach a worker whose name collides case-insensitively with participant "Alice".
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "addRoomWorker",
+            roomId: familyRoomId,
+            workerId: WORKER_COLLIDE_ALICE,
+          }),
+          "conflict",
+        );
+
+        // Cannot attach workers to DM or direct-pavra.
+        const dm = yield* h.chat.ownerCommand({
+          command: "createDm",
+          peerActorId: alice.memberId,
+        });
+        if (dm.command !== "createDm") throw new Error("expected createDm");
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "addRoomWorker",
+            roomId: dm.room.id,
+            workerId: WORKER_1,
+          }),
+          "denied",
+        );
+
+        // Family member attempting ANY worker admin command is strictly rejected with 403 denied.
+        for (const forbidden of [
+          { command: "listAttachableWorkers" },
+          { command: "addRoomWorker", roomId: familyRoomId, workerId: WORKER_1 },
+          { command: "removeRoomWorker", roomId: familyRoomId, workerId: WORKER_1 },
+          {
+            command: "setRoomWorkerPermissions",
+            roomId: familyRoomId,
+            workerId: WORKER_1,
+            allowMemberMentions: true,
+          },
+        ]) {
+          yield* expectFailCode(
+            h.chat.memberCommand(alice.memberId, alice.deviceId, forbidden as never),
+            "denied",
+          );
+        }
+
+        // Owner attaches WORKER_1 with default allowMemberMentions: false.
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId: familyRoomId,
+          workerId: WORKER_1,
+        });
+
+        // Member does NOT see disabled worker in mentionCandidates and gets 403 denied if attempting @workerName.
+        const aliceRoomBefore = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "getMessages",
+          roomId: familyRoomId,
+        });
+        if (aliceRoomBefore.command !== "getMessages") throw new Error("expected getMessages");
+        expect(aliceRoomBefore.room.mentionCandidates.some((c) => c.target.kind === "worker")).toBe(
+          false,
+        );
+
+        const MEMBER_MSG_1 = "55555555-5555-4555-8555-555555555551";
+        yield* expectFailCode(
+          h.chat.memberCommand(alice.memberId, alice.deviceId, {
+            command: "sendMessage",
+            roomId: familyRoomId,
+            clientMessageId: MEMBER_MSG_1,
+            text: "@前端 帮忙查一下",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
+          }),
+          "denied",
+        );
+
+        // Owner enables allowMemberMentions: true -> Alice now sees @前端 and succeeds!
+        yield* h.chat.ownerCommand({
+          command: "setRoomWorkerPermissions",
+          roomId: familyRoomId,
+          workerId: WORKER_1,
+          allowMemberMentions: true,
+        });
+        const aliceRoomAfter = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "getMessages",
+          roomId: familyRoomId,
+        });
+        if (aliceRoomAfter.command !== "getMessages") throw new Error("expected getMessages");
+        expect(
+          aliceRoomAfter.room.mentionCandidates.filter((c) => c.target.kind === "worker"),
+        ).toHaveLength(1);
+
+        const MEMBER_MSG_2 = "55555555-5555-4555-8555-555555555552";
+        const memberSent = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sendMessage",
+          roomId: familyRoomId,
+          clientMessageId: MEMBER_MSG_2,
+          text: "@前端 帮忙查一下",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
+        });
+        if (memberSent.command !== "sendMessage") throw new Error("expected sendMessage");
+        expect(memberSent.invocation?.targetKind).toBe("worker");
+
+        let memberWorkerReply: PavraFamilyChatOwnerEvent | null = null;
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === familyRoomId &&
+            ev.message.author.kind === "worker"
+          ) {
+            memberWorkerReply = ev;
+            break;
+          }
+        }
+        expect(memberWorkerReply?.type).toBe("message.created");
+        expect(invokedPrompts[1]?.prompt).toContain('"triggerAuthorKind":"member"');
+
+        // Removing worker stops future triggers while keeping historical worker messages intact.
+        const removed = yield* h.chat.ownerCommand({
+          command: "removeRoomWorker",
+          roomId: familyRoomId,
+          workerId: WORKER_1,
+        });
+        if (removed.command !== "removeRoomWorker") throw new Error("expected removeRoomWorker");
+        expect(removed.room.workers).toBeUndefined();
+
+        const MEMBER_MSG_3 = "55555555-5555-4555-8555-555555555553";
+        yield* expectFailCode(
+          h.chat.memberCommand(alice.memberId, alice.deviceId, {
+            command: "sendMessage",
+            roomId: familyRoomId,
+            clientMessageId: MEMBER_MSG_3,
+            text: "@前端 还在吗",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
+          }),
+          "denied",
+        );
+
+        const history = yield* h.chat.ownerCommand({
+          command: "getMessages",
+          roomId: familyRoomId,
+        });
+        if (history.command !== "getMessages") throw new Error("expected getMessages");
+        expect(history.messages.some((msg) => msg.author.kind === "worker")).toBe(true);
       }).pipe(Effect.scoped),
   );
 });

@@ -138,9 +138,11 @@ export function filterPermittedFamilyMentionCandidates(
   const allowPavra =
     room.roomKind === "direct-pavra" ||
     ((room.roomKind === "group" || room.roomKind === "topic") && room.assistantEnabled);
+  const allowWorkers = room.roomKind === "group" || room.roomKind === "topic";
   return candidates.filter((candidate) => {
     if (candidate.target.kind === "machine") return false;
     if (candidate.target.kind === "pavra") return allowPavra;
+    if (candidate.target.kind === "worker") return allowWorkers && candidate.invocable;
     return true;
   });
 }

@@ -1,18 +1,26 @@
 import {
   OrchestratorMcpFailure,
+  PAVRA_FAMILY_ATTACHABLE_WORKERS_MAX,
+  PAVRA_FAMILY_SAFE_SINGLE_LINE_PATTERN,
+  PAVRA_FAMILY_WORKER_MACHINE_NAME_MAX,
   PAVRA_MEMORY_CHARS,
+  PavraFamilyFailure,
   ProjectId,
   ThreadId,
+  type PavraFamilyAttachableWorker,
   type PavraMachineNotesRequest,
   type PavraMachineNotesSnapshot,
   type PavraTaskDelivery,
   type PavraTaskDetails,
   type PavraTaskSummary,
+  type PavraWorkerKind,
+  type PavraWorkerName,
   type PavraWorkOverview,
   type PavraWorkQuery,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -28,6 +36,10 @@ import {
   workerThreadId,
   type Binding,
 } from "./assistantHome.ts";
+import {
+  PavraFamilyWorkerBridge,
+  type PavraFamilyWorkerBridgeService,
+} from "./familyWorkerBridge.ts";
 import { EMPTY_MACHINE_NOTES_REVISION, machineNotesStore } from "./machineNotes.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraDispatch, type PavraTaskInput } from "./PavraDispatch.ts";
@@ -93,6 +105,8 @@ const PERMANENT_CAPABILITY_PATTERN =
 const UNREACHABLE_PEER_PATTERN =
   /\b(?:offline|unreachable|timeout|timed out|econnrefused|econnreset|socket|disconnected|network error)\b/i;
 
+const isPavraFamilyFailure = Schema.is(PavraFamilyFailure);
+
 export type PavraPeerSender = (
   peer: PavraNetwork["members"][number],
   body: string,
@@ -156,6 +170,7 @@ export class PavraTaskEngine extends Context.Service<
       { readonly file: PavraTaskDelivery; readonly data: Uint8Array },
       OrchestratorMcpFailure
     >;
+    readonly familyWorkerBridge: PavraFamilyWorkerBridgeService;
   }
 >()("t3/pavra/PavraTaskEngine") {}
 
@@ -180,8 +195,45 @@ const asFailure = (cause: unknown) =>
       );
 const validText = (input: string | undefined): input is string =>
   !!input?.trim() && input.length <= 8000;
+const validDirectSendText = (input: string | undefined): input is string =>
+  !!input?.trim() && input.length <= 24_000;
 const validKey = (input: string | undefined): input is string =>
   !!input?.trim() && input.length <= 150;
+const UNSAFE_SINGLE_LINE_CHARS =
+  /[\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/gu;
+const ROOM_WORKER_POLL_INTERVAL = Duration.millis(500);
+const ROOM_WORKER_TIMEOUT = Duration.minutes(5);
+const WAITING_OR_BUSY_ERROR_PATTERN =
+  /\b(?:waiting for approval|waiting for input|wait for cancellation|already in flight|busy)\b/i;
+
+function safeWorkerMachineName(raw: string | undefined): string {
+  const cleaned = (raw ?? "")
+    .replace(UNSAFE_SINGLE_LINE_CHARS, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, PAVRA_FAMILY_WORKER_MACHINE_NAME_MAX)
+    .trim();
+  if (cleaned.length > 0 && PAVRA_FAMILY_SAFE_SINGLE_LINE_PATTERN.test(cleaned)) {
+    return cleaned;
+  }
+  return "Machine";
+}
+
+function updatedAtMs(iso: string | undefined): number {
+  if (!iso) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+function isSilentReturnOutbox(
+  row: Pick<Outbox, "routine" | "silentReturnKey" | "activeRequestKey">,
+  resolvedRequestKey?: string,
+): boolean {
+  if (row.routine === true) return true;
+  if (row.silentReturnKey === undefined) return false;
+  const activeKey = resolvedRequestKey ?? row.activeRequestKey;
+  return activeKey === undefined || activeKey === row.silentReturnKey;
+}
 const isHex64 = (input: string) => /^[a-f0-9]{64}$/.test(input);
 const extractLegacyTaskId = (body: string): string | null => {
   try {
@@ -408,6 +460,11 @@ export const make = Effect.gen(function* () {
   const network = assistant.network;
   if (!network) {
     const offline = Effect.fail(denied("Bind this machine to a Pavra network first."));
+    const unboundFamilyBridge: PavraFamilyWorkerBridgeService = {
+      listAttachableWorkers: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
+      getAttachableWorker: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
+      invokeRoomWorker: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
+    };
     return PavraTaskEngine.of({
       run: Effect.fn("Pavra.unbound")(() => offline),
       receive: Effect.fn("Pavra.unlinked")(() => offline),
@@ -418,6 +475,7 @@ export const make = Effect.gen(function* () {
       overview: Effect.fn("Pavra.unboundOverview")(() => offline),
       machineNotes: Effect.fn("Pavra.unboundMachineNotes")(() => offline),
       readDelivery: Effect.fn("Pavra.unboundReadDelivery")(() => offline),
+      familyWorkerBridge: unboundFamilyBridge,
     });
   }
   const native = yield* makeNativeTasks;
@@ -907,7 +965,7 @@ export const make = Effect.gen(function* () {
   const localDirectSend = Effect.fn("Pavra.localDirectSend")(function* (
     req: Omit<DirectSendRequest, "action">,
   ) {
-    if (!validKey(req.requestId) || !validText(req.text)) {
+    if (!validKey(req.requestId) || !validDirectSendText(req.text)) {
       return yield* badRequest("Provide a requestId and follow-up text.");
     }
     const staged = yield* locked(
@@ -2067,6 +2125,7 @@ export const make = Effect.gen(function* () {
               deliveries: _clearedDeliveries,
               pendingSendKey: _existingPendingKey,
               pendingSendMinGeneration: _existingPendingMinGen,
+              silentReturnKey: _clearedSilentReturnKey,
               ...rest
             } = current;
             const wasReturned = current.returned || terminal(current.status);
@@ -2756,8 +2815,9 @@ export const make = Effect.gen(function* () {
         const hasPendingSend = row?.pendingSendKey !== undefined;
         if (!row || (row.returned && !hasPendingSend)) return null;
         if (!row.returned && terminal(row.status)) {
-          if (row.routine) {
-            yield* putOutbox({ ...row, returned: true }, false);
+          if (isSilentReturnOutbox(row)) {
+            const { silentReturnKey: _clearedSilent, ...rest } = row;
+            yield* putOutbox({ ...rest, returned: true }, false);
             return null;
           }
           const resultKey =
@@ -2784,6 +2844,7 @@ export const make = Effect.gen(function* () {
               ? direct.deliveries
               : undefined;
           const nextAttention = direct.status === "waiting" ? direct.pendingAttention : undefined;
+          const silentForDirect = isSilentReturnOutbox(row, direct.activeRequestKey);
           let updatedRow = row;
           if (
             row.status !== direct.status ||
@@ -2795,22 +2856,29 @@ export const make = Effect.gen(function* () {
               pendingAttention: _oldAttention,
               result: _oldResult,
               deliveries: _oldDeliveries,
+              silentReturnKey: _oldSilentReturnKey,
               ...rest
             } = row;
+            const keepSilentKey =
+              !terminal(direct.status) &&
+              row.silentReturnKey !== undefined &&
+              row.silentReturnKey === direct.activeRequestKey;
             updatedRow = yield* putOutbox({
               ...rest,
+              ...(keepSilentKey ? { silentReturnKey: row.silentReturnKey } : {}),
               status: direct.status,
               activeGeneration: direct.runGeneration ?? direct.followUps?.length ?? 0,
               activeRequestKey: direct.activeRequestKey,
               ...(nextAttention !== undefined ? { pendingAttention: nextAttention } : {}),
               ...(direct.result !== undefined ? { result: direct.result } : {}),
               ...(nextDeliveries ? { deliveries: nextDeliveries } : {}),
-              ...(row.routine && terminal(direct.status) ? { returned: true } : {}),
+              ...(silentForDirect && terminal(direct.status) ? { returned: true } : {}),
             });
           }
           if (terminal(updatedRow.status) && !updatedRow.returned) {
-            if (updatedRow.routine) {
-              yield* putOutbox({ ...updatedRow, returned: true }, false);
+            if (isSilentReturnOutbox(updatedRow, direct.activeRequestKey)) {
+              const { silentReturnKey: _clearedSilent, ...rest } = updatedRow;
+              yield* putOutbox({ ...rest, returned: true }, false);
             } else {
               const resultKey =
                 updatedRow.turnSeq && updatedRow.turnSeq > 0
@@ -2887,6 +2955,7 @@ export const make = Effect.gen(function* () {
                   deliveries: _oldDeliveries,
                   pendingSendKey: _oldPendingKey,
                   pendingSendMinGeneration: _oldPendingMinGen,
+                  silentReturnKey: _oldSilentKey,
                   ...rest
                 } = current;
                 const settledStatus =
@@ -2897,7 +2966,7 @@ export const make = Effect.gen(function* () {
                   ...rest,
                   status: settledStatus,
                   result: permanentFailure.message.slice(0, 8000),
-                  ...(current.routine ? { returned: true } : {}),
+                  ...(isSilentReturnOutbox(current) ? { returned: true } : {}),
                 });
                 return;
               }
@@ -3014,12 +3083,19 @@ export const make = Effect.gen(function* () {
               !samePavraTaskDeliveries(current.deliveries, nextDeliveries))
           ) {
             const clearPending = shouldClearPendingOnAdopt || shouldClearUncommittedPendingSend;
+            const resolvedRequestKey = reply.activeRequestKey ?? current.activeRequestKey;
+            const silentForReply = isSilentReturnOutbox(current, resolvedRequestKey);
+            const keepSilentKey =
+              !terminal(reply.status) &&
+              current.silentReturnKey !== undefined &&
+              (resolvedRequestKey === undefined || resolvedRequestKey === current.silentReturnKey);
             const {
               pendingAttention: _oldAttention,
               result: _oldResult,
               deliveries: _oldDeliveries,
               pendingSendKey: _oldPendingKey,
               pendingSendMinGeneration: _oldPendingMinGen,
+              silentReturnKey: _oldSilentKey,
               ...rest
             } = current;
             const bumpTurnSeq =
@@ -3031,6 +3107,7 @@ export const make = Effect.gen(function* () {
                 : currentGen);
             yield* putOutbox({
               ...rest,
+              ...(keepSilentKey ? { silentReturnKey: current.silentReturnKey } : {}),
               ...(!clearPending && current.pendingSendKey !== undefined
                 ? {
                     pendingSendKey: current.pendingSendKey,
@@ -3046,7 +3123,7 @@ export const make = Effect.gen(function* () {
               workerKind: reply.kind,
               ...(bumpTurnSeq ? { turnSeq: (current.turnSeq ?? 0) + 1 } : {}),
               ...(adoptedNewerGeneration
-                ? { returned: current.routine === true && terminal(reply.status) }
+                ? { returned: silentForReply && terminal(reply.status) }
                 : {}),
               ...(nextActiveGeneration !== undefined
                 ? { activeGeneration: nextActiveGeneration }
@@ -3057,7 +3134,7 @@ export const make = Effect.gen(function* () {
               ...(nextAttention !== undefined ? { pendingAttention: nextAttention } : {}),
               ...(reply.result !== undefined ? { result: reply.result } : {}),
               ...(nextDeliveries ? { deliveries: nextDeliveries } : {}),
-              ...(current.routine && terminal(reply.status) ? { returned: true } : {}),
+              ...(silentForReply && terminal(reply.status) ? { returned: true } : {}),
             }).pipe(
               Effect.onError(() =>
                 Effect.sync(() => {
@@ -3327,7 +3404,11 @@ export const make = Effect.gen(function* () {
     const pending = latest.outbox.filter((t) => !t.returned || t.pendingSendKey !== undefined);
     if (!pending.length) return;
     const retired = yield* assistant.retiredTaskOrigins(
-      new Set(pending.map((row) => row.assistant)),
+      new Set(
+        pending
+          .filter((row) => !(row.silentReturnKey !== undefined && isSilentReturnOutbox(row)))
+          .map((row) => row.assistant),
+      ),
     );
     if (retired.size) {
       // Close only the delivery route. A machine may still finish previously
@@ -3336,7 +3417,11 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const current = yield* load;
           const outbox = current.outbox.map((row) => {
-            if ((row.returned && row.pendingSendKey === undefined) || !retired.has(row.assistant)) {
+            if (
+              (row.returned && row.pendingSendKey === undefined) ||
+              (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) ||
+              !retired.has(row.assistant)
+            ) {
               return row;
             }
             unreachableTasks.delete(row.id);
@@ -3354,11 +3439,448 @@ export const make = Effect.gen(function* () {
       );
     }
     yield* Effect.forEach(
-      pending.filter((row) => !retired.has(row.assistant)),
+      pending.filter(
+        (row) =>
+          (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) ||
+          !retired.has(row.assistant),
+      ),
       (row) => sync(row.id).pipe(Effect.ignore),
       { discard: true, concurrency: 4 },
     );
   }).pipe(Effect.ignore);
+
+  type AttachableOutboxRow = Outbox & {
+    readonly direct: true;
+    readonly workerName: PavraWorkerName;
+    readonly workerThreadId: ThreadId;
+    readonly workerKind: PavraWorkerKind;
+  };
+
+  const isAttachableDirectRow = (row: Outbox): row is AttachableOutboxRow =>
+    row.direct === true &&
+    row.workerName !== undefined &&
+    row.workerThreadId !== undefined &&
+    row.workerKind !== undefined &&
+    row.routine !== true &&
+    machineNames.has(row.machineId);
+
+  const projectAttachableWorker = (
+    row: AttachableOutboxRow,
+    ledger: Ledger,
+  ): PavraFamilyAttachableWorker => {
+    const localDirect =
+      row.machineId === network.id
+        ? (ledger.directWorkers ?? []).find((entry) => entry.id === row.id)
+        : undefined;
+    return {
+      workerId: row.id,
+      workerName: row.workerName,
+      machineName: safeWorkerMachineName(machineNames.get(row.machineId)),
+      status: localDirect?.status ?? row.status,
+      kind: row.workerKind,
+    };
+  };
+
+  const listAttachableWorkers = Effect.fn("PavraTaskEngine.listAttachableWorkers")(function* () {
+    if (network.role !== "coordinator") {
+      return yield* new PavraFamilyFailure({ code: "denied" });
+    }
+    return yield* locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        return ledger.outbox
+          .filter(isAttachableDirectRow)
+          .toSorted((left, right) => updatedAtMs(right.updatedAt) - updatedAtMs(left.updatedAt))
+          .slice(0, PAVRA_FAMILY_ATTACHABLE_WORKERS_MAX)
+          .map((row) => projectAttachableWorker(row, ledger));
+      }),
+    ).pipe(
+      Effect.tapError((cause) =>
+        Effect.logDebug("PavraTaskEngine.listAttachableWorkers failed", { cause }),
+      ),
+      Effect.mapError(() => new PavraFamilyFailure({ code: "unavailable" })),
+    );
+  });
+
+  const getAttachableWorker = Effect.fn("PavraTaskEngine.getAttachableWorker")(function* (
+    workerId: string,
+  ) {
+    if (network.role !== "coordinator") {
+      return yield* new PavraFamilyFailure({ code: "denied" });
+    }
+    if (!isHex64(workerId)) {
+      return null;
+    }
+    return yield* locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        const row = ledger.outbox.find(
+          (entry): entry is AttachableOutboxRow =>
+            entry.id === workerId && isAttachableDirectRow(entry),
+        );
+        return row ? projectAttachableWorker(row, ledger) : null;
+      }),
+    ).pipe(
+      Effect.tapError((cause) =>
+        Effect.logDebug("PavraTaskEngine.getAttachableWorker failed", { cause }),
+      ),
+      Effect.mapError(() => new PavraFamilyFailure({ code: "unavailable" })),
+    );
+  });
+
+  const mapRoomWorkerSendFailure = (failure: OrchestratorMcpFailure): PavraFamilyFailure => {
+    if (WAITING_OR_BUSY_ERROR_PATTERN.test(failure.message)) {
+      return new PavraFamilyFailure({ code: "conflict" });
+    }
+    if (failure.code === "invalid_request" && /unknown worker/i.test(failure.message)) {
+      return new PavraFamilyFailure({ code: "invalid" });
+    }
+    return new PavraFamilyFailure({ code: "unavailable" });
+  };
+
+  const invokeRoomWorker = Effect.fn("PavraTaskEngine.invokeRoomWorker")(
+    function* (input: {
+      readonly workerId: string;
+      readonly requestId: string;
+      readonly prompt: string;
+    }) {
+      if (network.role !== "coordinator") {
+        return yield* new PavraFamilyFailure({ code: "denied" });
+      }
+      if (
+        !isHex64(input.workerId) ||
+        !validKey(input.requestId) ||
+        !validDirectSendText(input.prompt)
+      ) {
+        return yield* new PavraFamilyFailure({ code: "invalid" });
+      }
+
+      const sendKey = taskKey("direct-send", input.workerId, input.requestId);
+      const subscription = yield* PubSub.subscribe(changes);
+
+      const staged = yield* locked(
+        Effect.gen(function* () {
+          const ledger = yield* load;
+          const task = ledger.outbox.find(
+            (entry): entry is AttachableOutboxRow =>
+              entry.id === input.workerId && isAttachableDirectRow(entry),
+          );
+          if (!task) {
+            return yield* new PavraFamilyFailure({ code: "invalid" });
+          }
+          const machine = machines.find((entry) => entry.id === task.machineId);
+          if (!machine) {
+            return yield* new PavraFamilyFailure({ code: "unavailable" });
+          }
+          const sameInvocationRetry = task.activeRequestKey === sendKey;
+          if (!sameInvocationRetry) {
+            if (
+              !terminal(task.status) ||
+              task.pendingSendKey !== undefined ||
+              isDirectSendInFlight(task.id)
+            ) {
+              return yield* new PavraFamilyFailure({ code: "conflict" });
+            }
+            if (machine.isLocal) {
+              const direct = (ledger.directWorkers ?? []).find((entry) => entry.id === task.id);
+              if (!direct) {
+                return yield* new PavraFamilyFailure({ code: "invalid" });
+              }
+              if (!terminal(direct.status)) {
+                return yield* new PavraFamilyFailure({ code: "conflict" });
+              }
+            }
+          }
+          let persisted: Outbox = task;
+          if (!machine.isLocal) {
+            if (!sameInvocationRetry) {
+              const pendingSendMinGeneration = (task.activeGeneration ?? 0) + 1;
+              persisted = yield* putOutbox(
+                {
+                  ...task,
+                  pendingSendKey: sendKey,
+                  pendingSendMinGeneration,
+                  silentReturnKey: sendKey,
+                },
+                false,
+              );
+            }
+            addInFlightDirectSend(task.id, sendKey);
+          } else if (!sameInvocationRetry) {
+            persisted = yield* putOutbox(
+              {
+                ...task,
+                silentReturnKey: sendKey,
+              },
+              false,
+            );
+          }
+          return { task: persisted, machine };
+        }),
+      ).pipe(
+        Effect.tapError((cause) =>
+          isPavraFamilyFailure(cause)
+            ? Effect.void
+            : Effect.logDebug("PavraTaskEngine.invokeRoomWorker stage failed", { cause }),
+        ),
+        Effect.mapError((error) =>
+          isPavraFamilyFailure(error) ? error : new PavraFamilyFailure({ code: "unavailable" }),
+        ),
+      );
+
+      const sendPayload: Omit<DirectSendRequest, "action"> = {
+        id: staged.task.id,
+        requestId: input.requestId,
+        text: input.prompt,
+      };
+
+      let reply: Extract<DirectWorkerReply, { readonly ok: true }>;
+      if (staged.machine.isLocal) {
+        const outcome = yield* Effect.result(localDirectSend(sendPayload));
+        if (Result.isFailure(outcome)) {
+          yield* locked(
+            Effect.gen(function* () {
+              const ledger = yield* load;
+              const current = ledger.outbox.find((row) => row.id === staged.task.id);
+              if (
+                !current ||
+                current.silentReturnKey !== sendKey ||
+                current.activeRequestKey === sendKey
+              ) {
+                return;
+              }
+              const { silentReturnKey: _cleared, ...rest } = current;
+              yield* putOutbox(rest, false);
+            }),
+          ).pipe(Effect.ignore);
+          return yield* mapRoomWorkerSendFailure(outcome.failure);
+        }
+        reply = outcome.success;
+      } else {
+        const remote = findRemoteMember(staged.machine.id)!;
+        const outcome = yield* Effect.result(
+          sendPeerTyped(remote, { action: "directSend", ...sendPayload }, readDirectWorkerReply),
+        ).pipe(
+          Effect.ensuring(Effect.sync(() => removeInFlightDirectSend(staged.task.id, sendKey))),
+        );
+        if (Result.isFailure(outcome)) {
+          if (isPermanentPeerFailure(outcome.failure)) {
+            yield* locked(
+              Effect.gen(function* () {
+                const ledger = yield* load;
+                const current = ledger.outbox.find((row) => row.id === staged.task.id);
+                if (!current) return;
+                const clearPending = current.pendingSendKey === sendKey;
+                const clearSilent =
+                  current.silentReturnKey === sendKey && current.activeRequestKey !== sendKey;
+                if (!clearPending && !clearSilent) return;
+                const {
+                  pendingSendKey: _clearedKey,
+                  pendingSendMinGeneration: _clearedMinGen,
+                  silentReturnKey: _clearedSilent,
+                  ...rest
+                } = current;
+                yield* putOutbox(
+                  {
+                    ...rest,
+                    ...(!clearPending && current.pendingSendKey !== undefined
+                      ? {
+                          pendingSendKey: current.pendingSendKey,
+                          ...(current.pendingSendMinGeneration !== undefined
+                            ? { pendingSendMinGeneration: current.pendingSendMinGeneration }
+                            : {}),
+                        }
+                      : {}),
+                    ...(!clearSilent && current.silentReturnKey !== undefined
+                      ? { silentReturnKey: current.silentReturnKey }
+                      : {}),
+                  },
+                  false,
+                );
+              }),
+            ).pipe(Effect.ignore);
+          } else if (outcome.failure.code === "orchestration_error") {
+            contacts.recordFailure(staged.task.assistant, remote.id);
+          }
+          return yield* mapRoomWorkerSendFailure(outcome.failure);
+        }
+        contacts.recordSuccess(staged.task.assistant, remote.id, yield* nowIso);
+        reply = outcome.success;
+      }
+
+      const committed = yield* locked(
+        Effect.gen(function* () {
+          const ledger = yield* load;
+          const current = ledger.outbox.find((row) => row.id === staged.task.id);
+          if (!current) {
+            return yield* new PavraFamilyFailure({ code: "invalid" });
+          }
+          const currentGeneration = current.activeGeneration ?? 0;
+          const resolvedKey = reply.activeRequestKey ?? sendKey;
+          if (
+            reply.runGeneration !== undefined &&
+            current.activeGeneration !== undefined &&
+            reply.runGeneration < current.activeGeneration
+          ) {
+            return { row: current, expectedKey: resolvedKey, expectedGen: reply.runGeneration };
+          }
+          const nextGeneration = Math.max(
+            currentGeneration,
+            reply.runGeneration ?? currentGeneration + 1,
+          );
+          // If a concurrent poll already committed a terminal state for this exact invocation, keep it.
+          if (
+            current.activeRequestKey === resolvedKey &&
+            terminal(current.status) &&
+            !terminal(reply.status)
+          ) {
+            return { row: current, expectedKey: resolvedKey, expectedGen: nextGeneration };
+          }
+          unreachableTasks.delete(current.id);
+          syncEpoch.delete(current.id);
+          const {
+            pendingAttention: _clearedAttention,
+            result: _clearedResult,
+            deliveries: _clearedDeliveries,
+            pendingSendKey: _existingPendingKey,
+            pendingSendMinGeneration: _existingPendingMinGen,
+            silentReturnKey: _existingSilentKey,
+            ...rest
+          } = current;
+          const settledNow = terminal(reply.status);
+          const saved = yield* putOutbox({
+            ...rest,
+            status: reply.status,
+            returned: settledNow,
+            workerName: reply.workerName,
+            workerThreadId: reply.threadId,
+            workerProjectId: reply.projectId,
+            workerKind: reply.kind,
+            activeGeneration: nextGeneration,
+            activeRequestKey: resolvedKey,
+            ...(!settledNow ? { silentReturnKey: sendKey } : {}),
+            ...(reply.pendingAttention !== undefined && reply.status === "waiting"
+              ? { pendingAttention: reply.pendingAttention }
+              : {}),
+            ...(reply.result !== undefined && settledNow ? { result: reply.result } : {}),
+            ...(reply.status === "completed" && reply.deliveries?.length
+              ? { deliveries: reply.deliveries }
+              : {}),
+          });
+          return { row: saved, expectedKey: resolvedKey, expectedGen: nextGeneration };
+        }),
+      ).pipe(
+        Effect.tapError((cause) =>
+          isPavraFamilyFailure(cause)
+            ? Effect.void
+            : Effect.logDebug("PavraTaskEngine.invokeRoomWorker commit failed", { cause }),
+        ),
+        Effect.mapError((error) =>
+          isPavraFamilyFailure(error) ? error : new PavraFamilyFailure({ code: "unavailable" }),
+        ),
+      );
+
+      type WaitOutcome =
+        | { readonly done: false }
+        | { readonly done: true; readonly ok: true; readonly result: string }
+        | { readonly done: true; readonly ok: false; readonly code: "conflict" | "unavailable" };
+
+      const evaluateLedger = (ledger: Ledger): WaitOutcome => {
+        if (staged.machine.isLocal) {
+          const direct = (ledger.directWorkers ?? []).find((entry) => entry.id === staged.task.id);
+          if (!direct) return { done: true, ok: false, code: "unavailable" };
+          if (direct.activeRequestKey !== committed.expectedKey) {
+            return { done: true, ok: false, code: "conflict" };
+          }
+          if (!terminal(direct.status)) return { done: false };
+          if (direct.status === "completed") {
+            return { done: true, ok: true, result: direct.result ?? "Completed." };
+          }
+          return { done: true, ok: false, code: "unavailable" };
+        }
+        const row = ledger.outbox.find((entry) => entry.id === staged.task.id);
+        if (!row) return { done: true, ok: false, code: "unavailable" };
+        if (
+          row.activeRequestKey !== undefined &&
+          row.activeRequestKey !== committed.expectedKey &&
+          (row.activeGeneration ?? 0) >= committed.expectedGen
+        ) {
+          return { done: true, ok: false, code: "conflict" };
+        }
+        if (row.activeRequestKey === committed.expectedKey && terminal(row.status)) {
+          if (row.status === "completed") {
+            return { done: true, ok: true, result: row.result ?? "Completed." };
+          }
+          return { done: true, ok: false, code: "unavailable" };
+        }
+        return { done: false };
+      };
+
+      const initialSnapshot = yield* locked(
+        Effect.map(load, (ledger) => ({ ledger, rev: revision })),
+      ).pipe(
+        Effect.tapError((cause) =>
+          Effect.logDebug("PavraTaskEngine.invokeRoomWorker initial snapshot failed", { cause }),
+        ),
+        Effect.mapError(() => new PavraFamilyFailure({ code: "unavailable" })),
+      );
+      const immediate = evaluateLedger(initialSnapshot.ledger);
+      if (immediate.done) {
+        if (staged.machine.isLocal) {
+          yield* sync(staged.task.id).pipe(Effect.ignore);
+        }
+        if (immediate.ok) return immediate.result;
+        return yield* new PavraFamilyFailure({ code: immediate.code });
+      }
+
+      // Background poller drives prompt settlement for both local and remote room invocations.
+      yield* Effect.gen(function* () {
+        while (true) {
+          yield* Effect.sleep(ROOM_WORKER_POLL_INTERVAL);
+          if (staged.machine.isLocal) {
+            yield* advanceDirectWorker(staged.task.id).pipe(Effect.ignore);
+          }
+          yield* sync(staged.task.id).pipe(Effect.ignore);
+        }
+      }).pipe(Effect.forkScoped);
+
+      const settled = yield* Stream.fromSubscription(subscription).pipe(
+        Stream.filter((event) => event.revision > initialSnapshot.rev),
+        Stream.map((event) => evaluateLedger(event.ledger)),
+        Stream.filter(
+          (outcome): outcome is Exclude<WaitOutcome, { readonly done: false }> => outcome.done,
+        ),
+        Stream.runHead,
+      );
+
+      if (staged.machine.isLocal) {
+        yield* sync(staged.task.id).pipe(Effect.ignore);
+      }
+
+      if (Option.isNone(settled) || !settled.value.ok) {
+        return yield* new PavraFamilyFailure({
+          code: Option.isSome(settled) && !settled.value.ok ? settled.value.code : "unavailable",
+        });
+      }
+      return settled.value.result;
+    },
+    Effect.scoped,
+    Effect.timeout(ROOM_WORKER_TIMEOUT),
+    Effect.tapError((cause) =>
+      isPavraFamilyFailure(cause)
+        ? Effect.void
+        : Effect.logDebug("PavraTaskEngine.invokeRoomWorker timed out or failed", { cause }),
+    ),
+    Effect.mapError((error) =>
+      isPavraFamilyFailure(error) ? error : new PavraFamilyFailure({ code: "unavailable" }),
+    ),
+  );
+
+  const familyWorkerBridge: PavraFamilyWorkerBridgeService = {
+    listAttachableWorkers,
+    getAttachableWorker,
+    invokeRoomWorker,
+  };
 
   return PavraTaskEngine.of({
     run,
@@ -3370,10 +3892,17 @@ export const make = Effect.gen(function* () {
     overview,
     machineNotes,
     readDelivery,
+    familyWorkerBridge,
   });
 });
 
-export const layer = Layer.effect(
-  PavraDispatch,
-  Effect.map(PavraTaskEngine, (engine) => PavraDispatch.of({ run: engine.run })),
+export const layer = Layer.mergeAll(
+  Layer.effect(
+    PavraDispatch,
+    Effect.map(PavraTaskEngine, (engine) => PavraDispatch.of({ run: engine.run })),
+  ),
+  Layer.effect(
+    PavraFamilyWorkerBridge,
+    Effect.map(PavraTaskEngine, (engine) => engine.familyWorkerBridge),
+  ),
 ).pipe(Layer.provideMerge(Layer.effect(PavraTaskEngine, make)));

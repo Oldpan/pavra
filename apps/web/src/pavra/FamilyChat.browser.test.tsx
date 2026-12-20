@@ -168,6 +168,14 @@ interface FakeChatBackendOptions {
   readonly role: "member" | "owner";
   readonly initialState?: FamilyChatConnectionState;
   readonly chatSupported?: boolean;
+  readonly workersSupported?: boolean;
+  readonly attachableWorkers?: ReadonlyArray<{
+    readonly workerId: string;
+    readonly workerName: string;
+    readonly machineName: string;
+    readonly status: "completed" | "working" | "waiting";
+    readonly kind: "project" | "sandbox";
+  }>;
   readonly rooms: readonly PavraFamilyRoomDetail[];
   readonly messagesByRoomId?: Readonly<Record<string, readonly PavraFamilyMessage[]>>;
   readonly selfReadSeqByRoomId?: Readonly<Record<string, number>>;
@@ -203,6 +211,7 @@ function createFakeFamilyChatHarness(options: FakeChatBackendOptions) {
   let state: FamilyChatConnectionState =
     options.chatSupported === false ? "unsupported" : (options.initialState ?? "connected");
   let chatSupported = options.chatSupported ?? true;
+  const workersSupported = options.workersSupported ?? false;
   let seqCounter = 100;
 
   function toSummary(detail: PavraFamilyRoomDetail): PavraFamilyRoomSummary {
@@ -219,6 +228,7 @@ function createFakeFamilyChatHarness(options: FakeChatBackendOptions) {
       assistantEnabled: detail.assistantEnabled,
       readOnly: detail.readOnly,
       originSummary: detail.originSummary,
+      ...(detail.workers && detail.workers.length > 0 ? { workers: detail.workers } : {}),
     };
   }
 
@@ -240,6 +250,7 @@ function createFakeFamilyChatHarness(options: FakeChatBackendOptions) {
     role: options.role,
     getState: () => state,
     isChatSupported: () => chatSupported,
+    isWorkersSupported: () => chatSupported && workersSupported,
     start: () => {
       emitState(state);
     },
@@ -320,7 +331,13 @@ function createFakeFamilyChatHarness(options: FakeChatBackendOptions) {
                         (entry) =>
                           mention.target.kind === "human" && entry.id === mention.target.actorId,
                       )?.name ?? "User")
-                    : "Pavra",
+                    : mention.target.kind === "worker"
+                      ? (room.workers?.find(
+                          (worker) =>
+                            mention.target.kind === "worker" &&
+                            worker.workerId === mention.target.workerId,
+                        )?.workerName ?? "Worker")
+                      : "Pavra",
                 ...(mention.offset !== undefined && mention.length !== undefined
                   ? { offset: mention.offset, length: mention.length }
                   : {}),
@@ -413,6 +430,97 @@ function createFakeFamilyChatHarness(options: FakeChatBackendOptions) {
               command: "shareSideChat",
               room: createdRoom,
             };
+          }
+          case "createGroup": {
+            const newId = "88888888-8888-4888-8888-888888888888";
+            const createdRoom: PavraFamilyRoomDetail = {
+              id: newId,
+              kind: "group",
+              title: command.title,
+              participantIds: command.participantIds,
+              createdBy: selfActorId,
+              createdAt: ISO_T3,
+              lastActivityAt: ISO_T3,
+              lastSeq: 0,
+              lastMessagePreview: null,
+              assistantEnabled: false,
+              readOnly: false,
+              originSummary: null,
+              origin: null,
+              readCursors: [],
+              mentionCandidates: [],
+            };
+            roomsById.set(newId, createdRoom);
+            return { command: "createGroup", room: createdRoom };
+          }
+          case "listAttachableWorkers": {
+            return {
+              command: "listAttachableWorkers",
+              workers: [...(options.attachableWorkers ?? [])],
+            };
+          }
+          case "addRoomWorker": {
+            const room = roomsById.get(command.roomId);
+            const target = (options.attachableWorkers ?? []).find(
+              (w) => w.workerId === command.workerId,
+            );
+            if (!room || !target) throw new PavraFamilyError({ code: "invalid" });
+            const nextWorkers = [
+              ...(room.workers ?? []),
+              {
+                workerId: target.workerId,
+                workerName: target.workerName,
+                machineName: target.machineName,
+                allowMemberMentions: command.allowMemberMentions === true,
+                joinedAfterSeq: room.lastSeq,
+                joinedAt: ISO_T3,
+              },
+            ];
+            const updated: PavraFamilyRoomDetail = {
+              ...room,
+              workers: nextWorkers,
+              mentionCandidates: [
+                ...room.mentionCandidates,
+                {
+                  target: { kind: "worker", workerId: target.workerId },
+                  label: target.workerName,
+                  avatar: null,
+                  invocable: true,
+                  machineName: target.machineName,
+                },
+              ],
+            };
+            roomsById.set(command.roomId, updated);
+            return { command: "addRoomWorker", room: updated };
+          }
+          case "setRoomWorkerPermissions": {
+            const room = roomsById.get(command.roomId);
+            if (!room) throw new PavraFamilyError({ code: "denied" });
+            const updated: PavraFamilyRoomDetail = {
+              ...room,
+              workers: (room.workers ?? []).map((w) =>
+                w.workerId === command.workerId
+                  ? { ...w, allowMemberMentions: command.allowMemberMentions }
+                  : w,
+              ),
+            };
+            roomsById.set(command.roomId, updated);
+            return { command: "setRoomWorkerPermissions", room: updated };
+          }
+          case "removeRoomWorker": {
+            const room = roomsById.get(command.roomId);
+            if (!room) throw new PavraFamilyError({ code: "denied" });
+            const remaining = (room.workers ?? []).filter((w) => w.workerId !== command.workerId);
+            const { workers: _prev, ...rest } = room;
+            const updated: PavraFamilyRoomDetail = {
+              ...rest,
+              ...(remaining.length > 0 ? { workers: remaining } : {}),
+              mentionCandidates: room.mentionCandidates.filter(
+                (c) => !(c.target.kind === "worker" && c.target.workerId === command.workerId),
+              ),
+            };
+            roomsById.set(command.roomId, updated);
+            return { command: "removeRoomWorker", room: updated };
           }
           default:
             throw new PavraFamilyError({ code: "invalid" });
@@ -579,10 +687,16 @@ function makeStandardRooms(): readonly PavraFamilyRoomDetail[] {
   return [directPavra, dmRoom, groupRoom, topicRoom];
 }
 
-function makeOwnerTestRegistry(options: { readonly chatSupported: boolean }) {
+function makeOwnerTestRegistry(options: {
+  readonly chatSupported: boolean;
+  readonly workersSupported?: boolean;
+}) {
   const sparkId = EnvironmentId.make("env-spark-chat");
 
-  const serverConfig: Pick<ServerConfig, "pavraHost" | "pavraFamily" | "pavraFamilyChat"> = {
+  const serverConfig: Pick<
+    ServerConfig,
+    "pavraHost" | "pavraFamily" | "pavraFamilyChat" | "pavraFamilyWorkers"
+  > = {
     pavraHost: {
       id: TEST_HOST_ID,
       name: "Spark",
@@ -590,6 +704,7 @@ function makeOwnerTestRegistry(options: { readonly chatSupported: boolean }) {
     },
     pavraFamily: true,
     ...(options.chatSupported ? { pavraFamilyChat: true as const } : {}),
+    ...(options.workersSupported ? { pavraFamilyWorkers: true as const } : {}),
   };
 
   const sessionState: AuthSessionState = {
@@ -1443,5 +1558,141 @@ describe("FamilyChat Web UI", () => {
     } finally {
       writeStoredFamilyLocationRaw(null);
     }
+  });
+
+  it("lets owner create a 0-member collaboration group, attach/mention/remove named workers, and render worker replies", async () => {
+    await page.viewport(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height);
+    resetOwnerFamilyChatStateForTests();
+
+    const WORKER_1 = "1".repeat(64);
+    const WORKER_REPLY_MSG_ID = "20000000-0000-4000-8000-000000000099";
+    const ownerHarness = createFakeFamilyChatHarness({
+      role: "owner",
+      workersSupported: true,
+      attachableWorkers: [
+        {
+          workerId: WORKER_1,
+          workerName: "前端",
+          machineName: "MacBook Pro",
+          status: "completed",
+          kind: "project",
+        },
+      ],
+      rooms: [makeStandardRooms()[2]!],
+    });
+    const controller = ownerHarness.createController();
+    controller.start();
+
+    using ownerEnv = makeOwnerTestRegistry({ chatSupported: true, workersSupported: true });
+    await using screen = await render(
+      <RegistryContext.Provider value={ownerEnv.registry}>
+        <PavraFamilyChatProvider
+          acquireOwnerController={() => ({
+            controller,
+            release: () => {},
+          })}
+        >
+          <SidebarProvider>
+            <FamilyOwnerChatsPage />
+          </SidebarProvider>
+        </PavraFamilyChatProvider>
+      </RegistryContext.Provider>,
+      { router: "/family-chats" },
+    );
+
+    // 1. Owner creates a 0-member private collaboration group.
+    await userEvent.click(screen.getByRole("button", { name: "Start new family chat" }));
+    await userEvent.click(page.getByRole("menuitem", { name: "New group" }));
+    await userEvent.fill(page.getByPlaceholder("e.g. Weekend plans"), "多 Agent 协作室");
+    await userEvent.click(page.getByRole("button", { name: "Create group" }));
+
+    await vi.waitFor(() => {
+      expect(ownerHarness.sentCommands).toContainEqual({
+        command: "createGroup",
+        title: "多 Agent 协作室",
+        participantIds: ["owner"],
+      });
+    });
+
+    // 2. Open Room info -> Add named worker `@前端`.
+    await userEvent.click(screen.getByRole("button", { name: "Room info" }));
+    await userEvent.click(page.getByRole("button", { name: "Add worker" }));
+    await expect.element(page.getByText("@前端")).toBeVisible();
+    await expect.element(page.getByText("MacBook Pro")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: /^Add$/ }));
+
+    await vi.waitFor(() => {
+      expect(ownerHarness.sentCommands).toContainEqual({
+        command: "addRoomWorker",
+        roomId: "88888888-8888-4888-8888-888888888888",
+        workerId: WORKER_1,
+        allowMemberMentions: false,
+      });
+    });
+
+    // Close Room info sheet and pick `@前端` from composer `@` autocomplete.
+    await userEvent.keyboard("{Escape}");
+    const input = screen.getByLabelText("Family chat message");
+    await userEvent.click(input);
+    await userEvent.keyboard("@前");
+    await expect
+      .element(screen.getByRole("listbox", { name: "Mention someone in this room" }))
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("option", { name: /前端/ }));
+    await userEvent.type(input, "检查页面布局");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await vi.waitFor(() => {
+      const sent = ownerHarness.sentCommands.find((cmd) => cmd.command === "sendMessage");
+      expect(sent?.mentions).toEqual([
+        {
+          target: { kind: "worker", workerId: WORKER_1 },
+          offset: 0,
+          length: 3,
+        },
+      ]);
+    });
+
+    // 3. Incoming worker reply renders with distinct Worker badge and machineName subtitle.
+    ownerHarness.emitEvent({
+      type: "message.created",
+      message: {
+        id: WORKER_REPLY_MSG_ID,
+        roomId: "88888888-8888-4888-8888-888888888888",
+        seq: 102,
+        clientMessageId: null,
+        author: {
+          kind: "worker",
+          id: WORKER_1,
+          name: "前端",
+          avatar: null,
+          machineName: "MacBook Pro",
+        },
+        text: "布局检查通过，无水平溢出。",
+        mentions: [],
+        replyToMessageId: null,
+        invocationId: null,
+        createdAt: ISO_T3,
+      },
+      invocation: null,
+    });
+
+    await expect.element(screen.getByText("布局检查通过，无水平溢出。").last()).toBeVisible();
+    await expect.element(screen.getByText("Worker").first()).toBeVisible();
+    await expect.element(screen.getByText("MacBook Pro").first()).toBeVisible();
+
+    // 4. Open Room info and remove `@前端`.
+    await userEvent.click(screen.getByRole("button", { name: "Room info" }));
+    await userEvent.click(page.getByRole("button", { name: "Remove 前端" }));
+    await vi.waitFor(() => {
+      expect(ownerHarness.sentCommands).toContainEqual({
+        command: "removeRoomWorker",
+        roomId: "88888888-8888-4888-8888-888888888888",
+        workerId: WORKER_1,
+      });
+    });
+
+    controller.dispose();
+    resetOwnerFamilyChatStateForTests();
   });
 });

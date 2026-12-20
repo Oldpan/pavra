@@ -1,5 +1,11 @@
 import { familyErrorCode } from "@t3tools/client-runtime/pavra/family";
-import type { EnvironmentId, PavraFamilyHumanActorId, PavraFamilyRoomId } from "@t3tools/contracts";
+import {
+  PAVRA_FAMILY_ROOM_WORKERS_MAX,
+  type EnvironmentId,
+  type PavraFamilyAttachableWorker,
+  type PavraFamilyHumanActorId,
+  type PavraFamilyRoomId,
+} from "@t3tools/contracts";
 import {
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatCopy,
@@ -17,6 +23,7 @@ import { useEffect, useRef, useState } from "react";
 import { Keyboard, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppBar } from "../../components/ui/AppBar";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -26,6 +33,8 @@ import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListToggleRow } from "../../components/ui/ListToggleRow";
 import { Notice } from "../../components/ui/Notice";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { cn } from "../../lib/cn";
 import { resetRootStack } from "../../lib/root-stack-reset";
 import { useSuppressAndroidHomeFab } from "../home/FabScrollContext";
@@ -76,6 +85,11 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
   const [editingParticipants, setEditingParticipants] = useState(false);
   const [draftParticipantIds, setDraftParticipantIds] = useState<
     readonly PavraFamilyHumanActorId[]
+  >([]);
+  const [workerPickerOpen, setWorkerPickerOpen] = useState(false);
+  const [loadingWorkers, setLoadingWorkers] = useState(false);
+  const [attachableWorkers, setAttachableWorkers] = useState<
+    readonly PavraFamilyAttachableWorker[]
   >([]);
   const [topicSheetOpen, setTopicSheetOpen] = useState(false);
   const mountedRef = useRef(true);
@@ -131,18 +145,27 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
     snapshot.directoryById,
     snapshot.selfActorId,
   );
+  const isGroupOrTopic = activeRoom.kind === "group" || activeRoom.kind === "topic";
+  const attachedWorkers = activeRoom.workers ?? [];
+  const hasFamilyMembers = activeRoom.participantIds.some((id) => id !== "owner");
   const canToggleAssistant =
     role === "owner" &&
-    (activeRoom.kind === "group" || activeRoom.kind === "topic") &&
+    isGroupOrTopic &&
     activeRoom.participantIds.includes("owner") &&
+    controller !== null;
+  const canManageWorkers =
+    role === "owner" &&
+    isGroupOrTopic &&
+    !activeRoom.readOnly &&
+    activeRoom.participantIds.includes("owner") &&
+    snapshot.workersSupported &&
     controller !== null;
   const canManageParticipants =
     role === "owner" &&
     activeRoom.kind === "group" &&
     activeRoom.participantIds.includes("owner") &&
     controller !== null;
-  const canLeave =
-    (activeRoom.kind === "group" || activeRoom.kind === "topic") && controller !== null;
+  const canLeave = isGroupOrTopic && controller !== null;
 
   const handleToggleAssistant = async (enabled: boolean) => {
     if (!controller || busyAction !== null) return;
@@ -174,7 +197,7 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
     const nextIds: PavraFamilyHumanActorId[] = draftParticipantIds.includes("owner")
       ? [...draftParticipantIds]
       : ["owner", ...draftParticipantIds];
-    if (nextIds.length < 2) {
+    if (role !== "owner" && nextIds.length < 2) {
       setErrorMessage(gt`Keep at least one other family member in the group.`);
       return;
     }
@@ -191,6 +214,66 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
     setEditingParticipants(false);
     if (outcome.value.room === null) {
       navigation.dispatch(StackActions.pop(2));
+    }
+  };
+
+  const handleOpenWorkerPicker = async () => {
+    if (!controller || busyAction !== null || loadingWorkers) return;
+    setWorkerPickerOpen(true);
+    setLoadingWorkers(true);
+    setErrorMessage(null);
+    const outcome = await settleAsync(() => controller.listAttachableWorkers());
+    if (!mountedRef.current) return;
+    setLoadingWorkers(false);
+    if (!outcome.ok) {
+      setErrorMessage(pavraFamilyChatErrorMessage(familyErrorCode(outcome.error), m));
+      return;
+    }
+    setAttachableWorkers(outcome.value.workers);
+  };
+
+  const handleAddWorker = async (workerId: string) => {
+    if (!controller || busyAction !== null) return;
+    setBusyAction(`add-worker:${workerId}`);
+    setErrorMessage(null);
+    const outcome = await settleAsync(() =>
+      controller.addRoomWorker({ roomId, workerId, allowMemberMentions: false }),
+    );
+    if (!mountedRef.current) return;
+    setBusyAction(null);
+    if (!outcome.ok) {
+      setErrorMessage(pavraFamilyChatErrorMessage(familyErrorCode(outcome.error), m));
+      return;
+    }
+    setWorkerPickerOpen(false);
+  };
+
+  const handleRemoveWorker = async (workerId: string) => {
+    if (!controller || busyAction !== null) return;
+    setBusyAction(`remove-worker:${workerId}`);
+    setErrorMessage(null);
+    const outcome = await settleAsync(() => controller.removeRoomWorker(roomId, workerId));
+    if (!mountedRef.current) return;
+    setBusyAction(null);
+    if (!outcome.ok) {
+      setErrorMessage(pavraFamilyChatErrorMessage(familyErrorCode(outcome.error), m));
+    }
+  };
+
+  const handleToggleWorkerMemberMentions = async (
+    workerId: string,
+    allowMemberMentions: boolean,
+  ) => {
+    if (!controller || busyAction !== null) return;
+    setBusyAction(`perm-worker:${workerId}`);
+    setErrorMessage(null);
+    const outcome = await settleAsync(() =>
+      controller.setRoomWorkerPermissions(roomId, workerId, allowMemberMentions),
+    );
+    if (!mountedRef.current) return;
+    setBusyAction(null);
+    if (!outcome.ok) {
+      setErrorMessage(pavraFamilyChatErrorMessage(familyErrorCode(outcome.error), m));
     }
   };
 
@@ -291,6 +374,94 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
                 </Text>
               </View>
             )}
+          </SettingsSection>
+        ) : null}
+
+        {isGroupOrTopic && (canManageWorkers || attachedWorkers.length > 0) ? (
+          <SettingsSection title={copy.namedWorkers} footer={copy.roomWorkersHint}>
+            {attachedWorkers.length === 0 ? (
+              <View className="px-4 py-3">
+                <Text textRole="footnote" className="text-foreground-muted">
+                  {copy.noRoomWorkers}
+                </Text>
+              </View>
+            ) : (
+              attachedWorkers.map((worker, index) => (
+                <View
+                  key={worker.workerId}
+                  className={cn("gap-2 px-4 py-3", index > 0 && "border-t border-border-subtle")}
+                >
+                  <View className="flex-row items-center justify-between gap-3">
+                    <View className="min-w-0 flex-1 flex-row items-center gap-3">
+                      <View className="size-8 items-center justify-center rounded-full bg-primary/15">
+                        <SymbolView
+                          name="terminal"
+                          size={16}
+                          tintColorClassName="accent-primary-text"
+                        />
+                      </View>
+                      <View className="min-w-0 flex-1">
+                        <Text
+                          textRole="body"
+                          className="font-t3-medium text-foreground"
+                          numberOfLines={1}
+                        >
+                          @{worker.workerName}
+                        </Text>
+                        <Text
+                          textRole="caption"
+                          className="text-foreground-muted"
+                          numberOfLines={1}
+                        >
+                          {worker.machineName}
+                        </Text>
+                      </View>
+                    </View>
+                    {canManageWorkers ? (
+                      <Button
+                        size="compact"
+                        tone="text"
+                        label={copy.removeWorker}
+                        loading={busyAction === `remove-worker:${worker.workerId}`}
+                        disabled={busyAction !== null}
+                        onPress={() => void handleRemoveWorker(worker.workerId)}
+                      />
+                    ) : (
+                      <View className="rounded-full bg-subtle px-2 py-0.5">
+                        <Text textRole="caption" className="text-foreground-muted">
+                          {worker.allowMemberMentions
+                            ? copy.membersCanMention
+                            : copy.ownerOnlyTrigger}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                  {canManageWorkers && hasFamilyMembers ? (
+                    <View className="border-t border-border-subtle pt-1">
+                      <ListToggleRow
+                        icon="person.2"
+                        label={copy.allowMemberMentions}
+                        value={worker.allowMemberMentions}
+                        disabled={busyAction !== null}
+                        onValueChange={(next) =>
+                          void handleToggleWorkerMemberMentions(worker.workerId, next)
+                        }
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              ))
+            )}
+            {canManageWorkers ? (
+              <ListActionRow
+                icon="plus"
+                label={copy.addWorker}
+                disabled={
+                  busyAction !== null || attachedWorkers.length >= PAVRA_FAMILY_ROOM_WORKERS_MAX
+                }
+                onPress={() => void handleOpenWorkerPicker()}
+              />
+            ) : null}
           </SettingsSection>
         ) : null}
 
@@ -440,6 +611,85 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
           </SettingsSection>
         ) : null}
       </ScreenScrollView>
+
+      {workerPickerOpen ? (
+        <Sheet
+          title={copy.addWorker}
+          dismissDisabled={busyAction !== null}
+          onClose={() => setWorkerPickerOpen(false)}
+          androidInitiallyExpanded
+        >
+          <SheetScrollView
+            contentContainerStyle={{
+              paddingHorizontal: 20,
+              paddingTop: 12,
+              paddingBottom: Math.max(20, insets.bottom) + 12,
+              gap: 12,
+            }}
+          >
+            {loadingWorkers ? (
+              <View className="items-center gap-2 py-8">
+                <AppActivityIndicator />
+                <Text textRole="footnote" className="text-foreground-muted">
+                  <T>Loading named workers…</T>
+                </Text>
+              </View>
+            ) : (
+              (() => {
+                const attachedIds = new Set(attachedWorkers.map((w) => w.workerId));
+                const available = attachableWorkers.filter((w) => !attachedIds.has(w.workerId));
+                return available.length === 0 ? (
+                  <Text textRole="footnote" className="py-4 text-center text-foreground-muted">
+                    {copy.noAttachableWorkers}
+                  </Text>
+                ) : (
+                  <View className="overflow-hidden rounded-2xl border border-border bg-grouped-card">
+                    {available.map((worker, index) => (
+                      <Pressable
+                        key={worker.workerId}
+                        accessibilityRole="button"
+                        disabled={busyAction !== null}
+                        onPress={() => void handleAddWorker(worker.workerId)}
+                        className={cn(
+                          "min-h-[54px] flex-row items-center justify-between gap-3 px-4 py-2.5 active:opacity-70",
+                          index > 0 && "border-t border-border-subtle",
+                        )}
+                      >
+                        <View className="min-w-0 flex-1 flex-row items-center gap-3">
+                          <View className="size-8 items-center justify-center rounded-full bg-subtle">
+                            <SymbolView
+                              name="terminal"
+                              size={16}
+                              tintColorClassName="accent-icon"
+                            />
+                          </View>
+                          <View className="min-w-0 flex-1">
+                            <Text
+                              textRole="body"
+                              className="font-t3-medium text-foreground"
+                              numberOfLines={1}
+                            >
+                              @{worker.workerName}
+                            </Text>
+                            <Text
+                              textRole="caption"
+                              className="text-foreground-muted"
+                              numberOfLines={1}
+                            >
+                              {worker.machineName}
+                            </Text>
+                          </View>
+                        </View>
+                        <SymbolView name="plus" size={16} tintColorClassName="accent-primary" />
+                      </Pressable>
+                    ))}
+                  </View>
+                );
+              })()
+            )}
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
 
       {topicSheetOpen && room !== null && controller !== null ? (
         <FamilyCreateRoomSheet

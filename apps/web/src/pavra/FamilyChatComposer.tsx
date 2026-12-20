@@ -19,7 +19,7 @@ import {
 } from "@t3tools/contracts";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { AtSignIcon, BotIcon, SendHorizontalIcon, XIcon } from "lucide-react";
+import { AtSignIcon, BotIcon, CpuIcon, SendHorizontalIcon, XIcon } from "lucide-react";
 import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { Badge } from "~/components/ui/badge";
@@ -54,9 +54,11 @@ function permittedCandidatesForRoom(
   const allowPavra =
     room.kind === "direct-pavra" ||
     ((room.kind === "group" || room.kind === "topic") && room.assistantEnabled);
+  const allowWorkers = room.kind === "group" || room.kind === "topic";
   return candidates.filter((candidate) => {
     if (candidate.target.kind === "machine") return false;
     if (candidate.target.kind === "pavra") return allowPavra;
+    if (candidate.target.kind === "worker") return allowWorkers && candidate.invocable;
     return true;
   });
 }
@@ -239,11 +241,14 @@ export function FamilyChatComposer({
   };
 
   const canSend = !disabled && text.trim().length > 0;
+  const hasInvocableWorkers = permittedCandidates.some(
+    (candidate) => candidate.target.kind === "worker",
+  );
   const placeholderText =
     room.kind === "direct-pavra"
       ? gt`Message Pavra…`
-      : room.assistantEnabled
-        ? gt`Write a message, or use @ to mention someone or Pavra…`
+      : room.assistantEnabled || hasInvocableWorkers
+        ? gt`Write a message, or use @ to mention someone or an agent…`
         : gt`Write a message…`;
 
   return (
@@ -276,16 +281,32 @@ export function FamilyChatComposer({
               >
                 {candidate.target.kind === "pavra" ? (
                   <AssistantAvatar className="size-7 shrink-0 rounded-full" />
+                ) : candidate.target.kind === "worker" ? (
+                  <span
+                    aria-hidden
+                    className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-info/30 bg-info/10 text-info-foreground"
+                  >
+                    <CpuIcon className="size-3.5" />
+                  </span>
                 ) : (
                   <FamilyAvatarBadge avatar={candidate.avatar} size="sm" />
                 )}
-                <span
-                  className="min-w-0 flex-1 truncate font-medium"
-                  dir={textDirection(candidate.label)}
-                >
-                  {candidate.label}
-                </span>
-                {isAi ? (
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate font-medium" dir={textDirection(candidate.label)}>
+                    {candidate.label}
+                  </span>
+                  {candidate.target.kind === "worker" && candidate.machineName ? (
+                    <span className="block truncate text-2xs text-muted-foreground">
+                      {candidate.machineName}
+                    </span>
+                  ) : null}
+                </div>
+                {candidate.target.kind === "worker" ? (
+                  <Badge size="sm" variant="info">
+                    <CpuIcon aria-hidden />
+                    {copy.workerBadge}
+                  </Badge>
+                ) : isAi ? (
                   <Badge size="sm" variant="info">
                     <BotIcon aria-hidden />
                     <T context="badge indicating an AI mention target that triggers a reply">
@@ -347,7 +368,11 @@ export function FamilyChatComposer({
                   size="default"
                   variant={isAi ? "info" : "secondary"}
                 >
-                  {isAi ? <BotIcon aria-hidden /> : null}
+                  {mention.target.kind === "worker" ? (
+                    <CpuIcon aria-hidden />
+                  ) : isAi ? (
+                    <BotIcon aria-hidden />
+                  ) : null}
                   <span>@{mention.displayLabel}</span>
                   <button
                     type="button"

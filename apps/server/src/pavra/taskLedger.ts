@@ -32,6 +32,8 @@ const PAVRA_TASK_DELIVERY_MAX_BLOCKS = Math.ceil(
 );
 
 const taskText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8000));
+// Room-triggered worker prompts carry bounded post-join room history + safety framing (<= 24,000 chars).
+const directSendText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(24_000));
 const briefItemText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1000));
 const briefItemList = Schema.Array(briefItemText).check(Schema.isMaxLength(20));
 const providerIdText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120));
@@ -83,7 +85,7 @@ export type Worker = typeof Worker.Type;
 const DirectWorkerFollowUp = Schema.Struct({
   requestId: requestKeyText,
   key: PavraTaskId,
-  text: taskText,
+  text: directSendText,
   sentAt: IsoDateTime,
 });
 export type DirectWorkerFollowUp = typeof DirectWorkerFollowUp.Type;
@@ -155,6 +157,9 @@ const Outbox = Schema.Struct({
   activeRequestKey: Schema.optionalKey(PavraTaskId),
   pendingSendKey: Schema.optionalKey(PavraTaskId),
   pendingSendMinGeneration: Schema.optionalKey(NonNegativeInt),
+  // When matching `activeRequestKey`, suppresses posting completion back into the owner's personal chat
+  // because the follow-up originated from a family/collaboration room `@workerName` invocation.
+  silentReturnKey: Schema.optionalKey(PavraTaskId),
   verbatimUserExcerpt: Schema.optionalKey(taskText),
   constraints: Schema.optionalKey(briefItemList),
   acceptance: Schema.optionalKey(briefItemList),
@@ -204,7 +209,7 @@ export const directSendRequestSchema = Schema.Struct({
   action: Schema.Literal("directSend"),
   id: PavraTaskId,
   requestId: requestKeyText,
-  text: taskText,
+  text: directSendText,
 });
 export type DirectSendRequest = typeof directSendRequestSchema.Type;
 

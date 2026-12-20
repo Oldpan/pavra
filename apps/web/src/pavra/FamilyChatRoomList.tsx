@@ -12,6 +12,7 @@ import { T, useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,
   BotIcon,
+  CpuIcon,
   HashIcon,
   MessageSquarePlusIcon,
   PlusIcon,
@@ -238,6 +239,13 @@ export function FamilyChatRoomList({
                           room.assistantEnabled ? (
                             <BotIcon
                               aria-label={gt`Pavra enabled`}
+                              className="size-3 shrink-0 text-info-foreground"
+                            />
+                          ) : null}
+                          {(room.kind === "group" || room.kind === "topic") &&
+                          (room.workers?.length ?? 0) > 0 ? (
+                            <CpuIcon
+                              aria-label={copy.namedWorkers}
                               className="size-3 shrink-0 text-info-foreground"
                             />
                           ) : null}

@@ -1,5 +1,6 @@
 import type {
   PavraFamilyErrorCode,
+  PavraFamilyInvocation,
   PavraFamilyInvocationStatus,
   PavraFamilyRoomKind,
 } from "@t3tools/contracts";
@@ -64,11 +65,33 @@ export function pavraFamilyChatRoomKindLabel(
   return resolve(ROOM_KIND_LABELS[kind]);
 }
 
-export function pavraFamilyChatInvocationStatusLabel(
+function pavraFamilyChatInvocationStatusLabel(
   status: PavraFamilyInvocationStatus,
   resolve: M = mSource,
 ): string {
   return resolve(INVOCATION_STATUS_LABELS[status]);
+}
+
+export function pavraFamilyChatInvocationStatusText(
+  invocation: Pick<PavraFamilyInvocation, "status" | "targetKind" | "workerName">,
+  resolve: M = mSource,
+): string {
+  if (invocation.targetKind !== "worker" || !invocation.workerName) {
+    return pavraFamilyChatInvocationStatusLabel(invocation.status, resolve);
+  }
+  const worker = invocation.workerName;
+  switch (invocation.status) {
+    case "queued":
+      return resolve(msg({ context: "named worker reply queued" })`Waiting for ${{ worker }}…`);
+    case "running":
+      return resolve(
+        msg({ context: "named worker generating a reply" })`${{ worker }} is replying…`,
+      );
+    case "completed":
+      return resolve(INVOCATION_STATUS_LABELS.completed);
+    case "failed":
+      return resolve(msg({ context: "named worker reply failed" })`${{ worker }} could not reply`);
+  }
 }
 
 export function pavraFamilyChatConnectionLabel(
@@ -100,6 +123,33 @@ export function pavraFamilyChatCopy(resolve: M = mSource) {
     familyChats: resolve(msg("Family chats")),
     askPavra: resolve(msg("Ask Pavra")),
     ownerBadge: resolve(msg({ context: "badge identifying the family host owner" })`Owner`),
+    workerBadge: resolve(
+      msg({ context: "badge identifying an attached named child worker" })`Worker`,
+    ),
+    namedWorkers: resolve(msg("Named workers")),
+    addWorker: resolve(
+      msg({ context: "verb, attaches a named worker to a chat room" })`Add worker`,
+    ),
+    removeWorker: resolve(
+      msg({ context: "verb, removes a named worker from a chat room" })`Remove`,
+    ),
+    allowMemberMentions: resolve(msg("Allow members to @")),
+    ownerOnlyTrigger: resolve(msg("Owner only")),
+    membersCanMention: resolve(msg("Members can @")),
+    noAttachableWorkers: resolve(
+      msg(
+        "No named workers available yet. Ask your personal assistant to dispatch a named worker first.",
+      ),
+    ),
+    noRoomWorkers: resolve(msg("No named workers in this room yet.")),
+    roomWorkersHint: resolve(
+      msg(
+        "Workers only see messages sent after they join this room. Approvals stay on the host machine for the owner.",
+      ),
+    ),
+    ownerCollabGroupHint: resolve(
+      msg("Leave family members unselected to create a private room for you and named workers."),
+    ),
     sentReceipt: resolve(msg({ context: "message delivery receipt" })`Sent`),
     readReceipt: resolve(msg({ context: "message read receipt" })`Read`),
     newMessages: resolve(msg("New messages")),

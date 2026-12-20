@@ -22,18 +22,21 @@ import {
   PAVRA_FAMILY_ROOM_MESSAGES_MAX,
   PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
   PAVRA_FAMILY_ROOM_TITLE_MAX,
+  PAVRA_FAMILY_ROOM_WORKERS_MAX,
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_SEED_QUOTE_MAX_CHARS,
   PAVRA_FAMILY_SHARED_EXCERPTS_MAX,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PAVRA_FAMILY_SHARED_FILE_MIME_TYPES,
   PAVRA_FAMILY_SHARED_FILES_MAX,
+  PAVRA_FAMILY_WORKERS_CAPABILITY,
   PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
   PAVRA_FAMILY_WS_CLOSE_REPLACED,
   PAVRA_FAMILY_WS_CLOSE_REVOKED,
   PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
   PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES,
   PavraFamilyActorRef,
+  PavraFamilyAttachableWorker,
   PavraFamilyChatEvent,
   PavraFamilyChatMemberCommand,
   PavraFamilyChatMemberResult,
@@ -49,6 +52,7 @@ import {
   PavraFamilyRoomDetail,
   PavraFamilyRoomOrigin,
   PavraFamilyRoomSummary,
+  PavraFamilyRoomWorker,
   PavraFamilySharedFile,
   PavraFamilyWsClientFrame,
   PavraFamilyWsServerFrame,
@@ -1009,6 +1013,244 @@ describe("Pavra family chat contracts", () => {
             },
             invites: [],
             chatSupported: true,
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("validates Phase 2 named worker mentions, zero-mention worker replies, owner-only worker commands, and safe projections", () => {
+    const WORKER_1 = "e".repeat(64);
+    const WORKER_2 = "f".repeat(64);
+    const decodeAttachable = Schema.decodeUnknownExit(PavraFamilyAttachableWorker);
+    const decodeRoomWorker = Schema.decodeUnknownExit(PavraFamilyRoomWorker);
+
+    const validAttachable = {
+      workerId: WORKER_1,
+      workerName: "前端",
+      machineName: "MacBook Pro",
+      status: "completed" as const,
+      kind: "project" as const,
+    };
+    expect(Exit.isSuccess(decodeAttachable(validAttachable, STRICT))).toBe(true);
+    for (const leaky of [
+      { ...validAttachable, workspaceRoot: "/Users/owner/secret" },
+      { ...validAttachable, projectId: "proj-1" },
+      { ...validAttachable, threadId: "pavra-worker-1" },
+      { ...validAttachable, machineId: HOST_ID },
+      { ...validAttachable, pendingAttention: "approval" },
+    ]) {
+      expect(Exit.isFailure(decodeAttachable(leaky, STRICT))).toBe(true);
+    }
+
+    const validRoomWorker = {
+      workerId: WORKER_1,
+      workerName: "前端",
+      machineName: "MacBook Pro",
+      allowMemberMentions: false,
+      joinedAfterSeq: 4,
+      joinedAt: NOW_UTC,
+    };
+    expect(Exit.isSuccess(decodeRoomWorker(validRoomWorker, STRICT))).toBe(true);
+    expect(
+      Exit.isFailure(decodeRoomWorker({ ...validRoomWorker, threadId: "pavra-worker-1" }, STRICT)),
+    ).toBe(true);
+
+    expect(
+      Exit.isSuccess(
+        decodeMemberCommand(
+          {
+            command: "sendMessage",
+            roomId: ROOM_1,
+            clientMessageId: CLIENT_MSG_1,
+            text: "@前端 @小明 请看一下",
+            mentions: [
+              { target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 },
+              { target: { kind: "human", actorId: MEMBER_1 }, offset: 4, length: 3 },
+            ],
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+    for (const multiAi of [
+      {
+        text: "@Pavra @前端",
+        mentions: [
+          { target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 },
+          { target: { kind: "worker", workerId: WORKER_1 }, offset: 7, length: 3 },
+        ],
+      },
+      {
+        text: "@前端 @测试",
+        mentions: [
+          { target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 },
+          { target: { kind: "worker", workerId: WORKER_2 }, offset: 4, length: 3 },
+        ],
+      },
+    ]) {
+      expect(
+        Exit.isFailure(
+          decodeMemberCommand(
+            {
+              command: "sendMessage",
+              roomId: ROOM_1,
+              clientMessageId: CLIENT_MSG_1,
+              ...multiAi,
+            },
+            STRICT,
+          ),
+        ),
+      ).toBe(true);
+    }
+
+    // Worker author messages enforce zero mentions (zero recursive loops).
+    const workerAuthor = {
+      kind: "worker" as const,
+      id: WORKER_1,
+      name: "前端",
+      avatar: null,
+      machineName: "MacBook Pro",
+    };
+    expect(
+      Exit.isSuccess(
+        decodeMessage({ ...SAMPLE_MESSAGE, author: workerAuthor, mentions: [] }, STRICT),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isSuccess(
+        decodeMessage(
+          {
+            ...SAMPLE_MESSAGE,
+            author: { kind: "worker" as const, id: WORKER_1, name: "前端", avatar: null },
+            mentions: [],
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeMessage(
+          {
+            ...SAMPLE_MESSAGE,
+            author: workerAuthor,
+            mentions: [
+              {
+                target: { kind: "worker", workerId: WORKER_2 },
+                displayLabel: "测试",
+                offset: 0,
+                length: 3,
+              },
+            ],
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+
+    // Worker invocations carry workerId + workerName; pavra invocations reject them.
+    expect(
+      Exit.isSuccess(
+        decodeInvocation(
+          {
+            ...SAMPLE_INVOCATION,
+            targetKind: "worker",
+            workerId: WORKER_1,
+            workerName: "前端",
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(decodeInvocation({ ...SAMPLE_INVOCATION, targetKind: "worker" }, STRICT)),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeInvocation(
+          { ...SAMPLE_INVOCATION, targetKind: "pavra", workerId: WORKER_1, workerName: "前端" },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+
+    // Room summary allows optional workers (<= 8 unique).
+    expect(
+      Exit.isSuccess(
+        decodeRoomSummary({ ...SAMPLE_ROOM_SUMMARY, workers: [validRoomWorker] }, STRICT),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeRoomSummary(
+          { ...SAMPLE_ROOM_SUMMARY, workers: [validRoomWorker, validRoomWorker] },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decodeRoomSummary(
+          {
+            ...SAMPLE_ROOM_SUMMARY,
+            workers: Array.from({ length: PAVRA_FAMILY_ROOM_WORKERS_MAX + 1 }, (_, i) => ({
+              ...validRoomWorker,
+              workerId: i.toString(16).padStart(64, "0"),
+              workerName: `w-${i}`,
+            })),
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+
+    const ownerWorkerCommands = [
+      { command: "listAttachableWorkers" },
+      { command: "addRoomWorker", roomId: ROOM_1, workerId: WORKER_1 },
+      { command: "addRoomWorker", roomId: ROOM_1, workerId: WORKER_1, allowMemberMentions: true },
+      { command: "removeRoomWorker", roomId: ROOM_1, workerId: WORKER_1 },
+      {
+        command: "setRoomWorkerPermissions",
+        roomId: ROOM_1,
+        workerId: WORKER_1,
+        allowMemberMentions: true,
+      },
+    ];
+    for (const payload of ownerWorkerCommands) {
+      expect(Exit.isFailure(decodeMemberCommand(payload, STRICT))).toBe(true);
+      expect(
+        Exit.isFailure(decodeWsClientFrame({ type: "req", requestId: REQ_1, payload }, STRICT)),
+      ).toBe(true);
+      expect(Exit.isSuccess(decodeOwnerCommand(payload, STRICT))).toBe(true);
+    }
+
+    expect(
+      Exit.isSuccess(
+        decodeOwnerResult({ command: "listAttachableWorkers", workers: [validAttachable] }, STRICT),
+      ),
+    ).toBe(true);
+    for (const cmd of ["addRoomWorker", "removeRoomWorker", "setRoomWorkerPermissions"] as const) {
+      expect(
+        Exit.isSuccess(
+          decodeOwnerResult(
+            { command: cmd, room: { ...SAMPLE_ROOM_DETAIL, workers: [validRoomWorker] } },
+            STRICT,
+          ),
+        ),
+      ).toBe(true);
+    }
+
+    expect(
+      Exit.isSuccess(
+        decodeWsServerFrame(
+          {
+            type: "challenge",
+            protocolVersion: 1,
+            capabilities: [PAVRA_FAMILY_CHAT_CAPABILITY, PAVRA_FAMILY_WORKERS_CAPABILITY],
+            hostId: HOST_ID,
+            nonce: NONCE,
           },
           STRICT,
         ),

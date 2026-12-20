@@ -109,6 +109,7 @@ const SPARK_COORDINATOR: FamilyCoordinatorHost = {
   relayHost: null,
   legacy: false,
   chatSupported: true,
+  workersSupported: true,
   gatewaySupported: true,
   status: "eligible",
 };

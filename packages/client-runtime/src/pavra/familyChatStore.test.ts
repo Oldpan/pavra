@@ -926,4 +926,184 @@ describe("createFamilyChatController", () => {
 
     controller.dispose();
   });
+
+  it("manages room workers on owner controller, blocks worker commands on member controller, and syncs live worker mention candidates", async () => {
+    const WORKER_1 = "1".repeat(64);
+    const attachedWorker = {
+      workerId: WORKER_1,
+      workerName: "前端",
+      machineName: "Mac",
+      allowMemberMentions: false,
+      joinedAfterSeq: 5,
+      joinedAt: T3,
+    };
+
+    const ownerTransport = new FakeFamilyChatTransport({
+      role: "owner",
+      initialState: "connected",
+      handler: async (command): Promise<PavraFamilyChatOwnerResult> => {
+        if (command.command === "sync") {
+          return {
+            command: "sync",
+            selfActorId: "owner",
+            directory: DIRECTORY,
+            rooms: [ROOM_GROUP_SUMMARY],
+            readCursors: [],
+            activeInvocations: [],
+          };
+        }
+        if (command.command === "listAttachableWorkers") {
+          return {
+            command: "listAttachableWorkers",
+            workers: [
+              {
+                workerId: WORKER_1,
+                workerName: "前端",
+                machineName: "Mac",
+                status: "completed",
+                kind: "project",
+              },
+            ],
+          };
+        }
+        if (command.command === "addRoomWorker") {
+          return {
+            command: "addRoomWorker",
+            room: {
+              ...ROOM_GROUP_DETAIL,
+              workers: [attachedWorker],
+              mentionCandidates: [
+                ...ROOM_GROUP_DETAIL.mentionCandidates,
+                {
+                  target: { kind: "worker", workerId: WORKER_1 },
+                  label: "前端",
+                  avatar: null,
+                  invocable: true,
+                  machineName: "Mac",
+                },
+              ],
+            },
+          };
+        }
+        if (command.command === "setRoomWorkerPermissions") {
+          return {
+            command: "setRoomWorkerPermissions",
+            room: {
+              ...ROOM_GROUP_DETAIL,
+              workers: [{ ...attachedWorker, allowMemberMentions: command.allowMemberMentions }],
+            },
+          };
+        }
+        if (command.command === "removeRoomWorker") {
+          return {
+            command: "removeRoomWorker",
+            room: { ...ROOM_GROUP_DETAIL },
+          };
+        }
+        throw new PavraFamilyError({ code: "invalid" });
+      },
+    });
+    const ownerController = createFamilyChatController({ transport: ownerTransport });
+    await ownerController.sync();
+
+    const listed = await ownerController.listAttachableWorkers();
+    expect(listed.workers).toHaveLength(1);
+
+    await ownerController.addRoomWorker({ roomId: ROOM_GROUP, workerId: WORKER_1 });
+    expect(ownerController.getSnapshot().roomsById[ROOM_GROUP]?.workers).toEqual([attachedWorker]);
+
+    await ownerController.setRoomWorkerPermissions(ROOM_GROUP, WORKER_1, true);
+    expect(
+      ownerController.getSnapshot().roomsById[ROOM_GROUP]?.workers?.[0]?.allowMemberMentions,
+    ).toBe(true);
+
+    // Removing the last worker clears `workers` via both mutation response and room.upsert.
+    await ownerController.removeRoomWorker(ROOM_GROUP, WORKER_1);
+    expect(ownerController.getSnapshot().roomsById[ROOM_GROUP]?.workers).toBeUndefined();
+    ownerController.dispose();
+
+    // Member controller refuses owner-only worker commands and syncs member-visible worker candidates on room.upsert.
+    const memberTransport = new FakeFamilyChatTransport({
+      role: "member",
+      handler: async (command): Promise<PavraFamilyChatOwnerResult> => {
+        if (command.command === "sync") {
+          return {
+            command: "sync",
+            selfActorId: MEMBER_ALICE,
+            directory: DIRECTORY,
+            rooms: [ROOM_GROUP_SUMMARY],
+            readCursors: [],
+            activeInvocations: [],
+          };
+        }
+        if (command.command === "getMessages") {
+          return {
+            command: "getMessages",
+            room: ROOM_GROUP_DETAIL,
+            messages: [],
+            invocations: [],
+            hasMore: false,
+            nextBeforeSeq: null,
+          };
+        }
+        throw new PavraFamilyError({ code: "invalid" });
+      },
+    });
+    const memberController = createFamilyChatController({ transport: memberTransport });
+    memberTransport.setState("connected");
+    await flushMicrotasks();
+    await memberController.openRoom(ROOM_GROUP);
+
+    await expect(memberController.listAttachableWorkers()).rejects.toMatchObject({
+      code: "denied",
+    });
+    await expect(
+      memberController.addRoomWorker({ roomId: ROOM_GROUP, workerId: WORKER_1 }),
+    ).rejects.toMatchObject({ code: "denied" });
+    await expect(memberController.removeRoomWorker(ROOM_GROUP, WORKER_1)).rejects.toMatchObject({
+      code: "denied",
+    });
+    await expect(
+      memberController.setRoomWorkerPermissions(ROOM_GROUP, WORKER_1, true),
+    ).rejects.toMatchObject({ code: "denied" });
+
+    // room.upsert with allowMemberMentions: false hides worker from member mentionCandidates.
+    memberTransport.emitEvent({
+      type: "room.upsert",
+      room: { ...ROOM_GROUP_SUMMARY, workers: [attachedWorker] },
+    });
+    expect(
+      memberController
+        .getSnapshot()
+        .roomDetailsById[ROOM_GROUP]?.mentionCandidates.some((c) => c.target.kind === "worker"),
+    ).toBe(false);
+
+    // room.upsert flipping allowMemberMentions: true exposes worker immediately!
+    memberTransport.emitEvent({
+      type: "room.upsert",
+      room: {
+        ...ROOM_GROUP_SUMMARY,
+        workers: [{ ...attachedWorker, allowMemberMentions: true }],
+      },
+    });
+    expect(
+      memberController
+        .getSnapshot()
+        .roomDetailsById[ROOM_GROUP]?.mentionCandidates.filter((c) => c.target.kind === "worker")
+        .map((c) => c.label),
+    ).toEqual(["前端"]);
+
+    // room.upsert omitting workers (last worker removed) clears room.workers & mention candidate!
+    memberTransport.emitEvent({
+      type: "room.upsert",
+      room: ROOM_GROUP_SUMMARY,
+    });
+    expect(memberController.getSnapshot().roomDetailsById[ROOM_GROUP]?.workers).toBeUndefined();
+    expect(
+      memberController
+        .getSnapshot()
+        .roomDetailsById[ROOM_GROUP]?.mentionCandidates.some((c) => c.target.kind === "worker"),
+    ).toBe(false);
+    memberController.dispose();
+  });
 });

@@ -52,6 +52,7 @@ const EMPTY_FAMILY_CHAT_SNAPSHOT: FamilyChatSnapshot = Object.freeze({
   role: "member",
   connectionState: "offline",
   chatSupported: true,
+  workersSupported: false,
   synced: false,
   syncing: false,
   syncErrorCode: null,
@@ -93,6 +94,7 @@ export interface OwnerFamilyChatControllerFactoryInput {
   readonly environmentId: EnvironmentId;
   readonly hostId: string | null;
   readonly chatSupported: boolean;
+  readonly workersSupported?: boolean | undefined;
 }
 
 export interface FamilyChatRuntimeContextValue {
@@ -102,6 +104,7 @@ export interface FamilyChatRuntimeContextValue {
   readonly acquireOwnerController?: (input: OwnerFamilyChatControllerFactoryInput) => {
     readonly controller: FamilyChatController;
     readonly setChatSupported?: (supported: boolean) => void;
+    readonly setWorkersSupported?: (supported: boolean) => void;
     readonly release: () => void;
   };
 }
@@ -181,6 +184,7 @@ function ownerControllerKey(environmentId: EnvironmentId, hostId: string | null)
 function acquireBrowserOwnerFamilyChatController(input: OwnerFamilyChatControllerFactoryInput): {
   readonly controller: FamilyChatController;
   readonly setChatSupported: (supported: boolean) => void;
+  readonly setWorkersSupported: (supported: boolean) => void;
   readonly release: () => void;
 } {
   const key = ownerControllerKey(input.environmentId, input.hostId);
@@ -188,6 +192,7 @@ function acquireBrowserOwnerFamilyChatController(input: OwnerFamilyChatControlle
   if (entry === undefined) {
     const transport = createOwnerFamilyChatTransport({
       chatSupported: input.chatSupported,
+      workersSupported: input.workersSupported ?? false,
       executeCommand: (command, options) =>
         executeOwnerFamilyChatCommand(
           input.registry,
@@ -208,6 +213,7 @@ function acquireBrowserOwnerFamilyChatController(input: OwnerFamilyChatControlle
     sharedOwnerControllers.set(key, entry);
   } else {
     entry.transport.setChatSupported(input.chatSupported);
+    entry.transport.setWorkersSupported(input.workersSupported ?? false);
   }
   entry.refCount += 1;
   if (entry.refCount === 1) {
@@ -219,6 +225,9 @@ function acquireBrowserOwnerFamilyChatController(input: OwnerFamilyChatControlle
     controller: activeEntry.controller,
     setChatSupported: (supported) => {
       if (!released) activeEntry.transport.setChatSupported(supported);
+    },
+    setWorkersSupported: (supported) => {
+      if (!released) activeEntry.transport.setWorkersSupported(supported);
     },
     release: () => {
       if (released) return;
@@ -420,12 +429,14 @@ export function useMemberFamilyChatController(input: {
 interface OwnerControllerLease {
   readonly controller: FamilyChatController;
   readonly setChatSupported?: (supported: boolean) => void;
+  readonly setWorkersSupported?: (supported: boolean) => void;
 }
 
 export function useOwnerFamilyChatController(input: {
   readonly environmentId: EnvironmentId | null;
   readonly hostId: string | null;
   readonly chatSupported: boolean;
+  readonly workersSupported?: boolean | undefined;
   readonly enabled?: boolean;
 }): FamilyChatController | null {
   const registry = useContext(RegistryContext);
@@ -439,6 +450,7 @@ export function useOwnerFamilyChatController(input: {
   const activeEnvId = input.enabled === false ? null : input.environmentId;
   const activeHostId = input.enabled === false ? null : input.hostId;
   const initialChatSupported = useEffectEvent(() => input.chatSupported);
+  const initialWorkersSupported = useEffectEvent(() => input.workersSupported ?? false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- acquires a refcounted owner family-chat controller bound to the pinned coordinator
   useEffect(() => {
@@ -451,10 +463,14 @@ export function useOwnerFamilyChatController(input: {
       environmentId: activeEnvId,
       hostId: activeHostId,
       chatSupported: initialChatSupported(),
+      workersSupported: initialWorkersSupported(),
     });
     const nextLease: OwnerControllerLease = {
       controller: acquired.controller,
       ...(acquired.setChatSupported ? { setChatSupported: acquired.setChatSupported } : {}),
+      ...(acquired.setWorkersSupported
+        ? { setWorkersSupported: acquired.setWorkersSupported }
+        : {}),
     };
     box.set(nextLease);
 
@@ -476,6 +492,11 @@ export function useOwnerFamilyChatController(input: {
   useEffect(() => {
     lease?.setChatSupported?.(input.chatSupported);
   }, [input.chatSupported, lease]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- propagates live coordinator worker capability transitions to the active owner transport
+  useEffect(() => {
+    lease?.setWorkersSupported?.(input.workersSupported ?? false);
+  }, [input.workersSupported, lease]);
 
   return lease?.controller ?? null;
 }

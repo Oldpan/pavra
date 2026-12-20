@@ -7,6 +7,7 @@ import {
   PAVRA_FAMILY_FILE_PATH,
   PAVRA_FAMILY_FILE_REQ_MAX_BYTES,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
+  PAVRA_FAMILY_WORKERS_CAPABILITY,
   PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
   PAVRA_FAMILY_WS_CLOSE_REVOKED,
   PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
@@ -120,6 +121,7 @@ export interface DownloadedFamilyFile {
 
 export interface FamilyChatTransportListeners {
   readonly onStateChange?: (state: FamilyChatConnectionState) => void;
+  readonly onCapabilitiesChange?: () => void;
   readonly onEvent?: (event: PavraFamilyChatEvent) => void;
 }
 
@@ -129,6 +131,7 @@ export interface FamilyChatTransport<
   readonly role: FamilyChatTransportRole;
   readonly getState: () => FamilyChatConnectionState;
   readonly isChatSupported: () => boolean;
+  readonly isWorkersSupported?: () => boolean;
   readonly start: () => void;
   readonly stop: () => void;
   readonly reconnect: () => void;
@@ -201,6 +204,7 @@ export interface OwnerFamilyChatSubscribeHandlers {
 
 export interface OwnerFamilyChatTransportOptions {
   readonly chatSupported: boolean;
+  readonly workersSupported?: boolean | undefined;
   readonly executeCommand: (
     command: PavraFamilyChatOwnerCommand,
     options?: { readonly signal?: AbortSignal | undefined },
@@ -211,6 +215,7 @@ export interface OwnerFamilyChatTransportOptions {
 
 export interface OwnerFamilyChatTransport extends FamilyChatTransport<PavraFamilyChatOwnerCommand> {
   readonly setChatSupported: (supported: boolean) => void;
+  readonly setWorkersSupported: (supported: boolean) => void;
 }
 
 interface ValidatedOriginEndpoints {
@@ -574,6 +579,7 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
 
   let state: FamilyChatConnectionState = "offline";
   let chatSupported = true;
+  let workersSupported = false;
   let started = false;
   let revoked = false;
   let everAuthenticated = false;
@@ -681,6 +687,7 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
 
   function enterUnsupported(): void {
     chatSupported = false;
+    workersSupported = false;
     connectionGeneration += 1;
     clearReconnectTimer();
     detachSocket(1000);
@@ -979,6 +986,7 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
         scheduleReconnect();
         return;
       }
+      workersSupported = frame.capabilities.includes(PAVRA_FAMILY_WORKERS_CAPABILITY);
       void handleChallenge(socket, gen, frame.hostId, frame.nonce);
       return;
     }
@@ -1146,6 +1154,7 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
     role: "member",
     getState: () => state,
     isChatSupported: () => chatSupported,
+    isWorkersSupported: () => chatSupported && workersSupported,
     start: () => {
       if (revoked) return;
       if (started) return;
@@ -1336,6 +1345,7 @@ export function createOwnerFamilyChatTransport(
   const inFlightControllers = new Set<AbortController>();
 
   let chatSupported = options.chatSupported;
+  let workersSupported = options.workersSupported ?? false;
   let state: FamilyChatConnectionState = chatSupported ? "offline" : "unsupported";
   let started = false;
   let unsubscribeStream: (() => void) | null = null;
@@ -1346,6 +1356,12 @@ export function createOwnerFamilyChatTransport(
     state = next;
     for (const listener of Array.from(listeners)) {
       listener.onStateChange?.(next);
+    }
+  }
+
+  function emitCapabilitiesChange(): void {
+    for (const listener of Array.from(listeners)) {
+      listener.onCapabilitiesChange?.();
     }
   }
 
@@ -1450,6 +1466,7 @@ export function createOwnerFamilyChatTransport(
     role: "owner",
     getState: () => state,
     isChatSupported: () => chatSupported,
+    isWorkersSupported: () => chatSupported && workersSupported,
     setChatSupported: (supported: boolean) => {
       if (chatSupported === supported) return;
       chatSupported = supported;
@@ -1464,6 +1481,11 @@ export function createOwnerFamilyChatTransport(
       } else {
         emitState("offline");
       }
+    },
+    setWorkersSupported: (supported: boolean) => {
+      if (workersSupported === supported) return;
+      workersSupported = supported;
+      emitCapabilitiesChange();
     },
     start: () => {
       if (started) return;

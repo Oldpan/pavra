@@ -16,7 +16,7 @@ import {
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatCopy,
   pavraFamilyChatErrorMessage,
-  pavraFamilyChatInvocationStatusLabel,
+  pavraFamilyChatInvocationStatusText,
   pavraFamilyOutboxStatusLabel,
 } from "@t3tools/shared/pavra/familyChatCopy";
 import {
@@ -662,7 +662,12 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
             {messages.map((message, index) => {
               const isSelf = selfActorId !== null && message.author.id === selfActorId;
               const isPavra = message.author.kind === "pavra";
+              const isWorker = message.author.kind === "worker";
               const isOwnerAuthor = message.author.kind === "owner";
+              const workerMachineName = isWorker
+                ? (message.author.machineName ??
+                  activeRoom?.workers?.find((w) => w.workerId === message.author.id)?.machineName)
+                : undefined;
               const replied =
                 message.replyToMessageId !== null
                   ? messagesById.get(message.replyToMessageId)
@@ -709,6 +714,12 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
                           <View className="size-6 items-center justify-center rounded-full bg-subtle">
                             {isPavra ? (
                               <AssistantAvatar size={22} />
+                            ) : isWorker ? (
+                              <SymbolView
+                                name="terminal"
+                                size={14}
+                                tintColorClassName="accent-primary-text"
+                              />
                             ) : message.author.avatar ? (
                               <Text style={{ fontSize: 13 }}>{message.author.avatar}</Text>
                             ) : (
@@ -724,7 +735,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
                             className="font-t3-semibold text-foreground-muted"
                             numberOfLines={1}
                           >
-                            {message.author.name}
+                            {isWorker ? `@${message.author.name}` : message.author.name}
                           </Text>
                           {isOwnerAuthor ? (
                             <View className="rounded-full bg-subtle px-1.5 py-0.5">
@@ -741,6 +752,26 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
                                 <T>AI</T>
                               </Text>
                             </View>
+                          ) : isWorker ? (
+                            <>
+                              <View className="rounded-full bg-primary/15 px-1.5 py-0.5">
+                                <Text
+                                  textRole="caption"
+                                  className="font-t3-semibold text-primary-text"
+                                >
+                                  {copy.workerBadge}
+                                </Text>
+                              </View>
+                              {workerMachineName ? (
+                                <Text
+                                  textRole="caption"
+                                  className="text-foreground-muted"
+                                  numberOfLines={1}
+                                >
+                                  {workerMachineName}
+                                </Text>
+                              ) : null}
+                            </>
                           ) : null}
                         </View>
                       ) : null}
@@ -829,8 +860,8 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
                             }
                           >
                             {invocation.status === "failed" && invocation.errorCode !== null
-                              ? `${pavraFamilyChatInvocationStatusLabel("failed", m)} · ${pavraFamilyChatErrorMessage(invocation.errorCode, m)}`
-                              : pavraFamilyChatInvocationStatusLabel(invocation.status, m)}
+                              ? `${pavraFamilyChatInvocationStatusText(invocation, m)} · ${pavraFamilyChatErrorMessage(invocation.errorCode, m)}`
+                              : pavraFamilyChatInvocationStatusText(invocation, m)}
                           </Text>
                         </View>
                       ) : null}

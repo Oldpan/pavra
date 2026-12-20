@@ -4,11 +4,13 @@ import type {
   FamilyChatResolvedRoom,
   FamilyChatSnapshot,
 } from "@t3tools/client-runtime/pavra/familyChatStore";
-import type {
-  PavraFamilyErrorCode,
-  PavraFamilyHumanActorId,
-  PavraFamilyRoomDetail,
-  PavraFamilyRoomId,
+import {
+  PAVRA_FAMILY_ROOM_WORKERS_MAX,
+  type PavraFamilyAttachableWorker,
+  type PavraFamilyErrorCode,
+  type PavraFamilyHumanActorId,
+  type PavraFamilyRoomDetail,
+  type PavraFamilyRoomId,
 } from "@t3tools/contracts";
 import {
   pavraFamilyChatCopy,
@@ -16,7 +18,15 @@ import {
   pavraFamilyChatRoomKindLabel,
 } from "@t3tools/shared/pavra/familyChatCopy";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { BotIcon, HashIcon, LogOutIcon, UserPlusIcon } from "lucide-react";
+import {
+  BotIcon,
+  CpuIcon,
+  HashIcon,
+  LogOutIcon,
+  PlusIcon,
+  Trash2Icon,
+  UserPlusIcon,
+} from "lucide-react";
 import { useState } from "react";
 
 import { Alert, AlertDescription } from "~/components/ui/alert";
@@ -30,6 +40,7 @@ import {
   SheetPopup,
   SheetTitle,
 } from "~/components/ui/sheet";
+import { Spinner } from "~/components/ui/spinner";
 import { Switch } from "~/components/ui/switch";
 import { textDirection } from "~/textDirection";
 import { resolveFamilyRoomDisplayTitle } from "./familyLogic";
@@ -79,6 +90,11 @@ export function FamilyChatRoomInfoSheet({
   const [draftParticipantIds, setDraftParticipantIds] = useState<
     readonly PavraFamilyHumanActorId[]
   >(room.participantIds);
+  const [addingWorker, setAddingWorker] = useState(false);
+  const [attachableWorkers, setAttachableWorkers] = useState<
+    readonly PavraFamilyAttachableWorker[]
+  >([]);
+  const [loadingWorkers, setLoadingWorkers] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
 
   const displayTitle = resolveFamilyRoomDisplayTitle(
@@ -86,10 +102,14 @@ export function FamilyChatRoomInfoSheet({
     snapshot.selfActorId,
     snapshot.directoryById,
   );
-  const canToggleAssistant =
-    role === "owner" && (room.kind === "group" || room.kind === "topic") && !room.readOnly;
+  const isGroupOrTopic = room.kind === "group" || room.kind === "topic";
+  const attachedWorkers = room.workers ?? [];
+  const hasFamilyMembers = room.participantIds.some((id) => id !== "owner");
+  const canToggleAssistant = role === "owner" && isGroupOrTopic && !room.readOnly;
+  const canManageWorkers =
+    role === "owner" && isGroupOrTopic && !room.readOnly && snapshot.workersSupported;
   const canEditParticipants = role === "owner" && room.kind === "group" && !room.readOnly;
-  const canLeave = room.kind === "group" || room.kind === "topic";
+  const canLeave = isGroupOrTopic;
   const canCreateTopic = !room.readOnly && room.kind !== "direct-pavra";
   const relatedTopics = snapshot.roomIds
     .map((id) => snapshot.roomsById[id])
@@ -125,7 +145,7 @@ export function FamilyChatRoomInfoSheet({
       snapshot.selfActorId !== null && !draftParticipantIds.includes(snapshot.selfActorId)
         ? [snapshot.selfActorId, ...draftParticipantIds]
         : [...draftParticipantIds];
-    if (nextIds.length < 2) {
+    if (role !== "owner" && nextIds.length < 2) {
       setErrorText(gt`Keep at least one other member in the group.`);
       return;
     }
@@ -138,6 +158,65 @@ export function FamilyChatRoomInfoSheet({
       return;
     }
     setEditingParticipants(false);
+  };
+
+  const handleOpenWorkerPicker = async () => {
+    if (busyAction !== null || loadingWorkers) return;
+    setAddingWorker(true);
+    setLoadingWorkers(true);
+    setErrorText(null);
+    const outcome = await controller.listAttachableWorkers().then(
+      (result) => ({ ok: true as const, workers: result.workers }),
+      (error: unknown) => ({ ok: false as const, code: familyErrorCode(error) }),
+    );
+    setLoadingWorkers(false);
+    if (!outcome.ok) {
+      setErrorText(pavraFamilyChatErrorMessage(outcome.code, m));
+      return;
+    }
+    setAttachableWorkers(outcome.workers);
+  };
+
+  const handleAddWorker = async (workerId: string) => {
+    if (busyAction !== null) return;
+    setBusyAction(`add-worker:${workerId}`);
+    setErrorText(null);
+    const outcome = await settleAction(() =>
+      controller.addRoomWorker({ roomId: room.id, workerId, allowMemberMentions: false }),
+    );
+    setBusyAction(null);
+    if (!outcome.ok) {
+      setErrorText(pavraFamilyChatErrorMessage(outcome.code, m));
+      return;
+    }
+    setAddingWorker(false);
+  };
+
+  const handleRemoveWorker = async (workerId: string) => {
+    if (busyAction !== null) return;
+    setBusyAction(`remove-worker:${workerId}`);
+    setErrorText(null);
+    const outcome = await settleAction(() => controller.removeRoomWorker(room.id, workerId));
+    setBusyAction(null);
+    if (!outcome.ok) {
+      setErrorText(pavraFamilyChatErrorMessage(outcome.code, m));
+    }
+  };
+
+  const handleToggleWorkerMemberMentions = async (
+    workerId: string,
+    allowMemberMentions: boolean,
+  ) => {
+    if (busyAction !== null) return;
+    setBusyAction(`perm-worker:${workerId}`);
+    setErrorText(null);
+    const outcome = await settleAction(() =>
+      controller.setRoomWorkerPermissions(room.id, workerId, allowMemberMentions),
+    );
+    setBusyAction(null);
+    if (!outcome.ok) {
+      setErrorText(pavraFamilyChatErrorMessage(outcome.code, m));
+    }
   };
 
   const handleConfirmLeave = async () => {
@@ -164,6 +243,7 @@ export function FamilyChatRoomInfoSheet({
         onOpenChange={(nextOpen) => {
           if (!nextOpen && !busy) {
             setEditingParticipants(false);
+            setAddingWorker(false);
             onClose();
           }
         }}
@@ -229,6 +309,177 @@ export function FamilyChatRoomInfoSheet({
                     <T context="room setting state meaning Pavra replies are off">Off</T>
                   )}
                 </Badge>
+              </section>
+            ) : null}
+
+            {isGroupOrTopic && (canManageWorkers || attachedWorkers.length > 0) ? (
+              <section className="grid gap-2" data-family-room-workers="true">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                    {copy.namedWorkers}
+                  </h3>
+                  {canManageWorkers && !addingWorker ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={busy || attachedWorkers.length >= PAVRA_FAMILY_ROOM_WORKERS_MAX}
+                      onClick={() => void handleOpenWorkerPicker()}
+                    >
+                      <PlusIcon aria-hidden />
+                      {copy.addWorker}
+                    </Button>
+                  ) : null}
+                </div>
+
+                {addingWorker ? (
+                  <div className="grid gap-2.5 rounded-xl border border-border/80 bg-card/40 p-3">
+                    {loadingWorkers ? (
+                      <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
+                        <Spinner className="size-3.5" />
+                        <T>Loading named workers…</T>
+                      </div>
+                    ) : (
+                      (() => {
+                        const attachedIds = new Set(attachedWorkers.map((w) => w.workerId));
+                        const available = attachableWorkers.filter(
+                          (worker) => !attachedIds.has(worker.workerId),
+                        );
+                        return available.length === 0 ? (
+                          <p className="text-xs leading-relaxed text-muted-foreground">
+                            {copy.noAttachableWorkers}
+                          </p>
+                        ) : (
+                          <ul className="divide-y divide-border/70">
+                            {available.map((worker) => (
+                              <li
+                                key={worker.workerId}
+                                className="flex min-w-0 items-center justify-between gap-2 py-2 first:pt-0 last:pb-0"
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <span
+                                    aria-hidden
+                                    className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-border/70 bg-muted/60 text-muted-foreground"
+                                  >
+                                    <CpuIcon className="size-3.5" />
+                                  </span>
+                                  <div className="min-w-0">
+                                    <p
+                                      className="truncate text-sm font-medium text-foreground"
+                                      dir={textDirection(worker.workerName)}
+                                    >
+                                      @{worker.workerName}
+                                    </p>
+                                    <p className="truncate text-2xs text-muted-foreground">
+                                      {worker.machineName}
+                                    </p>
+                                  </div>
+                                </div>
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  aria-busy={busyAction === `add-worker:${worker.workerId}`}
+                                  onClick={() => void handleAddWorker(worker.workerId)}
+                                >
+                                  <PlusIcon aria-hidden />
+                                  <T context="verb, adds a worker to a room">Add</T>
+                                </Button>
+                              </li>
+                            ))}
+                          </ul>
+                        );
+                      })()
+                    )}
+                    <div className="flex justify-end">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => setAddingWorker(false)}
+                      >
+                        <T>Cancel</T>
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {attachedWorkers.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">{copy.noRoomWorkers}</p>
+                ) : (
+                  <ul className="divide-y divide-border/70 rounded-xl border border-border/80 bg-card/40">
+                    {attachedWorkers.map((worker) => (
+                      <li key={worker.workerId} className="grid gap-2 px-3 py-2.5">
+                        <div className="flex min-w-0 items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              aria-hidden
+                              className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-info/30 bg-info/10 text-info-foreground"
+                            >
+                              <CpuIcon className="size-3.5" />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className="truncate text-sm font-medium text-foreground"
+                                  dir={textDirection(worker.workerName)}
+                                >
+                                  @{worker.workerName}
+                                </span>
+                                <Badge size="sm" variant="secondary">
+                                  {worker.machineName}
+                                </Badge>
+                              </div>
+                            </div>
+                          </div>
+                          {canManageWorkers ? (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost-destructive"
+                              disabled={busy}
+                              aria-busy={busyAction === `remove-worker:${worker.workerId}`}
+                              aria-label={gt`Remove ${{ name: worker.workerName }}`}
+                              onClick={() => void handleRemoveWorker(worker.workerId)}
+                            >
+                              <Trash2Icon aria-hidden />
+                              {copy.removeWorker}
+                            </Button>
+                          ) : (
+                            <Badge
+                              size="sm"
+                              variant={worker.allowMemberMentions ? "info" : "secondary"}
+                            >
+                              {worker.allowMemberMentions
+                                ? copy.membersCanMention
+                                : copy.ownerOnlyTrigger}
+                            </Badge>
+                          )}
+                        </div>
+                        {canManageWorkers && hasFamilyMembers ? (
+                          <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-xs">
+                            <span className="text-muted-foreground">
+                              {copy.allowMemberMentions}
+                            </span>
+                            <Switch
+                              checked={worker.allowMemberMentions}
+                              disabled={busy}
+                              aria-label={gt`Allow members to mention ${{ name: worker.workerName }}`}
+                              onCheckedChange={(checked) =>
+                                void handleToggleWorkerMemberMentions(worker.workerId, checked)
+                              }
+                            />
+                          </div>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p className="text-2xs leading-relaxed text-muted-foreground">
+                  {copy.roomWorkersHint}
+                </p>
               </section>
             ) : null}
 

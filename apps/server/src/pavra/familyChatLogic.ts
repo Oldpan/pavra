@@ -23,6 +23,7 @@ import {
   type PavraFamilyRoomOrigin,
   type PavraFamilyRoomOriginSummary,
   type PavraFamilyRoomSummary,
+  type PavraFamilyRoomWorker,
   type PavraFamilySharedFileMimeType,
 } from "@t3tools/contracts";
 import { isInsideMarkdownCode } from "@t3tools/shared/composerContextReferences";
@@ -92,12 +93,46 @@ export function canonicalDmPairKey(
   return left < right ? `${left}:${right}` : `${right}:${left}`;
 }
 
+export function normalizeFamilyMentionKey(name: string): string {
+  return name.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function hasRoomWorkerNameCollision(input: {
+  readonly candidateName: string;
+  readonly existingWorkers: ReadonlyArray<Pick<PavraFamilyRoomWorker, "workerName">>;
+  readonly participantIds: ReadonlyArray<PavraFamilyHumanActorId>;
+  readonly resolveActorName: (actorId: PavraFamilyHumanActorId) => string | undefined;
+  readonly pavraDisplayName?: string;
+}): boolean {
+  const targetKey = normalizeFamilyMentionKey(input.candidateName);
+  if (targetKey.length === 0) return true;
+  if (
+    targetKey === normalizeFamilyMentionKey(input.pavraDisplayName ?? PAVRA_FAMILY_ASSISTANT_NAME)
+  ) {
+    return true;
+  }
+  for (const worker of input.existingWorkers) {
+    if (normalizeFamilyMentionKey(worker.workerName) === targetKey) {
+      return true;
+    }
+  }
+  for (const actorId of input.participantIds) {
+    const name = input.resolveActorName(actorId);
+    if (name !== undefined && normalizeFamilyMentionKey(name) === targetKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function mentionTargetKey(target: PavraFamilyMentionTarget): string {
   switch (target.kind) {
     case "human":
       return `human:${target.actorId}`;
     case "pavra":
       return `pavra:${target.targetId}`;
+    case "worker":
+      return `worker:${target.workerId}`;
     case "machine":
       return `machine:${target.machineId}`;
   }
@@ -123,6 +158,7 @@ export type MentionValidationResult =
       readonly ok: true;
       readonly mentions: readonly PavraFamilyMention[];
       readonly triggersPavra: boolean;
+      readonly triggeredWorker: PavraFamilyRoomWorker | null;
     }
   | {
       readonly ok: false;
@@ -141,6 +177,8 @@ export function validateAndStampMentions(input: {
   readonly activeParticipantIds: ReadonlySet<PavraFamilyHumanActorId>;
   readonly resolveActorName: (actorId: PavraFamilyHumanActorId) => string | undefined;
   readonly pavraDisplayName?: string;
+  readonly callerKind?: "owner" | "member";
+  readonly roomWorkers?: ReadonlyArray<PavraFamilyRoomWorker>;
 }): MentionValidationResult {
   const {
     text,
@@ -150,6 +188,8 @@ export function validateAndStampMentions(input: {
     activeParticipantIds,
     resolveActorName,
     pavraDisplayName = PAVRA_FAMILY_ASSISTANT_NAME,
+    callerKind = "member",
+    roomWorkers = [],
   } = input;
 
   if (mentions.length > PAVRA_FAMILY_MENTIONS_MAX) {
@@ -161,6 +201,7 @@ export function validateAndStampMentions(input: {
   let invocableCount = 0;
   let previousEnd = 0;
   let hasPavraMention = false;
+  let triggeredWorker: PavraFamilyRoomWorker | null = null;
 
   for (const mention of mentions) {
     const key = mentionTargetKey(mention.target);
@@ -169,11 +210,12 @@ export function validateAndStampMentions(input: {
     }
     seenTargets.add(key);
 
-    // Reject reserved Phase 4 machine targets explicitly with 403 denied.
+    // Reject reserved legacy machine targets explicitly with 403 denied.
     if (mention.target.kind === "machine") {
       return { ok: false, code: "denied" };
     }
 
+    let matchedWorker: PavraFamilyRoomWorker | undefined;
     if (mention.target.kind === "pavra") {
       invocableCount += 1;
       if (invocableCount > PAVRA_FAMILY_INVOCABLE_MENTIONS_MAX) {
@@ -186,6 +228,23 @@ export function validateAndStampMentions(input: {
         return { ok: false, code: "denied" };
       }
       hasPavraMention = true;
+    } else if (mention.target.kind === "worker") {
+      invocableCount += 1;
+      if (invocableCount > PAVRA_FAMILY_INVOCABLE_MENTIONS_MAX) {
+        return { ok: false, code: "invalid" };
+      }
+      if (roomKind !== "group" && roomKind !== "topic") {
+        return { ok: false, code: "denied" };
+      }
+      const targetWorkerId = mention.target.workerId;
+      matchedWorker = roomWorkers.find((worker) => worker.workerId === targetWorkerId);
+      if (!matchedWorker) {
+        return { ok: false, code: "denied" };
+      }
+      if (callerKind !== "owner" && !matchedWorker.allowMemberMentions) {
+        return { ok: false, code: "denied" };
+      }
+      triggeredWorker = matchedWorker;
     }
 
     const hasOffset = mention.offset !== undefined;
@@ -219,6 +278,8 @@ export function validateAndStampMentions(input: {
     let displayLabel: string;
     if (mention.target.kind === "pavra") {
       displayLabel = pavraDisplayName;
+    } else if (mention.target.kind === "worker") {
+      displayLabel = matchedWorker!.workerName;
     } else {
       if (!activeParticipantIds.has(mention.target.actorId)) {
         return { ok: false, code: "invalid" };
@@ -245,6 +306,7 @@ export function validateAndStampMentions(input: {
     ok: true,
     mentions: stamped,
     triggersPavra,
+    triggeredWorker,
   };
 }
 
@@ -254,9 +316,12 @@ export function validateCreateGroupParticipants(
   activeActorIds: ReadonlySet<PavraFamilyHumanActorId>,
 ): { readonly ok: true } | { readonly ok: false; readonly code: "invalid" } {
   const unique = new Set(participantIds);
+  // Owner can create a 0-member multi-agent collaboration group (`["owner"]`);
+  // non-owner family members must include at least one other participant.
+  const minParticipants = callerId === "owner" ? 1 : 2;
   if (
     unique.size !== participantIds.length ||
-    participantIds.length < 2 ||
+    participantIds.length < minParticipants ||
     participantIds.length > PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX ||
     !unique.has(callerId)
   ) {
@@ -487,6 +552,8 @@ export function buildMentionCandidates(input: {
   readonly participantIds: ReadonlyArray<PavraFamilyHumanActorId>;
   readonly directory: ReadonlyArray<PavraFamilyDirectoryEntry>;
   readonly pavraDisplayName?: string;
+  readonly viewerActorId?: PavraFamilyHumanActorId;
+  readonly workers?: ReadonlyArray<PavraFamilyRoomWorker>;
 }): readonly PavraFamilyMentionCandidate[] {
   const byId = new Map(input.directory.map((entry) => [entry.id, entry]));
   const candidates: PavraFamilyMentionCandidate[] = [];
@@ -500,6 +567,19 @@ export function buildMentionCandidates(input: {
       avatar: null,
       invocable: true,
     });
+  }
+  if ((input.roomKind === "group" || input.roomKind === "topic") && input.workers) {
+    const isOwnerViewer = input.viewerActorId === "owner";
+    for (const worker of input.workers) {
+      if (!isOwnerViewer && !worker.allowMemberMentions) continue;
+      candidates.push({
+        target: { kind: "worker", workerId: worker.workerId },
+        label: worker.workerName,
+        avatar: null,
+        invocable: true,
+        machineName: worker.machineName,
+      });
+    }
   }
   for (const actorId of input.participantIds) {
     const entry = byId.get(actorId);

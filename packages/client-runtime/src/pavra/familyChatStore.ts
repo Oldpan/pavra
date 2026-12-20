@@ -1,14 +1,18 @@
 // oxlint-disable effecttsgo/global-timers -- Imperative read-receipt debounce and outbox retry timers must arm and cancel synchronously on room exit, backgrounding, or revocation.
 import {
   PAVRA_FAMILY_MESSAGE_PREVIEW_MAX_CHARS,
+  type PavraFamilyChatAddRoomWorkerResult,
   type PavraFamilyChatCreateDmResult,
   type PavraFamilyChatCreateGroupResult,
   type PavraFamilyChatCreateTopicResult,
   type PavraFamilyChatEvent,
   type PavraFamilyChatLeaveRoomResult,
+  type PavraFamilyChatListAttachableWorkersResult,
   type PavraFamilyChatMessagesResult,
   type PavraFamilyChatOwnerCommand,
+  type PavraFamilyChatRemoveRoomWorkerResult,
   type PavraFamilyChatSetAssistantEnabledResult,
+  type PavraFamilyChatSetRoomWorkerPermissionsResult,
   type PavraFamilyChatShareSideChatResult,
   type PavraFamilyChatSyncResult,
   type PavraFamilyChatUpdateGroupParticipantsResult,
@@ -82,6 +86,7 @@ export interface FamilyChatSnapshot {
   readonly role: FamilyChatTransportRole;
   readonly connectionState: FamilyChatConnectionState;
   readonly chatSupported: boolean;
+  readonly workersSupported: boolean;
   readonly synced: boolean;
   readonly syncing: boolean;
   readonly syncErrorCode: PavraFamilyErrorCode | null;
@@ -170,6 +175,21 @@ export interface FamilyChatController {
     readonly assistantEnabled: boolean;
     readonly confirmed: true;
   }) => Promise<PavraFamilyChatShareSideChatResult>;
+  readonly listAttachableWorkers: () => Promise<PavraFamilyChatListAttachableWorkersResult>;
+  readonly addRoomWorker: (input: {
+    readonly roomId: PavraFamilyRoomId;
+    readonly workerId: string;
+    readonly allowMemberMentions?: boolean | undefined;
+  }) => Promise<PavraFamilyChatAddRoomWorkerResult>;
+  readonly removeRoomWorker: (
+    roomId: PavraFamilyRoomId,
+    workerId: string,
+  ) => Promise<PavraFamilyChatRemoveRoomWorkerResult>;
+  readonly setRoomWorkerPermissions: (
+    roomId: PavraFamilyRoomId,
+    workerId: string,
+    allowMemberMentions: boolean,
+  ) => Promise<PavraFamilyChatSetRoomWorkerPermissionsResult>;
   readonly sendMessage: (input: SendFamilyChatMessageInput) => FamilyChatOutboxEntry;
   readonly retryOutboxMessage: (clientMessageId: PavraFamilyClientMessageId) => boolean;
   readonly discardOutboxMessage: (clientMessageId: PavraFamilyClientMessageId) => boolean;
@@ -209,6 +229,8 @@ function cloneTarget(target: PavraFamilyMentionTarget): PavraFamilyMentionTarget
       return Object.freeze({ kind: "human", actorId: target.actorId });
     case "pavra":
       return Object.freeze({ kind: "pavra", targetId: target.targetId });
+    case "worker":
+      return Object.freeze({ kind: "worker", workerId: target.workerId });
     case "machine":
       return Object.freeze({ kind: "machine", machineId: target.machineId });
   }
@@ -244,6 +266,9 @@ function extractSummaryFromDetail(detail: PavraFamilyRoomDetail): PavraFamilyRoo
     assistantEnabled: detail.assistantEnabled,
     readOnly: detail.readOnly,
     originSummary: detail.originSummary,
+    ...(detail.workers !== undefined && detail.workers.length > 0
+      ? { workers: detail.workers }
+      : {}),
   };
 }
 
@@ -303,6 +328,20 @@ function syncRoomMentionCandidates(
         invocable: true,
       },
     );
+  }
+
+  if ((summary.kind === "group" || summary.kind === "topic") && summary.workers) {
+    const isOwnerViewer = selfActorId === "owner";
+    for (const worker of summary.workers) {
+      if (!isOwnerViewer && !worker.allowMemberMentions) continue;
+      next.push({
+        target: { kind: "worker", workerId: worker.workerId },
+        label: worker.workerName,
+        avatar: null,
+        invocable: true,
+        machineName: worker.machineName,
+      });
+    }
   }
 
   return next;
@@ -429,6 +468,7 @@ export function createFamilyChatController(
 
   let connectionState: FamilyChatConnectionState = transport.getState();
   let chatSupported = transport.isChatSupported();
+  let workersSupported = transport.isWorkersSupported?.() ?? false;
   let synced = false;
   let syncing = false;
   let syncErrorCode: PavraFamilyErrorCode | null = null;
@@ -516,6 +556,7 @@ export function createFamilyChatController(
       role: transport.role,
       connectionState,
       chatSupported,
+      workersSupported,
       synced,
       syncing,
       syncErrorCode,
@@ -596,6 +637,8 @@ export function createFamilyChatController(
 
     connectionState = nextState;
     chatSupported = nextState === "unsupported" ? false : transport.isChatSupported();
+    workersSupported =
+      nextState === "unsupported" ? false : (transport.isWorkersSupported?.() ?? false);
     synced = false;
     syncing = false;
     syncErrorCode = null;
@@ -666,8 +709,10 @@ export function createFamilyChatController(
     rawRoomsById.set(summary.id, summary);
     const existingDetail = roomDetailsById.get(summary.id);
     if (existingDetail !== undefined) {
+      // Explicitly drop prior `workers` before merging `summary` so removing the last worker clears it.
+      const { workers: _prevWorkers, ...restDetail } = existingDetail;
       roomDetailsById.set(summary.id, {
-        ...existingDetail,
+        ...restDetail,
         ...summary,
         mentionCandidates: syncRoomMentionCandidates(
           summary,
@@ -1185,6 +1230,8 @@ export function createFamilyChatController(
       }
       connectionState = nextState;
       chatSupported = nextState === "unsupported" ? false : transport.isChatSupported();
+      workersSupported =
+        nextState === "unsupported" ? false : (transport.isWorkersSupported?.() ?? false);
       if (nextState !== "connected") {
         abortOutboxRetryWaits();
         for (const id of outboxOrder) {
@@ -1211,6 +1258,14 @@ export function createFamilyChatController(
         }
       }
     },
+    onCapabilitiesChange: () => {
+      if (disposed) return;
+      const nextWorkersSupported = transport.isWorkersSupported?.() ?? false;
+      if (workersSupported !== nextWorkersSupported) {
+        workersSupported = nextWorkersSupported;
+        emit();
+      }
+    },
     onEvent: (event) => {
       applyEvent(event);
     },
@@ -1230,6 +1285,7 @@ export function createFamilyChatController(
       transport.start();
       connectionState = transport.getState();
       chatSupported = transport.isChatSupported();
+      workersSupported = transport.isWorkersSupported?.() ?? false;
       emit();
       if (connectionState === "connected") {
         if (autoSyncOnConnect) {
@@ -1246,6 +1302,7 @@ export function createFamilyChatController(
       abortAllInFlight();
       connectionState = transport.getState();
       chatSupported = transport.isChatSupported();
+      workersSupported = transport.isWorkersSupported?.() ?? false;
       emit();
     },
     reconnect: () => {
@@ -1253,6 +1310,7 @@ export function createFamilyChatController(
       transport.reconnect();
       connectionState = transport.getState();
       chatSupported = transport.isChatSupported();
+      workersSupported = transport.isWorkersSupported?.() ?? false;
       emit();
     },
     setNetworkOnline: (online: boolean) => {
@@ -1466,6 +1524,47 @@ export function createFamilyChatController(
         files: [...input.files],
         assistantEnabled: input.assistantEnabled,
         confirmed: input.confirmed,
+      });
+      upsertRoomDetail(result.room);
+      emit();
+      return result;
+    },
+    listAttachableWorkers: async () => {
+      if (transport.role !== "owner") throw familyError("denied");
+      return await runTrackedCommand({ command: "listAttachableWorkers" });
+    },
+    addRoomWorker: async (input) => {
+      if (transport.role !== "owner") throw familyError("denied");
+      const result = await runTrackedCommand({
+        command: "addRoomWorker",
+        roomId: input.roomId,
+        workerId: input.workerId,
+        ...(input.allowMemberMentions !== undefined
+          ? { allowMemberMentions: input.allowMemberMentions }
+          : {}),
+      });
+      upsertRoomDetail(result.room);
+      emit();
+      return result;
+    },
+    removeRoomWorker: async (roomId, workerId) => {
+      if (transport.role !== "owner") throw familyError("denied");
+      const result = await runTrackedCommand({
+        command: "removeRoomWorker",
+        roomId,
+        workerId,
+      });
+      upsertRoomDetail(result.room);
+      emit();
+      return result;
+    },
+    setRoomWorkerPermissions: async (roomId, workerId, allowMemberMentions) => {
+      if (transport.role !== "owner") throw familyError("denied");
+      const result = await runTrackedCommand({
+        command: "setRoomWorkerPermissions",
+        roomId,
+        workerId,
+        allowMemberMentions,
       });
       upsertRoomDetail(result.room);
       emit();

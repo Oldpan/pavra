@@ -18,7 +18,7 @@ import {
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatCopy,
   pavraFamilyChatErrorMessage,
-  pavraFamilyChatInvocationStatusLabel,
+  pavraFamilyChatInvocationStatusText,
   pavraFamilyOutboxStatusLabel,
 } from "@t3tools/shared/pavra/familyChatCopy";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
@@ -28,6 +28,7 @@ import {
   BotIcon,
   CheckCheckIcon,
   CheckIcon,
+  CpuIcon,
   DownloadIcon,
   FileTextIcon,
   HashIcon,
@@ -524,6 +525,13 @@ export function FamilyChatRoomView({
                   <T>Pavra</T>
                 </Badge>
               ) : null}
+              {(room.kind === "group" || room.kind === "topic") &&
+              (room.workers?.length ?? 0) > 0 ? (
+                <Badge size="sm" variant="secondary">
+                  <CpuIcon aria-hidden />
+                  <span>{room.workers?.length}</span>
+                </Badge>
+              ) : null}
               {room.readOnly ? (
                 <Badge size="sm" variant="warning">
                   <T>Read-only</T>
@@ -637,6 +645,11 @@ export function FamilyChatRoomView({
             const isSelf =
               snapshot.selfActorId !== null && message.author.id === snapshot.selfActorId;
             const isPavra = message.author.kind === "pavra";
+            const isWorker = message.author.kind === "worker";
+            const workerMachineName = isWorker
+              ? (message.author.machineName ??
+                room.workers?.find((w) => w.workerId === message.author.id)?.machineName)
+              : undefined;
             const replyTarget =
               message.replyToMessageId !== null
                 ? (messagesById.get(message.replyToMessageId) ?? null)
@@ -676,6 +689,13 @@ export function FamilyChatRoomView({
                     <div className="shrink-0 pt-0.5">
                       {isPavra ? (
                         <AssistantAvatar className="size-8 rounded-full" />
+                      ) : isWorker ? (
+                        <span
+                          aria-hidden
+                          className="inline-flex size-8 items-center justify-center rounded-full border border-info/30 bg-info/10 text-info-foreground"
+                        >
+                          <CpuIcon className="size-4" />
+                        </span>
                       ) : (
                         <FamilyAvatarBadge avatar={message.author.avatar} size="sm" />
                       )}
@@ -698,7 +718,7 @@ export function FamilyChatRoomView({
                         className="font-medium text-foreground"
                         dir={textDirection(message.author.name)}
                       >
-                        {message.author.name}
+                        {isWorker ? `@${message.author.name}` : message.author.name}
                       </span>
                       {message.author.kind === "owner" ? (
                         <Badge size="sm" variant="secondary">
@@ -710,6 +730,19 @@ export function FamilyChatRoomView({
                           <BotIcon aria-hidden />
                           <T>Pavra</T>
                         </Badge>
+                      ) : null}
+                      {isWorker ? (
+                        <>
+                          <Badge size="sm" variant="info">
+                            <CpuIcon aria-hidden />
+                            {copy.workerBadge}
+                          </Badge>
+                          {workerMachineName ? (
+                            <span className="text-2xs text-muted-foreground">
+                              {workerMachineName}
+                            </span>
+                          ) : null}
+                        </>
                       ) : null}
                       <time className="text-2xs tabular-nums">
                         {formatDayAwareTimestamp(message.createdAt, timestampFormat)}
@@ -738,7 +771,7 @@ export function FamilyChatRoomView({
                         "rounded-2xl px-3.5 py-2.5",
                         isSelf
                           ? "rounded-br-md bg-primary text-primary-foreground"
-                          : isPavra
+                          : isPavra || isWorker
                             ? "rounded-bl-md border border-info/25 bg-card text-foreground"
                             : "rounded-bl-md border border-border/75 bg-card text-foreground",
                       )}
@@ -795,7 +828,7 @@ export function FamilyChatRoomView({
                         ) : (
                           <AlertCircleIcon aria-hidden className="size-3.5" />
                         )}
-                        <span>{pavraFamilyChatInvocationStatusLabel(invocation.status, m)}</span>
+                        <span>{pavraFamilyChatInvocationStatusText(invocation, m)}</span>
                         {invocation.status === "failed" && invocation.errorCode !== null ? (
                           <span>· {pavraFamilyChatErrorMessage(invocation.errorCode, m)}</span>
                         ) : null}

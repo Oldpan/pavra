@@ -933,4 +933,28 @@ describe("createOwnerFamilyChatTransport", () => {
     expect(activeHandlers).toBeNull();
     transport.stop();
   });
+
+  it("tracks workersSupported capability transitions on owner transport without re-subscribing", () => {
+    const { cryptoLayer } = createNonWebCryptoProofSetup();
+    let capChanges = 0;
+    const transport = createOwnerFamilyChatTransport({
+      chatSupported: true,
+      workersSupported: false,
+      cryptoLayer,
+      executeCommand: async () => ({ ...EMPTY_SYNC_RESULT, selfActorId: "owner" }),
+      subscribeEvents: () => () => {},
+    });
+    transport.subscribe({
+      onCapabilitiesChange: () => {
+        capChanges += 1;
+      },
+    });
+    expect(transport.isWorkersSupported?.()).toBe(false);
+    transport.setWorkersSupported(true);
+    expect(transport.isWorkersSupported?.()).toBe(true);
+    expect(capChanges).toBe(1);
+    transport.setChatSupported(false);
+    expect(transport.isWorkersSupported?.()).toBe(false);
+    transport.stop();
+  });
 });

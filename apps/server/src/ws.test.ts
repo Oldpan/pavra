@@ -5792,6 +5792,7 @@ it.effect(
       const coordinatorFull = yield* getConfigFor("coordinator", allFamilyScopes);
       assert.equal(coordinatorFull.pavraFamily, true);
       assert.equal(coordinatorFull.pavraFamilyChat, true);
+      assert.equal(coordinatorFull.pavraFamilyWorkers, true);
       assert.isUndefined(coordinatorFull.pavraFleet);
       assert.equal(coordinatorFull.pavraHost?.role, "coordinator");
 
@@ -5807,7 +5808,7 @@ it.effect(
         assert.isUndefined(partial.pavraFleet);
       }
 
-      // Missing any single required scope must omit config.pavraFamily and config.pavraFamilyChat.
+      // Missing any single required scope must omit config.pavraFamily, config.pavraFamilyChat, and config.pavraFamilyWorkers.
       for (const missing of allFamilyScopes) {
         const partial = yield* getConfigFor(
           "coordinator",
@@ -5815,19 +5816,22 @@ it.effect(
         );
         assert.isUndefined(partial.pavraFamily);
         assert.isUndefined(partial.pavraFamilyChat);
+        assert.isUndefined(partial.pavraFamilyWorkers);
         assert.isUndefined(partial.pavraFleet);
       }
 
-      // Unbound hosts never advertise pavraFamily, pavraFamilyChat, or pavraFleet even with full scopes.
+      // Unbound hosts never advertise pavraFamily, pavraFamilyChat, pavraFamilyWorkers, or pavraFleet even with full scopes.
       const unboundFull = yield* getConfigFor("unbound", AuthStandardClientScopes);
       assert.isUndefined(unboundFull.pavraFamily);
       assert.isUndefined(unboundFull.pavraFamilyChat);
+      assert.isUndefined(unboundFull.pavraFamilyWorkers);
       assert.isUndefined(unboundFull.pavraFleet);
 
       // Member hosts advertise pavraFleet: "member" only when access:write is granted, never pavraFamily.
       const memberFull = yield* getConfigFor("member", AuthStandardClientScopes);
       assert.isUndefined(memberFull.pavraFamily);
       assert.isUndefined(memberFull.pavraFamilyChat);
+      assert.isUndefined(memberFull.pavraFamilyWorkers);
       assert.equal(memberFull.pavraFleet, "member");
 
       const memberReadOnly = yield* getConfigFor("member", [AuthOrchestrationReadScope]);

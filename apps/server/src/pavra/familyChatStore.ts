@@ -10,6 +10,7 @@ import {
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_ROOM_MESSAGES_MAX,
   PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
+  PAVRA_FAMILY_ROOM_WORKERS_MAX,
   PAVRA_FAMILY_SHARED_FILES_MAX,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PavraFamilyActorId,
@@ -22,6 +23,7 @@ import {
   PavraFamilyRoomKind,
   PavraFamilyRoomOrigin,
   PavraFamilyRoomTitle,
+  PavraFamilyRoomWorker,
   PavraFamilySharedFileId,
   PositiveInt,
 } from "@t3tools/contracts";
@@ -36,6 +38,7 @@ import { timingSafeEqualUtf8 } from "./familyLogic.ts";
 import {
   PAVRA_FAMILY_MAX_SETTLED_INVOCATIONS,
   PAVRA_FAMILY_ROOM_MAX_BYTES,
+  normalizeFamilyMentionKey,
   pruneStoredRoomData,
   type StoredIdempotencyEntry,
 } from "./familyChatLogic.ts";
@@ -63,6 +66,10 @@ export const StoredFamilyChatRoomSchema = Schema.Struct({
   assistantEnabled: Schema.Boolean,
   readOnly: Schema.Boolean,
   origin: PavraFamilyRoomOrigin,
+  // Optional on disk so existing v1 rooms load cleanly with default `workers: []`.
+  workers: Schema.optionalKey(
+    Schema.Array(PavraFamilyRoomWorker).check(Schema.isMaxLength(PAVRA_FAMILY_ROOM_WORKERS_MAX)),
+  ),
 });
 export type StoredFamilyChatRoom = typeof StoredFamilyChatRoomSchema.Type;
 
@@ -170,6 +177,18 @@ function validateStoredIndex(data: StoredFamilyChatIndex, coordinatorId: string)
     if (roomIds.has(room.id)) return false;
     if (!validInstant(room.createdAt) || !validInstant(room.lastActivityAt)) return false;
     if (new Set(room.participantIds).size !== room.participantIds.length) return false;
+    if (room.workers !== undefined) {
+      if (room.workers.length > PAVRA_FAMILY_ROOM_WORKERS_MAX) return false;
+      const workerIds = new Set<string>();
+      const workerNameKeys = new Set<string>();
+      for (const worker of room.workers) {
+        if (!validInstant(worker.joinedAt)) return false;
+        const nameKey = normalizeFamilyMentionKey(worker.workerName);
+        if (workerIds.has(worker.workerId) || workerNameKeys.has(nameKey)) return false;
+        workerIds.add(worker.workerId);
+        workerNameKeys.add(nameKey);
+      }
+    }
     roomIds.add(room.id);
   }
   const cursorKeys = new Set<string>();

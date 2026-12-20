@@ -440,7 +440,11 @@ const withLateConfigDiscovery = <E, R>(
           ReturnType<PavraAssistant["Service"]["features"]> &
             Pick<
               ClientServerConfig,
-              "pavraFamily" | "pavraFamilyChat" | "pavraFamilyGateway" | "pavraFleet"
+              | "pavraFamily"
+              | "pavraFamilyChat"
+              | "pavraFamilyWorkers"
+              | "pavraFamilyGateway"
+              | "pavraFleet"
             >
         >
       | undefined;
@@ -2406,6 +2410,7 @@ export const layerServerConfigWsRpc = (options: {
             ? {
                 pavraFamily: true as const,
                 pavraFamilyChat: true as const,
+                pavraFamilyWorkers: true as const,
                 pavraFamilyGateway: true as const,
               }
             : {}),

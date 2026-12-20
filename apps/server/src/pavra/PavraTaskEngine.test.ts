@@ -7403,3 +7403,269 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "bridges local and remote named workers to collaboration rooms without spamming the owner's personal chat, wakes archived workers, and guards waiting approvals",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProjId = ProjectId.make("proj-spark-room-workers");
+        const macProjId = ProjectId.make("proj-mac-room-workers");
+        const macSecret = "77".repeat(32);
+
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          coordinatorGrantsV2: true,
+          projects: [sparkProjId],
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const macNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          coordinatorDigest: "88".repeat(32),
+          projects: [macProjId],
+        });
+
+        const member = yield* makeHarness({
+          network: macNetwork,
+          supervisorBinding: null,
+          projects: [{ id: macProjId, title: "Mac Repo", deletedAt: null, archivedAt: null }],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [{ id: sparkProjId, title: "Spark Repo", deletedAt: null, archivedAt: null }],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const bridge = coordinator.engine.familyWorkerBridge;
+
+        // 1. Dispatch a local coordinator worker, a remote member worker, and a routine run.
+        const localWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "room-local-w1",
+            workerName: "Spark部署",
+            projectId: sparkProjId,
+            text: "Initial local worker task",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        const remoteWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: mac.id,
+            requestId: "room-remote-w1",
+            workerName: "前端",
+            projectId: macProjId,
+            text: "Initial remote worker task",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "notify",
+          machineId: coordinatorNetwork.id,
+          requestId: "room-routine-excluded",
+          text: "Routine task must not appear in attachable list",
+          routine: true,
+        });
+
+        // Settle both initial worker turns -> both auto-archive cleanly.
+        const localThread = coordinator.threads.get(localWorker.threadId)!;
+        localThread.runs[0] = { ...localThread.runs[0]!, status: "completed" };
+        localThread.messages.push({
+          id: MessageId.make("reply-local-init"),
+          threadId: localThread.id,
+          runId: localThread.runs[0]!.id,
+          nodeId: null,
+          role: "assistant",
+          text: "Local initial done.",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "provider",
+          createdAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+        });
+
+        const remoteThread = member.threads.get(remoteWorker.threadId)!;
+        remoteThread.runs[0] = { ...remoteThread.runs[0]!, status: "completed" };
+        remoteThread.messages.push({
+          id: MessageId.make("reply-remote-init"),
+          threadId: remoteThread.id,
+          runId: remoteThread.runs[0]!.id,
+          nodeId: null,
+          role: "assistant",
+          text: "Remote initial done.",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "provider",
+          createdAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+        });
+
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(localThread.archivedAt).not.toBeNull();
+        expect(remoteThread.archivedAt).not.toBeNull();
+
+        // listAttachableWorkers exposes ONLY first-level non-routine named workers with safe fields only.
+        const attachable = yield* bridge.listAttachableWorkers();
+        expect(attachable.map((w) => w.workerId).toSorted()).toEqual(
+          [localWorker.taskId, remoteWorker.taskId].toSorted(),
+        );
+        for (const item of attachable) {
+          expect(Object.keys(item).toSorted()).toEqual([
+            "kind",
+            "machineName",
+            "status",
+            "workerId",
+            "workerName",
+          ]);
+        }
+
+        const personalNoticesBeforeRoom = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        expect(personalNoticesBeforeRoom).toBe(2);
+
+        const awaitWorkerWorking = (workerId: string) =>
+          coordinator.engine.subscribe(personal.threadId).pipe(
+            Stream.filter((tasks) =>
+              tasks.some((task) => task.id === workerId && task.status === "working"),
+            ),
+            Stream.runHead,
+          );
+
+        // 2. Room invocation on ARCHIVED local coordinator worker wakes it up, returns reply, and posts ZERO notices to personal chat!
+        const localRoomReqId = "family-room-inv-local-1";
+        const localRoomKey = taskKey("direct-send", localWorker.taskId, localRoomReqId);
+        const localWorkingFiber = yield* awaitWorkerWorking(localWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const localInvokeFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: localRoomReqId,
+            prompt: "Room prompt for local worker",
+          })
+          .pipe(Effect.forkScoped);
+
+        yield* Fiber.join(localWorkingFiber);
+        // Worker thread was woken up (unarchived) and received our room prompt!
+        expect(localThread.archivedAt).toBeNull();
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          localRoomKey,
+          "completed",
+          "Local worker room reply!",
+        );
+        yield* coordinator.engine.tick;
+        const localReply = yield* Fiber.join(localInvokeFiber);
+        expect(localReply).toBe("Local worker room reply!");
+        yield* coordinator.engine.tick;
+        // ZERO duplicate completion notices sent to owner's personal chat!
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(personalNoticesBeforeRoom);
+
+        // 3. Room invocation on ARCHIVED remote member worker wakes it up over peer RPC, returns reply, and posts ZERO notices to personal chat!
+        const remoteRoomReqId = "family-room-inv-remote-1";
+        const remoteRoomKey = taskKey("direct-send", remoteWorker.taskId, remoteRoomReqId);
+        const remoteWorkingFiber = yield* awaitWorkerWorking(remoteWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const remoteInvokeFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: remoteWorker.taskId,
+            requestId: remoteRoomReqId,
+            prompt: "Room prompt for remote worker",
+          })
+          .pipe(Effect.forkScoped);
+
+        yield* Fiber.join(remoteWorkingFiber);
+        expect(remoteThread.archivedAt).toBeNull();
+        member.setRunStatus(
+          remoteWorker.threadId,
+          remoteRoomKey,
+          "completed",
+          "Remote worker room reply!",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        const remoteReply = yield* Fiber.join(remoteInvokeFiber);
+        expect(remoteReply).toBe("Remote worker room reply!");
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(personalNoticesBeforeRoom);
+
+        // 4. Subsequent normal personal assistant `send` STILL delivers back to personal.threadId normally!
+        const personalFollowReqId = "personal-followup-after-room";
+        const personalFollowKey = taskKey("direct-send", localWorker.taskId, personalFollowReqId);
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: localWorker.taskId,
+          requestId: personalFollowReqId,
+          text: "Personal follow-up",
+        });
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          personalFollowKey,
+          "completed",
+          "Personal follow-up reply",
+        );
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(personalNoticesBeforeRoom + 1);
+
+        // 5. Worker currently `waiting` for owner approval rejects room invocation cleanly with `conflict`
+        //    without corrupting the pending approval turn or leaking approval details!
+        const waitingReqId = "personal-waiting-approval";
+        const waitingKey = taskKey("direct-send", remoteWorker.taskId, waitingReqId);
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: remoteWorker.taskId,
+          requestId: waitingReqId,
+          text: "Run privileged command",
+        });
+        const waitingRun = remoteThread.runs.find(
+          (r) => r.userMessageId === MessageId.make("pavra-message-" + waitingKey),
+        )!;
+        const waitingRunIndex = remoteThread.runs.indexOf(waitingRun);
+        remoteThread.runs[waitingRunIndex] = { ...waitingRun, status: "waiting" };
+        remoteThread.pendingRuntimeRequest = {
+          id: RuntimeRequestId.make("req-secret-cmd-approval"),
+          kind: "command",
+          createdAt: DateTime.makeUnsafe("2026-12-20T01:05:00.000Z"),
+        };
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const roomWhileWaiting = yield* Effect.result(
+          bridge.invokeRoomWorker({
+            workerId: remoteWorker.taskId,
+            requestId: "family-room-while-waiting",
+            prompt: "Should be rejected without touching approval",
+          }),
+        );
+        expect(Result.isFailure(roomWhileWaiting)).toBe(true);
+        if (Result.isFailure(roomWhileWaiting)) {
+          expect(roomWhileWaiting.failure.code).toBe("conflict");
+          expect(roomWhileWaiting.failure.message).not.toContain("req-secret-cmd-approval");
+          expect(roomWhileWaiting.failure.message).not.toContain("privileged command");
+        }
+        // Pending approval run on remote member remains completely untouched!
+        expect(remoteThread.pendingRuntimeRequest?.id).toBe(
+          RuntimeRequestId.make("req-secret-cmd-approval"),
+        );
+        expect(remoteThread.runs[waitingRunIndex]?.status).toBe("waiting");
+      }),
+    ),
+);

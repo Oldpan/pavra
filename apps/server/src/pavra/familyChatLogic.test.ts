@@ -9,7 +9,9 @@ import {
 import {
   PAVRA_FAMILY_ROOM_MAX_BYTES,
   PAVRA_FAMILY_ROOM_PRUNE_TARGET_BYTES,
+  buildMentionCandidates,
   formatMessagePreview,
+  hasRoomWorkerNameCollision,
   paginateRoomMessages,
   pruneStoredRoomData,
   sanitizeContentDispositionFilename,
@@ -60,6 +62,7 @@ describe("familyChatLogic", () => {
     expect(ok).toEqual({
       ok: true,
       triggersPavra: true,
+      triggeredWorker: null,
       mentions: [
         {
           target: { kind: "human", actorId: ALICE_ID },
@@ -317,5 +320,168 @@ describe("familyChatLogic", () => {
     expect(new TextEncoder().encode(JSON.stringify(page.messages)).byteLength).toBeLessThanOrEqual(
       PAVRA_FAMILY_PAGE_MAX_BYTES,
     );
+  });
+
+  it("supports owner 0-member collaboration groups, worker mention gating, name collisions, and viewer-scoped mention candidates", () => {
+    const active = new Set<PavraFamilyHumanActorId>(["owner", ALICE_ID, BOB_ID]);
+    // Owner can create a 0-member multi-agent collaboration group; members still require >= 2 humans.
+    expect(validateCreateGroupParticipants("owner", ["owner"], active)).toEqual({ ok: true });
+    expect(validateCreateGroupParticipants(ALICE_ID, [ALICE_ID], active)).toEqual({
+      ok: false,
+      code: "invalid",
+    });
+
+    const WORKER_A = "a".repeat(64);
+    const WORKER_B = "b".repeat(64);
+    const roomWorkers = [
+      {
+        workerId: WORKER_A,
+        workerName: "前端",
+        machineName: "Mac",
+        allowMemberMentions: false,
+        joinedAfterSeq: 2,
+        joinedAt: "2026-12-17T12:00:00.000Z",
+      },
+      {
+        workerId: WORKER_B,
+        workerName: "Spark部署",
+        machineName: "Spark",
+        allowMemberMentions: true,
+        joinedAfterSeq: 3,
+        joinedAt: "2026-12-17T12:01:00.000Z",
+      },
+    ];
+
+    // Owner can always mention attached workers regardless of allowMemberMentions.
+    const ownerMention = validateAndStampMentions({
+      text: "@前端 check build",
+      mentions: [{ target: { kind: "worker", workerId: WORKER_A }, offset: 0, length: 3 }],
+      roomKind: "group",
+      assistantEnabled: false,
+      activeParticipantIds: active,
+      resolveActorName: (id) => NAMES[id],
+      callerKind: "owner",
+      roomWorkers,
+    });
+    expect(ownerMention).toEqual({
+      ok: true,
+      triggersPavra: false,
+      triggeredWorker: roomWorkers[0],
+      mentions: [
+        {
+          target: { kind: "worker", workerId: WORKER_A },
+          displayLabel: "前端",
+          offset: 0,
+          length: 3,
+        },
+      ],
+    });
+
+    // Non-owner member is denied when allowMemberMentions is false, allowed when true.
+    expect(
+      validateAndStampMentions({
+        text: "@前端 check build",
+        mentions: [{ target: { kind: "worker", workerId: WORKER_A }, offset: 0, length: 3 }],
+        roomKind: "group",
+        assistantEnabled: false,
+        activeParticipantIds: active,
+        resolveActorName: (id) => NAMES[id],
+        callerKind: "member",
+        roomWorkers,
+      }),
+    ).toEqual({ ok: false, code: "denied" });
+
+    expect(
+      validateAndStampMentions({
+        text: "@Spark部署 status",
+        mentions: [{ target: { kind: "worker", workerId: WORKER_B }, offset: 0, length: 8 }],
+        roomKind: "group",
+        assistantEnabled: false,
+        activeParticipantIds: active,
+        resolveActorName: (id) => NAMES[id],
+        callerKind: "member",
+        roomWorkers,
+      }),
+    ).toMatchObject({ ok: true, triggersPavra: false, triggeredWorker: roomWorkers[1] });
+
+    // Workers are never allowed in dm or direct-pavra.
+    for (const kind of ["dm", "direct-pavra"] as const) {
+      expect(
+        validateAndStampMentions({
+          text: "@前端 hi",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_A }, offset: 0, length: 3 }],
+          roomKind: kind,
+          assistantEnabled: true,
+          activeParticipantIds: active,
+          resolveActorName: (id) => NAMES[id],
+          callerKind: "owner",
+          roomWorkers,
+        }),
+      ).toEqual({ ok: false, code: "denied" });
+    }
+
+    // NFC + case-insensitive collision check against Pavra, participants, and attached workers.
+    expect(
+      hasRoomWorkerNameCollision({
+        candidateName: "pAvRa",
+        existingWorkers: roomWorkers,
+        participantIds: ["owner", ALICE_ID],
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toBe(true);
+    expect(
+      hasRoomWorkerNameCollision({
+        candidateName: "alice",
+        existingWorkers: roomWorkers,
+        participantIds: ["owner", ALICE_ID],
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toBe(true);
+    expect(
+      hasRoomWorkerNameCollision({
+        candidateName: "spark部署",
+        existingWorkers: roomWorkers,
+        participantIds: ["owner", ALICE_ID],
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toBe(true);
+    expect(
+      hasRoomWorkerNameCollision({
+        candidateName: "测试",
+        existingWorkers: roomWorkers,
+        participantIds: ["owner", ALICE_ID],
+        resolveActorName: (id) => NAMES[id],
+      }),
+    ).toBe(false);
+
+    // Viewer-scoped mention candidates omit allowMemberMentions: false workers for members.
+    const directory = [
+      { kind: "owner" as const, id: "owner" as const, name: "Owner", avatar: null },
+      { kind: "member" as const, id: ALICE_ID, name: "Alice", avatar: "🐱" as const },
+    ];
+    const ownerCandidates = buildMentionCandidates({
+      roomKind: "group",
+      assistantEnabled: false,
+      participantIds: ["owner", ALICE_ID],
+      directory,
+      viewerActorId: "owner",
+      workers: roomWorkers,
+    });
+    expect(ownerCandidates.filter((c) => c.target.kind === "worker").map((c) => c.label)).toEqual([
+      "前端",
+      "Spark部署",
+    ]);
+
+    const memberCandidates = buildMentionCandidates({
+      roomKind: "group",
+      assistantEnabled: false,
+      participantIds: ["owner", ALICE_ID],
+      directory,
+      viewerActorId: ALICE_ID,
+      workers: roomWorkers,
+    });
+    expect(memberCandidates.filter((c) => c.target.kind === "worker").map((c) => c.label)).toEqual([
+      "Spark部署",
+    ]);
   });
 });

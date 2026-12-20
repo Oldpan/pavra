@@ -2,6 +2,7 @@ import {
   PAVRA_FAMILY_CHAT_CAPABILITY,
   PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
   PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_WORKERS_CAPABILITY,
   PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
   PAVRA_FAMILY_WS_CLOSE_REVOKED,
   PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
@@ -171,7 +172,7 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
   const challengeSent = yield* sendFrame({
     type: "challenge",
     protocolVersion: PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
-    capabilities: [PAVRA_FAMILY_CHAT_CAPABILITY],
+    capabilities: [PAVRA_FAMILY_CHAT_CAPABILITY, PAVRA_FAMILY_WORKERS_CAPABILITY],
     hostId: options.hostId,
     nonce: activeNonce,
   });

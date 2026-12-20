@@ -131,7 +131,8 @@ export function FamilyCreateRoomSheet(props: {
       setErrorMessage(familyRoomTitleErrorMessage(checkedTitle.reason, m));
       return;
     }
-    if (selectedIds.length === 0) {
+    const allowEmptyMembers = props.mode.kind === "group" && props.role === "owner";
+    if (selectedIds.length === 0 && !allowEmptyMembers) {
       setErrorMessage(gt`Select at least one other person.`);
       return;
     }
@@ -232,10 +233,22 @@ export function FamilyCreateRoomSheet(props: {
           <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
             {props.mode.kind === "dm" ? <T>Choose a family member</T> : <T>Participants</T>}
           </Text>
+          {props.mode.kind === "group" && props.role === "owner" ? (
+            <Text textRole="caption" className="text-foreground-muted">
+              {copy.ownerCollabGroupHint}
+            </Text>
+          ) : null}
           {eligiblePeople.length === 0 ? (
             <View className="rounded-2xl border border-border bg-card px-4 py-3.5">
               <Text textRole="footnote" className="text-foreground-muted">
-                <T>No other family members are available yet.</T>
+                {props.mode.kind === "group" && props.role === "owner" ? (
+                  <T>
+                    No family members yet. You can still create a private room and add named workers
+                    inside Room info.
+                  </T>
+                ) : (
+                  <T>No other family members are available yet.</T>
+                )}
               </Text>
             </View>
           ) : (
@@ -363,7 +376,11 @@ export function FamilyCreateRoomSheet(props: {
             tone="primary"
             label={props.mode.kind === "group" ? gt`Create group` : gt`Create topic`}
             loading={busy}
-            disabled={busy || title.trim().length === 0 || selectedIds.length === 0}
+            disabled={
+              busy ||
+              title.trim().length === 0 ||
+              (selectedIds.length === 0 && !(props.mode.kind === "group" && props.role === "owner"))
+            }
             onPress={() => void handleSubmitGroupOrTopic()}
           />
         ) : null}

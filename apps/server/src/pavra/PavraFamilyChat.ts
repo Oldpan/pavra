@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import {
   PAVRA_FAMILY_PAGE_MAX,
   PAVRA_FAMILY_ROOM_TITLE_MAX,
+  PAVRA_FAMILY_ROOM_WORKERS_MAX,
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PAVRA_FAMILY_WS_CLOSE_REPLACED,
@@ -24,16 +25,19 @@ import {
   type PavraFamilyRoomDetail,
   type PavraFamilyRoomId,
   type PavraFamilyRoomSummary,
+  type PavraFamilyRoomWorker,
   type PavraFamilySharedExcerpt,
   type PavraFamilySharedFile,
   type PavraFamilySharedFileId,
   PavraTaskDeliveryName,
+  isPavraTaskSettled,
 } from "@t3tools/contracts";
 import { isLocalWorkspaceMessage } from "@t3tools/shared/pavra/results";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -55,6 +59,7 @@ import {
   buildMentionCandidates,
   canonicalDmPairKey,
   formatMessagePreview,
+  hasRoomWorkerNameCollision,
   paginateRoomMessages,
   sanitizeFamilyMessageText,
   sniffAndVerifySharedFileMime,
@@ -75,6 +80,7 @@ import {
   type StoredFamilyChatRoom,
   type StoredFamilyChatRoomData,
 } from "./familyChatStore.ts";
+import { PavraFamilyWorkerBridge } from "./familyWorkerBridge.ts";
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT_SEND_PER_DEVICE = 30;
@@ -97,6 +103,16 @@ const decodeOwnerCommand = Schema.decodeUnknownOption(PavraFamilyChatOwnerComman
 });
 const decodeDeliveryName = Schema.decodeUnknownOption(PavraTaskDeliveryName);
 const isPavraFamilyFailure = Schema.is(PavraFamilyFailure);
+const OWNER_ONLY_COMMANDS: ReadonlySet<string> = new Set([
+  "setAssistantEnabled",
+  "updateGroupParticipants",
+  "shareSideChat",
+  "readFile",
+  "listAttachableWorkers",
+  "addRoomWorker",
+  "removeRoomWorker",
+  "setRoomWorkerPermissions",
+]);
 
 const fail = (code: PavraFamilyErrorCode) => Effect.fail(new PavraFamilyFailure({ code }));
 
@@ -214,6 +230,7 @@ function projectRoomSummary(room: StoredFamilyChatRoom): PavraFamilyRoomSummary 
     assistantEnabled: room.assistantEnabled,
     readOnly: room.readOnly,
     originSummary: summarizeRoomOrigin(room.origin),
+    ...(room.workers && room.workers.length > 0 ? { workers: room.workers } : {}),
   };
 }
 
@@ -221,6 +238,7 @@ function projectRoomDetail(
   room: StoredFamilyChatRoom,
   index: StoredFamilyChatIndex,
   directory: readonly PavraFamilyDirectoryEntry[],
+  viewerActorId: PavraFamilyHumanActorId,
 ): PavraFamilyRoomDetail {
   const participantSet = new Set<string>(room.participantIds);
   const readCursors = index.readCursors
@@ -237,6 +255,8 @@ function projectRoomDetail(
           assistantEnabled: room.assistantEnabled,
           participantIds: room.participantIds,
           directory,
+          viewerActorId,
+          workers: room.workers ?? [],
         }),
   };
 }
@@ -288,6 +308,7 @@ const make = Effect.gen(function* () {
   const assistant = yield* PavraAssistant;
   const pavraFamily = yield* PavraFamily.PavraFamily;
   const responder = yield* PavraFamilyResponder.PavraFamilyResponder;
+  const workerBridge = yield* PavraFamilyWorkerBridge;
   const threads = yield* ThreadManagementService;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -296,6 +317,32 @@ const make = Effect.gen(function* () {
   const storeSemaphore = yield* Semaphore.make(1);
   const withStoreLock = storeSemaphore.withPermits(1);
   const aiSemaphore = yield* Semaphore.make(AI_CONCURRENCY_LIMIT);
+
+  interface ActiveWorkerFiberEntry {
+    readonly roomId: PavraFamilyRoomId;
+    readonly workerId: string;
+    readonly triggerAuthorKind: "owner" | "member";
+    readonly fiber: Fiber.Fiber<void, never>;
+  }
+  const activeWorkerFibers = new Map<string, ActiveWorkerFiberEntry>();
+
+  const interruptWorkerFibers = (
+    predicate: (entry: ActiveWorkerFiberEntry) => boolean,
+  ): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const fibers: Fiber.Fiber<void, never>[] = [];
+      for (const [invocationId, entry] of activeWorkerFibers.entries()) {
+        if (predicate(entry)) {
+          activeWorkerFibers.delete(invocationId);
+          fibers.push(entry.fiber);
+        }
+      }
+      if (fibers.length === 0) return Effect.void;
+      return Effect.forEach(fibers, Fiber.interrupt, {
+        concurrency: "unbounded",
+        discard: true,
+      });
+    });
 
   const sendLimiter = new SlidingWindowLimiter();
   const createLimiter = new SlidingWindowLimiter();
@@ -625,6 +672,7 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.ignore);
 
     for (const roomId of roomsToDelete) {
+      yield* interruptWorkerFibers((entry) => entry.roomId === roomId);
       yield* deleteRoomStorage(roomId);
     }
     for (const item of notifications) {
@@ -965,6 +1013,364 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const dispatchWorkerReply = Effect.fn("PavraFamilyChat.dispatchWorkerReply")(function* (input: {
+    readonly coordinatorId: string;
+    readonly roomId: PavraFamilyRoomId;
+    readonly invocationId: string;
+    readonly workerId: string;
+    readonly triggerMessage: PavraFamilyMessage;
+  }) {
+    if (!workerBridge) return;
+    yield* aiSemaphore
+      .withPermits(1)(
+        Effect.gen(function* () {
+          const startNowIso = DateTime.formatIso(yield* DateTime.now);
+          const activeMembersAtStart = yield* pavraFamily
+            .listActiveMembers()
+            .pipe(Effect.orElseSucceed(() => null));
+          if (!activeMembersAtStart) return;
+          const activeMemberIdsAtStart = new Set(activeMembersAtStart.map((m) => m.id));
+          const directoryAtStart = projectDirectory(activeMembersAtStart);
+          const triggerAuthorKind = input.triggerMessage.author.kind;
+          const triggerAuthorId = input.triggerMessage.author.id;
+
+          // Transition queued -> running and snapshot strictly post-join messages under store lock.
+          const prepared = yield* withStoreLock(
+            Effect.gen(function* () {
+              const index = yield* readIndex(input.coordinatorId);
+              const room = index.rooms.find((entry) => entry.id === input.roomId);
+              const existingInvocation = index.invocations.find(
+                (entry) => entry.id === input.invocationId,
+              );
+              if (
+                !existingInvocation ||
+                existingInvocation.status !== "queued" ||
+                existingInvocation.targetKind !== "worker"
+              ) {
+                return { kind: "skip" as const };
+              }
+              const worker = (room?.workers ?? []).find(
+                (entry) => entry.workerId === input.workerId,
+              );
+              const isHumanTrigger =
+                triggerAuthorKind === "owner" || triggerAuthorKind === "member";
+              const triggerAuthorized =
+                isHumanTrigger &&
+                (triggerAuthorKind === "owner" ||
+                  (activeMemberIdsAtStart.has(triggerAuthorId) &&
+                    room !== undefined &&
+                    room.participantIds.includes(triggerAuthorId) &&
+                    worker?.allowMemberMentions === true));
+              const eligible =
+                room !== undefined &&
+                !room.readOnly &&
+                (room.kind === "group" || room.kind === "topic") &&
+                room.participantIds.includes("owner") &&
+                worker !== undefined &&
+                triggerAuthorized;
+              if (!eligible) {
+                const failedInvocation: PavraFamilyInvocation = {
+                  ...existingInvocation,
+                  status: "failed",
+                  replyMessageId: null,
+                  errorCode: "denied",
+                  updatedAt: startNowIso,
+                };
+                yield* writeIndex(input.coordinatorId, {
+                  ...index,
+                  invocations: index.invocations.map((entry) =>
+                    entry.id === input.invocationId ? failedInvocation : entry,
+                  ),
+                });
+                return {
+                  kind: "ineligible" as const,
+                  invocation: failedInvocation,
+                  targets: room ? new Set<PavraFamilyHumanActorId>(room.participantIds) : null,
+                };
+              }
+
+              const runningInvocation: PavraFamilyInvocation = {
+                ...existingInvocation,
+                status: "running",
+                updatedAt: startNowIso,
+              };
+              const roomData = yield* readRoomData(input.coordinatorId, input.roomId);
+              yield* writeIndex(input.coordinatorId, {
+                ...index,
+                invocations: index.invocations.map((entry) =>
+                  entry.id === input.invocationId ? runningInvocation : entry,
+                ),
+              });
+              const directoryMap = new Map(directoryAtStart.map((entry) => [entry.id, entry]));
+              const participants: Array<{
+                readonly kind: "owner" | "member" | "worker";
+                readonly name: string;
+              }> = [
+                ...room.participantIds.flatMap((id) => {
+                  const entry = directoryMap.get(id);
+                  return entry ? [{ kind: entry.kind, name: entry.name }] : [];
+                }),
+                ...(room.workers ?? []).map((attached) => ({
+                  kind: "worker" as const,
+                  name: attached.workerName,
+                })),
+              ];
+              // Strict post-join history boundary: NEVER include messages with seq <= worker.joinedAfterSeq.
+              const postJoinMessages = roomData.messages
+                .filter(
+                  (msg) => msg.seq > worker.joinedAfterSeq && msg.id !== input.triggerMessage.id,
+                )
+                .slice(-24)
+                .map((msg) => ({
+                  seq: msg.seq,
+                  authorKind: msg.author.kind,
+                  authorName: msg.author.name,
+                  text: msg.text,
+                  createdAt: msg.createdAt,
+                }));
+              const prompt = PavraFamilyResponder.buildRoomWorkerPrompt({
+                roomId: room.id,
+                roomKind: room.kind,
+                roomTitle: room.title,
+                workerName: worker.workerName,
+                participants,
+                postJoinMessages,
+                triggerMessage: {
+                  seq: input.triggerMessage.seq,
+                  authorKind: triggerAuthorKind === "owner" ? "owner" : "member",
+                  authorName: input.triggerMessage.author.name,
+                  text: input.triggerMessage.text,
+                  createdAt: input.triggerMessage.createdAt,
+                },
+              });
+              return {
+                kind: "run" as const,
+                invocation: runningInvocation,
+                worker,
+                targets: new Set<PavraFamilyHumanActorId>(room.participantIds),
+                prompt,
+              };
+            }),
+          ).pipe(Effect.orElseSucceed(() => ({ kind: "skip" as const })));
+
+          if (prepared.kind === "skip") return;
+          if (prepared.kind === "ineligible") {
+            if (prepared.targets) {
+              broadcastRoomEvent(prepared.targets, {
+                type: "invocation.updated",
+                invocation: prepared.invocation,
+              });
+            }
+            return;
+          }
+
+          broadcastRoomEvent(prepared.targets, {
+            type: "invocation.updated",
+            invocation: prepared.invocation,
+          });
+
+          // Execute worker follow-up completely outside the store lock.
+          const generationResult = yield* workerBridge
+            .invokeRoomWorker({
+              workerId: prepared.worker.workerId,
+              requestId: `family-room-${input.invocationId}`,
+              prompt: prepared.prompt,
+            })
+            .pipe(Effect.result);
+
+          const finishNowIso = DateTime.formatIso(yield* DateTime.now);
+          const activeMembersAtFinish = yield* pavraFamily
+            .listActiveMembers()
+            .pipe(Effect.orElseSucceed(() => null));
+          const activeMemberIdsAtFinish = new Set(
+            (activeMembersAtFinish ?? []).map((member) => member.id),
+          );
+
+          // Fail-closed re-verification under store lock before persisting or broadcasting.
+          const settled = yield* withStoreLock(
+            Effect.gen(function* () {
+              const index = yield* readIndex(input.coordinatorId);
+              const room = index.rooms.find((entry) => entry.id === input.roomId);
+              const currentInvocation = index.invocations.find(
+                (entry) => entry.id === input.invocationId,
+              );
+              if (!currentInvocation || currentInvocation.status !== "running") {
+                return null;
+              }
+              const worker = (room?.workers ?? []).find(
+                (entry) => entry.workerId === input.workerId,
+              );
+              const triggerStillAuthorized =
+                triggerAuthorKind === "owner" ||
+                (triggerAuthorKind === "member" &&
+                  activeMembersAtFinish !== null &&
+                  activeMemberIdsAtFinish.has(triggerAuthorId) &&
+                  room !== undefined &&
+                  room.participantIds.includes(triggerAuthorId) &&
+                  worker?.allowMemberMentions === true);
+              const stillEligible =
+                activeMembersAtFinish !== null &&
+                room !== undefined &&
+                !room.readOnly &&
+                (room.kind === "group" || room.kind === "topic") &&
+                room.participantIds.includes("owner") &&
+                worker !== undefined &&
+                triggerStillAuthorized;
+
+              if (!stillEligible) {
+                const failedInvocation: PavraFamilyInvocation = {
+                  ...currentInvocation,
+                  status: "failed",
+                  replyMessageId: null,
+                  errorCode: "denied",
+                  updatedAt: finishNowIso,
+                };
+                yield* writeIndex(input.coordinatorId, {
+                  ...index,
+                  invocations: index.invocations.map((entry) =>
+                    entry.id === input.invocationId ? failedInvocation : entry,
+                  ),
+                });
+                return {
+                  kind: "failed" as const,
+                  invocation: failedInvocation,
+                  targets: room ? new Set<PavraFamilyHumanActorId>(room.participantIds) : null,
+                };
+              }
+
+              const sanitizedReply =
+                generationResult._tag === "Success"
+                  ? sanitizeFamilyMessageText(generationResult.success)
+                  : null;
+              if (generationResult._tag === "Failure" || sanitizedReply === null) {
+                const errorCode: PavraFamilyErrorCode =
+                  generationResult._tag === "Failure"
+                    ? generationResult.failure.code
+                    : "unavailable";
+                const failedInvocation: PavraFamilyInvocation = {
+                  ...currentInvocation,
+                  status: "failed",
+                  replyMessageId: null,
+                  errorCode,
+                  updatedAt: finishNowIso,
+                };
+                yield* writeIndex(input.coordinatorId, {
+                  ...index,
+                  invocations: index.invocations.map((entry) =>
+                    entry.id === input.invocationId ? failedInvocation : entry,
+                  ),
+                });
+                return {
+                  kind: "failed" as const,
+                  invocation: failedInvocation,
+                  targets: new Set<PavraFamilyHumanActorId>(room.participantIds),
+                };
+              }
+
+              const roomData = yield* readRoomData(input.coordinatorId, input.roomId);
+              const replyMessageId = yield* generateUuid();
+              const replyMessage: PavraFamilyMessage = {
+                id: replyMessageId,
+                roomId: room.id,
+                seq: roomData.nextSeq,
+                clientMessageId: null,
+                author: {
+                  kind: "worker",
+                  id: worker.workerId,
+                  name: worker.workerName,
+                  avatar: null,
+                  machineName: worker.machineName,
+                },
+                text: sanitizedReply,
+                // Non-human worker messages ALWAYS carry empty mentions (zero recursive loops).
+                mentions: [],
+                replyToMessageId: input.triggerMessage.id,
+                invocationId: currentInvocation.id,
+                createdAt: finishNowIso,
+              };
+              const completedInvocation: PavraFamilyInvocation = {
+                ...currentInvocation,
+                status: "completed",
+                replyMessageId,
+                errorCode: null,
+                updatedAt: finishNowIso,
+              };
+              const nextInvocations = index.invocations.map((entry) =>
+                entry.id === input.invocationId ? completedInvocation : entry,
+              );
+              const activeIds = new Set<string>();
+              for (const inv of nextInvocations) {
+                if (
+                  inv.roomId === room.id &&
+                  (inv.status === "queued" || inv.status === "running")
+                ) {
+                  activeIds.add(inv.triggerMessageId);
+                }
+              }
+              yield* writeRoomData(
+                input.coordinatorId,
+                {
+                  ...roomData,
+                  nextSeq: roomData.nextSeq + 1,
+                  messages: [...roomData.messages, replyMessage],
+                },
+                activeIds,
+              );
+              const updatedRoom: StoredFamilyChatRoom = {
+                ...room,
+                lastSeq: replyMessage.seq,
+                lastActivityAt: finishNowIso,
+                lastMessagePreview: formatMessagePreview(sanitizedReply),
+              };
+              yield* writeIndex(input.coordinatorId, {
+                ...index,
+                rooms: index.rooms.map((entry) => (entry.id === room.id ? updatedRoom : entry)),
+                invocations: nextInvocations,
+              });
+              return {
+                kind: "completed" as const,
+                message: replyMessage,
+                invocation: completedInvocation,
+                room: projectRoomSummary(updatedRoom),
+                targets: new Set<PavraFamilyHumanActorId>(room.participantIds),
+              };
+            }),
+          ).pipe(Effect.orElseSucceed(() => null));
+
+          if (!settled) return;
+          if (settled.kind === "failed") {
+            if (settled.targets) {
+              broadcastRoomEvent(settled.targets, {
+                type: "invocation.updated",
+                invocation: settled.invocation,
+              });
+            }
+            return;
+          }
+          broadcastRoomEvent(settled.targets, {
+            type: "message.created",
+            message: settled.message,
+            invocation: settled.invocation,
+          });
+          broadcastRoomEvent(settled.targets, {
+            type: "invocation.updated",
+            invocation: settled.invocation,
+          });
+          broadcastRoomEvent(settled.targets, {
+            type: "room.upsert",
+            room: settled.room,
+          });
+        }),
+      )
+      .pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            activeWorkerFibers.delete(input.invocationId);
+          }),
+        ),
+      );
+  });
+
   // Shared command execution for both member and owner commands, stamping identity server-side.
   const executeSharedCommand = Effect.fn("PavraFamilyChat.executeSharedCommand")(function* (
     caller:
@@ -1087,7 +1493,7 @@ const make = Effect.gen(function* () {
               .slice(-PAVRA_FAMILY_PAGE_MAX);
             return {
               command: "getMessages" as const,
-              room: projectRoomDetail(room, index, directory),
+              room: projectRoomDetail(room, index, directory, caller.actorId),
               messages: page.messages,
               invocations,
               hasMore: page.hasMore,
@@ -1123,7 +1529,7 @@ const make = Effect.gen(function* () {
                 return {
                   created: false as const,
                   room: existingRoom,
-                  detail: projectRoomDetail(existingRoom, index, directory),
+                  detail: projectRoomDetail(existingRoom, index, directory, caller.actorId),
                 };
               }
             }
@@ -1166,7 +1572,7 @@ const make = Effect.gen(function* () {
             return {
               created: true as const,
               room: newRoom,
-              detail: projectRoomDetail(newRoom, nextIndex, directory),
+              detail: projectRoomDetail(newRoom, nextIndex, directory, caller.actorId),
             };
           }),
         );
@@ -1223,7 +1629,7 @@ const make = Effect.gen(function* () {
             });
             return {
               room: newRoom,
-              detail: projectRoomDetail(newRoom, nextIndex, directory),
+              detail: projectRoomDetail(newRoom, nextIndex, directory, caller.actorId),
             };
           }),
         );
@@ -1297,7 +1703,7 @@ const make = Effect.gen(function* () {
             });
             return {
               room: newRoom,
-              detail: projectRoomDetail(newRoom, nextIndex, directory),
+              detail: projectRoomDetail(newRoom, nextIndex, directory, caller.actorId),
             };
           }),
         );
@@ -1377,12 +1783,41 @@ const make = Effect.gen(function* () {
               assistantEnabled: room.assistantEnabled,
               activeParticipantIds: activeRoomParticipants,
               resolveActorName: (actorId) => directoryById.get(actorId)?.name,
+              callerKind: caller.kind,
+              roomWorkers: room.workers ?? [],
             });
             if (!mentionResult.ok) {
               return yield* fail(mentionResult.code);
             }
 
-            if (mentionResult.triggersPavra) {
+            const triggeredWorker = mentionResult.triggeredWorker;
+            if (triggeredWorker !== null) {
+              if (!room.participantIds.includes("owner")) {
+                return yield* fail("denied");
+              }
+              if (!workerBridge) {
+                return yield* fail("unavailable");
+              }
+              const hasActiveWorkerInvocation = index.invocations.some(
+                (inv) =>
+                  inv.targetKind === "worker" &&
+                  inv.workerId === triggeredWorker.workerId &&
+                  (inv.status === "queued" || inv.status === "running"),
+              );
+              if (hasActiveWorkerInvocation) {
+                return yield* fail("conflict");
+              }
+              const liveWorker = yield* workerBridge.getAttachableWorker(triggeredWorker.workerId);
+              if (!liveWorker) {
+                return yield* fail("unavailable");
+              }
+              if (!isPavraTaskSettled(liveWorker.status)) {
+                return yield* fail("conflict");
+              }
+            }
+
+            const triggersAi = mentionResult.triggersPavra || triggeredWorker !== null;
+            if (triggersAi) {
               if (
                 !aiActorLimiter.canConsume(caller.actorId, RATE_LIMIT_AI_PER_ACTOR, nowMs) ||
                 !aiGlobalLimiter.canConsume("global", RATE_LIMIT_AI_GLOBAL, nowMs)
@@ -1394,7 +1829,7 @@ const make = Effect.gen(function* () {
             }
 
             const messageId = yield* generateUuid();
-            const invocationId = mentionResult.triggersPavra ? yield* generateUuid() : null;
+            const invocationId = triggersAi ? yield* generateUuid() : null;
             const seq = roomData.nextSeq;
             const message: PavraFamilyMessage = {
               id: messageId,
@@ -1411,17 +1846,31 @@ const make = Effect.gen(function* () {
             const invocation: PavraFamilyInvocation | null =
               invocationId === null
                 ? null
-                : {
-                    id: invocationId,
-                    roomId: room.id,
-                    triggerMessageId: messageId,
-                    targetKind: "pavra",
-                    status: "queued",
-                    replyMessageId: null,
-                    errorCode: null,
-                    createdAt: nowIso,
-                    updatedAt: nowIso,
-                  };
+                : triggeredWorker !== null
+                  ? {
+                      id: invocationId,
+                      roomId: room.id,
+                      triggerMessageId: messageId,
+                      targetKind: "worker",
+                      workerId: triggeredWorker.workerId,
+                      workerName: triggeredWorker.workerName,
+                      status: "queued",
+                      replyMessageId: null,
+                      errorCode: null,
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    }
+                  : {
+                      id: invocationId,
+                      roomId: room.id,
+                      triggerMessageId: messageId,
+                      targetKind: "pavra",
+                      status: "queued",
+                      replyMessageId: null,
+                      errorCode: null,
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    };
             const activeTriggerIds = new Set(activeTriggerMessageIdsForRoom(index, room.id));
             if (invocation !== null) {
               activeTriggerIds.add(messageId);
@@ -1478,12 +1927,28 @@ const make = Effect.gen(function* () {
             room: projectRoomSummary(persisted.room),
           });
           if (persisted.invocation !== null) {
-            yield* dispatchPavraReply({
-              coordinatorId: network.id,
-              roomId: persisted.room.id,
-              invocationId: persisted.invocation.id,
-              triggerMessage: persisted.message,
-            }).pipe(Effect.forkIn(serviceScope));
+            if (persisted.invocation.targetKind === "worker" && persisted.invocation.workerId) {
+              const fiber = yield* dispatchWorkerReply({
+                coordinatorId: network.id,
+                roomId: persisted.room.id,
+                invocationId: persisted.invocation.id,
+                workerId: persisted.invocation.workerId,
+                triggerMessage: persisted.message,
+              }).pipe(Effect.forkIn(serviceScope));
+              activeWorkerFibers.set(persisted.invocation.id, {
+                roomId: persisted.room.id,
+                workerId: persisted.invocation.workerId,
+                triggerAuthorKind: caller.kind,
+                fiber,
+              });
+            } else {
+              yield* dispatchPavraReply({
+                coordinatorId: network.id,
+                roomId: persisted.room.id,
+                invocationId: persisted.invocation.id,
+                triggerMessage: persisted.message,
+              }).pipe(Effect.forkIn(serviceScope));
+            }
           }
         }
 
@@ -1592,29 +2057,63 @@ const make = Effect.gen(function* () {
               });
               return { deleted: true as const, updatedRoom: null };
             }
-            // Reset assistantEnabled=false whenever owner leaves either group or topic.
+            // Reset assistantEnabled=false and detach all workers whenever owner leaves group or topic.
+            const ownerLeaving = caller.actorId === "owner";
+            const { workers: _clearedWorkers, ...roomWithoutWorkers } = room;
             const updatedRoom: StoredFamilyChatRoom = {
-              ...room,
+              ...(ownerLeaving ? roomWithoutWorkers : room),
               participantIds: remaining,
-              assistantEnabled: caller.actorId === "owner" ? false : room.assistantEnabled,
+              assistantEnabled: ownerLeaving ? false : room.assistantEnabled,
             };
+            const failedInvocations: PavraFamilyInvocation[] = [];
+            const nextInvocations = ownerLeaving
+              ? index.invocations.map((invocation) => {
+                  if (
+                    invocation.roomId === room.id &&
+                    (invocation.status === "queued" || invocation.status === "running")
+                  ) {
+                    const failed: PavraFamilyInvocation = {
+                      ...invocation,
+                      status: "failed",
+                      errorCode: "denied",
+                      updatedAt: nowIso,
+                    };
+                    failedInvocations.push(failed);
+                    return failed;
+                  }
+                  return invocation;
+                })
+              : index.invocations;
             yield* writeIndex(network.id, {
               ...index,
               rooms: index.rooms.map((entry) => (entry.id === room.id ? updatedRoom : entry)),
               readCursors: nextCursors,
+              invocations: nextInvocations,
             });
-            return { deleted: false as const, updatedRoom };
+            return { deleted: false as const, updatedRoom, ownerLeaving, failedInvocations };
           }),
         );
         if (outcome.deleted) {
+          yield* interruptWorkerFibers((entry) => entry.roomId === command.roomId);
           yield* deleteRoomStorage(command.roomId);
+        } else if (outcome.ownerLeaving) {
+          yield* interruptWorkerFibers((entry) => entry.roomId === command.roomId);
         }
         broadcastRoomEvent(new Set<PavraFamilyHumanActorId>([caller.actorId]), {
           type: "room.removed",
           roomId: command.roomId,
         });
         if (outcome.updatedRoom) {
-          broadcastRoomEvent(new Set<PavraFamilyHumanActorId>(outcome.updatedRoom.participantIds), {
+          const remainingTargets = new Set<PavraFamilyHumanActorId>(
+            outcome.updatedRoom.participantIds,
+          );
+          for (const failedInv of outcome.failedInvocations) {
+            broadcastRoomEvent(remainingTargets, {
+              type: "invocation.updated",
+              invocation: failedInv,
+            });
+          }
+          broadcastRoomEvent(remainingTargets, {
             type: "room.upsert",
             room: projectRoomSummary(outcome.updatedRoom),
           });
@@ -1663,6 +2162,15 @@ const make = Effect.gen(function* () {
     rawInput: PavraFamilyChatMemberCommand,
   ): Effect.fn.Return<PavraFamilyChatMemberResult, PavraFamilyFailure> {
     yield* requireCoordinator();
+    if (
+      typeof rawInput === "object" &&
+      rawInput !== null &&
+      "command" in rawInput &&
+      typeof (rawInput as { readonly command?: unknown }).command === "string" &&
+      OWNER_ONLY_COMMANDS.has((rawInput as { readonly command: string }).command)
+    ) {
+      return yield* fail("denied");
+    }
     const decoded = decodeMemberCommand(rawInput);
     if (Option.isNone(decoded)) {
       return yield* fail("invalid");
@@ -1701,6 +2209,7 @@ const make = Effect.gen(function* () {
 
     const members = yield* pavraFamily.listActiveMembers();
     const directory = projectDirectory(members);
+    const directoryById = new Map(directory.map((entry) => [entry.id, entry]));
     const activeActorIds = new Set<PavraFamilyHumanActorId>(directory.map((entry) => entry.id));
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
@@ -1728,7 +2237,7 @@ const make = Effect.gen(function* () {
             });
             return {
               room: nextRoom,
-              detail: projectRoomDetail(nextRoom, nextIndex, directory),
+              detail: projectRoomDetail(nextRoom, nextIndex, directory, "owner"),
             };
           }),
         );
@@ -1758,35 +2267,70 @@ const make = Effect.gen(function* () {
             }
             const removedIds = room.participantIds.filter((id) => !nextSet.has(id));
             const ownerRemains = nextSet.has("owner");
+            const { workers: _clearedWorkers, ...roomWithoutWorkers } = room;
             const nextRoom: StoredFamilyChatRoom = {
-              ...room,
+              ...(ownerRemains ? room : roomWithoutWorkers),
               participantIds: [...command.participantIds],
-              // Reset assistantEnabled=false whenever owner is removed from group.
+              // Reset assistantEnabled=false and detach all workers whenever owner is removed from group.
               assistantEnabled: ownerRemains ? room.assistantEnabled : false,
             };
             const removedSet = new Set<string>(removedIds);
             const nextCursors = index.readCursors.filter(
               (cursor) => !(cursor.roomId === room.id && removedSet.has(cursor.actorId)),
             );
+            const failedInvocations: PavraFamilyInvocation[] = [];
+            const nextInvocations = ownerRemains
+              ? index.invocations
+              : index.invocations.map((invocation) => {
+                  if (
+                    invocation.roomId === room.id &&
+                    (invocation.status === "queued" || invocation.status === "running")
+                  ) {
+                    const failed: PavraFamilyInvocation = {
+                      ...invocation,
+                      status: "failed",
+                      errorCode: "denied",
+                      updatedAt: nowIso,
+                    };
+                    failedInvocations.push(failed);
+                    return failed;
+                  }
+                  return invocation;
+                });
             const nextIndex = yield* writeIndex(network.id, {
               ...index,
               rooms: index.rooms.map((entry) => (entry.id === room.id ? nextRoom : entry)),
               readCursors: nextCursors,
+              invocations: nextInvocations,
             });
             return {
               removedIds,
+              ownerRemains,
+              failedInvocations,
               nextRoom,
-              detail: ownerRemains ? projectRoomDetail(nextRoom, nextIndex, directory) : null,
+              detail: ownerRemains
+                ? projectRoomDetail(nextRoom, nextIndex, directory, "owner")
+                : null,
             };
           }),
         );
+        if (!updated.ownerRemains) {
+          yield* interruptWorkerFibers((entry) => entry.roomId === command.roomId);
+        }
         if (updated.removedIds.length > 0) {
           broadcastRoomEvent(new Set(updated.removedIds), {
             type: "room.removed",
             roomId: command.roomId,
           });
         }
-        broadcastRoomEvent(new Set(updated.nextRoom.participantIds), {
+        const remainingTargets = new Set(updated.nextRoom.participantIds);
+        for (const failedInv of updated.failedInvocations) {
+          broadcastRoomEvent(remainingTargets, {
+            type: "invocation.updated",
+            invocation: failedInv,
+          });
+        }
+        broadcastRoomEvent(remainingTargets, {
           type: "room.upsert",
           room: projectRoomSummary(updated.nextRoom),
         });
@@ -1944,7 +2488,7 @@ const make = Effect.gen(function* () {
               });
               return {
                 room: newRoom,
-                detail: projectRoomDetail(newRoom, nextIndex, directory),
+                detail: projectRoomDetail(newRoom, nextIndex, directory, "owner"),
               };
             }).pipe(Effect.onError(() => deleteRoomStorage(newRoomId)));
             return committed;
@@ -1966,6 +2510,236 @@ const make = Effect.gen(function* () {
           file,
           dataBase64: Buffer.from(bytes).toString("base64"),
         };
+      }
+
+      case "listAttachableWorkers": {
+        if (!workerBridge) {
+          return { command: "listAttachableWorkers" as const, workers: [] };
+        }
+        const workers = yield* workerBridge.listAttachableWorkers();
+        return { command: "listAttachableWorkers" as const, workers };
+      }
+
+      case "addRoomWorker": {
+        if (!workerBridge) {
+          return yield* fail("unavailable");
+        }
+        const attachable = yield* workerBridge.getAttachableWorker(command.workerId);
+        if (!attachable) {
+          return yield* fail("invalid");
+        }
+        const updated = yield* withStoreLock(
+          Effect.gen(function* () {
+            const index = yield* readIndex(network.id);
+            const room = index.rooms.find((entry) => entry.id === command.roomId);
+            if (!room || !room.participantIds.includes("owner") || room.readOnly) {
+              return yield* fail("denied");
+            }
+            if (room.kind !== "group" && room.kind !== "topic") {
+              return yield* fail("denied");
+            }
+            const existingWorkers = room.workers ?? [];
+            if (existingWorkers.some((entry) => entry.workerId === attachable.workerId)) {
+              return yield* fail("conflict");
+            }
+            if (existingWorkers.length >= PAVRA_FAMILY_ROOM_WORKERS_MAX) {
+              return yield* fail("limit");
+            }
+            if (
+              hasRoomWorkerNameCollision({
+                candidateName: attachable.workerName,
+                existingWorkers,
+                participantIds: room.participantIds,
+                resolveActorName: (actorId) => directoryById.get(actorId)?.name,
+              })
+            ) {
+              return yield* fail("conflict");
+            }
+            const attachedWorker: PavraFamilyRoomWorker = {
+              workerId: attachable.workerId,
+              workerName: attachable.workerName,
+              machineName: attachable.machineName,
+              allowMemberMentions: command.allowMemberMentions === true,
+              joinedAfterSeq: room.lastSeq,
+              joinedAt: nowIso,
+            };
+            const nextRoom: StoredFamilyChatRoom = {
+              ...room,
+              workers: [...existingWorkers, attachedWorker],
+            };
+            const nextIndex = yield* writeIndex(network.id, {
+              ...index,
+              rooms: index.rooms.map((entry) => (entry.id === room.id ? nextRoom : entry)),
+            });
+            return {
+              room: nextRoom,
+              detail: projectRoomDetail(nextRoom, nextIndex, directory, "owner"),
+            };
+          }),
+        );
+        broadcastRoomEvent(new Set(updated.room.participantIds), {
+          type: "room.upsert",
+          room: projectRoomSummary(updated.room),
+        });
+        return { command: "addRoomWorker" as const, room: updated.detail };
+      }
+
+      case "removeRoomWorker": {
+        const updated = yield* withStoreLock(
+          Effect.gen(function* () {
+            const index = yield* readIndex(network.id);
+            const room = index.rooms.find((entry) => entry.id === command.roomId);
+            if (!room || !room.participantIds.includes("owner") || room.readOnly) {
+              return yield* fail("denied");
+            }
+            if (room.kind !== "group" && room.kind !== "topic") {
+              return yield* fail("denied");
+            }
+            const existingWorkers = room.workers ?? [];
+            if (!existingWorkers.some((entry) => entry.workerId === command.workerId)) {
+              return yield* fail("invalid");
+            }
+            const remainingWorkers = existingWorkers.filter(
+              (entry) => entry.workerId !== command.workerId,
+            );
+            const { workers: _prevWorkers, ...roomWithoutWorkers } = room;
+            const nextRoom: StoredFamilyChatRoom =
+              remainingWorkers.length > 0
+                ? { ...roomWithoutWorkers, workers: remainingWorkers }
+                : roomWithoutWorkers;
+            const failedInvocations: PavraFamilyInvocation[] = [];
+            const nextInvocations = index.invocations.map((invocation) => {
+              if (
+                invocation.roomId === room.id &&
+                invocation.targetKind === "worker" &&
+                invocation.workerId === command.workerId &&
+                (invocation.status === "queued" || invocation.status === "running")
+              ) {
+                const failed: PavraFamilyInvocation = {
+                  ...invocation,
+                  status: "failed",
+                  errorCode: "denied",
+                  updatedAt: nowIso,
+                };
+                failedInvocations.push(failed);
+                return failed;
+              }
+              return invocation;
+            });
+            const nextIndex = yield* writeIndex(network.id, {
+              ...index,
+              rooms: index.rooms.map((entry) => (entry.id === room.id ? nextRoom : entry)),
+              invocations: nextInvocations,
+            });
+            return {
+              room: nextRoom,
+              failedInvocations,
+              detail: projectRoomDetail(nextRoom, nextIndex, directory, "owner"),
+            };
+          }),
+        );
+        yield* interruptWorkerFibers(
+          (entry) => entry.roomId === command.roomId && entry.workerId === command.workerId,
+        );
+        const targets = new Set(updated.room.participantIds);
+        for (const failedInv of updated.failedInvocations) {
+          broadcastRoomEvent(targets, {
+            type: "invocation.updated",
+            invocation: failedInv,
+          });
+        }
+        broadcastRoomEvent(targets, {
+          type: "room.upsert",
+          room: projectRoomSummary(updated.room),
+        });
+        return { command: "removeRoomWorker" as const, room: updated.detail };
+      }
+
+      case "setRoomWorkerPermissions": {
+        const updated = yield* withStoreLock(
+          Effect.gen(function* () {
+            const index = yield* readIndex(network.id);
+            const room = index.rooms.find((entry) => entry.id === command.roomId);
+            if (!room || !room.participantIds.includes("owner") || room.readOnly) {
+              return yield* fail("denied");
+            }
+            if (room.kind !== "group" && room.kind !== "topic") {
+              return yield* fail("denied");
+            }
+            const existingWorkers = room.workers ?? [];
+            if (!existingWorkers.some((entry) => entry.workerId === command.workerId)) {
+              return yield* fail("invalid");
+            }
+            const nextWorkers = existingWorkers.map((entry) =>
+              entry.workerId === command.workerId
+                ? { ...entry, allowMemberMentions: command.allowMemberMentions }
+                : entry,
+            );
+            const nextRoom: StoredFamilyChatRoom = {
+              ...room,
+              workers: nextWorkers,
+            };
+            const failedInvocations: PavraFamilyInvocation[] = [];
+            let nextInvocations = index.invocations;
+            if (!command.allowMemberMentions) {
+              const roomData = yield* readRoomData(network.id, room.id);
+              const memberTriggerIds = new Set(
+                roomData.messages
+                  .filter((msg) => msg.author.kind === "member")
+                  .map((msg) => msg.id),
+              );
+              nextInvocations = index.invocations.map((invocation) => {
+                if (
+                  invocation.roomId === room.id &&
+                  invocation.targetKind === "worker" &&
+                  invocation.workerId === command.workerId &&
+                  (invocation.status === "queued" || invocation.status === "running") &&
+                  memberTriggerIds.has(invocation.triggerMessageId)
+                ) {
+                  const failed: PavraFamilyInvocation = {
+                    ...invocation,
+                    status: "failed",
+                    errorCode: "denied",
+                    updatedAt: nowIso,
+                  };
+                  failedInvocations.push(failed);
+                  return failed;
+                }
+                return invocation;
+              });
+            }
+            const nextIndex = yield* writeIndex(network.id, {
+              ...index,
+              rooms: index.rooms.map((entry) => (entry.id === room.id ? nextRoom : entry)),
+              invocations: nextInvocations,
+            });
+            return {
+              room: nextRoom,
+              failedInvocations,
+              detail: projectRoomDetail(nextRoom, nextIndex, directory, "owner"),
+            };
+          }),
+        );
+        if (!command.allowMemberMentions) {
+          yield* interruptWorkerFibers(
+            (entry) =>
+              entry.roomId === command.roomId &&
+              entry.workerId === command.workerId &&
+              entry.triggerAuthorKind === "member",
+          );
+        }
+        const targets = new Set(updated.room.participantIds);
+        for (const failedInv of updated.failedInvocations) {
+          broadcastRoomEvent(targets, {
+            type: "invocation.updated",
+            invocation: failedInv,
+          });
+        }
+        broadcastRoomEvent(targets, {
+          type: "room.upsert",
+          room: projectRoomSummary(updated.room),
+        });
+        return { command: "setRoomWorkerPermissions" as const, room: updated.detail };
       }
     }
   });

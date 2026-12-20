@@ -70,6 +70,8 @@ export function familyMentionTargetKey(target: PavraFamilyMentionTarget): string
       return `human:${target.actorId}`;
     case "pavra":
       return `pavra:${target.targetId}`;
+    case "worker":
+      return `worker:${target.workerId}`;
     case "machine":
       return `machine:${target.machineId}`;
   }
@@ -85,6 +87,8 @@ function cloneTarget(target: PavraFamilyMentionTarget): PavraFamilyMentionTarget
       return { kind: "human", actorId: target.actorId };
     case "pavra":
       return { kind: "pavra", targetId: target.targetId };
+    case "worker":
+      return { kind: "worker", workerId: target.workerId };
     case "machine":
       return { kind: "machine", machineId: target.machineId };
   }

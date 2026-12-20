@@ -147,7 +147,7 @@ export function FamilyChatCreateDialog({
       selfActorId !== null && !selectedIds.includes(selfActorId)
         ? [selfActorId, ...selectedIds]
         : [...selectedIds];
-    if (mode.kind === "group" && participantIds.length < 2) {
+    if (mode.kind === "group" && role !== "owner" && participantIds.length < 2) {
       setErrorText(gt`Choose at least one other family member for the group.`);
       return;
     }
@@ -219,10 +219,17 @@ export function FamilyChatCreateDialog({
             {mode.kind === "dm" ? (
               <T>Start a private 1:1 conversation with a family member.</T>
             ) : mode.kind === "group" ? (
-              <T>
-                Create a group chat for family members. Pavra stays off unless the host owner
-                enables it.
-              </T>
+              role === "owner" ? (
+                <T>
+                  Create a family group or a private collaboration room for named workers. Pavra
+                  stays off unless you enable it.
+                </T>
+              ) : (
+                <T>
+                  Create a group chat for family members. Pavra stays off unless the host owner
+                  enables it.
+                </T>
+              )
             ) : (
               <T>
                 Create a focused topic with selected participants from this room. Full room history
@@ -297,9 +304,21 @@ export function FamilyChatCreateDialog({
                   <span className="text-sm font-medium text-foreground">
                     <T>Participants</T>
                   </span>
+                  {mode.kind === "group" && role === "owner" ? (
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {copy.ownerCollabGroupHint}
+                    </p>
+                  ) : null}
                   {selectablePeople.length === 0 ? (
                     <p className="text-xs text-muted-foreground">
-                      <T>No other participants available.</T>
+                      {mode.kind === "group" && role === "owner" ? (
+                        <T>
+                          No family members yet. You can still create a private room and add named
+                          workers inside Room info.
+                        </T>
+                      ) : (
+                        <T>No other participants available.</T>
+                      )}
                     </p>
                   ) : (
                     <ul className="divide-y divide-border/70 rounded-xl border border-border/80">

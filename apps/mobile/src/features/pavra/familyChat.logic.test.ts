@@ -474,6 +474,20 @@ describe("safe side-chat excerpt sharing & text validation", () => {
         invocable: true,
       },
       {
+        target: { kind: "worker", workerId: "w".repeat(64).replaceAll("w", "1") },
+        label: "前端",
+        avatar: null,
+        invocable: true,
+        machineName: "Mac",
+      },
+      {
+        target: { kind: "worker", workerId: "2".repeat(64) },
+        label: "只读子线程",
+        avatar: null,
+        invocable: false,
+        machineName: "Spark",
+      },
+      {
         target: { kind: "human", actorId: OTHER_MEMBER_ID },
         label: "Bob",
         avatar: "🐻",
@@ -496,7 +510,7 @@ describe("safe side-chat excerpt sharing & text validation", () => {
       }),
     ).toEqual([]);
 
-    // Human DMs never permit Pavra or machine candidates.
+    // Human DMs never permit Pavra, workers, or machine candidates.
     expect(
       filterPermittedFamilyMentionCandidates(candidates, {
         roomKind: "dm",
@@ -505,22 +519,23 @@ describe("safe side-chat excerpt sharing & text validation", () => {
       }).map((c) => c.label),
     ).toEqual(["Bob"]);
 
-    // Group with assistantEnabled=false excludes Pavra and machine; assistantEnabled=true allows Pavra.
+    // Group with assistantEnabled=false excludes Pavra, non-invocable workers, and machines,
+    // while permitting invocable attached workers!
     const groupNoAi = filterPermittedFamilyMentionCandidates(candidates, {
       roomKind: "group",
       assistantEnabled: false,
       readOnly: false,
     });
-    expect(groupNoAi.map((c) => c.label)).toEqual(["Bob"]);
+    expect(groupNoAi.map((c) => c.label)).toEqual(["前端", "Bob"]);
 
     const groupWithAi = filterPermittedFamilyMentionCandidates(candidates, {
       roomKind: "group",
       assistantEnabled: true,
       readOnly: false,
     });
-    expect(groupWithAi.map((c) => c.label)).toEqual(["Pavra", "Bob"]);
+    expect(groupWithAi.map((c) => c.label)).toEqual(["Pavra", "前端", "Bob"]);
 
-    // Direct Pavra allows Pavra, never machines.
+    // Direct Pavra allows Pavra, never workers or machines.
     expect(
       filterPermittedFamilyMentionCandidates(candidates, {
         roomKind: "direct-pavra",
@@ -532,10 +547,17 @@ describe("safe side-chat excerpt sharing & text validation", () => {
     // Stale chips are pruned immediately when assistantEnabled flips off or a participant leaves.
     const pickPavra = applyManualFamilyMentionPick({ text: "", mentions: [] }, 0, candidates[0]!);
     expect(pickPavra.applied).toBe(true);
-    const pickBob = applyManualFamilyMentionPick(
+    // Worker and Pavra cannot coexist in the same message (max 1 invocable AI target).
+    const pickWorkerAfterPavra = applyManualFamilyMentionPick(
       { text: pickPavra.text, mentions: pickPavra.mentions },
       pickPavra.cursor,
       candidates[1]!,
+    );
+    expect(pickWorkerAfterPavra.applied).toBe(false);
+    const pickBob = applyManualFamilyMentionPick(
+      { text: pickPavra.text, mentions: pickPavra.mentions },
+      pickPavra.cursor,
+      candidates[3]!,
     );
     expect(pickBob.applied).toBe(true);
     expect(pruneDisallowedFamilyMentions(pickBob.mentions, groupNoAi).map((m) => m.target)).toEqual(

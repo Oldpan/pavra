@@ -1060,6 +1060,7 @@ describe("sparse ServerSettings wire encoding", () => {
       pavraJournal: true as const,
       pavraFamily: true as const,
       pavraFamilyChat: true as const,
+      pavraFamilyWorkers: true as const,
       pavraHost: {
         role: "coordinator" as const,
         id: coordinatorId,
@@ -1075,6 +1076,7 @@ describe("sparse ServerSettings wire encoding", () => {
     expect(decodedCoordinator.pavraHost).toEqual(coordinatorWire.pavraHost);
     expect(decodedCoordinator.pavraFamily).toBe(true);
     expect(decodedCoordinator.pavraFamilyChat).toBe(true);
+    expect(decodedCoordinator.pavraFamilyWorkers).toBe(true);
     expect(decodedCoordinator.pavraMachine).toBeUndefined();
     expect(decodedCoordinator.pavraMemberId).toBeUndefined();
     expect(decodeServerConfigJson(encodeServerConfigJson(decodedCoordinator))).toEqual(
@@ -1092,6 +1094,7 @@ describe("sparse ServerSettings wire encoding", () => {
         pavraJournal: true,
         pavraFamily: true,
         pavraFamilyChat: true,
+        pavraFamilyWorkers: true,
         pavraHost: coordinatorWire.pavraHost,
       },
     });
@@ -1101,6 +1104,7 @@ describe("sparse ServerSettings wire encoding", () => {
       expect(expanded.pavraHost).toEqual(coordinatorWire.pavraHost);
       expect(expanded.pavraFamily).toBe(true);
       expect(expanded.pavraFamilyChat).toBe(true);
+      expect(expanded.pavraFamilyWorkers).toBe(true);
       expect(expanded.pavraMachine).toBeUndefined();
       const roundTripped = decodeServerConfigStreamEvent(
         JSON.parse(JSON.stringify(encodeServerConfigStreamEvent(coordinatorCompactEvent))),
@@ -1108,7 +1112,7 @@ describe("sparse ServerSettings wire encoding", () => {
       expect(roundTripped).toEqual(coordinatorCompactEvent);
     }
 
-    // Phase 2 coordinator (pavraFamily without pavraFamilyChat) decodes cleanly with pavraFamilyChat omitted.
+    // Phase 2 coordinator (pavraFamily without pavraFamilyChat/pavraFamilyWorkers) decodes cleanly with them omitted.
     const phase2Coordinator = decodeServerConfigJson({
       ...baseConfig,
       settings: fullSettings,
@@ -1122,6 +1126,7 @@ describe("sparse ServerSettings wire encoding", () => {
     });
     expect(phase2Coordinator.pavraFamily).toBe(true);
     expect(phase2Coordinator.pavraFamilyChat).toBeUndefined();
+    expect(phase2Coordinator.pavraFamilyWorkers).toBeUndefined();
 
     // Minimal pavraHost (optional flags omitted) also decodes cleanly.
     const minimalCoordinator = decodeServerConfigJson({

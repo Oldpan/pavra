@@ -291,8 +291,14 @@ export function FamilyComposer(props: {
                   >
                     <View className="min-w-0 flex-1 flex-row items-center gap-2.5">
                       <View className="size-7 items-center justify-center rounded-full bg-subtle">
-                        {isAi ? (
+                        {candidate.target.kind === "pavra" ? (
                           <AssistantAvatar size={24} />
+                        ) : candidate.target.kind === "worker" ? (
+                          <SymbolView
+                            name="terminal"
+                            size={15}
+                            tintColorClassName="accent-primary-text"
+                          />
                         ) : candidate.avatar ? (
                           <Text style={{ fontSize: 15 }}>{candidate.avatar}</Text>
                         ) : (
@@ -303,15 +309,32 @@ export function FamilyComposer(props: {
                           />
                         )}
                       </View>
-                      <Text
-                        textRole="footnote"
-                        className="shrink font-t3-medium text-foreground"
-                        numberOfLines={1}
-                      >
-                        {candidate.label}
-                      </Text>
+                      <View className="min-w-0 flex-1">
+                        <Text
+                          textRole="footnote"
+                          className="shrink font-t3-medium text-foreground"
+                          numberOfLines={1}
+                        >
+                          {candidate.label}
+                        </Text>
+                        {candidate.target.kind === "worker" && candidate.machineName ? (
+                          <Text
+                            textRole="caption"
+                            className="text-foreground-muted"
+                            numberOfLines={1}
+                          >
+                            {candidate.machineName}
+                          </Text>
+                        ) : null}
+                      </View>
                     </View>
-                    {isAi ? (
+                    {candidate.target.kind === "worker" ? (
+                      <View className="rounded-full bg-primary/15 px-2 py-0.5">
+                        <Text textRole="caption" className="font-t3-semibold text-primary-text">
+                          {copy.workerBadge}
+                        </Text>
+                      </View>
+                    ) : isAi ? (
                       <View className="rounded-full bg-primary/15 px-2 py-0.5">
                         <Text textRole="caption" className="font-t3-semibold text-primary-text">
                           <T>Replies here</T>
@@ -426,7 +449,8 @@ export function FamilyComposer(props: {
           placeholder={
             props.roomKind === "direct-pavra"
               ? gt`Ask Pavra…`
-              : props.assistantEnabled
+              : props.assistantEnabled ||
+                  permittedCandidates.some((candidate) => candidate.target.kind === "worker")
                 ? gt`Message or tap @ to mention…`
                 : gt`Message…`
           }

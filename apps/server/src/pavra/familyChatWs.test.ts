@@ -5,7 +5,10 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  PAVRA_FAMILY_CHAT_CAPABILITY,
+  PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
   PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_WORKERS_CAPABILITY,
   PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
   PAVRA_FAMILY_WS_CLOSE_REPLACED,
   PAVRA_FAMILY_WS_CLOSE_REVOKED,
@@ -550,6 +553,56 @@ describe("familyChatWs", () => {
           code: PAVRA_FAMILY_WS_CLOSE_REVOKED,
         });
         yield* Fiber.join(revFiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "advertises family-workers-v1 capability in challenge and rejects owner-only worker commands on member WebSocket",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const alice = yield* h.joinMember("Alice");
+        const nowSec = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000);
+        const { mock, fiber } = yield* h.openSocket();
+
+        const ch = yield* mock.nextOut();
+        expect(ch).toMatchObject({
+          kind: "frame",
+          frame: {
+            type: "challenge",
+            protocolVersion: PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
+            capabilities: [PAVRA_FAMILY_CHAT_CAPABILITY, PAVRA_FAMILY_WORKERS_CAPABILITY],
+          },
+        });
+        if (ch.kind !== "frame" || ch.frame.type !== "challenge") {
+          throw new Error("expected challenge");
+        }
+
+        yield* mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: alice.key.sign({
+            method: "GET",
+            url: h.expectedWsUrl.href,
+            iat: nowSec,
+            token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, ch.frame.nonce),
+          }),
+        });
+        expect(yield* mock.nextOut()).toMatchObject({ kind: "frame", frame: { type: "authOk" } });
+
+        // Member attempting owner-only addRoomWorker over WS is strictly rejected with 1008 protocol violation.
+        yield* mock.sendJson({
+          type: "req",
+          requestId: REQ_UUID_1,
+          payload: {
+            command: "addRoomWorker",
+            roomId: "11111111-1111-4111-8111-111111111111",
+            workerId: "a".repeat(64),
+          },
+        });
+        expect(yield* mock.nextOut()).toMatchObject({ kind: "close", code: 1008 });
+        yield* Fiber.join(fiber);
       }).pipe(Effect.scoped),
   );
 });

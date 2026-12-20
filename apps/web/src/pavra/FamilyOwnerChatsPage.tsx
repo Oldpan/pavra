@@ -230,6 +230,7 @@ export function FamilyOwnerChatsPage({
     environmentId: activeHost?.environmentId ?? null,
     hostId: activeHost?.hostId ?? null,
     chatSupported: activeHost?.chatSupported ?? false,
+    workersSupported: activeHost?.workersSupported ?? false,
     enabled: activeHost !== null,
   });
   const snapshot = useFamilyChatSnapshot(controller);

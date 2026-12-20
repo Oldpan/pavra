@@ -367,4 +367,76 @@ describe("splitPlainTextMentions", () => {
     expect(segments.map((segment) => segment.text).join("")).toBe(text);
     expect(splitPlainTextMentions("", serverMentions)).toEqual([]);
   });
+
+  it("handles named worker mention targets, enforces max-1 invocable target with Pavra or another worker, and renders worker spans", () => {
+    const TARGET_WORKER_1: PavraFamilyMentionTarget = { kind: "worker", workerId: "1".repeat(64) };
+    const TARGET_WORKER_2: PavraFamilyMentionTarget = { kind: "worker", workerId: "2".repeat(64) };
+
+    const trigger1 = detectFamilyMentionTrigger("请 @前", 4)!;
+    const inserted = insertFamilyMention({ text: "请 @前", mentions: [] }, trigger1, {
+      target: TARGET_WORKER_1,
+      label: "前端",
+    });
+    expect(inserted.applied).toBe(true);
+    if (!inserted.applied) return;
+    expect(inserted.text).toBe("请 @前端 ");
+    expect(buildFamilyMentionInputs(inserted.text, inserted.mentions)).toEqual([
+      { target: TARGET_WORKER_1, offset: 2, length: 3 },
+    ]);
+
+    // Human mention can coexist with a worker mention.
+    const withHumanTrigger = detectFamilyMentionTrigger(
+      `${inserted.text}@妈`,
+      inserted.text.length + 2,
+      inserted.mentions,
+    )!;
+    const withHuman = insertFamilyMention(
+      { text: `${inserted.text}@妈`, mentions: inserted.mentions },
+      withHumanTrigger,
+      { target: TARGET_OWNER, label: "妈妈" },
+    );
+    expect(withHuman.applied).toBe(true);
+    if (!withHuman.applied) return;
+    expect(buildFamilyMentionInputs(withHuman.text, withHuman.mentions)).toHaveLength(2);
+
+    // Adding a second worker or @Pavra is blocked when replaceExistingInvocable is false.
+    const secondTrigger = detectFamilyMentionTrigger(
+      `${withHuman.text}@测`,
+      withHuman.text.length + 2,
+      withHuman.mentions,
+    )!;
+    const blockedWorker = insertFamilyMention(
+      { text: `${withHuman.text}@测`, mentions: withHuman.mentions },
+      secondTrigger,
+      { target: TARGET_WORKER_2, label: "测试" },
+    );
+    expect(blockedWorker.applied).toBe(false);
+    if (!blockedWorker.applied) expect(blockedWorker.reason).toBe("max-invocable");
+
+    const blockedPavra = insertFamilyMention(
+      { text: `${withHuman.text}@Pav`, mentions: withHuman.mentions },
+      detectFamilyMentionTrigger(
+        `${withHuman.text}@Pav`,
+        withHuman.text.length + 4,
+        withHuman.mentions,
+      )!,
+      { target: TARGET_PAVRA, label: "Pavra" },
+    );
+    expect(blockedPavra.applied).toBe(false);
+    if (!blockedPavra.applied) expect(blockedPavra.reason).toBe("max-invocable");
+
+    // Plain text mention splitting preserves worker mentions.
+    const segments = splitPlainTextMentions("请 @前端 跑一下构建", [
+      { target: TARGET_WORKER_1, displayLabel: "前端", offset: 2, length: 3 },
+    ]);
+    expect(segments).toEqual([
+      { kind: "text", text: "请 " },
+      {
+        kind: "mention",
+        text: "@前端",
+        mention: { target: TARGET_WORKER_1, displayLabel: "前端", offset: 2, length: 3 },
+      },
+      { kind: "text", text: " 跑一下构建" },
+    ]);
+  });
 });

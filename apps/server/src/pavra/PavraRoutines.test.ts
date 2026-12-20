@@ -370,6 +370,11 @@ function makeHarness(options: {
     overview: () => Effect.die("unused in routine tests"),
     machineNotes: () => Effect.die("unused in routine tests"),
     readDelivery: () => Effect.die("unused in routine tests"),
+    familyWorkerBridge: {
+      listAttachableWorkers: () => Effect.die("unused in routine tests"),
+      getAttachableWorker: () => Effect.die("unused in routine tests"),
+      invokeRoomWorker: () => Effect.die("unused in routine tests"),
+    },
   };
 
   const configLayer = Layer.succeed(ServerConfig, {

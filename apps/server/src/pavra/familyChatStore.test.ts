@@ -157,4 +157,66 @@ describe("familyChatStore", () => {
       });
     });
   });
+
+  it("loads existing v1 on-disk room JSON cleanly without workers and reconciles orphaned worker invocations", async () => {
+    await withTempDir(async (stateDir) => {
+      const store = familyChatStore(stateDir);
+      await NodeFSP.mkdir(store.rootDir, { recursive: true, mode: 0o700 });
+      const legacyV1Index = {
+        version: 1,
+        coordinatorId: HOST_ID,
+        rooms: [
+          {
+            id: ROOM_ID,
+            kind: "group",
+            title: "Legacy v1 Group",
+            participantIds: ["owner", ALICE_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:00:00.000Z",
+            lastSeq: 3,
+            lastMessagePreview: "hello",
+            assistantEnabled: true,
+            readOnly: false,
+            origin: null,
+          },
+        ],
+        readCursors: [],
+        directPavraRoomByMember: {},
+        dmRoomByPair: {},
+        invocations: [
+          {
+            id: INVOCATION_ID,
+            roomId: ROOM_ID,
+            triggerMessageId: TRIGGER_MSG_ID,
+            targetKind: "worker",
+            workerId: "b".repeat(64),
+            workerName: "前端",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+            updatedAt: "2026-12-17T12:00:01.000Z",
+          },
+        ],
+      };
+      await NodeFSP.writeFile(store.indexPath, JSON.stringify(legacyV1Index), { mode: 0o600 });
+
+      const loaded = await store.readIndex(HOST_ID);
+      expect(loaded.rooms).toHaveLength(1);
+      expect(loaded.rooms[0]?.workers).toBeUndefined();
+      expect(loaded.rooms[0]?.workers ?? []).toEqual([]);
+
+      const count = await store.reconcileOrphanedInvocations(HOST_ID, "2026-12-17T12:06:00.000Z");
+      expect(count).toBe(1);
+      const after = await store.readIndex(HOST_ID);
+      expect(after.invocations[0]).toMatchObject({
+        id: INVOCATION_ID,
+        targetKind: "worker",
+        workerName: "前端",
+        status: "failed",
+        errorCode: "unavailable",
+      });
+    });
+  });
 });

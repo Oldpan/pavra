@@ -9,13 +9,19 @@ import {
   TurnItemId,
   isNonBlank,
 } from "./baseSchemas.ts";
-import { PavraTaskDeliveryName } from "./pavraAssistant.ts";
+import {
+  PavraTaskDeliveryName,
+  PavraTaskStatus,
+  PavraWorkerKind,
+  PavraWorkerName,
+} from "./pavraAssistant.ts";
 import { PAVRA_FAMILY_NAME_MAX, PavraFamilyAvatar, PavraFamilyErrorCode } from "./pavraFamily.ts";
 
 export const PAVRA_FAMILY_CHAT_WS_PATH = "/ws/pavra-family";
 export const PAVRA_FAMILY_FILE_PATH = "/api/pavra/family/file";
 export const PAVRA_FAMILY_CHAT_PROTOCOL_VERSION = 1 as const;
 export const PAVRA_FAMILY_CHAT_CAPABILITY = "family-chat-v1" as const;
+export const PAVRA_FAMILY_WORKERS_CAPABILITY = "family-workers-v1" as const;
 
 export const PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES = 64 * 1024;
 export const PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES = 512 * 1024;
@@ -39,6 +45,9 @@ export const PAVRA_FAMILY_MESSAGE_PREVIEW_MAX_CHARS = 160;
 export const PAVRA_FAMILY_ROOM_TITLE_MAX = 80;
 export const PAVRA_FAMILY_ROOMS_MAX = 128;
 export const PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX = 33;
+export const PAVRA_FAMILY_ROOM_WORKERS_MAX = 8;
+export const PAVRA_FAMILY_ATTACHABLE_WORKERS_MAX = 64;
+export const PAVRA_FAMILY_WORKER_MACHINE_NAME_MAX = 80;
 export const PAVRA_FAMILY_ROOM_MESSAGES_MAX = 2_000;
 export const PAVRA_FAMILY_MENTIONS_MAX = 8;
 export const PAVRA_FAMILY_INVOCABLE_MENTIONS_MAX = 1;
@@ -140,7 +149,7 @@ export type PavraFamilyClientMessageId = typeof PavraFamilyClientMessageId.Type;
 export const PavraFamilyRoomKind = Schema.Literals(["direct-pavra", "dm", "group", "topic"]);
 export type PavraFamilyRoomKind = typeof PavraFamilyRoomKind.Type;
 
-export const PavraFamilyActorKind = Schema.Literals(["owner", "member", "pavra"]);
+export const PavraFamilyActorKind = Schema.Literals(["owner", "member", "pavra", "worker"]);
 export type PavraFamilyActorKind = typeof PavraFamilyActorKind.Type;
 
 export const PavraFamilyHumanActorId = Schema.Union([Schema.Literal("owner"), familyUuid]);
@@ -150,8 +159,35 @@ export const PavraFamilyActorId = Schema.Union([
   Schema.Literal("owner"),
   Schema.Literal("pavra"),
   familyUuid,
+  familyHex64,
 ]);
 export type PavraFamilyActorId = typeof PavraFamilyActorId.Type;
+
+export const PavraFamilyWorkerMachineName = boundedSingleLineSafeText(
+  PAVRA_FAMILY_WORKER_MACHINE_NAME_MAX,
+);
+export type PavraFamilyWorkerMachineName = typeof PavraFamilyWorkerMachineName.Type;
+
+// Safe owner-only attachable worker summary: never exposes workspaceRoot, projectId, threadId, or secrets.
+export const PavraFamilyAttachableWorker = Schema.Struct({
+  workerId: familyHex64,
+  workerName: PavraWorkerName,
+  machineName: PavraFamilyWorkerMachineName,
+  status: PavraTaskStatus,
+  kind: PavraWorkerKind,
+});
+export type PavraFamilyAttachableWorker = typeof PavraFamilyAttachableWorker.Type;
+
+// Safe room-visible attached worker projection: never exposes private paths, thread IDs, or pending approvals.
+export const PavraFamilyRoomWorker = Schema.Struct({
+  workerId: familyHex64,
+  workerName: PavraWorkerName,
+  machineName: PavraFamilyWorkerMachineName,
+  allowMemberMentions: Schema.Boolean,
+  joinedAfterSeq: NonNegativeInt,
+  joinedAt: familyUtcTime,
+});
+export type PavraFamilyRoomWorker = typeof PavraFamilyRoomWorker.Type;
 
 export const PavraFamilyDisplayName = boundedSingleLineSafeText(PAVRA_FAMILY_NAME_MAX);
 export type PavraFamilyDisplayName = typeof PavraFamilyDisplayName.Type;
@@ -200,6 +236,13 @@ export const PavraFamilyActorRef = Schema.Union([
     name: PavraFamilyDisplayName,
     avatar: PavraFamilyAvatar,
   }),
+  Schema.Struct({
+    kind: Schema.Literal("worker"),
+    id: familyHex64,
+    name: PavraWorkerName,
+    avatar: Schema.Null,
+    machineName: Schema.optionalKey(PavraFamilyWorkerMachineName),
+  }),
 ]);
 export type PavraFamilyActorRef = typeof PavraFamilyActorRef.Type;
 
@@ -229,7 +272,11 @@ export const PavraFamilyMentionTarget = Schema.Union([
     kind: Schema.Literal("pavra"),
     targetId: Schema.Literal("pavra"),
   }),
-  // Reserved for Phase 4 machine supervisors; Phase 3 server rejects with 403 denied.
+  Schema.Struct({
+    kind: Schema.Literal("worker"),
+    workerId: familyHex64,
+  }),
+  // Reserved for legacy Phase 4 machine supervisors; server rejects with 403 denied.
   Schema.Struct({
     kind: Schema.Literal("machine"),
     machineId: familyHex64,
@@ -266,18 +313,25 @@ export const PavraFamilyMentionInput = Schema.Struct({
 }).check(hasValidOptionalSpan);
 export type PavraFamilyMentionInput = typeof PavraFamilyMentionInput.Type;
 
+export const PavraFamilyMentionDisplayLabel = Schema.Union([
+  PavraFamilyDisplayName,
+  PavraWorkerName,
+]);
+export type PavraFamilyMentionDisplayLabel = typeof PavraFamilyMentionDisplayLabel.Type;
+
 export const PavraFamilyMention = Schema.Struct({
   target: PavraFamilyMentionTarget,
-  displayLabel: PavraFamilyDisplayName,
+  displayLabel: PavraFamilyMentionDisplayLabel,
   ...mentionSpanFields,
 }).check(hasValidOptionalSpan);
 export type PavraFamilyMention = typeof PavraFamilyMention.Type;
 
 export const PavraFamilyMentionCandidate = Schema.Struct({
   target: PavraFamilyMentionTarget,
-  label: PavraFamilyDisplayName,
+  label: PavraFamilyMentionDisplayLabel,
   avatar: PavraFamilyAvatar,
   invocable: Schema.Boolean,
+  machineName: Schema.optionalKey(PavraFamilyWorkerMachineName),
 });
 export type PavraFamilyMentionCandidate = typeof PavraFamilyMentionCandidate.Type;
 
@@ -384,6 +438,15 @@ const uniqueParticipantIds = (minLength: number) =>
     }),
   );
 
+const uniqueRoomWorkers = Schema.Array(PavraFamilyRoomWorker).check(
+  Schema.isMaxLength(PAVRA_FAMILY_ROOM_WORKERS_MAX),
+  Schema.makeFilter(
+    (workers: ReadonlyArray<PavraFamilyRoomWorker>) =>
+      new Set(workers.map((worker) => worker.workerId)).size === workers.length,
+    { expected: "unique workerId entries in room workers" },
+  ),
+);
+
 const roomSummaryFields = {
   id: PavraFamilyRoomId,
   kind: PavraFamilyRoomKind,
@@ -397,6 +460,8 @@ const roomSummaryFields = {
   assistantEnabled: Schema.Boolean,
   readOnly: Schema.Boolean,
   originSummary: PavraFamilyRoomOriginSummary,
+  // Omitted when empty so rooms without attached workers remain byte-for-byte compatible with 2.11.0 clients.
+  workers: Schema.optionalKey(uniqueRoomWorkers),
 };
 
 export const PavraFamilyRoomSummary = Schema.Struct(roomSummaryFields);
@@ -431,13 +496,26 @@ export const PavraFamilyInvocation = Schema.Struct({
   id: PavraFamilyInvocationId,
   roomId: PavraFamilyRoomId,
   triggerMessageId: PavraFamilyMessageId,
-  targetKind: Schema.Literal("pavra"),
+  targetKind: Schema.Literals(["pavra", "worker"]),
+  workerId: Schema.optionalKey(familyHex64),
+  workerName: Schema.optionalKey(PavraWorkerName),
   status: PavraFamilyInvocationStatus,
   replyMessageId: Schema.NullOr(PavraFamilyMessageId),
   errorCode: Schema.NullOr(PavraFamilyErrorCode),
   createdAt: familyUtcTime,
   updatedAt: familyUtcTime,
-});
+}).check(
+  Schema.makeFilter(
+    (invocation) =>
+      invocation.targetKind === "pavra"
+        ? invocation.workerId === undefined && invocation.workerName === undefined
+        : invocation.workerId !== undefined && invocation.workerName !== undefined,
+    {
+      expected:
+        "worker invocations must include workerId and workerName; pavra invocations must omit them",
+    },
+  ),
+);
 export type PavraFamilyInvocation = typeof PavraFamilyInvocation.Type;
 
 export const PavraFamilyMessage = Schema.Struct({
@@ -452,9 +530,14 @@ export const PavraFamilyMessage = Schema.Struct({
   invocationId: Schema.NullOr(PavraFamilyInvocationId),
   createdAt: familyUtcTime,
 }).check(
-  Schema.makeFilter((message) => message.author.kind !== "pavra" || message.mentions.length === 0, {
-    expected: "non-human messages must not carry mentions",
-  }),
+  Schema.makeFilter(
+    (message) =>
+      (message.author.kind !== "pavra" && message.author.kind !== "worker") ||
+      message.mentions.length === 0,
+    {
+      expected: "non-human messages must not carry mentions",
+    },
+  ),
 );
 export type PavraFamilyMessage = typeof PavraFamilyMessage.Type;
 
@@ -464,6 +547,8 @@ function mentionTargetKey(target: PavraFamilyMentionTarget): string {
       return `human:${target.actorId}`;
     case "pavra":
       return `pavra:${target.targetId}`;
+    case "worker":
+      return `worker:${target.workerId}`;
     case "machine":
       return `machine:${target.machineId}`;
   }
@@ -606,6 +691,30 @@ const readFileCommand = Schema.Struct({
   fileId: PavraFamilySharedFileId,
 });
 
+const listAttachableWorkersCommand = Schema.Struct({
+  command: Schema.Literal("listAttachableWorkers"),
+});
+
+const addRoomWorkerCommand = Schema.Struct({
+  command: Schema.Literal("addRoomWorker"),
+  roomId: PavraFamilyRoomId,
+  workerId: familyHex64,
+  allowMemberMentions: Schema.optionalKey(Schema.Boolean),
+});
+
+const removeRoomWorkerCommand = Schema.Struct({
+  command: Schema.Literal("removeRoomWorker"),
+  roomId: PavraFamilyRoomId,
+  workerId: familyHex64,
+});
+
+const setRoomWorkerPermissionsCommand = Schema.Struct({
+  command: Schema.Literal("setRoomWorkerPermissions"),
+  roomId: PavraFamilyRoomId,
+  workerId: familyHex64,
+  allowMemberMentions: Schema.Boolean,
+});
+
 export const PavraFamilyChatOwnerCommand = Schema.Union([
   syncCommand,
   getMessagesCommand,
@@ -619,6 +728,10 @@ export const PavraFamilyChatOwnerCommand = Schema.Union([
   updateGroupParticipantsCommand,
   shareSideChatCommand,
   readFileCommand,
+  listAttachableWorkersCommand,
+  addRoomWorkerCommand,
+  removeRoomWorkerCommand,
+  setRoomWorkerPermissionsCommand,
 ]);
 export type PavraFamilyChatOwnerCommand = typeof PavraFamilyChatOwnerCommand.Type;
 
@@ -755,6 +868,35 @@ export const PavraFamilyChatReadFileResult = Schema.Struct({
 });
 export type PavraFamilyChatReadFileResult = typeof PavraFamilyChatReadFileResult.Type;
 
+export const PavraFamilyChatListAttachableWorkersResult = Schema.Struct({
+  command: Schema.Literal("listAttachableWorkers"),
+  workers: Schema.Array(PavraFamilyAttachableWorker).check(
+    Schema.isMaxLength(PAVRA_FAMILY_ATTACHABLE_WORKERS_MAX),
+  ),
+});
+export type PavraFamilyChatListAttachableWorkersResult =
+  typeof PavraFamilyChatListAttachableWorkersResult.Type;
+
+export const PavraFamilyChatAddRoomWorkerResult = Schema.Struct({
+  command: Schema.Literal("addRoomWorker"),
+  room: PavraFamilyRoomDetail,
+});
+export type PavraFamilyChatAddRoomWorkerResult = typeof PavraFamilyChatAddRoomWorkerResult.Type;
+
+export const PavraFamilyChatRemoveRoomWorkerResult = Schema.Struct({
+  command: Schema.Literal("removeRoomWorker"),
+  room: PavraFamilyRoomDetail,
+});
+export type PavraFamilyChatRemoveRoomWorkerResult =
+  typeof PavraFamilyChatRemoveRoomWorkerResult.Type;
+
+export const PavraFamilyChatSetRoomWorkerPermissionsResult = Schema.Struct({
+  command: Schema.Literal("setRoomWorkerPermissions"),
+  room: PavraFamilyRoomDetail,
+});
+export type PavraFamilyChatSetRoomWorkerPermissionsResult =
+  typeof PavraFamilyChatSetRoomWorkerPermissionsResult.Type;
+
 export const PavraFamilyChatOwnerResult = Schema.Union([
   PavraFamilyChatSyncResult,
   PavraFamilyChatMessagesResult,
@@ -768,6 +910,10 @@ export const PavraFamilyChatOwnerResult = Schema.Union([
   PavraFamilyChatUpdateGroupParticipantsResult,
   PavraFamilyChatShareSideChatResult,
   PavraFamilyChatReadFileResult,
+  PavraFamilyChatListAttachableWorkersResult,
+  PavraFamilyChatAddRoomWorkerResult,
+  PavraFamilyChatRemoveRoomWorkerResult,
+  PavraFamilyChatSetRoomWorkerPermissionsResult,
 ]);
 export type PavraFamilyChatOwnerResult = typeof PavraFamilyChatOwnerResult.Type;
 

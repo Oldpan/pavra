@@ -50,6 +50,7 @@ const RESPONSE_HEADERS = {
   "x-content-type-options": "nosniff",
 } as const;
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeClientFrame = Schema.decodeUnknownOption(
   Schema.fromJsonString(PavraFamilyWsClientFrame),
   { errors: "first", onExcessProperty: "error" },
@@ -391,9 +392,20 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
       let fiberRef: Fiber.Fiber<void, never> | null = null;
       const reqEffect = Effect.gen(function* () {
         if (closed) return;
+        const responseEnvelopeOverheadBytes =
+          Buffer.byteLength(
+            encodeJson({
+              type: "res",
+              requestId: frame.requestId,
+              ok: true,
+              result: null,
+            }),
+            "utf8",
+          ) - 4;
         const result = yield* familyChat
           .memberCommand(verifiedDevice.member.id, verifiedDevice.device.id, frame.payload, {
             supportsWorkers,
+            responseEnvelopeOverheadBytes,
           })
           .pipe(Effect.result);
         if (closed) return;

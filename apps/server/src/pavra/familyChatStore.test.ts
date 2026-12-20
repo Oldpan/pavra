@@ -798,7 +798,7 @@ describe("familyChatStore", () => {
     });
   });
 
-  it("isolates unsafe orphan .workers.json errors, persists retryable pendingSilentReturnCleanupKeys, and stores rollback-safe memberLastMessagePreviews in workers-index.json (P2-5, P3-1)", async () => {
+  it("isolates unsafe orphan .workers.json errors, persists retryable pendingSilentReturnCleanupKeys, keeps index.json & rooms/<id>.json member-safe via ownerLastMessagePreviews + ownerMessageTexts, and recovers durable worker messages without duplicate fallback (P1-2, P2-7)", async () => {
     await withTempDir(async (stateDir) => {
       const store = familyChatStore(stateDir);
       const ROOM_LIVE = "77777777-7777-4777-8777-777777777701";
@@ -806,6 +806,9 @@ describe("familyChatStore", () => {
       const ROOM_ORPHAN_CLEAN = "77777777-7777-4777-8777-777777777703";
       const INV_ORPHAN_WORKER = "88888888-8888-4888-8888-888888888801";
       const TRIGGER_MSG_ORPHAN = "88888888-8888-4888-8888-888888888802";
+      const INV_CRASH_AFTER_WRITE_ROOM = "88888888-8888-4888-8888-888888888803";
+      const WORKER_MSG_RECOVERED = "88888888-8888-4888-8888-888888888804";
+      const PAVRA_MSG_OWNER_ONLY = "88888888-8888-4888-8888-888888888805";
       const WORKER_A = "c1".repeat(32);
 
       await store.writeIndex(HOST_ID, {
@@ -820,8 +823,8 @@ describe("familyChatStore", () => {
             createdAt: "2026-12-17T12:00:00.000Z",
             lastActivityAt: "2026-12-17T12:01:00.000Z",
             lastSeq: 2,
-            lastMessagePreview: "Owner unredacted /Users/oldpan/.ssh/id_ed25519",
-            memberLastMessagePreview: "Owner unredacted [redacted path]",
+            lastMessagePreview: "Owner redacted [redacted path]",
+            ownerLastMessagePreview: "Owner unredacted /Users/oldpan/.ssh/id_ed25519",
             assistantEnabled: true,
             readOnly: false,
             origin: null,
@@ -853,18 +856,59 @@ describe("familyChatStore", () => {
         ],
       });
 
-      // Verify `index.json` stays strictly 2.12.0-compatible (no `memberLastMessagePreview` field)
-      // while `workers-index.json` carries `memberLastMessagePreviews`.
+      // Verify `index.json` stays strictly 2.12.0-compatible AND natively member-safe (no
+      // `ownerLastMessagePreview` field, no raw secret/path in `lastMessagePreview`), while
+      // `workers-index.json` carries `ownerLastMessagePreviews`.
       const rawIndexJson = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
         rooms: Array<Record<string, unknown>>;
       };
-      expect(rawIndexJson.rooms[0]).not.toHaveProperty("memberLastMessagePreview");
-      expect(rawIndexJson.rooms[0]?.lastMessagePreview).toBe(
-        "Owner unredacted /Users/oldpan/.ssh/id_ed25519",
+      expect(rawIndexJson.rooms[0]).not.toHaveProperty("ownerLastMessagePreview");
+      expect(rawIndexJson.rooms[0]?.lastMessagePreview).toBe("Owner redacted [redacted path]");
+
+      // Verify `writeRoomData` stores member-safe redacted `@Pavra` text in `<roomId>.json`
+      // and keeps `ownerMessageTexts` exclusively in `<roomId>.workers.json`.
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_LIVE,
+        nextSeq: 3,
+        messages: [
+          {
+            id: PAVRA_MSG_OWNER_ONLY,
+            roomId: ROOM_LIVE,
+            seq: 2,
+            clientMessageId: null,
+            author: { kind: "pavra", id: "pavra", name: "Pavra", avatar: null },
+            text: "Echoing ghp_1234567890abcdefghijklmnop at /Users/oldpan/.ssh/id_ed25519",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: null,
+            createdAt: "2026-12-17T12:01:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+        ownerMessageTexts: {
+          [PAVRA_MSG_OWNER_ONLY]:
+            "Echoing ghp_1234567890abcdefghijklmnop at /Users/oldpan/.ssh/id_ed25519",
+        },
+      });
+      const rawRoomFileText = await NodeFSP.readFile(
+        NodePath.join(store.roomsDir, `${ROOM_LIVE}.json`),
+        "utf8",
+      );
+      expect(rawRoomFileText).not.toContain("ghp_1234567890abcdefghijklmnop");
+      expect(rawRoomFileText).not.toContain("/Users/oldpan/.ssh/id_ed25519");
+      expect(rawRoomFileText).toContain("[redacted secret]");
+      expect(rawRoomFileText).toContain("[redacted path]");
+      expect(rawRoomFileText).not.toContain("ownerMessageTexts");
+
+      const hydratedRoom = await store.readRoomData(HOST_ID, ROOM_LIVE);
+      expect(hydratedRoom.messages[0]?.text).not.toContain("ghp_1234567890abcdefghijklmnop");
+      expect(hydratedRoom.ownerMessageTexts?.[PAVRA_MSG_OWNER_ONLY]).toBe(
+        "Echoing ghp_1234567890abcdefghijklmnop at /Users/oldpan/.ssh/id_ed25519",
       );
 
       // Plant TWO orphan `.workers.json` files: one with unsafe permissions (0o644) and one clean (0o600).
-      await NodeFSP.mkdir(store.roomsDir, { recursive: true, mode: 0o700 });
       const unsafeOrphanPath = store.roomWorkersFilePath(ROOM_ORPHAN_UNSAFE);
       const cleanOrphanPath = store.roomWorkersFilePath(ROOM_ORPHAN_CLEAN);
       await NodeFSP.writeFile(unsafeOrphanPath, "{}", { mode: 0o644 });
@@ -907,24 +951,100 @@ describe("familyChatStore", () => {
       );
       expect(third.pendingSilentReturnCleanupKeys).toEqual([]);
 
-      // Hydrated room preserves BOTH owner's unredacted preview and memberLastMessagePreview.
+      // Hydrated room preserves BOTH member-safe `lastMessagePreview` and `ownerLastMessagePreview`.
       const loaded = await store.readIndex(HOST_ID);
-      expect(loaded.rooms[0]?.lastMessagePreview).toBe(
+      expect(loaded.rooms[0]?.lastMessagePreview).toBe("Owner redacted [redacted path]");
+      expect(loaded.rooms[0]?.ownerLastMessagePreview).toBe(
         "Owner unredacted /Users/oldpan/.ssh/id_ed25519",
       );
-      expect(loaded.rooms[0]?.memberLastMessagePreview).toBe("Owner unredacted [redacted path]");
 
-      // If a 2.12.0 rollback advances `lastSeq` in `index.json`, stale `memberLastMessagePreviews`
+      // Window 1 crash recovery: simulate crash AFTER `writeRoomData` persisted the worker reply
+      // (with invocationId / sendKey tag in `<roomId>.workers.json`) BEFORE `writeIndex` updated
+      // the running invocation or room `lastSeq`.
+      await store.writeIndex(HOST_ID, {
+        ...loaded,
+        invocations: [
+          ...loaded.invocations,
+          {
+            id: INV_CRASH_AFTER_WRITE_ROOM,
+            roomId: ROOM_LIVE,
+            triggerMessageId: TRIGGER_MSG_ORPHAN,
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "coder",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:08:00.000Z",
+            updatedAt: "2026-12-17T12:08:01.000Z",
+          },
+        ],
+      });
+      await store.writeRoomData(HOST_ID, {
+        ...hydratedRoom,
+        nextSeq: 4,
+        messages: [
+          ...hydratedRoom.messages,
+          {
+            id: WORKER_MSG_RECOVERED,
+            roomId: ROOM_LIVE,
+            seq: 3,
+            clientMessageId: null,
+            author: { kind: "worker", id: WORKER_A, name: "coder", avatar: null },
+            text: "Persisted worker result /Users/oldpan/.ssh/id_ed25519",
+            mentions: [],
+            replyToMessageId: TRIGGER_MSG_ORPHAN,
+            invocationId: INV_CRASH_AFTER_WRITE_ROOM,
+            createdAt: "2026-12-17T12:08:05.000Z",
+          },
+        ],
+      });
+      const recovered = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:09:00.000Z",
+      );
+      expect(recovered.count).toBe(1);
+      expect(recovered.failedWorkerInvocations).toEqual([]);
+      expect(recovered.pendingSilentReturnCleanupKeys).toEqual([]);
+      expect(recovered.recoveredCompletedWorkerDeliveries).toEqual([
+        {
+          invocationId: INV_CRASH_AFTER_WRITE_ROOM,
+          workerId: WORKER_A,
+          requestId: `family-room-${INV_CRASH_AFTER_WRITE_ROOM}`,
+        },
+      ]);
+      expect(recovered.pendingAckRoomDeliveries).toEqual([
+        { workerId: WORKER_A, requestId: `family-room-${INV_CRASH_AFTER_WRITE_ROOM}` },
+      ]);
+      const afterRecover = await store.readIndex(HOST_ID);
+      expect(
+        afterRecover.invocations.find((inv) => inv.id === INV_CRASH_AFTER_WRITE_ROOM),
+      ).toMatchObject({
+        status: "completed",
+        replyMessageId: WORKER_MSG_RECOVERED,
+        errorCode: null,
+      });
+      expect(afterRecover.rooms[0]?.lastSeq).toBe(3);
+      expect(afterRecover.rooms[0]?.lastMessagePreview).toBe(
+        "Persisted worker result [redacted path]",
+      );
+      expect(afterRecover.rooms[0]?.ownerLastMessagePreview).toBe(
+        "Persisted worker result /Users/oldpan/.ssh/id_ed25519",
+      );
+      await store.acknowledgePendingRoomDeliveryAcks(HOST_ID, recovered.pendingAckRoomDeliveries);
+      expect((await store.readIndex(HOST_ID)).pendingAckRoomDeliveries).toBeUndefined();
+
+      // If a 2.12.0 rollback advances `lastSeq` in `index.json`, stale `ownerLastMessagePreviews`
       // for the older `seq` is ignored on read!
       const rolledBack = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
         rooms: Array<{ lastSeq: number; lastMessagePreview: string | null }>;
       };
-      rolledBack.rooms[0]!.lastSeq = 3;
+      rolledBack.rooms[0]!.lastSeq = 4;
       rolledBack.rooms[0]!.lastMessagePreview = "Plain newer human message";
       await NodeFSP.writeFile(store.indexPath, JSON.stringify(rolledBack), { mode: 0o600 });
       const afterRollback = await store.readIndex(HOST_ID);
       expect(afterRollback.rooms[0]?.lastMessagePreview).toBe("Plain newer human message");
-      expect(afterRollback.rooms[0]?.memberLastMessagePreview).toBeUndefined();
+      expect(afterRollback.rooms[0]?.ownerLastMessagePreview).toBeUndefined();
     });
   });
 });

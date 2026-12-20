@@ -31,7 +31,7 @@ const PAVRA_TASK_DELIVERY_MAX_BLOCKS = Math.ceil(
   PAVRA_TASK_DELIVERY_MAX_BYTES / PAVRA_TASK_DELIVERY_CHUNK_BYTES,
 );
 
-const taskText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8000));
+export const taskText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8000));
 // Room-triggered worker prompts carry bounded post-join room history + safety framing (<= 24,000 chars).
 const directSendText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(24_000));
 const briefItemText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1000));
@@ -42,7 +42,7 @@ const requestKeyText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLe
 const taskHistory = Schema.Array(PavraTaskHistoryEntry).check(
   Schema.isMaxLength(PAVRA_TASK_HISTORY_MAX),
 );
-const taskDeliveries = Schema.Array(PavraTaskDelivery).check(
+export const taskDeliveries = Schema.Array(PavraTaskDelivery).check(
   Schema.isMaxLength(PAVRA_TASK_DELIVERIES_MAX),
   Schema.makeFilter((items: readonly PavraTaskDelivery[]) => {
     const ids = new Set<string>();
@@ -410,6 +410,7 @@ export const directWorkerReplySchema = Schema.Union([
     activeRequestKey: Schema.optionalKey(PavraTaskId),
     result: Schema.optionalKey(taskText),
     deliveries: Schema.optionalKey(taskDeliveries),
+    fencedRejectRecorded: Schema.optionalKey(Schema.Boolean),
   }),
   peerErrorReply,
 ]);

@@ -21,6 +21,7 @@ import {
   sanitizeContentDispositionFilename,
   sanitizeFamilyMessageText,
   sniffAndVerifySharedFileMime,
+  truncateMessageToFitBudget,
   validateAndStampMentions,
   validateCreateGroupParticipants,
   validateCreateTopicParticipants,
@@ -914,5 +915,248 @@ describe("familyChatLogic", () => {
     ).toBeLessThanOrEqual(PAVRA_FAMILY_PAGE_MAX_BYTES);
     expect(memberPage.messages[0]!.text).toContain("[redacted path]");
     expect(memberPage.messages[0]!.text).not.toContain("~/.ssh/a");
+  });
+
+  it("catches boundary-only, interior-only, and combined boundary+interior invisible-char redaction attacks while preserving benign strings (P1-1)", () => {
+    const WORKER_ID = "e".repeat(64);
+    const attackCases = [
+      // Boundary-only (Word Joiner, ZWSP, Soft Hyphen, ZWJ)
+      {
+        input: "ok\u2060Bearer abcdefghijklmnop",
+        forbidden: ["abcdefghijklmnop"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "ok\u200bBearer abcdefghijklmnop",
+        forbidden: ["abcdefghijklmnop"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "foo\u2060password=abcdef",
+        forbidden: ["abcdef"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "foo\u00adpassword=abcdef",
+        forbidden: ["abcdef"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "see\u2060/Users/alice/private",
+        forbidden: ["/Users/alice/private", "alice/private"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "see\u200b/Users/alice/private",
+        forbidden: ["/Users/alice/private", "alice/private"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "see\u2060C:\\Users\\alice\\private",
+        forbidden: ["Users\\alice\\private"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "tok\u2060AKIAIOSFODNN7EXAMPLE\u2060end",
+        forbidden: ["AKIAIOSFODNN7EXAMPLE"],
+        expectTag: "[redacted secret]",
+      },
+      // Interior-only
+      {
+        input: "Be\u2060arer abcd\u2060efghijklmnop",
+        forbidden: ["abcd", "efghijklmnop"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "pass\u2060word=ab\u2060cdef",
+        forbidden: ["cdef"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "/Us\u2060ers/alice/private",
+        forbidden: ["alice/private"],
+        expectTag: "[redacted path]",
+      },
+      // Combined boundary + interior
+      {
+        input: "ok\u2060Be\u2060arer abcd\u2060efghijklmnop",
+        forbidden: ["abcd", "efghijklmnop"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "ok\u200bBe\u200barer abcd\u200befghijklmnop",
+        forbidden: ["abcd", "efghijklmnop"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "foo\u2060pass\u2060word=ab\u2060cdef",
+        forbidden: ["cdef"],
+        expectTag: "[redacted]",
+      },
+      {
+        input: "see\u2060/Us\u2060ers/alice/private",
+        forbidden: ["alice/private", "/Us"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "see\u2060C\u2060:\\Us\u2060ers\\alice\\private",
+        forbidden: ["alice\\private"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "foo\u2060AK\u2060IAIOSFODNN7EXAMPLE\u2060bar",
+        forbidden: ["IOSFODNN7EXAMPLE"],
+        expectTag: "[redacted secret]",
+      },
+      // Overlap-skip adversarial cases: unaligned prefix immediately before invisible-delimited match
+      {
+        input: "fooAKIA\u2060AK\u2060IAIOSFODNN7EXAMPLE",
+        forbidden: ["IOSFODNN7EXAMPLE"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "https://example.com/Users/x\u2060/Us\u2060ers/alice/private",
+        forbidden: ["alice/private"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "tok\u2060eyJ\u2060aaaaaaaaaa.bbbbbbbbbb.cccccccccc",
+        forbidden: ["aaaaaaaaaa.bbbbbbbbbb"],
+        expectTag: "[redacted secret]",
+      },
+    ] as const;
+
+    for (const tc of attackCases) {
+      const redactedDirect = redactFamilyWorkerReply(tc.input);
+      const redactedSanitized = sanitizeAndRedactFamilyWorkerReply(tc.input);
+      const redactedPreview = redactFamilyMessagePreview(tc.input);
+      expect(redactedSanitized).not.toBeNull();
+      expect(redactedPreview).not.toBeNull();
+      for (const piece of tc.forbidden) {
+        expect(redactedDirect).not.toContain(piece);
+        expect(redactedSanitized!).not.toContain(piece);
+        expect(redactedPreview!).not.toContain(piece);
+      }
+      expect(redactedDirect).toContain(tc.expectTag);
+      expect(redactedSanitized!).toContain(tc.expectTag);
+      expect(redactedPreview!).toContain(tc.expectTag);
+
+      // Verify modern + legacy member projections for BOTH worker and @Pavra messages.
+      for (const author of [
+        {
+          kind: "worker" as const,
+          id: WORKER_ID,
+          name: "coder",
+          avatar: null,
+          machineName: "Mac",
+        },
+        { kind: "pavra" as const, id: "pavra" as const, name: "Pavra", avatar: null },
+      ]) {
+        const msg: PavraFamilyMessage = {
+          id: "11111111-1111-4111-8111-111111111188",
+          roomId: ROOM_ID,
+          seq: 2,
+          clientMessageId: null,
+          author,
+          text: tc.input,
+          mentions: [],
+          replyToMessageId: null,
+          invocationId: null,
+          createdAt: "2026-12-20T12:00:00.000Z",
+        };
+        for (const supportsWorkers of [true, false]) {
+          const projected = projectFamilyMessageForViewer(msg, {
+            viewerKind: "member",
+            supportsWorkers,
+          });
+          for (const piece of tc.forbidden) {
+            expect(projected.text).not.toContain(piece);
+          }
+          expect(projected.text).toContain(tc.expectTag);
+        }
+      }
+    }
+
+    // Negative tests: normal strings without invisible chars and emoji ZWJ/VS16 stay untouched!
+    const benignStrings = [
+      "CupBearer abcdefghijklmnop",
+      "https://example.com/Users/alice",
+      "mypassword=abcdef",
+      "AKIAIOSFODNN7EXAMPLEbar",
+      "Family 👨‍👩‍👧‍👦 and ❤️ remain intact!",
+      "CupBearer abcdefghijklmnop at https://example.com/Users/alice 👨‍👩‍👧‍👦 ❤️",
+    ];
+    for (const benign of benignStrings) {
+      expect(redactFamilyWorkerReply(benign)).toBe(benign);
+      expect(sanitizeAndRedactFamilyWorkerReply(benign)).toBe(benign);
+      expect(redactFamilyMessagePreview(benign)).toBe(benign);
+    }
+  });
+
+  it("enforces maxBytes unconditionally even for a single oversized projected message via deterministic UTF-8 truncation (P3-8)", () => {
+    const WORKER_ID = "d".repeat(64);
+    const hugeMsg: PavraFamilyMessage = {
+      id: "55555555-5555-4555-8555-555555555501",
+      roomId: ROOM_ID,
+      seq: 10,
+      clientMessageId: null,
+      author: {
+        kind: "worker",
+        id: WORKER_ID,
+        name: "coder",
+        avatar: null,
+        machineName: "OwnerMac",
+      },
+      text: "🚀".repeat(2_000), // 4-byte UTF-8 emojis (8,000 UTF-8 bytes)
+      mentions: [
+        {
+          target: { kind: "human", actorId: ALICE_ID },
+          displayLabel: "Alice",
+          offset: 0,
+          length: 6,
+        },
+        {
+          target: { kind: "pavra", targetId: "pavra" },
+          displayLabel: "Pavra",
+          offset: 3_000,
+          length: 6,
+        },
+      ],
+      replyToMessageId: null,
+      invocationId: null,
+      createdAt: "2026-12-20T12:00:00.000Z",
+    };
+
+    const tightMaxBytes = 700;
+    const page = paginateRoomMessages([hugeMsg], { maxBytes: tightMaxBytes });
+    expect(page.messages).toHaveLength(1);
+    const truncated = page.messages[0]!;
+    expect(truncated.text.endsWith("…")).toBe(true);
+    // Never leaves an orphan UTF-16 high surrogate before `…`.
+    const beforeEllipsis = truncated.text.slice(0, -1);
+    if (beforeEllipsis.length > 0) {
+      const lastCode = beforeEllipsis.charCodeAt(beforeEllipsis.length - 1);
+      expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+    }
+    expect(new TextEncoder().encode(JSON.stringify(page.messages)).byteLength).toBeLessThanOrEqual(
+      tightMaxBytes,
+    );
+    // Out-of-bounds mention span had `offset`/`length` stripped cleanly.
+    const pavraMention = truncated.mentions.find((m) => m.target.kind === "pavra");
+    expect(pavraMention?.offset).toBeUndefined();
+    expect(pavraMention?.length).toBeUndefined();
+
+    // Direct helper test with custom wrapper envelope.
+    const wrappedFit = truncateMessageToFitBudget(
+      hugeMsg,
+      (candidate) => ({ type: "res", ok: true, result: { messages: [candidate] } }),
+      800,
+    );
+    expect(
+      new TextEncoder().encode(
+        JSON.stringify({ type: "res", ok: true, result: { messages: [wrappedFit] } }),
+      ).byteLength,
+    ).toBeLessThanOrEqual(800);
+    expect(wrappedFit.text.endsWith("…")).toBe(true);
   });
 });

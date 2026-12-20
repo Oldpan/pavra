@@ -71,55 +71,195 @@ const PEM_PRIVATE_KEY_BLOCK_PATTERN =
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/g;
 const KNOWN_SECRET_TOKEN_PATTERN =
   /(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-|live-|test-)?|xox[baprs]-|AIza)[A-Za-z0-9._-]{16,}|\bAKIA[A-Z0-9]{16}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const KNOWN_PREFIX_SECRET_TOKEN_PATTERN =
+  /(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-|live-|test-)?|xox[baprs]-|AIza)[A-Za-z0-9._-]{16,}/g;
+const AWS_ACCESS_KEY_STRIPPED_PATTERN = /AKIA[A-Z0-9]{16}/g;
+const JWT_STRIPPED_PATTERN =
+  /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{9,}[A-Za-z0-9_]/g;
 const PAIRING_TOKEN_URL_PATTERN = /\/pair[?#]token=[\w-]{8,}/gi;
 const URL_CREDENTIALS_PATTERN = /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi;
 const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi;
+const BEARER_TOKEN_STRIPPED_PATTERN = /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi;
 const LABELED_SECRET_PATTERN =
   /((?:\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passphrase|passwd)\b|密钥|私钥|密码|口令|配对码)\s*[:：=]\s*["']?)[^\s"',;`\n]{4,}/giu;
+const LABELED_SECRET_ENGLISH_STRIPPED_PATTERN =
+  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passphrase|passwd)\s*[:：=]\s*["']?)[^\s"',;`\n]{4,}/giu;
+const LABELED_SECRET_CJK_STRIPPED_PATTERN =
+  /((?:密钥|私钥|密码|口令|配对码)\s*[:：=]\s*["']?)[^\s"',;`\n]{4,}/giu;
 const FILE_URI_PATH_PATTERN = /file:\/\/\/[^\s"'`<>()[\]{},;]+/gi;
-const UNIX_ABSOLUTE_PATH_PATTERN =
-  /(?<![A-Za-z0-9._-])(?:\/Users\/[^/\s"'`<>()[\]{},;]+(?:\/[^\s"'`<>()[\]{},;]*)?|\/home\/[^/\s"'`<>()[\]{},;]+(?:\/[^\s"'`<>()[\]{},;]*)?|\/root(?:\/[^\s"'`<>()[\]{},;]+)+|\/(?:private\/(?:var|tmp|etc)|var\/(?:folders|lib|log|run)|etc|opt|Library)\/[^\s"'`<>()[\]{},;]+|~\/\.(?:pavra-next|ssh|codex|claude|config|aws|gnupg|npmrc|netrc)(?:\/[^\s"'`<>()[\]{},;]*)?)/g;
+const UNIX_ABSOLUTE_PATH_BODY =
+  "(?:\\/Users\\/[^/\\s\"'`<>()[\\]{},;]+(?:\\/[^\\s\"'`<>()[\\]{},;]*)?|\\/home\\/[^/\\s\"'`<>()[\\]{},;]+(?:\\/[^\\s\"'`<>()[\\]{},;]*)?|\\/root(?:\\/[^\\s\"'`<>()[\\]{},;]+)+|\\/(?:private\\/(?:var|tmp|etc)|var\\/(?:folders|lib|log|run)|etc|opt|Library)\\/[^\\s\"'`<>()[\\]{},;]+|~\\/\\.(?:pavra-next|ssh|codex|claude|config|aws|gnupg|npmrc|netrc)(?:\\/[^\\s\"'`<>()[\\]{},;]*)?)";
+const UNIX_ABSOLUTE_PATH_PATTERN = new RegExp(`(?<![A-Za-z0-9._-])${UNIX_ABSOLUTE_PATH_BODY}`, "g");
+const UNIX_ABSOLUTE_PATH_STRIPPED_PATTERN = new RegExp(UNIX_ABSOLUTE_PATH_BODY, "g");
 const WINDOWS_ABSOLUTE_PATH_PATTERN = /(?<![A-Za-z0-9._-])[A-Za-z]:[\\/][^\s"'`<>()[\]{},;]+/g;
+const WINDOWS_ABSOLUTE_PATH_STRIPPED_PATTERN = /[A-Za-z]:[\\/][^\s"'`<>()[\]{},;]+/g;
 
-// Strip ALL Unicode format/invisible characters (including `\u200D` ZWJ, `\u2060` WJ, `\u180E`,
-// `\u034F`, variation selectors, and Unicode tags) when building the detection view so invisible
-// characters inserted inside tokens or paths can never bypass redaction, while preserving
-// legitimate emoji ZWJ sequences (e.g. `👨‍👩‍👧‍👦`) in ordinary unredacted text.
+// Invisible/format/control chars (excluding `\n` and `\t`) mapped to spaces or stripped across
+// detection views so boundary or interior insertion never bypasses redaction while preserving
+// legitimate emoji ZWJ/VS16 sequences (`👨‍👩‍👧‍👦`, `❤️`) in ordinary unredacted text.
 const REDACTION_INVISIBLE_CHAR_PATTERN =
-  /[\p{Cf}\u034F\u180E\u2060-\u2064\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+  /[\p{Cf}\u0000-\u0008\u000B-\u001F\u007F-\u009F\u034F\u180E\u2028\u2029\u2060-\u2064\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+
+type RedactionBoundaryKind = "word" | "path";
 
 interface RedactionRule {
   readonly pattern: RegExp;
   readonly replacement: string;
   readonly preserveGroup1Prefix?: boolean;
   readonly isSecret: boolean;
+  readonly priority: number;
+  readonly leadingBoundary?: RedactionBoundaryKind;
+  readonly trailingBoundary?: RedactionBoundaryKind;
 }
 
 const REDACTION_RULES: readonly RedactionRule[] = [
-  { pattern: PEM_PRIVATE_KEY_BLOCK_PATTERN, replacement: "[redacted secret]", isSecret: true },
-  { pattern: KNOWN_SECRET_TOKEN_PATTERN, replacement: "[redacted secret]", isSecret: true },
-  { pattern: PAIRING_TOKEN_URL_PATTERN, replacement: "/pair?[redacted]", isSecret: true },
+  {
+    pattern: PEM_PRIVATE_KEY_BLOCK_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 0,
+  },
+  {
+    pattern: KNOWN_SECRET_TOKEN_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 1,
+  },
+  {
+    pattern: PAIRING_TOKEN_URL_PATTERN,
+    replacement: "/pair?[redacted]",
+    isSecret: true,
+    priority: 2,
+  },
   {
     pattern: URL_CREDENTIALS_PATTERN,
     replacement: "[redacted]@",
     preserveGroup1Prefix: true,
     isSecret: true,
+    priority: 3,
   },
   {
     pattern: BEARER_TOKEN_PATTERN,
     replacement: "[redacted]",
     preserveGroup1Prefix: true,
     isSecret: true,
+    priority: 4,
   },
   {
     pattern: LABELED_SECRET_PATTERN,
     replacement: "[redacted]",
     preserveGroup1Prefix: true,
     isSecret: true,
+    priority: 5,
   },
-  { pattern: FILE_URI_PATH_PATTERN, replacement: "[redacted path]", isSecret: false },
-  { pattern: UNIX_ABSOLUTE_PATH_PATTERN, replacement: "[redacted path]", isSecret: false },
-  { pattern: WINDOWS_ABSOLUTE_PATH_PATTERN, replacement: "[redacted path]", isSecret: false },
+  {
+    pattern: FILE_URI_PATH_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 6,
+  },
+  {
+    pattern: UNIX_ABSOLUTE_PATH_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 7,
+  },
+  {
+    pattern: WINDOWS_ABSOLUTE_PATH_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 8,
+  },
+];
+
+// Boundary-aware rules for the stripped view: leading `\b`/path lookbehinds and trailing `\b`
+// also pass when `hadInvisibleBefore[index]` is true, catching combined boundary+interior attacks
+// without false positives on `CupBearer ...` or `https://example.com/Users/alice`.
+const STRIPPED_REDACTION_RULES: readonly RedactionRule[] = [
+  {
+    pattern: PEM_PRIVATE_KEY_BLOCK_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 0,
+  },
+  {
+    pattern: KNOWN_PREFIX_SECRET_TOKEN_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 1,
+  },
+  {
+    pattern: AWS_ACCESS_KEY_STRIPPED_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 1,
+    leadingBoundary: "word",
+    trailingBoundary: "word",
+  },
+  {
+    pattern: JWT_STRIPPED_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 1,
+    leadingBoundary: "word",
+    trailingBoundary: "word",
+  },
+  {
+    pattern: PAIRING_TOKEN_URL_PATTERN,
+    replacement: "/pair?[redacted]",
+    isSecret: true,
+    priority: 2,
+  },
+  {
+    pattern: URL_CREDENTIALS_PATTERN,
+    replacement: "[redacted]@",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+    priority: 3,
+  },
+  {
+    pattern: BEARER_TOKEN_STRIPPED_PATTERN,
+    replacement: "[redacted]",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+    priority: 4,
+    leadingBoundary: "word",
+  },
+  {
+    pattern: LABELED_SECRET_ENGLISH_STRIPPED_PATTERN,
+    replacement: "[redacted]",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+    priority: 5,
+    leadingBoundary: "word",
+  },
+  {
+    pattern: LABELED_SECRET_CJK_STRIPPED_PATTERN,
+    replacement: "[redacted]",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+    priority: 5,
+  },
+  {
+    pattern: FILE_URI_PATH_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 6,
+  },
+  {
+    pattern: UNIX_ABSOLUTE_PATH_STRIPPED_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 7,
+    leadingBoundary: "path",
+  },
+  {
+    pattern: WINDOWS_ABSOLUTE_PATH_STRIPPED_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 8,
+    leadingBoundary: "path",
+  },
 ];
 
 interface MappedRedactionSpan {
@@ -130,57 +270,176 @@ interface MappedRedactionSpan {
   isSecret: boolean;
 }
 
+const ASCII_WORD_CHAR = /[A-Za-z0-9_]/;
+const PATH_PREFIX_DISALLOWED_CHAR = /[A-Za-z0-9._-]/;
+
+function isWordBoundaryAt(text: string, position: number): boolean {
+  const before = position > 0 ? ASCII_WORD_CHAR.test(text[position - 1]!) : false;
+  const after = position < text.length ? ASCII_WORD_CHAR.test(text[position]!) : false;
+  return before !== after;
+}
+
+function isPathPrefixBoundaryAt(text: string, position: number): boolean {
+  return position === 0 || !PATH_PREFIX_DISALLOWED_CHAR.test(text[position - 1]!);
+}
+
+function matchesBoundaryConstraint(
+  text: string,
+  position: number,
+  boundary: RedactionBoundaryKind,
+  hadInvisibleAtPosition: ReadonlyArray<boolean> | undefined,
+): boolean {
+  if (hadInvisibleAtPosition?.[position] === true) {
+    return true;
+  }
+  return boundary === "word"
+    ? isWordBoundaryAt(text, position)
+    : isPathPrefixBoundaryAt(text, position);
+}
+
+function collectRuleSpans(input: {
+  readonly viewText: string;
+  readonly rules: readonly RedactionRule[];
+  readonly origStartByUnit: ReadonlyArray<number> | null;
+  readonly origEndByUnit: ReadonlyArray<number> | null;
+  readonly hadInvisibleBefore?: ReadonlyArray<boolean>;
+  readonly out: MappedRedactionSpan[];
+}): void {
+  const { viewText, rules, origStartByUnit, origEndByUnit, hadInvisibleBefore, out } = input;
+  if (viewText.length === 0) return;
+
+  for (const rule of rules) {
+    const needsManualBoundaryScan =
+      rule.leadingBoundary !== undefined || rule.trailingBoundary !== undefined;
+    const regex = new RegExp(rule.pattern.source, rule.pattern.flags);
+    while (true) {
+      const match = regex.exec(viewText);
+      if (match === null) break;
+      const matchStart = match.index;
+      const fullLength = match[0].length;
+      if (fullLength === 0) {
+        regex.lastIndex = matchStart + 1;
+        continue;
+      }
+      const matchEnd = matchStart + fullLength;
+      if (
+        needsManualBoundaryScan &&
+        ((rule.leadingBoundary !== undefined &&
+          !matchesBoundaryConstraint(
+            viewText,
+            matchStart,
+            rule.leadingBoundary,
+            hadInvisibleBefore,
+          )) ||
+          (rule.trailingBoundary !== undefined &&
+            !matchesBoundaryConstraint(
+              viewText,
+              matchEnd,
+              rule.trailingBoundary,
+              hadInvisibleBefore,
+            )))
+      ) {
+        // Advance by 1 unit instead of jumping past the rejected span so a valid secret/path
+        // starting inside the rejected match (e.g. `fooAKIA\u2060AKIA...`) is never skipped.
+        regex.lastIndex = matchStart + 1;
+        continue;
+      }
+      const prefixLength = rule.preserveGroup1Prefix ? (match[1]?.length ?? 0) : 0;
+      const viewStart = matchStart + prefixLength;
+      const viewEnd = matchEnd;
+      if (viewStart >= viewEnd || viewEnd > viewText.length) continue;
+      const origStart = origStartByUnit ? origStartByUnit[viewStart]! : viewStart;
+      const origEnd = origEndByUnit ? origEndByUnit[viewEnd - 1]! : viewEnd;
+      if (origStart >= origEnd) continue;
+      out.push({
+        origStart,
+        origEnd,
+        replacement: rule.replacement,
+        priority: rule.priority,
+        isSecret: rule.isSecret,
+      });
+    }
+  }
+}
+
 /**
- * Redacts secrets and local paths using a UTF-16 index-mapped view stripped of invisible format
- * chars (`\p{Cf}`, `\u2060`, `\u200D`, `\u180E`, variation selectors), splicing only matched
- * ranges so ordinary emoji ZWJ sequences (`👨‍👩‍👧‍👦`) stay intact.
+ * Redacts secrets and local paths across three UTF-16 index-mapped views (original, space-replaced,
+ * and boundary-aware stripped) and merges overlapping spans while keeping benign text/emoji intact.
  */
 export function redactFamilyWorkerReply(raw: string): string {
   if (raw.length === 0) return raw;
 
+  const spans: MappedRedactionSpan[] = [];
+  // View 1: Original text (1-to-1 UTF-16 indices).
+  collectRuleSpans({
+    viewText: raw,
+    rules: REDACTION_RULES,
+    origStartByUnit: null,
+    origEndByUnit: null,
+    out: spans,
+  });
+
+  // Build View 2 (space-replaced) and View 3 (boundary-aware stripped) in one pass.
+  let hasAnyInvisible = false;
+  let spaceReplaced = "";
+  const spaceOrigStartByUnit: number[] = [];
+  const spaceOrigEndByUnit: number[] = [];
+
   let stripped = "";
-  const origStartByUnit: number[] = [];
-  const origEndByUnit: number[] = [];
+  const strippedOrigStartByUnit: number[] = [];
+  const strippedOrigEndByUnit: number[] = [];
+  const hadInvisibleBefore: boolean[] = [];
+  let pendingInvisible = false;
+
   for (let index = 0; index < raw.length;) {
     const codePoint = raw.codePointAt(index)!;
     const step = codePoint > 0xffff ? 2 : 1;
     const ch = raw.slice(index, index + step);
-    if (!REDACTION_INVISIBLE_CHAR_PATTERN.test(ch)) {
+    if (REDACTION_INVISIBLE_CHAR_PATTERN.test(ch)) {
+      hasAnyInvisible = true;
+      pendingInvisible = true;
+      spaceReplaced += " ";
+      spaceOrigStartByUnit.push(index);
+      spaceOrigEndByUnit.push(index + step);
+    } else {
+      spaceReplaced += ch;
+      spaceOrigStartByUnit.push(index);
+      spaceOrigEndByUnit.push(index + 1);
       stripped += ch;
-      origStartByUnit.push(index);
-      origEndByUnit.push(index + 1);
+      strippedOrigStartByUnit.push(index);
+      strippedOrigEndByUnit.push(index + 1);
+      hadInvisibleBefore.push(pendingInvisible);
+      pendingInvisible = false;
       if (step === 2) {
-        origStartByUnit.push(index + 1);
-        origEndByUnit.push(index + 2);
+        spaceOrigStartByUnit.push(index + 1);
+        spaceOrigEndByUnit.push(index + 2);
+        strippedOrigStartByUnit.push(index + 1);
+        strippedOrigEndByUnit.push(index + 2);
+        hadInvisibleBefore.push(false);
       }
     }
     index += step;
   }
+  hadInvisibleBefore.push(pendingInvisible);
 
-  if (stripped.length === 0) return raw;
-
-  const spans: MappedRedactionSpan[] = [];
-  for (let priority = 0; priority < REDACTION_RULES.length; priority += 1) {
-    const rule = REDACTION_RULES[priority]!;
-    for (const match of stripped.matchAll(rule.pattern)) {
-      const matchStart = match.index;
-      const fullLength = match[0].length;
-      if (matchStart === undefined || fullLength === 0) continue;
-      const prefixLength = rule.preserveGroup1Prefix ? (match[1]?.length ?? 0) : 0;
-      const strippedStart = matchStart + prefixLength;
-      const strippedEnd = matchStart + fullLength;
-      if (strippedStart >= strippedEnd || strippedEnd > stripped.length) continue;
-      const origStart = origStartByUnit[strippedStart]!;
-      const origEnd = origEndByUnit[strippedEnd - 1]!;
-      if (origStart >= origEnd) continue;
-      spans.push({
-        origStart,
-        origEnd,
-        replacement: rule.replacement,
-        priority,
-        isSecret: rule.isSecret,
-      });
-    }
+  if (hasAnyInvisible) {
+    // View 2: Space-replaced view.
+    collectRuleSpans({
+      viewText: spaceReplaced,
+      rules: REDACTION_RULES,
+      origStartByUnit: spaceOrigStartByUnit,
+      origEndByUnit: spaceOrigEndByUnit,
+      out: spans,
+    });
+    // View 3: Boundary-aware stripped view.
+    collectRuleSpans({
+      viewText: stripped,
+      rules: STRIPPED_REDACTION_RULES,
+      origStartByUnit: strippedOrigStartByUnit,
+      origEndByUnit: strippedOrigEndByUnit,
+      hadInvisibleBefore,
+      out: spans,
+    });
   }
 
   if (spans.length === 0) return raw;
@@ -230,25 +489,27 @@ export function redactFamilyWorkerReply(raw: string): string {
 }
 
 /**
- * Sanitizes invisible/control characters FIRST so they cannot split secrets or paths across regex
- * boundaries, redacts secrets and absolute filesystem paths, then re-sanitizes to enforce max
- * message length and multiline safety after replacement expansion.
+ * Redacts secrets and absolute filesystem paths BEFORE stripping disallowed invisible/control
+ * characters (so boundary-adjacent `\u200B`/`\u00AD`/`\uFEFF` are preserved as boundaries during
+ * detection rather than gluing adjacent words), then sanitizes to strip disallowed characters and
+ * enforce max message length and multiline safety after replacement expansion.
  */
 export function sanitizeAndRedactFamilyWorkerReply(raw: string): string | null {
-  const sanitized = sanitizeFamilyMessageText(raw);
-  if (sanitized === null) return null;
-  return sanitizeFamilyMessageText(redactFamilyWorkerReply(sanitized));
+  const normalizedLineEndings = raw.replace(/\r\n?/g, "\n");
+  if (sanitizeFamilyMessageText(normalizedLineEndings) === null) return null;
+  return sanitizeFamilyMessageText(redactFamilyWorkerReply(normalizedLineEndings));
 }
 
 /**
  * Redacts secrets and local paths from a room's `lastMessagePreview` for non-owner family members,
- * sanitizing invisible characters first and re-enforcing preview formatting bounds.
+ * running multi-view invisible-char redaction BEFORE stripping disallowed characters and
+ * re-enforcing preview formatting bounds.
  */
 export function redactFamilyMessagePreview(preview: string | null): string | null {
   if (preview === null) return null;
-  const sanitized = sanitizeFamilyMessageText(preview);
-  if (sanitized === null) return null;
-  return formatMessagePreview(redactFamilyWorkerReply(sanitized));
+  const normalizedLineEndings = preview.replace(/\r\n?/g, "\n");
+  if (sanitizeFamilyMessageText(normalizedLineEndings) === null) return null;
+  return formatMessagePreview(redactFamilyWorkerReply(normalizedLineEndings));
 }
 
 /**
@@ -879,10 +1140,72 @@ export function sortRoomSummaries(
 }
 
 /**
- * Dual-bounded paging by BOTH message count (`<= 50`) and UTF-8 JSON byte budget (`<= 256 KiB`).
- * When `projectMessage` is supplied, projects each candidate BEFORE measuring its UTF-8 JSON byte
- * size so projection-time redaction expansion (e.g. short paths -> `[redacted path]`) can never
- * push a page over the byte budget.
+ * Deterministically UTF-8-truncates a single projected message's `text` (appending `…`) so
+ * `encodedUtf8Bytes(buildPayload(candidate)) <= maxBytes`. Also strips `offset`/`length` from any
+ * mention whose span would extend past the kept prefix so mention ranges remain valid.
+ */
+export function truncateMessageToFitBudget(
+  message: PavraFamilyMessage,
+  buildPayload: (candidate: PavraFamilyMessage) => unknown,
+  maxBytes: number,
+): PavraFamilyMessage {
+  if (encodedUtf8Bytes(buildPayload(message)) <= maxBytes) {
+    return message;
+  }
+
+  const buildCandidate = (cutUnits: number, dropMentions: boolean): PavraFamilyMessage => {
+    const rawPrefix =
+      cutUnits <= 0 ? "" : truncateCodeUnitsSafely(message.text, cutUnits).trimEnd();
+    const keptLen = rawPrefix.length;
+    const text = keptLen === 0 ? "…" : `${rawPrefix}…`;
+    const mentions = dropMentions
+      ? []
+      : message.mentions.map((mention) => {
+          if (
+            mention.offset !== undefined &&
+            mention.length !== undefined &&
+            mention.offset + mention.length > keptLen
+          ) {
+            const { offset: _o, length: _l, ...withoutSpan } = mention;
+            return withoutSpan;
+          }
+          return mention;
+        });
+    return {
+      ...message,
+      text,
+      mentions,
+    };
+  };
+
+  const minimalWithMentions = buildCandidate(0, false);
+  const dropMentions = encodedUtf8Bytes(buildPayload(minimalWithMentions)) > maxBytes;
+  if (dropMentions) {
+    const minimalNoMentions = buildCandidate(0, true);
+    if (encodedUtf8Bytes(buildPayload(minimalNoMentions)) > maxBytes) {
+      return minimalNoMentions;
+    }
+  }
+
+  let low = 0;
+  let high = message.text.length;
+  let best = buildCandidate(0, dropMentions);
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = buildCandidate(mid, dropMentions);
+    if (encodedUtf8Bytes(buildPayload(candidate)) <= maxBytes) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * Dual-bounded paging by message count (`<= 50`) and projected UTF-8 JSON bytes (`<= 256 KiB`).
+ * Unconditionally enforces `maxBytes` even for a single message via deterministic `…` truncation.
  */
 export function paginateRoomMessages(
   messages: ReadonlyArray<PavraFamilyMessage>,
@@ -921,7 +1244,14 @@ export function paginateRoomMessages(
     const entryBytes =
       utf8Encoder.encode(JSON.stringify(candidate)).byteLength +
       (selectedReverse.length > 0 ? 1 : 0);
-    if (selectedReverse.length > 0 && accumulatedBytes + entryBytes > maxBytes) {
+    if (selectedReverse.length === 0) {
+      if (accumulatedBytes + entryBytes > maxBytes) {
+        const truncated = truncateMessageToFitBudget(candidate, (msg) => [msg], maxBytes);
+        selectedReverse.push(truncated);
+        accumulatedBytes = encodedUtf8Bytes([truncated]);
+        break;
+      }
+    } else if (accumulatedBytes + entryBytes > maxBytes) {
       break;
     }
     selectedReverse.push(candidate);

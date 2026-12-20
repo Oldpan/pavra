@@ -8,6 +8,7 @@ import {
   PAVRA_FAMILY_CHAT_CAPABILITY,
   PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
   PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_PAGE_MAX_BYTES,
   PAVRA_FAMILY_WORKERS_CAPABILITY,
   PAVRA_FAMILY_WS_CLOSE_AUTH_FAILED,
   PAVRA_FAMILY_WS_CLOSE_REPLACED,
@@ -35,6 +36,7 @@ import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraFamily from "./PavraFamily.ts";
 import * as PavraFamilyChat from "./PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
+import { familyChatStore } from "./familyChatStore.ts";
 import {
   PavraFamilyWorkerBridge,
   type PavraFamilyWorkerBridgeService,
@@ -71,6 +73,7 @@ const makeMockSocket = Effect.fn("TestFamilyWs.makeMockSocket")(function* () {
     | { readonly kind: "frame"; readonly frame: PavraFamilyWsServerFrame }
     | { readonly kind: "close"; readonly code: number; readonly reason: string }
   >();
+  const outboundFrameBytes = yield* Queue.unbounded<number>();
 
   const socket = {
     [Socket.TypeId]: Socket.TypeId,
@@ -88,10 +91,15 @@ const makeMockSocket = Effect.fn("TestFamilyWs.makeMockSocket")(function* () {
           }).pipe(Effect.andThen(Queue.end(inbound)), Effect.asVoid);
         }
         if (typeof chunk === "string") {
-          return Queue.offer(outbound, {
-            kind: "frame",
-            frame: JSON.parse(chunk) as PavraFamilyWsServerFrame,
-          }).pipe(Effect.asVoid);
+          return Queue.offer(outboundFrameBytes, Buffer.byteLength(chunk, "utf8")).pipe(
+            Effect.andThen(
+              Queue.offer(outbound, {
+                kind: "frame",
+                frame: JSON.parse(chunk) as PavraFamilyWsServerFrame,
+              }),
+            ),
+            Effect.asVoid,
+          );
         }
         return Effect.void;
       },
@@ -104,6 +112,12 @@ const makeMockSocket = Effect.fn("TestFamilyWs.makeMockSocket")(function* () {
     sendRaw: (data: string | Uint8Array) => Queue.offer(inbound, data).pipe(Effect.asVoid),
     sendJson: (value: unknown) => Queue.offer(inbound, JSON.stringify(value)).pipe(Effect.asVoid),
     nextOut: () => Queue.take(outbound),
+    nextOutWithBytes: () =>
+      Effect.gen(function* () {
+        const out = yield* Queue.take(outbound);
+        const rawBytes = out.kind === "frame" ? yield* Queue.take(outboundFrameBytes) : 0;
+        return { ...out, rawBytes };
+      }),
     closeInbound: () => Queue.end(inbound),
   };
 });
@@ -183,7 +197,7 @@ const makeHarness = Effect.fn("TestFamilyWs.makeHarness")(function* (options?: {
       return { mock, fiber };
     });
 
-  return { network, expectedWsUrl, family, chat, joinMember, openSocket };
+  return { stateDir, network, expectedWsUrl, family, chat, joinMember, openSocket };
 });
 
 describe("familyChatWs", () => {
@@ -809,6 +823,181 @@ describe("familyChatWs", () => {
         yield* modernWs.mock.closeInbound();
         yield* Fiber.join(legacyWs.fiber);
         yield* Fiber.join(modernWs.fiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "keeps full serialized WebSocket getMessages response frames <= 262,144 bytes for near-limit multi-message pages (modern + legacy) and oversized single projected messages (P3-8)",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_ID = "f".repeat(64);
+        const h = yield* makeHarness();
+        const alice = yield* h.joinMember("Alice");
+        const nowSec = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000);
+
+        const group = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "WS Byte Ceiling Room",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (group.command !== "createGroup") throw new Error("expected createGroup");
+        const roomId = group.room.id;
+
+        // Seed 50 worker messages packed with short paths (`~/.ssh/a` -> `[redacted path]`) that
+        // expand right to the 256 KiB boundary on member projection.
+        const store = familyChatStore(h.stateDir);
+        const shortPathText = Array.from({ length: 500 }, () => "~/.ssh/a").join(" ");
+        const fiftyMessages = Array.from({ length: 50 }, (_, idx) => ({
+          id: `c4000000-0000-4000-8000-${(idx + 1).toString(16).padStart(12, "0")}`,
+          roomId,
+          seq: idx + 1,
+          clientMessageId: null,
+          author: {
+            kind: "worker" as const,
+            id: WORKER_ID,
+            name: "coder",
+            avatar: null,
+            machineName: "OwnerMacBook",
+          },
+          text: shortPathText,
+          mentions: [],
+          replyToMessageId: null,
+          invocationId: null,
+          createdAt: "2026-12-17T12:10:00.000Z",
+        }));
+        yield* Effect.promise(() =>
+          store.writeRoomData(h.network.id, {
+            version: 1,
+            coordinatorId: h.network.id,
+            roomId,
+            nextSeq: 51,
+            messages: fiftyMessages,
+            idempotencyIndex: [],
+          }),
+        );
+
+        const openAuthedWs = (capabilities?: readonly string[]) =>
+          Effect.gen(function* () {
+            const ws = yield* h.openSocket();
+            const ch = yield* ws.mock.nextOutWithBytes();
+            if (ch.kind !== "frame" || ch.frame.type !== "challenge") {
+              throw new Error("expected challenge");
+            }
+            const proof = alice.key.sign({
+              method: "GET",
+              url: h.expectedWsUrl.href,
+              iat: nowSec,
+              token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, ch.frame.nonce),
+            });
+            yield* ws.mock.sendJson({
+              type: "auth",
+              hostId: h.network.id,
+              deviceId: alice.deviceId,
+              proof,
+              ...(capabilities ? { capabilities } : {}),
+            });
+            const okFrame = yield* ws.mock.nextOutWithBytes();
+            expect(okFrame).toMatchObject({ kind: "frame", frame: { type: "authOk" } });
+            return ws;
+          });
+
+        // 1. Multi-message near-limit pages over actual WebSocket framing (modern + legacy):
+        for (const caps of [
+          [PAVRA_FAMILY_CHAT_CAPABILITY, PAVRA_FAMILY_WORKERS_CAPABILITY],
+          [PAVRA_FAMILY_CHAT_CAPABILITY],
+        ] as const) {
+          const ws = yield* openAuthedWs(caps);
+          const collectedSeqs: number[] = [];
+          let beforeSeq: number | undefined = undefined;
+          let pageIdx = 0;
+          while (true) {
+            const reqId = `d4000000-0000-4000-8000-${(pageIdx + 1).toString(16).padStart(12, "0")}`;
+            yield* ws.mock.sendJson({
+              type: "req",
+              requestId: reqId,
+              payload: {
+                command: "getMessages",
+                roomId,
+                limit: 50,
+                ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+              },
+            });
+            const out = yield* ws.mock.nextOutWithBytes();
+            if (
+              out.kind !== "frame" ||
+              out.frame.type !== "res" ||
+              !out.frame.ok ||
+              out.frame.result.command !== "getMessages"
+            ) {
+              throw new Error("expected getMessages ok response");
+            }
+            // Full serialized outer WebSocket JSON frame MUST be strictly <= 262,144 bytes!
+            expect(out.rawBytes).toBeLessThanOrEqual(PAVRA_FAMILY_PAGE_MAX_BYTES);
+            for (const msg of out.frame.result.messages) {
+              collectedSeqs.push(msg.seq);
+            }
+            pageIdx += 1;
+            if (!out.frame.result.hasMore) break;
+            beforeSeq = out.frame.result.nextBeforeSeq!;
+            if (pageIdx > 10) throw new Error("unexpected paging loop");
+          }
+          expect(collectedSeqs.toSorted((a, b) => a - b)).toEqual(
+            Array.from({ length: 50 }, (_, idx) => idx + 1),
+          );
+          yield* ws.mock.closeInbound();
+          yield* Fiber.join(ws.fiber);
+        }
+
+        // 2. Synthetic oversized single projected message (with tight envelope overhead):
+        //    MUST truncate message `text` deterministically with `…` so full WS frame <= 262,144!
+        const singleRoom = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "Oversized Single Message Room",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (singleRoom.command !== "createGroup") throw new Error("expected createGroup");
+        yield* Effect.promise(() =>
+          store.writeRoomData(h.network.id, {
+            version: 1,
+            coordinatorId: h.network.id,
+            roomId: singleRoom.room.id,
+            nextSeq: 2,
+            messages: [
+              {
+                id: "e4000000-0000-4000-8000-000000000001",
+                roomId: singleRoom.room.id,
+                seq: 1,
+                clientMessageId: null,
+                author: {
+                  kind: "worker",
+                  id: WORKER_ID,
+                  name: "coder",
+                  avatar: null,
+                  machineName: "OwnerMacBook",
+                },
+                text: "🚀".repeat(4_000), // 16,000 UTF-8 bytes of 4-byte emoji
+                mentions: [],
+                replyToMessageId: null,
+                invocationId: null,
+                createdAt: "2026-12-17T12:15:00.000Z",
+              },
+            ],
+            idempotencyIndex: [],
+          }),
+        );
+        const simulatedOverhead = PAVRA_FAMILY_PAGE_MAX_BYTES - 4_000;
+        const singleRes = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          { command: "getMessages", roomId: singleRoom.room.id, limit: 1 },
+          { supportsWorkers: true, responseEnvelopeOverheadBytes: simulatedOverhead },
+        );
+        if (singleRes.command !== "getMessages") throw new Error("expected getMessages");
+        expect(singleRes.messages).toHaveLength(1);
+        expect(singleRes.messages[0]!.text.endsWith("…")).toBe(true);
+        expect(
+          Buffer.byteLength(JSON.stringify(singleRes), "utf8") + simulatedOverhead,
+        ).toBeLessThanOrEqual(PAVRA_FAMILY_PAGE_MAX_BYTES);
       }).pipe(Effect.scoped),
   );
 });

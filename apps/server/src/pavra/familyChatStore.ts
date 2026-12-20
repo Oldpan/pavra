@@ -17,10 +17,12 @@ import {
   PavraFamilyActorId,
   PavraFamilyHumanActorId,
   PavraFamilyInvocation,
+  PavraFamilyInvocationId,
   PavraFamilyMention,
   PavraFamilyMessage,
   PavraFamilyMessageId,
   PavraFamilyMessagePreview,
+  PavraFamilyMessageText,
   PavraFamilyRoomId,
   PavraFamilyRoomKind,
   PavraFamilyRoomOrigin,
@@ -40,11 +42,14 @@ import { timingSafeEqualUtf8 } from "./familyLogic.ts";
 import {
   PAVRA_FAMILY_MAX_SETTLED_INVOCATIONS,
   PAVRA_FAMILY_ROOM_MAX_BYTES,
+  formatMessagePreview,
   normalizeFamilyMentionKey,
   pruneStoredRoomData,
+  sanitizeAndRedactFamilyWorkerReply,
   type StoredIdempotencyEntry,
 } from "./familyChatLogic.ts";
 import { validInstant } from "./goalTracking.ts";
+import { taskKey } from "./taskLedger.ts";
 
 const MAX_INDEX_BYTES = 2 * 1024 * 1024;
 const utf8Encoder = new TextEncoder();
@@ -76,17 +81,18 @@ export const StoredFamilyChatRoomSchema = Schema.Struct({
   workers: Schema.optionalKey(
     Schema.Array(PavraFamilyRoomWorker).check(Schema.isMaxLength(PAVRA_FAMILY_ROOM_WORKERS_MAX)),
   ),
-  // Member-safe redacted preview for latest worker/pavra message (stored in `workers-index.json`
-  // tagged with `seq`, leaving the owner's `lastMessagePreview` in `index.json` unredacted).
-  memberLastMessagePreview: Schema.optionalKey(Schema.NullOr(PavraFamilyMessagePreview)),
+  // Owner-only unredacted preview for latest worker/pavra message in an owner-only room (stored in
+  // `workers-index.json` tagged with `seq`), keeping `index.json`'s `lastMessagePreview`
+  // unconditionally member-safe even after rolling back to 2.12.0.
+  ownerLastMessagePreview: Schema.optionalKey(Schema.NullOr(PavraFamilyMessagePreview)),
 });
 export type StoredFamilyChatRoom = typeof StoredFamilyChatRoomSchema.Type;
 
-export const StoredMemberMessagePreviewEntrySchema = Schema.Struct({
+export const StoredOwnerMessagePreviewEntrySchema = Schema.Struct({
   seq: NonNegativeInt,
   preview: PavraFamilyMessagePreview,
 });
-export type StoredMemberMessagePreviewEntry = typeof StoredMemberMessagePreviewEntrySchema.Type;
+export type StoredOwnerMessagePreviewEntry = typeof StoredOwnerMessagePreviewEntrySchema.Type;
 
 export const StoredPendingSilentReturnCleanupKeySchema = Schema.Struct({
   workerId: hex64,
@@ -94,6 +100,27 @@ export const StoredPendingSilentReturnCleanupKeySchema = Schema.Struct({
 });
 export type StoredPendingSilentReturnCleanupKey =
   typeof StoredPendingSilentReturnCleanupKeySchema.Type;
+
+export function appendPendingSilentReturnCleanupKeys(
+  existing: ReadonlyArray<StoredPendingSilentReturnCleanupKey> | undefined,
+  additions: ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
+): readonly StoredPendingSilentReturnCleanupKey[] {
+  const seen = new Set<string>();
+  const merged: StoredPendingSilentReturnCleanupKey[] = [];
+  for (const entry of existing ?? []) {
+    const key = `${entry.workerId}:${entry.requestId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+  }
+  for (const entry of additions) {
+    const key = `${entry.workerId}:${entry.requestId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+  }
+  return merged.length > 1024 ? merged.slice(merged.length - 1024) : merged;
+}
 
 export const StoredFamilyReadCursorEntrySchema = Schema.Struct({
   roomId: PavraFamilyRoomId,
@@ -124,10 +151,13 @@ export const StoredFamilyChatWorkersIndexSchema = Schema.Struct({
     Schema.Array(PavraFamilyRoomWorker).check(Schema.isMaxLength(PAVRA_FAMILY_ROOM_WORKERS_MAX)),
   ),
   workerInvocations: Schema.Array(PavraFamilyInvocation),
-  memberLastMessagePreviews: Schema.optionalKey(
-    Schema.Record(PavraFamilyRoomId, StoredMemberMessagePreviewEntrySchema),
+  ownerLastMessagePreviews: Schema.optionalKey(
+    Schema.Record(PavraFamilyRoomId, StoredOwnerMessagePreviewEntrySchema),
   ),
   pendingSilentReturnCleanupKeys: Schema.optionalKey(
+    Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
+  ),
+  pendingAckRoomDeliveries: Schema.optionalKey(
     Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
   ),
 });
@@ -144,6 +174,9 @@ export const StoredFamilyChatIndexSchema = Schema.Struct({
   pendingSilentReturnCleanupKeys: Schema.optionalKey(
     Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
   ),
+  pendingAckRoomDeliveries: Schema.optionalKey(
+    Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
+  ),
 });
 export type StoredFamilyChatIndex = typeof StoredFamilyChatIndexSchema.Type;
 
@@ -155,7 +188,8 @@ const StoredIdempotencyEntrySchema = Schema.Struct({
   seq: PositiveInt,
 });
 
-export const StoredFamilyChatRoomDataSchema = Schema.Struct({
+// Strict 2.12.0-compatible `rooms/<roomId>.json` schema.
+const StoredFamilyChatBaseRoomDataSchema = Schema.Struct({
   version: Schema.Literal(1),
   coordinatorId: hex64,
   roomId: PavraFamilyRoomId,
@@ -165,7 +199,23 @@ export const StoredFamilyChatRoomDataSchema = Schema.Struct({
   ),
   idempotencyIndex: Schema.Array(StoredIdempotencyEntrySchema),
 });
+
+export const StoredFamilyChatRoomDataSchema = Schema.Struct({
+  ...StoredFamilyChatBaseRoomDataSchema.fields,
+  // Unredacted owner-only `@Pavra` texts hydrated from sibling `<roomId>.workers.json`.
+  // NEVER written to `<roomId>.json`.
+  ownerMessageTexts: Schema.optionalKey(
+    Schema.Record(PavraFamilyMessageId, PavraFamilyMessageText),
+  ),
+});
 export type StoredFamilyChatRoomData = typeof StoredFamilyChatRoomDataSchema.Type;
+
+export const StoredWorkerMessageMetaSchema = Schema.Struct({
+  invocationId: PavraFamilyInvocationId,
+  requestId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(150)),
+  sendKey: hex64,
+});
+export type StoredWorkerMessageMeta = typeof StoredWorkerMessageMetaSchema.Type;
 
 export const StoredFamilyChatRoomWorkersDataSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -177,6 +227,12 @@ export const StoredFamilyChatRoomWorkersDataSchema = Schema.Struct({
   workerMentionsByMessageId: Schema.Record(
     PavraFamilyMessageId,
     Schema.Array(PavraFamilyMention).check(Schema.isMaxLength(PAVRA_FAMILY_MENTIONS_MAX)),
+  ),
+  ownerMessageTexts: Schema.optionalKey(
+    Schema.Record(PavraFamilyMessageId, PavraFamilyMessageText),
+  ),
+  workerMessageMetaById: Schema.optionalKey(
+    Schema.Record(PavraFamilyMessageId, StoredWorkerMessageMetaSchema),
   ),
 });
 export type StoredFamilyChatRoomWorkersData = typeof StoredFamilyChatRoomWorkersDataSchema.Type;
@@ -195,7 +251,7 @@ const decodeStoredWorkersIndex = Schema.decodeUnknownSync(workersIndexJson, {
 });
 const encodeStoredWorkersIndex = Schema.encodeSync(workersIndexJson);
 
-const roomDataJson = Schema.fromJsonString(StoredFamilyChatRoomDataSchema);
+const roomDataJson = Schema.fromJsonString(StoredFamilyChatBaseRoomDataSchema);
 const decodeStoredRoomData = Schema.decodeUnknownSync(roomDataJson, {
   errors: "first",
   onExcessProperty: "error",
@@ -449,8 +505,8 @@ function validateStoredWorkersIndex(
     if (!validInstant(invocation.createdAt) || !validInstant(invocation.updatedAt)) return false;
     invocationIds.add(invocation.id);
   }
-  if (data.memberLastMessagePreviews !== undefined) {
-    for (const roomId of Object.keys(data.memberLastMessagePreviews)) {
+  if (data.ownerLastMessagePreviews !== undefined) {
+    for (const roomId of Object.keys(data.ownerLastMessagePreviews)) {
       if (!isUuid(roomId)) return false;
     }
   }
@@ -458,6 +514,9 @@ function validateStoredWorkersIndex(
     data.pendingSilentReturnCleanupKeys !== undefined &&
     data.pendingSilentReturnCleanupKeys.length > 1024
   ) {
+    return false;
+  }
+  if (data.pendingAckRoomDeliveries !== undefined && data.pendingAckRoomDeliveries.length > 1024) {
     return false;
   }
   return true;
@@ -484,6 +543,16 @@ function validateStoredRoomWorkersData(
   }
   for (const [messageId, mentions] of Object.entries(data.workerMentionsByMessageId)) {
     if (!isUuid(messageId) || mentions.length > PAVRA_FAMILY_MENTIONS_MAX) return false;
+  }
+  if (data.ownerMessageTexts !== undefined) {
+    for (const messageId of Object.keys(data.ownerMessageTexts)) {
+      if (!isUuid(messageId)) return false;
+    }
+  }
+  if (data.workerMessageMetaById !== undefined) {
+    for (const messageId of Object.keys(data.workerMessageMetaById)) {
+      if (!isUuid(messageId)) return false;
+    }
   }
   return true;
 }
@@ -611,18 +680,20 @@ export function familyChatStore(stateDir: string) {
       const attached = ownerManagedRoomIds.has(room.id)
         ? workersIndex.roomWorkers[room.id]
         : undefined;
-      const previewEntry = workersIndex.memberLastMessagePreviews?.[room.id];
-      const memberPreview =
+      const previewEntry = ownerManagedRoomIds.has(room.id)
+        ? workersIndex.ownerLastMessagePreviews?.[room.id]
+        : undefined;
+      const ownerPreview =
         previewEntry !== undefined && previewEntry.seq === room.lastSeq
           ? previewEntry.preview
           : undefined;
-      if ((attached === undefined || attached.length === 0) && memberPreview === undefined) {
+      if ((attached === undefined || attached.length === 0) && ownerPreview === undefined) {
         return room;
       }
       return {
         ...room,
         ...(attached !== undefined && attached.length > 0 ? { workers: attached } : {}),
-        ...(memberPreview !== undefined ? { memberLastMessagePreview: memberPreview } : {}),
+        ...(ownerPreview !== undefined ? { ownerLastMessagePreview: ownerPreview } : {}),
       };
     });
     const seenInvocationIds = new Set(base.invocations.map((inv) => inv.id));
@@ -634,12 +705,16 @@ export function familyChatStore(stateDir: string) {
     }
 
     const pendingCleanupKeys = workersIndex.pendingSilentReturnCleanupKeys;
+    const pendingAckDeliveries = workersIndex.pendingAckRoomDeliveries;
     const merged: StoredFamilyChatIndex = {
       ...base,
       rooms: mergedRooms,
       invocations: mergedInvocations,
       ...(pendingCleanupKeys !== undefined && pendingCleanupKeys.length > 0
         ? { pendingSilentReturnCleanupKeys: pendingCleanupKeys }
+        : {}),
+      ...(pendingAckDeliveries !== undefined && pendingAckDeliveries.length > 0
+        ? { pendingAckRoomDeliveries: pendingAckDeliveries }
         : {}),
     };
     if (!validateStoredIndex(merged, coordinatorId)) {
@@ -662,16 +737,20 @@ export function familyChatStore(stateDir: string) {
 
     // Split into strict 2.12.0-compatible `index.json` + private sibling `workers-index.json`.
     const roomWorkers: Record<string, readonly PavraFamilyRoomWorker[]> = {};
-    const memberLastMessagePreviews: Record<string, StoredMemberMessagePreviewEntry> = {};
+    const ownerLastMessagePreviews: Record<string, StoredOwnerMessagePreviewEntry> = {};
     const baseRooms = normalized.rooms.map((room) => {
-      const { workers, memberLastMessagePreview, ...baseRoom } = room;
+      const { workers, ownerLastMessagePreview, ...baseRoom } = room;
       if (workers !== undefined && workers.length > 0) {
         roomWorkers[room.id] = workers;
       }
-      if (memberLastMessagePreview !== undefined && memberLastMessagePreview !== null) {
-        memberLastMessagePreviews[room.id] = {
+      if (
+        ownerLastMessagePreview !== undefined &&
+        ownerLastMessagePreview !== null &&
+        ownerLastMessagePreview !== baseRoom.lastMessagePreview
+      ) {
+        ownerLastMessagePreviews[room.id] = {
           seq: room.lastSeq,
-          preview: memberLastMessagePreview,
+          preview: ownerLastMessagePreview,
         };
       }
       return baseRoom;
@@ -701,21 +780,26 @@ export function familyChatStore(stateDir: string) {
     }
 
     const pendingCleanupKeys = normalized.pendingSilentReturnCleanupKeys ?? [];
-    const hasMemberPreviews = Object.keys(memberLastMessagePreviews).length > 0;
+    const pendingAckDeliveries = normalized.pendingAckRoomDeliveries ?? [];
+    const hasOwnerPreviews = Object.keys(ownerLastMessagePreviews).length > 0;
     const hasWorkersState =
       Object.keys(roomWorkers).length > 0 ||
       workerInvocations.length > 0 ||
-      hasMemberPreviews ||
-      pendingCleanupKeys.length > 0;
+      hasOwnerPreviews ||
+      pendingCleanupKeys.length > 0 ||
+      pendingAckDeliveries.length > 0;
     const workersRaw = hasWorkersState
       ? encodeStoredWorkersIndex({
           version: 1,
           coordinatorId,
           roomWorkers,
           workerInvocations,
-          ...(hasMemberPreviews ? { memberLastMessagePreviews } : {}),
+          ...(hasOwnerPreviews ? { ownerLastMessagePreviews } : {}),
           ...(pendingCleanupKeys.length > 0
             ? { pendingSilentReturnCleanupKeys: pendingCleanupKeys }
+            : {}),
+          ...(pendingAckDeliveries.length > 0
+            ? { pendingAckRoomDeliveries: pendingAckDeliveries }
             : {}),
         })
       : null;
@@ -814,9 +898,24 @@ export function familyChatStore(stateDir: string) {
       mergedMessages = mergedMessages.slice(mergedMessages.length - PAVRA_FAMILY_ROOM_MESSAGES_MAX);
     }
 
+    const retainedPavraIds = new Set(
+      mergedMessages.filter((msg) => msg.author.kind === "pavra").map((msg) => msg.id),
+    );
+    const hydratedOwnerTexts: Record<string, string> = {};
+    if (workersData.ownerMessageTexts !== undefined) {
+      for (const [messageId, ownerText] of Object.entries(workersData.ownerMessageTexts)) {
+        if (retainedPavraIds.has(messageId)) {
+          hydratedOwnerTexts[messageId] = ownerText;
+        }
+      }
+    }
+
     const merged: StoredFamilyChatRoomData = {
       ...base,
       messages: mergedMessages,
+      ...(Object.keys(hydratedOwnerTexts).length > 0
+        ? { ownerMessageTexts: hydratedOwnerTexts }
+        : {}),
     };
     if (!validateStoredRoomData(merged, coordinatorId, roomId)) {
       throw new FamilyChatStoreError({ reason: "unavailable" });
@@ -831,21 +930,49 @@ export function familyChatStore(stateDir: string) {
   ): Promise<StoredFamilyChatRoomData> {
     const targetPath = roomFilePath(data.roomId);
     const workersTargetPath = roomWorkersFilePath(data.roomId);
-    const pruned = pruneStoredRoomData(data, activeTriggerMessageIds);
+    const { ownerMessageTexts: rawOwnerMessageTexts, ...basePrunableInput } = data;
+    const pruned = pruneStoredRoomData(basePrunableInput, activeTriggerMessageIds);
     if (!validateStoredRoomData(pruned, coordinatorId, data.roomId)) {
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
 
-    // Split worker-authored messages and worker mentions into sibling `rooms/<roomId>.workers.json`
-    // so `rooms/<roomId>.json` stays 100% strictly 2.12.0 rollback-compatible.
+    // Split worker-authored messages, worker mentions, owner-only unredacted `@Pavra` texts,
+    // and worker invocation metadata into sibling `rooms/<roomId>.workers.json` so
+    // `rooms/<roomId>.json` stays 100% strictly 2.12.0 rollback-compatible and member-safe.
     const baseMessages: PavraFamilyMessage[] = [];
     const workerMessages: PavraFamilyMessage[] = [];
     const workerMentionsByMessageId: Record<string, readonly PavraFamilyMention[]> = {};
+    const ownerMessageTexts: Record<string, string> = {};
+    const workerMessageMetaById: Record<string, StoredWorkerMessageMeta> = {};
+    const returnedMessages: PavraFamilyMessage[] = [];
     for (const message of pruned.messages) {
       if (message.author.kind === "worker") {
         workerMessages.push(message);
+        returnedMessages.push(message);
+        if (message.invocationId !== null) {
+          const requestId = `family-room-${message.invocationId}`;
+          workerMessageMetaById[message.id] = {
+            invocationId: message.invocationId,
+            requestId,
+            sendKey: taskKey("direct-send", message.author.id, requestId),
+          };
+        }
         continue;
       }
+      if (message.author.kind === "pavra") {
+        // Keep `<roomId>.json` unconditionally member-safe even across rollback to 2.12.0.
+        const memberSafeText = sanitizeAndRedactFamilyWorkerReply(message.text) ?? "[redacted]";
+        const safePavraMessage: PavraFamilyMessage =
+          memberSafeText === message.text ? message : { ...message, text: memberSafeText };
+        baseMessages.push(safePavraMessage);
+        returnedMessages.push(safePavraMessage);
+        const preservedOwnerText = rawOwnerMessageTexts?.[message.id];
+        if (preservedOwnerText !== undefined && preservedOwnerText !== memberSafeText) {
+          ownerMessageTexts[message.id] = preservedOwnerText;
+        }
+        continue;
+      }
+      returnedMessages.push(message);
       if (message.mentions.some((mention) => mention.target.kind === "worker")) {
         workerMentionsByMessageId[message.id] = message.mentions;
         baseMessages.push({
@@ -857,17 +984,26 @@ export function familyChatStore(stateDir: string) {
       }
     }
 
-    const baseData: StoredFamilyChatRoomData = {
-      ...pruned,
+    const baseData = {
+      version: pruned.version,
+      coordinatorId: pruned.coordinatorId,
+      roomId: pruned.roomId,
+      nextSeq: pruned.nextSeq,
       messages: baseMessages,
+      idempotencyIndex: pruned.idempotencyIndex,
     };
     const baseRaw = encodeStoredRoomData(baseData);
     if (utf8Encoder.encode(baseRaw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES) {
       throw new FamilyChatStoreError({ reason: "limit" });
     }
 
+    const hasOwnerMessageTexts = Object.keys(ownerMessageTexts).length > 0;
+    const hasWorkerMessageMeta = Object.keys(workerMessageMetaById).length > 0;
     const hasWorkersData =
-      workerMessages.length > 0 || Object.keys(workerMentionsByMessageId).length > 0;
+      workerMessages.length > 0 ||
+      Object.keys(workerMentionsByMessageId).length > 0 ||
+      hasOwnerMessageTexts ||
+      hasWorkerMessageMeta;
     const workersRaw = hasWorkersData
       ? encodeStoredRoomWorkersData({
           version: 1,
@@ -875,6 +1011,8 @@ export function familyChatStore(stateDir: string) {
           roomId: data.roomId,
           workerMessages,
           workerMentionsByMessageId,
+          ...(hasOwnerMessageTexts ? { ownerMessageTexts } : {}),
+          ...(hasWorkerMessageMeta ? { workerMessageMetaById } : {}),
         })
       : null;
     if (
@@ -895,7 +1033,11 @@ export function familyChatStore(stateDir: string) {
       }
       await assertSafeExistingTarget(targetPath);
       await replacePrivateFile(targetPath, baseRaw, { syncDir: true });
-      return pruned;
+      return {
+        ...pruned,
+        messages: returnedMessages,
+        ...(hasOwnerMessageTexts ? { ownerMessageTexts } : {}),
+      };
     } catch (cause) {
       if (isFamilyChatStoreError(cause)) throw cause;
       throw new FamilyChatStoreError({ reason: "unavailable" });
@@ -1082,7 +1224,13 @@ export function familyChatStore(stateDir: string) {
       readonly workerId: string;
       readonly requestId: string;
     }>;
+    readonly recoveredCompletedWorkerDeliveries: ReadonlyArray<{
+      readonly invocationId: string;
+      readonly workerId: string;
+      readonly requestId: string;
+    }>;
     readonly pendingSilentReturnCleanupKeys: ReadonlyArray<StoredPendingSilentReturnCleanupKey>;
+    readonly pendingAckRoomDeliveries: ReadonlyArray<StoredPendingSilentReturnCleanupKey>;
     readonly prunedOrphanWorkerFiles: number;
   }> {
     const rawWorkersIndex = await readWorkersIndex(coordinatorId);
@@ -1100,6 +1248,11 @@ export function familyChatStore(stateDir: string) {
     );
 
     const failedWorkerInvocations: Array<{
+      readonly invocationId: string;
+      readonly workerId: string;
+      readonly requestId: string;
+    }> = [];
+    const recoveredCompletedWorkerDeliveries: Array<{
       readonly invocationId: string;
       readonly workerId: string;
       readonly requestId: string;
@@ -1136,62 +1289,168 @@ export function familyChatStore(stateDir: string) {
           }
         }
       }
-      if (rawWorkersIndex.memberLastMessagePreviews !== undefined) {
-        for (const [roomId, entry] of Object.entries(rawWorkersIndex.memberLastMessagePreviews)) {
-          if (!liveRoomIds.has(roomId) || roomLastSeqById.get(roomId) !== entry.seq) {
+      if (rawWorkersIndex.ownerLastMessagePreviews !== undefined) {
+        for (const [roomId, entry] of Object.entries(rawWorkersIndex.ownerLastMessagePreviews)) {
+          if (!ownerManagedRoomIds.has(roomId) || roomLastSeqById.get(roomId) !== entry.seq) {
             hasStaleWorkersIndex = true;
           }
         }
       }
     }
 
-    let reconciled = 0;
-    const nextInvocations = index.invocations.map((invocation) => {
-      if (invocation.status === "queued" || invocation.status === "running") {
-        reconciled += 1;
-        recordFailedWorkerInvocation(invocation);
-        return {
-          ...invocation,
-          status: "failed" as const,
-          errorCode: "unavailable" as const,
-          updatedAt: nowIso,
-        };
+    const roomWorkersDataCache = new Map<string, StoredFamilyChatRoomWorkersData | null>();
+    const loadRoomWorkersCached = async (
+      roomId: PavraFamilyRoomId,
+    ): Promise<StoredFamilyChatRoomWorkersData | null> => {
+      if (roomWorkersDataCache.has(roomId)) {
+        return roomWorkersDataCache.get(roomId)!;
       }
-      return invocation;
+      let loaded: StoredFamilyChatRoomWorkersData | null = null;
+      try {
+        loaded = await readRoomWorkersData(coordinatorId, roomId);
+      } catch {
+        loaded = null;
+      }
+      roomWorkersDataCache.set(roomId, loaded);
+      return loaded;
+    };
+
+    const recoveredRoomMessageByRoomId = new Map<string, PavraFamilyMessage>();
+    let reconciled = 0;
+    const nextInvocations: PavraFamilyInvocation[] = [];
+    for (const invocation of index.invocations) {
+      if (invocation.status !== "queued" && invocation.status !== "running") {
+        nextInvocations.push(invocation);
+        continue;
+      }
+      reconciled += 1;
+      if (
+        invocation.targetKind === "worker" &&
+        invocation.workerId !== undefined &&
+        ownerManagedRoomIds.has(invocation.roomId)
+      ) {
+        const expectedRequestId = `family-room-${invocation.id}`;
+        const expectedSendKey = taskKey("direct-send", invocation.workerId, expectedRequestId);
+        const workersData = await loadRoomWorkersCached(invocation.roomId);
+        const matchedWorkerMsg = workersData?.workerMessages.find((msg) => {
+          const meta = workersData.workerMessageMetaById?.[msg.id];
+          if (meta) {
+            return (
+              meta.invocationId === invocation.id ||
+              meta.requestId === expectedRequestId ||
+              meta.sendKey === expectedSendKey
+            );
+          }
+          return (
+            msg.invocationId === invocation.id &&
+            msg.author.kind === "worker" &&
+            msg.author.id === invocation.workerId
+          );
+        });
+        if (matchedWorkerMsg) {
+          // Crash occurred after `writeRoomData` persisted the worker reply, before `writeIndex`:
+          // recover as `completed`, repair room summary metadata, and acknowledge delivery instead
+          // of failing and causing duplicate personal-chat fallback!
+          recoveredCompletedWorkerDeliveries.push({
+            invocationId: invocation.id,
+            workerId: invocation.workerId,
+            requestId: expectedRequestId,
+          });
+          const existingRecovered = recoveredRoomMessageByRoomId.get(invocation.roomId);
+          if (!existingRecovered || matchedWorkerMsg.seq > existingRecovered.seq) {
+            recoveredRoomMessageByRoomId.set(invocation.roomId, matchedWorkerMsg);
+          }
+          nextInvocations.push({
+            ...invocation,
+            status: "completed" as const,
+            replyMessageId: matchedWorkerMsg.id,
+            errorCode: null,
+            updatedAt: matchedWorkerMsg.createdAt,
+          });
+          continue;
+        }
+      }
+      recordFailedWorkerInvocation(invocation);
+      nextInvocations.push({
+        ...invocation,
+        status: "failed" as const,
+        errorCode: "unavailable" as const,
+        updatedAt: nowIso,
+      });
+    }
+
+    let repairedRoomMetadata = false;
+    const nextRooms = index.rooms.map((room) => {
+      const recoveredMsg = recoveredRoomMessageByRoomId.get(room.id);
+      if (!recoveredMsg) return room;
+      if (recoveredMsg.seq <= room.lastSeq && room.lastMessagePreview !== null) {
+        return room;
+      }
+      repairedRoomMetadata = true;
+      const memberSafePreview = formatMessagePreview(
+        sanitizeAndRedactFamilyWorkerReply(recoveredMsg.text) ?? "[redacted]",
+      );
+      const hasFamilyMembers = room.participantIds.some((id) => id !== "owner");
+      const ownerPreview = !hasFamilyMembers ? formatMessagePreview(recoveredMsg.text) : null;
+      const { ownerLastMessagePreview: _oldOwnerPreview, ...roomRest } = room;
+      const nextActivityAt =
+        Date.parse(recoveredMsg.createdAt) >= Date.parse(room.lastActivityAt)
+          ? recoveredMsg.createdAt
+          : room.lastActivityAt;
+      return {
+        ...roomRest,
+        lastSeq: Math.max(room.lastSeq, recoveredMsg.seq),
+        lastActivityAt: nextActivityAt,
+        lastMessagePreview: memberSafePreview,
+        ...(ownerPreview !== null && ownerPreview !== memberSafePreview
+          ? { ownerLastMessagePreview: ownerPreview }
+          : {}),
+      };
     });
 
-    const existingPendingKeys = index.pendingSilentReturnCleanupKeys ?? [];
-    const seenPendingCleanup = new Set<string>();
-    const mergedPendingCleanupKeys: StoredPendingSilentReturnCleanupKey[] = [];
-    for (const entry of existingPendingKeys) {
-      const dedupeKey = `${entry.workerId}:${entry.requestId}`;
-      if (seenPendingCleanup.has(dedupeKey)) continue;
-      seenPendingCleanup.add(dedupeKey);
-      mergedPendingCleanupKeys.push(entry);
-    }
-    let addedPendingCleanupKey = false;
-    for (const failed of failedWorkerInvocations) {
-      const dedupeKey = `${failed.workerId}:${failed.requestId}`;
-      if (seenPendingCleanup.has(dedupeKey)) continue;
-      seenPendingCleanup.add(dedupeKey);
-      mergedPendingCleanupKeys.push({
-        workerId: failed.workerId,
-        requestId: failed.requestId,
-      });
-      addedPendingCleanupKey = true;
-    }
-    const boundedPendingCleanupKeys =
-      mergedPendingCleanupKeys.length > 1024
-        ? mergedPendingCleanupKeys.slice(mergedPendingCleanupKeys.length - 1024)
-        : mergedPendingCleanupKeys;
+    const recoveredKeySet = new Set(
+      recoveredCompletedWorkerDeliveries.map((entry) => `${entry.workerId}:${entry.requestId}`),
+    );
+    const existingPendingCleanup = (index.pendingSilentReturnCleanupKeys ?? []).filter(
+      (entry) => !recoveredKeySet.has(`${entry.workerId}:${entry.requestId}`),
+    );
+    const boundedPendingCleanupKeys = appendPendingSilentReturnCleanupKeys(
+      existingPendingCleanup,
+      failedWorkerInvocations.map(({ workerId, requestId }) => ({ workerId, requestId })),
+    );
+    const boundedPendingAckDeliveries = appendPendingSilentReturnCleanupKeys(
+      index.pendingAckRoomDeliveries,
+      recoveredCompletedWorkerDeliveries.map(({ workerId, requestId }) => ({
+        workerId,
+        requestId,
+      })),
+    );
+    const pendingCleanupChanged =
+      boundedPendingCleanupKeys.length !== (index.pendingSilentReturnCleanupKeys?.length ?? 0);
+    const pendingAckChanged =
+      boundedPendingAckDeliveries.length !== (index.pendingAckRoomDeliveries?.length ?? 0);
 
-    if (reconciled > 0 || hasStaleWorkersIndex || addedPendingCleanupKey) {
-      const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+    if (
+      reconciled > 0 ||
+      hasStaleWorkersIndex ||
+      repairedRoomMetadata ||
+      pendingCleanupChanged ||
+      pendingAckChanged
+    ) {
+      const {
+        pendingSilentReturnCleanupKeys: _oldPending,
+        pendingAckRoomDeliveries: _oldAck,
+        ...indexRest
+      } = index;
       await writeIndex(coordinatorId, {
         ...indexRest,
+        rooms: nextRooms,
         invocations: nextInvocations,
         ...(boundedPendingCleanupKeys.length > 0
           ? { pendingSilentReturnCleanupKeys: boundedPendingCleanupKeys }
+          : {}),
+        ...(boundedPendingAckDeliveries.length > 0
+          ? { pendingAckRoomDeliveries: boundedPendingAckDeliveries }
           : {}),
       });
     }
@@ -1204,7 +1463,9 @@ export function familyChatStore(stateDir: string) {
     return {
       count: reconciled,
       failedWorkerInvocations,
+      recoveredCompletedWorkerDeliveries,
       pendingSilentReturnCleanupKeys: boundedPendingCleanupKeys,
+      pendingAckRoomDeliveries: boundedPendingAckDeliveries,
       prunedOrphanWorkerFiles,
     };
   }
@@ -1226,6 +1487,26 @@ export function familyChatStore(stateDir: string) {
     await writeIndex(coordinatorId, {
       ...indexRest,
       ...(remaining.length > 0 ? { pendingSilentReturnCleanupKeys: remaining } : {}),
+    });
+  }
+
+  async function acknowledgePendingRoomDeliveryAcks(
+    coordinatorId: string,
+    ackedKeys: ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
+  ): Promise<void> {
+    if (ackedKeys.length === 0) return;
+    const ackedSet = new Set(ackedKeys.map((entry) => `${entry.workerId}:${entry.requestId}`));
+    const index = await readIndex(coordinatorId);
+    const existing = index.pendingAckRoomDeliveries;
+    if (!existing || existing.length === 0) return;
+    const remaining = existing.filter(
+      (entry) => !ackedSet.has(`${entry.workerId}:${entry.requestId}`),
+    );
+    if (remaining.length === existing.length) return;
+    const { pendingAckRoomDeliveries: _oldAck, ...indexRest } = index;
+    await writeIndex(coordinatorId, {
+      ...indexRest,
+      ...(remaining.length > 0 ? { pendingAckRoomDeliveries: remaining } : {}),
     });
   }
 
@@ -1257,6 +1538,7 @@ export function familyChatStore(stateDir: string) {
     reconcileOrphanedInvocations,
     reconcileOrphanedInvocationsWithDetails,
     acknowledgeSilentReturnCleanupKeys,
+    acknowledgePendingRoomDeliveryAcks,
   };
 }
 

@@ -174,6 +174,36 @@ export function countUnexpiredCancelledRequestKeys(
   return count;
 }
 
+export function migrateLegacyCancelledRequestKeys(
+  state: TaskFencingState,
+  observedAt: IsoDateTime,
+): TaskFencingState {
+  let changed = false;
+  const nextCancelled: Record<string, readonly StoredCancelledRequestKey[]> = {
+    ...state.cancelledRequestKeys,
+  };
+  for (const [workerId, entries] of Object.entries(state.cancelledRequestKeys)) {
+    if (!entries.some((entry) => typeof entry === "string")) continue;
+    changed = true;
+    const existingTimestampByKey = new Map<string, CancelledRequestKeyEntry>();
+    for (const entry of entries) {
+      if (typeof entry !== "string") {
+        existingTimestampByKey.set(entry.key, entry);
+      }
+    }
+    const seen = new Set<string>();
+    const migrated: CancelledRequestKeyEntry[] = [];
+    for (const entry of entries) {
+      const key = typeof entry === "string" ? entry : entry.key;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      migrated.push(existingTimestampByKey.get(key) ?? { key, recordedAt: observedAt });
+    }
+    nextCancelled[workerId] = migrated;
+  }
+  return changed ? { ...state, cancelledRequestKeys: nextCancelled } : state;
+}
+
 export function pruneExpiredCancelledRequestKeys(
   state: TaskFencingState,
   nowMs: number,

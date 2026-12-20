@@ -86,13 +86,21 @@ const LABELED_SECRET_ENGLISH_STRIPPED_PATTERN =
   /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passphrase|passwd)\s*[:：=]\s*["']?)[^\s"',;`\n]{4,}/giu;
 const LABELED_SECRET_CJK_STRIPPED_PATTERN =
   /((?:密钥|私钥|密码|口令|配对码)\s*[:：=]\s*["']?)[^\s"',;`\n]{4,}/giu;
+const LABELED_SECRET_HISTORICAL_PATTERN =
+  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passphrase|passwd|token|密钥|私钥|密码|口令|配对码)\s*[:：=]\s*["']?)[^\s"',;`\n]{4,}/giu;
 const FILE_URI_PATH_PATTERN = /file:\/\/\/[^\s"'`<>()[\]{},;]+/gi;
 const UNIX_ABSOLUTE_PATH_BODY =
   "(?:\\/Users\\/[^/\\s\"'`<>()[\\]{},;]+(?:\\/[^\\s\"'`<>()[\\]{},;]*)?|\\/home\\/[^/\\s\"'`<>()[\\]{},;]+(?:\\/[^\\s\"'`<>()[\\]{},;]*)?|\\/root(?:\\/[^\\s\"'`<>()[\\]{},;]+)+|\\/(?:private\\/(?:var|tmp|etc)|var\\/(?:folders|lib|log|run)|etc|opt|Library)\\/[^\\s\"'`<>()[\\]{},;]+|~\\/\\.(?:pavra-next|ssh|codex|claude|config|aws|gnupg|npmrc|netrc)(?:\\/[^\\s\"'`<>()[\\]{},;]*)?)";
+const HISTORICAL_UNIX_ABSOLUTE_PATH_BODY =
+  "(?:\\/Users\\/[^/\\s\"'`<>()[\\]{},;]+(?:\\/[^\\s\"'`<>()[\\]{},;]*)?|\\/home\\/[^/\\s\"'`<>()[\\]{},;]+(?:\\/[^\\s\"'`<>()[\\]{},;]*)?|\\/root(?:\\/[^\\s\"'`<>()[\\]{},;]+)+|\\/(?:private|var|etc|opt|Library)\\/[^\\s\"'`<>()[\\]{},;]+|~\\/\\.(?:pavra-next|ssh|codex|claude|config|aws|gnupg|npmrc|netrc)(?:\\/[^\\s\"'`<>()[\\]{},;]*)?)";
 const UNIX_ABSOLUTE_PATH_PATTERN = new RegExp(`(?<![A-Za-z0-9._-])${UNIX_ABSOLUTE_PATH_BODY}`, "g");
 const UNIX_ABSOLUTE_PATH_STRIPPED_PATTERN = new RegExp(UNIX_ABSOLUTE_PATH_BODY, "g");
+const HISTORICAL_UNIX_ABSOLUTE_PATH_PATTERN = new RegExp(HISTORICAL_UNIX_ABSOLUTE_PATH_BODY, "g");
 const WINDOWS_ABSOLUTE_PATH_PATTERN = /(?<![A-Za-z0-9._-])[A-Za-z]:[\\/][^\s"'`<>()[\]{},;]+/g;
 const WINDOWS_ABSOLUTE_PATH_STRIPPED_PATTERN = /[A-Za-z]:[\\/][^\s"'`<>()[\]{},;]+/g;
+const HISTORICAL_WINDOWS_ABSOLUTE_PATH_PATTERN = /[A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>()[\]{},;]+/g;
+const NORMAL_HTTP_URL_PATTERN = /https?:\/\/[^\s"'`<>()[\]{},;]+/gi;
+const URL_HAS_CREDENTIALS_PATTERN = /^https?:\/\/[^/\s:@]+:[^/\s@]+@/i;
 
 // Invisible/format/control chars (excluding `\n` and `\t`) mapped to spaces or stripped across
 // detection views so boundary or interior insertion never bypasses redaction while preserving
@@ -110,6 +118,7 @@ interface RedactionRule {
   readonly priority: number;
   readonly leadingBoundary?: RedactionBoundaryKind;
   readonly trailingBoundary?: RedactionBoundaryKind;
+  readonly skipNormalHttpUrl?: boolean;
 }
 
 const REDACTION_RULES: readonly RedactionRule[] = [
@@ -262,6 +271,84 @@ const STRIPPED_REDACTION_RULES: readonly RedactionRule[] = [
   },
 ];
 
+// Conservative historical rules for legacy pre-Phase-2 AI messages lacking canonical member-safe
+// provenance (whose `\u200B`/invisible separators may already have been stripped before storage,
+// leaving e.g. `wordA/home/example` or `wordApassword=Sample1234`). Relaxes leading word/path
+// boundaries while explicitly preserving normal `https?://...` URLs without embedded credentials.
+const HISTORICAL_REDACTION_RULES: readonly RedactionRule[] = [
+  {
+    pattern: PEM_PRIVATE_KEY_BLOCK_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 0,
+  },
+  {
+    pattern: KNOWN_PREFIX_SECRET_TOKEN_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 1,
+  },
+  {
+    pattern: AWS_ACCESS_KEY_STRIPPED_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 1,
+  },
+  {
+    pattern: JWT_STRIPPED_PATTERN,
+    replacement: "[redacted secret]",
+    isSecret: true,
+    priority: 1,
+  },
+  {
+    pattern: PAIRING_TOKEN_URL_PATTERN,
+    replacement: "/pair?[redacted]",
+    isSecret: true,
+    priority: 2,
+  },
+  {
+    pattern: URL_CREDENTIALS_PATTERN,
+    replacement: "[redacted]@",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+    priority: 3,
+  },
+  {
+    pattern: BEARER_TOKEN_STRIPPED_PATTERN,
+    replacement: "[redacted]",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+    priority: 4,
+  },
+  {
+    pattern: LABELED_SECRET_HISTORICAL_PATTERN,
+    replacement: "[redacted]",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+    priority: 5,
+  },
+  {
+    pattern: FILE_URI_PATH_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 6,
+  },
+  {
+    pattern: HISTORICAL_UNIX_ABSOLUTE_PATH_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 7,
+    skipNormalHttpUrl: true,
+  },
+  {
+    pattern: HISTORICAL_WINDOWS_ABSOLUTE_PATH_PATTERN,
+    replacement: "[redacted path]",
+    isSecret: false,
+    priority: 8,
+    skipNormalHttpUrl: true,
+  },
+];
+
 interface MappedRedactionSpan {
   origStart: number;
   origEnd: number;
@@ -297,6 +384,26 @@ function matchesBoundaryConstraint(
     : isPathPrefixBoundaryAt(text, position);
 }
 
+function collectNormalHttpUrlSpans(
+  viewText: string,
+): ReadonlyArray<{ readonly start: number; readonly end: number }> {
+  const spans: Array<{ readonly start: number; readonly end: number }> = [];
+  const regex = new RegExp(NORMAL_HTTP_URL_PATTERN.source, NORMAL_HTTP_URL_PATTERN.flags);
+  while (true) {
+    const match = regex.exec(viewText);
+    if (match === null) break;
+    const rawUrl = match[0];
+    if (rawUrl.length === 0) {
+      regex.lastIndex = match.index + 1;
+      continue;
+    }
+    if (!URL_HAS_CREDENTIALS_PATTERN.test(rawUrl)) {
+      spans.push({ start: match.index, end: match.index + rawUrl.length });
+    }
+  }
+  return spans;
+}
+
 function collectRuleSpans(input: {
   readonly viewText: string;
   readonly rules: readonly RedactionRule[];
@@ -308,9 +415,15 @@ function collectRuleSpans(input: {
   const { viewText, rules, origStartByUnit, origEndByUnit, hadInvisibleBefore, out } = input;
   if (viewText.length === 0) return;
 
+  let normalHttpUrlSpans: ReadonlyArray<{ readonly start: number; readonly end: number }> | null =
+    null;
+
   for (const rule of rules) {
     const needsManualBoundaryScan =
       rule.leadingBoundary !== undefined || rule.trailingBoundary !== undefined;
+    if (rule.skipNormalHttpUrl && normalHttpUrlSpans === null) {
+      normalHttpUrlSpans = collectNormalHttpUrlSpans(viewText);
+    }
     const regex = new RegExp(rule.pattern.source, rule.pattern.flags);
     while (true) {
       const match = regex.exec(viewText);
@@ -322,6 +435,15 @@ function collectRuleSpans(input: {
         continue;
       }
       const matchEnd = matchStart + fullLength;
+      if (rule.skipNormalHttpUrl && normalHttpUrlSpans !== null) {
+        const enclosingUrl = normalHttpUrlSpans.find(
+          (url) => matchStart >= url.start && matchStart < url.end,
+        );
+        if (enclosingUrl !== undefined) {
+          regex.lastIndex = enclosingUrl.end;
+          continue;
+        }
+      }
       if (
         needsManualBoundaryScan &&
         ((rule.leadingBoundary !== undefined &&
@@ -362,18 +484,18 @@ function collectRuleSpans(input: {
   }
 }
 
-/**
- * Redacts secrets and local paths across three UTF-16 index-mapped views (original, space-replaced,
- * and boundary-aware stripped) and merges overlapping spans while keeping benign text/emoji intact.
- */
-export function redactFamilyWorkerReply(raw: string): string {
+function redactFamilyReplyWithRules(
+  raw: string,
+  baseRules: readonly RedactionRule[],
+  strippedRules: readonly RedactionRule[],
+): string {
   if (raw.length === 0) return raw;
 
   const spans: MappedRedactionSpan[] = [];
   // View 1: Original text (1-to-1 UTF-16 indices).
   collectRuleSpans({
     viewText: raw,
-    rules: REDACTION_RULES,
+    rules: baseRules,
     origStartByUnit: null,
     origEndByUnit: null,
     out: spans,
@@ -426,7 +548,7 @@ export function redactFamilyWorkerReply(raw: string): string {
     // View 2: Space-replaced view.
     collectRuleSpans({
       viewText: spaceReplaced,
-      rules: REDACTION_RULES,
+      rules: baseRules,
       origStartByUnit: spaceOrigStartByUnit,
       origEndByUnit: spaceOrigEndByUnit,
       out: spans,
@@ -434,7 +556,7 @@ export function redactFamilyWorkerReply(raw: string): string {
     // View 3: Boundary-aware stripped view.
     collectRuleSpans({
       viewText: stripped,
-      rules: STRIPPED_REDACTION_RULES,
+      rules: strippedRules,
       origStartByUnit: strippedOrigStartByUnit,
       origEndByUnit: strippedOrigEndByUnit,
       hadInvisibleBefore,
@@ -489,6 +611,24 @@ export function redactFamilyWorkerReply(raw: string): string {
 }
 
 /**
+ * Redacts secrets and local paths across three UTF-16 index-mapped views (original, space-replaced,
+ * and boundary-aware stripped) and merges overlapping spans while keeping benign text/emoji intact.
+ */
+export function redactFamilyWorkerReply(raw: string): string {
+  return redactFamilyReplyWithRules(raw, REDACTION_RULES, STRIPPED_REDACTION_RULES);
+}
+
+/**
+ * Conservative redactor for historical pre-Phase-2 `@Pavra`/worker messages lacking canonical
+ * member-safe provenance (which may already have had `\u200B` stripped before persistence).
+ * Relaxes leading word/path boundary guards while skipping normal `https?://...` URLs without
+ * embedded credentials.
+ */
+export function redactHistoricalFamilyAssistantReply(raw: string): string {
+  return redactFamilyReplyWithRules(raw, HISTORICAL_REDACTION_RULES, HISTORICAL_REDACTION_RULES);
+}
+
+/**
  * Redacts secrets and absolute filesystem paths BEFORE stripping disallowed invisible/control
  * characters (so boundary-adjacent `\u200B`/`\u00AD`/`\uFEFF` are preserved as boundaries during
  * detection rather than gluing adjacent words), then sanitizes to strip disallowed characters and
@@ -498,6 +638,12 @@ export function sanitizeAndRedactFamilyWorkerReply(raw: string): string | null {
   const normalizedLineEndings = raw.replace(/\r\n?/g, "\n");
   if (sanitizeFamilyMessageText(normalizedLineEndings) === null) return null;
   return sanitizeFamilyMessageText(redactFamilyWorkerReply(normalizedLineEndings));
+}
+
+export function sanitizeAndRedactHistoricalFamilyAssistantReply(raw: string): string | null {
+  const normalizedLineEndings = raw.replace(/\r\n?/g, "\n");
+  if (sanitizeFamilyMessageText(normalizedLineEndings) === null) return null;
+  return sanitizeFamilyMessageText(redactHistoricalFamilyAssistantReply(normalizedLineEndings));
 }
 
 /**
@@ -512,6 +658,13 @@ export function redactFamilyMessagePreview(preview: string | null): string | nul
   return formatMessagePreview(redactFamilyWorkerReply(normalizedLineEndings));
 }
 
+export function redactHistoricalFamilyMessagePreview(preview: string | null): string | null {
+  if (preview === null) return null;
+  const normalizedLineEndings = preview.replace(/\r\n?/g, "\n");
+  if (sanitizeFamilyMessageText(normalizedLineEndings) === null) return null;
+  return formatMessagePreview(redactHistoricalFamilyAssistantReply(normalizedLineEndings));
+}
+
 /**
  * Downgrades worker messages/mentions for legacy viewers, omits machineName for members, and
  * enforces projection-time redaction for BOTH worker-authored and `@Pavra`-authored messages
@@ -523,13 +676,16 @@ export function projectFamilyMessageForViewer(
   options: {
     readonly viewerKind: "owner" | "member";
     readonly supportsWorkers: boolean;
+    readonly isHistoricalUnprovenanced?: boolean;
   },
 ): PavraFamilyMessage {
   const shouldRedactForMember =
     options.viewerKind === "member" &&
     (message.author.kind === "worker" || message.author.kind === "pavra");
   const projectedText = shouldRedactForMember
-    ? (sanitizeAndRedactFamilyWorkerReply(message.text) ?? "[redacted]")
+    ? options.isHistoricalUnprovenanced === true
+      ? (sanitizeAndRedactHistoricalFamilyAssistantReply(message.text) ?? "[redacted]")
+      : (sanitizeAndRedactFamilyWorkerReply(message.text) ?? "[redacted]")
     : message.text;
 
   if (!options.supportsWorkers) {

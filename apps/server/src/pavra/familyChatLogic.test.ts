@@ -17,7 +17,10 @@ import {
   pruneStoredRoomData,
   redactFamilyMessagePreview,
   redactFamilyWorkerReply,
+  redactHistoricalFamilyAssistantReply,
+  redactHistoricalFamilyMessagePreview,
   sanitizeAndRedactFamilyWorkerReply,
+  sanitizeAndRedactHistoricalFamilyAssistantReply,
   sanitizeContentDispositionFilename,
   sanitizeFamilyMessageText,
   sniffAndVerifySharedFileMime,
@@ -1177,5 +1180,81 @@ describe("familyChatLogic", () => {
       nextBeforeSeq: null,
       budgetExceeded: true,
     });
+  });
+
+  it("redacts already-stripped historical zero-width AI outputs while preserving benign https? URLs (P1-2)", () => {
+    const legacyStripped = [
+      "Legacy note wordA/home/example and wordA/Users/alice/secret.txt",
+      "plus wordA/var/tmp/dump wordA/etc/hosts wordA/private/tmp/key",
+      "and wordAC:\\Users\\alice\\secret.txt",
+      "and wordApassword=Sample1234 wordAtoken=TokSecret123 wordAapi_key=KeySecret123",
+      "and wordABearer SecretBearerToken9876 wordAghp_1234567890abcdef123456 wordAsk-proj-1234567890abcdef123456",
+      "plus benign docs https://example.com/home/docs and http://example.com/var/status",
+      "and creds url https://alice:SuperPass123@example.com/home/docs",
+    ].join("\n");
+
+    const redacted = redactHistoricalFamilyAssistantReply(legacyStripped);
+    expect(redacted).not.toContain("/home/example");
+    expect(redacted).not.toContain("/Users/alice/secret.txt");
+    expect(redacted).not.toContain("/var/tmp/dump");
+    expect(redacted).not.toContain("/etc/hosts");
+    expect(redacted).not.toContain("/private/tmp/key");
+    expect(redacted).not.toContain("C:\\Users\\alice\\secret.txt");
+    expect(redacted).not.toContain("Sample1234");
+    expect(redacted).not.toContain("TokSecret123");
+    expect(redacted).not.toContain("KeySecret123");
+    expect(redacted).not.toContain("SecretBearerToken9876");
+    expect(redacted).not.toContain("ghp_1234567890abcdef123456");
+    expect(redacted).not.toContain("sk-proj-1234567890abcdef123456");
+    expect(redacted).not.toContain("SuperPass123");
+    // Normal https? URLs without embedded credentials MUST remain completely intact!
+    expect(redacted).toContain("https://example.com/home/docs");
+    expect(redacted).toContain("http://example.com/var/status");
+    // Credentials URL is redacted.
+    expect(redacted).toContain("https://[redacted]@example.com");
+
+    const sanitizedHistorical = sanitizeAndRedactHistoricalFamilyAssistantReply(legacyStripped);
+    expect(sanitizedHistorical).toBe(redacted);
+
+    const historicalPreview = redactHistoricalFamilyMessagePreview(
+      "wordA/home/example wordApassword=Sample1234 https://example.com/home/docs",
+    );
+    expect(historicalPreview).not.toContain("/home/example");
+    expect(historicalPreview).not.toContain("Sample1234");
+    expect(historicalPreview).toContain("https://example.com/home/docs");
+
+    const legacyPavraMsg: PavraFamilyMessage = {
+      id: "11111111-1111-4111-8111-1111111111aa",
+      roomId: ROOM_ID,
+      seq: 2,
+      clientMessageId: null,
+      author: { kind: "pavra", id: "pavra", name: "Pavra", avatar: null },
+      text: "Check wordA/home/example and wordApassword=Sample1234 and https://example.com/home/docs",
+      mentions: [],
+      replyToMessageId: null,
+      invocationId: null,
+      createdAt: "2026-12-20T12:00:00.000Z",
+    };
+    const memberModern = projectFamilyMessageForViewer(legacyPavraMsg, {
+      viewerKind: "member",
+      supportsWorkers: true,
+      isHistoricalUnprovenanced: true,
+    });
+    const memberLegacy = projectFamilyMessageForViewer(legacyPavraMsg, {
+      viewerKind: "member",
+      supportsWorkers: false,
+      isHistoricalUnprovenanced: true,
+    });
+    const ownerModern = projectFamilyMessageForViewer(legacyPavraMsg, {
+      viewerKind: "owner",
+      supportsWorkers: true,
+      isHistoricalUnprovenanced: true,
+    });
+    for (const projected of [memberModern, memberLegacy]) {
+      expect(projected.text).not.toContain("/home/example");
+      expect(projected.text).not.toContain("Sample1234");
+      expect(projected.text).toContain("https://example.com/home/docs");
+    }
+    expect(ownerModern.text).toBe(legacyPavraMsg.text);
   });
 });

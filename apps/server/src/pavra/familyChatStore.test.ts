@@ -1250,4 +1250,292 @@ describe("familyChatStore", () => {
       expect(reloaded.pendingRoomCancellations?.[0]?.requestId).toBe("family-room-cancel-0");
     });
   });
+
+  it("persists trigger provenance in workers-index.json across pruned triggers (P1-3), keeps canonical provenance in sidecars (P1-2), and repairs stale index.json on crash between index writes before ack retirement (P2-6)", async () => {
+    await withTempDir(async (stateDir) => {
+      const store = familyChatStore(stateDir);
+      const ROOM_P13 = "d1000000-0000-4000-8000-000000000001";
+      const ROOM_P26 = "d2000000-0000-4000-8000-000000000001";
+      const WORKER_A = "e1".repeat(32);
+      const WORKER_B = "e2".repeat(32);
+      const WORKER_C = "e3".repeat(32);
+      const INV_MEMBER_PRUNED = "d1000000-0000-4000-8000-000000000011";
+      const INV_UNKNOWN_PRUNED = "d1000000-0000-4000-8000-000000000012";
+      const INV_OWNER_PRUNED = "d1000000-0000-4000-8000-000000000013";
+      const INV_COMPLETED_CRASH = "d2000000-0000-4000-8000-000000000014";
+      const PRUNED_TRIGGER_1 = "d1000000-0000-4000-8000-000000000021";
+      const PRUNED_TRIGGER_2 = "d1000000-0000-4000-8000-000000000022";
+      const PRUNED_TRIGGER_3 = "d1000000-0000-4000-8000-000000000023";
+      const NEWER_MSG = "d1000000-0000-4000-8000-000000000024";
+      const P26_TRIGGER_MSG = "d2000000-0000-4000-8000-000000000025";
+      const P26_WORKER_MSG = "d2000000-0000-4000-8000-000000000026";
+      const P26_REQ_ID = `family-room-${INV_COMPLETED_CRASH}`;
+
+      // 1. P1-3: Room history pruned ALL trigger messages while 3 worker invocations are active:
+      //    - INV_MEMBER_PRUNED: persisted `triggerAuthorKind: "member"` in `workerInvocationMetaById`
+      //    - INV_UNKNOWN_PRUNED: legacy invocation lacking `workerInvocationMetaById` & trigger msg
+      //    - INV_OWNER_PRUNED: persisted `triggerAuthorKind: "owner"` in `workerInvocationMetaById`
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_P13,
+        nextSeq: 10,
+        messages: [
+          {
+            id: NEWER_MSG,
+            roomId: ROOM_P13,
+            seq: 9,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "Much later message after pruning",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: null,
+            createdAt: "2026-12-17T12:10:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+      });
+
+      // 2. P2-6 & P1-2: Room with trigger seq=1 and completed worker reply seq=2 persisted on disk
+      //    (including `canonicalMemberSafeMessageIds` in `<roomId>.workers.json`).
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_P26,
+        nextSeq: 3,
+        messages: [
+          {
+            id: P26_TRIGGER_MSG,
+            roomId: ROOM_P26,
+            seq: 1,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "@coder summarize",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: INV_COMPLETED_CRASH,
+            createdAt: "2026-12-17T12:00:00.000Z",
+          },
+          {
+            id: P26_WORKER_MSG,
+            roomId: ROOM_P26,
+            seq: 2,
+            clientMessageId: null,
+            author: {
+              kind: "worker",
+              id: WORKER_C,
+              name: "coder",
+              avatar: null,
+              machineName: "Mac",
+            },
+            text: "Summary ready for /Users/oldpan/secret",
+            mentions: [],
+            replyToMessageId: P26_TRIGGER_MSG,
+            invocationId: INV_COMPLETED_CRASH,
+            createdAt: "2026-12-17T12:05:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+        ownerMessageTexts: {
+          [P26_WORKER_MSG]: "Summary ready for /Users/oldpan/secret",
+        },
+        canonicalMemberSafeMessageIds: [P26_WORKER_MSG],
+      });
+
+      // Verify `<roomId>.json` stays 2.12.0-clean (no `canonicalMemberSafeMessageIds`) while
+      // `<roomId>.workers.json` stores `canonicalMemberSafeMessageIds`.
+      const rawP26Room = JSON.parse(
+        await NodeFSP.readFile(NodePath.join(store.roomsDir, `${ROOM_P26}.json`), "utf8"),
+      ) as Record<string, unknown>;
+      expect(rawP26Room).not.toHaveProperty("canonicalMemberSafeMessageIds");
+      const rawP26Workers = JSON.parse(
+        await NodeFSP.readFile(store.roomWorkersFilePath(ROOM_P26), "utf8"),
+      ) as { canonicalMemberSafeMessageIds?: string[] };
+      expect(rawP26Workers.canonicalMemberSafeMessageIds).toEqual([P26_WORKER_MSG]);
+
+      // Write full index first, then overwrite ONLY `index.json` back to stale pre-completion
+      // metadata (`lastSeq: 1`, old preview, old `lastActivityAt`) to simulate a crash between
+      // `workers-index.json` commit and `index.json` commit!
+      await store.writeIndex(HOST_ID, {
+        ...defaultStoredFamilyChatIndex(HOST_ID),
+        rooms: [
+          {
+            id: ROOM_P13,
+            kind: "group",
+            title: "Pruned Triggers",
+            participantIds: ["owner", ALICE_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:10:00.000Z",
+            lastSeq: 9,
+            lastMessagePreview: "Much later message after pruning",
+            hasCanonicalPreview: true,
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_A,
+                workerName: "worker-a",
+                allowMemberMentions: true,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+              {
+                workerId: WORKER_B,
+                workerName: "worker-b",
+                allowMemberMentions: true,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+          {
+            id: ROOM_P26,
+            kind: "group",
+            title: "Crash Index Split",
+            participantIds: ["owner"],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:05:00.000Z",
+            lastSeq: 2,
+            lastMessagePreview: "Summary ready for [redacted path]",
+            ownerLastMessagePreview: "Summary ready for /Users/oldpan/secret",
+            hasCanonicalPreview: true,
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_C,
+                workerName: "coder",
+                allowMemberMentions: false,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+        ],
+        invocations: [
+          {
+            id: INV_MEMBER_PRUNED,
+            roomId: ROOM_P13,
+            triggerMessageId: PRUNED_TRIGGER_1,
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "worker-a",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:01.000Z",
+            updatedAt: "2026-12-17T12:00:02.000Z",
+          },
+          {
+            id: INV_UNKNOWN_PRUNED,
+            roomId: ROOM_P13,
+            triggerMessageId: PRUNED_TRIGGER_2,
+            targetKind: "worker",
+            workerId: WORKER_B,
+            workerName: "worker-b",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:03.000Z",
+            updatedAt: "2026-12-17T12:00:04.000Z",
+          },
+          {
+            id: INV_OWNER_PRUNED,
+            roomId: ROOM_P13,
+            triggerMessageId: PRUNED_TRIGGER_3,
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "worker-a",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:05.000Z",
+            updatedAt: "2026-12-17T12:00:06.000Z",
+          },
+          {
+            id: INV_COMPLETED_CRASH,
+            roomId: ROOM_P26,
+            triggerMessageId: P26_TRIGGER_MSG,
+            targetKind: "worker",
+            workerId: WORKER_C,
+            workerName: "coder",
+            status: "completed",
+            replyMessageId: P26_WORKER_MSG,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+            updatedAt: "2026-12-17T12:05:00.000Z",
+          },
+        ],
+        workerInvocationMetaById: {
+          [INV_MEMBER_PRUNED]: { triggerAuthorKind: "member", triggerMemberId: ALICE_ID },
+          [INV_OWNER_PRUNED]: { triggerAuthorKind: "owner" },
+        },
+        pendingAckRoomDeliveries: [{ workerId: WORKER_C, requestId: P26_REQ_ID }],
+      });
+
+      // Verify `index.json` does NOT contain `workerInvocationMetaById` or `hasCanonicalPreview`.
+      const rawIndexBeforeCrash = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
+        rooms: Array<Record<string, unknown>>;
+      };
+      expect(rawIndexBeforeCrash).not.toHaveProperty("workerInvocationMetaById");
+      expect(rawIndexBeforeCrash.rooms[0]).not.toHaveProperty("hasCanonicalPreview");
+
+      // Simulate crash between `workers-index.json` write and `index.json` write: rewind ONLY
+      // ROOM_P26 inside `index.json` back to stale `lastSeq: 1`, old preview, old `lastActivityAt`!
+      const staleBaseIndex = {
+        ...rawIndexBeforeCrash,
+        rooms: rawIndexBeforeCrash.rooms.map((room) =>
+          room.id === ROOM_P26
+            ? {
+                ...room,
+                lastSeq: 1,
+                lastActivityAt: "2026-12-17T12:00:00.000Z",
+                lastMessagePreview: "@coder summarize",
+              }
+            : room,
+        ),
+      };
+      await NodeFSP.writeFile(store.indexPath, JSON.stringify(staleBaseIndex), { mode: 0o600 });
+
+      // Startup reconciliation records `pendingRoomCancellations` for pruned member/unknown
+      // triggers (never owner), and durably repairs stale `index.json` before acks retire.
+      const details = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:15:00.000Z",
+      );
+      expect(details.pendingRoomCancellations.map((c) => c.invocationId).toSorted()).toEqual(
+        [INV_MEMBER_PRUNED, INV_UNKNOWN_PRUNED].toSorted(),
+      );
+      expect(
+        details.pendingRoomCancellations.find((c) => c.invocationId === INV_MEMBER_PRUNED)
+          ?.triggerAuthorId,
+      ).toBe(ALICE_ID);
+      expect(details.pendingAckRoomDeliveries).toEqual([
+        { workerId: WORKER_C, requestId: P26_REQ_ID },
+      ]);
+
+      const rawIndexAfterRepair = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
+        rooms: Array<{
+          id: string;
+          lastSeq: number;
+          lastActivityAt: string;
+          lastMessagePreview: string | null;
+        }>;
+      };
+      const repairedBaseP26 = rawIndexAfterRepair.rooms.find((r) => r.id === ROOM_P26)!;
+      expect(repairedBaseP26.lastSeq).toBe(2);
+      expect(repairedBaseP26.lastActivityAt).toBe("2026-12-17T12:05:00.000Z");
+      expect(repairedBaseP26.lastMessagePreview).toBe("Summary ready for [redacted path]");
+
+      const hydratedAfterRepair = await store.readIndex(HOST_ID);
+      const hydratedP26 = hydratedAfterRepair.rooms.find((r) => r.id === ROOM_P26)!;
+      expect(hydratedP26.ownerLastMessagePreview).toBe("Summary ready for /Users/oldpan/secret");
+      expect(hydratedP26.hasCanonicalPreview).toBe(true);
+    });
+  });
 });

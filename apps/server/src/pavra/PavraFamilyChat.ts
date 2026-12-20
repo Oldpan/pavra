@@ -83,6 +83,7 @@ import {
 } from "./familyChatLogic.ts";
 import {
   PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT,
+  appendPendingAckRoomDeliveries,
   appendPendingRoomCancellations,
   appendPendingSilentReturnCleanupKeys,
   buildRepairedRoomFromMessage,
@@ -97,6 +98,7 @@ import {
   type StoredFamilyChatIndex,
   type StoredFamilyChatRoom,
   type StoredFamilyChatRoomData,
+  type StoredPendingAckRoomDelivery,
   type StoredPendingRoomCancellation,
   type StoredPendingRoomCancellationReason,
   type StoredPendingSilentReturnCleanupKey,
@@ -869,6 +871,12 @@ const make = Effect.gen(function* () {
       catch: mapStoreError,
     });
 
+  const readRoomDataForMutation = (coordinatorId: string, roomId: PavraFamilyRoomId) =>
+    Effect.tryPromise({
+      try: () => store.readRoomDataForMutation(coordinatorId, roomId),
+      catch: mapStoreError,
+    });
+
   const writeRoomData = (
     coordinatorId: string,
     data: StoredFamilyChatRoomData,
@@ -947,9 +955,16 @@ const make = Effect.gen(function* () {
                 ownerText: recovered.ownerText,
                 isCanonical: recovered.isCanonical,
               }) ?? room;
-            const nextPendingAckDeliveries = appendPendingSilentReturnCleanupKeys(
+            const ackEntry: StoredPendingAckRoomDelivery = {
+              workerId: entry.workerId,
+              requestId: entry.requestId,
+              roomId: entry.roomId,
+              replyMessageId: recovered.message.id,
+              replySeq: recovered.message.seq,
+            };
+            const nextPendingAckDeliveries = appendPendingAckRoomDeliveries(
               index.pendingAckRoomDeliveries,
-              [cleanupKey],
+              [ackEntry],
             );
             const nextPendingCleanupKeys = (index.pendingSilentReturnCleanupKeys ?? []).filter(
               (item) => pendingCancelEntryKey(item) !== compositeKey,
@@ -989,7 +1004,7 @@ const make = Effect.gen(function* () {
               message: broadcastMessage,
               invocation: completedInvocation,
               room: updatedRoom,
-              ackEntry: cleanupKey,
+              ackEntry,
               targets: new Set<PavraFamilyHumanActorId>(updatedRoom.participantIds),
             };
           }
@@ -1066,6 +1081,10 @@ const make = Effect.gen(function* () {
         // P2-2: Never swallow fallback persistence failure as `true` — retain entry in
         // `pendingUnpersistedFallbacks` so cleanup stays blocked until a retry persists durably!
         pendingUnpersistedFallbacks.set(entry.sendKey, entry);
+        yield* Effect.logWarning("PavraFamilyChat.settlementFallbackPersistFailed", {
+          invocationId: entry.invocationId,
+          requestId: entry.requestId,
+        });
         return false;
       }
 
@@ -1167,7 +1186,7 @@ const make = Effect.gen(function* () {
 
   const replayPendingDeliveryAcks = (
     coordinatorId: string,
-    explicitKeys?: ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
+    explicitKeys?: ReadonlyArray<StoredPendingAckRoomDelivery>,
   ): Effect.Effect<void> => {
     if (!workerBridge?.acknowledgeRoomWorkerDelivery) return Effect.void;
     const ackDelivery = workerBridge.acknowledgeRoomWorkerDelivery;
@@ -1178,7 +1197,7 @@ const make = Effect.gen(function* () {
           readIndex(coordinatorId).pipe(
             Effect.map((index) => index.pendingAckRoomDeliveries ?? []),
           ),
-        ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingSilentReturnCleanupKey[])));
+        ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingAckRoomDelivery[])));
       if (keys.length === 0) return;
       // P2-4 & P2-6: Durably repair `index.json` room summaries (and `base.nextSeq` if needed) and
       // require verified merged visibility BEFORE calling `acknowledgeRoomWorkerDelivery` and
@@ -1196,11 +1215,15 @@ const make = Effect.gen(function* () {
       if (eligibleKeys.length === 0) return;
       const ackedKeys: StoredPendingSilentReturnCleanupKey[] = [];
       for (const entry of eligibleKeys) {
-        const ok = yield* ackDelivery(entry).pipe(
+        const keyOnly: StoredPendingSilentReturnCleanupKey = {
+          workerId: entry.workerId,
+          requestId: entry.requestId,
+        };
+        const ok = yield* ackDelivery(keyOnly).pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
         );
-        if (ok) ackedKeys.push(entry);
+        if (ok) ackedKeys.push(keyOnly);
       }
       if (ackedKeys.length > 0) {
         yield* withStoreLock(
@@ -1783,7 +1806,7 @@ const make = Effect.gen(function* () {
             // owner-only unredacted original in `<roomId>.workers.json` (`ownerMessageTexts`).
             const persistedMemberSafeText =
               sanitizeAndRedactFamilyWorkerReply(memberSafeReply ?? "[redacted]") ?? "[redacted]";
-            const roomData = yield* readRoomData(input.coordinatorId, input.roomId);
+            const roomData = yield* readRoomDataForMutation(input.coordinatorId, input.roomId);
             const replyMessageId = yield* generateUuid();
             const persistedReplyMessage: PavraFamilyMessage = {
               id: replyMessageId,
@@ -2270,7 +2293,7 @@ const make = Effect.gen(function* () {
             // from the raw reply BEFORE zero-width sanitization).
             const persistedMemberSafeText =
               sanitizeAndRedactFamilyWorkerReply(memberSafeReply ?? "[redacted]") ?? "[redacted]";
-            const roomData = yield* readRoomData(input.coordinatorId, input.roomId);
+            const roomData = yield* readRoomDataForMutation(input.coordinatorId, input.roomId);
             const replyMessageId = yield* generateUuid();
             const persistedReplyMessage: PavraFamilyMessage = {
               id: replyMessageId,
@@ -2344,13 +2367,17 @@ const make = Effect.gen(function* () {
                 ? { ownerLastMessagePreview: ownerPreview }
                 : {}),
             };
-            // Atomically record `{ workerId, requestId }` in `pendingAckRoomDeliveries` in the
-            // same `writeIndex` write so a crash or transient ack failure never orphans receipts!
-            const ackEntry: StoredPendingSilentReturnCleanupKey = {
+            // Atomically record `{ workerId, requestId, roomId, replyMessageId, replySeq }` in
+            // `pendingAckRoomDeliveries` in the same `writeIndex` write so verification can prove
+            // visibility, room deletion, or exact-seq retention ageing even if the owner leaves!
+            const ackEntry: StoredPendingAckRoomDelivery = {
               workerId: input.workerId,
               requestId: workerRequestId,
+              roomId: room.id,
+              replyMessageId: persistedReplyMessage.id,
+              replySeq: persistedReplyMessage.seq,
             };
-            const nextPendingAckDeliveries = appendPendingSilentReturnCleanupKeys(
+            const nextPendingAckDeliveries = appendPendingAckRoomDeliveries(
               index.pendingAckRoomDeliveries,
               [ackEntry],
             );
@@ -2925,7 +2952,7 @@ const make = Effect.gen(function* () {
             if (room.readOnly) {
               return yield* fail("denied");
             }
-            const roomData = yield* readRoomData(network.id, room.id);
+            const roomData = yield* readRoomDataForMutation(network.id, room.id);
 
             const existingIdempotency = roomData.idempotencyIndex.find(
               (entry) => entry.key === idempotencyKey,
@@ -3693,7 +3720,7 @@ const make = Effect.gen(function* () {
             const needsLegacySanitizeCheck = nowHasNonOwnerMembers && room.lastSeq > 0;
             const roomDataForUpdate =
               needsLegacyRemovedMemberScan || needsLegacySanitizeCheck
-                ? yield* readRoomData(network.id, room.id)
+                ? yield* readRoomDataForMutation(network.id, room.id)
                 : null;
             // Adding a non-owner member: sanitize unprovenanced historical AI messages
             // (preserving owner originals in `ownerMessageTexts` if owner-only prior), mark
@@ -4502,9 +4529,12 @@ const make = Effect.gen(function* () {
           readonly invocationId: string;
           readonly workerId: string;
           readonly requestId: string;
+          readonly roomId: PavraFamilyRoomId;
+          readonly replyMessageId: PavraFamilyMessage["id"];
+          readonly replySeq: number;
         }>,
         pendingSilentReturnCleanupKeys: [] as ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
-        pendingAckRoomDeliveries: [] as ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
+        pendingAckRoomDeliveries: [] as ReadonlyArray<StoredPendingAckRoomDelivery>,
         pendingRoomCancellations: [] as ReadonlyArray<StoredPendingRoomCancellation>,
         prunedOrphanWorkerFiles: 0,
       })),

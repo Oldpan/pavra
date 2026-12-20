@@ -25,6 +25,9 @@ export const MAX_CANCELLED_REQUEST_KEYS_PER_WORKER = 64;
 export const MAX_ROOM_DELIVERY_RECEIPTS = 512;
 const DEFAULT_TOMBSTONE_RETENTION_MS = 15 * 60_000;
 const MAX_FENCING_BYTES = 2 * 1024 * 1024;
+// Strictly bounded headroom reserved exclusively for stamping the ~42-byte top-level
+// `legacyTombstoneObservedAt` timestamp onto a legacy ledger already within `MAX_FENCING_BYTES`.
+const MAX_FENCING_MIGRATION_HEADROOM_BYTES = 256;
 const MAX_ROOM_DELIVERIES_BYTES = 8 * 1024 * 1024;
 
 export function resolveTombstoneRetentionMs(uncertaintyWindowMs: number): number {
@@ -478,25 +481,42 @@ export function taskFencingStore(secretsDir: string, machineId: string) {
       if (
         !info.isFile() ||
         info.nlink !== 1 ||
-        info.size > MAX_FENCING_BYTES ||
+        info.size > MAX_FENCING_BYTES + MAX_FENCING_MIGRATION_HEADROOM_BYTES ||
         (process.getuid !== undefined &&
           (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))
       ) {
         throw new TypeError("Unsafe task fencing ledger.");
       }
-      const data = decodeFencing(await handle.readFile("utf8"));
+      const raw = await handle.readFile("utf8");
+      const data = decodeFencing(raw);
       if (data.machineId !== machineId) throw new TypeError("Foreign task fencing ledger.");
+      if (
+        Buffer.byteLength(raw, "utf8") > MAX_FENCING_BYTES &&
+        (data.legacyTombstoneObservedAt === undefined ||
+          !hasAnyLegacyPlainStringTombstones(data.cancelledRequestKeys))
+      ) {
+        throw new TypeError("Unsafe task fencing ledger.");
+      }
       return data;
     } finally {
       await handle.close();
     }
   }
 
-  async function write(data: TaskFencingState): Promise<void> {
+  async function write(
+    data: TaskFencingState,
+    options?: { readonly allowLegacyMigrationHeadroom?: boolean },
+  ): Promise<void> {
     await checkDir();
     await assertSafeExistingPrivateFile(path);
     const body = encodeFencing(data);
-    if (data.machineId !== machineId || Buffer.byteLength(body, "utf8") > MAX_FENCING_BYTES) {
+    const maxBytes =
+      options?.allowLegacyMigrationHeadroom === true &&
+      data.legacyTombstoneObservedAt !== undefined &&
+      hasAnyLegacyPlainStringTombstones(data.cancelledRequestKeys)
+        ? MAX_FENCING_BYTES + MAX_FENCING_MIGRATION_HEADROOM_BYTES
+        : MAX_FENCING_BYTES;
+    if (data.machineId !== machineId || Buffer.byteLength(body, "utf8") > maxBytes) {
       throw new TypeError("Invalid or full task fencing ledger.");
     }
     const tmp = `${path}.${NodeCrypto.randomUUID()}.tmp`;

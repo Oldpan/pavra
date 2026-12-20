@@ -739,18 +739,21 @@ export const make = Effect.gen(function* () {
     const observedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
     const migrated = migrateLegacyCancelledRequestKeys(raw, observedAtMs);
     if (migrated !== raw) {
-      // P2-5: Stamp a single compact top-level `legacyTombstoneObservedAt` timestamp instead of
-      // expanding every legacy plain-string tombstone into an object, keeping large ledgers well
-      // under the 2 MiB cap while expiring legacy keys cleanly past `tombstoneRetentionMs`.
-      yield* commitFencing(migrated);
+      // Stamp a single compact top-level `legacyTombstoneObservedAt` timestamp using bounded
+      // migration headroom (256 B) so even a legacy ledger sitting within bytes of the 2 MiB cap
+      // migrates cleanly without dropping any unexpired keys and expires cleanly past retention.
+      yield* commitFencing(migrated, { allowLegacyMigrationHeadroom: true });
       return migrated;
     }
     cachedFencing = raw;
     return raw;
   });
-  const commitFencing = (state: TaskFencingState) =>
+  const commitFencing = (
+    state: TaskFencingState,
+    options?: { readonly allowLegacyMigrationHeadroom?: boolean },
+  ) =>
     Effect.tryPromise({
-      try: () => fencingStorage.write(state),
+      try: () => fencingStorage.write(state, options),
       catch: () => failed("Could not commit the Pavra task fencing state."),
     }).pipe(
       Effect.tap(() =>

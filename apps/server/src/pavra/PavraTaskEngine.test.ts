@@ -11154,6 +11154,74 @@ it.effect(
         expect(yield* Fiber.join(scaleSendFiber)).toBe(
           "All 19,200 legacy tombstones expired cleanly",
         );
+
+        // 5. [P2-3 Boundary Headroom] 481x64 + 18 legacy plain-string keys (2,097,136 B, 16 B below
+        //    2 MiB): stamping `legacyTombstoneObservedAt` (+42 B) succeeds via 256 B headroom,
+        //    reloads after restart, holds backpressure before retention, and expires cleanly after.
+        const boundaryT0Ms = DateTime.toEpochMillis(yield* DateTime.now);
+        const boundaryCancelled: Record<string, string[]> = {};
+        const boundaryWorkerIds: string[] = [localWorker.taskId];
+        for (let w = 1; w < 481; w += 1) {
+          boundaryWorkerIds.push(taskKey("boundary-legacy-worker", `worker-${w}`));
+        }
+        for (const wId of boundaryWorkerIds) {
+          boundaryCancelled[wId] = Array.from(
+            { length: MAX_CANCELLED_REQUEST_KEYS_PER_WORKER },
+            (_, k) => taskKey("direct-send", wId, `boundary-legacy-${k}`),
+          );
+        }
+        const extraWorkerId = taskKey("boundary-legacy-worker", "worker-481-extra");
+        boundaryCancelled[extraWorkerId] = Array.from({ length: 18 }, (_, k) =>
+          taskKey("direct-send", extraWorkerId, `boundary-legacy-extra-${k}`),
+        );
+        const boundaryRawBefore = JSON.stringify({
+          version: 1,
+          machineId: coordNet.id,
+          pendingSendTimestamps: {},
+          cancelledRequestKeys: boundaryCancelled,
+        });
+        const boundaryBytesBefore = Buffer.byteLength(boundaryRawBefore, "utf8");
+        expect(boundaryBytesBefore).toBeLessThanOrEqual(2 * 1024 * 1024);
+        expect(2 * 1024 * 1024 - boundaryBytesBefore).toBeLessThan(40);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(coordFencingStore.path, boundaryRawBefore, { mode: 0o600 }),
+        );
+
+        const boundaryEngine1 = yield* coordinator.recreateEngine();
+        const boundaryBytesAfter = (yield* Effect.promise(() =>
+          NodeFSP.stat(coordFencingStore.path),
+        )).size;
+        expect(boundaryBytesAfter).toBeGreaterThan(2 * 1024 * 1024);
+        expect(boundaryBytesAfter).toBeLessThanOrEqual(2 * 1024 * 1024 + 256);
+
+        // Restart and reload the migrated >2 MiB (within 256 B headroom) file cleanly:
+        const boundaryEngine2 = yield* coordinator.recreateEngine();
+        const boundaryMigrated = yield* Effect.promise(() => coordFencingStore.read());
+        expect(boundaryMigrated.legacyTombstoneObservedAt).toBe(boundaryT0Ms);
+        expect(Object.keys(boundaryMigrated.cancelledRequestKeys)).toHaveLength(482);
+        expect(boundaryMigrated.cancelledRequestKeys[extraWorkerId]).toHaveLength(18);
+
+        // Hold backpressure during retention window (preserving every unexpired key):
+        yield* TestClock.adjust(Duration.minutes(10));
+        const boundaryBlockedErr = yield* Effect.flip(
+          boundaryEngine2.familyWorkerBridge.invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: "family-room-p23-boundary-blocked",
+            prompt: "Blocked while 2 MiB boundary legacy tombstones are unexpired",
+          }),
+        );
+        expect(boundaryBlockedErr.code).toBe("limit");
+
+        // Advance past retention window -> all 30,802 legacy keys expire cleanly and file shrinks!
+        yield* TestClock.adjust(Duration.minutes(6));
+        yield* boundaryEngine2.tick;
+        const boundaryAfterExpiry = yield* Effect.promise(() => coordFencingStore.read());
+        expect(Object.keys(boundaryAfterExpiry.cancelledRequestKeys)).toHaveLength(0);
+        expect(boundaryAfterExpiry.legacyTombstoneObservedAt).toBeUndefined();
+        expect(
+          (yield* Effect.promise(() => NodeFSP.stat(coordFencingStore.path))).size,
+        ).toBeLessThan(1024);
+        void boundaryEngine1;
       }),
     ),
 );

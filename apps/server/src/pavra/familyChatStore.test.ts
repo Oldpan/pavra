@@ -1021,10 +1021,19 @@ describe("familyChatStore", () => {
           invocationId: INV_CRASH_AFTER_WRITE_ROOM,
           workerId: WORKER_A,
           requestId: `family-room-${INV_CRASH_AFTER_WRITE_ROOM}`,
+          roomId: ROOM_LIVE,
+          replyMessageId: WORKER_MSG_RECOVERED,
+          replySeq: 3,
         },
       ]);
       expect(recovered.pendingAckRoomDeliveries).toEqual([
-        { workerId: WORKER_A, requestId: `family-room-${INV_CRASH_AFTER_WRITE_ROOM}` },
+        {
+          workerId: WORKER_A,
+          requestId: `family-room-${INV_CRASH_AFTER_WRITE_ROOM}`,
+          roomId: ROOM_LIVE,
+          replyMessageId: WORKER_MSG_RECOVERED,
+          replySeq: 3,
+        },
       ]);
       const afterRecover = await store.readIndex(HOST_ID);
       expect(
@@ -1208,7 +1217,15 @@ describe("familyChatStore", () => {
       expect(details.count).toBe(1);
       expect(details.failedWorkerInvocations).toEqual([]);
       expect(details.pendingSilentReturnCleanupKeys).toEqual([]);
-      expect(details.pendingAckRoomDeliveries).toEqual([{ workerId: WORKER_ID, requestId: reqId }]);
+      expect(details.pendingAckRoomDeliveries).toEqual([
+        {
+          workerId: WORKER_ID,
+          requestId: reqId,
+          roomId: ROOM_ID,
+          replyMessageId: WORKER_MSG_ID,
+          replySeq: 2,
+        },
+      ]);
 
       const afterRepair = await store.readRoomData(HOST_ID, ROOM_ID);
       expect(afterRepair.nextSeq).toBe(3);
@@ -1743,8 +1760,20 @@ describe("familyChatStore", () => {
           [REPLY_HEALTHY]: canonicalContentDigest("Beta completed reply"),
         },
       });
-      const ackMissing = { workerId: WORKER_A, requestId: reqMissing };
-      const ackHealthy = { workerId: WORKER_B, requestId: reqHealthy };
+      const ackMissing = {
+        workerId: WORKER_A,
+        requestId: reqMissing,
+        roomId: ROOM_MISSING_BASE,
+        replyMessageId: REPLY_MISSING,
+        replySeq: 2,
+      };
+      const ackHealthy = {
+        workerId: WORKER_B,
+        requestId: reqHealthy,
+        roomId: ROOM_HEALTHY,
+        replyMessageId: REPLY_HEALTHY,
+        replySeq: 2,
+      };
       await store.writeIndex(HOST_ID, {
         ...defaultStoredFamilyChatIndex(HOST_ID),
         rooms: [
@@ -1834,6 +1863,281 @@ describe("familyChatStore", () => {
       const verified = await store.repairPendingAckRoomSummaries(HOST_ID, [ackMissing, ackHealthy]);
       expect(verified.has(pendingRecoveryEntryKey(ackMissing))).toBe(false);
       expect(verified.has(pendingRecoveryEntryKey(ackHealthy))).toBe(true);
+    });
+  });
+
+  it("repairs unmerged sidecar sequences before mutating rooms and enforces strict pending-ack visibility rules (P2-1, P2-2)", async () => {
+    await withTempDir(async (dir) => {
+      const store = familyChatStore(dir);
+      const ROOM_MUT = "aaaaaaaa-0000-4000-8000-000000000001";
+      const ROOM_OWNER_LEFT = "aaaaaaaa-0000-4000-8000-000000000002";
+      const ROOM_PRUNED = "aaaaaaaa-0000-4000-8000-000000000003";
+      const MEMBER_ID = "bbbbbbbb-0000-4000-8000-000000000001";
+      const WORKER_A = "a".repeat(64);
+      const WORKER_B = "b".repeat(64);
+      const TRIGGER_MUT = "cccccccc-0000-4000-8000-000000000001";
+      const REPLY_MUT = "cccccccc-0000-4000-8000-000000000002";
+      const HUMAN_MUT = "cccccccc-0000-4000-8000-000000000003";
+      const INV_MUT = "dddddddd-0000-4000-8000-000000000001";
+      const INV_LEFT = "dddddddd-0000-4000-8000-000000000002";
+      const REPLY_LEFT = "cccccccc-0000-4000-8000-000000000010";
+      const INV_PRUNED_MISSING_RECENT = "dddddddd-0000-4000-8000-000000000003";
+      const REPLY_PRUNED_MISSING_RECENT = "cccccccc-0000-4000-8000-000000000011";
+      const INV_PRUNED_AGED_OUT = "dddddddd-0000-4000-8000-000000000004";
+      const REPLY_PRUNED_AGED_OUT = "cccccccc-0000-4000-8000-000000000012";
+      const INV_LEGACY_UNKNOWN = "dddddddd-0000-4000-8000-000000000005";
+
+      // 1. [P2-1] Worker reply at seq 2 exists in `<ROOM_MUT>.workers.json`, while
+      //    `<ROOM_MUT>.json` still has `nextSeq: 2` (base write failed).
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_MUT,
+        nextSeq: 3,
+        messages: [
+          {
+            id: TRIGGER_MUT,
+            roomId: ROOM_MUT,
+            seq: 1,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "@alpha check",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: INV_MUT,
+            createdAt: "2026-12-17T12:00:00.000Z",
+          },
+          {
+            id: REPLY_MUT,
+            roomId: ROOM_MUT,
+            seq: 2,
+            clientMessageId: null,
+            author: { kind: "worker", id: WORKER_A, name: "alpha", avatar: null },
+            text: "Recoverable worker reply at seq 2",
+            mentions: [],
+            replyToMessageId: TRIGGER_MUT,
+            invocationId: INV_MUT,
+            createdAt: "2026-12-17T12:01:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+      });
+      // Rewind ONLY `<ROOM_MUT>.json` `nextSeq` back to 2 (simulating base write failure):
+      const mutBasePath = NodePath.join(store.roomsDir, `${ROOM_MUT}.json`);
+      const mutBaseRaw = JSON.parse(await NodeFSP.readFile(mutBasePath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      await NodeFSP.writeFile(mutBasePath, JSON.stringify({ ...mutBaseRaw, nextSeq: 2 }), {
+        mode: 0o600,
+      });
+
+      // Plain readRoomData does not write; writeRoomData directly without merging MUST refuse
+      // to overwrite the unmerged sidecar reply!
+      const staleRead = await store.readRoomData(HOST_ID, ROOM_MUT);
+      expect(staleRead.nextSeq).toBe(2);
+      await expect(
+        store.writeRoomData(HOST_ID, {
+          ...staleRead,
+          nextSeq: 3,
+          messages: [
+            ...staleRead.messages,
+            {
+              id: HUMAN_MUT,
+              roomId: ROOM_MUT,
+              seq: 2,
+              clientMessageId: null,
+              author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+              text: "Clobber attempt at seq 2",
+              mentions: [],
+              replyToMessageId: null,
+              invocationId: null,
+              createdAt: "2026-12-17T12:02:00.000Z",
+            },
+          ],
+        }),
+      ).rejects.toThrow();
+
+      // While `roomsDir` is read-only, `readRoomDataForMutation` MUST defer (fail) instead of
+      // allowing a colliding allocation!
+      await NodeFSP.chmod(store.roomsDir, 0o500);
+      try {
+        await expect(store.readRoomDataForMutation(HOST_ID, ROOM_MUT)).rejects.toThrow();
+      } finally {
+        await NodeFSP.chmod(store.roomsDir, 0o700);
+      }
+
+      // Once storage is writable, `readRoomDataForMutation` durably repairs `nextSeq = 3` and
+      // exposes worker reply seq 2 so the subsequent human message takes seq 3 cleanly!
+      const repairedForMut = await store.readRoomDataForMutation(HOST_ID, ROOM_MUT);
+      expect(repairedForMut.nextSeq).toBe(3);
+      expect(repairedForMut.messages.map((m) => m.seq)).toEqual([1, 2]);
+      await store.writeRoomData(HOST_ID, {
+        ...repairedForMut,
+        nextSeq: 4,
+        messages: [
+          ...repairedForMut.messages,
+          {
+            id: HUMAN_MUT,
+            roomId: ROOM_MUT,
+            seq: 3,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "Human message safely at seq 3",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: null,
+            createdAt: "2026-12-17T12:02:00.000Z",
+          },
+        ],
+      });
+      const finalMut = await store.readRoomData(HOST_ID, ROOM_MUT);
+      expect(finalMut.messages.map((m) => [m.seq, m.id])).toEqual([
+        [1, TRIGGER_MUT],
+        [2, REPLY_MUT],
+        [3, HUMAN_MUT],
+      ]);
+
+      // 2. [P2-2] Strict pending-ack verification: owner-left missing-base, pruned missing-recent,
+      //    and inconclusive legacy entries stay unverified; only genuinely aged-out seqs verify.
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_PRUNED,
+        nextSeq: 7,
+        messages: [
+          {
+            id: "cccccccc-0000-4000-8000-000000000020",
+            roomId: ROOM_PRUNED,
+            seq: 5,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "Retained seq 5",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: null,
+            createdAt: "2026-12-17T12:05:00.000Z",
+          },
+          {
+            id: "cccccccc-0000-4000-8000-000000000021",
+            roomId: ROOM_PRUNED,
+            seq: 6,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "Retained seq 6",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: null,
+            createdAt: "2026-12-17T12:06:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+      });
+
+      const ackOwnerLeftMissingBase = {
+        workerId: WORKER_A,
+        requestId: `family-room-${INV_LEFT}`,
+        roomId: ROOM_OWNER_LEFT,
+        replyMessageId: REPLY_LEFT,
+        replySeq: 2,
+      };
+      const ackMissingRecent = {
+        workerId: WORKER_A,
+        requestId: `family-room-${INV_PRUNED_MISSING_RECENT}`,
+        roomId: ROOM_PRUNED,
+        replyMessageId: REPLY_PRUNED_MISSING_RECENT,
+        replySeq: 6,
+      };
+      const ackAgedOut = {
+        workerId: WORKER_A,
+        requestId: `family-room-${INV_PRUNED_AGED_OUT}`,
+        roomId: ROOM_PRUNED,
+        replyMessageId: REPLY_PRUNED_AGED_OUT,
+        replySeq: 2,
+      };
+      const ackLegacyInconclusive = {
+        workerId: WORKER_B,
+        requestId: `family-room-${INV_LEGACY_UNKNOWN}`,
+      };
+      await store.writeIndex(HOST_ID, {
+        ...defaultStoredFamilyChatIndex(HOST_ID),
+        rooms: [
+          {
+            id: ROOM_OWNER_LEFT,
+            kind: "group",
+            title: "Owner Left Group",
+            // Owner has left; group is still live with MEMBER_ID!
+            participantIds: [MEMBER_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:01:00.000Z",
+            lastSeq: 2,
+            lastMessagePreview: "Reply before owner left",
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+          },
+          {
+            id: ROOM_PRUNED,
+            kind: "group",
+            title: "Pruned Room",
+            participantIds: ["owner"],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:06:00.000Z",
+            lastSeq: 6,
+            lastMessagePreview: "Retained seq 6",
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+          },
+        ],
+        invocations: [
+          {
+            id: INV_PRUNED_MISSING_RECENT,
+            roomId: ROOM_PRUNED,
+            triggerMessageId: "cccccccc-0000-4000-8000-000000000020",
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "alpha",
+            status: "completed",
+            replyMessageId: REPLY_PRUNED_MISSING_RECENT,
+            errorCode: null,
+            createdAt: "2026-12-17T12:05:00.000Z",
+            updatedAt: "2026-12-17T12:06:00.000Z",
+          },
+          {
+            id: INV_PRUNED_AGED_OUT,
+            roomId: ROOM_PRUNED,
+            triggerMessageId: "cccccccc-0000-4000-8000-000000000020",
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "alpha",
+            status: "completed",
+            replyMessageId: REPLY_PRUNED_AGED_OUT,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+            updatedAt: "2026-12-17T12:01:00.000Z",
+          },
+        ],
+        pendingAckRoomDeliveries: [
+          ackOwnerLeftMissingBase,
+          ackMissingRecent,
+          ackAgedOut,
+          ackLegacyInconclusive,
+        ],
+      });
+
+      const verified = await store.repairPendingAckRoomSummaries(HOST_ID, [
+        ackOwnerLeftMissingBase,
+        ackMissingRecent,
+        ackAgedOut,
+        ackLegacyInconclusive,
+      ]);
+      expect(verified.has(pendingRecoveryEntryKey(ackOwnerLeftMissingBase))).toBe(false);
+      expect(verified.has(pendingRecoveryEntryKey(ackMissingRecent))).toBe(false);
+      expect(verified.has(pendingRecoveryEntryKey(ackAgedOut))).toBe(true);
+      expect(verified.has(pendingRecoveryEntryKey(ackLegacyInconclusive))).toBe(false);
     });
   });
 });

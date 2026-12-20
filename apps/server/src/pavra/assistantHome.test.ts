@@ -5,8 +5,20 @@ import * as NodePath from "node:path";
 import { afterEach, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { ProjectId, ThreadId, PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts";
-import { assistantHome, newBinding } from "./assistantHome.ts";
-import { assistantTurnContext } from "./turnContext.ts";
+import {
+  assistantHome,
+  ensureLocalDirectory,
+  newBinding,
+  workerHome,
+  workerSandboxRoot,
+} from "./assistantHome.ts";
+import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
+import { sharedFile } from "./journalStore.ts";
+import {
+  AssistantContextDeliveryTracker,
+  assistantTurnContext,
+  assistantTurnContextDelivery,
+} from "./turnContext.ts";
 
 const homes: string[] = [];
 async function temporaryHome() {
@@ -221,9 +233,7 @@ it.effect(
 
       const prompt = yield* context();
       expect(prompt).toContain("You are the Pavra supervisor for this machine");
-      expect(prompt).toContain("pavra_task projects");
-      expect(prompt).toContain(".pavra-output/<taskId>/");
-      expect(prompt).toContain("report fileNames");
+      expect(prompt).toContain("pavra_task projects/assign/status/report");
       expect(prompt).toContain("Member supervisor note");
       expect(prompt).not.toContain("/clear");
       expect(prompt).toContain("/\u2060clear");
@@ -345,9 +355,9 @@ it.effect(
 
       const coordinatorPrompt = yield* assistantTurnContext(personalTurn);
       expect(coordinatorPrompt).toContain("You are Pavra's personal assistant");
-      expect(coordinatorPrompt).toContain("named worker threads");
-      expect(coordinatorPrompt).toContain("no intermediate supervisor layer");
-      expect(coordinatorPrompt).toContain("`machines`");
+      expect(coordinatorPrompt).toContain("named workers");
+      expect(coordinatorPrompt).toContain("no supervisor layer");
+      expect(coordinatorPrompt).toContain("machines/projects/probe/readNotes");
       expect(coordinatorPrompt).toContain("machine-notes");
       expect(coordinatorPrompt).toContain("pavra_routine");
       expect(coordinatorPrompt).toContain("Coordinator note");
@@ -375,7 +385,7 @@ it.effect(
       ).toBe(true);
 
       const standalonePrompt = yield* assistantTurnContext(personalTurn);
-      expect(standalonePrompt).toContain("Bound machines are unavailable");
+      expect(standalonePrompt).toContain("bound machines are unavailable");
       expect(standalonePrompt).not.toContain("pavra_task");
       expect(standalonePrompt).not.toContain("STALE_SUPERVISOR_SECRET");
 
@@ -394,5 +404,154 @@ it.effect(
       expect(yield* Effect.isFailure(assistantTurnContext(forgedTurn))).toBe(true);
       yield* Effect.promise(() => writeRoleNetwork(unboundDir, "coordinator"));
       expect(yield* Effect.isFailure(assistantTurnContext(forgedTurn))).toBe(true);
+    }),
+);
+
+it.effect(
+  "creates sandbox worker homes outside stateDir with 0o700 and rejects loose-mode private directories",
+  () =>
+    Effect.gen(function* () {
+      const baseDir = yield* Effect.promise(temporaryHome);
+      const stateDir = NodePath.join(baseDir, "userdata");
+      yield* Effect.promise(() => NodeFSP.mkdir(stateDir, { recursive: true, mode: 0o700 }));
+
+      const workerId = "a".repeat(64);
+      const sandbox = yield* Effect.promise(() => workerHome(baseDir, workerId, true));
+      expect(sandbox).toBe(NodePath.join(workerSandboxRoot(baseDir), workerId));
+      expect(sandbox.startsWith(stateDir)).toBe(false);
+      if (NodePath.sep === "/") {
+        const rootStat = yield* Effect.promise(() => NodeFSP.lstat(workerSandboxRoot(baseDir)));
+        const workerStat = yield* Effect.promise(() => NodeFSP.lstat(sandbox));
+        expect(rootStat.mode & 0o077).toBe(0);
+        expect(workerStat.mode & 0o077).toBe(0);
+
+        // Loosening permissions on a private directory causes ensureLocalDirectory(..., { privateMode: true }) to reject it.
+        yield* Effect.promise(() => NodeFSP.chmod(sandbox, 0o755));
+        yield* Effect.promise(() =>
+          expect(ensureLocalDirectory(sandbox, false, { privateMode: true })).rejects.toThrow(
+            /owner-only/i,
+          ),
+        );
+      }
+    }),
+);
+
+it.effect(
+  "delivers assistantTurnContext in O(1) per live provider session with deltas on change, full re-injection on compaction/replacement, and caps confirmedSummaries at 12",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(temporaryHome);
+      yield* Effect.promise(() => writeRoleNetwork(stateDir, "coordinator"));
+      const personalHome = assistantHome(stateDir, "personal");
+      const binding = yield* Effect.promise(personalHome.initialize);
+      const cwd = personalHome.directory(binding);
+      const initMem = yield* Effect.promise(() => personalHome.readMemory(binding));
+      const mem1 = yield* Effect.promise(() =>
+        personalHome.saveMemory(binding, initMem.revision, "Initial memory line"),
+      );
+
+      // Seed 16 confirmed summaries (newest first, index 0..15) to verify personalContext caps to 12.
+      const sharedStore = sharedFile(stateDir, binding);
+      const baseShared = yield* Effect.promise(sharedStore.read);
+      yield* Effect.promise(() =>
+        sharedStore.write({
+          ...baseShared,
+          sequence: 1,
+          shared: Array.from({ length: 16 }, (_, idx) => ({
+            id: `11111111-1111-4111-8111-${String(idx + 1).padStart(12, "0")}`,
+            summary: `Confirmed summary #${idx + 1}`,
+            updatedAt: `2026-12-01T00:${String(16 - idx).padStart(2, "0")}:00.000Z`,
+          })),
+        }),
+      );
+
+      const turn = {
+        stateDir,
+        cwd,
+        thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+      };
+      const tracker = new AssistantContextDeliveryTracker();
+      const sessionA = { threadId: binding.threadId, sessionKey: "session-a", compactionCount: 0 };
+
+      // Turn 1: full compact context delivered, capped at 12 newest summaries.
+      const turn1 = yield* assistantTurnContextDelivery(turn, {
+        previous: tracker.previousFor(sessionA),
+      });
+      expect(turn1.kind).toBe("full");
+      expect(turn1.text).toContain("You are Pavra's personal assistant");
+      expect(turn1.text).toContain("Initial memory line");
+      expect(turn1.text).toContain('Confirmed summary #1"');
+      expect(turn1.text).toContain("Confirmed summary #12");
+      expect(turn1.text).not.toContain("Confirmed summary #13");
+      expect(turn1.text).not.toContain("Confirmed summary #16");
+      expect(turn1.fingerprint).toBeDefined();
+      tracker.record({ ...sessionA, fingerprint: turn1.fingerprint! });
+
+      // Turn 2 (unchanged same live session — e.g. next user message or worker callback): 0 bytes!
+      const turn2 = yield* assistantTurnContextDelivery(turn, {
+        previous: tracker.previousFor(sessionA),
+      });
+      expect(turn2.kind).toBe("empty");
+      expect(turn2.text).toBe("");
+      expect(Buffer.byteLength(turn2.text, "utf8")).toBe(0);
+
+      // Turn 3 (MEMORY.md changed): compact delta ONLY, no repeated role/planning boilerplate.
+      yield* Effect.promise(() =>
+        personalHome.saveMemory(binding, mem1.revision, "Updated memory line"),
+      );
+      const turn3 = yield* assistantTurnContextDelivery(turn, {
+        previous: tracker.previousFor(sessionA),
+      });
+      expect(turn3.kind).toBe("delta");
+      expect(turn3.text).toContain("[Updated Pavra context]");
+      expect(turn3.text).toContain("Updated memory line");
+      expect(turn3.text).not.toContain("You are Pavra's personal assistant");
+      expect(turn3.text).not.toContain("pavra_goal");
+      expect(Buffer.byteLength(turn3.text, "utf8")).toBeLessThan(
+        Buffer.byteLength(turn1.text, "utf8") / 3,
+      );
+      tracker.record({ ...sessionA, fingerprint: turn3.fingerprint! });
+
+      // Turn 4 (preferences changed): compact delta ONLY, no repeated MEMORY.md.
+      const wsStore = assistantWorkspaceStore(stateDir);
+      const ws0 = yield* Effect.promise(() => wsStore.read(binding));
+      yield* Effect.promise(() =>
+        wsStore.write(binding, {
+          ...ws0,
+          revision: ws0.revision + 1,
+          displayName: "Pavra",
+          preferences: "Prefer concise replies.",
+        }),
+      );
+      const turn4 = yield* assistantTurnContextDelivery(turn, {
+        previous: tracker.previousFor(sessionA),
+      });
+      expect(turn4.kind).toBe("delta");
+      expect(turn4.text).toContain("Prefer concise replies.");
+      expect(turn4.text).not.toContain("Updated memory line");
+      expect(turn4.text).not.toContain("You are Pavra's personal assistant");
+      tracker.record({ ...sessionA, fingerprint: turn4.fingerprint! });
+
+      // Turn 5 (after compaction): compactionCount increments -> tracker misses -> full re-injection!
+      const sessionACompacted = { ...sessionA, compactionCount: 1 };
+      expect(tracker.previousFor(sessionACompacted)).toBeUndefined();
+      const turn5 = yield* assistantTurnContextDelivery(turn, {
+        previous: tracker.previousFor(sessionACompacted),
+      });
+      expect(turn5.kind).toBe("full");
+      expect(turn5.text).toContain("You are Pavra's personal assistant");
+      expect(turn5.text).toContain("Updated memory line");
+      expect(turn5.text).toContain("Prefer concise replies.");
+      tracker.record({ ...sessionACompacted, fingerprint: turn5.fingerprint! });
+
+      // Turn 6 (session replacement): sessionKey changes -> tracker misses -> full re-injection!
+      const sessionB = { threadId: binding.threadId, sessionKey: "session-b", compactionCount: 0 };
+      expect(tracker.previousFor(sessionB)).toBeUndefined();
+      const turn6 = yield* assistantTurnContextDelivery(turn, {
+        previous: tracker.previousFor(sessionB),
+        replacement: true,
+      });
+      expect(turn6.kind).toBe("full");
+      expect(turn6.text).toContain("You are Pavra's personal assistant");
     }),
 );

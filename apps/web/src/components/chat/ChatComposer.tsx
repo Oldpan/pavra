@@ -481,7 +481,6 @@ export interface ChatComposerHandle {
 }
 
 export interface ChatComposerProps {
-  isMachineSupervisor?: boolean;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -4554,12 +4553,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   const pavraPlaceholder =
-    routeKind === "server"
-      ? personal
-        ? pavraAssistantUiCopy(m, assistantActions?.displayName).placeholder
-        : props.isMachineSupervisor
-          ? pavraAssistantUiCopy(m).supervisorPlaceholder
-          : null
+    routeKind === "server" && personal
+      ? pavraAssistantUiCopy(m, assistantActions?.displayName).placeholder
       : null;
 
   // Built outside the form's JSX so typing, which rebuilds that JSX, leaves them cached.

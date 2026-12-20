@@ -36,6 +36,7 @@ import {
   isOrchestrationV2WorkActive,
   isPavraAgentThread,
   isPavraAssistantProject,
+  isPavraInternalProject,
   isPavraPersonalThread,
   isPavraSideChat,
   isPavraWorkerProject,
@@ -1936,7 +1937,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { stateDir } = yield* ServerConfig;
+  const { stateDir, baseDir } = yield* ServerConfig;
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const providerRegistry = yield* ProviderRegistry;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -5150,7 +5151,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "thread.metadata.update" &&
       command.worktreePath !== undefined &&
       command.worktreePath !== thread.worktreePath &&
-      (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId))
+      (isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId))
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -5428,8 +5429,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       if (
         isPavraAgentThread(thread.id) ||
-        isPavraAssistantProject(thread.projectId) ||
-        isPavraAssistantProject(command.projectId)
+        isPavraInternalProject(thread.projectId) ||
+        isPavraInternalProject(command.projectId)
       ) {
         return yield* reject("Pavra assistant threads and projects cannot change workspace.");
       }
@@ -6863,8 +6864,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const thread = projection.thread;
     if (
       isPavraAgentThread(thread.id) ||
-      isPavraAssistantProject(thread.projectId) ||
-      isPavraAssistantProject(command.projectId)
+      isPavraInternalProject(thread.projectId) ||
+      isPavraInternalProject(command.projectId)
     ) {
       return yield* reject("belongs to a Pavra assistant boundary and cannot change project.");
     }
@@ -7003,7 +7004,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* refuseAboveDispatchModeLimit(command, command.sourceThreadId, sourceProjection.thread);
     if (
       isPavraAgentThread(sourceProjection.thread.id) ||
-      isPavraAssistantProject(sourceProjection.thread.projectId)
+      isPavraInternalProject(sourceProjection.thread.projectId)
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -7011,7 +7012,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "Pavra assistant threads cannot be forked.",
       });
     }
-    if (isPavraAgentThread(command.targetThreadId)) {
+    if (isPavraAgentThread(command.targetThreadId) || isPavraWorkerThread(command.targetThreadId)) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -7185,9 +7186,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (
       isPavraAgentThread(sourceProjection.thread.id) ||
-      isPavraAssistantProject(sourceProjection.thread.projectId) ||
+      isPavraInternalProject(sourceProjection.thread.projectId) ||
       isPavraAgentThread(targetProjection.thread.id) ||
-      isPavraAssistantProject(targetProjection.thread.projectId)
+      isPavraInternalProject(targetProjection.thread.projectId)
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -11250,7 +11251,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       if (
         isPavraAgentThread(parentProjection.thread.id) ||
-        isPavraAssistantProject(parentProjection.thread.projectId)
+        isPavraWorkerThread(parentProjection.thread.id) ||
+        parentProjection.thread.pavraWorker !== undefined ||
+        isPavraInternalProject(parentProjection.thread.projectId)
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -11813,11 +11816,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.handoff !== null &&
         command.handoff.state !== "failed" &&
         (isPavraAgentThread(thread.id) ||
-          isPavraAssistantProject(thread.projectId) ||
+          isPavraInternalProject(thread.projectId) ||
           ("projectId" in command.handoff &&
             command.handoff.projectId !== undefined &&
-            isPavraAssistantProject(command.handoff.projectId)) ||
-          ("threadId" in command.handoff && isPavraAgentThread(command.handoff.threadId)))
+            isPavraInternalProject(command.handoff.projectId)) ||
+          ("threadId" in command.handoff &&
+            (isPavraAgentThread(command.handoff.threadId) ||
+              isPavraWorkerThread(command.handoff.threadId))))
       ) {
         return yield* reject(
           "Pavra assistant threads and projects cannot be moved to another machine.",
@@ -12850,8 +12855,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         command.handoffStatus === "pending" &&
         (isPavraAgentThread(projection.thread.id) ||
-          isPavraAssistantProject(projection.thread.projectId) ||
-          (command.projectId !== undefined && isPavraAssistantProject(command.projectId)))
+          isPavraInternalProject(projection.thread.projectId) ||
+          (command.projectId !== undefined && isPavraInternalProject(command.projectId)))
       ) {
         return yield* fail(
           "Pavra assistant threads and projects cannot be moved to another machine.",
@@ -18981,6 +18986,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         fileSystem,
         path,
         stateDir,
+        baseDir,
         pavraWorkspaceRoots: [],
       });
       if (
@@ -18999,6 +19005,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const isPavraProject = isPavraAssistantProject(command.projectId);
         const isPavraThread = isPavraAgentThread(command.threadId);
         const isWorkerProject = isPavraWorkerProject(command.projectId);
+        const isWorkerThread = isPavraWorkerThread(command.threadId);
         const hasPavraWorker = command.pavraWorker !== undefined;
         if (isPavraProject || isPavraThread) {
           const allowed = yield* AllowPavraThreadCreate;
@@ -19021,11 +19028,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             );
           }
         }
-        if (isWorkerProject || hasPavraWorker) {
+        if (isWorkerProject || isWorkerThread || hasPavraWorker) {
           const allowed = yield* AllowPavraThreadCreate;
           if (
             !allowed ||
-            !isPavraWorkerThread(command.threadId) ||
+            !isWorkerThread ||
             command.createdBy !== "agent" ||
             command.worktreePath !== null ||
             command.importedNativeThread !== undefined ||
@@ -19059,7 +19066,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (isPavraAgentThread(command.sourceThreadId)) {
           return yield* reject("Pavra assistant threads cannot be forked.");
         }
-        if (isPavraAgentThread(command.targetThreadId)) {
+        if (
+          isPavraAgentThread(command.targetThreadId) ||
+          isPavraWorkerThread(command.targetThreadId)
+        ) {
           return yield* reject("Target thread ID is reserved for Pavra.");
         }
         return;
@@ -19073,7 +19083,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       case "thread.workspace.move":
       case "thread.project.adopt-folder":
-        if (isPavraAgentThread(command.threadId) || isPavraAssistantProject(command.projectId)) {
+        if (isPavraAgentThread(command.threadId) || isPavraInternalProject(command.projectId)) {
           return yield* reject("Pavra assistant threads and projects cannot change workspace.");
         }
         return;
@@ -19089,8 +19099,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (isPavraAgentThread(command.threadId) ||
             ("projectId" in command.handoff &&
               command.handoff.projectId !== undefined &&
-              isPavraAssistantProject(command.handoff.projectId)) ||
-            ("threadId" in command.handoff && isPavraAgentThread(command.handoff.threadId)))
+              isPavraInternalProject(command.handoff.projectId)) ||
+            ("threadId" in command.handoff &&
+              (isPavraAgentThread(command.handoff.threadId) ||
+                isPavraWorkerThread(command.handoff.threadId))))
         ) {
           return yield* reject(
             "Pavra assistant threads and projects cannot be moved to another machine.",
@@ -19101,7 +19113,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (
           command.handoffStatus === "pending" &&
           (isPavraAgentThread(command.threadId) ||
-            (command.projectId !== undefined && isPavraAssistantProject(command.projectId)))
+            (command.projectId !== undefined && isPavraInternalProject(command.projectId)))
         ) {
           return yield* reject(
             "Pavra assistant threads and projects cannot be moved to another machine.",
@@ -19109,7 +19121,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         return;
       case "delegated_task.request":
-        if (isPavraAgentThread(command.parentThreadId)) {
+        if (
+          isPavraAgentThread(command.parentThreadId) ||
+          isPavraWorkerThread(command.parentThreadId)
+        ) {
           return yield* reject("Pavra assistant threads cannot start delegated tasks directly.");
         }
         return;

@@ -35,7 +35,8 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import {
   isPavraAgentScope,
-  isPavraBlockedOrchestrationTool,
+  isPavraWorkerScope,
+  isPavraToolDeniedForScope,
   canAccessPavraThread,
   pavraOrchestrationDenied,
   pavraThreadAccessDenied,
@@ -504,7 +505,9 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);
-        if (isPavraAgentScope(scope)) return yield* pavraOrchestrationDenied(name, scope);
+        if (isPavraAgentScope(scope) || isPavraWorkerScope(scope)) {
+          return yield* pavraOrchestrationDenied(name, scope);
+        }
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
@@ -520,20 +523,15 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
     const run = handle as (
       params: unknown,
     ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
-    const blockedForPavra = isPavraBlockedOrchestrationTool(name);
     handlers[name] = (params: unknown) =>
-      (blockedForPavra
-        ? Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
-            Effect.flatMap((scope) =>
-              Option.isSome(scope) && isPavraAgentScope(scope.value)
-                ? Effect.fail(
-                    pavraOrchestrationDenied(name, scope.value) as Tool.Failure<Tools[keyof Tools]>,
-                  )
-                : run(params),
-            ),
-          )
-        : run(params)
-      ).pipe(
+      Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+        Effect.flatMap((scope) =>
+          Option.isSome(scope) && isPavraToolDeniedForScope(scope.value, name)
+            ? Effect.fail(
+                pavraOrchestrationDenied(name, scope.value) as Tool.Failure<Tools[keyof Tools]>,
+              )
+            : run(params),
+        ),
         Effect.tapError(
           Effect.fnUntraced(function* (error) {
             const failure = yield* ToolFailures.ToolCallFailure;

@@ -37,6 +37,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** A Pavra-dispatched named worker thread; blocked from cross-thread/project/orchestration tools. */
+  readonly pavraWorker?: boolean;
 }
 
 export interface McpClientCaller {

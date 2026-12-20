@@ -6,8 +6,6 @@ import {
   buildMemorySaveRequest,
   buildPersonalMemoryLoadRequest,
   buildPersonalOpenRequest,
-  buildSupervisorMemoryLoadRequest,
-  buildSupervisorOpenRequest,
   classifyMemorySaveResult,
   doesMemorySnapshotMatchTarget,
   isExpectedRoleThread,
@@ -153,12 +151,9 @@ describe("resolvePavraTargets", () => {
       label: "Spark",
       role: "coordinator",
     });
-    expect(resolved.supervisors).toEqual([]);
-    expect(resolved.connectedSupervisors).toEqual([]);
-    expect(resolved.activeSupervisor).toBeNull();
   });
 
-  it("pins personal assistant to the coordinator and exposes only N member machines as supervisors", () => {
+  it("pins personal assistant to the coordinator across bound member environments", () => {
     const resolved = resolvePavraTargets({
       environments: [
         memberEnv(true, {
@@ -197,37 +192,9 @@ describe("resolvePavraTargets", () => {
     expect(resolved.personalTargets).toEqual([
       { environmentId: SPARK_ENV, label: "Spark", role: "coordinator" },
     ]);
-    expect(resolved.supervisors).toEqual([
-      {
-        environmentId: MAC_ENV,
-        machineName: "Mac",
-        machineRole: "member",
-        supervisorThreadId: MAC_SUPERVISOR,
-        connected: true,
-      },
-      {
-        environmentId: LINUX_ENV,
-        machineName: "Linux",
-        machineRole: "member",
-        supervisorThreadId: LINUX_SUPERVISOR,
-        connected: true,
-      },
-      {
-        environmentId: MINI_ENV,
-        machineName: "Mini",
-        machineRole: "member",
-        supervisorThreadId: MINI_SUPERVISOR,
-        connected: false,
-      },
-    ]);
-    expect(resolved.connectedSupervisors.map((entry) => entry.machineName)).toEqual([
-      "Mac",
-      "Linux",
-    ]);
-    expect(resolved.activeSupervisor).toBeNull();
   });
 
-  it("recognizes legacy coordinator pavraMachine as assistant host only and never exposes it as a supervisor", () => {
+  it("recognizes legacy coordinator pavraMachine as assistant host only", () => {
     const resolved = resolvePavraTargets({
       environments: [legacyCoordinatorEnv(true), memberEnv(true, { legacy: true })],
       route: scopeThreadRef(SPARK_ENV, SPARK_SUPERVISOR),
@@ -242,16 +209,6 @@ describe("resolvePavraTargets", () => {
       label: "Spark",
       role: "coordinator",
     });
-    expect(resolved.supervisors).toEqual([
-      {
-        environmentId: MAC_ENV,
-        machineName: "Mac",
-        machineRole: "member",
-        supervisorThreadId: MAC_SUPERVISOR,
-        connected: true,
-      },
-    ]);
-    expect(resolved.activeSupervisor).toBeNull();
   });
 
   it("refuses to create or redirect a personal assistant when a bound coordinator disconnects", () => {
@@ -272,17 +229,6 @@ describe("resolvePavraTargets", () => {
       expect(resolved.personalTargets).toEqual([]);
       expect(resolved.coordinatorOffline).toBe(true);
       expect(resolved.offlineCoordinatorName).toBe("Spark");
-      expect(resolved.supervisors).toEqual([
-        {
-          environmentId: MAC_ENV,
-          machineName: "Mac",
-          machineRole: "member",
-          supervisorThreadId: MAC_SUPERVISOR,
-          connected: true,
-        },
-      ]);
-      expect(resolved.connectedSupervisors).toEqual(resolved.supervisors);
-      expect(resolved.activeSupervisor?.environmentId).toBe(MAC_ENV);
     }
   });
 
@@ -299,7 +245,6 @@ describe("resolvePavraTargets", () => {
     expect(resolved.personalTargets).toEqual([]);
     expect(resolved.coordinatorOffline).toBe(true);
     expect(resolved.offlineCoordinatorName).toBe("Spark");
-    expect(resolved.supervisors).toEqual([]);
   });
 
   it("stays in bound mode with coordinatorOffline when only a member has loaded config", () => {
@@ -348,7 +293,6 @@ describe("resolvePavraTargets", () => {
     ]);
     expect(pinnedOffline.coordinatorOffline).toBe(true);
     expect(pinnedOffline.offlineCoordinatorName).toBe("Host A");
-    expect(pinnedOffline.supervisors.map((entry) => entry.machineName)).toEqual(["Mac"]);
 
     // Explicitly selecting the online coordinator switches cleanly.
     const explicitlySelected = resolvePavraTargets({
@@ -415,7 +359,6 @@ describe("resolvePavraTargets", () => {
 
     expect(resolved.mode).toBe("standalone");
     expect(resolved.coordinatorOffline).toBe(false);
-    expect(resolved.supervisors).toEqual([]);
     expect(resolved.personalTarget).toEqual({
       environmentId: LOCAL_ENV,
       label: "Local dev",
@@ -423,7 +366,7 @@ describe("resolvePavraTargets", () => {
     });
   });
 
-  it("never exposes a personal assistant or supervisor on non-Pavra servers", () => {
+  it("never exposes a personal assistant on non-Pavra servers", () => {
     const upstream: PavraEnvironmentCandidate = {
       environmentId: LOCAL_ENV,
       label: "Upstream",
@@ -440,12 +383,10 @@ describe("resolvePavraTargets", () => {
     expect(resolved.mode).toBe("standalone");
     expect(resolved.personalTarget).toBeNull();
     expect(resolved.personalTargets).toEqual([]);
-    expect(resolved.supervisors).toEqual([]);
     expect(resolved.activePersonalRoute).toBeNull();
-    expect(resolved.activeSupervisor).toBeNull();
   });
 
-  it("recognizes 2-tier supervisor-less pavraNode members as bound mode without exposing legacy supervisors", () => {
+  it("recognizes 2-tier supervisor-less pavraNode members as bound mode", () => {
     const nodeMember: PavraEnvironmentCandidate = {
       environmentId: MAC_ENV,
       label: "Mac",
@@ -473,7 +414,6 @@ describe("resolvePavraTargets", () => {
       label: "Spark",
       role: "coordinator",
     });
-    expect(resolved.supervisors).toEqual([]);
 
     const offlineOnlyMember = resolvePavraTargets({
       environments: [nodeMember, standaloneEnv()],
@@ -488,27 +428,11 @@ describe("resolvePavraTargets", () => {
 });
 
 describe("pavra request and memory binding helpers", () => {
-  it("keeps supervisor open and memory read strictly role-scoped without creating a supervisor", () => {
+  it("keeps personal open and memory read strictly role-scoped", () => {
     expect(buildPersonalOpenRequest("Personal assistant")).toEqual({
       action: "open",
       role: "personal",
       initialTitle: "Personal assistant",
-    });
-    expect(buildSupervisorOpenRequest()).toEqual({
-      action: "open",
-      role: "supervisor",
-    });
-
-    const supervisorLoad = buildSupervisorMemoryLoadRequest({
-      environmentId: MAC_ENV,
-      machineName: "Mac",
-      machineRole: "member",
-      supervisorThreadId: MAC_SUPERVISOR,
-      connected: true,
-    });
-    expect(supervisorLoad).toEqual({
-      request: { action: "read", role: "supervisor" },
-      expectedThreadId: MAC_SUPERVISOR,
     });
 
     const personalRead = buildPersonalMemoryLoadRequest({

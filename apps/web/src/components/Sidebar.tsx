@@ -826,6 +826,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
             getId: threadShellKey,
           }),
     assistantWorkerThreads: partition.assistantWorkerThreads,
+    assistantWorkerNeedsAttention: partition.assistantWorkerNeedsAttention,
     workingThreads: partition.workingThreads,
     snoozedThreads: partition.snoozedThreads,
     settledThreads: partition.settledThreads,
@@ -1426,6 +1427,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     draggableThreadKeys,
     activeThreads,
     assistantWorkerThreads,
+    assistantWorkerNeedsAttention,
     workingThreads,
     snoozedThreads,
     settledThreads,
@@ -4286,6 +4288,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               className="mt-auto"
                               label={pavraTaskCopy(messages).assistantTasks}
                               count={assistantWorkerThreads.length}
+                              attention={assistantWorkerNeedsAttention}
                               toggle={{
                                 expanded: assistantTasksShelfExpanded,
                                 onToggle: toggleAssistantTasksShelf,

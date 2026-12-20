@@ -421,6 +421,7 @@ export function useThreadList(input: {
       pendingTasks,
       projectFolders: layout.projectFolders,
       assistantWorkerCount: layout.assistantWorkerCount,
+      assistantWorkerNeedsAttention: layout.assistantWorkerNeedsAttention,
       assistantTasksShelfExpanded: input.assistantTasksShelfExpanded === true,
       assistantTasksShelfHeaderIndex: layout.assistantTasksShelfHeaderIndex,
       workingCount: layout.workingCount,

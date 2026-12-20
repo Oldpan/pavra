@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
+import { normalizeWorkerName } from "../../../pavra/taskLedger.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -86,15 +87,6 @@ const handlers = {
         threadDeniedMessage:
           "pavra_task is only available to Pavra personal assistant and supervisor threads.",
       });
-      if (
-        input.fileNames !== undefined &&
-        (input.action !== "report" || isPavraPersonalThread(caller.id))
-      ) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "Only supervisors can include files in a task report.",
-        });
-      }
       const dispatch = yield* PavraDispatch.PavraDispatch;
       return yield* dispatch.run(caller.id, {
         action: input.action,
@@ -117,7 +109,6 @@ const handlers = {
         ...(input.expectedRevision === undefined
           ? {}
           : { expectedRevision: input.expectedRevision }),
-        ...(input.fileNames === undefined ? {} : { fileNames: input.fileNames }),
       });
     }),
   ),
@@ -135,12 +126,26 @@ const handlers = {
           code: "invalid_request",
           message: checked.ok ? "Choose a valid schedule." : checked.message,
         });
+      let normalizedWorkerName: string | undefined;
+      if (input.workerName !== undefined) {
+        const parsed = normalizeWorkerName(input.workerName);
+        if (!parsed) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "Provide a valid workerName (1-48 safe characters, no control/bidi characters or path separators).",
+          });
+        }
+        normalizedWorkerName = parsed;
+      }
       const service = yield* PavraPlanning.PavraRoutineProposals;
       yield* service
         .propose(caller.id, {
           requestId: input.requestId,
           machineId: input.machineId,
           text: input.text,
+          ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+          ...(normalizedWorkerName !== undefined ? { workerName: normalizedWorkerName } : {}),
           schedule: { ...checked.schedule, repeat: input.repeat },
         })
         .pipe(

@@ -721,6 +721,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         return (
           <ThreadListAssistantTasksShelfHeader
             count={item.count}
+            attention={item.attention}
             disabled={item.disabled}
             expanded={item.expanded}
             onToggle={toggleAssistantTasksShelf}

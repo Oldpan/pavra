@@ -527,6 +527,8 @@ export const make = Effect.gen(function* () {
               requestId,
               machineId: live.machineId,
               text: live.text,
+              ...(live.projectId !== undefined ? { projectId: live.projectId } : {}),
+              ...(live.workerName !== undefined ? { workerName: live.workerName } : {}),
               startedAt: nowIso,
             };
             const withPending = markPendingDispatch(current, live.threadId, live.id, intent);
@@ -546,6 +548,8 @@ export const make = Effect.gen(function* () {
               machineId: intent.machineId,
               requestId: intent.requestId,
               text: intent.text,
+              ...(intent.projectId !== undefined ? { projectId: intent.projectId } : {}),
+              ...(intent.workerName !== undefined ? { workerName: intent.workerName } : {}),
               routine: true,
             })
             .pipe(Effect.result);

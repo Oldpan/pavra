@@ -26,5 +26,22 @@ describe("buildCodexAdditionalContext", () => {
         }
       },
     );
+
+    it("suppresses T3 coding/orchestration/browser/device instructions for Pavra Personal Assistant threads", () => {
+      const context = buildCodexAdditionalContext(runtime, {
+        browser: true,
+        device: true,
+        pavraAgent: true,
+      });
+      const combined = Object.values(context)
+        .map((entry) => entry.value)
+        .join("\n");
+      NodeAssert.ok(Buffer.byteLength(combined, "utf8") <= 1_000);
+      NodeAssert.ok(!combined.includes("orchestrator_capabilities"));
+      NodeAssert.ok(!combined.includes("delegate_task"));
+      NodeAssert.ok(!combined.includes("preview_status"));
+      NodeAssert.ok(!combined.includes("device_open"));
+      NodeAssert.ok(!combined.includes("link_pull_request"));
+    });
   });
 });

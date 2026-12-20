@@ -1,11 +1,11 @@
 import {
+  NonBlankString,
   OrchestratorMcpFailure,
-  TrimmedNonEmptyString,
   PAVRA_MEMORY_CHARS,
-  PAVRA_TASK_DELIVERIES_MAX,
-  PavraTaskDeliveryName,
-  PavraRoutineSpec,
   PavraRoutineSchedule,
+  PavraRoutineSpec,
+  ProjectId,
+  TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
@@ -30,10 +30,8 @@ const PavraTaskAction = Schema.Literals([
   "dispatch",
   "send",
   "notify",
-  "assign",
   "status",
   "cancel",
-  "report",
 ]);
 
 const PavraGoalAction = Schema.Literals([
@@ -64,96 +62,76 @@ const PavraTaskIdField = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   description:
-    "Pavra 2-tier direct multi-machine task gateway. Caller identity is verified server-side from the calling local thread. Personal assistant (main or side chat): `machines` (list all bound machines including this local host `isLocal: true` and linked members), `projects` (`machineId`: list authorized projects on that machine), `probe` (`machineId`: read-only host facts), `readNotes` (`machineId`: read machine-notes.md), `writeNotes` (`machineId`, `content`, optional `expectedRevision`: save reusable host facts/preferences, never credentials), `dispatch` (`machineId`, `requestId`, `workerName`, `text`, optional `projectId` (omit for isolated sandbox dir), optional lossless `verbatimUserExcerpt`, `constraints`, `acceptance`, optional explicit `providerInstanceId`/`model`), `send` (`taskId`, `requestId`, `text`: follow up or resume an existing named worker preserving workerName and history), `status` (optional `taskId`), `cancel` (`taskId`), and legacy `notify` (`machineId`, `requestId`, `text`). Never include private MEMORY.md, private chats, or credentials in worker briefs. Reuse `requestId` only when retrying the exact same intent.",
+    "Direct multi-machine worker gateway. Actions: `machines` (list bound hosts), `projects` (`machineId`), `probe` (`machineId`), `readNotes` (`machineId`), `writeNotes` (`machineId`, `content`, `expectedRevision` required when non-empty), `dispatch` (`machineId`, `requestId`, `workerName`, `text`, optional `projectId` or omit for sandbox, optional `verbatimUserExcerpt`/`constraints`/`acceptance`, optional explicit `providerInstanceId`/`model`), `send` (`taskId`, `requestId`, `text`: follow up/resume worker), `notify` (legacy), `status` (optional `taskId`), `cancel` (`taskId`). Reuse `requestId` only on identical retries.",
   parameters: Schema.Struct({
     action: PavraTaskAction,
     machineId: Schema.optional(
       PavraTaskIdField.annotate({
-        description:
-          "Target machine id from `machines` (for `projects`, `probe`, `readNotes`, `writeNotes`, `dispatch`, or `notify`).",
+        description: "Machine id from `machines`.",
       }),
     ),
     requestId: Schema.optional(
       PavraTaskIdField.annotate({
-        description:
-          "Idempotency key for `dispatch`, `send`, `notify`, and `assign`. Reuse the same `requestId` only when retrying the exact same intent.",
+        description: "Idempotency key for `dispatch`, `send`, or `notify`.",
       }),
     ),
     taskId: Schema.optional(
       PavraTaskIdField.annotate({
-        description: "Task id for `send`, `status`, `cancel`, `assign`, or `report`.",
+        description: "Task id for `send`, `status`, or `cancel`.",
       }),
     ),
     projectId: Schema.optional(
       PavraTaskIdField.annotate({
-        description:
-          "Authorized project id from `projects` (for `dispatch` or `assign`). Omit on `dispatch` for an isolated non-code sandbox directory.",
+        description: "Authorized project id from `projects`; omit for sandbox.",
       }),
     ),
     workerName: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(64)).annotate({
-        description:
-          "Human-readable worker handle for `dispatch` (1-48 safe characters, no control/bidi chars or path separators; deduplicated per host).",
+        description: "Worker handle (1-48 safe chars, no path separators/control chars).",
       }),
     ),
     verbatimUserExcerpt: Schema.optional(
-      TrimmedNonEmptyString.check(Schema.isMaxLength(8000)).annotate({
-        description:
-          "Optional verbatim excerpt of the user's request passed directly to the worker on `dispatch` without rewriting.",
+      NonBlankString.check(Schema.isMaxLength(8000)).annotate({
+        description: "Verbatim user request excerpt for `dispatch`.",
       }),
     ),
     constraints: Schema.optional(
-      Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1000)))
+      Schema.Array(NonBlankString.check(Schema.isMaxLength(1000)))
         .check(Schema.isMaxLength(20))
         .annotate({
-          description:
-            "Optional list of hard constraints passed directly to the worker on `dispatch`.",
+          description: "Hard constraints for `dispatch`.",
         }),
     ),
     acceptance: Schema.optional(
-      Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1000)))
+      Schema.Array(NonBlankString.check(Schema.isMaxLength(1000)))
         .check(Schema.isMaxLength(20))
         .annotate({
-          description:
-            "Optional list of acceptance criteria passed directly to the worker on `dispatch`.",
+          description: "Acceptance criteria for `dispatch`.",
         }),
     ),
     providerInstanceId: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(120)).annotate({
-        description:
-          "Optional explicit provider instance id on the target machine (only when requested by the user; fails explicitly if unavailable).",
+        description: "Explicit provider id when user requested one.",
       }),
     ),
     model: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(160)).annotate({
-        description:
-          "Optional explicit model slug on the target machine (only when requested by the user; fails explicitly if unavailable).",
+        description: "Explicit model slug when user requested one.",
       }),
     ),
     content: Schema.optional(
       Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)).annotate({
-        description:
-          "Full replacement text for `writeNotes` (up to 200 lines / 16,000 characters; empty string clears notes). Never store credentials.",
+        description: "Full replacement text for `writeNotes` (<=200 lines/16k chars; no secrets).",
       }),
     ),
     expectedRevision: Schema.optional(
       PavraTaskIdField.annotate({
-        description:
-          "Optional SHA-256 revision from `readNotes` for optimistic conflict protection on `writeNotes`.",
+        description: "SHA-256 revision from `readNotes` (required when updating non-empty notes).",
       }),
-    ),
-    fileNames: Schema.optional(
-      Schema.Array(PavraTaskDeliveryName)
-        .check(Schema.isMinLength(1), Schema.isMaxLength(PAVRA_TASK_DELIVERIES_MAX))
-        .annotate({
-          description:
-            "Only on legacy supervisor report. Up to six requested basenames from the completed worker's .pavra-output/<taskId>/ folder.",
-        }),
     ),
     text: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(120_000)).annotate({
-        description:
-          "Structured task brief (`dispatch`), follow-up message (`send`), legacy `notify`/`assign`/`report` text.",
+        description: "Task brief (`dispatch`/`notify`) or follow-up (`send`).",
       }),
     ),
   }),
@@ -270,12 +248,22 @@ const PavraReminderTool = Tool.make(PAVRA_REMINDER_TOOL_NAME, {
 const PavraRoutineTool = Tool.make(PAVRA_ROUTINE_TOOL_NAME, {
   description:
     "Propose recurring machine work for the user to authorize here. This never runs or confirms work. " +
-    "Use a machineId from pavra_task machines, stable requestId, minimal task text, future startAt with offset or Z, IANA timeZone and daily or weekly repeat. " +
+    "Use a machineId from pavra_task machines, stable requestId, minimal task text, optional projectId (omit for sandbox) and workerName, future startAt with offset or Z, IANA timeZone and daily or weekly repeat. " +
     "Clarify ambiguous times. For a reminder use pavra_reminder. For a read-only progress check use pavra_goal track.",
   parameters: Schema.Struct({
     requestId: PavraTaskIdField,
     machineId: PavraRoutineSpec.fields.machineId,
     text: PavraRoutineSpec.fields.text,
+    projectId: Schema.optional(
+      ProjectId.annotate({
+        description: "Optional authorized project id from `pavra_task projects`; omit for sandbox.",
+      }),
+    ),
+    workerName: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(64)).annotate({
+        description: "Optional worker handle for recurring runs (1-48 safe chars).",
+      }),
+    ),
     startAt: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
     timeZone: PavraRoutineSchedule.fields.timeZone,
     repeat: PavraRoutineSchedule.fields.repeat,

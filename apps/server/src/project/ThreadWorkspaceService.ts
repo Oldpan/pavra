@@ -85,7 +85,7 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
-  const { stateDir } = yield* ServerConfig;
+  const { stateDir, baseDir } = yield* ServerConfig;
   const realPath = (folder: string) =>
     fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => folder));
 
@@ -98,6 +98,7 @@ const make = Effect.gen(function* () {
       fileSystem,
       path,
       stateDir,
+      baseDir,
       pavraWorkspaceRoots: shells
         .filter((shell) => isPavraInternalProject(shell.id))
         .map((shell) => shell.workspaceRoot),

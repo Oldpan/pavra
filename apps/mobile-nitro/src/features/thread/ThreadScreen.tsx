@@ -48,10 +48,7 @@ import {
   type WorkRowCopyCoordinator,
   threadFeedRunIsUnsettled,
 } from "@t3tools/client-runtime/work-log/thread-feed";
-import {
-  isPavraMemberSupervisor,
-  isPavraTaskProgressSupported,
-} from "@t3tools/client-runtime/pavra/taskProgress";
+import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
 import {
   AuthOrchestrationOperateScope,
   isPavraPersonalThread,
@@ -1665,7 +1662,6 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       : null;
 
   const isPersonalAssistant = isPavraPersonalThread(threadId);
-  const isMachineSupervisor = isPavraMemberSupervisor(threadId, serverConfig);
   const setupRequired = needsAssistantSetup(threadId, serverConfig, projectId);
   const showPersonalWelcome =
     isPersonalAssistant &&
@@ -1678,11 +1674,8 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
     !handoffClosesComposer &&
     !isProviderSubagent &&
     missingWorkspace === null;
-  const showSupervisorWelcome =
-    isMachineSupervisor && !runControls.busy && missingWorkspace === null;
   const showMachinesStarter =
     showPersonalWelcome && isPavraTaskProgressSupported({ threadId, serverConfig });
-  const supervisorMachineName = serverConfig?.pavraMachine?.name ?? environmentLabel ?? null;
 
   const title = shell?.title ?? params.title;
   // A running git action shows here, like apps/mobile's progress toast.
@@ -1882,7 +1875,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           pendingEntry === null &&
           !historyLoading &&
           !hasMoreHistory ? (
-            isPersonalAssistant || isMachineSupervisor ? (
+            isPersonalAssistant ? (
               showPersonalWelcome ? (
                 <AssistantEmptyPlaceholder
                   role="personal"
@@ -1890,13 +1883,6 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
                   right={contentSides.right}
                   showMachines={showMachinesStarter}
                   onSelectStarter={(prompt) => prefillComposerStarter(threadRef, prompt)}
-                />
-              ) : showSupervisorWelcome ? (
-                <AssistantEmptyPlaceholder
-                  role="supervisor"
-                  left={contentSides.left}
-                  right={contentSides.right}
-                  machineName={supervisorMachineName}
                 />
               ) : null
             ) : (

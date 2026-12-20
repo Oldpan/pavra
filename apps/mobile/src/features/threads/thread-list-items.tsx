@@ -463,6 +463,7 @@ const ThreadListSectionDivider = memo(function ThreadListSectionDivider(props: {
 
 type ThreadListShelfHeaderProps = {
   readonly count: number;
+  readonly attention?: boolean;
   readonly disabled?: boolean;
   readonly expanded: boolean;
   readonly onToggle: () => void;
@@ -553,6 +554,9 @@ function ThreadListShelfHeader(
       >
         {m(copy.label)}
       </Text>
+      {props.attention ? (
+        <View className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning-foreground" />
+      ) : null}
       <Text className={cn("shrink-0 text-xs tabular-nums", textToneClassName)}>{props.count}</Text>
       <SymbolView
         name="chevron.down"

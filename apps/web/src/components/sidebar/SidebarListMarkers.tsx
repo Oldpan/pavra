@@ -115,6 +115,7 @@ export function SidebarSectionHeader(props: {
   label: string;
   /** A muted trailing count. */
   count: number;
+  attention?: boolean;
   className?: string;
   dragging?: boolean;
   isDropTarget?: boolean;
@@ -140,7 +141,18 @@ export function SidebarSectionHeader(props: {
         expanded={props.toggle.expanded}
         tone={props.isDropTarget ? "accent" : props.dragging ? "emphasized" : "muted"}
         data-testid={`sidebar-${shelf}-shelf-toggle`}
-        accessory={<span className="font-normal tabular-nums">{props.count}</span>}
+        accessory={
+          <span className="inline-flex items-center gap-1.5 font-normal tabular-nums">
+            {props.attention ? (
+              <span
+                aria-hidden
+                data-testid={`sidebar-${shelf}-shelf-attention`}
+                className="size-1.5 rounded-full bg-warning"
+              />
+            ) : null}
+            <span>{props.count}</span>
+          </span>
+        }
       >
         {props.label}
       </CollapsibleSectionHeader>

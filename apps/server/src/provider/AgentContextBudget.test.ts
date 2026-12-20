@@ -1,15 +1,24 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  PAVRA_ASSISTANT_THREAD_PREFIX,
+  PAVRA_WORKER_THREAD_PREFIX,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { t3AcpPromptWithInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as SecretResolverCore from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
@@ -33,7 +42,16 @@ import * as IssueTrackerConnections from "../issue/IssueTrackerConnections.ts";
 import * as IssueTrackerRegistry from "../issue/IssueTrackerRegistry.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import {
+  isPavraToolDeniedForScope,
+  PAVRA_AGENT_ALLOWED_TOOLS,
+  PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
+  PAVRA_TASK_TOOL_NAME,
+  PAVRA_WORKER_ALLOWED_TOOLS,
+} from "../mcp/pavraPolicy.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import { assistantHome } from "../pavra/assistantHome.ts";
+import { assistantTurnContext } from "../pavra/turnContext.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
 import {
@@ -388,5 +406,197 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
         "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
       ).toEqual(budget);
     }),
+  );
+
+  // Guardrail for Pavra Personal Assistant & Worker context restraint so future edits cannot
+  // silently leak coding/orchestration tools or re-bloat system prompts / turn context.
+  it.effect(
+    "enforces strict Pavra Personal Assistant context budget and Worker MCP orchestration isolation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const mcp = yield* McpServer.McpServer;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+
+          const makeBudgetScope = (
+            threadId: ThreadId,
+            options?: { readonly pavraWorker?: boolean },
+          ): McpInvocationContext.McpInvocationScope => ({
+            environmentId: EnvironmentId.make("environment:pavra-budget"),
+            requestNamespace: `session:${threadId}`,
+            thread: {
+              threadId,
+              providerSessionId: `session:${threadId}`,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              subagent: false,
+              ...(options?.pavraWorker === true ? { pavraWorker: true } : {}),
+            },
+            client: undefined,
+            capabilities: new Set([
+              "preview",
+              "orchestration",
+              "worktree",
+              "device",
+              "pull-requests",
+              "issues",
+              "background-wait",
+            ]),
+            issuedAt: 1,
+          });
+          const personalScope = makeBudgetScope(
+            ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}budget`),
+          );
+          const workerScopes: ReadonlyArray<McpInvocationContext.McpInvocationScope> = [
+            makeBudgetScope(ThreadId.make(`${PAVRA_WORKER_THREAD_PREFIX}budget`)),
+            makeBudgetScope(ThreadId.make("thread:ordinary-worker-meta-budget"), {
+              pavraWorker: true,
+            }),
+          ];
+          const enabledWhenClient = {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "t3-code", version: "0.0.0" },
+          } as const;
+
+          const isVisibleForScope = (
+            entry: (typeof mcp.tools)[number],
+            scope: McpInvocationContext.McpInvocationScope,
+          ): Effect.Effect<boolean> => {
+            if (isPavraToolDeniedForScope(scope, entry.tool.name)) return Effect.succeed(false);
+            const enabledWhen = Context.getOrUndefined(entry.annotations, McpSchema.EnabledWhen);
+            if (enabledWhen === undefined) return Effect.succeed(true);
+            return Effect.sync(() => enabledWhen(enabledWhenClient)).pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            );
+          };
+
+          const personalVisible = yield* Effect.filter(mcp.tools, (entry) =>
+            isVisibleForScope(entry, personalScope),
+          );
+          const personalNames = personalVisible.map(({ tool }) => tool.name);
+          for (const name of personalNames) {
+            expect(PAVRA_AGENT_ALLOWED_TOOLS.has(name), name).toBe(true);
+          }
+          for (const blocked of [
+            ...PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
+            "preview_status",
+            "device_open",
+            "pull_request_list",
+            "issue_list",
+          ]) {
+            expect(personalNames).not.toContain(blocked);
+          }
+          const pavraPersonalToolListJsonBytes = utf8Bytes(
+            JSON.stringify(
+              personalVisible.map(({ tool }) => ({
+                name: tool.name,
+                description: tool.description,
+                inputSchema: tool.inputSchema,
+              })),
+            ),
+          );
+          expect(pavraPersonalToolListJsonBytes).toBeLessThanOrEqual(12_000);
+
+          const pavraTaskTool = personalVisible.find(
+            ({ tool }) => tool.name === PAVRA_TASK_TOOL_NAME,
+          )?.tool;
+          expect(pavraTaskTool).toBeDefined();
+          const pavraTaskProps = Object.keys(
+            (pavraTaskTool?.inputSchema as { properties?: Record<string, unknown> })?.properties ??
+              {},
+          );
+          expect(pavraTaskProps).not.toContain("fileNames");
+          expect(pavraTaskProps).not.toContain("assign");
+          expect(pavraTaskProps).not.toContain("report");
+
+          // Zero orchestration / cross-project / cross-thread / Pavra assistant tools leak to workers.
+          for (const workerScope of workerScopes) {
+            const workerVisible = (yield* Effect.filter(mcp.tools, (entry) =>
+              isVisibleForScope(entry, workerScope),
+            )).map(({ tool }) => tool.name);
+            const leaked = workerVisible.filter(
+              (name) =>
+                !PAVRA_WORKER_ALLOWED_TOOLS.has(name) ||
+                PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(name) ||
+                name.startsWith("pavra_"),
+            );
+            expect(leaked).toEqual([]);
+          }
+
+          // Bound Personal Assistant turn context (empty MEMORY.md) stays <= 3,000 B.
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-budget-" });
+          yield* fs.makeDirectory(path.join(stateDir, "secrets"), { recursive: true, mode: 0o700 });
+          yield* fs.writeFileString(
+            path.join(stateDir, "secrets", "pavra-network.json"),
+            JSON.stringify({
+              version: 1,
+              role: "coordinator",
+              name: "BudgetHost",
+              relayUrl: "wss://relay.example.com",
+              secretKey: "11".repeat(32),
+              registrationKey: "22".repeat(32),
+              projects: [],
+              members: [],
+            }),
+            { mode: 0o600 },
+          );
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const emptyTurnContext = yield* assistantTurnContext({
+            stateDir,
+            cwd: home.directory(binding),
+            thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+          });
+          expect(utf8Bytes(emptyTurnContext)).toBeLessThanOrEqual(3_000);
+
+          // Personal Assistant provider system prompts suppress T3 coding/orchestration/browser/device boilerplate.
+          const claudePersonal = makeClaudeQueryOptions({
+            modelSelection: {
+              instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
+              model: "claude-opus-5-5",
+            },
+            nativeThreadId: "pavra-personal-budget",
+            resume: false,
+            cwd: null,
+            mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+            pavraAgent: true,
+          }).systemPrompt;
+          const claudePersonalAppend =
+            typeof claudePersonal === "object" && "append" in claudePersonal
+              ? claudePersonal.append
+              : "";
+          const codexPersonalAppend = Object.values(
+            buildCodexAdditionalContext(
+              { model: "gpt-6.1-sol", modelName: "GPT-6.1 Sol", reasoningEffort: "high" },
+              { browser: true, device: true, pavraAgent: true },
+            ),
+          )
+            .map((entry) => entry.value)
+            .join("");
+          const acpPersonalPrompt = t3AcpPromptWithInstructions({
+            prompt: "hi",
+            state: {
+              interactionMode: "default",
+              hasT3Mcp: true,
+              hasDeviceTools: true,
+              hasBrowserTools: true,
+              toolExposure: "deferred-proxy",
+              pavraAgent: true,
+            },
+          });
+
+          expect(utf8Bytes(claudePersonalAppend)).toBeLessThanOrEqual(1_200);
+          expect(utf8Bytes(codexPersonalAppend)).toBeLessThanOrEqual(1_000);
+          expect(utf8Bytes(acpPersonalPrompt)).toBeLessThanOrEqual(1_000);
+          for (const promptText of [claudePersonalAppend, codexPersonalAppend, acpPersonalPrompt]) {
+            expect(promptText).not.toContain("orchestrator_capabilities");
+            expect(promptText).not.toContain("delegate_task");
+            expect(promptText).not.toContain("preview_status");
+            expect(promptText).not.toContain("device_open");
+            expect(promptText).not.toContain("link_pull_request");
+          }
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
   );
 });

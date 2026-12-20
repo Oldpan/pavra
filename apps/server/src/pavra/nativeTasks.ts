@@ -37,6 +37,7 @@ import {
   isAssistantFileError,
   workerHome,
   workerProjectId,
+  workerSandboxRoot,
   type AgentRole,
 } from "./assistantHome.ts";
 import { collectMachineProbe } from "./machineProbe.ts";
@@ -48,7 +49,12 @@ import {
   workerDeliveryGuidance,
   type ResolvedDeliveryWorker,
 } from "./taskDelivery.ts";
-import type { DeliverySource, DirectWorkerRecord, Worker } from "./taskLedger.ts";
+import {
+  taskKey,
+  type DeliverySource,
+  type DirectWorkerRecord,
+  type Worker,
+} from "./taskLedger.ts";
 import { summarizeTaskTitle } from "./taskProgress.ts";
 
 export const denied = (message: string) =>
@@ -76,6 +82,14 @@ function currentRun(runs: readonly OrchestrationV2Run[], messageId: MessageId) {
 const command = (key: string) => CommandId.make("pavra-" + key);
 const message = (key: string) => MessageId.make("pavra-message-" + key);
 
+const APPROVAL_REQUEST_KINDS: ReadonlySet<string> = new Set([
+  "command",
+  "file-read",
+  "file-change",
+  "mcp-elicitation",
+  "permission",
+]);
+
 export function formatDirectWorkerPrompt(input: {
   readonly taskId: string;
   readonly text: string;
@@ -85,16 +99,16 @@ export function formatDirectWorkerPrompt(input: {
 }): string {
   const sections: string[] = [input.text.trim()];
   if (input.verbatimUserExcerpt?.trim()) {
-    sections.push(`## Verbatim User Request\n${input.verbatimUserExcerpt.trim()}`);
+    sections.push(`## Verbatim User Request\n${input.verbatimUserExcerpt.replace(/\s+$/, "")}`);
   }
   if (input.constraints && input.constraints.length > 0) {
     sections.push(
-      `## Constraints\n${input.constraints.map((item) => `- ${item.trim()}`).join("\n")}`,
+      `## Constraints\n${input.constraints.map((item) => `- ${item.replace(/\s+$/, "")}`).join("\n")}`,
     );
   }
   if (input.acceptance && input.acceptance.length > 0) {
     sections.push(
-      `## Acceptance Criteria\n${input.acceptance.map((item) => `- ${item.trim()}`).join("\n")}`,
+      `## Acceptance Criteria\n${input.acceptance.map((item) => `- ${item.replace(/\s+$/, "")}`).join("\n")}`,
     );
   }
   sections.push(workerDeliveryGuidance(input.taskId));
@@ -134,6 +148,7 @@ export const makeNativeTasks = Effect.gen(function* () {
     config.stateDir,
     config.secretsDir,
     NodePath.join(config.stateDir, "pavra"),
+    workerSandboxRoot(config.baseDir),
   ] as const;
 
   const toDeliveryFailure = (cause: unknown) =>
@@ -226,7 +241,7 @@ export const makeNativeTasks = Effect.gen(function* () {
 
   const resolveDirectModelSelection = Effect.fn("Pavra.resolveDirectModelSelection")(function* (
     projectId: ProjectId,
-    project: Project,
+    project: Project | undefined,
     kind: "project" | "sandbox",
     requestedProviderInstanceId: string | undefined,
     requestedModel: string | undefined,
@@ -326,7 +341,7 @@ export const makeNativeTasks = Effect.gen(function* () {
   ) {
     const projectId = workerProjectId(workerId);
     const workspaceRoot = yield* Effect.tryPromise({
-      try: () => workerHome(config.stateDir, workerId, true),
+      try: () => workerHome(config.baseDir, workerId, true),
       catch: (cause) =>
         new OrchestratorMcpFailure({
           code: "orchestration_error",
@@ -353,6 +368,27 @@ export const makeNativeTasks = Effect.gen(function* () {
       return yield* denied("Isolated worker sandbox directory is unavailable.");
     }
     return { project, workspaceRoot };
+  });
+
+  const cleanupSandboxWorker = Effect.fn("Pavra.cleanupSandboxWorker")(function* (
+    workerId: string,
+  ) {
+    const projectId = workerProjectId(workerId);
+    yield* projects
+      .delete({
+        commandId: CommandId.make("pavra-worker-prune-" + workerId),
+        projectId,
+        force: true,
+        allowReservedPavraWorkerDelete: true,
+      })
+      .pipe(Effect.ignore);
+    yield* Effect.tryPromise({
+      try: async () => {
+        const dir = await workerHome(config.baseDir, workerId, false);
+        await NodeFSP.rm(dir, { recursive: true, force: true });
+      },
+      catch: () => undefined,
+    }).pipe(Effect.ignore);
   });
 
   const tell = Effect.fn("Pavra.deliver")(function* (
@@ -409,17 +445,27 @@ export const makeNativeTasks = Effect.gen(function* () {
     readonly requestedModel?: string | undefined;
   }) {
     if (!network) return yield* denied("Bind this machine to a Pavra network first.");
-    const project =
-      input.kind === "project"
-        ? yield* requireProject(input.projectId!)
-        : (yield* prepareSandboxProject(input.id)).project;
+    if (input.kind === "project") {
+      const project = yield* requireProject(input.projectId!);
+      const modelSelection = yield* resolveDirectModelSelection(
+        project.id,
+        project,
+        "project",
+        input.requestedProviderInstanceId,
+        input.requestedModel,
+      );
+      return { project, modelSelection };
+    }
+    // Validate explicit provider/model availability BEFORE creating the sandbox dir or project row.
+    const sandboxProjectId = workerProjectId(input.id);
     const modelSelection = yield* resolveDirectModelSelection(
-      project.id,
-      project,
-      input.kind,
+      sandboxProjectId,
+      undefined,
+      "sandbox",
       input.requestedProviderInstanceId,
       input.requestedModel,
     );
+    const { project } = yield* prepareSandboxProject(input.id);
     return { project, modelSelection };
   });
 
@@ -508,7 +554,7 @@ export const makeNativeTasks = Effect.gen(function* () {
       yield* requireProject(record.projectId);
     } else {
       const sandboxDir = yield* Effect.tryPromise({
-        try: () => workerHome(config.stateDir, record.id, false),
+        try: () => workerHome(config.baseDir, record.id, false),
         catch: () => denied("Isolated worker directory is unavailable."),
       });
       const project = yield* projects.getById(record.projectId);
@@ -520,6 +566,13 @@ export const makeNativeTasks = Effect.gen(function* () {
       ) {
         return yield* denied("Isolated worker directory is unavailable.");
       }
+    }
+    const { runs: liveRuns } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
+    const activeRun = currentRun(liveRuns, message(record.activeRequestKey));
+    if (shell.pendingRuntimeRequest !== null || activeRun?.status === "waiting") {
+      return yield* badRequest(
+        "This worker is waiting for approval or input. Respond in the worker thread or cancel it before sending a follow-up.",
+      );
     }
     if (shell.archivedAt !== null) {
       yield* threads.dispatch({
@@ -583,23 +636,25 @@ export const makeNativeTasks = Effect.gen(function* () {
       yield* providers.getProviders,
       DateTime.toEpochMillis(yield* DateTime.now),
     );
-    yield* launch.launch({
-      threadId,
-      commandId,
-      projectId,
-      title: text.trim().split(/\r?\n/)[0]?.slice(0, 96) || "Pavra",
-      modelSelection,
-      ...modes,
-      workspaceStrategy: { type: "root" },
-      createdBy: "agent",
-      creationSource: "mcp",
-      initialMessage: {
-        messageId: message(request),
-        senderThreadId: supervisor,
-        text: `${text}\n\n${workerDeliveryGuidance(taskId)}`,
-        attachments: [],
-      },
-    });
+    yield* launch
+      .launch({
+        threadId,
+        commandId,
+        projectId,
+        title: text.trim().split(/\r?\n/)[0]?.slice(0, 96) || "Pavra",
+        modelSelection,
+        ...modes,
+        workspaceStrategy: { type: "root" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        initialMessage: {
+          messageId: message(request),
+          senderThreadId: supervisor,
+          text: `${text}\n\n${workerDeliveryGuidance(taskId)}`,
+          attachments: [],
+        },
+      })
+      .pipe(Effect.provideService(AllowPavraThreadCreate, true));
   });
 
   // Untraced: shared helper within inspect, prepareDeliveries, and readDeliveryChunk.
@@ -654,7 +709,7 @@ export const makeNativeTasks = Effect.gen(function* () {
       if (!allowed(record.projectId)) return null;
     } else {
       const sandboxDir = yield* Effect.tryPromise({
-        try: () => workerHome(config.stateDir, record.id, false),
+        try: () => workerHome(config.baseDir, record.id, false),
         catch: () => null,
       }).pipe(Effect.orElseSucceed(() => null));
       if (!sandboxDir) return null;
@@ -732,10 +787,19 @@ export const makeNativeTasks = Effect.gen(function* () {
       (m) => m.runId === run.id && m.role === "assistant" && !m.streaming,
     );
     const done = isSettled(run);
+    const pendingReq = shell.pendingRuntimeRequest;
     let pendingAttention: PavraTaskPendingAttention | undefined;
-    if (!done && run.status === "waiting") {
-      pendingAttention = shell.pendingRuntimeRequest?.kind === "user_input" ? "input" : "approval";
+    if (!done) {
+      if (pendingReq !== null) {
+        pendingAttention = APPROVAL_REQUEST_KINDS.has(pendingReq.kind) ? "approval" : "input";
+      } else if (run.status === "waiting") {
+        pendingAttention = "input";
+      }
     }
+    const effectiveState =
+      !done && (run.status === "waiting" || pendingReq !== null)
+        ? ("waiting" as const)
+        : run.status;
     let deliverableFiles: readonly string[] = [];
     if (done && run.status === "completed" && shell.worktreePath === null) {
       const resolved = yield* resolveDirectDeliveryWorker(record);
@@ -763,7 +827,7 @@ export const makeNativeTasks = Effect.gen(function* () {
           ? "Cancelled."
           : shell.lastError?.trim().slice(0, 1000) || "Worker run failed.");
     return {
-      state: run.status,
+      state: effectiveState,
       done,
       summary: summaryText,
       pendingAttention,
@@ -993,6 +1057,28 @@ export const makeNativeTasks = Effect.gen(function* () {
     return false;
   });
 
+  const interruptDirectWorker = Effect.fn("Pavra.interruptDirectWorker")(function* (
+    record: DirectWorkerRecord,
+  ) {
+    const keys = new Set<string>([
+      taskKey("direct-start", record.id),
+      record.activeRequestKey,
+      ...(record.followUps ?? []).map((entry) => entry.key),
+    ]);
+    let allSettled = true;
+    for (const key of keys) {
+      const done = yield* interrupt(record.threadId, key);
+      if (!done) allSettled = false;
+    }
+    return allSettled;
+  });
+
+  const hasThreadShell = Effect.fn("Pavra.hasThreadShell")(function* (threadId: ThreadId) {
+    return (
+      (yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null))) !== null
+    );
+  });
+
   const notificationRuns = Effect.fn("Pavra.notificationRuns")(function* (
     threadId: ThreadId,
     keys: readonly string[],
@@ -1041,6 +1127,9 @@ export const makeNativeTasks = Effect.gen(function* () {
     sendDirectFollowUp,
     inspectDirectWorker,
     archiveSettledDirectWorker,
+    cleanupSandboxWorker,
+    hasThreadShell,
+    interruptDirectWorker,
     prepareDirectDeliveries,
     readDirectDeliveryChunk,
     start,

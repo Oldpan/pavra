@@ -215,8 +215,15 @@ describe("buildThreadListItems", () => {
   });
 
   it("folds assistant-dispatched named child threads into a default-collapsed shelf while keeping ordinary threads and selected workers visible", () => {
-    const workerA = {
+    const idleWorkerBase = {
       ...active!,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      hasActionableProposedPlan: false,
+      pendingSubagentRequest: null,
+    };
+    const workerA = {
+      ...idleWorkerBase,
       id: ThreadId.make("pavra-worker-alpha"),
       pavraWorker: {
         workerName: "release-bot",
@@ -227,6 +234,10 @@ describe("buildThreadListItems", () => {
     };
     const workerB = {
       ...working!,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      hasActionableProposedPlan: false,
+      pendingSubagentRequest: null,
       id: ThreadId.make("pavra-worker-beta"),
       pavraWorker: {
         workerName: "sandbox-helper",
@@ -250,6 +261,7 @@ describe("buildThreadListItems", () => {
       selectedThreadKey: `${workerA.environmentId}:${workerA.id}`,
     });
     expect(collapsedLayout.assistantWorkerCount).toBe(2);
+    expect(collapsedLayout.assistantWorkerNeedsAttention).toBe(false);
     expect(collapsedLayout.items.map((item) => item.thread.id)).toEqual([active!.id, workerA.id]);
     const collapsedRows = buildThreadListRowItems({
       ...collapsedLayout,
@@ -259,6 +271,10 @@ describe("buildThreadListItems", () => {
     expect(
       collapsedRows.map((row) => (row.type === "list-thread" ? row.item.thread.id : row.type)),
     ).toEqual([active!.id, "list-assistant-tasks-shelf", workerA.id]);
+    const collapsedShelf = collapsedRows.find((row) => row.type === "list-assistant-tasks-shelf");
+    expect(collapsedShelf?.type === "list-assistant-tasks-shelf" && collapsedShelf.attention).toBe(
+      undefined,
+    );
 
     // Expanded: shows all assistant-dispatched workers under the shelf.
     const expandedLayout = buildThreadListItems({
@@ -276,5 +292,84 @@ describe("buildThreadListItems", () => {
     expect(
       expandedRows.map((row) => (row.type === "list-thread" ? row.item.thread.id : row.type)),
     ).toEqual([active!.id, "list-assistant-tasks-shelf", workerA.id, workerB.id]);
+  });
+
+  it("never folds workers needing approval or input into the collapsed Assistant tasks shelf and flags the shelf header", () => {
+    const baseWorker = {
+      ...working!,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      hasActionableProposedPlan: false,
+      pendingSubagentRequest: null,
+    };
+    const approvalWorker = {
+      ...baseWorker,
+      id: ThreadId.make("pavra-worker-approval"),
+      hasPendingApprovals: true,
+      pavraWorker: {
+        workerName: "deploy-worker",
+        taskId: "a".repeat(64),
+        machineId: "b".repeat(64),
+        kind: "project" as const,
+      },
+    };
+    const inputWorker = {
+      ...baseWorker,
+      id: ThreadId.make("pavra-worker-input"),
+      hasPendingUserInput: true,
+      pavraWorker: {
+        workerName: "review-worker",
+        taskId: "c".repeat(64),
+        machineId: "b".repeat(64),
+        kind: "sandbox" as const,
+      },
+    };
+    const quietWorker = {
+      ...baseWorker,
+      id: ThreadId.make("pavra-worker-quiet"),
+      pavraWorker: {
+        workerName: "quiet-worker",
+        taskId: "d".repeat(64),
+        machineId: "b".repeat(64),
+        kind: "sandbox" as const,
+      },
+    };
+
+    const partition = partitionThreadList({
+      threads: [approvalWorker, inputWorker, quietWorker],
+      now: NOW,
+      isWorking: () => false,
+    });
+    expect(partition.activeThreads.map((t) => t.id)).toEqual(
+      expect.arrayContaining([approvalWorker.id, inputWorker.id]),
+    );
+    expect(partition.assistantWorkerThreads.map((t) => t.id)).toEqual([quietWorker.id]);
+    expect(partition.assistantWorkerNeedsAttention).toBe(true);
+
+    const layout = buildThreadListItems({
+      threads: [approvalWorker, inputWorker, quietWorker],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      assistantTasksShelfExpanded: false,
+    });
+    expect(layout.assistantWorkerCount).toBe(1);
+    expect(layout.assistantWorkerNeedsAttention).toBe(true);
+    expect(layout.items.map((item) => item.thread.id)).toEqual(
+      expect.arrayContaining([approvalWorker.id, inputWorker.id]),
+    );
+    expect(layout.items.map((item) => item.thread.id)).not.toContain(quietWorker.id);
+
+    const rows = buildThreadListRowItems({
+      ...layout,
+      pendingTasks: [],
+      assistantTasksShelfExpanded: false,
+    });
+    const shelfRow = rows.find((row) => row.type === "list-assistant-tasks-shelf");
+    expect(shelfRow).toMatchObject({
+      type: "list-assistant-tasks-shelf",
+      count: 1,
+      attention: true,
+    });
   });
 });

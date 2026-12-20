@@ -2326,4 +2326,64 @@ describe("PavraRoutines service", () => {
         expect(preArchDisk.routines[0]?.pendingDispatch).toBeUndefined();
       }),
   );
+
+  it.effect(
+    "preserves optional projectId and workerName through routine proposal, confirmation, persistence, and scheduled notify dispatch",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const h = makeHarness({ stateDir });
+        yield* TestClock.setTime(Date.parse("2026-12-10T00:00:00.000Z"));
+        const { service, registered } = yield* h.buildRoutinesWithManualScheduler();
+        const schedule: PavraRoutineSchedule = {
+          repeat: "daily",
+          timeZone: "UTC",
+          startAt: "2026-12-10T01:00:00.000Z",
+        };
+        const projectId = ProjectId.make("proj-nightly-repo");
+
+        const proposed = yield* service.propose(MAIN_THREAD, {
+          machineId: MAC_ID,
+          projectId,
+          workerName: "nightly-builder",
+          text: "Run nightly checks in the repository",
+          schedule,
+          requestId: "routine-with-project-1",
+        });
+        expect(proposed.projectId).toBe(projectId);
+        expect(proposed.workerName).toBe("nightly-builder");
+
+        const snapBefore = Option.getOrThrow(yield* firstSnapshot(service, MAIN_THREAD));
+        expect(snapBefore.proposals[0]).toMatchObject({
+          id: proposed.id,
+          projectId,
+          workerName: "nightly-builder",
+        });
+
+        const confirmed = yield* service.update({
+          threadId: MAIN_THREAD,
+          revision: snapBefore.revision,
+          change: { action: "decide", id: proposed.id, decision: "accept" },
+        });
+        expect(confirmed.items).toHaveLength(1);
+        expect(confirmed.items[0]).toMatchObject({
+          machineId: MAC_ID,
+          projectId,
+          workerName: "nightly-builder",
+          text: "Run nightly checks in the repository",
+        });
+
+        yield* TestClock.setTime(Date.parse("2026-12-10T01:00:00.000Z"));
+        yield* registered[0]!.run;
+
+        expect(h.runCalls).toHaveLength(1);
+        expect(h.runCalls[0]?.input).toMatchObject({
+          action: "notify",
+          machineId: MAC_ID,
+          projectId,
+          workerName: "nightly-builder",
+          text: "Run nightly checks in the repository",
+        });
+      }),
+  );
 });

@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
   IsoDateTime,
+  NonNegativeInt,
   PAVRA_MEMORY_CHARS,
   PAVRA_TASK_DELIVERIES_MAX,
   PAVRA_TASK_DELIVERY_MAX_BYTES,
@@ -89,6 +90,7 @@ export type DirectWorkerFollowUp = typeof DirectWorkerFollowUp.Type;
 const DirectWorkerRecord = Schema.Struct({
   id: PavraTaskId,
   workerName: PavraWorkerName,
+  requestedWorkerName: Schema.optionalKey(PavraWorkerName),
   threadId: ThreadId,
   projectId: ProjectId,
   kind: PavraWorkerKind,
@@ -98,9 +100,11 @@ const DirectWorkerRecord = Schema.Struct({
   acceptance: Schema.optionalKey(briefItemList),
   requestedProviderInstanceId: Schema.optionalKey(providerIdText),
   requestedModel: Schema.optionalKey(modelSlugText),
+  routine: Schema.optionalKey(Schema.Literal(true)),
   status: PavraTaskStatus,
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
   activeRequestKey: PavraTaskId,
+  runGeneration: Schema.optionalKey(NonNegativeInt),
   followUps: Schema.optionalKey(Schema.Array(DirectWorkerFollowUp).check(Schema.isMaxLength(64))),
   started: Schema.Boolean,
   archivedAfterSettle: Schema.optionalKey(Schema.Boolean),
@@ -146,6 +150,8 @@ const Outbox = Schema.Struct({
   workerKind: Schema.optionalKey(PavraWorkerKind),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
   turnSeq: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  activeGeneration: Schema.optionalKey(NonNegativeInt),
+  activeRequestKey: Schema.optionalKey(PavraTaskId),
   verbatimUserExcerpt: Schema.optionalKey(taskText),
   constraints: Schema.optionalKey(briefItemList),
   acceptance: Schema.optionalKey(briefItemList),
@@ -187,6 +193,7 @@ export const directDispatchRequestSchema = Schema.Struct({
   acceptance: Schema.optionalKey(briefItemList),
   providerInstanceId: Schema.optionalKey(providerIdText),
   model: Schema.optionalKey(modelSlugText),
+  routine: Schema.optionalKey(Schema.Literal(true)),
 });
 export type DirectDispatchRequest = typeof directDispatchRequestSchema.Type;
 
@@ -233,6 +240,9 @@ export const requestSchema = Schema.Union([
     id: PavraTaskId,
     action: Schema.Literals(["notify", "status", "cancel"]),
     text: Schema.optionalKey(taskText),
+    projectId: Schema.optionalKey(ProjectId),
+    workerName: Schema.optionalKey(PavraWorkerName),
+    routine: Schema.optionalKey(Schema.Literal(true)),
   }),
   deliveryRequestSchema,
   listProjectsRequestSchema,
@@ -251,6 +261,14 @@ export const replySchema = Schema.Struct({
   status: PavraTaskStatus,
   result: Schema.optionalKey(taskText),
   deliveries: Schema.optionalKey(taskDeliveries),
+  // Optional 2-tier direct worker metadata (omitted by older r11 supervisor members).
+  pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+  workerName: Schema.optionalKey(PavraWorkerName),
+  threadId: Schema.optionalKey(ThreadId),
+  projectId: Schema.optionalKey(ProjectId),
+  kind: Schema.optionalKey(PavraWorkerKind),
+  runGeneration: Schema.optionalKey(NonNegativeInt),
+  activeRequestKey: Schema.optionalKey(PavraTaskId),
 });
 export type Reply = typeof replySchema.Type;
 
@@ -348,6 +366,8 @@ export const directWorkerReplySchema = Schema.Union([
     kind: PavraWorkerKind,
     status: PavraTaskStatus,
     pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+    runGeneration: Schema.optionalKey(NonNegativeInt),
+    activeRequestKey: Schema.optionalKey(PavraTaskId),
     result: Schema.optionalKey(taskText),
     deliveries: Schema.optionalKey(taskDeliveries),
   }),
@@ -379,41 +399,123 @@ export function upsert<T extends { readonly id: string }>(rows: readonly T[], en
 
 const isValidWorkerName = Schema.is(PavraWorkerName);
 const UNSAFE_WORKER_NAME_CHARS =
-  /[\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF/\\]/u;
+  /[\p{Cc}\u00AD\u061C\u180E\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}/\\]/u;
 
 export function normalizeWorkerName(raw: string | undefined): string | null {
   if (typeof raw !== "string") return null;
-  if (UNSAFE_WORKER_NAME_CHARS.test(raw)) return null;
-  const stripped = raw.trim().replace(/^@+/, "").replace(/\s+/g, " ").trim();
-  if (!stripped || stripped.length > PAVRA_WORKER_NAME_MAX) return null;
+  const nfc = raw.normalize("NFC");
+  if (UNSAFE_WORKER_NAME_CHARS.test(raw) || UNSAFE_WORKER_NAME_CHARS.test(nfc)) return null;
+  const stripped = nfc.trim().replace(/^@+/, "").replace(/\s+/g, " ").trim();
+  if (
+    !stripped ||
+    stripped.length > PAVRA_WORKER_NAME_MAX ||
+    Array.from(stripped).length > PAVRA_WORKER_NAME_MAX
+  ) {
+    return null;
+  }
   return isValidWorkerName(stripped) ? stripped : null;
 }
 
 export function deriveFallbackWorkerName(text: string, taskId: string): string {
-  const firstLine = text.trim().split(/\r?\n/)[0] ?? "";
+  const firstLine = text.normalize("NFC").trim().split(/\r?\n/)[0] ?? "";
   const cleaned = firstLine
-    .replace(/[\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF/\\@]+/gu, " ")
+    .replace(
+      /[\p{Cc}\u00AD\u061C\u180E\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}/\\@]+/gu,
+      " ",
+    )
     .replace(/\s+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 32);
-  const candidate = cleaned || `task-${taskId.slice(0, 8)}`;
+    .replace(/^-+|-+$/g, "");
+  const truncated = Array.from(cleaned)
+    .slice(0, 32)
+    .join("")
+    .replace(/^-+|-+$/g, "");
+  const candidate = truncated || `task-${taskId.slice(0, 8)}`;
   return normalizeWorkerName(candidate) ?? `task-${taskId.slice(0, 8)}`;
 }
 
+function truncateCodepointSafe(value: string, maxCodeUnits: number): string {
+  let out = "";
+  for (const ch of value) {
+    if (out.length + ch.length > maxCodeUnits) break;
+    out += ch;
+  }
+  return out;
+}
+
 export function deduplicateWorkerName(desired: string, existingNames: Iterable<string>): string {
+  const normalizedDesired = desired.normalize("NFC");
   const taken = new Set<string>();
   for (const name of existingNames) {
-    taken.add(name.trim().toLowerCase());
+    taken.add(name.normalize("NFC").trim().toLowerCase());
   }
-  if (!taken.has(desired.toLowerCase())) return desired;
+  if (!taken.has(normalizedDesired.toLowerCase())) return normalizedDesired;
   for (let suffix = 2; suffix < 10_000; suffix += 1) {
     const tag = `-${suffix}`;
     const maxBase = PAVRA_WORKER_NAME_MAX - tag.length;
-    const base = Array.from(desired).slice(0, maxBase).join("").trimEnd();
+    const base = truncateCodepointSafe(normalizedDesired, maxBase).trimEnd();
     const candidate = `${base || "worker"}${tag}`;
     if (!taken.has(candidate.toLowerCase())) return candidate;
   }
   return `worker-${NodeCrypto.randomBytes(4).toString("hex")}`;
+}
+
+const MAX_SETTLED_ROUTINE_DIRECT_WORKERS = 32;
+const MAX_SETTLED_DIRECT_WORKERS = 128;
+const MAX_SETTLED_ROUTINE_OUTBOX = 64;
+
+/**
+ * Caps settled routine (and overall settled) direct worker records oldest-first so recurring runs
+ * do not grow the ledger or sandbox project table unbounded. Returns the kept rows and the pruned
+ * records so callers can clean up orphaned sandbox project shells/directories.
+ */
+export function pruneSettledDirectWorkers(
+  rows: readonly DirectWorkerRecord[],
+  limits: {
+    readonly maxSettledRoutine?: number;
+    readonly maxSettledTotal?: number;
+  } = {},
+): {
+  readonly kept: readonly DirectWorkerRecord[];
+  readonly pruned: readonly DirectWorkerRecord[];
+} {
+  const maxRoutine = limits.maxSettledRoutine ?? MAX_SETTLED_ROUTINE_DIRECT_WORKERS;
+  const maxTotal = limits.maxSettledTotal ?? MAX_SETTLED_DIRECT_WORKERS;
+  const prunedIds = new Set<string>();
+
+  const settledRoutine = rows.filter((row) => row.routine === true && terminal(row.status));
+  if (settledRoutine.length > maxRoutine) {
+    for (const row of settledRoutine.slice(0, settledRoutine.length - maxRoutine)) {
+      prunedIds.add(row.id);
+    }
+  }
+
+  const remainingSettled = rows.filter((row) => !prunedIds.has(row.id) && terminal(row.status));
+  if (remainingSettled.length > maxTotal) {
+    for (const row of remainingSettled.slice(0, remainingSettled.length - maxTotal)) {
+      prunedIds.add(row.id);
+    }
+  }
+
+  if (prunedIds.size === 0) return { kept: rows, pruned: [] };
+  return {
+    kept: rows.filter((row) => !prunedIds.has(row.id)),
+    pruned: rows.filter((row) => prunedIds.has(row.id)),
+  };
+}
+
+/** Caps settled, returned routine outbox rows oldest-first so recurring schedules stay bounded. */
+export function pruneSettledRoutineOutbox(
+  rows: readonly Outbox[],
+  maxSettledRoutine = MAX_SETTLED_ROUTINE_OUTBOX,
+): readonly Outbox[] {
+  const settledRoutine = rows.filter(
+    (row) => row.routine === true && row.returned && terminal(row.status),
+  );
+  if (settledRoutine.length <= maxSettledRoutine) return rows;
+  const dropIds = new Set(
+    settledRoutine.slice(0, settledRoutine.length - maxSettledRoutine).map((row) => row.id),
+  );
+  return rows.filter((row) => !dropIds.has(row.id));
 }
 
 /**

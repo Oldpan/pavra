@@ -4,7 +4,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildMemoryReadRequest,
   buildMemorySaveRequest,
-  buildSupervisorOpenRequest,
   classifyMemorySaveResult,
   doesMemorySnapshotMatchTarget,
   isExpectedRoleThread,
@@ -142,10 +141,9 @@ describe("resolveMobilePavraTargets", () => {
     expect(resolved.coordinators).toEqual([
       { environmentId: SPARK_ENV, label: "Spark", connected: true },
     ]);
-    expect(resolved.visibleSupervisors).toEqual([]);
   });
 
-  it("keeps personal assistant on the coordinator and exposes only N member supervisors across filters", () => {
+  it("keeps personal assistant on the coordinator across filters", () => {
     const environments = [
       memberEnv(true, {
         environmentId: MAC_ENV,
@@ -178,30 +176,17 @@ describe("resolveMobilePavraTargets", () => {
     expect(filteredMember.personalTargets).toEqual([
       { environmentId: SPARK_ENV, label: "Spark", role: "coordinator" },
     ]);
-    expect(filteredMember.visibleSupervisors).toEqual([
-      {
-        environmentId: MAC_ENV,
-        machineName: "Mac",
-        machineRole: "member",
-        supervisorThreadId: MAC_SUPERVISOR,
-        connected: true,
-      },
-    ]);
 
     const filteredCoordinator = resolveMobilePavraTargets({
       environments,
       selectedEnvironmentId: SPARK_ENV,
     });
-    expect(
-      filteredCoordinator.visibleSupervisors.map((entry) => [entry.machineName, entry.connected]),
-    ).toEqual([
-      ["Mac", true],
-      ["Linux", true],
-      ["Mini", false],
+    expect(filteredCoordinator.personalTargets).toEqual([
+      { environmentId: SPARK_ENV, label: "Spark", role: "coordinator" },
     ]);
   });
 
-  it("blocks fallback to another host when bound coordinator is offline and excludes legacy coordinators from supervisors", () => {
+  it("blocks fallback to another host when bound coordinator is offline", () => {
     for (const offlineCoordinator of [newCoordinatorEnv(false), legacyCoordinatorEnv(false)]) {
       const resolved = resolveMobilePavraTargets({
         environments: [
@@ -219,15 +204,6 @@ describe("resolveMobilePavraTargets", () => {
       ]);
       expect(resolved.coordinatorOffline).toBe(true);
       expect(resolved.offlineCoordinatorName).toBe("Spark");
-      expect(resolved.visibleSupervisors).toEqual([
-        {
-          environmentId: MAC_ENV,
-          machineName: "Mac",
-          machineRole: "member",
-          supervisorThreadId: MAC_SUPERVISOR,
-          connected: true,
-        },
-      ]);
     }
   });
 
@@ -241,7 +217,6 @@ describe("resolveMobilePavraTargets", () => {
     expect(resolved.personalTargets).toEqual([]);
     expect(resolved.coordinatorOffline).toBe(true);
     expect(resolved.offlineCoordinatorName).toBe("Spark");
-    expect(resolved.visibleSupervisors).toEqual([]);
   });
 
   it("tracks both offline and connected coordinators when multiple coordinator hosts exist", () => {
@@ -263,7 +238,6 @@ describe("resolveMobilePavraTargets", () => {
     expect(resolved.personalTargets).toEqual([
       { environmentId: SECOND_HOST_ENV, label: "Host B", role: "coordinator" },
     ]);
-    expect(resolved.visibleSupervisors.map((entry) => entry.machineName)).toEqual(["Mac"]);
   });
 
   it("preserves standalone behavior when no machine is bound and hides entries on non-Pavra servers", () => {
@@ -274,7 +248,6 @@ describe("resolveMobilePavraTargets", () => {
     expect(standalone.mode).toBe("standalone");
     expect(standalone.coordinatorOffline).toBe(false);
     expect(standalone.coordinators).toEqual([]);
-    expect(standalone.visibleSupervisors).toEqual([]);
     expect(standalone.personalTargets).toEqual([
       { environmentId: LOCAL_ENV, label: "Standalone dev", role: "standalone" },
     ]);
@@ -292,7 +265,6 @@ describe("resolveMobilePavraTargets", () => {
     });
     expect(upstream.mode).toBe("standalone");
     expect(upstream.personalTargets).toEqual([]);
-    expect(upstream.visibleSupervisors).toEqual([]);
   });
 });
 
@@ -442,7 +414,6 @@ describe("resolveMobileThreadMemoryTarget", () => {
   });
 
   it("builds role-tagged requests and validates thread and id bindings", () => {
-    expect(buildSupervisorOpenRequest()).toEqual({ action: "open", role: "supervisor" });
     expect(buildMemoryReadRequest("supervisor")).toEqual({ action: "read", role: "supervisor" });
     expect(isExpectedRoleThread("personal", SPARK_PERSONAL)).toBe(true);
     expect(isExpectedRoleThread("personal", SPARK_SIDE_CHAT)).toBe(false);
@@ -515,7 +486,7 @@ describe("resolveMobileThreadMemoryTarget", () => {
     ).toEqual({ kind: "mismatch" });
   });
 
-  it("recognizes 2-tier supervisor-less pavraNode members as bound mode on mobile without exposing legacy supervisors", () => {
+  it("recognizes 2-tier supervisor-less pavraNode members as bound mode on mobile", () => {
     const nodeMember: MobilePavraEnvironmentCandidate = {
       environmentId: MAC_ENV,
       label: "Mac",
@@ -539,7 +510,6 @@ describe("resolveMobileThreadMemoryTarget", () => {
     expect(resolved.personalTargets).toEqual([
       { environmentId: SPARK_ENV, label: "Spark", role: "coordinator" },
     ]);
-    expect(resolved.visibleSupervisors).toEqual([]);
 
     const offlineCoordinator = resolveMobilePavraTargets({
       environments: [nodeMember, standaloneEnv()],

@@ -353,6 +353,7 @@ function makeHarness(options: HarnessOptions) {
   } as unknown as CommandReceipts.OrchestrationCommandReceiptRepository["Service"];
 
   const serverConfig = {
+    baseDir: options.stateDir,
     stateDir: options.stateDir,
     secretsDir: NodePath.join(options.stateDir, "secrets"),
   } as ServerConfig["Service"];
@@ -1665,11 +1666,10 @@ it.effect(
       const sideTurnContext = yield* assistantTurnContext(turn);
       expect(yield* assistantTurnContext({ ...turn, validateOnly: true })).toBe("");
       expect(sideTurnContext).not.toContain("TOP_SECRET_PERSONAL_NOTE");
-      expect(sideTurnContext).toContain("isLocal=true");
+      expect(sideTurnContext).toContain("local host or linked members");
       expect(sideTurnContext).toContain("pavra_task");
-      expect(sideTurnContext).toContain("workerName");
-      expect(sideTurnContext).toContain("isolated sandbox directory");
-      expect(sideTurnContext).toContain("Never leak personal MEMORY.md");
+      expect(sideTurnContext).toContain("never substitute requested models/providers");
+      expect(sideTurnContext).toContain("never leak MEMORY.md");
       expect(sideTurnContext).not.toContain("Trip ideas");
       expect(
         yield* Effect.isFailure(assistantTurnContext({ ...turn, cwd: home.directory(binding) })),
@@ -1958,7 +1958,7 @@ it.effect(
         });
       };
       const sideStandaloneText = yield* profile(side);
-      expect(sideStandaloneText).toContain("Bound machines are unavailable");
+      expect(sideStandaloneText).toContain("bound machines are unavailable");
       expect(sideStandaloneText).not.toContain("pavra_task");
       for (const thread of [main, side]) {
         const text = yield* profile(thread);

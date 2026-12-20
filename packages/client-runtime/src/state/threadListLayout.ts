@@ -729,6 +729,7 @@ export interface ThreadListLayout {
   /** The settled rows the shelf may list, before its visible limit. */
   readonly listedSettledThreads: ReadonlyArray<EnvironmentThreadShell>;
   readonly assistantWorkerCount?: number;
+  readonly assistantWorkerNeedsAttention?: boolean;
   readonly assistantTasksShelfHeaderIndex?: number | null;
   readonly workingCount: number;
   readonly workingShelfHeaderIndex: number | null;
@@ -779,6 +780,7 @@ export interface ThreadListAssistantTasksShelfListItem {
   readonly type: "list-assistant-tasks-shelf";
   readonly key: "list-assistant-tasks-shelf";
   readonly count: number;
+  readonly attention?: boolean;
   readonly expanded: boolean;
   readonly disabled: boolean;
 }
@@ -963,6 +965,7 @@ export function threadListRowsAreEqual<P extends ThreadListPendingTask>(
       return (
         previous.type === "list-assistant-tasks-shelf" &&
         previous.count === item.count &&
+        previous.attention === item.attention &&
         previous.expanded === item.expanded &&
         previous.disabled === item.disabled
       );
@@ -1018,6 +1021,7 @@ export function buildThreadListRowItems<P extends ThreadListPendingTask>(input: 
   readonly pendingTasks: ReadonlyArray<P>;
   readonly projectFolders?: ThreadListLayout["projectFolders"];
   readonly assistantWorkerCount?: number;
+  readonly assistantWorkerNeedsAttention?: boolean;
   readonly assistantTasksShelfExpanded?: boolean;
   readonly assistantTasksShelfHeaderIndex?: number | null;
   readonly workingCount?: number;
@@ -1128,6 +1132,7 @@ export function buildThreadListRowItems<P extends ThreadListPendingTask>(input: 
       type: "list-assistant-tasks-shelf",
       key: "list-assistant-tasks-shelf",
       count: assistantWorkerCount,
+      ...(input.assistantWorkerNeedsAttention === true ? { attention: true } : {}),
       expanded: input.assistantTasksShelfExpanded === true,
       disabled: shelfDisabled,
     });
@@ -1297,6 +1302,7 @@ export function buildThreadListItems(input: {
       hiddenSettledCount: 0,
       listedSettledThreads: [],
       assistantWorkerCount: 0,
+      assistantWorkerNeedsAttention: false,
       assistantTasksShelfHeaderIndex: null,
       workingCount: 0,
       workingShelfHeaderIndex: null,
@@ -1425,6 +1431,7 @@ export function buildThreadListItems(input: {
     hiddenSettledCount: shelves.hiddenSettledCount,
     listedSettledThreads: shelves.listedSettledThreads,
     assistantWorkerCount: shelves.assistantWorkerCount,
+    assistantWorkerNeedsAttention: partition.assistantWorkerNeedsAttention,
     assistantTasksShelfHeaderIndex,
     workingCount: shelves.workingCount,
     workingShelfHeaderIndex,

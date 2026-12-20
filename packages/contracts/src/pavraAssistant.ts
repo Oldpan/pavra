@@ -85,7 +85,7 @@ export const PavraWorkerName = Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(PAVRA_WORKER_NAME_MAX),
   Schema.isPattern(
-    /^(?!\s)(?!.*\s$)[^\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF/\\]+$/u,
+    /^(?!\s)(?!.*\s$)[^\p{Cc}\u00AD\u061C\u180E\u200B\u200E\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}/\\]+$/u,
   ),
 );
 export type PavraWorkerName = typeof PavraWorkerName.Type;

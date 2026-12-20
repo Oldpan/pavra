@@ -1,6 +1,12 @@
 import * as Schema from "effect/Schema";
-import { IsoDateTime, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { PavraTaskId } from "./pavraAssistant.ts";
+import {
+  IsoDateTime,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
+import { PavraTaskId, PavraWorkerName } from "./pavraAssistant.ts";
 import { PavraGoalSchedule } from "./pavraWorkspace.ts";
 
 // Routines deliver explicit, user-confirmed task text to one bound supervisor on a schedule.
@@ -31,6 +37,9 @@ export const PavraRoutineSpec = Schema.Struct({
   machineId: PavraTaskId,
   text: routineText,
   schedule: PavraRoutineSchedule,
+  // Optional 2-tier target fields (omitted on legacy r11 routines for wire compatibility).
+  projectId: Schema.optionalKey(ProjectId),
+  workerName: Schema.optionalKey(PavraWorkerName),
 });
 export type PavraRoutineSpec = typeof PavraRoutineSpec.Type;
 

@@ -52,13 +52,26 @@ function validateMemory(content: string): string {
   return content;
 }
 
-export async function ensureLocalDirectory(path: string, create = false): Promise<void> {
+export async function ensureLocalDirectory(
+  path: string,
+  create = false,
+  options?: { readonly privateMode?: boolean },
+): Promise<void> {
   if (create) await NodeFSP.mkdir(path, { recursive: true, mode: 0o700 });
   const stat = await NodeFSP.lstat(path);
   if (!stat.isDirectory())
     throw new AssistantFileError({
       message: "The assistant home must be a local directory, not a link.",
     });
+  if (
+    options?.privateMode === true &&
+    process.getuid !== undefined &&
+    (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)
+  ) {
+    throw new AssistantFileError({
+      message: "The directory must be owner-only (mode 0700).",
+    });
+  }
 }
 
 export async function readPrivateFile(
@@ -164,22 +177,28 @@ export function workerThreadId(workerId: string): ThreadId {
   return ThreadId.make(PAVRA_WORKER_THREAD_PREFIX + workerId);
 }
 
+export function workerSandboxRoot(baseDir: string): string {
+  return NodePath.join(baseDir, "pavra-workers");
+}
+
 /**
  * Isolated 0o700 working directory for a project-less ("sandbox") direct named worker thread.
- * Reuses the exact `sideChatHome` directory-by-directory O_NOFOLLOW/lstat verification pattern.
+ * Stored outside `stateDir` (`<baseDir>/pavra-workers/<workerId>`) so sandboxed workers never
+ * sit adjacent to private assistant state, secrets, or SQLite databases.
  */
 export async function workerHome(
-  stateDir: string,
+  baseDir: string,
   workerId: string,
   create = false,
 ): Promise<string> {
   if (!HEX_64.test(workerId)) {
     throw new AssistantFileError({ message: "Invalid worker identifier." });
   }
-  const root = NodePath.join(stateDir, "pavra");
-  const workers = NodePath.join(root, "workers");
+  const workers = workerSandboxRoot(baseDir);
   const directory = NodePath.join(workers, workerId);
-  for (const path of [root, workers, directory]) await ensureLocalDirectory(path, create);
+  for (const path of [workers, directory]) {
+    await ensureLocalDirectory(path, create, { privateMode: true });
+  }
   return directory;
 }
 

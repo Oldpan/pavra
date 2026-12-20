@@ -214,7 +214,13 @@ describe("pavra machine", () => {
           });
           expect(clearedProjects.json.projects).toEqual([]);
 
-          // Coordinator symmetrically accepts projects grants (2-tier direct workers).
+          // Coordinator symmetrically accepts projects grants (2-tier direct workers) and writes grantsVersion: 2.
+          const coordNetworkFile = NodePath.join(
+            coordinatorHome,
+            "userdata",
+            "secrets",
+            "pavra-network.json",
+          );
           const coordProjects = yield* runAndCaptureJson(
             runCli([
               "machine",
@@ -226,6 +232,7 @@ describe("pavra machine", () => {
             ]),
           );
           expect(coordProjects.json.projects).toEqual(["proj-coord"]);
+          expect(JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8")).grantsVersion).toBe(2);
           const coordWildcard = yield* runAndCaptureJson(
             runCli(["machine", "projects", "--base-dir", coordinatorHome, "--project", "*"]),
           );
@@ -234,6 +241,32 @@ describe("pavra machine", () => {
             runCli(["machine", "projects", "--base-dir", coordinatorHome]),
           );
           expect(coordCleared.json.projects).toEqual([]);
+
+          // Legacy coordinator files without grantsVersion: 2 fail closed (projects: []) until explicitly re-authorized.
+          const legacyCoordPayload = JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8"));
+          delete legacyCoordPayload.grantsVersion;
+          legacyCoordPayload.projects = ["*"];
+          NodeFS.writeFileSync(
+            coordNetworkFile,
+            `${JSON.stringify(legacyCoordPayload, null, 2)}\n`,
+          );
+          const legacyShown = yield* runAndCaptureJson(
+            runCli(["machine", "show", "--base-dir", coordinatorHome]),
+          );
+          expect(legacyShown.json.projects).toEqual([]);
+          const reauthorizedCoord = yield* runAndCaptureJson(
+            runCli([
+              "machine",
+              "projects",
+              "--base-dir",
+              coordinatorHome,
+              "--project",
+              "proj-reauthorized",
+            ]),
+          );
+          expect(reauthorizedCoord.json.projects).toEqual(["proj-reauthorized"]);
+          expect(JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8")).grantsVersion).toBe(2);
+          yield* runAndCaptureJson(runCli(["machine", "projects", "--base-dir", coordinatorHome]));
 
           // Toggle coordinator-brokered client pairing on member (stored in sibling policy file so
           // pavra-network.json stays unchanged and rollback-compatible).

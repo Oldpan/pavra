@@ -33,24 +33,13 @@ export interface PavraPersonalTarget {
   readonly role: "coordinator" | "standalone";
 }
 
-export interface PavraSupervisorTarget {
-  readonly environmentId: EnvironmentId;
-  readonly machineName: string;
-  readonly machineRole: "member";
-  readonly supervisorThreadId: ThreadId;
-  readonly connected: boolean;
-}
-
 export interface ResolvedPavraTargets {
   readonly mode: "bound" | "standalone";
   readonly personalTarget: PavraPersonalTarget | null;
   readonly personalTargets: ReadonlyArray<PavraPersonalTarget>;
   readonly coordinatorOffline: boolean;
   readonly offlineCoordinatorName: string | null;
-  readonly supervisors: ReadonlyArray<PavraSupervisorTarget>;
-  readonly connectedSupervisors: ReadonlyArray<PavraSupervisorTarget>;
   readonly activePersonalRoute: ScopedThreadRef | null;
-  readonly activeSupervisor: PavraSupervisorTarget | null;
 }
 
 export interface ResolvePavraTargetsInput {
@@ -68,11 +57,6 @@ function resolveCoordinatorHost(
   if (config.pavraHost !== undefined) return config.pavraHost;
   if (config.pavraMachine?.role === "coordinator") return config.pavraMachine;
   return null;
-}
-
-function resolveMemberMachine(config: PavraTargetServerConfig | null) {
-  if (!config || config.pavraHost !== undefined) return null;
-  return config.pavraMachine?.role === "member" ? config.pavraMachine : null;
 }
 
 function isBoundMemberNode(config: PavraTargetServerConfig | null): boolean {
@@ -95,7 +79,6 @@ export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPa
   );
 
   if (boundEntries.length > 0) {
-    const supervisors: Array<PavraSupervisorTarget> = [];
     const allCoordinators: Array<{
       readonly environmentId: EnvironmentId;
       readonly label: string;
@@ -119,27 +102,8 @@ export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPa
         } else if (firstOfflineCoordinatorName === null) {
           firstOfflineCoordinatorName = host.name;
         }
-        continue;
       }
-      const member = resolveMemberMachine(entry.serverConfig);
-      if (member === null) continue;
-      supervisors.push({
-        environmentId: entry.environmentId,
-        machineName: member.name,
-        machineRole: "member",
-        supervisorThreadId: member.supervisorThreadId,
-        connected,
-      });
     }
-
-    const connectedSupervisors = supervisors.filter((entry) => entry.connected);
-    const activeSupervisor = input.route
-      ? (supervisors.find(
-          (entry) =>
-            entry.environmentId === input.route?.environmentId &&
-            entry.supervisorThreadId === input.route?.threadId,
-        ) ?? null)
-      : null;
 
     // A bound topology always prefers its unique coordinator and never falls back to another host.
     let personalTarget: PavraPersonalTarget | null = null;
@@ -182,10 +146,7 @@ export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPa
       personalTargets: connectedCoordinators,
       coordinatorOffline,
       offlineCoordinatorName,
-      supervisors,
-      connectedSupervisors,
       activePersonalRoute,
-      activeSupervisor,
     };
   }
 
@@ -218,19 +179,12 @@ export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPa
     personalTargets: standaloneTargets,
     coordinatorOffline: false,
     offlineCoordinatorName: null,
-    supervisors: [],
-    connectedSupervisors: [],
     activePersonalRoute,
-    activeSupervisor: null,
   };
 }
 
 export function buildPersonalOpenRequest(initialTitle: string): PavraAssistantRequest {
   return { action: "open", role: "personal", initialTitle };
-}
-
-export function buildSupervisorOpenRequest(): PavraAssistantRequest {
-  return { action: "open", role: "supervisor" };
 }
 
 export function buildPersonalMemoryLoadRequest(input: {
@@ -253,16 +207,6 @@ export function buildPersonalMemoryLoadRequest(input: {
   return {
     request: { action: "open", role: "personal", initialTitle: input.initialTitle },
     expectedThreadId: null,
-  };
-}
-
-export function buildSupervisorMemoryLoadRequest(supervisor: PavraSupervisorTarget): {
-  readonly request: PavraAssistantRequest;
-  readonly expectedThreadId: ThreadId;
-} {
-  return {
-    request: { action: "read", role: "supervisor" },
-    expectedThreadId: supervisor.supervisorThreadId,
   };
 }
 

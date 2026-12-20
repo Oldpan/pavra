@@ -93,10 +93,7 @@ import {
   isPavraSideChat,
   isProviderNativeSubagentThread,
 } from "@t3tools/contracts";
-import {
-  isPavraMemberSupervisor,
-  isPavraTaskProgressSupported,
-} from "@t3tools/client-runtime/pavra/taskProgress";
+import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
 import { needsMobileAssistantSetup } from "../../lib/modelOptions";
 import { pavraAssistantUiCopy } from "@t3tools/shared/pavra/assistantUiCopy";
 import { Button } from "../../components/ui/Button";
@@ -575,13 +572,8 @@ function ThreadDetailBody(
   const controlInsets = deriveBottomControlInsets(nativeMetrics);
   const selectedThreadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
   const isPersonalAssistant = !props.draftMode && isPavraPersonalThread(props.selectedThread.id);
-  const isMachineSupervisor =
-    !props.draftMode && isPavraMemberSupervisor(props.selectedThread.id, props.serverConfig);
   const assistantName = useContext(AssistantNameContext);
-  const assistantCopy =
-    isPersonalAssistant || isMachineSupervisor
-      ? pavraAssistantUiCopy(messages, assistantName)
-      : null;
+  const assistantCopy = isPersonalAssistant ? pavraAssistantUiCopy(messages, assistantName) : null;
   const setupRequired = needsMobileAssistantSetup(
     props.selectedThread,
     props.serverConfig,
@@ -1593,56 +1585,34 @@ function ThreadDetailBody(
     props.queuedRunEdit === null &&
     !composerSlotHidden &&
     props.composerDraftKey !== null;
-  const showSupervisorWelcome =
-    isMachineSupervisor &&
-    !hasBlockingEmptyFeedChrome &&
-    !props.activeThreadBusy &&
-    !props.runlessWorkActive;
   const showMachinesStarter =
     showPersonalWelcome &&
     isPavraTaskProgressSupported({
       threadId: props.selectedThread.id,
       serverConfig: props.serverConfig,
     });
-  const supervisorMachineName =
-    props.serverConfig?.pavraMachine?.name ?? props.environmentLabel ?? null;
   const welcomeKeyboardInset = Math.max(
     0,
     (keyboardStickyEnabled && isKeyboardVisible ? liveKeyboardHeight : 0) - composerKeyboardOffset,
   );
-  const threadEmptyState =
-    isPersonalAssistant || isMachineSupervisor
-      ? showPersonalWelcome
-        ? (insets: {
-            readonly topInset: number;
-            readonly bottomInset: number;
-            readonly horizontalPadding: number;
-          }) => (
-            <AssistantWelcome
-              role="personal"
-              showMachines={showMachinesStarter}
-              onSelectStarter={handleSelectAssistantStarter}
-              topInset={insets.topInset}
-              bottomInset={insets.bottomInset + welcomeKeyboardInset}
-              horizontalPadding={insets.horizontalPadding}
-            />
-          )
-        : showSupervisorWelcome
-          ? (insets: {
-              readonly topInset: number;
-              readonly bottomInset: number;
-              readonly horizontalPadding: number;
-            }) => (
-              <AssistantWelcome
-                role="supervisor"
-                machineName={supervisorMachineName}
-                topInset={insets.topInset}
-                bottomInset={insets.bottomInset + welcomeKeyboardInset}
-                horizontalPadding={insets.horizontalPadding}
-              />
-            )
-          : null
-      : undefined;
+  const threadEmptyState = isPersonalAssistant
+    ? showPersonalWelcome
+      ? (insets: {
+          readonly topInset: number;
+          readonly bottomInset: number;
+          readonly horizontalPadding: number;
+        }) => (
+          <AssistantWelcome
+            role="personal"
+            showMachines={showMachinesStarter}
+            onSelectStarter={handleSelectAssistantStarter}
+            topInset={insets.topInset}
+            bottomInset={insets.bottomInset + welcomeKeyboardInset}
+            horizontalPadding={insets.horizontalPadding}
+          />
+        )
+      : null
+    : undefined;
   const handleCiteAssistantText = (citation: AssistantCitation) => {
     if (!canCiteAssistantText || props.composerDraftKey === null) return;
     const target = captureComposerDraftInsertion(props.composerDraftKey);
@@ -2319,9 +2289,7 @@ function ThreadDetailBody(
                               : gt`Send a message to decline and redirect the agent`
                             : isPersonalAssistant && assistantCopy
                               ? assistantCopy.placeholder
-                              : isMachineSupervisor && assistantCopy
-                                ? assistantCopy.supervisorPlaceholder
-                                : gt`Ask anything`
+                              : gt`Ask anything`
                         }
                         contentMaxWidth={contentMaxWidth}
                         draftControls={props.draftMode?.controls(draftViewportHeight)}

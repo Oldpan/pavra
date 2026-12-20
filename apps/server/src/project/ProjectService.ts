@@ -94,6 +94,8 @@ export interface ProjectDeleteInput {
   readonly force?: boolean;
   readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
   readonly snapshotSequence?: number;
+  /** Server-only: permits PavraTaskEngine to prune settled routine sandbox worker shells. */
+  readonly allowReservedPavraWorkerDelete?: boolean | undefined;
 }
 
 export class ProjectNotFoundError extends Schema.TaggedError<ProjectNotFoundError>()(
@@ -235,10 +237,10 @@ const isReservedPavraHomeRoot = (
   projectId: ProjectId,
   candidate: string,
   stateDir: string,
+  baseDir: string,
 ): boolean => {
   const pavraRoot = path.resolve(stateDir, "pavra");
-  const matches = (container: string, expectedSegments: number) => {
-    const root = path.join(pavraRoot, container);
+  const matchesContainer = (root: string, expectedSegments: number) => {
     if (!isStrictlyInsideProjectPath(root, candidate)) return false;
     const relative = path.relative(root, candidate);
     const segments = relative.split(path.sep);
@@ -249,11 +251,12 @@ const isReservedPavraHomeRoot = (
     );
   };
   if (isPavraWorkerProject(projectId)) {
-    return matches("workers", 1);
+    return matchesContainer(path.resolve(baseDir, "pavra-workers"), 1);
   }
   return projectId.startsWith(PAVRA_SIDE_CHAT_PROJECT_PREFIX)
-    ? matches("side-chats", 2)
-    : matches("assistants", 1) || matches("supervisors", 1);
+    ? matchesContainer(path.join(pavraRoot, "side-chats"), 2)
+    : matchesContainer(path.join(pavraRoot, "assistants"), 1) ||
+        matchesContainer(path.join(pavraRoot, "supervisors"), 1);
 };
 
 const isAllowedPavraUnarchive = (input: ProjectUpdateInput) =>
@@ -382,6 +385,7 @@ export const make = Effect.gen(function* () {
       fileSystem,
       path,
       stateDir: serverConfig.stateDir,
+      baseDir: serverConfig.baseDir,
       pavraWorkspaceRoots: rows
         .filter((row) => isPavraInternalProject(row.projectId))
         .map((row) => row.workspaceRoot),
@@ -420,11 +424,12 @@ export const make = Effect.gen(function* () {
     candidatePath: string,
   ) {
     const resolved = path.resolve(candidatePath);
-    const [realCandidate, realStateDir] = yield* Effect.all([
+    const [realCandidate, realStateDir, realBaseDir] = yield* Effect.all([
       resolveRealLocation(fileSystem, path, resolved),
       resolveRealLocation(fileSystem, path, serverConfig.stateDir),
+      resolveRealLocation(fileSystem, path, serverConfig.baseDir),
     ]);
-    if (!isReservedPavraHomeRoot(path, projectId, realCandidate, realStateDir)) {
+    if (!isReservedPavraHomeRoot(path, projectId, realCandidate, realStateDir, realBaseDir)) {
       return yield* new ProjectInvalidError({
         projectId,
         detail: "Pavra assistant projects must use their reserved Pavra home directory.",
@@ -1185,7 +1190,10 @@ export const make = Effect.gen(function* () {
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
-      if (isPavraInternalProject(projectId)) {
+      if (
+        isPavraInternalProject(projectId) &&
+        !(input.allowReservedPavraWorkerDelete === true && isPavraWorkerProject(projectId))
+      ) {
         return yield* new ProjectInvalidError({
           projectId,
           detail: "Pavra assistant projects are reserved and cannot be deleted.",

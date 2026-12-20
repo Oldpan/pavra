@@ -1,7 +1,8 @@
 import {
   ContextTransferId,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
+  isPavraWorkerThread,
   OrchestrationV2Actor,
   OrchestrationV2AppThread,
   OrchestrationV2ContextSourcePoint,
@@ -82,7 +83,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
     plan: Effect.fn("ThreadForkService.plan")(function* (input) {
       if (
         isPavraAgentThread(input.sourceProjection.thread.id) ||
-        isPavraAssistantProject(input.sourceProjection.thread.projectId)
+        isPavraInternalProject(input.sourceProjection.thread.projectId)
       ) {
         return yield* new ThreadForkPlanError({
           sourceThreadId: input.sourceProjection.thread.id,
@@ -90,7 +91,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           cause: "Pavra assistant threads cannot be forked.",
         });
       }
-      if (isPavraAgentThread(input.targetThreadId)) {
+      if (isPavraAgentThread(input.targetThreadId) || isPavraWorkerThread(input.targetThreadId)) {
         return yield* new ThreadForkPlanError({
           sourceThreadId: input.sourceProjection.thread.id,
           targetThreadId: input.targetThreadId,

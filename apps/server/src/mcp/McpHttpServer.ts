@@ -129,11 +129,7 @@ import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import { PavraToolkit } from "./toolkits/pavra/tools.ts";
 import * as PavraHandlers from "./toolkits/pavra/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
-import {
-  isPavraAgentScope,
-  isPavraBlockedOrchestrationTool,
-  pavraOrchestrationDenied,
-} from "./pavraPolicy.ts";
+import { isPavraToolDeniedForScope, pavraOrchestrationDenied } from "./pavraPolicy.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -1606,9 +1602,9 @@ const layerPavraVisibility = McpServer.visibility(
   Effect.succeed(
     // Untraced: runs once per tool on every list request.
     Effect.fnUntraced(function* ({ method, target }: McpServer.MiddlewareOptions) {
-      if (method !== "tools/list" || !isPavraBlockedOrchestrationTool(target)) return true;
+      if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      return !isPavraAgentScope(Option.getOrUndefined(scope));
+      return !isPavraToolDeniedForScope(Option.getOrUndefined(scope), target);
     }),
   ),
   { global: true },
@@ -1756,11 +1752,11 @@ const isToolRegistrationEnabled = (
   toolName?: string,
 ): boolean => {
   const fiber = Fiber.getCurrent();
-  if (toolName !== undefined && isPavraBlockedOrchestrationTool(toolName)) {
+  if (toolName !== undefined) {
     const scope = fiber
       ? Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext)
       : undefined;
-    if (isPavraAgentScope(scope)) return false;
+    if (isPavraToolDeniedForScope(scope, toolName)) return false;
   }
   const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
   if (enabledWhen === undefined) return true;
@@ -1862,7 +1858,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
             new McpSchema.InvalidParams({ message: `Cannot invoke '${name}' via tool_call.` }),
           );
         }
-        if (isPavraAgentScope(invocation) && isPavraBlockedOrchestrationTool(name)) {
+        if (isPavraToolDeniedForScope(invocation, name)) {
           const denied = pavraOrchestrationDenied(name, invocation);
           const encoded = { _tag: denied._tag, code: denied.code, message: denied.message };
           return Effect.succeed(
@@ -1965,7 +1961,7 @@ const layerDeferredListing = McpServer.visibility(
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const currentScope = Option.getOrUndefined(scope);
-      if (isPavraAgentScope(currentScope) && isPavraBlockedOrchestrationTool(target)) {
+      if (isPavraToolDeniedForScope(currentScope, target)) {
         return false;
       }
       const providerSessionId = currentScope?.thread?.providerSessionId;

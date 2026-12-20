@@ -3,7 +3,7 @@ import {
   type EnvironmentId,
   isMovedThreadId,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   linkOriginIsFenced,
   MessageId,
   type OrchestratorMcpFailure,
@@ -346,7 +346,7 @@ const make = Effect.gen(function* () {
         .call(scope, ProjectToolkit.tools.t3_project_list, environmentId, { limit: 100, cursor })
         .pipe(Effect.mapError(fromRemote));
       for (const { id, title, workspaceRoot, repositoryIdentity } of page.projects) {
-        if (!isPavraAssistantProject(id) && repositoryIdentity?.canonicalKey === key) {
+        if (!isPavraInternalProject(id) && repositoryIdentity?.canonicalKey === key) {
           matchesById.set(id, { id, title, workspaceRoot });
         }
       }
@@ -373,7 +373,7 @@ const make = Effect.gen(function* () {
     requested: ProjectId | undefined,
   ) {
     if (requested !== undefined) {
-      if (isPavraAssistantProject(requested)) {
+      if (isPavraInternalProject(requested)) {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: "Threads cannot be moved into a Pavra assistant project.",
@@ -620,7 +620,7 @@ const make = Effect.gen(function* () {
     if (uncertain) recovering.set(threadId, handoff.handoffId);
     const scope = scopeFor(thread);
     const result = yield* Effect.gen(function* () {
-      if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+      if (isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId)) {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: "Pavra assistant threads cannot be moved to another machine.",
@@ -870,7 +870,7 @@ const make = Effect.gen(function* () {
       );
       if (
         isPavraAgentThread(records.thread.id) ||
-        isPavraAssistantProject(records.thread.projectId)
+        isPavraInternalProject(records.thread.projectId)
       ) {
         return yield* new ThreadHandoffError({
           reason: "refused",
@@ -1007,13 +1007,13 @@ const make = Effect.gen(function* () {
         .getThreadRecords(threadId, ["runs"], { messageRoles: [] })
         .pipe(Effect.mapError(notFound));
       const thread = records.thread;
-      if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+      if (isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId)) {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: "Pavra assistant threads cannot be moved to another machine.",
         });
       }
-      if (input.projectId !== undefined && isPavraAssistantProject(input.projectId)) {
+      if (input.projectId !== undefined && isPavraInternalProject(input.projectId)) {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: "Threads cannot be moved into a Pavra assistant project.",
@@ -1087,13 +1087,13 @@ const make = Effect.gen(function* () {
         .getThreadRecords(input.threadId, ["runs"])
         .pipe(Effect.mapError(notFound));
       const thread = records.thread;
-      if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+      if (isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId)) {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: "Pavra assistant threads cannot be moved to another machine.",
         });
       }
-      if (input.projectId !== undefined && isPavraAssistantProject(input.projectId)) {
+      if (input.projectId !== undefined && isPavraInternalProject(input.projectId)) {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: "Threads cannot be moved into a Pavra assistant project.",
@@ -1251,7 +1251,7 @@ const make = Effect.gen(function* () {
       const { thread } = yield* threads
         .getThreadRecords(threadId, [])
         .pipe(Effect.mapError(notFound));
-      if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+      if (isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId)) {
         return yield* new ThreadHandoffError({
           reason: "refused",
           message: "Pavra assistant threads cannot be adopted from another machine.",

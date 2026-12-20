@@ -9,6 +9,7 @@ import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
+  PAVRA_WORKER_THREAD_PREFIX,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -39,18 +40,23 @@ import * as McpSessionRegistry from "../../McpSessionRegistry.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell, threadsLayerFor } from "../../McpToolAccess.testkit.ts";
 import {
+  PAVRA_AGENT_ALLOWED_TOOLS,
   PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
   PAVRA_GOAL_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
+  PAVRA_WORKER_ALLOWED_TOOLS,
 } from "../../pavraPolicy.ts";
 import { threadNotFound } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "../attachment/tools.ts";
 import { HomeWidgetToolkit } from "../homeWidgets/tools.ts";
 import { EnvironmentToolkit } from "../environment/tools.ts";
+import { FeedbackToolkit } from "../feedback/tools.ts";
 import { OrchestratorToolkit } from "../orchestrator/tools.ts";
+import { PreviewControlsToolkit } from "../previewControls/tools.ts";
 import { ProjectToolkit } from "../project/tools.ts";
+import { ThemeToolkit } from "../theme/tools.ts";
 import { ThreadToolkit } from "../thread/tools.ts";
 import { WorkflowToolkit } from "../workflow/tools.ts";
 import { WorktreeToolkit } from "../worktree/tools.ts";
@@ -65,6 +71,8 @@ const spaceEditorThreadId = ThreadId.make(
   `${PAVRA_SIDE_CHAT_PREFIX}57c1cc11-1834-4a34-b0b7-6bb75d5e1022`,
 );
 const supervisorThreadId = ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}work-1`);
+const workerPrefixThreadId = ThreadId.make(`${PAVRA_WORKER_THREAD_PREFIX}sandbox-1`);
+const workerMetaThreadId = ThreadId.make("thread:pavra-worker-meta-1");
 const devThreadId = ThreadId.make("thread:dev-1");
 const targetThreadId = ThreadId.make("thread:target-1");
 const endedAssistantThreadId = ThreadId.make(`${PAVRA_ASSISTANT_THREAD_PREFIX}ended`);
@@ -82,6 +90,11 @@ const baseShells = new Map([
   [sideThreadId, liveThreadShell(sideThreadId, { runtimeMode: "approval-required" })],
   [spaceEditorThreadId, liveThreadShell(spaceEditorThreadId, { runtimeMode: "approval-required" })],
   [supervisorThreadId, liveThreadShell(supervisorThreadId, { runtimeMode: "approval-required" })],
+  [
+    workerPrefixThreadId,
+    liveThreadShell(workerPrefixThreadId, { runtimeMode: "approval-required" }),
+  ],
+  [workerMetaThreadId, liveThreadShell(workerMetaThreadId, { runtimeMode: "approval-required" })],
   [devThreadId, liveThreadShell(devThreadId, { runtimeMode: "full-access" })],
   [targetThreadId, liveThreadShell(targetThreadId, { runtimeMode: "approval-required" })],
   [
@@ -132,6 +145,7 @@ const threadScope = (
   threadId: ThreadId,
   options?: {
     readonly subagent?: boolean;
+    readonly pavraWorker?: boolean;
     readonly providerInstanceId?: ProviderInstanceId;
     readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
     readonly client?: McpInvocationContext.McpClientCaller;
@@ -144,6 +158,7 @@ const threadScope = (
     providerSessionId: `session:${threadId}`,
     providerInstanceId: options?.providerInstanceId ?? ProviderInstanceId.make("codex"),
     ...(options?.subagent === undefined ? {} : { subagent: options.subagent }),
+    ...(options?.pavraWorker === undefined ? {} : { pavraWorker: options.pavraWorker }),
   },
   client: options?.client,
   capabilities: options?.capabilities ?? new Set(["orchestration"]),
@@ -204,12 +219,14 @@ const probeConfig = {
   ],
 };
 
-const blockedProbeTools = Array.from(PAVRA_BLOCKED_ORCHESTRATION_TOOLS, (name) =>
-  Tool.make(name, {
-    ...probeConfig,
-    description: `Orchestration tool ${name}.`,
-  }),
-);
+const blockedProbeTools = Array.from(PAVRA_BLOCKED_ORCHESTRATION_TOOLS)
+  .filter((name) => name !== "t3_thread_organize")
+  .map((name) =>
+    Tool.make(name, {
+      ...probeConfig,
+      description: `Orchestration tool ${name}.`,
+    }),
+  );
 
 const allowedReadTool = Tool.make("local_read_probe", {
   ...probeConfig,
@@ -278,6 +295,7 @@ const makeProbeLayer = (executed: Array<string>, forwarded: Array<string>) => {
     ),
   };
   for (const name of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
+    if (name === "t3_thread_organize") continue;
     handlers[name] = McpToolAccess.reads(() =>
       Effect.sync(() => {
         executed.push(name);
@@ -347,6 +365,15 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       const endedAssistantCred = yield* registry.issue({
         threadId: endedAssistantThreadId,
         providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      const workerPrefixCred = yield* registry.issue({
+        threadId: workerPrefixThreadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      const workerMetaCred = yield* registry.issue({
+        threadId: workerMetaThreadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        pavraWorker: true,
       });
 
       const serverLayer = McpHttpServer.layerMcpTransport(
@@ -529,7 +556,13 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(assistantNames).toContain(PAVRA_TASK_TOOL_NAME);
       expect(assistantNames).toContain(PAVRA_GOAL_TOOL_NAME);
       expect(assistantNames).toContain(PAVRA_REMINDER_TOOL_NAME);
-      expect(assistantNames).toContain("local_read_probe");
+      expect(assistantNames).toContain(PAVRA_ROUTINE_TOOL_NAME);
+      expect(assistantNames).toContain("send_to_user");
+      // Strict explicit allowlist: non-allowlisted tools (including local_read_probe and orchestration tools) are hidden.
+      expect(assistantNames).not.toContain("local_read_probe");
+      for (const name of assistantNames) {
+        expect(PAVRA_AGENT_ALLOWED_TOOLS.has(name), name).toBe(true);
+      }
       for (const tool of [
         "t3_thread_read",
         "t3_thread_wait",
@@ -542,9 +575,62 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         expect(assistantNames).not.toContain(tool);
         expect(sideTools).not.toContain(tool);
       }
-      expect(assistantNames).toContain("send_to_user");
       for (const blocked of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
         expect(assistantNames).not.toContain(blocked);
+      }
+
+      // Dedicated Worker MCP Policy: both prefix-based and metadata-tagged (`pavraWorker: true`) workers
+      // are restricted to PAVRA_WORKER_ALLOWED_TOOLS (zero orchestration, cross-project/thread, or pavra_* tools).
+      for (const workerCred of [workerPrefixCred, workerMetaCred]) {
+        const worker = yield* openSession(workerCred.config.authorizationHeader);
+        const workerDeferred = yield* openSession(
+          workerCred.config.authorizationHeader,
+          "deferred",
+        );
+        const workerProxy = yield* openSession(
+          workerCred.config.authorizationHeader,
+          "deferred-proxy",
+        );
+        const workerNames = (yield* worker.listTools).map((tool) => tool.name);
+        expect(workerNames).toContain("send_to_user");
+        for (const name of workerNames) {
+          expect(PAVRA_WORKER_ALLOWED_TOOLS.has(name), name).toBe(true);
+        }
+        for (const forbidden of [
+          PAVRA_TASK_TOOL_NAME,
+          PAVRA_GOAL_TOOL_NAME,
+          PAVRA_REMINDER_TOOL_NAME,
+          PAVRA_ROUTINE_TOOL_NAME,
+          "local_read_probe",
+          ...PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
+        ]) {
+          expect(workerNames).not.toContain(forbidden);
+        }
+        expect((yield* workerDeferred.listTools).map((t) => t.name).sort()).toEqual([
+          "tool_search",
+        ]);
+        expect((yield* workerProxy.listTools).map((t) => t.name).sort()).toEqual([
+          "tool_call",
+          "tool_search",
+        ]);
+        expect(
+          (yield* workerProxy.call("tool_search", { query: "delegate_task project thread pavra" }))
+            .result?.structuredContent,
+        ).toEqual({ tools: [] });
+        for (const denied of [
+          PAVRA_TASK_TOOL_NAME,
+          "delegate_task",
+          "t3_project_list",
+          "t3_thread_read",
+          "t3_environment_links",
+          "schedule_task",
+          "t3_mcp_server_update",
+        ]) {
+          const directCall = yield* worker.call(denied, {});
+          expect(directCall.result?.isError === true || directCall.error !== undefined).toBe(true);
+          const proxyCall = yield* workerProxy.call("tool_call", { name: denied, arguments: {} });
+          expect(proxyCall.result?.isError === true || proxyCall.error !== undefined).toBe(true);
+        }
       }
 
       const supervisorNames = (yield* supervisor.listTools).map((tool) => tool.name);
@@ -572,7 +658,6 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         "constraints",
         "content",
         "expectedRevision",
-        "fileNames",
         "machineId",
         "model",
         "projectId",
@@ -583,6 +668,11 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         "verbatimUserExcerpt",
         "workerName",
       ]);
+      expect(properties).not.toContain("fileNames");
+      const routineTool = assistantTools.find((tool) => tool.name === PAVRA_ROUTINE_TOOL_NAME);
+      expect(Object.keys(routineTool?.inputSchema?.properties ?? {})).toEqual(
+        expect.arrayContaining(["projectId", "workerName"]),
+      );
 
       expect((yield* assistantDeferred.listTools).map((t) => t.name).sort()).toEqual([
         PAVRA_GOAL_TOOL_NAME,
@@ -695,6 +785,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       expect(devNames).toContain("t3_thread_launch");
       expect((yield* devProxy.listTools).map((t) => t.name).sort()).toEqual([
         "delegate_task",
+        "orchestrator_capabilities",
         "task_status",
         "tool_call",
         "tool_search",
@@ -728,7 +819,8 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         message: `ok:${assistantThreadId}:notify`,
       });
 
-      const assignRes = yield* supervisorProxy.call("tool_call", {
+      // Legacy supervisor-only `assign`/`report`/`fileNames` actions are omitted from advertised pavra_task schema.
+      const legacyAssignRes = yield* supervisorProxy.call("tool_call", {
         name: PAVRA_TASK_TOOL_NAME,
         arguments: {
           action: "assign",
@@ -738,9 +830,20 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
           text: "Run tests",
         },
       });
-      expect(assignRes.result?.isError).not.toBe(true);
-      expect(assignRes.result?.structuredContent).toEqual({
-        message: `ok:${supervisorThreadId}:assign`,
+      expect(legacyAssignRes.result?.isError === true || legacyAssignRes.error !== undefined).toBe(
+        true,
+      );
+
+      const statusRes = yield* supervisorProxy.call("tool_call", {
+        name: PAVRA_TASK_TOOL_NAME,
+        arguments: {
+          action: "status",
+          taskId: "task-42",
+        },
+      });
+      expect(statusRes.result?.isError).not.toBe(true);
+      expect(statusRes.result?.structuredContent).toEqual({
+        message: `ok:${supervisorThreadId}:status`,
       });
 
       expect(dispatchCalls).toEqual([
@@ -756,11 +859,8 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         {
           callerThreadId: supervisorThreadId,
           input: {
-            action: "assign",
+            action: "status",
             taskId: "task-42",
-            projectId: "proj-1",
-            requestId: "req-2",
-            text: "Run tests",
           },
         },
       ]);
@@ -997,23 +1097,17 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         text: "test",
         fileNames: ["test.log"],
       });
-      yield* supervisor.call(PAVRA_TASK_TOOL_NAME, {
-        action: "report",
-        taskId: "task-42",
-        text: "verified",
-        fileNames: ["../test.log"],
-      });
-      expect(dispatchCalls).toHaveLength(beforeProposing);
-      yield* supervisor.call(PAVRA_TASK_TOOL_NAME, {
+      // Legacy supervisor-only `report` + `fileNames` are omitted from the advertised pavra_task schema.
+      const legacyReportRes = yield* supervisor.call(PAVRA_TASK_TOOL_NAME, {
         action: "report",
         taskId: "task-42",
         text: "verified",
         fileNames: ["test.log"],
       });
-      expect(dispatchCalls.at(-1)).toMatchObject({
-        callerThreadId: supervisorThreadId,
-        input: { action: "report", fileNames: ["test.log"] },
-      });
+      expect(legacyReportRes.result?.isError === true || legacyReportRes.error !== undefined).toBe(
+        true,
+      );
+      expect(dispatchCalls).toHaveLength(beforeProposing);
 
       const proxyBlocked = yield* supervisorProxy.call("tool_call", {
         name: "delegate_task",
@@ -1380,25 +1474,46 @@ it.effect(
       expect(executed).toEqual([]);
       expect(forwarded).toEqual([]);
 
-      expect(yield* callTool("local_read_probe", threadScope(assistantThreadId), {})).toEqual({
-        ran: "local_read_probe",
-      });
+      // Non-allowlisted tools (local_read_probe, t3_thread_organize) are denied on Pavra assistant/supervisor threads,
+      // while explicitly allowlisted tools (send_to_user) remain permitted.
+      expect(yield* callTool("local_read_probe", threadScope(assistantThreadId), {})).toMatchObject(
+        { code: "capability_denied" },
+      );
       expect(
         yield* callTool("local_read_probe", threadScope(assistantThreadId), {
           environmentId: localEnv,
         }),
-      ).toEqual({ ran: "local_read_probe" });
-      expect(yield* callTool("t3_thread_organize", threadScope(assistantThreadId), {})).toEqual({
-        ran: "t3_thread_organize",
-      });
+      ).toMatchObject({ code: "capability_denied" });
+      expect(
+        yield* callTool("t3_thread_organize", threadScope(assistantThreadId), {}),
+      ).toMatchObject({ code: "capability_denied" });
       expect(
         yield* callTool("t3_thread_organize", threadScope(supervisorThreadId), {
           threadId: supervisorThreadId,
         }),
-      ).toEqual({ ran: "t3_thread_organize" });
+      ).toMatchObject({ code: "capability_denied" });
       expect(yield* callTool("send_to_user", threadScope(assistantThreadId), {})).toEqual({
         ran: "send_to_user",
       });
+
+      // Pavra workers (by prefix or pavraWorker credential metadata) are denied all orchestration and cross-thread tools.
+      const workerScopes: ReadonlyArray<McpInvocationContext.McpInvocationScope> = [
+        threadScope(workerPrefixThreadId),
+        threadScope(workerMetaThreadId, { pavraWorker: true }),
+      ];
+      for (const workerScope of workerScopes) {
+        for (const toolName of PAVRA_BLOCKED_ORCHESTRATION_TOOLS) {
+          expect(yield* callTool(toolName, workerScope, {})).toMatchObject({
+            code: "capability_denied",
+          });
+        }
+        expect(yield* callTool("local_read_probe", workerScope, {})).toMatchObject({
+          code: "capability_denied",
+        });
+        expect(yield* callTool("send_to_user", workerScope, {})).toEqual({
+          ran: "send_to_user",
+        });
+      }
 
       const dev = threadScope(devThreadId);
       expect(yield* callTool("t3_thread_organize", dev, { threadId: sideThreadId })).toMatchObject({
@@ -1440,7 +1555,10 @@ it("matches real registered T3 orchestration tool names in PAVRA_BLOCKED_ORCHEST
     ...Object.keys(ProjectToolkit.tools),
     ...Object.keys(AttachmentToolkit.tools),
     ...Object.keys(EnvironmentToolkit.tools),
+    ...Object.keys(FeedbackToolkit.tools),
     ...Object.keys(HomeWidgetToolkit.tools),
+    ...Object.keys(PreviewControlsToolkit.tools),
+    ...Object.keys(ThemeToolkit.tools),
     ...Object.keys(WorktreeToolkit.tools),
     ...Object.keys(WorkflowToolkit.tools),
   ]);

@@ -112,10 +112,11 @@ function isInternalPavraWorkerLaunch(input: ThreadLaunchInput): boolean {
     input.workspaceStrategy.type === "root" &&
     input.threadId !== undefined &&
     isPavraWorkerThread(input.threadId) &&
-    input.pavraWorker !== undefined &&
-    (input.pavraWorker.kind === "sandbox"
-      ? isPavraWorkerProject(input.projectId)
-      : !isPavraInternalProject(input.projectId))
+    (input.pavraWorker === undefined
+      ? !isPavraInternalProject(input.projectId)
+      : input.pavraWorker.kind === "sandbox"
+        ? isPavraWorkerProject(input.projectId)
+        : !isPavraInternalProject(input.projectId))
   );
 }
 
@@ -1602,7 +1603,8 @@ const make = Effect.gen(function* () {
         !allowPavraHomeLaunch &&
         !allowPavraWorkerLaunch &&
         (isPavraInternalProject(request.projectId) ||
-          (request.threadId !== undefined && isPavraAgentThread(request.threadId)) ||
+          (request.threadId !== undefined &&
+            (isPavraAgentThread(request.threadId) || isPavraWorkerThread(request.threadId))) ||
           request.pavraWorker !== undefined)
       ) {
         return yield* mapError(

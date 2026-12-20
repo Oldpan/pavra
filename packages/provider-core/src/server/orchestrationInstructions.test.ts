@@ -125,4 +125,37 @@ describe("T3 device instructions", () => {
     assert.include(withProxy, "tool_call({ name, arguments })");
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
   });
+
+  it("omits T3 coding, orchestration, browser, and device instructions on Pavra Personal Assistant threads", () => {
+    const acpText = t3AcpPromptWithInstructions({
+      prompt: "Good morning.",
+      state: {
+        interactionMode: "default",
+        hasT3Mcp: true,
+        hasDeviceTools: true,
+        hasBrowserTools: true,
+        toolExposure: "deferred-proxy",
+        pavraAgent: true,
+      },
+    });
+    assert.include(acpText, "Good morning.");
+    assert.include(acpText, "tool_search");
+    assert.notInclude(acpText, "orchestrator_capabilities");
+    assert.notInclude(acpText, "delegate_task");
+    assert.notInclude(acpText, "## T3 Code browser");
+    assert.notInclude(acpText, "## T3 Code devices");
+
+    assert.isUndefined(t3OrchestrationSystemPrompt(true, true, true, { pavraAgent: true }));
+    const openCodeText = t3OrchestrationPrompt({
+      prompt: "Check weather.",
+      hasT3Mcp: true,
+      hasDeviceTools: true,
+      hasBrowserTools: true,
+      orchestrationDelivered: false,
+      deviceInstructionsDelivered: false,
+      browserInstructionsDelivered: false,
+      pavraAgent: true,
+    });
+    assert.equal(openCodeText, "Check weather.");
+  });
 });

@@ -132,6 +132,7 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       if (!input.name || !input.relay || !input.role) {
         throw new Error("Missing required init options.");
       }
+      const projects = input.projects ? [...input.projects] : [];
       const fresh = {
         version: 1,
         name: input.name,
@@ -139,7 +140,8 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
         relayUrl: input.relay,
         secretKey: randomHex32(),
         registrationKey: randomHex32(),
-        projects: input.projects ? [...input.projects] : [],
+        projects,
+        ...(projects.length > 0 ? { grantsVersion: 2 as const } : {}),
         members: [],
       };
       parseNetwork(JSON.stringify(fresh));
@@ -199,6 +201,7 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
     const next = JSON.parse(original) as Record<string, unknown>;
     if (input.action === "projects") {
       next.projects = input.projects ? [...input.projects] : [];
+      next.grantsVersion = 2;
     } else if (
       input.action === "invite" &&
       config.role === "member" &&

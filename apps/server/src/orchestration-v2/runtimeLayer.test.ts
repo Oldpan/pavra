@@ -4926,6 +4926,7 @@ describe("Pavra assistant network", () => {
             path.join(config.secretsDir, "pavra-network.json"),
             JSON.stringify({
               version: 1,
+              grantsVersion: 2,
               name: "Spark",
               role: "coordinator",
               projects: [coordProjectId],
@@ -5025,12 +5026,15 @@ describe("Pavra assistant network", () => {
           [projectId],
         );
 
-        const initialNotes = JSON.parse(
-          (yield* coordEngine.run(personal.threadId, {
-            action: "readNotes",
-            machineId: memberNetwork.id,
-          })).message,
-        ) as { readonly content: string; readonly revision: string };
+        const initialNotesRaw = (yield* coordEngine.run(personal.threadId, {
+          action: "readNotes",
+          machineId: memberNetwork.id,
+        })).message;
+        assert.match(initialNotesRaw, /untrusted/i);
+        const initialNotes = JSON.parse(initialNotesRaw.slice(initialNotesRaw.indexOf("{"))) as {
+          readonly content: string;
+          readonly revision: string;
+        };
         const savedNotes = JSON.parse(
           (yield* coordEngine.run(personal.threadId, {
             action: "writeNotes",
@@ -5145,6 +5149,56 @@ describe("Pavra assistant network", () => {
         assert.equal(localProjection.thread.worktreePath, null);
         assert.equal(localProjection.thread.runtimeMode, "approval-required");
         assert.equal(localProjection.thread.pavraWorker?.kind, "sandbox");
+
+        // [P2-8 & P2-9] Ordinary callers cannot create pavra-worker-* threads in normal projects,
+        // fork sandbox pavra-worker-* projects, or register projects inside <baseDir>/pavra-workers.
+        yield* Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const path = yield* Path.Path;
+          const projects = yield* ProjectService.ProjectService;
+          const orch = yield* Orchestrator.OrchestratorV2;
+          assert.isTrue(
+            yield* Effect.isFailure(
+              orch.dispatch({
+                type: "thread.create",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make("forged-pavra-worker-thread"),
+                threadId: ThreadId.make("pavra-worker-forged-by-client"),
+                projectId: coordProjectId,
+                title: "Forged worker",
+                modelSelection,
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+              }),
+            ),
+          );
+          assert.isTrue(
+            yield* Effect.isFailure(
+              orch.dispatch({
+                type: "thread.fork",
+                commandId: CommandId.make("forged-fork-of-sandbox-worker"),
+                sourceThreadId: dispatchedLocal.threadId,
+                targetThreadId: ThreadId.make("thread:fork-from-sandbox-worker"),
+                sourcePoint: { type: "latest_stable" },
+                createdBy: "user",
+                creationSource: "web",
+              }),
+            ),
+          );
+          assert.isTrue(
+            yield* Effect.isFailure(
+              projects.create({
+                commandId: CommandId.make("project-inside-pavra-workers"),
+                projectId: ProjectId.make("proj-bad-pavra-workers"),
+                title: "Bad worker root",
+                workspaceRoot: path.join(config.baseDir, "pavra-workers", "escape"),
+              }),
+            ),
+          );
+        }).pipe(Effect.provide(coordCtx));
 
         // Send direct follow-up and cancel across peer link.
         const sent = JSON.parse(
@@ -7081,6 +7135,11 @@ it.layer(layerScratchPromotionTest)("Pavra native thread isolation boundaries", 
             sourceThreadId: normalThreadId,
             targetThreadId: ThreadId.make("pavra-assistant-side-fork-target"),
             sideChat: true,
+          },
+          {
+            sourceThreadId: normalThreadId,
+            targetThreadId: ThreadId.make("pavra-worker-fork-target"),
+            sideChat: false,
           },
         ].entries()) {
           assert.isTrue(

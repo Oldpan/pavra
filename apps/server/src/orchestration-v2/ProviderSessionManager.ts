@@ -4,6 +4,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   isOrchestrationV2WorkActive,
+  isPavraWorkerThread,
   ModelSelection,
   type OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -864,9 +865,15 @@ export const layerWithOptions = (
             if (Option.getOrElse(backgroundWait, () => false)) {
               capabilities.add("background-wait");
             }
-            const subagent = yield* projectionStore.getThread(threadId).pipe(
-              Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-              Effect.orElseSucceed(() => false),
+            const { subagent, pavraWorker } = yield* projectionStore.getThread(threadId).pipe(
+              Effect.map((thread) => ({
+                subagent: thread.lineage.relationshipToParent === "subagent",
+                pavraWorker: thread.pavraWorker !== undefined || isPavraWorkerThread(threadId),
+              })),
+              Effect.orElseSucceed(() => ({
+                subagent: false,
+                pavraWorker: isPavraWorkerThread(threadId),
+              })),
             );
             const existing = yield* mcpSessions.read(threadId);
             if (existing !== undefined) {
@@ -893,7 +900,8 @@ export const layerWithOptions = (
                 (Option.isNone(backgroundWait) ||
                   resolved.capabilities.has("background-wait") === backgroundWait.value) &&
                 // A credential issued while the lineage read failed is replaced once it works.
-                (resolved.thread.subagent === true) === subagent
+                (resolved.thread.subagent === true) === subagent &&
+                (resolved.thread.pavraWorker === true) === pavraWorker
               ) {
                 // The credential stays; the user's tools are re-read on
                 // every prepare so a reopened process picks up an edit. Routing reads the
@@ -938,6 +946,7 @@ export const layerWithOptions = (
               browserToolsAvailable,
               capabilities,
               subagent,
+              pavraWorker,
             });
             yield* mcpSessions.set({
               ...credential.config,

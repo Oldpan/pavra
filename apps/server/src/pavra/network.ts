@@ -16,6 +16,9 @@ const NetworkFile = Schema.Struct({
   secretKey: secret,
   registrationKey: secret,
   projects: Schema.Array(Schema.String),
+  // Explicit v2 grants flag prevents legacy coordinator `projects` from silently activating
+  // on upgrade; `pavra machine projects` writes `grantsVersion: 2`.
+  grantsVersion: Schema.optionalKey(Schema.Literal(2)),
   // A member accepts only messages authenticated by its coordinator (task delivery and,
   // unless opted out via `pavra-client-pairing.json` / `pavra machine pairing off`,
   // coordinator-brokered client pairing). A relay credential has no authority to deliver
@@ -78,7 +81,14 @@ export function parseNetwork(
     return { ...member, id: machineId, endpoint };
   });
   // Both coordinator and member hosts enforce explicit local project grants for direct workers.
-  const projects = config.projects;
+  // Legacy coordinator files without `grantsVersion: 2` stay fail-closed (`projects: []`) until
+  // the owner explicitly authorizes projects with `pavra machine projects`.
+  const projects =
+    config.role === "coordinator"
+      ? config.grantsVersion === 2
+        ? config.projects
+        : []
+      : config.projects;
   const allowClientPairing =
     config.role === "member" ? (options?.allowClientPairing ?? true) : false;
   return {

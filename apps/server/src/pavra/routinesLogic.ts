@@ -110,6 +110,9 @@ function routineSpecFingerprint(spec: PavraRoutineSpec) {
     spec.schedule.startAt,
     spec.schedule.timeZone,
     spec.schedule.repeat,
+    ...(spec.projectId !== undefined || spec.workerName !== undefined
+      ? [spec.projectId ?? "", spec.workerName ?? ""]
+      : []),
   );
 }
 
@@ -164,6 +167,8 @@ export function projectSnapshot(
         machineId: row.machineId,
         text: row.text,
         schedule: row.schedule,
+        ...(row.projectId !== undefined ? { projectId: row.projectId } : {}),
+        ...(row.workerName !== undefined ? { workerName: row.workerName } : {}),
         nextAt: row.nextAt,
         paused: row.paused,
         runs: row.runs,
@@ -262,6 +267,8 @@ export function proposeRoutine(
     machineId: input.machineId,
     text: input.text,
     schedule: input.schedule,
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.workerName !== undefined ? { workerName: input.workerName } : {}),
     createdAt: nowIso,
   };
   return {
@@ -311,6 +318,8 @@ export function applyRoutineChange(
       existing.machineId === change.machineId &&
       existing.machineName === machine.name &&
       existing.text === change.text &&
+      existing.projectId === change.projectId &&
+      existing.workerName === change.workerName &&
       sameSchedule(existing.schedule, change.schedule) &&
       existing.nextAt === change.schedule.startAt
     ) {
@@ -338,6 +347,8 @@ export function applyRoutineChange(
       machineId: change.machineId,
       text: change.text,
       schedule: change.schedule,
+      ...(change.projectId !== undefined ? { projectId: change.projectId } : {}),
+      ...(change.workerName !== undefined ? { workerName: change.workerName } : {}),
       nextAt: change.schedule.startAt,
       paused: false,
       runs: existing?.runs ?? [],
@@ -431,6 +442,8 @@ export function applyRoutineChange(
       machineId: entry.proposal.machineId,
       text: entry.proposal.text,
       schedule: entry.proposal.schedule,
+      ...(entry.proposal.projectId !== undefined ? { projectId: entry.proposal.projectId } : {}),
+      ...(entry.proposal.workerName !== undefined ? { workerName: entry.proposal.workerName } : {}),
       nextAt: entry.proposal.schedule.startAt,
       paused: false,
       runs: [],

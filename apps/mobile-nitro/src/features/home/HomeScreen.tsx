@@ -242,6 +242,7 @@ type Rows = {
   shelf: {
     readonly kind: ShelfKind;
     readonly count: number;
+    readonly attention?: boolean;
     readonly expanded: boolean;
     readonly onToggle: () => void;
     readonly sidebarPane: boolean;
@@ -287,6 +288,7 @@ const chatRenderers: ListRenderers<Rows> = {
     <ShelfHeader
       kind={item.data.kind}
       count={item.data.count}
+      attention={item.data.attention}
       expanded={item.data.expanded}
       onToggle={item.data.onToggle}
       sidebarPane={item.data.sidebarPane}
@@ -998,6 +1000,7 @@ function ChatsContent() {
         pendingTasks,
         projectFolders: layout.projectFolders,
         assistantWorkerCount: layout.assistantWorkerCount,
+        assistantWorkerNeedsAttention: layout.assistantWorkerNeedsAttention,
         assistantTasksShelfExpanded,
         assistantTasksShelfHeaderIndex: layout.assistantTasksShelfHeaderIndex,
         workingCount: layout.workingCount,
@@ -1514,6 +1517,9 @@ function ChatsContent() {
           data: {
             kind,
             count: entry.count,
+            ...(entry.type === "list-assistant-tasks-shelf" && entry.attention === true
+              ? { attention: true }
+              : {}),
             expanded: entry.expanded,
             onToggle: () => toggleShelf(kind),
             sidebarPane: inSidebar,

@@ -2,6 +2,7 @@ import {
   isPavraAgentThread,
   isPavraPersonalThread,
   isPavraSideChat,
+  isPavraWorkerThread,
   OrchestratorMcpFailure,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -14,28 +15,77 @@ export const PAVRA_REMINDER_TOOL_NAME = "pavra_reminder";
 export const PAVRA_ROUTINE_TOOL_NAME = "pavra_routine";
 
 /**
- * T3 orchestration, cross-machine, and thread-lifecycle tools that Pavra personal assistant and
- * supervisor threads must not invoke directly so hierarchy and approvals stay inside `pavra_task`.
+ * Explicit allowlist of MCP tools exposed to Pavra Personal Assistant (and legacy supervisor)
+ * threads. Everything outside this set (coding/PR/Issue/Device/Preview/Orchestrator/Theme/Widget
+ * tools) is hidden from discovery and refused on execution so context stays bounded and
+ * project/machine boundaries stay strictly inside `pavra_task`.
+ */
+export const PAVRA_AGENT_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  PAVRA_TASK_TOOL_NAME,
+  PAVRA_GOAL_TOOL_NAME,
+  PAVRA_REMINDER_TOOL_NAME,
+  PAVRA_ROUTINE_TOOL_NAME,
+  "send_to_user",
+  "request_secret",
+  "html_preview",
+  "html_render",
+  "t3_attachment_prepare_upload",
+  "t3_attachment_discard",
+  "tool_search",
+  "tool_call",
+]);
+
+/**
+ * Explicit allowlist of MCP tools exposed to Pavra-dispatched worker threads. Blocks ALL T3
+ * orchestration, cross-project, cross-thread, environment, schedule, MCP-server-update, preview,
+ * device, PR/issue, and `pavra_*` tools so a worker cannot bypass Pavra's project allowlist or
+ * inspect other threads/projects.
+ */
+export const PAVRA_WORKER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  "send_to_user",
+  "request_secret",
+  "html_preview",
+  "html_render",
+  "t3_attachment_prepare_upload",
+  "t3_attachment_discard",
+  "tool_search",
+  "tool_call",
+]);
+
+/**
+ * T3 orchestration, cross-machine, and thread-lifecycle tools blocked on Pavra assistant and
+ * worker threads (kept exported for policy verification tests).
  */
 export const PAVRA_BLOCKED_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
+  "orchestrator_capabilities",
   // Generic history and project tools can return other chats' text or project settings.
   "t3_thread_search",
   "t3_thread_read",
   "t3_thread_list",
   "t3_thread_wait",
   "t3_thread_configure",
+  "t3_thread_update",
+  "t3_thread_organize",
+  "t3_thread_group",
   "t3_pending_request",
   "t3_queue",
+  "t3_background_wait",
+  "t3_submit_output",
   "t3_project_list",
   "t3_project_read",
   "t3_project_create",
   "t3_project_update",
   "t3_project_delete",
   "t3_project_clone",
-  // Home widgets are shared across an environment, outside the current conversation.
+  // Home widgets, themes, and environment feedback are shared outside the current conversation.
   "t3_widget_list",
   "t3_widget_set",
   "t3_widget_delete",
+  "t3_theme_read",
+  "t3_theme_set",
+  "t3_feedback",
+  "t3_preview_list",
+  "t3_preview_close",
   "t3_worktree_list",
   "t3_worktree_status",
   "list_scheduled_tasks",
@@ -69,20 +119,39 @@ export const PAVRA_BLOCKED_ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set([
 export const isPavraAgentScope = (scope: McpInvocationScope | undefined): boolean =>
   scope?.thread !== undefined && isPavraAgentThread(scope.thread.threadId);
 
-export const isPavraBlockedOrchestrationTool = (toolName: string): boolean =>
-  PAVRA_BLOCKED_ORCHESTRATION_TOOLS.has(toolName);
+export const isPavraWorkerScope = (scope: McpInvocationScope | undefined): boolean =>
+  scope?.thread !== undefined &&
+  (scope.thread.pavraWorker === true || isPavraWorkerThread(scope.thread.threadId));
+
+export const isPavraToolDeniedForScope = (
+  scope: McpInvocationScope | undefined,
+  toolName: string,
+): boolean => {
+  if (isPavraAgentScope(scope)) {
+    return !PAVRA_AGENT_ALLOWED_TOOLS.has(toolName);
+  }
+  if (isPavraWorkerScope(scope)) {
+    return !PAVRA_WORKER_ALLOWED_TOOLS.has(toolName);
+  }
+  return false;
+};
 
 export function canAccessPavraThread(scope: McpInvocationScope, target: ThreadId) {
   return (
-    scope.thread?.threadId === target || (!isPavraAgentThread(target) && !isPavraAgentScope(scope))
+    scope.thread?.threadId === target ||
+    (!isPavraAgentThread(target) &&
+      !isPavraWorkerThread(target) &&
+      !isPavraAgentScope(scope) &&
+      !isPavraWorkerScope(scope))
   );
 }
 
 export const pavraOrchestrationDenied = (toolName: string, scope: McpInvocationScope) =>
   new OrchestratorMcpFailure({
     code: "capability_denied",
-    message:
-      scope.thread && isPavraSideChat(scope.thread.threadId)
+    message: isPavraWorkerScope(scope)
+      ? `This Pavra worker cannot use \`${toolName}\`. Stay inside your assigned workspace and reply directly when finished.`
+      : scope.thread && isPavraSideChat(scope.thread.threadId)
         ? `This side chat cannot use \`${toolName}\`. Stay in the current conversation; use \`${PAVRA_TASK_TOOL_NAME}\` for machine tasks, or \`${PAVRA_GOAL_TOOL_NAME}\` and \`${PAVRA_REMINDER_TOOL_NAME}\` for goals and reminders.`
         : scope.thread && isPavraPersonalThread(scope.thread.threadId)
           ? `This Pavra assistant cannot use \`${toolName}\`. Use \`${PAVRA_TASK_TOOL_NAME}\` for machine tasks, or \`${PAVRA_GOAL_TOOL_NAME}\` and \`${PAVRA_REMINDER_TOOL_NAME}\` for goals and reminders.`

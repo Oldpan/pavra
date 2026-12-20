@@ -37,12 +37,12 @@ export interface MobilePavraCoordinatorTarget {
   readonly connected: boolean;
 }
 
-export interface MobilePavraSupervisorTarget {
-  readonly environmentId: EnvironmentId;
-  readonly machineName: string;
-  readonly machineRole: "member";
-  readonly supervisorThreadId: ThreadId;
-  readonly connected: boolean;
+export interface ResolvedMobilePavraTargets {
+  readonly mode: "bound" | "standalone";
+  readonly personalTargets: ReadonlyArray<MobilePavraPersonalTarget>;
+  readonly coordinators: ReadonlyArray<MobilePavraCoordinatorTarget>;
+  readonly coordinatorOffline: boolean;
+  readonly offlineCoordinatorName: string | null;
 }
 
 export interface MobilePavraThreadMemoryTarget {
@@ -50,15 +50,6 @@ export interface MobilePavraThreadMemoryTarget {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly label: string;
-}
-
-export interface ResolvedMobilePavraTargets {
-  readonly mode: "bound" | "standalone";
-  readonly personalTargets: ReadonlyArray<MobilePavraPersonalTarget>;
-  readonly coordinators: ReadonlyArray<MobilePavraCoordinatorTarget>;
-  readonly coordinatorOffline: boolean;
-  readonly offlineCoordinatorName: string | null;
-  readonly visibleSupervisors: ReadonlyArray<MobilePavraSupervisorTarget>;
 }
 
 function resolveCoordinatorHost(
@@ -90,7 +81,6 @@ export function resolveMobilePavraTargets(input: {
   );
 
   if (boundEntries.length > 0) {
-    const supervisors: Array<MobilePavraSupervisorTarget> = [];
     const coordinators: Array<MobilePavraCoordinatorTarget> = [];
     const connectedCoordinators: Array<MobilePavraPersonalTarget> = [];
     let offlineCoordinatorName: string | null = null;
@@ -114,23 +104,8 @@ export function resolveMobilePavraTargets(input: {
         } else if (offlineCoordinatorName === null) {
           offlineCoordinatorName = host.name;
         }
-        continue;
       }
-      const member = resolveMemberMachine(entry.serverConfig);
-      if (member === null) continue;
-      supervisors.push({
-        environmentId: entry.environmentId,
-        machineName: member.name,
-        machineRole: "member",
-        supervisorThreadId: member.supervisorThreadId,
-        connected,
-      });
     }
-
-    const selectedSupervisor =
-      input.selectedEnvironmentId !== null
-        ? supervisors.find((entry) => entry.environmentId === input.selectedEnvironmentId)
-        : undefined;
 
     return {
       mode: "bound",
@@ -139,7 +114,6 @@ export function resolveMobilePavraTargets(input: {
       coordinators,
       coordinatorOffline: connectedCoordinators.length === 0,
       offlineCoordinatorName: connectedCoordinators.length === 0 ? offlineCoordinatorName : null,
-      visibleSupervisors: selectedSupervisor ? [selectedSupervisor] : supervisors,
     };
   }
 
@@ -163,7 +137,6 @@ export function resolveMobilePavraTargets(input: {
     coordinators: [],
     coordinatorOffline: false,
     offlineCoordinatorName: null,
-    visibleSupervisors: [],
   };
 }
 
@@ -226,10 +199,6 @@ export function resolveMobileThreadMemoryTarget(input: {
 
 export function buildPersonalOpenRequest(initialTitle: string): PavraAssistantRequest {
   return { action: "open", role: "personal", initialTitle };
-}
-
-export function buildSupervisorOpenRequest(): PavraAssistantRequest {
-  return { action: "open", role: "supervisor" };
 }
 
 export function buildMemoryReadRequest(role: PavraAgentRole): PavraAssistantRequest {

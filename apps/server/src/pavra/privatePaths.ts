@@ -30,11 +30,14 @@ export const resolvePavraProtectedRoots = Effect.fnUntraced(function* (input: {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly stateDir: string;
+  readonly baseDir?: string | undefined;
   readonly pavraWorkspaceRoots: ReadonlyArray<string>;
 }): Effect.fn.Return<ReadonlyArray<ResolvedPavraRoot>> {
-  const { fileSystem, path, stateDir, pavraWorkspaceRoots } = input;
+  const { fileSystem, path, stateDir, baseDir, pavraWorkspaceRoots } = input;
   const uniqueRoots = new Set<string>([
     path.resolve(stateDir, "pavra"),
+    path.resolve(stateDir, "secrets"),
+    ...(baseDir === undefined ? [] : [path.resolve(baseDir, "pavra-workers")]),
     ...pavraWorkspaceRoots.map((root) => path.resolve(root)),
   ]);
   return yield* Effect.forEach([...uniqueRoots], (resolved) =>

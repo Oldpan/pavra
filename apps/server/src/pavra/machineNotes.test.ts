@@ -85,4 +85,40 @@ describe("machineNotesStore", () => {
     await expect(store.read()).rejects.toThrow();
     await expect(store.write("attempt")).rejects.toThrow();
   });
+
+  it("allows owner write recovery on pre-existing bad-mode or oversized regular files while rejecting hardlinks and directories", async () => {
+    const stateDir = await makeStateDir();
+    const store = machineNotesStore(stateDir);
+    await NodeFSP.mkdir(NodePath.dirname(store.filePath), { recursive: true, mode: 0o700 });
+
+    // Pre-existing regular file with loose permissions and oversized contents.
+    await NodeFSP.writeFile(store.filePath, "y".repeat(PAVRA_MEMORY_CHARS + 500), { mode: 0o644 });
+    if (NodePath.sep === "/") {
+      await NodeFSP.chmod(store.filePath, 0o644);
+    }
+
+    // Read still rejects the unsafe/oversized file, while explicit owner write recovers cleanly to 0o600.
+    await expect(store.read()).rejects.toThrow();
+    const recovered = await store.write("# Recovered\n- host: ok\n");
+    expect(recovered.conflict).toBe(false);
+    expect(recovered.content).toBe("# Recovered\n- host: ok\n");
+    const recoveredStat = await NodeFSP.lstat(store.filePath);
+    if (NodePath.sep === "/") {
+      expect(recoveredStat.mode & 0o777).toBe(0o600);
+    }
+    expect(await store.read()).toEqual(recovered);
+
+    // Hardlinks remain rejected on both read and write.
+    const hardlinkAlias = NodePath.join(stateDir, "hardlink-alias.md");
+    await NodeFSP.link(store.filePath, hardlinkAlias);
+    await expect(store.read()).rejects.toThrow();
+    await expect(store.write("should fail")).rejects.toThrow();
+    await NodeFSP.unlink(hardlinkAlias);
+
+    // Directories at target path remain rejected.
+    await NodeFSP.unlink(store.filePath);
+    await NodeFSP.mkdir(store.filePath, { mode: 0o700 });
+    await expect(store.read()).rejects.toThrow();
+    await expect(store.write("should fail")).rejects.toThrow();
+  });
 });

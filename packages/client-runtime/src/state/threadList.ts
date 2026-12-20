@@ -190,6 +190,23 @@ export function isAssistantDispatchedWorkerThread(
   return thread.pavraWorker != null || isPavraWorkerThread(thread.id);
 }
 
+function isAssistantWorkerNeedingAttention(
+  thread: Pick<
+    PartitionableThread,
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "hasActionableProposedPlan"
+    | "pendingSubagentRequest"
+  >,
+): boolean {
+  return (
+    thread.hasPendingApprovals ||
+    thread.hasPendingUserInput ||
+    thread.hasActionableProposedPlan ||
+    thread.pendingSubagentRequest != null
+  );
+}
+
 /** Preserve search results and decisions that need attention even when a role has its own row. */
 export function threadsAlongsidePavraShortcuts<T extends PartitionableThread>(
   threads: readonly T[],
@@ -239,6 +256,7 @@ export interface ThreadListPartition<T> {
   readonly pinnedThreads: readonly T[];
   readonly activeThreads: readonly T[];
   readonly assistantWorkerThreads: readonly T[];
+  readonly assistantWorkerNeedsAttention: boolean;
   readonly workingThreads: readonly T[];
   readonly snoozedThreads: readonly T[];
   readonly settledThreads: readonly T[];
@@ -289,12 +307,14 @@ export function partitionThreadList<T extends PartitionableThread>(
       thread.settledOverride === "settled" &&
       queuedThreadKeys?.has(key) !== true;
     const isPinned = thread.pinnedAt != null;
+    // Never fold workers needing approval or input into the collapsed "Assistant tasks" shelf.
     if (
       assistantTasksShelfEnabled &&
       !isSnoozed &&
       !isSettled &&
       !isPinned &&
-      isAssistantDispatchedWorkerThread(thread)
+      isAssistantDispatchedWorkerThread(thread) &&
+      !isAssistantWorkerNeedingAttention(thread)
     ) {
       assistantWorkers.push(thread);
       continue;
@@ -327,6 +347,10 @@ export function partitionThreadList<T extends PartitionableThread>(
         true,
       );
   const assistantWorkerThreads = sortWorkingThreadsBySend(assistantWorkers);
+  const assistantWorkerNeedsAttention = visibleThreads.some(
+    (thread) =>
+      isAssistantDispatchedWorkerThread(thread) && isAssistantWorkerNeedingAttention(thread),
+  );
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working), true);
   const snoozedByWake = sortSnoozedThreads(snoozed);
   const snoozedThreads = adjacentGroupMembers(snoozedByWake, true);
@@ -341,6 +365,7 @@ export function partitionThreadList<T extends PartitionableThread>(
     pinnedThreads,
     activeThreads,
     assistantWorkerThreads,
+    assistantWorkerNeedsAttention,
     workingThreads,
     snoozedThreads,
     settledThreads,

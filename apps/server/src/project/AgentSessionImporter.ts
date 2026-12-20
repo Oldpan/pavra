@@ -202,6 +202,7 @@ const make = Effect.gen(function* () {
       fileSystem,
       path,
       stateDir: serverConfig.stateDir,
+      baseDir: serverConfig.baseDir,
       pavraWorkspaceRoots: shells
         .filter((shell) => isPavraInternalProject(shell.id))
         .map((shell) => shell.workspaceRoot),

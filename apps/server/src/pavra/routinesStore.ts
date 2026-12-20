@@ -9,6 +9,8 @@ import {
   type PavraRoutineSchedule,
   PavraRoutineSpec,
   PavraTaskId,
+  PavraWorkerName,
+  ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
@@ -38,6 +40,8 @@ export const PendingDispatch = Schema.Struct({
   requestId: dispatchRequestId,
   machineId: PavraTaskId,
   text: PavraRoutineSpec.fields.text,
+  projectId: Schema.optionalKey(ProjectId),
+  workerName: Schema.optionalKey(PavraWorkerName),
   startedAt: IsoDateTime,
 });
 export type PendingDispatch = typeof PendingDispatch.Type;

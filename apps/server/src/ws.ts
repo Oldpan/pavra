@@ -2,7 +2,8 @@ import {
   AgentToolsListError,
   GitCommandError,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
+  isPavraWorkerThread,
   PavraFamilyFailure,
   pavraFleetFailure,
   type PavraWorkspace,
@@ -3327,8 +3328,9 @@ export const layerOrchestrationDispatchWsRpc = (options: {
             "orchestration_v2.project_id": input.projectId,
           }).pipe(
             Effect.andThen(
-              isPavraAssistantProject(input.projectId) ||
-                (input.threadId !== undefined && isPavraAgentThread(input.threadId))
+              isPavraInternalProject(input.projectId) ||
+                (input.threadId !== undefined &&
+                  (isPavraAgentThread(input.threadId) || isPavraWorkerThread(input.threadId)))
                 ? Effect.fail(
                     new OrchestrationV2ThreadLaunchError({
                       commandId: input.commandId,
@@ -3515,7 +3517,9 @@ export const layerOrchestrationDispatchWsRpc = (options: {
           }).pipe(
             Effect.andThen(
               command.type === "thread.create" &&
-                (isPavraAssistantProject(command.projectId) || isPavraAgentThread(command.threadId))
+                (isPavraInternalProject(command.projectId) ||
+                  isPavraAgentThread(command.threadId) ||
+                  isPavraWorkerThread(command.threadId))
                 ? Effect.fail(
                     new OrchestrationV2DispatchCommandError({
                       commandId: command.commandId,

@@ -36,6 +36,7 @@ export const SHELF_MIN_HEIGHT = 32;
 export function ShelfHeader(props: {
   readonly kind: keyof typeof SHELF_LABELS;
   readonly count: number;
+  readonly attention?: boolean;
   readonly expanded: boolean;
   readonly onToggle: () => void;
   /** On the split view's drawer surface, where apps/mobile uses the drawer's own roles. */
@@ -66,6 +67,12 @@ export function ShelfHeader(props: {
       >
         {m(SHELF_LABELS[props.kind])}
       </Text>
+      {props.attention === true ? (
+        <View
+          layout={{ width: 6, height: 6 }}
+          style={{ background: theme.warningForeground, cornerRadius: 3 }}
+        />
+      ) : null}
       <Text fontSize={13} color={color}>
         {String(props.count)}
       </Text>

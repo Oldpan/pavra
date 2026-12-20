@@ -928,4 +928,84 @@ describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
       }
     },
   );
+
+  it("hides Machine notes button on older hosts that do not advertise machineNotes capability", async () => {
+    await page.viewport(VIEWPORT.width, VIEWPORT.height);
+    const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
+    const legacyHostConfig: TestServerConfig = {
+      pavraAssistant: true,
+      pavraHost: {
+        role: "coordinator",
+        id: HOST_MACHINE_ID,
+        name: "Spark",
+        taskProgress: true,
+        sideChatTasks: true,
+        routines: true,
+        deliveries: true,
+        directWorkers: true,
+      },
+    };
+    const overview: PavraWorkOverview = {
+      threadId: MAIN_THREAD,
+      machines: [
+        { id: HOST_MACHINE_ID, name: "Spark", state: "local", lastContactAt: null },
+        { id: MEMBER_MACHINE_ID, name: "Mac", state: "contacted", lastContactAt: ISO },
+      ],
+      reports: [],
+      nextBeforeTaskId: null,
+    };
+    const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
+      [HOST_ENV, makePresentation(HOST_ENV, "Spark", legacyHostConfig)],
+      [MEMBER_ENV, makePresentation(MEMBER_ENV, "Mac", LEGACY_LINUX_CONFIG)],
+    ]);
+    const atoms: Array<Atom.Atom<unknown>> = [];
+    const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) => {
+      atoms.push(atom);
+      return skipInitialRun
+        ? Atom.initialValue(atom, value, { skipInitialRun: true })
+        : Atom.initialValue(atom, value);
+    };
+    const registry = AtomRegistry.make({
+      initialValues: [
+        seed(connectionAtomRuntime, AsyncResult.success(Context.empty() as never), true),
+        seed(
+          environmentCatalog.catalogAtom,
+          AsyncResult.success({ isReady: true, entries: new Map() }),
+          true,
+        ),
+        seed(environmentPresentations.presentationsAtom, presentations),
+        seed(
+          projectEnvironment.pavraWorkOverviewAtom(sourceRef),
+          AsyncResult.success(overview),
+          true,
+        ),
+        seed(projectEnvironment.pavraMachineNotes.permissionAtom(HOST_ENV), true),
+      ],
+    });
+    for (const atom of atoms) registry.mount(atom);
+    const session = {
+      threadRef: sourceRef,
+      isCoordinator: true,
+    } as unknown as AssistantSession;
+    try {
+      await using screen = await render(
+        <RegistryContext value={registry}>
+          <div className="p-4">
+            <AssistantMachinesView
+              session={session}
+              tasks={[]}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenTask={() => {}}
+            />
+          </div>
+        </RegistryContext>,
+        { locale: "en" },
+      );
+      await expect.element(screen.getByText("Spark")).toBeVisible();
+      await expect.element(screen.getByText("Mac")).toBeVisible();
+      expect(screen.container.textContent).not.toMatch(/Machine notes/i);
+    } finally {
+      registry.dispose();
+    }
+  });
 });

@@ -45,6 +45,7 @@ import {
 } from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
 import { toastManager } from "~/components/ui/toast";
+import { useEnvironments } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -261,9 +262,31 @@ export function AssistantMachinesView({
   const overviewAtom = projectEnvironment.pavraWorkOverviewAtom(session.threadRef);
   const progress = useAtomValue(overviewAtom);
   const refresh = useAtomRefresh(overviewAtom);
+  const { environments } = useEnvironments();
   const canEditNotes = useAtomValue(
     projectEnvironment.pavraMachineNotes.permissionAtom(session.threadRef.environmentId),
   );
+  const hostConfig = environments.find(
+    (entry) => entry.environmentId === session.threadRef.environmentId,
+  )?.serverConfig;
+  const hostSupportsDirectWorkers = hostConfig?.pavraHost?.directWorkers === true;
+  const hostSupportsNotes =
+    hostConfig?.pavraHost?.machineNotes === true || hostConfig?.pavraNode?.machineNotes === true;
+  const machineSupportsNotes = (machineId: string): boolean => {
+    if (!canEditNotes || !hostSupportsNotes) return false;
+    const matched = environments.find(
+      (entry) =>
+        entry.serverConfig?.pavraHost?.id === machineId ||
+        entry.serverConfig?.pavraNode?.id === machineId ||
+        entry.serverConfig?.pavraMachine?.id === machineId ||
+        entry.serverConfig?.pavraMemberId === machineId,
+    );
+    if (!matched?.serverConfig) return true;
+    return (
+      matched.serverConfig.pavraHost?.machineNotes === true ||
+      matched.serverConfig.pavraNode?.machineNotes === true
+    );
+  };
   const runNotes = useAtomCommand(projectEnvironment.pavraMachineNotes, { reportFailure: false });
   const [loadingNotesFor, setLoadingNotesFor] = useState<string | null>(null);
   const [notesEditor, setNotesEditor] = useState<NotesEditorState | null>(null);
@@ -272,7 +295,9 @@ export function AssistantMachinesView({
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
-  const machines = overview?.machines ?? [];
+  const machines = (overview?.machines ?? []).filter(
+    (machine) => hostSupportsDirectWorkers || machine.state !== "local",
+  );
   const threadMismatch =
     progress._tag === "Success" && progress.value.threadId !== session.threadRef.threadId;
   const loading = progress._tag === "Initial" || progress.waiting;
@@ -431,7 +456,7 @@ export function AssistantMachinesView({
                       )}
                     </div>
                   </div>
-                  {canEditNotes && (
+                  {machineSupportsNotes(machine.id) && (
                     <Button
                       size="xs"
                       variant="outline"

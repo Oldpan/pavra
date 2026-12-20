@@ -45,7 +45,11 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
-import { assistantTurnContext } from "../pavra/turnContext.ts";
+import {
+  AssistantContextDeliveryTracker,
+  assistantTurnContextDelivery,
+  type AssistantContextFingerprint,
+} from "../pavra/turnContext.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -593,6 +597,21 @@ export const layer: Layer.Layer<
             ),
       };
     };
+
+    const assistantContextTracker = new AssistantContextDeliveryTracker();
+    const assistantSessionKey = (
+      target: Pick<OrchestrationV2ProviderThread, "id" | "nativeThreadRef">,
+    ) => `${target.id}:${target.nativeThreadRef?.nativeId ?? ""}`;
+    const countCompletedCompactions = (threadId: ThreadId) =>
+      projectionStore
+        .getThreadRecords(threadId, ["turnItems"], {
+          turnItemTypes: ["compaction"],
+          turnItemStatuses: ["completed"],
+        })
+        .pipe(
+          Effect.map((records) => records.turnItems.length),
+          Effect.orElseSucceed(() => 0),
+        );
 
     const makeDeliverySession = (
       session: ProviderAdapter.ProviderAdapterSessionRuntime,
@@ -2833,9 +2852,30 @@ export const layer: Layer.Layer<
           }
         : undefined;
       let assistantContext = "";
+      let pendingAssistantDelivery:
+        | {
+            readonly sessionKey: string;
+            readonly compactionCount: number;
+            readonly fingerprint: AssistantContextFingerprint;
+          }
+        | undefined;
       if (assistantTurn) {
-        const personal = yield* assistantTurnContext(assistantTurn, {
+        const sessionKey = assistantSessionKey(loadedProviderThread);
+        const compactionCount = yield* countCompletedCompactions(projection.thread.id);
+        const forceFull =
+          resumeFellBack ||
+          run.freshContext === true ||
+          effectiveHandoffs.length > 0 ||
+          retryHandoff.handoffs.length > 0;
+        const previousFingerprint = assistantContextTracker.previousFor({
+          threadId: projection.thread.id,
+          sessionKey,
+          compactionCount,
+          forceFull,
+        });
+        const personal = yield* assistantTurnContextDelivery(assistantTurn, {
           replacement: resumeFellBack,
+          previous: previousFingerprint,
         }).pipe(Effect.result);
         if (personal._tag === "Failure") {
           yield* settleStartFailure({
@@ -2845,7 +2885,14 @@ export const layer: Layer.Layer<
           });
           return;
         }
-        assistantContext = personal.success;
+        assistantContext = personal.success.text;
+        if (personal.success.fingerprint !== undefined) {
+          pendingAssistantDelivery = {
+            sessionKey,
+            compactionCount,
+            fingerprint: personal.success.fingerprint,
+          };
+        }
       }
       const sideChatHandoffForThread = (targetThread: OrchestrationV2ProviderThread) => {
         if (run.freshContext === true) return undefined;
@@ -3244,6 +3291,12 @@ export const layer: Layer.Layer<
           yield* inlineDeliveryLock.withPermits(1)(
             Effect.gen(function* () {
               if (promptDroppedOnTerminal) return;
+              if (!compact && !slashCommand && pendingAssistantDelivery !== undefined) {
+                assistantContextTracker.record({
+                  threadId: projection.thread.id,
+                  ...pendingAssistantDelivery,
+                });
+              }
               // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
               const nativeThreadId = targetThread.nativeThreadRef?.nativeId;
               yield* Effect.forEach(
@@ -3385,9 +3438,22 @@ export const layer: Layer.Layer<
           });
           if (!recoveryWrite.committed) return undefined;
           resumeFellBack = true;
-          // ACP may discover the lost session only at startTurn. The replacement has no prior prompt.
-          if (assistantTurn?.nativeRestart) {
-            assistantContext = yield* assistantTurnContext(assistantTurn, { replacement: true });
+          // ACP may discover the lost session only at startTurn. The replacement has no prior prompt,
+          // so always re-inject full Pavra context into the replacement session.
+          if (assistantTurn) {
+            const recoveredDelivery = yield* assistantTurnContextDelivery(assistantTurn, {
+              replacement: true,
+              previous: undefined,
+            });
+            assistantContext = recoveredDelivery.text;
+            pendingAssistantDelivery =
+              recoveredDelivery.fingerprint === undefined
+                ? undefined
+                : {
+                    sessionKey: assistantSessionKey(recoveredThread),
+                    compactionCount: yield* countCompletedCompactions(projection.thread.id),
+                    fingerprint: recoveredDelivery.fingerprint,
+                  };
           }
           effectiveHandoffs = withRecoveryHandoff(handoff);
           deliveryTarget = {

@@ -39,6 +39,7 @@ import {
   mcpServerVariableRecord,
   type RuntimeRequestId,
   type ThreadId,
+  isPavraAgentThread,
   settingsSecretLiteral,
 } from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
@@ -1322,11 +1323,14 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
 
         const mcpSession = yield* mcpSessions.read(input.threadId);
         const hasT3Mcp = mcpSession !== undefined && !connection.external;
-        const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(
-          hasT3Mcp,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.capabilities?.has("preview") === true,
-        );
+        const pavraAgent = isPavraAgentThread(input.threadId);
+        const orchestrationSystemPrompt = pavraAgent
+          ? undefined
+          : t3OrchestrationSystemPrompt(
+              hasT3Mcp,
+              mcpSession?.capabilities?.has("device") === true,
+              mcpSession?.capabilities?.has("preview") === true,
+            );
         if (hasT3Mcp) {
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
             client.mcp.add({

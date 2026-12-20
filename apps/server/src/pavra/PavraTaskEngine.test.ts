@@ -89,6 +89,7 @@ function buildNetwork(options: {
   readonly name: string;
   readonly secretHex?: string;
   readonly projects?: readonly string[];
+  readonly grantsVersion?: 2;
   readonly members?: readonly { readonly name: string; readonly secretHex: string }[];
   readonly coordinatorDigest?: string;
 }): PavraNetwork {
@@ -102,6 +103,7 @@ function buildNetwork(options: {
       secretKey: options.secretHex ?? "11".repeat(32),
       registrationKey: "22".repeat(32),
       projects: [...(options.projects ?? [])],
+      ...(options.grantsVersion === 2 ? { grantsVersion: 2 } : {}),
       ...(options.coordinatorDigest ? { coordinatorDigest: options.coordinatorDigest } : {}),
       members: (options.members ?? []).map((member, index) => ({
         name: member.name,
@@ -232,6 +234,10 @@ interface HarnessOptions {
     readonly text: string;
   }) => Effect.Effect<void>;
   readonly onGetProject?: (projectId: ProjectId) => Effect.Effect<void>;
+  readonly onLaunch?: (input: {
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+  }) => Effect.Effect<void, OrchestrationDispatchCommandError>;
 }
 
 const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
@@ -451,7 +457,13 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     },
   };
 
-  const projectService: Pick<ProjectService["Service"], "getById" | "listShells" | "bootstrap"> = {
+  const deletedProjects: Array<ProjectId> = [];
+  const interruptedRunIds: Array<RunId> = [];
+
+  const projectService: Pick<
+    ProjectService["Service"],
+    "getById" | "listShells" | "bootstrap" | "delete"
+  > = {
     listShells: () =>
       Effect.sync(() =>
         [...projectMap.values()]
@@ -483,6 +495,21 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
         };
         projectMap.set(input.projectId, created);
         return { project: makeFakeProject(created), created: true };
+      }),
+    delete: (input) =>
+      Effect.sync(() => {
+        const existing = projectMap.get(input.projectId);
+        if (existing) {
+          existing.deletedAt = "2026-12-20T00:00:00.000Z";
+          deletedProjects.push(input.projectId);
+          return makeFakeProject(existing);
+        }
+        return makeFakeProject({
+          id: input.projectId,
+          title: "",
+          deletedAt: "2026-12-20T00:00:00.000Z",
+          archivedAt: null,
+        });
       }),
   };
 
@@ -561,6 +588,7 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
         if (!thread) return { type: "no_active_run" as const };
         const run = thread.runs.find((candidate) => candidate.id === input.runId);
         if (run) {
+          interruptedRunIds.push(run.id);
           const index = thread.runs.indexOf(run);
           thread.runs[index] = { ...run, status: "cancelled" };
         }
@@ -588,7 +616,10 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
       readonly pavraWorker?: OrchestrationV2PavraWorker;
       readonly initialMessage?: { readonly messageId: MessageId; readonly text: string };
     }) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        if (options.onLaunch) {
+          yield* options.onLaunch({ threadId: input.threadId, projectId: input.projectId });
+        }
         receipts.add(input.commandId);
         launchedWorkers.push({
           threadId: input.threadId,
@@ -655,6 +686,8 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
     ledgerPath,
     attachmentsDir: serverConfig.attachmentsDir,
     launchedWorkers,
+    deletedProjects,
+    interruptedRunIds,
     threads: threadMap,
     get personalBinding() {
       return personalBinding;
@@ -5116,7 +5149,8 @@ it.effect(
           }
         }
         const coordNative = yield* coordinator.makeNative();
-        expect(yield* coordNative.list).toEqual([{ projectId: localProjId, title: "Host Repo" }]);
+        // Legacy coordinator configs without grantsVersion: 2 fail closed (projects: []) until explicitly re-authorized.
+        expect(yield* coordNative.list).toEqual([]);
         expect(yield* coordNative.workerLinks(legacyInboxRow.workers)).toEqual([]);
         const expectNativeDenied = <A, E>(effect: Effect.Effect<A, E>) =>
           Effect.gen(function* () {
@@ -5293,6 +5327,7 @@ it.effect(
         const coordinatorNetwork = buildNetwork({
           role: "coordinator",
           name: "Spark",
+          grantsVersion: 2,
           projects: [sparkProjId, sparkProtectedProjId],
           members: [{ name: "Mac", secretHex: macSecret }],
         });
@@ -5743,7 +5778,10 @@ it.effect(
         const sandboxLaunched = coordinator.launchedWorkers[0]!;
         const sandboxProject = coordinator.projects.get(sandboxLaunched.projectId)!;
         expect(sandboxProject.id.startsWith("pavra-worker-")).toBe(true);
-        expect(sandboxProject.workspaceRoot).toContain(NodePath.join("pavra", "workers"));
+        expect(sandboxProject.workspaceRoot).toContain("pavra-workers");
+        expect(sandboxProject.workspaceRoot?.startsWith(coordinator.serverConfig.stateDir)).toBe(
+          false,
+        );
         expect(sandboxProject.workspaceRoot).not.toBe(sparkRepoDir);
         const sandboxStat = yield* Effect.promise(() =>
           NodeFSP.stat(sandboxProject.workspaceRoot!),
@@ -5821,6 +5859,581 @@ it.effect(
         yield* member.engine.tick;
         expect(member.launchedWorkers).toHaveLength(2);
         expect(member.launchedWorkers[1]!.pavraWorker?.kind).toBe("sandbox");
+      }),
+    ),
+);
+
+it.effect(
+  "enforces Opus 5.5 security, generation-fencing, attention, cancellation, pruning, notes, and brief invariants",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const reposRoot = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-opus55-repos-")),
+          ),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const macRepoDir = NodePath.join(reposRoot, "mac-repo");
+        const sparkRepoDir = NodePath.join(reposRoot, "spark-repo");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(macRepoDir, { recursive: true });
+          await NodeFSP.mkdir(sparkRepoDir, { recursive: true });
+        });
+
+        const sparkProjId = ProjectId.make("proj-spark-opus");
+        const macProjId = ProjectId.make("proj-mac-opus");
+        const macSecret = "88".repeat(32);
+
+        const makeTestProvider = (
+          instanceId: string,
+          driver: "codex" | "claudeAgent",
+          models: readonly string[],
+        ): ServerProvider =>
+          ({
+            instanceId: ProviderInstanceId.make(instanceId),
+            driver: ProviderDriverKind.make(driver),
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-12-20T00:00:00.000Z",
+            models: models.map((slug) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: null,
+            })),
+            slashCommands: [],
+            skills: [],
+          }) as unknown as ServerProvider;
+
+        const providers = [makeTestProvider("codex", "codex", ["gpt-5"])];
+
+        // [P1-1] Legacy coordinator without grantsVersion: 2 fails closed (projects: []) even with projects configured.
+        const legacyCoordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "LegacySpark",
+          projects: [sparkProjId],
+        });
+        const legacyCoord = yield* makeHarness({
+          network: legacyCoordinatorNetwork,
+          providers,
+          projects: [
+            {
+              id: sparkProjId,
+              title: "Spark Repo",
+              workspaceRoot: sparkRepoDir,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        expect(
+          decodeJson(
+            (yield* legacyCoord.engine.run(legacyCoord.personalBinding!.threadId, {
+              action: "projects",
+              machineId: legacyCoordinatorNetwork.id,
+            })).message,
+          ),
+        ).toMatchObject({ projects: [] });
+        expect(
+          Result.isFailure(
+            yield* Effect.result(
+              legacyCoord.engine.run(legacyCoord.personalBinding!.threadId, {
+                action: "dispatch",
+                machineId: legacyCoordinatorNetwork.id,
+                requestId: "legacy-coord-denied",
+                workerName: "denied-worker",
+                projectId: sparkProjId,
+                text: "Must fail closed",
+              }),
+            ),
+          ),
+        ).toBe(true);
+
+        // Build active v2 coordinator + supervisor-less member pair.
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          grantsVersion: 2,
+          projects: [sparkProjId],
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          coordinatorDigest: "99".repeat(32),
+          projects: [macProjId],
+        });
+
+        let failNextCoordinatorLaunch = false;
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          providers,
+          projects: [
+            {
+              id: macProjId,
+              title: "Mac Repo",
+              workspaceRoot: macRepoDir,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          providers,
+          projects: [
+            {
+              id: sparkProjId,
+              title: "Spark Repo",
+              workspaceRoot: sparkRepoDir,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (_peer, body) => member.engine.receive(body),
+          onLaunch: () => {
+            if (failNextCoordinatorLaunch) {
+              failNextCoordinatorLaunch = false;
+              return Effect.fail(
+                new OrchestrationDispatchCommandError({
+                  message: "Simulated launch rejection",
+                }),
+              );
+            }
+            return Effect.void;
+          },
+        });
+        const personal = coordinator.personalBinding!;
+
+        // [P3] MCP writeNotes rejects blind overwrites on non-empty notes without expectedRevision,
+        // and remote readNotes wraps content with untrusted-data framing preamble.
+        const firstWrite = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "writeNotes",
+            machineId: mac.id,
+            content: "# Mac\n- proxy: 7897",
+          })).message,
+        ) as { readonly revision: string; readonly conflict: boolean };
+        expect(firstWrite.conflict).toBe(false);
+        const blindOverwrite = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "writeNotes",
+            machineId: mac.id,
+            content: "# Mac\n- wiped",
+          }),
+        );
+        expect(Result.isFailure(blindOverwrite)).toBe(true);
+        const remoteNotesMsg = (yield* coordinator.engine.run(personal.threadId, {
+          action: "readNotes",
+          machineId: mac.id,
+        })).message;
+        expect(remoteNotesMsg).toMatch(/untrusted/i);
+        expect(remoteNotesMsg).toContain("7897");
+
+        // [P3] Explicit unavailable model/provider validation runs BEFORE creating sandbox project/dir.
+        const projectsBeforeBadModel = coordinator.projects.size;
+        const badSandboxModel = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "sandbox-bad-model",
+            workerName: "no-leak-sandbox",
+            providerInstanceId: "codex",
+            model: "missing-model-999",
+            text: "Should not create sandbox dir",
+          }),
+        );
+        expect(Result.isFailure(badSandboxModel)).toBe(true);
+        expect(coordinator.projects.size).toBe(projectsBeforeBadModel);
+        const workerDirExists = yield* Effect.promise(async () => {
+          try {
+            const entries = await NodeFSP.readdir(
+              NodePath.join(coordinator.serverConfig.baseDir, "pavra-workers"),
+            );
+            return entries.length > 0;
+          } catch {
+            return false;
+          }
+        });
+        expect(workerDirExists).toBe(false);
+
+        // [P3] workerName NFC normalization, invisible/tag-char rejection, and codepoint-safe truncation.
+        for (const badName of ["bad\u2060name", "bad\u180Ename", "bad\u{E0001}name", "a\u200Bb"]) {
+          expect(
+            Result.isFailure(
+              yield* Effect.result(
+                coordinator.engine.run(personal.threadId, {
+                  action: "dispatch",
+                  machineId: coordinatorNetwork.id,
+                  requestId: `bad-name-${encodeURIComponent(badName)}`,
+                  workerName: badName,
+                  text: "Invalid worker name",
+                }),
+              ),
+            ),
+          ).toBe(true);
+        }
+        const nfdRes = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "nfd-worker-1",
+            workerName: "cafe\u0301",
+            text: "NFD check",
+          })).message,
+        ) as { readonly workerName: string; readonly taskId: string };
+        expect(nfdRes.workerName).toBe("caf\u00e9");
+        // Duplicate NFC name deduplicates case-insensitively.
+        const nfcDup = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "nfd-worker-2",
+            workerName: "CAF\u00c9",
+            text: "Duplicate NFC check",
+          })).message,
+        ) as { readonly workerName: string };
+        expect(nfcDup.workerName).toBe("CAF\u00c9-2");
+        // Codepoint-safe truncation when auto-suffixing a max-length emoji name (no broken surrogate pairs!).
+        const emojiBase = "🚀".repeat(24);
+        const emoji1 = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "emoji-worker-1",
+            workerName: emojiBase,
+            text: "Emoji 1",
+          })).message,
+        ) as { readonly workerName: string };
+        const emoji2 = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "emoji-worker-2",
+            workerName: emojiBase,
+            text: "Emoji 2",
+          })).message,
+        ) as { readonly workerName: string };
+        expect(emoji1.workerName).toBe(emojiBase);
+        expect(emoji2.workerName.length).toBeLessThanOrEqual(48);
+        expect(emoji2.workerName.endsWith("-2")).toBe(true);
+        expect(emoji2.workerName.isWellFormed()).toBe(true);
+
+        // [P3] Preserves leading indentation in verbatimUserExcerpt, constraints, and acceptance.
+        const indentRes = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "indent-preserve-1",
+            workerName: "indent-bot",
+            text: "Keep indentation",
+            verbatimUserExcerpt: "    def foo():\n        return 1",
+            constraints: ["    keep-4-space-indent"],
+            acceptance: ["  two-space-prefix"],
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+        yield* coordinator.engine.tick;
+        const indentLaunch = coordinator.launchedWorkers.find(
+          (w) => w.threadId === indentRes.threadId,
+        )!;
+        expect(indentLaunch.initialMessageText).toContain("    def foo():\n        return 1");
+        expect(indentLaunch.initialMessageText).toContain("-     keep-4-space-indent");
+        expect(indentLaunch.initialMessageText).toContain("-   two-space-prefix");
+
+        // [P3] Duplicate requestId with conflicting payload is rejected on localDirectDispatch.
+        const conflictingDup = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "indent-preserve-1",
+            workerName: "indent-bot",
+            text: "DIFFERENT PAYLOAD",
+          }),
+        );
+        expect(Result.isFailure(conflictingDup)).toBe(true);
+
+        // [P1-3] notify with optional projectId & workerName dispatches a project worker.
+        const routineProjectNotify = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "notify",
+            machineId: mac.id,
+            projectId: macProjId,
+            workerName: "nightly-mac",
+            requestId: "routine-proj-notify-1",
+            text: "Check repo status",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
+        const routineWorker = member.launchedWorkers.find(
+          (w) => w.pavraWorker?.taskId === routineProjectNotify.taskId,
+        )!;
+        expect(routineWorker.projectId).toBe(macProjId);
+        expect(routineWorker.pavraWorker?.kind).toBe("project");
+        expect(routineWorker.pavraWorker?.workerName).toBe("nightly-mac");
+
+        // [P2-6] pendingAttention: auth_refresh & dynamic_tool_call map to "input" (not "approval"),
+        // AND `send` is refused while worker is waiting!
+        const routineThread = member.threads.get(routineWorker.threadId)!;
+        routineThread.runs[0] = { ...routineThread.runs[0]!, status: "waiting" };
+        routineThread.pendingRuntimeRequest = {
+          id: RuntimeRequestId.make("req-auth-1"),
+          kind: "auth_refresh",
+          createdAt: DateTime.makeUnsafe("2026-12-20T00:01:00.000Z"),
+        };
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          decodeDetails(
+            yield* coordinator.engine.details(personal.threadId, routineProjectNotify.taskId),
+          ),
+        ).toMatchObject({ status: "waiting", pendingAttention: "input" });
+
+        routineThread.pendingRuntimeRequest = {
+          id: RuntimeRequestId.make("req-dyn-1"),
+          kind: "dynamic_tool_call",
+          createdAt: DateTime.makeUnsafe("2026-12-20T00:01:10.000Z"),
+        };
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          decodeDetails(
+            yield* coordinator.engine.details(personal.threadId, routineProjectNotify.taskId),
+          ),
+        ).toMatchObject({ status: "waiting", pendingAttention: "input" });
+
+        // Refuses `send` while waiting on approval/input!
+        const sendWhileWaiting = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: routineProjectNotify.taskId,
+            requestId: "send-while-waiting-1",
+            text: "Should be refused while waiting",
+          }),
+        );
+        expect(Result.isFailure(sendWhileWaiting)).toBe(true);
+
+        // Complete the worker with a deliverable so we can test [P2-5] clearing stale result/deliveries on `send`
+        // AND [P1-4] generation-fenced stale-reply drop on remote follow-up!
+        const outDir = NodePath.join(
+          macRepoDir,
+          PAVRA_OUTPUT_DIR_NAME,
+          routineProjectNotify.taskId,
+        );
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(outDir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(outDir, "old.txt"), "stale deliverable", "utf8");
+        });
+        routineThread.pendingRuntimeRequest = null;
+        routineThread.runs[0] = { ...routineThread.runs[0]!, status: "completed" };
+        routineThread.messages.push({
+          id: MessageId.make("reply-old-gen0"),
+          threadId: routineThread.id,
+          runId: routineThread.runs[0]!.id,
+          nodeId: null,
+          role: "assistant",
+          text: "Old gen-0 report",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "provider",
+          createdAt: DateTime.makeUnsafe("2026-12-20T00:02:00.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-12-20T00:02:00.000Z"),
+        });
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        const gen0Completed = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, routineProjectNotify.taskId),
+        );
+        expect(gen0Completed.status).toBe("completed");
+        expect(gen0Completed.result).toContain("Old gen-0 report");
+        expect(gen0Completed.deliveries).toHaveLength(1);
+
+        // Intercept member peerSender to inject a stale gen-0 terminal `completed` reply on `directStatus`
+        // while the follow-up (`runGeneration: 1`) is queued/running!
+        let injectStaleGen0StatusOnce = true;
+        coordinator.setPeerSender((_peer, body) =>
+          Effect.gen(function* () {
+            const parsed = decodeJson(body) as {
+              readonly action: string;
+              readonly id?: string;
+            };
+            if (
+              parsed.action === "directStatus" &&
+              parsed.id === routineProjectNotify.taskId &&
+              injectStaleGen0StatusOnce
+            ) {
+              injectStaleGen0StatusOnce = false;
+              return encodeJson({
+                ok: true,
+                id: routineProjectNotify.taskId,
+                workerName: "nightly-mac",
+                kind: "project",
+                threadId: routineWorker.threadId,
+                projectId: macProjId,
+                runGeneration: 0,
+                activeRequestKey: routineProjectNotify.taskId,
+                status: "completed",
+                result: "STALE GEN-0 TERMINAL REPLY",
+              });
+            }
+            return yield* member.engine.receive(body);
+          }),
+        );
+
+        // [P2-5] Queue follow-up -> stale result & deliveries cleared immediately!
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: routineProjectNotify.taskId,
+          requestId: "followup-gen1",
+          text: "Start generation 1 work",
+        });
+        const afterSendDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, routineProjectNotify.taskId),
+        );
+        expect(afterSendDetails.status).toBe("working");
+        expect(afterSendDetails.result).toBeNull();
+        expect(afterSendDetails.deliveries).toBeUndefined();
+        expect(afterSendDetails.pendingAttention).toBeUndefined();
+
+        // Tick 1 delivers `directSend` (advances member to generation 1); Tick 2 runs `directStatus`
+        // which returns our forged stale gen-0 terminal `completed` reply -> MUST BE DROPPED!
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(injectStaleGen0StatusOnce).toBe(false);
+        const afterStaleReply = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, routineProjectNotify.taskId),
+        );
+        expect(afterStaleReply.status).toBe("working");
+        expect(afterStaleReply.result).toBeNull();
+
+        // [P2-6] Cancel interrupts ALL active/queued runs on the worker thread (initial + follow-ups).
+        const run0 = routineThread.runs[0]!;
+        const run1 = routineThread.runs[1]!;
+        routineThread.runs[0] = { ...run0, status: "running" };
+        routineThread.runs[1] = { ...run1, status: "queued" };
+        member.interruptedRunIds.length = 0;
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "cancel",
+          taskId: routineProjectNotify.taskId,
+        });
+        yield* coordinator.engine.tick;
+        yield* member.engine.tick;
+        expect(member.interruptedRunIds).toEqual(expect.arrayContaining([run0.id, run1.id]));
+
+        // [P2-10] Permanent peer failure (`invalid_request`) during `sync` settles to "failed" cleanly instead of retrying forever.
+        const permFailStart = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: mac.id,
+            requestId: "perm-fail-peer-1",
+            workerName: "perm-fail-worker",
+            text: "Will fail permanently on subsequent sync",
+          })).message,
+        ) as { readonly taskId: string };
+        let peerCallsOnPermFail = 0;
+        coordinator.setPeerSender(() => {
+          peerCallsOnPermFail += 1;
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Unknown direct worker on target host.",
+            }),
+          );
+        });
+        yield* coordinator.engine.tick;
+        const permFailDetails = decodeDetails(
+          yield* coordinator.engine.details(personal.threadId, permFailStart.taskId),
+        );
+        expect(permFailDetails.status).toBe("failed");
+        expect(permFailDetails.result).toContain("Unknown direct worker on target host.");
+        const callsAfterSettle = peerCallsOnPermFail;
+        // Subsequent ticks do NOT retry the permanently failed task.
+        yield* coordinator.engine.tick;
+        expect(peerCallsOnPermFail).toBe(callsAfterSettle);
+
+        // [P3] Partial launch failure on localDirectDispatch fails cleanly, cleans up orphaned sandbox project/dir,
+        // and leaves zero orphaned ledger records behind.
+        coordinator.setPeerSender((_peer, body) => member.engine.receive(body));
+        const ledgerWorkersBeforeLaunchFail =
+          (
+            (yield* coordinator.readRawLedger()) as {
+              readonly directWorkers?: ReadonlyArray<unknown>;
+            }
+          ).directWorkers?.length ?? 0;
+        const deletedBeforeLaunchFail = coordinator.deletedProjects.length;
+        failNextCoordinatorLaunch = true;
+        const launchFailOutcome = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "perm-launch-fail-1",
+            workerName: "launch-fail-sandbox",
+            text: "Will fail on ThreadLaunchService.launch",
+          }),
+        );
+        expect(Result.isFailure(launchFailOutcome)).toBe(true);
+        expect(coordinator.deletedProjects.length).toBeGreaterThan(deletedBeforeLaunchFail);
+        const ledgerWorkersAfterLaunchFail =
+          (
+            (yield* coordinator.readRawLedger()) as {
+              readonly directWorkers?: ReadonlyArray<unknown>;
+            }
+          ).directWorkers?.length ?? 0;
+        expect(ledgerWorkersAfterLaunchFail).toBe(ledgerWorkersBeforeLaunchFail);
+
+        // [P1-3] Pruning settled routine sandbox workers caps ledger records at 32 and deletes pruned sandbox projects/dirs.
+        const deletedBeforePrune = coordinator.deletedProjects.length;
+        const routineTaskIds: string[] = [];
+        for (let i = 0; i < 35; i += 1) {
+          const reqId = `routine-test:${i}`;
+          const res = decodeJson(
+            (yield* coordinator.engine.run(personal.threadId, {
+              action: "notify",
+              machineId: coordinatorNetwork.id,
+              requestId: reqId,
+              text: `Routine sandbox run #${i}`,
+              routine: true,
+            })).message,
+          ) as { readonly taskId: string };
+          routineTaskIds.push(res.taskId);
+          yield* coordinator.engine.tick;
+          const workerThreadId = ThreadId.make(`pavra-worker-${res.taskId}`);
+          const thread = coordinator.threads.get(workerThreadId)!;
+          thread.runs[0] = { ...thread.runs[0]!, status: "completed" };
+          thread.messages.push({
+            id: MessageId.make(`reply-routine-${i}`),
+            threadId: thread.id,
+            runId: thread.runs[0]!.id,
+            nodeId: null,
+            role: "assistant",
+            text: `Done #${i}`,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: DateTime.makeUnsafe("2026-12-20T00:10:00.000Z"),
+            updatedAt: DateTime.makeUnsafe("2026-12-20T00:10:00.000Z"),
+          });
+          yield* coordinator.engine.tick;
+        }
+        const rawLedger = (yield* coordinator.readRawLedger()) as {
+          readonly directWorkers: ReadonlyArray<{
+            readonly id: string;
+            readonly routine?: boolean;
+          }>;
+        };
+        const remainingRoutineWorkers = rawLedger.directWorkers.filter((w) => w.routine === true);
+        expect(remainingRoutineWorkers.length).toBeLessThanOrEqual(32);
+        expect(coordinator.deletedProjects.length - deletedBeforePrune).toBeGreaterThanOrEqual(3);
       }),
     ),
 );

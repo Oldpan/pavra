@@ -15,6 +15,7 @@ import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/tool
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   isOrchestrationV2WorkActive,
+  isPavraAgentThread,
   defaultInstanceIdForDriver,
   type ChatAttachment,
   type ModelSelection,
@@ -2992,25 +2993,25 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
             return { message: "/compress", prompt: undefined, runtimeInstructions: undefined };
           }
-          const newText = t3OrchestrationPrompt({
-            prompt: yield* providerMessageTextWithAttachmentPaths({
-              text: yield* resolveCursorSkillText(
-                rawText,
-                turnInput.runtimePolicy.cwd ?? undefined,
-              ),
-              attachments: turnInput.message.attachments,
-              resolveAttachmentPath: host.resolveAttachmentPath,
-              resolveExtractedTextPath: host.resolveExtractedTextPath,
-            }),
-            hasT3Mcp: mcpServers !== undefined,
-            hasDeviceTools,
-            hasBrowserTools,
-            orchestrationDelivered: delivered.orchestration,
-            deviceInstructionsDelivered: delivered.device,
-            browserInstructionsDelivered: delivered.browser,
-            providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
-            providerInstructionsDelivered: delivered.backgroundWait,
+          const messageWithAttachments = yield* providerMessageTextWithAttachmentPaths({
+            text: yield* resolveCursorSkillText(rawText, turnInput.runtimePolicy.cwd ?? undefined),
+            attachments: turnInput.message.attachments,
+            resolveAttachmentPath: host.resolveAttachmentPath,
+            resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
+          const newText = isPavraAgentThread(turnInput.threadId)
+            ? messageWithAttachments
+            : t3OrchestrationPrompt({
+                prompt: messageWithAttachments,
+                hasT3Mcp: mcpServers !== undefined,
+                hasDeviceTools,
+                hasBrowserTools,
+                orchestrationDelivered: delivered.orchestration,
+                deviceInstructionsDelivered: delivered.device,
+                browserInstructionsDelivered: delivered.browser,
+                providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
+                providerInstructionsDelivered: delivered.backgroundWait,
+              });
           const userText =
             interrupted === undefined
               ? newText

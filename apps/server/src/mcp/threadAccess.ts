@@ -33,7 +33,12 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import { fencingLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { isPavraAgentScope, canAccessPavraThread, pavraThreadAccessDenied } from "./pavraPolicy.ts";
+import {
+  isPavraAgentScope,
+  isPavraWorkerScope,
+  canAccessPavraThread,
+  pavraThreadAccessDenied,
+} from "./pavraPolicy.ts";
 
 const delegatedTaskPrefix = "thread:delegated-task:";
 
@@ -141,6 +146,7 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
     scope.linkedEnvironments === false ||
     scope.client?.linked === true ||
     isPavraAgentScope(scope) ||
+    isPavraWorkerScope(scope) ||
     fencingLinkOrigin({ scope, caller: caller ?? undefined }) !== undefined
       ? ""
       : " Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one.";

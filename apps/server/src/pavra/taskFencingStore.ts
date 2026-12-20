@@ -21,24 +21,59 @@ import {
 } from "./assistantHome.ts";
 import { taskDeliveries, taskText } from "./taskLedger.ts";
 
-const MAX_CANCELLED_REQUEST_KEYS_PER_WORKER = 64;
-const MAX_ROOM_DELIVERY_RECEIPTS = 512;
+export const MAX_CANCELLED_REQUEST_KEYS_PER_WORKER = 64;
+export const MAX_ROOM_DELIVERY_RECEIPTS = 512;
+const DEFAULT_TOMBSTONE_RETENTION_MS = 15 * 60_000;
 const MAX_FENCING_BYTES = 2 * 1024 * 1024;
 const MAX_ROOM_DELIVERIES_BYTES = 8 * 1024 * 1024;
+
+export function resolveTombstoneRetentionMs(uncertaintyWindowMs: number): number {
+  return Math.max(uncertaintyWindowMs * 4, DEFAULT_TOMBSTONE_RETENTION_MS);
+}
 
 const PendingSendTimestampSchema = Schema.Struct({
   key: PavraTaskId,
   recordedAtMs: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
 });
 
+export const PendingDispatchSchema = Schema.Struct({
+  requestKey: PavraTaskId,
+  requestId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(150)),
+  generation: NonNegativeInt,
+  startedAt: IsoDateTime,
+  text: taskText,
+  textDigest: Schema.optionalKey(PavraTaskId),
+  origin: Schema.optionalKey(Schema.Literals(["personal", "room"])),
+  roomTrigger: Schema.optionalKey(
+    Schema.Struct({
+      authorKind: Schema.Literals(["owner", "member"]),
+      roomTitle: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80)),
+    }),
+  ),
+  cancelRequested: Schema.optionalKey(Schema.Boolean),
+});
+export type PendingDispatch = typeof PendingDispatchSchema.Type;
+
+export const CancelledRequestKeyEntrySchema = Schema.Struct({
+  key: PavraTaskId,
+  recordedAt: IsoDateTime,
+});
+export type CancelledRequestKeyEntry = typeof CancelledRequestKeyEntrySchema.Type;
+
+export const StoredCancelledRequestKeySchema = Schema.Union([
+  CancelledRequestKeyEntrySchema,
+  PavraTaskId,
+]);
+export type StoredCancelledRequestKey = typeof StoredCancelledRequestKeySchema.Type;
+
 const TaskFencingStateSchema = Schema.Struct({
   version: Schema.Literal(1),
   machineId: PavraTaskId,
   pendingSendTimestamps: Schema.Record(PavraTaskId, PendingSendTimestampSchema),
-  cancelledRequestKeys: Schema.Record(
-    PavraTaskId,
-    Schema.Array(PavraTaskId).check(Schema.isMaxLength(MAX_CANCELLED_REQUEST_KEYS_PER_WORKER)),
-  ),
+  // Preserve all unexpired tombstones on read/write; capacity is enforced via backpressure on new
+  // room sends rather than silently dropping active tombstones.
+  cancelledRequestKeys: Schema.Record(PavraTaskId, Schema.Array(StoredCancelledRequestKeySchema)),
+  pendingDispatches: Schema.optionalKey(Schema.Record(PavraTaskId, PendingDispatchSchema)),
 });
 export type TaskFencingState = typeof TaskFencingStateSchema.Type;
 
@@ -98,25 +133,148 @@ function emptyRoomWorkerDeliveriesState(machineId: string): RoomWorkerDeliveries
   };
 }
 
+function cancelledRequestKeyOf(entry: StoredCancelledRequestKey): string {
+  return typeof entry === "string" ? entry : entry.key;
+}
+
+function isCancelledRequestKeyExpired(
+  entry: StoredCancelledRequestKey,
+  nowMs: number,
+  retentionMs: number,
+): boolean {
+  if (typeof entry === "string") return false;
+  const recordedMs = Date.parse(entry.recordedAt);
+  return Number.isFinite(recordedMs) && recordedMs + retentionMs <= nowMs;
+}
+
+export function hasCancelledRequestKey(
+  state: TaskFencingState,
+  workerId: string,
+  requestKey: string,
+): boolean {
+  const existing = state.cancelledRequestKeys[workerId];
+  if (!existing || existing.length === 0) return false;
+  return existing.some((entry) => cancelledRequestKeyOf(entry) === requestKey);
+}
+
+export function countUnexpiredCancelledRequestKeys(
+  state: TaskFencingState,
+  workerId: string,
+  nowMs: number,
+  retentionMs: number,
+): number {
+  const existing = state.cancelledRequestKeys[workerId];
+  if (!existing || existing.length === 0) return 0;
+  let count = 0;
+  for (const entry of existing) {
+    if (!isCancelledRequestKeyExpired(entry, nowMs, retentionMs)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function pruneExpiredCancelledRequestKeys(
+  state: TaskFencingState,
+  nowMs: number,
+  retentionMs: number,
+  workerId?: string,
+): TaskFencingState {
+  const workerIds =
+    workerId !== undefined
+      ? Object.hasOwn(state.cancelledRequestKeys, workerId)
+        ? [workerId]
+        : []
+      : Object.keys(state.cancelledRequestKeys);
+  if (workerIds.length === 0) return state;
+  let changed = false;
+  const nextCancelled = { ...state.cancelledRequestKeys };
+  for (const id of workerIds) {
+    const entries = nextCancelled[id];
+    if (!entries) continue;
+    const kept = entries.filter(
+      (entry) => !isCancelledRequestKeyExpired(entry, nowMs, retentionMs),
+    );
+    if (kept.length !== entries.length) {
+      changed = true;
+      if (kept.length === 0) {
+        delete nextCancelled[id];
+      } else {
+        nextCancelled[id] = kept;
+      }
+    }
+  }
+  return changed ? { ...state, cancelledRequestKeys: nextCancelled } : state;
+}
+
 export function withCancelledRequestKey(
   state: TaskFencingState,
   workerId: string,
   requestKey: string,
+  recordedAt: IsoDateTime,
+  retentionMs: number = DEFAULT_TOMBSTONE_RETENTION_MS,
 ): TaskFencingState {
+  const nowMs = Date.parse(recordedAt);
   const existing = state.cancelledRequestKeys[workerId] ?? [];
-  const filtered = existing.filter((key) => key !== requestKey);
-  const nextKeys = [...filtered, requestKey];
-  const bounded =
-    nextKeys.length > MAX_CANCELLED_REQUEST_KEYS_PER_WORKER
-      ? nextKeys.slice(nextKeys.length - MAX_CANCELLED_REQUEST_KEYS_PER_WORKER)
-      : nextKeys;
+  const retained = existing.filter(
+    (entry) =>
+      cancelledRequestKeyOf(entry) !== requestKey &&
+      (!Number.isFinite(nowMs) || !isCancelledRequestKeyExpired(entry, nowMs, retentionMs)),
+  );
+  // Never silently evict unexpired tombstones; backpressure rejects new room sends at capacity.
   return {
     ...state,
     cancelledRequestKeys: {
       ...state.cancelledRequestKeys,
-      [workerId]: bounded,
+      [workerId]: [...retained, { key: requestKey, recordedAt }],
     },
   };
+}
+
+export function withPendingDispatch(
+  state: TaskFencingState,
+  workerId: string,
+  dispatch: PendingDispatch,
+): TaskFencingState {
+  return {
+    ...state,
+    pendingDispatches: {
+      ...state.pendingDispatches,
+      [workerId]: dispatch,
+    },
+  };
+}
+
+export function markPendingDispatchCancelRequested(
+  state: TaskFencingState,
+  workerId: string,
+  expectedRequestKey?: string,
+): TaskFencingState {
+  const current = state.pendingDispatches?.[workerId];
+  if (!current) return state;
+  if (expectedRequestKey !== undefined && current.requestKey !== expectedRequestKey) return state;
+  if (current.cancelRequested === true) return state;
+  return {
+    ...state,
+    pendingDispatches: {
+      ...state.pendingDispatches,
+      [workerId]: { ...current, cancelRequested: true },
+    },
+  };
+}
+
+export function withoutPendingDispatch(
+  state: TaskFencingState,
+  workerId: string,
+  expectedRequestKey?: string,
+): TaskFencingState {
+  const current = state.pendingDispatches?.[workerId];
+  if (!current) return state;
+  if (expectedRequestKey !== undefined && current.requestKey !== expectedRequestKey) return state;
+  const next = { ...state.pendingDispatches };
+  delete next[workerId];
+  const { pendingDispatches: _old, ...rest } = state;
+  return Object.keys(next).length > 0 ? { ...rest, pendingDispatches: next } : rest;
 }
 
 export function withPendingSendTimestamp(
@@ -154,34 +312,49 @@ export function pruneFencingForRemovedWorkers(
   if (removedWorkerIds.size === 0) return state;
   let changed = false;
   const nextCancelled = { ...state.cancelledRequestKeys };
+  const nextPendingDispatches = state.pendingDispatches
+    ? { ...state.pendingDispatches }
+    : undefined;
   for (const workerId of removedWorkerIds) {
     if (Object.hasOwn(nextCancelled, workerId)) {
       delete nextCancelled[workerId];
       changed = true;
     }
+    if (nextPendingDispatches && Object.hasOwn(nextPendingDispatches, workerId)) {
+      delete nextPendingDispatches[workerId];
+      changed = true;
+    }
   }
-  return changed ? { ...state, cancelledRequestKeys: nextCancelled } : state;
+  if (!changed) return state;
+  const { pendingDispatches: _old, ...rest } = state;
+  return {
+    ...rest,
+    cancelledRequestKeys: nextCancelled,
+    ...(nextPendingDispatches && Object.keys(nextPendingDispatches).length > 0
+      ? { pendingDispatches: nextPendingDispatches }
+      : {}),
+  };
 }
 
+/**
+ * Persists an unacknowledged room delivery receipt without EVER silently evicting existing
+ * unresolved receipts. Capacity is enforced via backpressure when enqueueing new room turns.
+ */
 export function withRoomWorkerDeliveryReceipt(
   state: RoomWorkerDeliveriesState,
   receipt: RoomWorkerDeliveryReceipt,
 ): RoomWorkerDeliveriesState {
-  const entries = Object.entries({
-    ...state.receipts,
-    [receipt.requestKey]: receipt,
-  });
-  if (entries.length <= MAX_ROOM_DELIVERY_RECEIPTS) {
-    return {
-      ...state,
-      receipts: Object.fromEntries(entries),
-    };
-  }
-  entries.sort(([, left], [, right]) => Date.parse(left.finishedAt) - Date.parse(right.finishedAt));
   return {
     ...state,
-    receipts: Object.fromEntries(entries.slice(entries.length - MAX_ROOM_DELIVERY_RECEIPTS)),
+    receipts: {
+      ...state.receipts,
+      [receipt.requestKey]: receipt,
+    },
   };
+}
+
+export function countRoomWorkerDeliveryReceipts(state: RoomWorkerDeliveriesState): number {
+  return Object.keys(state.receipts).length;
 }
 
 export function withoutRoomWorkerDeliveryReceipt(

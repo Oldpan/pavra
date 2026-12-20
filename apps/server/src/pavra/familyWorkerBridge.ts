@@ -35,7 +35,7 @@ export interface PavraFamilyWorkerBridgeService {
   readonly acknowledgeRoomWorkerDelivery?: (input: {
     readonly workerId: string;
     readonly requestId: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<void, PavraFamilyFailure>;
   readonly clearSilentReturnKeys?: (
     entries: ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>,
   ) => Effect.Effect<void, PavraFamilyFailure>;

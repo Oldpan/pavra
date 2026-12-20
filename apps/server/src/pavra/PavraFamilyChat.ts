@@ -80,6 +80,8 @@ import {
   validateShareSideChatParticipants,
 } from "./familyChatLogic.ts";
 import {
+  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT,
+  appendPendingRoomCancellations,
   appendPendingSilentReturnCleanupKeys,
   defaultStoredFamilyChatRoomData,
   familyChatStore,
@@ -88,9 +90,12 @@ import {
   type StoredFamilyChatIndex,
   type StoredFamilyChatRoom,
   type StoredFamilyChatRoomData,
+  type StoredPendingRoomCancellation,
+  type StoredPendingRoomCancellationReason,
   type StoredPendingSilentReturnCleanupKey,
 } from "./familyChatStore.ts";
 import { PavraFamilyWorkerBridge } from "./familyWorkerBridge.ts";
+import { taskKey } from "./taskLedger.ts";
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT_SEND_PER_DEVICE = 30;
@@ -177,6 +182,7 @@ export class PavraFamilyChat extends Context.Service<
       options?: PavraFamilyViewerCapabilities,
     ) => Stream.Stream<PavraFamilyChatOwnerEvent, PavraFamilyFailure>;
     readonly reconcileOrphans: Effect.Effect<number>;
+    readonly tick: Effect.Effect<void>;
     readonly acquirePendingWs: () => PendingWsReservation | null;
     readonly registerPendingWsDevice: (reservation: PendingWsReservation, deviceId: string) => void;
     readonly promoteWsSession: (
@@ -433,61 +439,190 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => PAVRA_FAMILY_ASSISTANT_NAME),
     );
 
-  const MAX_TIMED_OUT_MEMBER_TURNS = 128;
-
   interface TrackedWorkerTurn {
     readonly roomId: PavraFamilyRoomId;
     readonly workerId: string;
     readonly requestId: string;
-    readonly triggerAuthorKind: "owner" | "member";
-    readonly triggerAuthorId: PavraFamilyHumanActorId;
+    readonly triggerAuthorKind?: "owner" | "member" | undefined;
+    readonly triggerAuthorId?: PavraFamilyHumanActorId | undefined;
   }
 
   interface ActiveWorkerFiberEntry extends TrackedWorkerTurn {
+    readonly triggerAuthorKind: "owner" | "member";
+    readonly triggerAuthorId: PavraFamilyHumanActorId;
     readonly fiber: Fiber.Fiber<void, never>;
   }
 
-  interface TimedOutMemberWorkerEntry extends TrackedWorkerTurn {
-    readonly triggerAuthorKind: "member";
-  }
-
   const activeWorkerFibers = new Map<string, ActiveWorkerFiberEntry>();
-  const timedOutMemberWorkerTurns = new Map<string, TimedOutMemberWorkerEntry>();
+  const settledPendingCancelKeys = new Set<string>();
 
-  const recordTimedOutMemberTurn = (
-    invocationId: string,
-    entry: TimedOutMemberWorkerEntry,
-  ): void => {
-    timedOutMemberWorkerTurns.delete(invocationId);
-    timedOutMemberWorkerTurns.set(invocationId, entry);
-    while (timedOutMemberWorkerTurns.size > MAX_TIMED_OUT_MEMBER_TURNS) {
-      const oldestKey = timedOutMemberWorkerTurns.keys().next().value;
-      if (oldestKey === undefined) break;
-      timedOutMemberWorkerTurns.delete(oldestKey);
+  const pendingCancelEntryKey = (entry: {
+    readonly workerId: string;
+    readonly requestId: string;
+  }): string => `${entry.workerId}:${entry.requestId}`;
+
+  const buildPendingRoomCancellation = (input: {
+    readonly invocation: PavraFamilyInvocation;
+    readonly reason: StoredPendingRoomCancellationReason;
+    readonly createdAt: string;
+    readonly triggerAuthorKind?: "owner" | "member" | undefined;
+    readonly triggerAuthorId?: PavraFamilyHumanActorId | undefined;
+  }): StoredPendingRoomCancellation | null => {
+    if (input.invocation.targetKind !== "worker" || input.invocation.workerId === undefined) {
+      return null;
     }
+    const requestId = `family-room-${input.invocation.id}`;
+    return {
+      workerId: input.invocation.workerId,
+      requestId,
+      sendKey: taskKey("direct-send", input.invocation.workerId, requestId),
+      roomId: input.invocation.roomId,
+      invocationId: input.invocation.id,
+      ...(input.triggerAuthorKind !== undefined
+        ? { triggerAuthorKind: input.triggerAuthorKind }
+        : {}),
+      ...(input.triggerAuthorId !== undefined ? { triggerAuthorId: input.triggerAuthorId } : {}),
+      reason: input.reason,
+      createdAt: input.createdAt,
+    };
   };
 
+  const drainSettledPendingCancelKeys = (
+    coordinatorId: string,
+    options?: { readonly flushUnblockedCleanup?: boolean },
+  ): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (settledPendingCancelKeys.size === 0) return Effect.void;
+      const snapshot = [...settledPendingCancelKeys].map((composite) => {
+        const sep = composite.indexOf(":");
+        return {
+          workerId: composite.slice(0, sep),
+          requestId: composite.slice(sep + 1),
+          composite,
+        };
+      });
+      return Effect.gen(function* () {
+        yield* withStoreLock(
+          Effect.tryPromise({
+            try: () => store.acknowledgePendingRoomCancellations(coordinatorId, snapshot),
+            catch: mapStoreError,
+          }),
+        );
+        for (const entry of snapshot) {
+          settledPendingCancelKeys.delete(entry.composite);
+        }
+        if (options?.flushUnblockedCleanup === true) {
+          const snapshotSet = new Set(snapshot.map((entry) => entry.composite));
+          const unblockedCleanup = yield* withStoreLock(
+            readIndex(coordinatorId).pipe(
+              Effect.map((index) =>
+                (index.pendingSilentReturnCleanupKeys ?? []).filter((entry) =>
+                  snapshotSet.has(pendingCancelEntryKey(entry)),
+                ),
+              ),
+            ),
+          ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingSilentReturnCleanupKey[]));
+          if (unblockedCleanup.length > 0) {
+            yield* flushPendingSilentReturnCleanupKeys(coordinatorId, unblockedCleanup);
+          }
+        }
+      }).pipe(Effect.ignore);
+    });
+
+  const replayPendingRoomCancellations = Effect.fn(
+    "PavraFamilyChat.replayPendingRoomCancellations",
+  )(function* (
+    coordinatorId: string,
+    predicate?: (entry: TrackedWorkerTurn) => boolean,
+    extraActiveEntries: ReadonlyArray<TrackedWorkerTurn> = [],
+    options?: { readonly flushUnblockedCleanup?: boolean },
+  ) {
+    yield* drainSettledPendingCancelKeys(coordinatorId, options);
+    const persisted = yield* withStoreLock(
+      readIndex(coordinatorId).pipe(Effect.map((index) => index.pendingRoomCancellations ?? [])),
+    ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingRoomCancellation[]));
+
+    const toReplay: TrackedWorkerTurn[] = [];
+    const seenKeys = new Set<string>();
+    for (const entry of persisted) {
+      const key = pendingCancelEntryKey(entry);
+      if (settledPendingCancelKeys.has(key) || seenKeys.has(key)) continue;
+      if (predicate !== undefined && !predicate(entry)) continue;
+      seenKeys.add(key);
+      toReplay.push(entry);
+    }
+    for (const entry of extraActiveEntries) {
+      const key = pendingCancelEntryKey(entry);
+      if (settledPendingCancelKeys.has(key) || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      toReplay.push(entry);
+    }
+    if (toReplay.length === 0) return;
+
+    const confirmed: Array<{ readonly workerId: string; readonly requestId: string }> = [];
+    if (workerBridge?.cancelRoomWorker) {
+      const cancelRoomWorker = workerBridge.cancelRoomWorker;
+      yield* Effect.forEach(
+        toReplay,
+        (entry) =>
+          cancelRoomWorker({
+            workerId: entry.workerId,
+            requestId: entry.requestId,
+          }).pipe(
+            Effect.orElseSucceed(() => ({ confirmedTerminal: false })),
+            Effect.tap((res) =>
+              Effect.sync(() => {
+                if (res.confirmedTerminal) {
+                  confirmed.push({ workerId: entry.workerId, requestId: entry.requestId });
+                }
+              }),
+            ),
+          ),
+        { concurrency: "unbounded", discard: true },
+      );
+    } else {
+      for (const entry of toReplay) {
+        confirmed.push({ workerId: entry.workerId, requestId: entry.requestId });
+      }
+    }
+
+    if (confirmed.length > 0) {
+      yield* withStoreLock(
+        Effect.tryPromise({
+          try: () => store.acknowledgePendingRoomCancellations(coordinatorId, confirmed),
+          catch: mapStoreError,
+        }),
+      ).pipe(Effect.ignore);
+      if (options?.flushUnblockedCleanup === true) {
+        const confirmedSet = new Set(confirmed.map(pendingCancelEntryKey));
+        const unblockedCleanup = yield* withStoreLock(
+          readIndex(coordinatorId).pipe(
+            Effect.map((index) =>
+              (index.pendingSilentReturnCleanupKeys ?? []).filter((entry) =>
+                confirmedSet.has(pendingCancelEntryKey(entry)),
+              ),
+            ),
+          ),
+        ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingSilentReturnCleanupKey[]));
+        if (unblockedCleanup.length > 0) {
+          yield* flushPendingSilentReturnCleanupKeys(coordinatorId, unblockedCleanup);
+        }
+      }
+    }
+  });
+
   const interruptWorkerFibers = (
+    coordinatorId: string,
     predicate: (entry: TrackedWorkerTurn) => boolean,
   ): Effect.Effect<void> =>
     Effect.suspend(() => {
       const matchedActive: Array<readonly [string, ActiveWorkerFiberEntry]> = [];
-      const matchedActiveIds = new Set<string>();
       for (const [invocationId, entry] of activeWorkerFibers.entries()) {
         if (predicate(entry)) {
           activeWorkerFibers.delete(invocationId);
-          timedOutMemberWorkerTurns.delete(invocationId);
-          matchedActiveIds.add(invocationId);
           matchedActive.push([invocationId, entry]);
         }
       }
-      const matchedTimedOut: Array<readonly [string, TimedOutMemberWorkerEntry]> = [];
-      for (const [invocationId, entry] of timedOutMemberWorkerTurns.entries()) {
-        if (!matchedActiveIds.has(invocationId) && predicate(entry)) {
-          matchedTimedOut.push([invocationId, entry]);
-        }
-      }
-      if (matchedActive.length === 0 && matchedTimedOut.length === 0) return Effect.void;
       return Effect.gen(function* () {
         if (matchedActive.length > 0) {
           yield* Effect.forEach(matchedActive, ([, entry]) => Fiber.interrupt(entry.fiber), {
@@ -495,55 +630,12 @@ const make = Effect.gen(function* () {
             discard: true,
           });
         }
-        if (workerBridge?.cancelRoomWorker) {
-          const cancelRoomWorker = workerBridge.cancelRoomWorker;
-          yield* Effect.forEach(
-            matchedActive,
-            ([invocationId, entry]) =>
-              cancelRoomWorker({
-                workerId: entry.workerId,
-                requestId: entry.requestId,
-              }).pipe(
-                Effect.orElseSucceed(() => ({ confirmedTerminal: false })),
-                Effect.tap((res) =>
-                  Effect.sync(() => {
-                    if (!res.confirmedTerminal && entry.triggerAuthorKind === "member") {
-                      recordTimedOutMemberTurn(invocationId, {
-                        roomId: entry.roomId,
-                        workerId: entry.workerId,
-                        requestId: entry.requestId,
-                        triggerAuthorKind: "member",
-                        triggerAuthorId: entry.triggerAuthorId,
-                      });
-                    }
-                  }),
-                ),
-              ),
-            { concurrency: "unbounded", discard: true },
-          );
-          yield* Effect.forEach(
-            matchedTimedOut,
-            ([invocationId, entry]) =>
-              cancelRoomWorker({
-                workerId: entry.workerId,
-                requestId: entry.requestId,
-              }).pipe(
-                Effect.orElseSucceed(() => ({ confirmedTerminal: false })),
-                Effect.tap((res) =>
-                  Effect.sync(() => {
-                    if (res.confirmedTerminal) {
-                      timedOutMemberWorkerTurns.delete(invocationId);
-                    }
-                  }),
-                ),
-              ),
-            { concurrency: "unbounded", discard: true },
-          );
-        } else {
-          for (const [invocationId] of matchedTimedOut) {
-            timedOutMemberWorkerTurns.delete(invocationId);
-          }
-        }
+        yield* replayPendingRoomCancellations(
+          coordinatorId,
+          predicate,
+          matchedActive.map(([, entry]) => entry),
+          { flushUnblockedCleanup: true },
+        );
       });
     });
 
@@ -778,18 +870,83 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<void> => {
     if (keys.length === 0 || !workerBridge?.clearSilentReturnKeys) return Effect.void;
     const clearSilentReturnKeys = workerBridge.clearSilentReturnKeys;
-    return clearSilentReturnKeys(keys).pipe(
-      Effect.andThen(
-        withStoreLock(
+    return Effect.gen(function* () {
+      yield* drainSettledPendingCancelKeys(coordinatorId);
+      const activeCancels = yield* withStoreLock(
+        readIndex(coordinatorId).pipe(
+          Effect.map(
+            (index) =>
+              new Set(
+                (index.pendingRoomCancellations ?? [])
+                  .map(pendingCancelEntryKey)
+                  .filter((composite) => !settledPendingCancelKeys.has(composite)),
+              ),
+          ),
+        ),
+      ).pipe(Effect.orElseSucceed(() => new Set<string>()));
+      // Never run `clearSilentReturnKeys` for an invocation that still has an active
+      // `pendingRoomCancellation` until `cancelRoomWorker` returns `confirmedTerminal: true`.
+      const eligible = keys.filter((entry) => !activeCancels.has(pendingCancelEntryKey(entry)));
+      if (eligible.length === 0) return;
+      yield* clearSilentReturnKeys(eligible).pipe(
+        Effect.andThen(
+          withStoreLock(
+            Effect.tryPromise({
+              try: () => store.acknowledgeSilentReturnCleanupKeys(coordinatorId, eligible),
+              catch: mapStoreError,
+            }),
+          ),
+        ),
+      );
+    }).pipe(Effect.ignore);
+  };
+
+  const replayPendingDeliveryAcks = (
+    coordinatorId: string,
+    explicitKeys?: ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
+  ): Effect.Effect<void> => {
+    if (!workerBridge?.acknowledgeRoomWorkerDelivery) return Effect.void;
+    const ackDelivery = workerBridge.acknowledgeRoomWorkerDelivery;
+    return Effect.gen(function* () {
+      const keys =
+        explicitKeys ??
+        (yield* withStoreLock(
+          readIndex(coordinatorId).pipe(
+            Effect.map((index) => index.pendingAckRoomDeliveries ?? []),
+          ),
+        ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingSilentReturnCleanupKey[])));
+      if (keys.length === 0) return;
+      const ackedKeys: StoredPendingSilentReturnCleanupKey[] = [];
+      for (const entry of keys) {
+        const ok = yield* ackDelivery(entry).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        if (ok) ackedKeys.push(entry);
+      }
+      if (ackedKeys.length > 0) {
+        yield* withStoreLock(
           Effect.tryPromise({
-            try: () => store.acknowledgeSilentReturnCleanupKeys(coordinatorId, keys),
+            try: () => store.acknowledgePendingRoomDeliveryAcks(coordinatorId, ackedKeys),
             catch: mapStoreError,
           }),
-        ),
-      ),
-      Effect.ignore,
-    );
+        ).pipe(Effect.ignore);
+      }
+    }).pipe(Effect.ignore);
   };
+
+  const replayAllPendingRecovery = Effect.fn("PavraFamilyChat.replayAllPendingRecovery")(function* (
+    coordinatorId: string,
+  ) {
+    yield* replayPendingRoomCancellations(coordinatorId);
+    yield* replayPendingDeliveryAcks(coordinatorId);
+    const pendingCleanupKeys = yield* withStoreLock(
+      readIndex(coordinatorId).pipe(
+        Effect.map((index) => index.pendingSilentReturnCleanupKeys ?? []),
+      ),
+    ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingSilentReturnCleanupKey[]));
+    yield* flushPendingSilentReturnCleanupKeys(coordinatorId, pendingCleanupKeys);
+  });
 
   const generateUuid = () =>
     random.uuidV4().pipe(
@@ -846,6 +1003,7 @@ const make = Effect.gen(function* () {
     > = [];
     const roomsToDelete: PavraFamilyRoomId[] = [];
     const failedWorkerCleanupKeys: StoredPendingSilentReturnCleanupKey[] = [];
+    const failedWorkerCancellations: StoredPendingRoomCancellation[] = [];
 
     yield* withStoreLock(
       Effect.gen(function* () {
@@ -956,6 +1114,15 @@ const make = Effect.gen(function* () {
           if (removedRoomIds.has(invocation.roomId)) {
             const cleanupKey = workerCleanupKeyOf(invocation);
             if (cleanupKey) failedWorkerCleanupKeys.push(cleanupKey);
+            const activeEntry = activeWorkerFibers.get(invocation.id);
+            const cancelEntry = buildPendingRoomCancellation({
+              invocation,
+              reason: "room_deleted",
+              createdAt: nowIso,
+              triggerAuthorKind: activeEntry?.triggerAuthorKind,
+              triggerAuthorId: activeEntry?.triggerAuthorId,
+            });
+            if (cancelEntry) failedWorkerCancellations.push(cancelEntry);
             return {
               ...invocation,
               status: "failed" as const,
@@ -969,6 +1136,14 @@ const make = Effect.gen(function* () {
           ) {
             const cleanupKey = workerCleanupKeyOf(invocation);
             if (cleanupKey) failedWorkerCleanupKeys.push(cleanupKey);
+            const cancelEntry = buildPendingRoomCancellation({
+              invocation,
+              reason: "member_removed",
+              createdAt: nowIso,
+              triggerAuthorKind: "member",
+              triggerAuthorId: memberId,
+            });
+            if (cancelEntry) failedWorkerCancellations.push(cancelEntry);
             const failedInvocation: PavraFamilyInvocation = {
               ...invocation,
               status: "failed",
@@ -995,7 +1170,18 @@ const make = Effect.gen(function* () {
                 failedWorkerCleanupKeys,
               )
             : index.pendingSilentReturnCleanupKeys;
-        const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+        const nextPendingRoomCancellations =
+          failedWorkerCancellations.length > 0
+            ? appendPendingRoomCancellations(
+                index.pendingRoomCancellations,
+                failedWorkerCancellations,
+              )
+            : index.pendingRoomCancellations;
+        const {
+          pendingSilentReturnCleanupKeys: _oldPending,
+          pendingRoomCancellations: _oldCancels,
+          ...indexRest
+        } = index;
         yield* writeIndex(network.id, {
           ...indexRest,
           rooms: nextRooms,
@@ -1006,12 +1192,16 @@ const make = Effect.gen(function* () {
           ...(nextPendingCleanupKeys !== undefined && nextPendingCleanupKeys.length > 0
             ? { pendingSilentReturnCleanupKeys: nextPendingCleanupKeys }
             : {}),
+          ...(nextPendingRoomCancellations !== undefined && nextPendingRoomCancellations.length > 0
+            ? { pendingRoomCancellations: nextPendingRoomCancellations }
+            : {}),
         });
       }),
     ).pipe(Effect.ignore);
 
     const deletedRoomSet = new Set<string>(roomsToDelete);
     yield* interruptWorkerFibers(
+      network.id,
       (entry) => deletedRoomSet.has(entry.roomId) || entry.triggerAuthorId === memberId,
     );
     yield* flushPendingSilentReturnCleanupKeys(network.id, failedWorkerCleanupKeys);
@@ -1154,7 +1344,7 @@ const make = Effect.gen(function* () {
                   ? msg.author.kind === "worker" || msg.author.kind === "pavra"
                     ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
                     : msg.text
-                  : msg.author.kind === "pavra"
+                  : msg.author.kind === "pavra" || msg.author.kind === "worker"
                     ? (roomData.ownerMessageTexts?.[msg.id] ?? msg.text)
                     : msg.text,
                 createdAt: msg.createdAt,
@@ -1191,10 +1381,15 @@ const make = Effect.gen(function* () {
           invocation: prepared.invocation,
         });
 
-        // Execute isolated model generation completely outside the store lock.
-        const generationResult = yield* responder
-          .generateReply(prepared.context)
-          .pipe(Effect.result);
+        // Execute isolated model generation completely outside the store lock, preserving the
+        // pre-sanitized raw text so privacy-filter boundaries are never destroyed before redaction.
+        const generationResult = yield* (
+          responder.generateReplyWithRaw
+            ? responder.generateReplyWithRaw(prepared.context)
+            : responder
+                .generateReply(prepared.context)
+                .pipe(Effect.map((text) => ({ text, rawText: text })))
+        ).pipe(Effect.result);
 
         const finishNowIso = DateTime.formatIso(yield* DateTime.now);
         const activeMembersAtFinish = yield* pavraFamily
@@ -1250,14 +1445,12 @@ const make = Effect.gen(function* () {
             }
 
             const hasFamilyMembers = room.participantIds.some((id) => id !== "owner");
+            const rawReplyText =
+              generationResult._tag === "Success" ? generationResult.success.rawText : null;
             const rawOwnerReply =
-              generationResult._tag === "Success"
-                ? sanitizeFamilyMessageText(generationResult.success)
-                : null;
+              rawReplyText !== null ? sanitizeFamilyMessageText(rawReplyText) : null;
             const memberSafeReply =
-              generationResult._tag === "Success"
-                ? sanitizeAndRedactFamilyWorkerReply(generationResult.success)
-                : null;
+              rawReplyText !== null ? sanitizeAndRedactFamilyWorkerReply(rawReplyText) : null;
             const effectiveReply = hasFamilyMembers ? memberSafeReply : rawOwnerReply;
             if (generationResult._tag === "Failure" || effectiveReply === null) {
               const errorCode: PavraFamilyErrorCode =
@@ -1520,7 +1713,7 @@ const make = Effect.gen(function* () {
                   ? msg.author.kind === "worker" || msg.author.kind === "pavra"
                     ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
                     : msg.text
-                  : msg.author.kind === "pavra"
+                  : msg.author.kind === "pavra" || msg.author.kind === "worker"
                     ? (roomData.ownerMessageTexts?.[msg.id] ?? msg.text)
                     : msg.text,
                 createdAt: msg.createdAt,
@@ -1573,6 +1766,11 @@ const make = Effect.gen(function* () {
 
         // Execute worker follow-up completely outside the store lock.
         const workerRequestId = `family-room-${input.invocationId}`;
+        const cancelKey = pendingCancelEntryKey({
+          workerId: prepared.worker.workerId,
+          requestId: workerRequestId,
+        });
+        let memberTimeoutUnconfirmed = false;
         const generationResult = yield* workerBridge
           .invokeRoomWorker({
             workerId: prepared.worker.workerId,
@@ -1590,17 +1788,11 @@ const make = Effect.gen(function* () {
               ? {
                   onTimedOut: (cancelResult) => {
                     if (!cancelResult.confirmedTerminal) {
-                      recordTimedOutMemberTurn(input.invocationId, {
-                        roomId: input.roomId,
-                        workerId: prepared.worker.workerId,
-                        requestId: workerRequestId,
-                        triggerAuthorKind: "member",
-                        triggerAuthorId,
-                      });
+                      memberTimeoutUnconfirmed = true;
                     }
                   },
                   onSettled: () => {
-                    timedOutMemberWorkerTurns.delete(input.invocationId);
+                    settledPendingCancelKeys.add(cancelKey);
                   },
                 }
               : {}),
@@ -1660,13 +1852,34 @@ const make = Effect.gen(function* () {
                 index.pendingSilentReturnCleanupKeys,
                 [cleanupKey],
               );
-              const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+              const pendingCancel =
+                memberTimeoutUnconfirmed && !settledPendingCancelKeys.has(cancelKey)
+                  ? buildPendingRoomCancellation({
+                      invocation: failedInvocation,
+                      reason: "member_timeout",
+                      createdAt: finishNowIso,
+                      triggerAuthorKind: "member",
+                      triggerAuthorId,
+                    })
+                  : null;
+              const nextPendingCancels =
+                pendingCancel !== null
+                  ? appendPendingRoomCancellations(index.pendingRoomCancellations, [pendingCancel])
+                  : index.pendingRoomCancellations;
+              const {
+                pendingSilentReturnCleanupKeys: _oldPending,
+                pendingRoomCancellations: _oldCancels,
+                ...indexRest
+              } = index;
               yield* writeIndex(input.coordinatorId, {
                 ...indexRest,
                 invocations: index.invocations.map((entry) =>
                   entry.id === input.invocationId ? failedInvocation : entry,
                 ),
                 pendingSilentReturnCleanupKeys: nextPendingCleanupKeys,
+                ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+                  ? { pendingRoomCancellations: nextPendingCancels }
+                  : {}),
               });
               return {
                 kind: "failed" as const,
@@ -1677,13 +1890,14 @@ const make = Effect.gen(function* () {
             }
 
             const hasFamilyMembers = room.participantIds.some((id) => id !== "owner");
-            const sanitizedReply =
-              generationResult._tag === "Success"
-                ? hasFamilyMembers
-                  ? sanitizeAndRedactFamilyWorkerReply(generationResult.success)
-                  : sanitizeFamilyMessageText(generationResult.success)
-                : null;
-            if (generationResult._tag === "Failure" || sanitizedReply === null) {
+            const rawReplyText =
+              generationResult._tag === "Success" ? generationResult.success : null;
+            const rawOwnerReply =
+              rawReplyText !== null ? sanitizeFamilyMessageText(rawReplyText) : null;
+            const memberSafeReply =
+              rawReplyText !== null ? sanitizeAndRedactFamilyWorkerReply(rawReplyText) : null;
+            const effectiveReply = hasFamilyMembers ? memberSafeReply : rawOwnerReply;
+            if (generationResult._tag === "Failure" || effectiveReply === null) {
               const errorCode: PavraFamilyErrorCode =
                 generationResult._tag === "Failure" ? generationResult.failure.code : "unavailable";
               const failedInvocation: PavraFamilyInvocation = {
@@ -1701,13 +1915,34 @@ const make = Effect.gen(function* () {
                 index.pendingSilentReturnCleanupKeys,
                 [cleanupKey],
               );
-              const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+              const pendingCancel =
+                memberTimeoutUnconfirmed && !settledPendingCancelKeys.has(cancelKey)
+                  ? buildPendingRoomCancellation({
+                      invocation: failedInvocation,
+                      reason: "member_timeout",
+                      createdAt: finishNowIso,
+                      triggerAuthorKind: "member",
+                      triggerAuthorId,
+                    })
+                  : null;
+              const nextPendingCancels =
+                pendingCancel !== null
+                  ? appendPendingRoomCancellations(index.pendingRoomCancellations, [pendingCancel])
+                  : index.pendingRoomCancellations;
+              const {
+                pendingSilentReturnCleanupKeys: _oldPending,
+                pendingRoomCancellations: _oldCancels,
+                ...indexRest
+              } = index;
               yield* writeIndex(input.coordinatorId, {
                 ...indexRest,
                 invocations: index.invocations.map((entry) =>
                   entry.id === input.invocationId ? failedInvocation : entry,
                 ),
                 pendingSilentReturnCleanupKeys: nextPendingCleanupKeys,
+                ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+                  ? { pendingRoomCancellations: nextPendingCancels }
+                  : {}),
               });
               return {
                 kind: "failed" as const,
@@ -1717,9 +1952,13 @@ const make = Effect.gen(function* () {
               };
             }
 
+            // Persist canonical member-safe text into `<roomId>.workers.json` `workerMessages` and
+            // keep any owner-only unredacted original in `ownerMessageTexts` (derived independently
+            // from the raw reply BEFORE zero-width sanitization).
+            const persistedMemberSafeText = memberSafeReply ?? "[redacted]";
             const roomData = yield* readRoomData(input.coordinatorId, input.roomId);
             const replyMessageId = yield* generateUuid();
-            const replyMessage: PavraFamilyMessage = {
+            const persistedReplyMessage: PavraFamilyMessage = {
               id: replyMessageId,
               roomId: room.id,
               seq: roomData.nextSeq,
@@ -1731,7 +1970,7 @@ const make = Effect.gen(function* () {
                 avatar: null,
                 ...(worker.machineName !== undefined ? { machineName: worker.machineName } : {}),
               },
-              text: sanitizedReply,
+              text: persistedMemberSafeText,
               // Non-human worker messages ALWAYS carry empty mentions (zero recursive loops).
               mentions: [],
               replyToMessageId: input.triggerMessage.id,
@@ -1754,39 +1993,64 @@ const make = Effect.gen(function* () {
                 activeIds.add(inv.triggerMessageId);
               }
             }
+            const nextOwnerMessageTexts =
+              !hasFamilyMembers && effectiveReply !== persistedMemberSafeText
+                ? {
+                    ...roomData.ownerMessageTexts,
+                    [replyMessageId]: effectiveReply,
+                  }
+                : roomData.ownerMessageTexts;
             yield* writeRoomData(
               input.coordinatorId,
               {
                 ...roomData,
                 nextSeq: roomData.nextSeq + 1,
-                messages: [...roomData.messages, replyMessage],
+                messages: [...roomData.messages, persistedReplyMessage],
+                ...(nextOwnerMessageTexts !== undefined
+                  ? { ownerMessageTexts: nextOwnerMessageTexts }
+                  : {}),
               },
               activeIds,
             );
-            const memberSafePreview = formatMessagePreview(
-              sanitizeAndRedactFamilyWorkerReply(sanitizedReply) ?? "[redacted]",
-            );
-            const ownerPreview = !hasFamilyMembers ? formatMessagePreview(sanitizedReply) : null;
+            const memberSafePreview = formatMessagePreview(persistedMemberSafeText);
+            const ownerPreview = !hasFamilyMembers ? formatMessagePreview(effectiveReply) : null;
             const { ownerLastMessagePreview: _oldOwnerPreview, ...roomRest } = room;
             const updatedRoom: StoredFamilyChatRoom = {
               ...roomRest,
-              lastSeq: replyMessage.seq,
+              lastSeq: persistedReplyMessage.seq,
               lastActivityAt: finishNowIso,
               lastMessagePreview: memberSafePreview,
               ...(ownerPreview !== null && ownerPreview !== memberSafePreview
                 ? { ownerLastMessagePreview: ownerPreview }
                 : {}),
             };
+            // Atomically record `{ workerId, requestId }` in `pendingAckRoomDeliveries` in the
+            // same `writeIndex` write so a crash or transient ack failure never orphans receipts!
+            const ackEntry: StoredPendingSilentReturnCleanupKey = {
+              workerId: input.workerId,
+              requestId: workerRequestId,
+            };
+            const nextPendingAckDeliveries = appendPendingSilentReturnCleanupKeys(
+              index.pendingAckRoomDeliveries,
+              [ackEntry],
+            );
+            const { pendingAckRoomDeliveries: _oldAcks, ...indexRest } = index;
             yield* writeIndex(input.coordinatorId, {
-              ...index,
+              ...indexRest,
               rooms: index.rooms.map((entry) => (entry.id === room.id ? updatedRoom : entry)),
               invocations: nextInvocations,
+              pendingAckRoomDeliveries: nextPendingAckDeliveries,
             });
+            const broadcastMessage: PavraFamilyMessage =
+              !hasFamilyMembers && effectiveReply !== persistedMemberSafeText
+                ? { ...persistedReplyMessage, text: effectiveReply }
+                : persistedReplyMessage;
             return {
               kind: "completed" as const,
-              message: replyMessage,
+              message: broadcastMessage,
               invocation: completedInvocation,
               room: updatedRoom,
+              ackEntry,
               targets: new Set<PavraFamilyHumanActorId>(room.participantIds),
             };
           }),
@@ -1804,8 +2068,8 @@ const make = Effect.gen(function* () {
         }
         if (settled.kind === "failed") {
           // Room reply was not persisted (e.g., revoked permission or worker removed): flush the
-          // durably recorded `pendingSilentReturnCleanupKeys` without acknowledging so any real
-          // worker outcome reaches owner chat (and survives a crash before cleanup completes).
+          // durably recorded `pendingSilentReturnCleanupKeys` without acknowledging (holding back
+          // any key with an active `pendingRoomCancellation` until `confirmedTerminal: true`).
           yield* flushPendingSilentReturnCleanupKeys(input.coordinatorId, settled.cleanupKeys);
           if (settled.targets) {
             broadcastRoomEvent(settled.targets, {
@@ -1815,15 +2079,9 @@ const make = Effect.gen(function* () {
           }
           return;
         }
-        // Only acknowledge room delivery AFTER `familyChatStore` has durably persisted the reply!
-        if (workerBridge.acknowledgeRoomWorkerDelivery) {
-          yield* workerBridge
-            .acknowledgeRoomWorkerDelivery({
-              workerId: input.workerId,
-              requestId: workerRequestId,
-            })
-            .pipe(Effect.ignore);
-        }
+        // Only retire `pendingAckRoomDeliveries` AFTER `acknowledgeRoomWorkerDelivery` succeeds!
+        // Any transient failure keeps the entry durable for startup & periodic tick retries.
+        yield* replayPendingDeliveryAcks(input.coordinatorId, [settled.ackEntry]);
         broadcastRoomEvent(settled.targets, {
           type: "message.created",
           message: settled.message,
@@ -1966,10 +2224,11 @@ const make = Effect.gen(function* () {
                 (invocation) => invocation.status === "queued" || invocation.status === "running",
               )
               .slice(-PAVRA_FAMILY_PAGE_MAX);
-            const effectivePageMaxBytes = Math.max(
-              1,
-              PAVRA_FAMILY_PAGE_MAX_BYTES - Math.max(0, responseEnvelopeOverheadBytes),
-            );
+            const effectivePageMaxBytes =
+              PAVRA_FAMILY_PAGE_MAX_BYTES - Math.max(0, responseEnvelopeOverheadBytes);
+            if (effectivePageMaxBytes < 1) {
+              return yield* fail("limit");
+            }
             const baseEnvelopeBytes = encodedUtf8Bytes({
               command: "getMessages",
               room: roomDetail,
@@ -1978,16 +2237,19 @@ const make = Effect.gen(function* () {
               hasMore: true,
               nextBeforeSeq: roomData.nextSeq,
             });
+            if (baseEnvelopeBytes > effectivePageMaxBytes) {
+              return yield* fail("limit");
+            }
             // Project BEFORE enforcing `effectivePageMaxBytes` so redaction expansion (e.g. short
             // paths -> `[redacted path]`) and outer WebSocket framing can never exceed 256 KiB.
             const page = paginateRoomMessages(roomData.messages, {
               beforeSeq: command.beforeSeq,
               limit: command.limit,
-              maxBytes: Math.max(1, effectivePageMaxBytes - baseEnvelopeBytes),
+              maxBytes: effectivePageMaxBytes - baseEnvelopeBytes + 2,
               projectMessage: (msg) => {
                 const hydrated =
                   caller.kind === "owner" &&
-                  msg.author.kind === "pavra" &&
+                  (msg.author.kind === "pavra" || msg.author.kind === "worker") &&
                   roomData.ownerMessageTexts?.[msg.id] !== undefined
                     ? { ...msg, text: roomData.ownerMessageTexts[msg.id]! }
                     : msg;
@@ -1997,6 +2259,9 @@ const make = Effect.gen(function* () {
                 });
               },
             });
+            if (page.budgetExceeded) {
+              return yield* fail("limit");
+            }
             let messages = [...page.messages];
             let hasMore = page.hasMore;
             const buildInvocationsForMessages = (selected: readonly PavraFamilyMessage[]) => {
@@ -2047,6 +2312,9 @@ const make = Effect.gen(function* () {
                 }),
                 effectivePageMaxBytes,
               );
+              if (truncatedSingle === null) {
+                return yield* fail("limit");
+              }
               messages = [truncatedSingle];
               response = {
                 command: "getMessages" as const,
@@ -2056,6 +2324,9 @@ const make = Effect.gen(function* () {
                 hasMore,
                 nextBeforeSeq,
               };
+            }
+            if (encodedUtf8Bytes(response) > effectivePageMaxBytes) {
+              return yield* fail("limit");
             }
             return response;
           }),
@@ -2387,6 +2658,18 @@ const make = Effect.gen(function* () {
               if (hasActiveWorkerInvocation) {
                 return yield* fail("conflict");
               }
+              // Backpressure: never enqueue new room worker turns when unresolved recovery queues
+              // are at capacity (instead of silently evicting outstanding durability records).
+              if (
+                (index.pendingSilentReturnCleanupKeys?.length ?? 0) >=
+                  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT ||
+                (index.pendingAckRoomDeliveries?.length ?? 0) >=
+                  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT ||
+                (index.pendingRoomCancellations?.length ?? 0) >=
+                  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT
+              ) {
+                return yield* fail("limit");
+              }
               if (prefetchedWorkerOutcome._tag === "Failure") {
                 return yield* prefetchedWorkerOutcome.failure;
               }
@@ -2652,6 +2935,7 @@ const make = Effect.gen(function* () {
             );
             if (remaining.length === 0) {
               const failedWorkerCleanupKeys: StoredPendingSilentReturnCleanupKey[] = [];
+              const failedWorkerCancellations: StoredPendingRoomCancellation[] = [];
               const nextInvocations = index.invocations.map((invocation) => {
                 if (
                   invocation.roomId === room.id &&
@@ -2659,6 +2943,15 @@ const make = Effect.gen(function* () {
                 ) {
                   const cleanupKey = workerCleanupKeyOf(invocation);
                   if (cleanupKey) failedWorkerCleanupKeys.push(cleanupKey);
+                  const activeEntry = activeWorkerFibers.get(invocation.id);
+                  const cancelEntry = buildPendingRoomCancellation({
+                    invocation,
+                    reason: "room_deleted",
+                    createdAt: nowIso,
+                    triggerAuthorKind: activeEntry?.triggerAuthorKind,
+                    triggerAuthorId: activeEntry?.triggerAuthorId,
+                  });
+                  if (cancelEntry) failedWorkerCancellations.push(cancelEntry);
                   return {
                     ...invocation,
                     status: "failed" as const,
@@ -2675,7 +2968,18 @@ const make = Effect.gen(function* () {
                       failedWorkerCleanupKeys,
                     )
                   : index.pendingSilentReturnCleanupKeys;
-              const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+              const nextPendingCancels =
+                failedWorkerCancellations.length > 0
+                  ? appendPendingRoomCancellations(
+                      index.pendingRoomCancellations,
+                      failedWorkerCancellations,
+                    )
+                  : index.pendingRoomCancellations;
+              const {
+                pendingSilentReturnCleanupKeys: _oldPending,
+                pendingRoomCancellations: _oldCancels,
+                ...indexRest
+              } = index;
               yield* writeIndex(network.id, {
                 ...indexRest,
                 rooms: index.rooms.filter((entry) => entry.id !== room.id),
@@ -2683,6 +2987,9 @@ const make = Effect.gen(function* () {
                 invocations: nextInvocations,
                 ...(nextPendingCleanupKeys !== undefined && nextPendingCleanupKeys.length > 0
                   ? { pendingSilentReturnCleanupKeys: nextPendingCleanupKeys }
+                  : {}),
+                ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+                  ? { pendingRoomCancellations: nextPendingCancels }
                   : {}),
               });
               return { deleted: true as const, updatedRoom: null, failedWorkerCleanupKeys };
@@ -2701,6 +3008,7 @@ const make = Effect.gen(function* () {
             };
             const failedInvocations: PavraFamilyInvocation[] = [];
             const failedWorkerCleanupKeys: StoredPendingSilentReturnCleanupKey[] = [];
+            const failedWorkerCancellations: StoredPendingRoomCancellation[] = [];
             let leaverWorkerTriggerIds: ReadonlySet<string> | null = null;
             if (
               !ownerLeaving &&
@@ -2740,6 +3048,15 @@ const make = Effect.gen(function* () {
               failedInvocations.push(failed);
               const cleanupKey = workerCleanupKeyOf(failed);
               if (cleanupKey) failedWorkerCleanupKeys.push(cleanupKey);
+              const activeEntry = activeWorkerFibers.get(failed.id);
+              const cancelEntry = buildPendingRoomCancellation({
+                invocation: failed,
+                reason: ownerLeaving ? "owner_left" : "member_left",
+                createdAt: nowIso,
+                triggerAuthorKind: ownerLeaving ? activeEntry?.triggerAuthorKind : "member",
+                triggerAuthorId: ownerLeaving ? activeEntry?.triggerAuthorId : caller.actorId,
+              });
+              if (cancelEntry) failedWorkerCancellations.push(cancelEntry);
               return failed;
             });
             const nextPendingCleanupKeys =
@@ -2749,7 +3066,18 @@ const make = Effect.gen(function* () {
                     failedWorkerCleanupKeys,
                   )
                 : index.pendingSilentReturnCleanupKeys;
-            const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+            const nextPendingCancels =
+              failedWorkerCancellations.length > 0
+                ? appendPendingRoomCancellations(
+                    index.pendingRoomCancellations,
+                    failedWorkerCancellations,
+                  )
+                : index.pendingRoomCancellations;
+            const {
+              pendingSilentReturnCleanupKeys: _oldPending,
+              pendingRoomCancellations: _oldCancels,
+              ...indexRest
+            } = index;
             yield* writeIndex(network.id, {
               ...indexRest,
               rooms: index.rooms.map((entry) => (entry.id === room.id ? updatedRoom : entry)),
@@ -2757,6 +3085,9 @@ const make = Effect.gen(function* () {
               invocations: nextInvocations,
               ...(nextPendingCleanupKeys !== undefined && nextPendingCleanupKeys.length > 0
                 ? { pendingSilentReturnCleanupKeys: nextPendingCleanupKeys }
+                : {}),
+              ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+                ? { pendingRoomCancellations: nextPendingCancels }
                 : {}),
             });
             return {
@@ -2769,14 +3100,15 @@ const make = Effect.gen(function* () {
           }),
         );
         if (outcome.deleted) {
-          yield* interruptWorkerFibers((entry) => entry.roomId === command.roomId);
+          yield* interruptWorkerFibers(network.id, (entry) => entry.roomId === command.roomId);
           yield* flushPendingSilentReturnCleanupKeys(network.id, outcome.failedWorkerCleanupKeys);
           yield* deleteRoomStorage(command.roomId);
         } else if (outcome.ownerLeaving) {
-          yield* interruptWorkerFibers((entry) => entry.roomId === command.roomId);
+          yield* interruptWorkerFibers(network.id, (entry) => entry.roomId === command.roomId);
           yield* flushPendingSilentReturnCleanupKeys(network.id, outcome.failedWorkerCleanupKeys);
         } else {
           yield* interruptWorkerFibers(
+            network.id,
             (entry) => entry.roomId === command.roomId && entry.triggerAuthorId === caller.actorId,
           );
           yield* flushPendingSilentReturnCleanupKeys(network.id, outcome.failedWorkerCleanupKeys);
@@ -2971,7 +3303,11 @@ const make = Effect.gen(function* () {
             );
             const failedInvocations: PavraFamilyInvocation[] = [];
             const failedWorkerCleanupKeys: StoredPendingSilentReturnCleanupKey[] = [];
-            let removedMemberTriggerIds: ReadonlySet<string> | null = null;
+            const failedWorkerCancellations: StoredPendingRoomCancellation[] = [];
+            let removedMemberTriggerAuthorByMsgId: ReadonlyMap<
+              string,
+              PavraFamilyHumanActorId
+            > | null = null;
             const needsRemovedMemberScan =
               ownerRemains &&
               removedIds.length > 0 &&
@@ -2987,16 +3323,17 @@ const make = Effect.gen(function* () {
                 ? yield* readRoomData(network.id, room.id)
                 : null;
             if (needsRemovedMemberScan && roomDataForUpdate !== null) {
-              removedMemberTriggerIds = new Set(
-                roomDataForUpdate.messages
-                  .filter((msg) => msg.author.kind === "member" && removedSet.has(msg.author.id))
-                  .map((msg) => msg.id),
-              );
+              const map = new Map<string, PavraFamilyHumanActorId>();
+              for (const msg of roomDataForUpdate.messages) {
+                if (msg.author.kind === "member" && removedSet.has(msg.author.id)) {
+                  map.set(msg.id, msg.author.id);
+                }
+              }
+              removedMemberTriggerAuthorByMsgId = map;
             }
-            // When adding a non-owner member to an existing room, ensure any legacy unredacted
-            // `@Pavra` messages in `<roomId>.json` are sanitized in place (moving their originals
-            // into `<roomId>.workers.json` `ownerMessageTexts` if owner-only prior) and `index.json`
-            // `lastMessagePreview` is unconditionally member-safe.
+            // Adding a non-owner member: sanitize any legacy unredacted `@Pavra`/worker messages in
+            // place (keeping owner originals in `ownerMessageTexts`) and derive `lastMessagePreview`
+            // from canonical member-safe `msg.text`, never zero-width-stripped `ownerMessageTexts`.
             let nextLastMessagePreview = room.lastMessagePreview;
             let nextOwnerLastMessagePreview = ownerRemains
               ? room.ownerLastMessagePreview
@@ -3007,7 +3344,7 @@ const make = Effect.gen(function* () {
                 ...roomDataForUpdate.ownerMessageTexts,
               };
               const sanitizedMessages = roomDataForUpdate.messages.map((msg) => {
-                if (msg.author.kind !== "pavra") return msg;
+                if (msg.author.kind !== "pavra" && msg.author.kind !== "worker") return msg;
                 const safeText = sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]";
                 if (safeText === msg.text) return msg;
                 needsRoomRewrite = true;
@@ -3029,16 +3366,13 @@ const make = Effect.gen(function* () {
                   activeTriggerMessageIdsForRoom(index, room.id),
                 );
               }
-              const lastMsg = roomDataForUpdate.messages.at(-1);
+              const lastSanitizedMsg = sanitizedMessages.at(-1);
               let memberSafePreview = redactFamilyMessagePreview(room.lastMessagePreview);
-              if (lastMsg?.author.kind === "worker" || lastMsg?.author.kind === "pavra") {
-                const fullLastText =
-                  lastMsg.author.kind === "pavra"
-                    ? (updatedOwnerMessageTexts[lastMsg.id] ?? lastMsg.text)
-                    : lastMsg.text;
-                memberSafePreview = formatMessagePreview(
-                  sanitizeAndRedactFamilyWorkerReply(fullLastText) ?? "[redacted]",
-                );
+              if (
+                lastSanitizedMsg?.author.kind === "worker" ||
+                lastSanitizedMsg?.author.kind === "pavra"
+              ) {
+                memberSafePreview = formatMessagePreview(lastSanitizedMsg.text);
               }
               if (memberSafePreview !== room.lastMessagePreview) {
                 if (
@@ -3075,11 +3409,12 @@ const make = Effect.gen(function* () {
               ) {
                 return invocation;
               }
+              const removedTriggerAuthor = removedMemberTriggerAuthorByMsgId?.get(
+                invocation.triggerMessageId,
+              );
               const shouldFail =
                 !ownerRemains ||
-                (invocation.targetKind === "worker" &&
-                  removedMemberTriggerIds !== null &&
-                  removedMemberTriggerIds.has(invocation.triggerMessageId));
+                (invocation.targetKind === "worker" && removedTriggerAuthor !== undefined);
               if (!shouldFail) return invocation;
               const failed: PavraFamilyInvocation = {
                 ...invocation,
@@ -3090,6 +3425,17 @@ const make = Effect.gen(function* () {
               failedInvocations.push(failed);
               const cleanupKey = workerCleanupKeyOf(failed);
               if (cleanupKey) failedWorkerCleanupKeys.push(cleanupKey);
+              const activeEntry = activeWorkerFibers.get(failed.id);
+              const cancelEntry = buildPendingRoomCancellation({
+                invocation: failed,
+                reason: !ownerRemains ? "owner_left" : "participant_removed",
+                createdAt: nowIso,
+                triggerAuthorKind: !ownerRemains ? activeEntry?.triggerAuthorKind : "member",
+                triggerAuthorId: !ownerRemains
+                  ? activeEntry?.triggerAuthorId
+                  : removedTriggerAuthor,
+              });
+              if (cancelEntry) failedWorkerCancellations.push(cancelEntry);
               return failed;
             });
             const nextPendingCleanupKeys =
@@ -3099,7 +3445,18 @@ const make = Effect.gen(function* () {
                     failedWorkerCleanupKeys,
                   )
                 : index.pendingSilentReturnCleanupKeys;
-            const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+            const nextPendingCancels =
+              failedWorkerCancellations.length > 0
+                ? appendPendingRoomCancellations(
+                    index.pendingRoomCancellations,
+                    failedWorkerCancellations,
+                  )
+                : index.pendingRoomCancellations;
+            const {
+              pendingSilentReturnCleanupKeys: _oldPending,
+              pendingRoomCancellations: _oldCancels,
+              ...indexRest
+            } = index;
             const nextIndex = yield* writeIndex(network.id, {
               ...indexRest,
               rooms: index.rooms.map((entry) => (entry.id === room.id ? nextRoom : entry)),
@@ -3107,6 +3464,9 @@ const make = Effect.gen(function* () {
               invocations: nextInvocations,
               ...(nextPendingCleanupKeys !== undefined && nextPendingCleanupKeys.length > 0
                 ? { pendingSilentReturnCleanupKeys: nextPendingCleanupKeys }
+                : {}),
+              ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+                ? { pendingRoomCancellations: nextPendingCancels }
                 : {}),
             });
             return {
@@ -3125,11 +3485,15 @@ const make = Effect.gen(function* () {
           }),
         );
         if (!updated.ownerRemains) {
-          yield* interruptWorkerFibers((entry) => entry.roomId === command.roomId);
+          yield* interruptWorkerFibers(network.id, (entry) => entry.roomId === command.roomId);
         } else if (updated.removedIds.length > 0) {
           const removedSet = new Set<string>(updated.removedIds);
           yield* interruptWorkerFibers(
-            (entry) => entry.roomId === command.roomId && removedSet.has(entry.triggerAuthorId),
+            network.id,
+            (entry) =>
+              entry.roomId === command.roomId &&
+              entry.triggerAuthorId !== undefined &&
+              removedSet.has(entry.triggerAuthorId),
           );
         }
         yield* flushPendingSilentReturnCleanupKeys(network.id, updated.failedWorkerCleanupKeys);
@@ -3437,6 +3801,7 @@ const make = Effect.gen(function* () {
                 : roomWithoutWorkers;
             const failedInvocations: PavraFamilyInvocation[] = [];
             const failedWorkerCleanupKeys: StoredPendingSilentReturnCleanupKey[] = [];
+            const failedWorkerCancellations: StoredPendingRoomCancellation[] = [];
             const nextInvocations = index.invocations.map((invocation) => {
               if (
                 invocation.roomId === room.id &&
@@ -3453,6 +3818,15 @@ const make = Effect.gen(function* () {
                 failedInvocations.push(failed);
                 const cleanupKey = workerCleanupKeyOf(failed);
                 if (cleanupKey) failedWorkerCleanupKeys.push(cleanupKey);
+                const activeEntry = activeWorkerFibers.get(failed.id);
+                const cancelEntry = buildPendingRoomCancellation({
+                  invocation: failed,
+                  reason: "worker_removed",
+                  createdAt: nowIso,
+                  triggerAuthorKind: activeEntry?.triggerAuthorKind,
+                  triggerAuthorId: activeEntry?.triggerAuthorId,
+                });
+                if (cancelEntry) failedWorkerCancellations.push(cancelEntry);
                 return failed;
               }
               return invocation;
@@ -3464,13 +3838,27 @@ const make = Effect.gen(function* () {
                     failedWorkerCleanupKeys,
                   )
                 : index.pendingSilentReturnCleanupKeys;
-            const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+            const nextPendingCancels =
+              failedWorkerCancellations.length > 0
+                ? appendPendingRoomCancellations(
+                    index.pendingRoomCancellations,
+                    failedWorkerCancellations,
+                  )
+                : index.pendingRoomCancellations;
+            const {
+              pendingSilentReturnCleanupKeys: _oldPending,
+              pendingRoomCancellations: _oldCancels,
+              ...indexRest
+            } = index;
             const nextIndex = yield* writeIndex(network.id, {
               ...indexRest,
               rooms: index.rooms.map((entry) => (entry.id === room.id ? nextRoom : entry)),
               invocations: nextInvocations,
               ...(nextPendingCleanupKeys !== undefined && nextPendingCleanupKeys.length > 0
                 ? { pendingSilentReturnCleanupKeys: nextPendingCleanupKeys }
+                : {}),
+              ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+                ? { pendingRoomCancellations: nextPendingCancels }
                 : {}),
             });
             return {
@@ -3485,6 +3873,7 @@ const make = Effect.gen(function* () {
           }),
         );
         yield* interruptWorkerFibers(
+          network.id,
           (entry) => entry.roomId === command.roomId && entry.workerId === command.workerId,
         );
         yield* flushPendingSilentReturnCleanupKeys(network.id, updated.failedWorkerCleanupKeys);
@@ -3531,21 +3920,24 @@ const make = Effect.gen(function* () {
             };
             const failedInvocations: PavraFamilyInvocation[] = [];
             const failedWorkerCleanupKeys: StoredPendingSilentReturnCleanupKey[] = [];
+            const failedWorkerCancellations: StoredPendingRoomCancellation[] = [];
             let nextInvocations = index.invocations;
             if (!command.allowMemberMentions) {
               const roomData = yield* readRoomData(network.id, room.id);
-              const memberTriggerIds = new Set(
-                roomData.messages
-                  .filter((msg) => msg.author.kind === "member")
-                  .map((msg) => msg.id),
-              );
+              const memberTriggerAuthorByMsgId = new Map<string, PavraFamilyHumanActorId>();
+              for (const msg of roomData.messages) {
+                if (msg.author.kind === "member") {
+                  memberTriggerAuthorByMsgId.set(msg.id, msg.author.id);
+                }
+              }
               nextInvocations = index.invocations.map((invocation) => {
+                const triggerAuthorId = memberTriggerAuthorByMsgId.get(invocation.triggerMessageId);
                 if (
                   invocation.roomId === room.id &&
                   invocation.targetKind === "worker" &&
                   invocation.workerId === command.workerId &&
                   (invocation.status === "queued" || invocation.status === "running") &&
-                  memberTriggerIds.has(invocation.triggerMessageId)
+                  triggerAuthorId !== undefined
                 ) {
                   const failed: PavraFamilyInvocation = {
                     ...invocation,
@@ -3556,6 +3948,14 @@ const make = Effect.gen(function* () {
                   failedInvocations.push(failed);
                   const cleanupKey = workerCleanupKeyOf(failed);
                   if (cleanupKey) failedWorkerCleanupKeys.push(cleanupKey);
+                  const cancelEntry = buildPendingRoomCancellation({
+                    invocation: failed,
+                    reason: "permission_revoked",
+                    createdAt: nowIso,
+                    triggerAuthorKind: "member",
+                    triggerAuthorId,
+                  });
+                  if (cancelEntry) failedWorkerCancellations.push(cancelEntry);
                   return failed;
                 }
                 return invocation;
@@ -3568,13 +3968,27 @@ const make = Effect.gen(function* () {
                     failedWorkerCleanupKeys,
                   )
                 : index.pendingSilentReturnCleanupKeys;
-            const { pendingSilentReturnCleanupKeys: _oldPending, ...indexRest } = index;
+            const nextPendingCancels =
+              failedWorkerCancellations.length > 0
+                ? appendPendingRoomCancellations(
+                    index.pendingRoomCancellations,
+                    failedWorkerCancellations,
+                  )
+                : index.pendingRoomCancellations;
+            const {
+              pendingSilentReturnCleanupKeys: _oldPending,
+              pendingRoomCancellations: _oldCancels,
+              ...indexRest
+            } = index;
             const nextIndex = yield* writeIndex(network.id, {
               ...indexRest,
               rooms: index.rooms.map((entry) => (entry.id === room.id ? nextRoom : entry)),
               invocations: nextInvocations,
               ...(nextPendingCleanupKeys !== undefined && nextPendingCleanupKeys.length > 0
                 ? { pendingSilentReturnCleanupKeys: nextPendingCleanupKeys }
+                : {}),
+              ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+                ? { pendingRoomCancellations: nextPendingCancels }
                 : {}),
             });
             return {
@@ -3590,6 +4004,7 @@ const make = Effect.gen(function* () {
         );
         if (!command.allowMemberMentions) {
           yield* interruptWorkerFibers(
+            network.id,
             (entry) =>
               entry.roomId === command.roomId &&
               entry.workerId === command.workerId &&
@@ -3659,49 +4074,18 @@ const make = Effect.gen(function* () {
         }>,
         pendingSilentReturnCleanupKeys: [] as ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
         pendingAckRoomDeliveries: [] as ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
+        pendingRoomCancellations: [] as ReadonlyArray<StoredPendingRoomCancellation>,
         prunedOrphanWorkerFiles: 0,
       })),
     );
-    if (workerBridge?.acknowledgeRoomWorkerDelivery && result.pendingAckRoomDeliveries.length > 0) {
-      const ackDelivery = workerBridge.acknowledgeRoomWorkerDelivery;
-      const ackedKeys: StoredPendingSilentReturnCleanupKey[] = [];
-      for (const entry of result.pendingAckRoomDeliveries) {
-        const ok = yield* ackDelivery(entry).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
-        if (ok) ackedKeys.push(entry);
-      }
-      if (ackedKeys.length > 0) {
-        yield* withStoreLock(
-          Effect.tryPromise({
-            try: () => store.acknowledgePendingRoomDeliveryAcks(network.id, ackedKeys),
-            catch: mapStoreError,
-          }),
-        ).pipe(Effect.ignore);
-      }
-    }
-    if (workerBridge?.clearSilentReturnKeys && result.pendingSilentReturnCleanupKeys.length > 0) {
-      const cleared = yield* workerBridge
-        .clearSilentReturnKeys(result.pendingSilentReturnCleanupKeys)
-        .pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
-      if (cleared) {
-        yield* withStoreLock(
-          Effect.tryPromise({
-            try: () =>
-              store.acknowledgeSilentReturnCleanupKeys(
-                network.id,
-                result.pendingSilentReturnCleanupKeys,
-              ),
-            catch: mapStoreError,
-          }),
-        ).pipe(Effect.ignore);
-      }
-    }
+    yield* replayAllPendingRecovery(network.id);
     return result.count;
+  });
+
+  const tick = Effect.gen(function* () {
+    const network = assistant.network;
+    if (network?.role !== "coordinator") return;
+    yield* replayAllPendingRecovery(network.id);
   });
 
   return PavraFamilyChat.of({
@@ -3710,6 +4094,7 @@ const make = Effect.gen(function* () {
     readRoomFile,
     subscribeOwnerEvents,
     reconcileOrphans,
+    tick,
     acquirePendingWs,
     registerPendingWsDevice,
     promoteWsSession,

@@ -59,7 +59,9 @@ export const layer = Layer.effectDiscard(
             close();
           }),
       );
-      yield* engine.tick.pipe(Effect.repeat(Schedule.spaced("4 seconds")));
+      yield* (
+        familyChat ? Effect.all([engine.tick, familyChat.tick], { discard: true }) : engine.tick
+      ).pipe(Effect.repeat(Schedule.spaced("4 seconds")));
     });
     yield* serve.pipe(Effect.scoped, Effect.forkScoped);
   }),

@@ -247,4 +247,41 @@ describe("PavraFamilyResponder", () => {
         expect(rawError.message).not.toContain("sk-secret-api-key-leak");
       }),
   );
+
+  it.effect(
+    "preserves pre-sanitized raw output in generateReplyWithRaw so zero-width privacy boundaries survive before redaction (P1-1)",
+    () =>
+      Effect.gen(function* () {
+        const codexId = ProviderInstanceId.make("codex");
+        const codexSettings: ServerSettings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          pavraAssistantModel: { instanceId: codexId, model: "gpt-5.4-mini" },
+        };
+        const rawSecretReply = "Found wordA\u200B/home/example and wordA\u200Bpassword=Sample1234";
+        const generated = yield* Effect.gen(function* () {
+          const responder = yield* PavraFamilyResponder.PavraFamilyResponder;
+          expect(responder.generateReplyWithRaw).toBeDefined();
+          return yield* responder.generateReplyWithRaw!(SAMPLE_CONTEXT);
+        }).pipe(
+          Effect.provide(
+            makeResponderLayer({
+              settings: codexSettings,
+              providers: [makeProvider("codex", "codex", "gpt-5.4-mini")],
+              instances: {
+                [codexId]: {
+                  enabled: true,
+                  instanceId: codexId,
+                  driverKind: ProviderDriverKind.make("codex"),
+                  textGeneration: {
+                    generateFamilyReply: () => Effect.succeed({ reply: rawSecretReply }),
+                  },
+                },
+              },
+            }),
+          ),
+        );
+        expect(generated.rawText).toBe(rawSecretReply);
+        expect(generated.text).toBe("Found wordA/home/example and wordApassword=Sample1234");
+      }),
+  );
 });

@@ -3,8 +3,10 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  DEFAULT_SERVER_SETTINGS,
   IsoDateTime,
   MessageId,
   NonNegativeInt,
@@ -35,13 +37,18 @@ import {
   PavraFamilySelfReadCursor,
   PositiveInt,
   ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ThreadId,
   TurnItemId,
   type PavraFamilyAttachableWorker,
   type PavraFamilyChatEvent,
   type PavraFamilyChatMemberResult,
   type PavraFamilyChatOwnerEvent,
+  type ServerProvider,
+  type ServerSettings,
 } from "@t3tools/contracts";
+import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import * as Schema from "effect/Schema";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
@@ -55,16 +62,23 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraFamily from "./PavraFamily.ts";
 import * as PavraFamilyChat from "./PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
-import { familyChatStore } from "./familyChatStore.ts";
+import {
+  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT,
+  familyChatStore,
+} from "./familyChatStore.ts";
 import {
   PavraFamilyWorkerBridge,
   type PavraFamilyWorkerBridgeService,
 } from "./familyWorkerBridge.ts";
 import type { PavraNetwork } from "./network.ts";
+import { taskKey } from "./taskLedger.ts";
 
 const START_MS = Date.parse("2026-12-17T12:00:00.000Z");
 const SIDE_THREAD_ID = ThreadId.make("pavra-side-11111111-1111-4111-8111-111111111111");
@@ -99,10 +113,12 @@ const makeNetwork = (
 
 const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?: {
   readonly role?: "coordinator" | "member" | null;
+  readonly stateDir?: string;
   readonly assistantDisplayName?: string;
   readonly responder?: (
     context: PavraFamilyResponder.PavraFamilyReplyContext,
   ) => Effect.Effect<string, PavraFamilyFailure>;
+  readonly responderLayer?: Layer.Layer<PavraFamilyResponder.PavraFamilyResponder>;
   readonly workerBridge?: PavraFamilyWorkerBridgeService;
   readonly attachments?: ReadonlyArray<{
     readonly id: string;
@@ -113,10 +129,12 @@ const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?:
   }>;
 }) {
   yield* TestClock.setTime(START_MS);
-  const stateDir = yield* Effect.acquireRelease(
-    Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-family-chat-"))),
-    (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
-  );
+  const stateDir =
+    options?.stateDir ??
+    (yield* Effect.acquireRelease(
+      Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-family-chat-"))),
+      (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+    ));
   const attachmentsDir = NodePath.join(stateDir, "attachments");
   yield* Effect.promise(() => NodeFSP.mkdir(attachmentsDir, { recursive: true, mode: 0o700 }));
 
@@ -205,14 +223,15 @@ const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?:
               : [],
         }),
     } as unknown as ThreadManagementService["Service"]),
-    Layer.succeed(PavraFamilyResponder.PavraFamilyResponder, {
-      generateReply: (context) => {
-        responderCalls.push(context);
-        return options?.responder
-          ? options.responder(context)
-          : Effect.succeed(`Reply to ${context.triggerMessage.authorName}`);
-      },
-    }),
+    options?.responderLayer ??
+      Layer.succeed(PavraFamilyResponder.PavraFamilyResponder, {
+        generateReply: (context) => {
+          responderCalls.push(context);
+          return options?.responder
+            ? options.responder(context)
+            : Effect.succeed(`Reply to ${context.triggerMessage.authorName}`);
+        },
+      }),
     ...(options?.workerBridge
       ? [Layer.succeed(PavraFamilyWorkerBridge, options.workerBridge)]
       : []),
@@ -2695,6 +2714,7 @@ describe("PavraFamilyChat", () => {
         let workerReplyText = SECRET_TEXT;
         let pavraReplyText = `Repeating worker secret: ${SECRET_TEXT}`;
         let failClearSilentOnce = false;
+        let cancelConfirmed = true;
         let blockWorkerDeferred: Deferred.Deferred<string, PavraFamilyFailure> | null = null;
         let workerStartedDeferred: Deferred.Deferred<void> | null = null;
 
@@ -2733,7 +2753,7 @@ describe("PavraFamilyChat", () => {
             }
             return Effect.succeed(workerReplyText);
           },
-          cancelRoomWorker: () => Effect.succeed({ confirmedTerminal: false }),
+          cancelRoomWorker: () => Effect.succeed({ confirmedTerminal: cancelConfirmed }),
           acknowledgeRoomWorkerDelivery: (entry) =>
             Effect.sync(() => {
               ackedDeliveries.push(entry);
@@ -3092,6 +3112,7 @@ describe("PavraFamilyChat", () => {
         //    `workers-index.json` (`pendingSilentReturnCleanupKeys`) and delivered on restart!
         blockWorkerDeferred = yield* Deferred.make<string, PavraFamilyFailure>();
         workerStartedDeferred = yield* Deferred.make<void>();
+        cancelConfirmed = false;
         failClearSilentOnce = true;
         const memberReq = yield* h.chat.memberCommand(
           alice.memberId,
@@ -3111,8 +3132,7 @@ describe("PavraFamilyChat", () => {
         const revokedInvId = memberReq.invocation.id;
         yield* Deferred.await(workerStartedDeferred);
 
-        // Revoke member mention permission while `clearSilentReturnKeys` fails (simulating crash
-        // right after persisting the failed invocation before cleanup finishes).
+        // Revoke member mention permission while cancel is unconfirmed and cleanup fails.
         yield* h.chat.ownerCommand({
           command: "setRoomWorkerPermissions",
           roomId,
@@ -3122,11 +3142,16 @@ describe("PavraFamilyChat", () => {
         blockWorkerDeferred = null;
         workerStartedDeferred = null;
 
-        // `pendingSilentReturnCleanupKeys` MUST already contain the revoked invocation's key on disk!
+        // Both `pendingRoomCancellations` AND `pendingSilentReturnCleanupKeys` MUST already be
+        // durably persisted in `workers-index.json` on disk!
         const rawWorkersIdxAfterRevoke = JSON.parse(
           yield* Effect.promise(() => NodeFSP.readFile(store.workersIndexPath, "utf8")),
         ) as {
           readonly pendingSilentReturnCleanupKeys?: ReadonlyArray<{
+            readonly workerId: string;
+            readonly requestId: string;
+          }>;
+          readonly pendingRoomCancellations?: ReadonlyArray<{
             readonly workerId: string;
             readonly requestId: string;
           }>;
@@ -3135,15 +3160,690 @@ describe("PavraFamilyChat", () => {
           workerId: WORKER_1,
           requestId: `family-room-${revokedInvId}`,
         });
+        expect(rawWorkersIdxAfterRevoke.pendingRoomCancellations).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              workerId: WORKER_1,
+              requestId: `family-room-${revokedInvId}`,
+            }),
+          ]),
+        );
 
-        // Restart recovery calls `reconcileOrphans` -> retries `clearSilentReturnKeys` and clears it!
-        const clearsBeforeW2Restart = clearedSilentCalls.length;
+        // While `cancelRoomWorker` still returns `confirmedTerminal: false`, `clearSilentReturnKeys`
+        // MUST NOT run!
+        const clearsWhileCancelUnconfirmed = clearedSilentCalls.length;
         yield* h.chat.reconcileOrphans;
-        expect(clearedSilentCalls.slice(clearsBeforeW2Restart)).toEqual([
+        expect(clearedSilentCalls.length).toBe(clearsWhileCancelUnconfirmed);
+
+        // Once `cancelRoomWorker` confirms terminal on restart, `clearSilentReturnKeys` runs
+        // (failing once transiently), then succeeds on the following retry and drains cleanly!
+        cancelConfirmed = true;
+        const clearsBeforeW2Restart1 = clearedSilentCalls.length;
+        yield* h.chat.reconcileOrphans;
+        expect(clearedSilentCalls.slice(clearsBeforeW2Restart1)).toEqual([
+          [{ workerId: WORKER_1, requestId: `family-room-${revokedInvId}` }],
+        ]);
+        const clearsBeforeW2Restart2 = clearedSilentCalls.length;
+        yield* h.chat.reconcileOrphans;
+        expect(clearedSilentCalls.slice(clearsBeforeW2Restart2)).toEqual([
           [{ workerId: WORKER_1, requestId: `family-room-${revokedInvId}` }],
         ]);
         const idxAfterW2Restart = yield* Effect.promise(() => store.readIndex(h.network!.id));
         expect(idxAfterW2Restart.pendingSilentReturnCleanupKeys).toBeUndefined();
+        expect(idxAfterW2Restart.pendingRoomCancellations).toBeUndefined();
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "preserves raw zero-width boundaries across real PavraFamilyResponder and worker replies in owner-only rooms before redacting for added members (P1-1)",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_1 = "f1".repeat(32);
+        const codexId = ProviderInstanceId.make("codex");
+        const codexSettings: ServerSettings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          pavraAssistantModel: { instanceId: codexId, model: "gpt-5.4-mini" },
+        };
+        const codexProvider = {
+          instanceId: codexId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-12-17T12:00:00.000Z",
+          models: [
+            { slug: "gpt-5.4-mini", name: "gpt-5.4-mini", isCustom: false, capabilities: null },
+          ],
+          slashCommands: [],
+          skills: [],
+        } as unknown as ServerProvider;
+
+        const capturedRealPavraPrompts: string[] = [];
+        const capturedWorkerPrompts: string[] = [];
+        let pavraRawReply = "Pavra raw wordA\u200B/home/example and wordA\u200Bpassword=Sample1234";
+        let workerRawReply =
+          "Worker raw wordA\u200B/home/example and wordA\u200Bpassword=Sample1234";
+
+        const codexInstance = {
+          enabled: true,
+          instanceId: codexId,
+          driverKind: ProviderDriverKind.make("codex"),
+          textGeneration: {
+            generateFamilyReply: ({ prompt }: { readonly prompt: string }) => {
+              capturedRealPavraPrompts.push(prompt);
+              return Effect.succeed({ reply: pavraRawReply });
+            },
+          } as Partial<ProviderTextGeneration>,
+        };
+
+        const realResponderLayer = PavraFamilyResponder.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              Layer.succeed(ServerSettingsService, {
+                getSettings: Effect.succeed(codexSettings),
+                managedPolicy: undefined,
+              } as unknown as ServerSettingsService["Service"]),
+              Layer.succeed(ProviderRegistry, {
+                getProviders: Effect.succeed([codexProvider]),
+              } as unknown as ProviderRegistry["Service"]),
+              Layer.succeed(ProviderInstanceRegistry, {
+                getInstance: (id: ProviderInstanceId) =>
+                  Effect.succeed(id === codexId ? codexInstance : undefined),
+              } as unknown as ProviderInstanceRegistry["Service"]),
+              Layer.succeed(PavraAssistant, {
+                features: () => ({}),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+          ),
+        );
+
+        const bridge: PavraFamilyWorkerBridgeService = {
+          listAttachableWorkers: () =>
+            Effect.succeed([
+              {
+                workerId: WORKER_1,
+                workerName: "coder",
+                machineName: "OwnerMac",
+                status: "completed",
+                kind: "project",
+              },
+            ]),
+          getAttachableWorker: (id) =>
+            Effect.succeed(
+              id === WORKER_1
+                ? {
+                    workerId: WORKER_1,
+                    workerName: "coder",
+                    machineName: "OwnerMac",
+                    status: "completed",
+                    kind: "project",
+                  }
+                : null,
+            ),
+          invokeRoomWorker: (input) => {
+            capturedWorkerPrompts.push(input.prompt);
+            return Effect.succeed(workerRawReply);
+          },
+          cancelRoomWorker: () => Effect.succeed({ confirmedTerminal: true }),
+          acknowledgeRoomWorkerDelivery: () => Effect.void,
+          clearSilentReturnKeys: () => Effect.void,
+        };
+
+        const h = yield* makeHarness({
+          responderLayer: realResponderLayer,
+          workerBridge: bridge,
+        });
+        const alice = yield* h.joinMember("Alice", "thumb-alice-p11");
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
+          Stream.runForEach((ev) => Queue.offer(ownerEvents, ev).pipe(Effect.asVoid)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        // Owner-only room: enable @Pavra and attach worker.
+        const created = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "ZeroWidth Boundary Room",
+          participantIds: ["owner"],
+        });
+        if (created.command !== "createGroup") throw new Error("expected createGroup");
+        const roomId = created.room.id;
+        yield* h.chat.ownerCommand({ command: "setAssistantEnabled", roomId, enabled: true });
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId,
+          workerId: WORKER_1,
+          allowMemberMentions: true,
+        });
+
+        // 1. Worker replies with `wordA\u200B/home/example` and `wordA\u200Bpassword=Sample1234`.
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "b1000000-0000-4000-8000-000000000001",
+          text: "@coder inspect config",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+        });
+        for (let i = 0; i < 20; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (ev.type === "message.created" && ev.message.author.kind === "worker") break;
+        }
+
+        // 2. Real PavraFamilyResponder replies with the same zero-width-separated secret & path.
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "b1000000-0000-4000-8000-000000000002",
+          text: "@Pavra confirm config",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        for (let i = 0; i < 20; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (ev.type === "message.created" && ev.message.author.kind === "pavra") break;
+        }
+
+        // Owner-only prompt context for @Pavra saw ownerText from the worker message!
+        expect(capturedRealPavraPrompts[0]).toContain("wordA/home/example");
+        expect(capturedRealPavraPrompts[0]).toContain("Sample1234");
+
+        // 3. Add member Alice via updateGroupParticipants!
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner", alice.memberId],
+          supportsWorkers: true,
+        });
+
+        // Raw rollback-safe disk files (`index.json` + `<roomId>.json`) and canonical
+        // `workerMessages` MUST NEVER contain `/home/example` or `Sample1234`!
+        const store = familyChatStore(h.stateDir);
+        const rawIndex = yield* Effect.promise(() => NodeFSP.readFile(store.indexPath, "utf8"));
+        const rawRoom = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(store.roomsDir, `${roomId}.json`), "utf8"),
+        );
+        const rawWorkersRoom = JSON.parse(
+          yield* Effect.promise(() => NodeFSP.readFile(store.roomWorkersFilePath(roomId), "utf8")),
+        ) as {
+          readonly workerMessages: ReadonlyArray<{ readonly text: string }>;
+          readonly ownerMessageTexts?: Record<string, string>;
+        };
+        for (const forbidden of ["/home/example", "Sample1234"]) {
+          expect(rawIndex).not.toContain(forbidden);
+          expect(rawRoom).not.toContain(forbidden);
+          expect(rawWorkersRoom.workerMessages.map((m) => m.text).join("\n")).not.toContain(
+            forbidden,
+          );
+        }
+
+        // Modern & legacy member projections and previews MUST redact both secrets!
+        for (const supportsWorkers of [true, false]) {
+          const memberSync = yield* h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "sync" },
+            { supportsWorkers },
+          );
+          if (memberSync.command !== "sync") throw new Error("expected member sync");
+          const preview = memberSync.rooms.find((r) => r.id === roomId)?.lastMessagePreview ?? "";
+          expect(preview).not.toContain("/home/example");
+          expect(preview).not.toContain("Sample1234");
+          expect(preview).toContain("[redacted path]");
+          expect(preview).toContain("[redacted]");
+
+          const memberMsgs = yield* h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "getMessages", roomId },
+            { supportsWorkers },
+          );
+          if (memberMsgs.command !== "getMessages") throw new Error("expected member getMessages");
+          const joined = memberMsgs.messages.map((m) => m.text).join("\n");
+          expect(joined).not.toContain("/home/example");
+          expect(joined).not.toContain("Sample1234");
+          expect(joined).toContain("Worker raw wordA[redacted path] and wordApassword=[redacted]");
+          expect(joined).toContain("Pavra raw wordA[redacted path] and wordApassword=[redacted]");
+        }
+
+        // Owner view retains `ownerText` for BOTH worker and @Pavra messages + preview!
+        const ownerSync = yield* h.chat.ownerCommand({ command: "sync", supportsWorkers: true });
+        if (ownerSync.command !== "sync") throw new Error("expected owner sync");
+        expect(ownerSync.rooms.find((r) => r.id === roomId)?.lastMessagePreview).toContain(
+          "wordA/home/example",
+        );
+        const ownerMsgs = yield* h.chat.ownerCommand({
+          command: "getMessages",
+          roomId,
+          supportsWorkers: true,
+        });
+        if (ownerMsgs.command !== "getMessages") throw new Error("expected owner getMessages");
+        expect(ownerMsgs.messages.find((m) => m.author.kind === "worker")?.text).toBe(
+          "Worker raw wordA/home/example and wordApassword=Sample1234",
+        );
+        expect(ownerMsgs.messages.find((m) => m.author.kind === "pavra")?.text).toBe(
+          "Pavra raw wordA/home/example and wordApassword=Sample1234",
+        );
+
+        // Both prompt-context builders (@Pavra AND @worker) MUST redact them once Alice is present!
+        pavraRawReply = "Clean follow-up from Pavra";
+        workerRawReply = "Clean follow-up from worker";
+        const pavraPromptsBefore = capturedRealPavraPrompts.length;
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "b1000000-0000-4000-8000-000000000003",
+          text: "@Pavra summarize with Alice here",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        for (let i = 0; i < 20; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (ev.type === "message.created" && ev.message.text === pavraRawReply) break;
+        }
+        const memberRoomPavraPrompt = capturedRealPavraPrompts[pavraPromptsBefore]!;
+        expect(memberRoomPavraPrompt).not.toContain("/home/example");
+        expect(memberRoomPavraPrompt).not.toContain("Sample1234");
+
+        const workerPromptsBefore = capturedWorkerPrompts.length;
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "b1000000-0000-4000-8000-000000000004",
+          text: "@coder summarize with Alice here",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+        });
+        for (let i = 0; i < 20; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (ev.type === "message.created" && ev.message.text === workerRawReply) break;
+        }
+        const memberRoomWorkerPrompt = capturedWorkerPrompts[workerPromptsBefore]!;
+        expect(memberRoomWorkerPrompt).not.toContain("/home/example");
+        expect(memberRoomWorkerPrompt).not.toContain("Sample1234");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "persists pendingRoomCancellations across restart for revocation & timeout (P1-4), repairs partial room writes before ack (P2-5), retries normal completion acks across crash & error (P2-7), enforces backpressure without eviction (P2-9), and rejects impossible getMessages budgets with limit (P3-10)",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_1 = "f2".repeat(32);
+        const cancelCalls: Array<{ readonly workerId: string; readonly requestId: string }> = [];
+        const ackCalls: Array<{ readonly workerId: string; readonly requestId: string }> = [];
+        const clearCalls: Array<
+          ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>
+        > = [];
+        let cancelConfirmed = false;
+        let failAck = false;
+        let invokeMode: "ok" | "timeout_unconfirmed" = "ok";
+
+        const makeBridge = (): PavraFamilyWorkerBridgeService => ({
+          listAttachableWorkers: () =>
+            Effect.succeed([
+              {
+                workerId: WORKER_1,
+                workerName: "coder",
+                machineName: "Mac",
+                status: "completed",
+                kind: "project",
+              },
+            ]),
+          getAttachableWorker: (id) =>
+            Effect.succeed(
+              id === WORKER_1
+                ? {
+                    workerId: WORKER_1,
+                    workerName: "coder",
+                    machineName: "Mac",
+                    status: "completed",
+                    kind: "project",
+                  }
+                : null,
+            ),
+          invokeRoomWorker: (input) => {
+            if (invokeMode === "timeout_unconfirmed") {
+              input.onTimedOut?.({ confirmedTerminal: false });
+              return Effect.fail(new PavraFamilyFailure({ code: "unavailable" }));
+            }
+            return Effect.succeed("Normal room reply");
+          },
+          cancelRoomWorker: (input) =>
+            Effect.sync(() => {
+              cancelCalls.push(input);
+              return { confirmedTerminal: cancelConfirmed };
+            }),
+          acknowledgeRoomWorkerDelivery: (input) => {
+            ackCalls.push(input);
+            return failAck
+              ? Effect.fail(new PavraFamilyFailure({ code: "unavailable" }))
+              : Effect.void;
+          },
+          clearSilentReturnKeys: (entries) =>
+            Effect.sync(() => {
+              clearCalls.push(entries);
+            }),
+        });
+
+        const h1 = yield* makeHarness({ workerBridge: makeBridge() });
+        const store = familyChatStore(h1.stateDir);
+        const alice = yield* h1.joinMember("Alice", "thumb-alice-p14");
+
+        const ownerEvents1 = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h1.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
+          Stream.runForEach((ev) => Queue.offer(ownerEvents1, ev).pipe(Effect.asVoid)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        const created = yield* h1.chat.ownerCommand({
+          command: "createGroup",
+          title: "Durability Room",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (created.command !== "createGroup") throw new Error("expected createGroup");
+        const roomId = created.room.id;
+        yield* h1.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId,
+          workerId: WORKER_1,
+          allowMemberMentions: true,
+        });
+
+        // 1. [P2-7] Normal room completion with transient ack error persists
+        //    `pendingAckRoomDeliveries` and retires it ONLY after retry succeeds!
+        failAck = true;
+        const sentNormal = yield* h1.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "c1000000-0000-4000-8000-000000000001",
+          text: "@coder complete with transient ack failure",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+        });
+        if (sentNormal.command !== "sendMessage" || !sentNormal.invocation) {
+          throw new Error("expected sendMessage invocation");
+        }
+        const normalReqId = `family-room-${sentNormal.invocation.id}`;
+        for (let i = 0; i < 20; i += 1) {
+          const ev = yield* Queue.take(ownerEvents1);
+          if (ev.type === "message.created" && ev.message.author.kind === "worker") break;
+        }
+        // Ack failed -> entry MUST remain durably in `workers-index.json`!
+        const idxAfterAckErr = yield* Effect.promise(() => store.readIndex(h1.network!.id));
+        expect(idxAfterAckErr.pendingAckRoomDeliveries).toContainEqual({
+          workerId: WORKER_1,
+          requestId: normalReqId,
+        });
+
+        // Simulate crash & restart -> fresh PavraFamilyChat instance completes ack on `reconcileOrphans`!
+        failAck = false;
+        const ackCountBeforeRestart = ackCalls.length;
+        const h2 = yield* makeHarness({ stateDir: h1.stateDir, workerBridge: makeBridge() });
+        yield* h2.chat.reconcileOrphans;
+        expect(ackCalls.slice(ackCountBeforeRestart)).toContainEqual({
+          workerId: WORKER_1,
+          requestId: normalReqId,
+        });
+        expect(
+          (yield* Effect.promise(() => store.readIndex(h2.network!.id))).pendingAckRoomDeliveries,
+        ).toBeUndefined();
+
+        // 2. [P1-4b] Crash right after inconclusive member-turn timeout cancellation ->
+        //    restarted instance replays `cancelRoomWorker` until `confirmedTerminal: true` and
+        //    holds `clearSilentReturnKeys` until confirmed!
+        const ownerEvents2 = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h2.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
+          Stream.runForEach((ev) => Queue.offer(ownerEvents2, ev).pipe(Effect.asVoid)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        invokeMode = "timeout_unconfirmed";
+        cancelConfirmed = false;
+        const sentTimeout = yield* h2.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId,
+            clientMessageId: "c1000000-0000-4000-8000-000000000002",
+            text: "@coder slow member request",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+          },
+          { supportsWorkers: true },
+        );
+        if (sentTimeout.command !== "sendMessage" || !sentTimeout.invocation) {
+          throw new Error("expected member timeout invocation");
+        }
+        const timeoutReqId = `family-room-${sentTimeout.invocation.id}`;
+        for (let i = 0; i < 20; i += 1) {
+          const ev = yield* Queue.take(ownerEvents2);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === sentTimeout.invocation.id &&
+            ev.invocation.status === "failed"
+          ) {
+            break;
+          }
+        }
+        // Brand-new restarted instance (zero in-memory state from h2!):
+        const h3 = yield* makeHarness({ stateDir: h1.stateDir, workerBridge: makeBridge() });
+        const cancelsBeforeH3 = cancelCalls.length;
+        const clearsBeforeH3 = clearCalls.length;
+        // First replay: still unconfirmed -> MUST NOT run `clearSilentReturnKeys`!
+        yield* h3.chat.reconcileOrphans;
+        expect(cancelCalls.slice(cancelsBeforeH3)).toContainEqual({
+          workerId: WORKER_1,
+          requestId: timeoutReqId,
+        });
+        expect(clearCalls.length).toBe(clearsBeforeH3);
+
+        // Next periodic tick: `cancelRoomWorker` confirms terminal -> removes cancellation AND
+        // flushes `clearSilentReturnKeys`!
+        cancelConfirmed = true;
+        yield* h3.chat.tick;
+        expect(clearCalls.slice(clearsBeforeH3)).toEqual([
+          [{ workerId: WORKER_1, requestId: timeoutReqId }],
+        ]);
+        const idxAfterTimeoutDrain = yield* Effect.promise(() => store.readIndex(h3.network!.id));
+        expect(idxAfterTimeoutDrain.pendingRoomCancellations).toBeUndefined();
+        expect(idxAfterTimeoutDrain.pendingSilentReturnCleanupKeys).toBeUndefined();
+
+        // 3. [P1-4a] Crash right after revocation persists BEFORE `interruptWorkerFibers`:
+        //    simulate persisted revocation state on disk and verify restart replays `cancelRoomWorker`!
+        const REVOKED_CRASH_INV = "c2000000-0000-4000-8000-000000000001";
+        const revokedCrashReqId = `family-room-${REVOKED_CRASH_INV}`;
+        const idxBeforeRevokeCrash = yield* Effect.promise(() => store.readIndex(h3.network!.id));
+        yield* Effect.promise(() =>
+          store.writeIndex(h3.network!.id, {
+            ...idxBeforeRevokeCrash,
+            pendingRoomCancellations: [
+              {
+                workerId: WORKER_1,
+                requestId: revokedCrashReqId,
+                sendKey: taskKey("direct-send", WORKER_1, revokedCrashReqId),
+                roomId,
+                invocationId: REVOKED_CRASH_INV,
+                reason: "worker_removed",
+                createdAt: "2026-12-17T12:15:00.000Z",
+              },
+            ],
+            pendingSilentReturnCleanupKeys: [{ workerId: WORKER_1, requestId: revokedCrashReqId }],
+          }),
+        );
+        cancelConfirmed = false;
+        const h4 = yield* makeHarness({ stateDir: h1.stateDir, workerBridge: makeBridge() });
+        const cancelsBeforeH4 = cancelCalls.length;
+        const clearsBeforeH4 = clearCalls.length;
+        yield* h4.chat.reconcileOrphans;
+        expect(cancelCalls.slice(cancelsBeforeH4)).toEqual([
+          { workerId: WORKER_1, requestId: revokedCrashReqId },
+        ]);
+        expect(clearCalls.length).toBe(clearsBeforeH4);
+        cancelConfirmed = true;
+        yield* h4.chat.tick;
+        expect(clearCalls.slice(clearsBeforeH4)).toEqual([
+          [{ workerId: WORKER_1, requestId: revokedCrashReqId }],
+        ]);
+
+        // 4. [P2-5] End-to-end crash after `<roomId>.workers.json` write (`seq === base.nextSeq`)
+        //    before `<roomId>.json` write -> restart repairs `nextSeq`, reply is visible via
+        //    `getMessages`, next human message gets `seq = N + 1`, and delivery is acked with
+        //    ZERO `clearSilentReturnKeys`!
+        const PARTIAL_INV_ID = "c3000000-0000-4000-8000-000000000001";
+        const PARTIAL_MSG_ID = "c3000000-0000-4000-8000-000000000002";
+        const partialReqId = `family-room-${PARTIAL_INV_ID}`;
+        const roomBeforePartial = yield* Effect.promise(() =>
+          store.readRoomData(h4.network!.id, roomId),
+        );
+        const crashSeq = roomBeforePartial.nextSeq;
+        const triggerId = roomBeforePartial.messages.at(-1)!.id;
+        const idxBeforePartial = yield* Effect.promise(() => store.readIndex(h4.network!.id));
+        yield* Effect.promise(() =>
+          store.writeIndex(h4.network!.id, {
+            ...idxBeforePartial,
+            invocations: [
+              ...idxBeforePartial.invocations,
+              {
+                id: PARTIAL_INV_ID,
+                roomId,
+                triggerMessageId: triggerId,
+                targetKind: "worker",
+                workerId: WORKER_1,
+                workerName: "coder",
+                status: "running",
+                replyMessageId: null,
+                errorCode: null,
+                createdAt: "2026-12-17T12:20:00.000Z",
+                updatedAt: "2026-12-17T12:20:01.000Z",
+              },
+            ],
+          }),
+        );
+        const existingWorkersSidecar = JSON.parse(
+          yield* Effect.promise(() => NodeFSP.readFile(store.roomWorkersFilePath(roomId), "utf8")),
+        ) as {
+          version: 1;
+          coordinatorId: string;
+          roomId: string;
+          workerMessages: unknown[];
+          workerMentionsByMessageId: Record<string, unknown>;
+          workerMessageMetaById?: Record<string, unknown>;
+        };
+        existingWorkersSidecar.workerMessages.push({
+          id: PARTIAL_MSG_ID,
+          roomId,
+          seq: crashSeq,
+          clientMessageId: null,
+          author: { kind: "worker", id: WORKER_1, name: "coder", avatar: null, machineName: "Mac" },
+          text: "Partial-write recovered worker reply",
+          mentions: [],
+          replyToMessageId: triggerId,
+          invocationId: PARTIAL_INV_ID,
+          createdAt: "2026-12-17T12:20:05.000Z",
+        });
+        existingWorkersSidecar.workerMessageMetaById = {
+          ...existingWorkersSidecar.workerMessageMetaById,
+          [PARTIAL_MSG_ID]: {
+            invocationId: PARTIAL_INV_ID,
+            requestId: partialReqId,
+            sendKey: taskKey("direct-send", WORKER_1, partialReqId),
+          },
+        };
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            store.roomWorkersFilePath(roomId),
+            JSON.stringify(existingWorkersSidecar),
+            { mode: 0o600 },
+          ),
+        );
+
+        const h5 = yield* makeHarness({ stateDir: h1.stateDir, workerBridge: makeBridge() });
+        const acksBeforeP25 = ackCalls.length;
+        const clearsBeforeP25 = clearCalls.length;
+        expect(yield* h5.chat.reconcileOrphans).toBe(1);
+        expect(ackCalls.slice(acksBeforeP25)).toEqual([
+          { workerId: WORKER_1, requestId: partialReqId },
+        ]);
+        expect(clearCalls.length).toBe(clearsBeforeP25);
+
+        const msgsAfterP25 = yield* h5.chat.ownerCommand({
+          command: "getMessages",
+          roomId,
+          supportsWorkers: true,
+        });
+        if (msgsAfterP25.command !== "getMessages") throw new Error("expected getMessages");
+        expect(msgsAfterP25.messages.find((m) => m.id === PARTIAL_MSG_ID)?.seq).toBe(crashSeq);
+
+        // Next human message receives `seq = crashSeq + 1` without displacing `PARTIAL_MSG_ID`!
+        const nextHuman = yield* h5.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "c3000000-0000-4000-8000-000000000003",
+          text: "Next human message after recovery",
+          mentions: [],
+        });
+        if (nextHuman.command !== "sendMessage") throw new Error("expected sendMessage");
+        expect(nextHuman.message.seq).toBe(crashSeq + 1);
+        const finalMsgsP25 = yield* h5.chat.ownerCommand({
+          command: "getMessages",
+          roomId,
+          supportsWorkers: true,
+        });
+        if (finalMsgsP25.command !== "getMessages") throw new Error("expected getMessages");
+        expect(finalMsgsP25.messages.some((m) => m.id === PARTIAL_MSG_ID)).toBe(true);
+
+        // 5. [P3-10] `getMessages` rejects with `"limit"` when budget cannot fit even a minimal message.
+        const impossibleBudgetErr = yield* Effect.flip(
+          h5.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "getMessages", roomId },
+            { responseEnvelopeOverheadBytes: PAVRA_FAMILY_PAGE_MAX_BYTES - 1 },
+          ),
+        );
+        expect(impossibleBudgetErr.code).toBe("limit");
+
+        // 6. [P2-9] Backpressure rejects NEW room worker turns with `"limit"` when unresolved
+        //    recovery queues are at capacity without silently dropping any entries!
+        const idxForBackpressure = yield* Effect.promise(() => store.readIndex(h5.network!.id));
+        const filledPendingAcks = Array.from(
+          { length: PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT },
+          (_, i) => ({ workerId: WORKER_1, requestId: `family-room-bp-${i}` }),
+        );
+        yield* Effect.promise(() =>
+          store.writeIndex(h5.network!.id, {
+            ...idxForBackpressure,
+            pendingAckRoomDeliveries: filledPendingAcks,
+          }),
+        );
+        const bpErr = yield* Effect.flip(
+          h5.chat.ownerCommand({
+            command: "sendMessage",
+            roomId,
+            clientMessageId: "c4000000-0000-4000-8000-000000000001",
+            text: "@coder should hit backpressure",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+          }),
+        );
+        expect(bpErr.code).toBe("limit");
+        // All 1,024 unresolved entries remain intact (zero eviction), and draining unblocks sends!
+        expect(
+          (yield* Effect.promise(() => store.readIndex(h5.network!.id))).pendingAckRoomDeliveries,
+        ).toHaveLength(PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT);
+        yield* h5.chat.tick;
+        expect(
+          (yield* Effect.promise(() => store.readIndex(h5.network!.id))).pendingAckRoomDeliveries,
+        ).toBeUndefined();
+        invokeMode = "ok";
+        const afterDrain = yield* h5.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "c4000000-0000-4000-8000-000000000002",
+          text: "@coder succeeds after drain",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+        });
+        expect(afterDrain.command).toBe("sendMessage");
       }).pipe(Effect.scoped),
   );
 });

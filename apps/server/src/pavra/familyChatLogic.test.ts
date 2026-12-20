@@ -1152,11 +1152,30 @@ describe("familyChatLogic", () => {
       (candidate) => ({ type: "res", ok: true, result: { messages: [candidate] } }),
       800,
     );
+    expect(wrappedFit).not.toBeNull();
     expect(
       new TextEncoder().encode(
         JSON.stringify({ type: "res", ok: true, result: { messages: [wrappedFit] } }),
       ).byteLength,
     ).toBeLessThanOrEqual(800);
-    expect(wrappedFit.text.endsWith("…")).toBe(true);
+    expect(wrappedFit!.text.endsWith("…")).toBe(true);
+
+    // P3-10: Returns `null` when even a minimal `…` message exceeds `maxBytes` (e.g. 1 byte).
+    expect(truncateMessageToFitBudget(hugeMsg, (candidate) => [candidate], 1)).toBeNull();
+    expect(truncateMessageToFitBudget(hugeMsg, (candidate) => [candidate], 20)).toBeNull();
+    const impossiblePage = paginateRoomMessages([hugeMsg], { maxBytes: 1 });
+    expect(impossiblePage).toEqual({
+      messages: [],
+      hasMore: true,
+      nextBeforeSeq: null,
+      budgetExceeded: true,
+    });
+    const impossiblePageSmall = paginateRoomMessages([hugeMsg], { maxBytes: 20 });
+    expect(impossiblePageSmall).toEqual({
+      messages: [],
+      hasMore: true,
+      nextBeforeSeq: null,
+      budgetExceeded: true,
+    });
   });
 });

@@ -1143,12 +1143,16 @@ export function sortRoomSummaries(
  * Deterministically UTF-8-truncates a single projected message's `text` (appending `…`) so
  * `encodedUtf8Bytes(buildPayload(candidate)) <= maxBytes`. Also strips `offset`/`length` from any
  * mention whose span would extend past the kept prefix so mention ranges remain valid.
+ * Returns `null` when even the minimal `…` message with empty mentions cannot fit `maxBytes`.
  */
 export function truncateMessageToFitBudget(
   message: PavraFamilyMessage,
   buildPayload: (candidate: PavraFamilyMessage) => unknown,
   maxBytes: number,
-): PavraFamilyMessage {
+): PavraFamilyMessage | null {
+  if (!Number.isFinite(maxBytes) || maxBytes < 1) {
+    return null;
+  }
   if (encodedUtf8Bytes(buildPayload(message)) <= maxBytes) {
     return message;
   }
@@ -1183,7 +1187,7 @@ export function truncateMessageToFitBudget(
   if (dropMentions) {
     const minimalNoMentions = buildCandidate(0, true);
     if (encodedUtf8Bytes(buildPayload(minimalNoMentions)) > maxBytes) {
-      return minimalNoMentions;
+      return null;
     }
   }
 
@@ -1200,12 +1204,13 @@ export function truncateMessageToFitBudget(
       high = mid - 1;
     }
   }
-  return best;
+  return encodedUtf8Bytes(buildPayload(best)) <= maxBytes ? best : null;
 }
 
 /**
  * Dual-bounded paging by message count (`<= 50`) and projected UTF-8 JSON bytes (`<= 256 KiB`).
- * Unconditionally enforces `maxBytes` even for a single message via deterministic `…` truncation.
+ * Unconditionally enforces `maxBytes` even for a single message via deterministic `…` truncation,
+ * signaling `budgetExceeded: true` when no message can fit within `maxBytes`.
  */
 export function paginateRoomMessages(
   messages: ReadonlyArray<PavraFamilyMessage>,
@@ -1219,19 +1224,26 @@ export function paginateRoomMessages(
   readonly messages: readonly PavraFamilyMessage[];
   readonly hasMore: boolean;
   readonly nextBeforeSeq: number | null;
+  readonly budgetExceeded?: true;
 } {
   const maxCount = Math.max(
     1,
     Math.min(options.limit ?? PAVRA_FAMILY_PAGE_MAX, PAVRA_FAMILY_PAGE_MAX),
   );
-  const maxBytes = Math.max(
-    1,
-    Math.min(options.maxBytes ?? PAVRA_FAMILY_PAGE_MAX_BYTES, PAVRA_FAMILY_PAGE_MAX_BYTES),
-  );
+  const requestedMaxBytes = options.maxBytes ?? PAVRA_FAMILY_PAGE_MAX_BYTES;
+  const maxBytes = Math.min(requestedMaxBytes, PAVRA_FAMILY_PAGE_MAX_BYTES);
   const eligible =
     options.beforeSeq === undefined
       ? messages
       : messages.filter((message) => message.seq < options.beforeSeq!);
+  if (!Number.isFinite(maxBytes) || maxBytes < 2) {
+    return {
+      messages: [],
+      hasMore: eligible.length > 0,
+      nextBeforeSeq: null,
+      budgetExceeded: true,
+    };
+  }
   if (eligible.length === 0) {
     return { messages: [], hasMore: false, nextBeforeSeq: null };
   }
@@ -1247,6 +1259,14 @@ export function paginateRoomMessages(
     if (selectedReverse.length === 0) {
       if (accumulatedBytes + entryBytes > maxBytes) {
         const truncated = truncateMessageToFitBudget(candidate, (msg) => [msg], maxBytes);
+        if (truncated === null) {
+          return {
+            messages: [],
+            hasMore: true,
+            nextBeforeSeq: null,
+            budgetExceeded: true,
+          };
+        }
         selectedReverse.push(truncated);
         accumulatedBytes = encodedUtf8Bytes([truncated]);
         break;
@@ -1258,6 +1278,14 @@ export function paginateRoomMessages(
     accumulatedBytes += entryBytes;
   }
   const page = selectedReverse.toReversed();
+  if (encodedUtf8Bytes(page) > maxBytes) {
+    return {
+      messages: [],
+      hasMore: true,
+      nextBeforeSeq: null,
+      budgetExceeded: true,
+    };
+  }
   const hasMore = page.length < eligible.length;
   return {
     messages: page,

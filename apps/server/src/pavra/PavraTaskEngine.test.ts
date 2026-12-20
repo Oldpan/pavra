@@ -70,6 +70,14 @@ import { markPendingDispatch, routineDispatchRequestId } from "./routinesLogic.t
 import { routinesStore } from "./routinesStore.ts";
 import { PAVRA_OUTPUT_DIR_NAME, encodeBase64, sha256Hex } from "./taskDelivery.ts";
 import {
+  MAX_CANCELLED_REQUEST_KEYS_PER_WORKER,
+  MAX_ROOM_DELIVERY_RECEIPTS,
+  roomWorkerDeliveriesStore,
+  taskFencingStore,
+  withCancelledRequestKey,
+  withRoomWorkerDeliveryReceipt,
+} from "./taskFencingStore.ts";
+import {
   PAVRA_TASK_DELIVERY_CHUNK_BYTES,
   type DirectWorkerRecord,
   type Inbox,
@@ -6435,10 +6443,12 @@ it.effect(
         expect(adoptedDetails.result).toBe("Gen 1 adopted cleanly");
         expect(fenceThread.runs.length).toBeGreaterThanOrEqual(2);
 
-        // Concurrent out-of-order `send` commits: sendA (gen 2) arrives at coordinator AFTER sendB (gen 3) commits.
+        // Concurrent coordinator sends are serialized per `workerId` so gen 2 commits cleanly before
+        // gen 3 dispatches and commits (activeGeneration = 3), never regressing backwards!
         const releaseGen2 = yield* Deferred.make<void>();
         const gen2AtMember = yield* Deferred.make<void>();
         const gen3Key = taskKey("direct-send", fenceTask.taskId, "fence-gen3");
+        let gen3SentToPeer = false;
         coordinator.setPeerSender((peer, body) => {
           if (peer.id !== mac.id) return r11Handler(body);
           const parsed = decodeJson(body) as {
@@ -6451,6 +6461,9 @@ it.effect(
               Effect.tap(() => Deferred.await(releaseGen2)),
             );
           }
+          if (parsed.action === "directSend" && parsed.requestId === "fence-gen3") {
+            gen3SentToPeer = true;
+          }
           return member.engine.receive(body);
         });
         const gen2Fiber = yield* coordinator.engine
@@ -6462,16 +6475,23 @@ it.effect(
           })
           .pipe(Effect.forkScoped);
         yield* Deferred.await(gen2AtMember);
-        // Gen 3 completes and commits to coordinator FIRST (activeGeneration = 3).
-        yield* coordinator.engine.run(personal.threadId, {
-          action: "send",
-          taskId: fenceTask.taskId,
-          requestId: "fence-gen3",
-          text: "Gen 3 faster commit",
-        });
-        // Now release Gen 2's delayed response -> MUST NOT regress activeGeneration from 3 back to 2!
+        // Submit Gen 3 concurrently -> MUST wait for Gen 2 under the per-worker lock!
+        const gen3Fiber = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "send",
+            taskId: fenceTask.taskId,
+            requestId: "fence-gen3",
+            text: "Gen 3 serialized follow-up",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect(gen3SentToPeer).toBe(false);
+        // Release Gen 2 -> commits gen 2, then Gen 3 dispatches and commits gen 3!
         yield* Deferred.succeed(releaseGen2, undefined);
         yield* Fiber.join(gen2Fiber);
+        yield* Fiber.join(gen3Fiber);
+        expect(gen3SentToPeer).toBe(true);
 
         const ledgerAfterObo = (yield* coordinator.readRawLedger()) as {
           readonly outbox: ReadonlyArray<{
@@ -9696,6 +9716,772 @@ it.effect(
         );
         expect(noticesAfterW3Room.length).toBe(noticesBeforeW3Room + 1);
         expect(noticesAfterW3Room.at(-1)?.text).toContain("Recovered local gen N+2 room outcome!");
+      }),
+    ),
+);
+
+it.effect(
+  "fixes remaining Phase 2 engine findings: in-flight dispatch reservation & crash recovery (P1-2), busy rejection & explicit requestKey sync matching (P1-3), single-delivery personal fallback across crashes (P2-6), non-swallowed ack errors (P2-7), legacy check-to-cancel lock (P2-8), and zero-eviction backpressure with replay-bound tombstone pruning (P2-9)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-20T12:00:00.000Z"));
+        const coordProjId = ProjectId.make("proj-coord-final10");
+        const memberProjId = ProjectId.make("proj-member-final10");
+        const memberSecret = "66".repeat(32);
+
+        const coordNet = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          coordinatorGrantsV2: true,
+          projects: [coordProjId],
+          members: [{ name: "Mac", secretHex: memberSecret }],
+        });
+        const macPeer = coordNet.members[0]!;
+        const memberNet = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: memberSecret,
+          coordinatorDigest: "77".repeat(32),
+          projects: [memberProjId],
+        });
+
+        let sendHookPause: {
+          readonly matchMessageId: MessageId;
+          readonly entered: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+        } | null = null;
+
+        const member = yield* makeHarness({
+          network: memberNet,
+          supervisorBinding: null,
+          projects: [{ id: memberProjId, title: "Member Repo", deletedAt: null, archivedAt: null }],
+          onSendToThread: (input) => {
+            if (sendHookPause !== null && input.messageId === sendHookPause.matchMessageId) {
+              const hook = sendHookPause;
+              return Deferred.succeed(hook.entered, undefined).pipe(
+                Effect.andThen(Deferred.await(hook.release)),
+              );
+            }
+            return Effect.void;
+          },
+        });
+
+        const coordinator = yield* makeHarness({
+          network: coordNet,
+          projects: [{ id: coordProjId, title: "Coord Repo", deletedAt: null, archivedAt: null }],
+          peerSender: (_peer, body) => member.engine.receive(body),
+        });
+        const personal = coordinator.personalBinding!;
+        const bridge = coordinator.engine.familyWorkerBridge;
+        const awaitWorkerWorking = (engine: typeof coordinator.engine, workerId: string) =>
+          engine.subscribe(personal.threadId).pipe(
+            Stream.filter((tasks) =>
+              tasks.some((task) => task.id === workerId && task.status === "working"),
+            ),
+            Stream.runHead,
+          );
+
+        // Dispatch a remote worker on Mac and a local worker on Spark, settling both.
+        const remoteWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: macPeer.id,
+            requestId: "final10-remote-init",
+            workerName: "remote-coder",
+            projectId: memberProjId,
+            text: "Initial remote work",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+        const remoteInitKey = taskKey("direct-start", remoteWorker.taskId);
+        member.setRunStatus(remoteWorker.threadId, remoteInitKey, "completed", "Remote init done");
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const localWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordNet.id,
+            requestId: "final10-local-init",
+            workerName: "local-coder",
+            projectId: coordProjId,
+            text: "Initial local work",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+        const localInitKey = taskKey("direct-start", localWorker.taskId);
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          localInitKey,
+          "completed",
+          "Local init done",
+        );
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        // 1. [P1-2a] Racing `localDirectCancel` while paused in `native.sendDirectFollowUp`
+        // persists `pendingDispatches` and returns `fencedRejectRecorded: false` until settled.
+        const p12ReqId = "family-room-p12-race";
+        const p12Key = taskKey("direct-send", remoteWorker.taskId, p12ReqId);
+        const p12Entered = yield* Deferred.make<void>();
+        const p12Release = yield* Deferred.make<void>();
+        sendHookPause = {
+          matchMessageId: MessageId.make("pavra-message-" + p12Key),
+          entered: p12Entered,
+          release: p12Release,
+        };
+
+        const racingSendFiber = yield* member.engine
+          .receive(
+            encodeJson({
+              action: "directSend",
+              id: remoteWorker.taskId,
+              requestId: p12ReqId,
+              text: "Room request racing with cancel",
+              origin: "room",
+            }),
+          )
+          .pipe(Effect.forkScoped);
+
+        yield* Deferred.await(p12Entered);
+
+        // Durable `pendingDispatches[workerId]` MUST already exist on disk BEFORE native finishes!
+        const memberFencingStore = taskFencingStore(member.serverConfig.secretsDir, memberNet.id);
+        const fencingDuringSend = yield* Effect.promise(() => memberFencingStore.read());
+        expect(fencingDuringSend.pendingDispatches?.[remoteWorker.taskId]?.requestKey).toBe(p12Key);
+
+        // Racing `directCancel(expectedRequestKey = p12Key)` arrives while paused inside send!
+        const racingCancelReply = decodeJson(
+          yield* member.engine.receive(
+            encodeJson({
+              action: "directCancel",
+              id: remoteWorker.taskId,
+              expectedRequestKey: p12Key,
+            }),
+          ),
+        ) as {
+          readonly ok: true;
+          readonly status: string;
+          readonly activeRequestKey?: string;
+          readonly fencedRejectRecorded?: boolean;
+        };
+        expect(racingCancelReply.ok).toBe(true);
+        expect(racingCancelReply.status).toBe("cancelling");
+        expect(racingCancelReply.activeRequestKey).toBe(p12Key);
+        expect(racingCancelReply.fencedRejectRecorded).toBe(false);
+
+        const fencingAfterCancel = yield* Effect.promise(() => memberFencingStore.read());
+        expect(fencingAfterCancel.pendingDispatches?.[remoteWorker.taskId]?.cancelRequested).toBe(
+          true,
+        );
+
+        // Release `native.sendDirectFollowUp`: commits turn, clears `pendingDispatches`,
+        // transitions to `cancelling`, and interrupts the native run!
+        sendHookPause = null;
+        yield* Deferred.succeed(p12Release, undefined);
+        const sendReplyAfterCancel = decodeJson(yield* Fiber.join(racingSendFiber)) as {
+          readonly ok: true;
+          readonly status: string;
+          readonly activeRequestKey?: string;
+        };
+        expect(sendReplyAfterCancel.ok).toBe(true);
+        expect(sendReplyAfterCancel.activeRequestKey).toBe(p12Key);
+        expect(
+          sendReplyAfterCancel.status === "cancelling" ||
+            sendReplyAfterCancel.status === "cancelled",
+        ).toBe(true);
+        yield* member.engine.tick;
+        const memberAfterSettle = decodeJson(
+          yield* member.engine.receive(
+            encodeJson({ action: "directStatus", id: remoteWorker.taskId }),
+          ),
+        ) as { readonly status: string; readonly activeRequestKey?: string };
+        expect(memberAfterSettle.status).toBe("cancelled");
+        expect(memberAfterSettle.activeRequestKey).toBe(p12Key);
+        expect(
+          (yield* Effect.promise(() => memberFencingStore.read())).pendingDispatches,
+        ).toBeUndefined();
+
+        // Sync coordinator outbox up to date with member.
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        // 2. [P1-2b] Startup recovery for a lingering `pendingDispatches[workerId]` reconciles
+        // against `native.inspectDirectWorker` and tracks/interrupts the active native run.
+        const p12CrashReqId = "family-room-p12-crash";
+        const p12CrashKey = taskKey("direct-send", remoteWorker.taskId, p12CrashReqId);
+        const memberThread = member.threads.get(remoteWorker.threadId)!;
+        memberThread.runs.push(
+          makeFakeRun(
+            remoteWorker.threadId,
+            MessageId.make("pavra-message-" + p12CrashKey),
+            memberThread.runs.length + 1,
+            "running",
+          ),
+        );
+        const curMemberFencing = yield* Effect.promise(() => memberFencingStore.read());
+        yield* Effect.promise(() =>
+          memberFencingStore.write({
+            ...curMemberFencing,
+            pendingDispatches: {
+              [remoteWorker.taskId]: {
+                requestKey: p12CrashKey,
+                requestId: p12CrashReqId,
+                generation: 99,
+                startedAt: "2026-12-20T12:00:05.000Z",
+                text: "Crash between sendToThread and ledger commit",
+                origin: "room",
+                cancelRequested: true,
+              },
+            },
+          }),
+        );
+
+        const restartedMember = yield* member.recreateEngine();
+        yield* restartedMember.tick;
+        const statusAfterCrashReconcile = decodeJson(
+          yield* restartedMember.receive(
+            encodeJson({ action: "directStatus", id: remoteWorker.taskId }),
+          ),
+        ) as {
+          readonly status: string;
+          readonly activeRequestKey?: string;
+          readonly runGeneration?: number;
+        };
+        expect(statusAfterCrashReconcile.activeRequestKey).toBe(p12CrashKey);
+        expect(statusAfterCrashReconcile.runGeneration).toBeGreaterThanOrEqual(99);
+        expect(statusAfterCrashReconcile.status).toBe("cancelled");
+        expect(
+          (yield* Effect.promise(() => memberFencingStore.read())).pendingDispatches,
+        ).toBeUndefined();
+
+        // Point coordinator at restarted member and sync.
+        coordinator.setPeerSender((_peer, body) => restartedMember.receive(body));
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        // 3. [P1-3] Reject distinct personal send B while room send A has unresolved
+        // `pendingSendKey`, and require exact `activeRequestKey` matching in `sync`.
+        const p13RoomReqA = "family-room-p13-a";
+        const p13RoomKeyA = taskKey("direct-send", remoteWorker.taskId, p13RoomReqA);
+        let p13SettledWatcherFired = false;
+        let p13DropSendA = true;
+        coordinator.setPeerSender((_peer, body) => {
+          const parsed = decodeJson(body) as {
+            readonly action: string;
+            readonly requestId?: string;
+          };
+          if (parsed.action === "directSend" && parsed.requestId === p13RoomReqA && p13DropSendA) {
+            p13DropSendA = false;
+            return Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Simulated transport timeout on room send A",
+              }),
+            );
+          }
+          if (parsed.action === "directCancel") {
+            return Effect.fail(
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Peer temporarily unreachable during cancel",
+              }),
+            );
+          }
+          return restartedMember.receive(body);
+        });
+
+        const roomSendAOutcome = yield* Effect.result(
+          bridge.invokeRoomWorker({
+            workerId: remoteWorker.taskId,
+            requestId: p13RoomReqA,
+            prompt: "Room turn A that times out inconclusively",
+            roomTrigger: { authorKind: "member", roomTitle: "Family" },
+            onSettled: () => {
+              p13SettledWatcherFired = true;
+            },
+          }),
+        );
+        expect(Result.isFailure(roomSendAOutcome)).toBe(true);
+
+        const coordFencingStore = taskFencingStore(
+          coordinator.serverConfig.secretsDir,
+          coordNet.id,
+        );
+        const fencingBeforeSendB = yield* Effect.promise(() => coordFencingStore.read());
+        const recordedAtA = fencingBeforeSendB.pendingSendTimestamps[remoteWorker.taskId];
+        expect(recordedAtA?.key).toBe(p13RoomKeyA);
+
+        // Attempt distinct personal send B while A's `pendingSendKey` is unresolved -> MUST reject!
+        const personalSendBOutcome = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: remoteWorker.taskId,
+            requestId: "personal-send-b-blocked",
+            text: "Distinct personal send B must be rejected",
+          }),
+        );
+        expect(Result.isFailure(personalSendBOutcome)).toBe(true);
+        if (Result.isFailure(personalSendBOutcome)) {
+          expect(personalSendBOutcome.failure.code).toBe("orchestration_error");
+          expect(personalSendBOutcome.failure.message.toLowerCase()).toContain("busy");
+        }
+        // Verify A's pendingSendKey, fencing timestamp, and watcher are 100% preserved!
+        const ledgerAfterBlockedB = (yield* coordinator.readRawLedger()) as {
+          readonly outbox: ReadonlyArray<{
+            readonly id: string;
+            readonly pendingSendKey?: string;
+            readonly pendingSendMinGeneration?: number;
+          }>;
+        };
+        const outboxAfterBlockedB = ledgerAfterBlockedB.outbox.find(
+          (row) => row.id === remoteWorker.taskId,
+        )!;
+        expect(outboxAfterBlockedB.pendingSendKey).toBe(p13RoomKeyA);
+        const fencingAfterBlockedB = yield* Effect.promise(() => coordFencingStore.read());
+        expect(fencingAfterBlockedB.pendingSendTimestamps[remoteWorker.taskId]).toEqual(
+          recordedAtA,
+        );
+        expect(p13SettledWatcherFired).toBe(false);
+
+        // [P1-3b] `sync` receives a remote status reply with `runGeneration >= pendingSendMinGeneration`
+        // BUT a DIFFERENT explicit `activeRequestKey` (`otherExplicitKey !== p13RoomKeyA`) ->
+        // MUST NOT falsely match or clear `pendingSendKey = p13RoomKeyA`!
+        const otherExplicitKey = taskKey("direct-send", remoteWorker.taskId, "unrelated-explicit");
+        const minGenA = outboxAfterBlockedB.pendingSendMinGeneration!;
+        coordinator.setPeerSender((_peer, body) => {
+          const parsed = decodeJson(body) as { readonly action: string };
+          if (parsed.action === "directStatus") {
+            return Effect.succeed(
+              encodeJson({
+                ok: true,
+                id: remoteWorker.taskId,
+                workerName: "remote-coder",
+                threadId: remoteWorker.threadId,
+                projectId: memberProjId,
+                kind: "project",
+                status: "completed",
+                runGeneration: minGenA,
+                activeRequestKey: otherExplicitKey,
+                result: "Unrelated turn result",
+              }),
+            );
+          }
+          return restartedMember.receive(body);
+        });
+        yield* coordinator.engine.tick;
+        const ledgerAfterDifferentKey = (yield* coordinator.readRawLedger()) as {
+          readonly outbox: ReadonlyArray<{ readonly id: string; readonly pendingSendKey?: string }>;
+        };
+        expect(
+          ledgerAfterDifferentKey.outbox.find((row) => row.id === remoteWorker.taskId)
+            ?.pendingSendKey,
+        ).toBe(p13RoomKeyA);
+        expect(p13SettledWatcherFired).toBe(false);
+
+        // Now deliver A cleanly on remote and confirm A's settle watcher fires once A settles!
+        coordinator.setPeerSender((_peer, body) => restartedMember.receive(body));
+        yield* restartedMember.receive(
+          encodeJson({
+            action: "directSend",
+            id: remoteWorker.taskId,
+            requestId: p13RoomReqA,
+            text: "Room turn A actually landed",
+            origin: "room",
+          }),
+        );
+        member.setRunStatus(remoteWorker.threadId, p13RoomKeyA, "completed", "Turn A settled");
+        yield* restartedMember.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(p13SettledWatcherFired).toBe(true);
+        const ledgerAfterASettled = (yield* coordinator.readRawLedger()) as {
+          readonly outbox: ReadonlyArray<{ readonly id: string; readonly pendingSendKey?: string }>;
+        };
+        expect(
+          ledgerAfterASettled.outbox.find((row) => row.id === remoteWorker.taskId)?.pendingSendKey,
+        ).toBeUndefined();
+
+        // 4. [P2-8] Legacy 2.12.0 check-to-cancel race: coordinator send B submitted while
+        // legacy cancel is paused between `directStatus` and `directCancel` must wait.
+        const p28ReqA = "family-room-p28-legacy-a";
+        const p28KeyA = taskKey("direct-send", remoteWorker.taskId, p28ReqA);
+        const p28ReqB = "personal-p28-legacy-b";
+        const p28KeyB = taskKey("direct-send", remoteWorker.taskId, p28ReqB);
+
+        // Start room turn A and wait until coordinator records it as `"working"`.
+        const p28WorkingFiber = yield* awaitWorkerWorking(
+          coordinator.engine,
+          remoteWorker.taskId,
+        ).pipe(Effect.forkScoped);
+        const p28RoomFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: remoteWorker.taskId,
+            requestId: p28ReqA,
+            prompt: "Legacy peer turn A",
+            roomTrigger: { authorKind: "member", roomTitle: "Family" },
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(p28WorkingFiber);
+        expect(
+          (
+            decodeJson(
+              yield* restartedMember.receive(
+                encodeJson({ action: "directStatus", id: remoteWorker.taskId }),
+              ),
+            ) as { readonly activeRequestKey?: string }
+          ).activeRequestKey,
+        ).toBe(p28KeyA);
+
+        // Simulate peer downgraded to legacy 2.12.0 (`directCancelFenced: false`), pausing
+        // right AFTER `directStatus` and BEFORE `directCancel`!
+        const legacyStatusReturned = yield* Deferred.make<void>();
+        const releaseLegacyCancel = yield* Deferred.make<void>();
+        const rpcSequence: string[] = [];
+        coordinator.setPeerSender((_peer, body) => {
+          const parsed = decodeJson(body) as {
+            readonly action: string;
+            readonly requestId?: string;
+          };
+          if (parsed.action === "capabilities") {
+            rpcSequence.push("capabilities");
+            return Effect.succeed(
+              encodeJson({
+                ok: true,
+                directWorkers: true,
+                machineNotes: true,
+                probe: true,
+                roomWorkerPrompts: false,
+                directCancelFenced: false,
+              }),
+            );
+          }
+          if (parsed.action === "directStatus") {
+            rpcSequence.push("directStatus");
+            return restartedMember
+              .receive(body)
+              .pipe(Effect.tap(() => Deferred.succeed(legacyStatusReturned, undefined)));
+          }
+          if (parsed.action === "directCancel") {
+            rpcSequence.push("directCancel");
+            return Deferred.await(releaseLegacyCancel).pipe(
+              Effect.andThen(restartedMember.receive(body)),
+              Effect.andThen(restartedMember.tick),
+              Effect.andThen(
+                restartedMember.receive(
+                  encodeJson({ action: "directStatus", id: remoteWorker.taskId }),
+                ),
+              ),
+            );
+          }
+          if (parsed.action === "directSend") {
+            rpcSequence.push(`directSend:${parsed.requestId}`);
+            return restartedMember.receive(body);
+          }
+          return restartedMember.receive(body);
+        });
+
+        const legacyCancelFiber = yield* bridge.cancelRoomWorker!({
+          workerId: remoteWorker.taskId,
+          requestId: p28ReqA,
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(legacyStatusReturned);
+
+        // Concurrently submit personal send B while legacy cancel is between `directStatus` & `directCancel`!
+        const concurrentSendBFiber = yield* coordinator.engine
+          .run(personal.threadId, {
+            action: "send",
+            taskId: remoteWorker.taskId,
+            requestId: p28ReqB,
+            text: "Follow-up B must wait for legacy cancel",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect(rpcSequence).not.toContain(`directSend:${p28ReqB}`);
+
+        // Release `directCancel` -> cancels A first, THEN B runs and stays `"working"`!
+        yield* Deferred.succeed(releaseLegacyCancel, undefined);
+        const legacyCancelRes = yield* Fiber.join(legacyCancelFiber);
+        expect(legacyCancelRes.confirmedTerminal).toBe(true);
+        const sendBResult = decodeJson((yield* Fiber.join(concurrentSendBFiber)).message) as {
+          readonly status: string;
+        };
+        expect(sendBResult.status).toBe("working");
+        const cancelIdx = rpcSequence.indexOf("directCancel");
+        const sendBIdx = rpcSequence.indexOf(`directSend:${p28ReqB}`);
+        expect(cancelIdx).toBeGreaterThanOrEqual(0);
+        expect(sendBIdx).toBeGreaterThan(cancelIdx);
+
+        // Clean up p28RoomFiber and finish B cleanly.
+        yield* Fiber.interrupt(p28RoomFiber);
+        coordinator.setPeerSender((_peer, body) => restartedMember.receive(body));
+        member.setRunStatus(
+          remoteWorker.threadId,
+          p28KeyB,
+          "completed",
+          "Turn B completed cleanly",
+        );
+        yield* restartedMember.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        // 5. [P2-6] Personal fallback delivered exactly once across crashes before outbox
+        // `returned: true` commit and before receipt deletion.
+        const p26ReqId = "family-room-p26-dedup";
+        const p26Key = taskKey("direct-send", localWorker.taskId, p26ReqId);
+        const p26WorkingFiber = yield* awaitWorkerWorking(
+          coordinator.engine,
+          localWorker.taskId,
+        ).pipe(Effect.forkScoped);
+        const p26Fiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: p26ReqId,
+            prompt: "Local room turn for P2-6 dedup test",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(p26WorkingFiber);
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          p26Key,
+          "completed",
+          "P2-6 fallback unique outcome",
+        );
+        yield* coordinator.engine.tick;
+        expect(yield* Fiber.join(p26Fiber)).toBe("P2-6 fallback unique outcome");
+
+        const deliveriesStore = roomWorkerDeliveriesStore(
+          coordinator.serverConfig.stateDir,
+          coordNet.id,
+        );
+        const savedReceiptBeforeCrash = (yield* Effect.promise(() => deliveriesStore.read()))
+          .receipts[p26Key];
+        expect(savedReceiptBeforeCrash).toBeDefined();
+        const savedLedgerBeforeCrash = yield* coordinator.readRawLedger();
+
+        const personalCountBeforeP26 = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+
+        // First `clearSilentReturnKeys` delivers fallback to owner personal chat!
+        yield* bridge.clearSilentReturnKeys!([
+          { workerId: localWorker.taskId, requestId: p26ReqId },
+        ]);
+        const personalAfterFirstDeliver = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        );
+        expect(personalAfterFirstDeliver.length).toBe(personalCountBeforeP26 + 1);
+        expect(personalAfterFirstDeliver.at(-1)?.messageId).toBe(
+          MessageId.make(`pavra-message-result-${localWorker.taskId}-${p26Key}`),
+        );
+
+        // (5a) Simulate crash right after `native.tell` BEFORE outbox `returned: true` commit
+        //      (restore pre-commit ledger with `silentReturnKey` cleared so ordinary `sync` ALSO
+        //      attempts delivery, plus restore receipt in `pavra-room-deliveries.json`)!
+        const rolledBackLedgerA = savedLedgerBeforeCrash as {
+          readonly version: 1;
+          readonly machineId: string;
+          readonly inbox: unknown[];
+          readonly outbox: Array<Record<string, unknown>>;
+          readonly directWorkers: unknown[];
+        };
+        yield* coordinator.writeRawLedger({
+          ...rolledBackLedgerA,
+          outbox: rolledBackLedgerA.outbox.map((row) => {
+            if (row.id !== localWorker.taskId) return row;
+            const { silentReturnKey: _drop, ...rest } = row;
+            return { ...rest, returned: false };
+          }),
+        });
+        yield* Effect.promise(() =>
+          deliveriesStore.write({
+            version: 1,
+            machineId: coordNet.id,
+            receipts: { [p26Key]: savedReceiptBeforeCrash! },
+          }),
+        );
+        const restartedP26A = yield* coordinator.recreateEngine();
+        // Both `sync` (via `tick`) AND `clearSilentReturnKeys` retry after crash ->
+        // native receipt dedup catches BOTH using the exact same deterministic key!
+        yield* restartedP26A.tick;
+        yield* restartedP26A.familyWorkerBridge.clearSilentReturnKeys!([
+          { workerId: localWorker.taskId, requestId: p26ReqId },
+        ]);
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(personalCountBeforeP26 + 1);
+
+        // (5b) Simulate crash AFTER outbox `returned: true` commit BEFORE receipt deletion ->
+        //      restore receipt while `outbox.returned === true` -> restart + retry deletes receipt
+        //      with ZERO duplicate personal messages!
+        yield* Effect.promise(() =>
+          deliveriesStore.write({
+            version: 1,
+            machineId: coordNet.id,
+            receipts: { [p26Key]: savedReceiptBeforeCrash! },
+          }),
+        );
+        const restartedP26B = yield* coordinator.recreateEngine();
+        yield* restartedP26B.familyWorkerBridge.clearSilentReturnKeys!([
+          { workerId: localWorker.taskId, requestId: p26ReqId },
+        ]);
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(personalCountBeforeP26 + 1);
+        expect(
+          (yield* Effect.promise(() => deliveriesStore.read())).receipts[p26Key],
+        ).toBeUndefined();
+
+        // 6. [P2-7] `acknowledgeRoomWorkerDelivery` propagates storage errors and retries cleanly.
+        const p27ReqId = "family-room-p27-ack-err";
+        const p27Key = taskKey("direct-send", localWorker.taskId, p27ReqId);
+        yield* Effect.promise(() =>
+          deliveriesStore.write({
+            version: 1,
+            machineId: coordNet.id,
+            receipts: {
+              [p27Key]: {
+                ...savedReceiptBeforeCrash!,
+                requestKey: p27Key,
+              },
+            },
+          }),
+        );
+        // Make `pavra-room-deliveries.json` unsafe (group-readable 0o644) to force storage error!
+        yield* Effect.promise(() => NodeFSP.chmod(deliveriesStore.path, 0o644));
+        const ackErrEngine = yield* coordinator.recreateEngine();
+        const ackErr = yield* Effect.flip(
+          ackErrEngine.familyWorkerBridge.acknowledgeRoomWorkerDelivery!({
+            workerId: localWorker.taskId,
+            requestId: p27ReqId,
+          }),
+        );
+        expect(ackErr.code).toBe("unavailable");
+        // Restore 0o600 permissions -> retry succeeds and deletes the receipt!
+        yield* Effect.promise(() => NodeFSP.chmod(deliveriesStore.path, 0o600));
+        yield* ackErrEngine.familyWorkerBridge.acknowledgeRoomWorkerDelivery!({
+          workerId: localWorker.taskId,
+          requestId: p27ReqId,
+        });
+        expect(
+          (yield* Effect.promise(() => deliveriesStore.read())).receipts[p27Key],
+        ).toBeUndefined();
+
+        // 7. [P2-9] Zero silent eviction for receipts & unexpired tombstones, backpressure at
+        // capacity, and automatic pruning past the transport replay bound.
+        let fullReceipts = yield* Effect.promise(() => deliveriesStore.read());
+        for (let i = 0; i < MAX_ROOM_DELIVERY_RECEIPTS + 1; i += 1) {
+          const rk = taskKey("direct-send", localWorker.taskId, `receipt-cap-${i}`);
+          fullReceipts = withRoomWorkerDeliveryReceipt(fullReceipts, {
+            ...savedReceiptBeforeCrash!,
+            requestKey: rk,
+          });
+        }
+        expect(Object.keys(fullReceipts.receipts)).toHaveLength(MAX_ROOM_DELIVERY_RECEIPTS + 1);
+        yield* Effect.promise(() => deliveriesStore.write(fullReceipts));
+        const bpReceiptsEngine = yield* coordinator.recreateEngine();
+        const bpReceiptsErr = yield* Effect.flip(
+          bpReceiptsEngine.familyWorkerBridge.invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: "family-room-bp-receipts",
+            prompt: "Blocked by receipt backpressure",
+          }),
+        );
+        expect(bpReceiptsErr.code).toBe("limit");
+        // Clear receipts -> backpressure lifts!
+        yield* Effect.promise(() =>
+          deliveriesStore.write({ version: 1, machineId: coordNet.id, receipts: {} }),
+        );
+
+        // Legacy string-array tombstones decode cleanly without error alongside timestamped entries.
+        const legacyTombstoneKey = taskKey("direct-send", localWorker.taskId, "legacy-str-tomb");
+        const rawFencingWithLegacy = {
+          version: 1 as const,
+          machineId: coordNet.id,
+          pendingSendTimestamps: {},
+          cancelledRequestKeys: {
+            [localWorker.taskId]: [legacyTombstoneKey],
+          },
+        };
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(coordFencingStore.path, JSON.stringify(rawFencingWithLegacy), {
+            mode: 0o600,
+          }),
+        );
+        const decodedLegacyFencing = yield* Effect.promise(() => coordFencingStore.read());
+        expect(decodedLegacyFencing.cancelledRequestKeys[localWorker.taskId]).toEqual([
+          legacyTombstoneKey,
+        ]);
+
+        // (7b) Tombstones: timestamped `{ key, recordedAt }` (+ legacy string compatibility),
+        //      zero silent eviction for 65 unexpired tombstones, `"limit"` backpressure at 64,
+        //      and automatic pruning once clock advances past `tombstoneRetentionMs`!
+        let fencingState: typeof decodedLegacyFencing = {
+          version: 1,
+          machineId: coordNet.id,
+          pendingSendTimestamps: {},
+          cancelledRequestKeys: {},
+        };
+        const baseNowIso = DateTime.formatIso(yield* DateTime.now);
+        for (let i = 0; i < MAX_CANCELLED_REQUEST_KEYS_PER_WORKER + 1; i += 1) {
+          const tk = taskKey("direct-send", localWorker.taskId, `tombstone-cap-${i}`);
+          fencingState = withCancelledRequestKey(
+            fencingState,
+            localWorker.taskId,
+            tk,
+            baseNowIso,
+            15 * 60_000,
+          );
+        }
+        expect(fencingState.cancelledRequestKeys[localWorker.taskId]).toHaveLength(
+          MAX_CANCELLED_REQUEST_KEYS_PER_WORKER + 1,
+        );
+        yield* Effect.promise(() => coordFencingStore.write(fencingState));
+
+        const bpTombstoneEngine = yield* coordinator.recreateEngine();
+        const bpTombstoneErr = yield* Effect.flip(
+          bpTombstoneEngine.familyWorkerBridge.invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: "family-room-bp-tombstone",
+            prompt: "Blocked by unexpired tombstone backpressure",
+          }),
+        );
+        expect(bpTombstoneErr.code).toBe("limit");
+
+        // Advance TestClock past replay retention bound (16 minutes > 15 min) -> expired
+        // tombstones prune cleanly and a new room turn succeeds!
+        yield* TestClock.adjust(Duration.minutes(16));
+        const afterExpiryKey = taskKey(
+          "direct-send",
+          localWorker.taskId,
+          "family-room-after-tombstone-expiry",
+        );
+        const afterExpiryWorkingFiber = yield* awaitWorkerWorking(
+          bpTombstoneEngine,
+          localWorker.taskId,
+        ).pipe(Effect.forkScoped);
+        const afterExpiryFiber = yield* bpTombstoneEngine.familyWorkerBridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: "family-room-after-tombstone-expiry",
+            prompt: "Succeeds once expired tombstones prune",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(afterExpiryWorkingFiber);
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          afterExpiryKey,
+          "completed",
+          "Unblocked after tombstone expiry",
+        );
+        yield* bpTombstoneEngine.tick;
+        expect(yield* Fiber.join(afterExpiryFiber)).toBe("Unblocked after tombstone expiry");
+        expect(
+          (yield* Effect.promise(() => coordFencingStore.read())).cancelledRequestKeys[
+            localWorker.taskId
+          ],
+        ).toBeUndefined();
       }),
     ),
 );

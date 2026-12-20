@@ -52,6 +52,7 @@ import { validInstant } from "./goalTracking.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const MAX_INDEX_BYTES = 2 * 1024 * 1024;
+export const PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT = 1024;
 const utf8Encoder = new TextEncoder();
 const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
 const hex64 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
@@ -101,6 +102,37 @@ export const StoredPendingSilentReturnCleanupKeySchema = Schema.Struct({
 export type StoredPendingSilentReturnCleanupKey =
   typeof StoredPendingSilentReturnCleanupKeySchema.Type;
 
+export const StoredPendingRoomCancellationReasonSchema = Schema.Literals([
+  "member_removed",
+  "room_deleted",
+  "owner_left",
+  "member_left",
+  "participant_removed",
+  "worker_removed",
+  "permission_revoked",
+  "member_timeout",
+  "orphan_reconcile",
+]);
+export type StoredPendingRoomCancellationReason =
+  typeof StoredPendingRoomCancellationReasonSchema.Type;
+
+export const StoredPendingRoomCancellationSchema = Schema.Struct({
+  workerId: hex64,
+  requestId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(150)),
+  sendKey: hex64,
+  roomId: PavraFamilyRoomId,
+  invocationId: Schema.optionalKey(PavraFamilyInvocationId),
+  triggerAuthorKind: Schema.optionalKey(Schema.Literals(["owner", "member"])),
+  triggerAuthorId: Schema.optionalKey(PavraFamilyHumanActorId),
+  reason: StoredPendingRoomCancellationReasonSchema,
+  createdAt: IsoDateTime,
+});
+export type StoredPendingRoomCancellation = typeof StoredPendingRoomCancellationSchema.Type;
+
+/**
+ * Merges pending cleanup/ack durability keys without EVER silently evicting unresolved records.
+ * Capacity is enforced via backpressure when enqueueing new room worker turns.
+ */
 export function appendPendingSilentReturnCleanupKeys(
   existing: ReadonlyArray<StoredPendingSilentReturnCleanupKey> | undefined,
   additions: ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
@@ -119,7 +151,31 @@ export function appendPendingSilentReturnCleanupKeys(
     seen.add(key);
     merged.push(entry);
   }
-  return merged.length > 1024 ? merged.slice(merged.length - 1024) : merged;
+  return merged;
+}
+
+/**
+ * Merges pending room cancellation intents without EVER silently evicting unresolved records.
+ */
+export function appendPendingRoomCancellations(
+  existing: ReadonlyArray<StoredPendingRoomCancellation> | undefined,
+  additions: ReadonlyArray<StoredPendingRoomCancellation>,
+): readonly StoredPendingRoomCancellation[] {
+  const seen = new Set<string>();
+  const merged: StoredPendingRoomCancellation[] = [];
+  for (const entry of existing ?? []) {
+    const key = `${entry.workerId}:${entry.sendKey}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+  }
+  for (const entry of additions) {
+    const key = `${entry.workerId}:${entry.sendKey}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+  }
+  return merged;
 }
 
 export const StoredFamilyReadCursorEntrySchema = Schema.Struct({
@@ -155,11 +211,12 @@ export const StoredFamilyChatWorkersIndexSchema = Schema.Struct({
     Schema.Record(PavraFamilyRoomId, StoredOwnerMessagePreviewEntrySchema),
   ),
   pendingSilentReturnCleanupKeys: Schema.optionalKey(
-    Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
+    Schema.Array(StoredPendingSilentReturnCleanupKeySchema),
   ),
   pendingAckRoomDeliveries: Schema.optionalKey(
-    Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
+    Schema.Array(StoredPendingSilentReturnCleanupKeySchema),
   ),
+  pendingRoomCancellations: Schema.optionalKey(Schema.Array(StoredPendingRoomCancellationSchema)),
 });
 export type StoredFamilyChatWorkersIndex = typeof StoredFamilyChatWorkersIndexSchema.Type;
 
@@ -172,11 +229,12 @@ export const StoredFamilyChatIndexSchema = Schema.Struct({
   dmRoomByPair: Schema.Record(Schema.String, PavraFamilyRoomId),
   invocations: Schema.Array(PavraFamilyInvocation),
   pendingSilentReturnCleanupKeys: Schema.optionalKey(
-    Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
+    Schema.Array(StoredPendingSilentReturnCleanupKeySchema),
   ),
   pendingAckRoomDeliveries: Schema.optionalKey(
-    Schema.Array(StoredPendingSilentReturnCleanupKeySchema).check(Schema.isMaxLength(1024)),
+    Schema.Array(StoredPendingSilentReturnCleanupKeySchema),
   ),
+  pendingRoomCancellations: Schema.optionalKey(Schema.Array(StoredPendingRoomCancellationSchema)),
 });
 export type StoredFamilyChatIndex = typeof StoredFamilyChatIndexSchema.Type;
 
@@ -202,7 +260,7 @@ const StoredFamilyChatBaseRoomDataSchema = Schema.Struct({
 
 export const StoredFamilyChatRoomDataSchema = Schema.Struct({
   ...StoredFamilyChatBaseRoomDataSchema.fields,
-  // Unredacted owner-only `@Pavra` texts hydrated from sibling `<roomId>.workers.json`.
+  // Unredacted owner-only `@Pavra` and worker texts hydrated from sibling `<roomId>.workers.json`.
   // NEVER written to `<roomId>.json`.
   ownerMessageTexts: Schema.optionalKey(
     Schema.Record(PavraFamilyMessageId, PavraFamilyMessageText),
@@ -510,14 +568,15 @@ function validateStoredWorkersIndex(
       if (!isUuid(roomId)) return false;
     }
   }
-  if (
-    data.pendingSilentReturnCleanupKeys !== undefined &&
-    data.pendingSilentReturnCleanupKeys.length > 1024
-  ) {
-    return false;
-  }
-  if (data.pendingAckRoomDeliveries !== undefined && data.pendingAckRoomDeliveries.length > 1024) {
-    return false;
+  if (data.pendingRoomCancellations !== undefined) {
+    for (const entry of data.pendingRoomCancellations) {
+      if (
+        !validInstant(entry.createdAt) ||
+        entry.sendKey !== taskKey("direct-send", entry.workerId, entry.requestId)
+      ) {
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -706,6 +765,7 @@ export function familyChatStore(stateDir: string) {
 
     const pendingCleanupKeys = workersIndex.pendingSilentReturnCleanupKeys;
     const pendingAckDeliveries = workersIndex.pendingAckRoomDeliveries;
+    const pendingRoomCancellations = workersIndex.pendingRoomCancellations;
     const merged: StoredFamilyChatIndex = {
       ...base,
       rooms: mergedRooms,
@@ -715,6 +775,9 @@ export function familyChatStore(stateDir: string) {
         : {}),
       ...(pendingAckDeliveries !== undefined && pendingAckDeliveries.length > 0
         ? { pendingAckRoomDeliveries: pendingAckDeliveries }
+        : {}),
+      ...(pendingRoomCancellations !== undefined && pendingRoomCancellations.length > 0
+        ? { pendingRoomCancellations }
         : {}),
     };
     if (!validateStoredIndex(merged, coordinatorId)) {
@@ -781,13 +844,15 @@ export function familyChatStore(stateDir: string) {
 
     const pendingCleanupKeys = normalized.pendingSilentReturnCleanupKeys ?? [];
     const pendingAckDeliveries = normalized.pendingAckRoomDeliveries ?? [];
+    const pendingRoomCancellations = normalized.pendingRoomCancellations ?? [];
     const hasOwnerPreviews = Object.keys(ownerLastMessagePreviews).length > 0;
     const hasWorkersState =
       Object.keys(roomWorkers).length > 0 ||
       workerInvocations.length > 0 ||
       hasOwnerPreviews ||
       pendingCleanupKeys.length > 0 ||
-      pendingAckDeliveries.length > 0;
+      pendingAckDeliveries.length > 0 ||
+      pendingRoomCancellations.length > 0;
     const workersRaw = hasWorkersState
       ? encodeStoredWorkersIndex({
           version: 1,
@@ -801,6 +866,7 @@ export function familyChatStore(stateDir: string) {
           ...(pendingAckDeliveries.length > 0
             ? { pendingAckRoomDeliveries: pendingAckDeliveries }
             : {}),
+          ...(pendingRoomCancellations.length > 0 ? { pendingRoomCancellations } : {}),
         })
       : null;
     if (workersRaw !== null && utf8Encoder.encode(workersRaw).byteLength > MAX_INDEX_BYTES) {
@@ -850,12 +916,11 @@ export function familyChatStore(stateDir: string) {
     }
   }
 
-  async function readRoomData(
+  async function readBaseRoomData(
     coordinatorId: string,
     roomId: PavraFamilyRoomId,
-  ): Promise<StoredFamilyChatRoomData> {
+  ): Promise<StoredFamilyChatRoomData | null> {
     const targetPath = roomFilePath(roomId);
-    let base: StoredFamilyChatRoomData;
     try {
       await ensureTree(false);
       await ensurePrivateDirectory(roomsDir, false);
@@ -866,16 +931,26 @@ export function familyChatStore(stateDir: string) {
       if (utf8Encoder.encode(raw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
-      base = decodeStoredRoomData(raw);
+      const base = decodeStoredRoomData(raw);
       if (!validateStoredRoomData(base, coordinatorId, roomId)) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
+      return base;
     } catch (cause) {
       if (isMissingFileError(cause)) {
-        return defaultStoredFamilyChatRoomData(coordinatorId, roomId);
+        return null;
       }
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
+  }
+
+  async function readRoomData(
+    coordinatorId: string,
+    roomId: PavraFamilyRoomId,
+  ): Promise<StoredFamilyChatRoomData> {
+    const base =
+      (await readBaseRoomData(coordinatorId, roomId)) ??
+      defaultStoredFamilyChatRoomData(coordinatorId, roomId);
 
     const workersData = await readRoomWorkersData(coordinatorId, roomId);
     if (workersData === null) {
@@ -898,13 +973,15 @@ export function familyChatStore(stateDir: string) {
       mergedMessages = mergedMessages.slice(mergedMessages.length - PAVRA_FAMILY_ROOM_MESSAGES_MAX);
     }
 
-    const retainedPavraIds = new Set(
-      mergedMessages.filter((msg) => msg.author.kind === "pavra").map((msg) => msg.id),
+    const retainedAiIds = new Set(
+      mergedMessages
+        .filter((msg) => msg.author.kind === "pavra" || msg.author.kind === "worker")
+        .map((msg) => msg.id),
     );
     const hydratedOwnerTexts: Record<string, string> = {};
     if (workersData.ownerMessageTexts !== undefined) {
       for (const [messageId, ownerText] of Object.entries(workersData.ownerMessageTexts)) {
-        if (retainedPavraIds.has(messageId)) {
+        if (retainedAiIds.has(messageId)) {
           hydratedOwnerTexts[messageId] = ownerText;
         }
       }
@@ -947,8 +1024,17 @@ export function familyChatStore(stateDir: string) {
     const returnedMessages: PavraFamilyMessage[] = [];
     for (const message of pruned.messages) {
       if (message.author.kind === "worker") {
-        workerMessages.push(message);
-        returnedMessages.push(message);
+        // Persist canonical member-safe text in `<roomId>.workers.json` `workerMessages` and keep
+        // any owner-only unredacted original in `ownerMessageTexts`.
+        const memberSafeText = sanitizeAndRedactFamilyWorkerReply(message.text) ?? "[redacted]";
+        const safeWorkerMessage: PavraFamilyMessage =
+          memberSafeText === message.text ? message : { ...message, text: memberSafeText };
+        workerMessages.push(safeWorkerMessage);
+        returnedMessages.push(safeWorkerMessage);
+        const preservedOwnerText = rawOwnerMessageTexts?.[message.id];
+        if (preservedOwnerText !== undefined && preservedOwnerText !== memberSafeText) {
+          ownerMessageTexts[message.id] = preservedOwnerText;
+        }
         if (message.invocationId !== null) {
           const requestId = `family-room-${message.invocationId}`;
           workerMessageMetaById[message.id] = {
@@ -1231,6 +1317,7 @@ export function familyChatStore(stateDir: string) {
     }>;
     readonly pendingSilentReturnCleanupKeys: ReadonlyArray<StoredPendingSilentReturnCleanupKey>;
     readonly pendingAckRoomDeliveries: ReadonlyArray<StoredPendingSilentReturnCleanupKey>;
+    readonly pendingRoomCancellations: ReadonlyArray<StoredPendingRoomCancellation>;
     readonly prunedOrphanWorkerFiles: number;
   }> {
     const rawWorkersIndex = await readWorkersIndex(coordinatorId);
@@ -1257,6 +1344,7 @@ export function familyChatStore(stateDir: string) {
       readonly workerId: string;
       readonly requestId: string;
     }> = [];
+    const newOrphanRoomCancellations: StoredPendingRoomCancellation[] = [];
     const seenFailedWorkerInvocations = new Set<string>();
     const recordFailedWorkerInvocation = (invocation: PavraFamilyInvocation) => {
       if (
@@ -1315,7 +1403,73 @@ export function familyChatStore(stateDir: string) {
       return loaded;
     };
 
-    const recoveredRoomMessageByRoomId = new Map<string, PavraFamilyMessage>();
+    const roomBaseDataCache = new Map<string, StoredFamilyChatRoomData | null>();
+    const loadBaseRoomCached = async (
+      roomId: PavraFamilyRoomId,
+    ): Promise<StoredFamilyChatRoomData | null> => {
+      if (roomBaseDataCache.has(roomId)) {
+        return roomBaseDataCache.get(roomId)!;
+      }
+      let loaded: StoredFamilyChatRoomData | null = null;
+      try {
+        loaded = await readBaseRoomData(coordinatorId, roomId);
+      } catch {
+        loaded = null;
+      }
+      roomBaseDataCache.set(roomId, loaded);
+      return loaded;
+    };
+
+    const repairBaseRoomNextSeqIfNeeded = async (
+      roomId: PavraFamilyRoomId,
+      workersData: StoredFamilyChatRoomWorkersData,
+      matchedWorkerMsg: PavraFamilyMessage,
+    ): Promise<boolean> => {
+      const base = await loadBaseRoomCached(roomId);
+      if (base === null) return false;
+      const collidesWithBase = base.messages.some(
+        (msg) => msg.id === matchedWorkerMsg.id || msg.seq === matchedWorkerMsg.seq,
+      );
+      if (collidesWithBase) return false;
+      if (matchedWorkerMsg.seq >= base.nextSeq) {
+        const maxSidecarSeq = workersData.workerMessages.reduce(
+          (maxSeq, msg) => Math.max(maxSeq, msg.seq),
+          matchedWorkerMsg.seq,
+        );
+        const repairedBase = {
+          version: base.version,
+          coordinatorId: base.coordinatorId,
+          roomId: base.roomId,
+          nextSeq: Math.max(base.nextSeq, maxSidecarSeq + 1),
+          messages: base.messages,
+          idempotencyIndex: base.idempotencyIndex,
+        };
+        if (!validateStoredRoomData(repairedBase, coordinatorId, roomId)) {
+          return false;
+        }
+        const repairedRaw = encodeStoredRoomData(repairedBase);
+        if (utf8Encoder.encode(repairedRaw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES) {
+          return false;
+        }
+        const targetPath = roomFilePath(roomId);
+        await ensureTree(true);
+        await ensurePrivateDirectory(roomsDir, true);
+        await assertSafeExistingTarget(targetPath);
+        await replacePrivateFile(targetPath, repairedRaw, { syncDir: true });
+        roomBaseDataCache.set(roomId, repairedBase);
+      }
+      // Verify the recovered message is actually readable via merged `readRoomData` BEFORE
+      // marking the invocation `completed`, updating `index.json`, or queueing delivery ack!
+      const verified = await readRoomData(coordinatorId, roomId);
+      return verified.messages.some(
+        (msg) => msg.id === matchedWorkerMsg.id && msg.seq === matchedWorkerMsg.seq,
+      );
+    };
+
+    const recoveredRoomMessageByRoomId = new Map<
+      string,
+      { readonly message: PavraFamilyMessage; readonly ownerText?: string | undefined }
+    >();
     let reconciled = 0;
     const nextInvocations: PavraFamilyInvocation[] = [];
     for (const invocation of index.invocations) {
@@ -1347,27 +1501,60 @@ export function familyChatStore(stateDir: string) {
             msg.author.id === invocation.workerId
           );
         });
-        if (matchedWorkerMsg) {
-          // Crash occurred after `writeRoomData` persisted the worker reply, before `writeIndex`:
-          // recover as `completed`, repair room summary metadata, and acknowledge delivery instead
-          // of failing and causing duplicate personal-chat fallback!
-          recoveredCompletedWorkerDeliveries.push({
-            invocationId: invocation.id,
+        if (matchedWorkerMsg && workersData !== null) {
+          // Crash occurred after `<roomId>.workers.json` persisted the worker reply, possibly
+          // BEFORE `<roomId>.json` (`base.nextSeq`) or `index.json` committed. Repair `<roomId>.json`
+          // first and confirm visibility in merged `readRoomData` BEFORE marking completed / acking!
+          let visibleAfterRepair = false;
+          try {
+            visibleAfterRepair = await repairBaseRoomNextSeqIfNeeded(
+              invocation.roomId,
+              workersData,
+              matchedWorkerMsg,
+            );
+          } catch {
+            visibleAfterRepair = false;
+          }
+          if (visibleAfterRepair) {
+            recoveredCompletedWorkerDeliveries.push({
+              invocationId: invocation.id,
+              workerId: invocation.workerId,
+              requestId: expectedRequestId,
+            });
+            const existingRecovered = recoveredRoomMessageByRoomId.get(invocation.roomId);
+            if (!existingRecovered || matchedWorkerMsg.seq > existingRecovered.message.seq) {
+              recoveredRoomMessageByRoomId.set(invocation.roomId, {
+                message: matchedWorkerMsg,
+                ownerText: workersData.ownerMessageTexts?.[matchedWorkerMsg.id],
+              });
+            }
+            nextInvocations.push({
+              ...invocation,
+              status: "completed" as const,
+              replyMessageId: matchedWorkerMsg.id,
+              errorCode: null,
+              updatedAt: matchedWorkerMsg.createdAt,
+            });
+            continue;
+          }
+        }
+        // Member-triggered orphaned worker turns must be cancelled before silent-return cleanup.
+        const baseForAuthor = await loadBaseRoomCached(invocation.roomId);
+        const triggerMsg = baseForAuthor?.messages.find(
+          (msg) => msg.id === invocation.triggerMessageId,
+        );
+        if (triggerMsg?.author.kind === "member") {
+          newOrphanRoomCancellations.push({
             workerId: invocation.workerId,
             requestId: expectedRequestId,
+            sendKey: expectedSendKey,
+            roomId: invocation.roomId,
+            invocationId: invocation.id,
+            triggerAuthorKind: "member",
+            triggerAuthorId: triggerMsg.author.id,
+            reason: "orphan_reconcile",
+            createdAt: nowIso,
           });
-          const existingRecovered = recoveredRoomMessageByRoomId.get(invocation.roomId);
-          if (!existingRecovered || matchedWorkerMsg.seq > existingRecovered.seq) {
-            recoveredRoomMessageByRoomId.set(invocation.roomId, matchedWorkerMsg);
-          }
-          nextInvocations.push({
-            ...invocation,
-            status: "completed" as const,
-            replyMessageId: matchedWorkerMsg.id,
-            errorCode: null,
-            updatedAt: matchedWorkerMsg.createdAt,
-          });
-          continue;
         }
       }
       recordFailedWorkerInvocation(invocation);
@@ -1381,8 +1568,9 @@ export function familyChatStore(stateDir: string) {
 
     let repairedRoomMetadata = false;
     const nextRooms = index.rooms.map((room) => {
-      const recoveredMsg = recoveredRoomMessageByRoomId.get(room.id);
-      if (!recoveredMsg) return room;
+      const recovered = recoveredRoomMessageByRoomId.get(room.id);
+      if (!recovered) return room;
+      const { message: recoveredMsg, ownerText } = recovered;
       if (recoveredMsg.seq <= room.lastSeq && room.lastMessagePreview !== null) {
         return room;
       }
@@ -1391,7 +1579,9 @@ export function familyChatStore(stateDir: string) {
         sanitizeAndRedactFamilyWorkerReply(recoveredMsg.text) ?? "[redacted]",
       );
       const hasFamilyMembers = room.participantIds.some((id) => id !== "owner");
-      const ownerPreview = !hasFamilyMembers ? formatMessagePreview(recoveredMsg.text) : null;
+      const ownerPreview = !hasFamilyMembers
+        ? formatMessagePreview(ownerText ?? recoveredMsg.text)
+        : null;
       const { ownerLastMessagePreview: _oldOwnerPreview, ...roomRest } = room;
       const nextActivityAt =
         Date.parse(recoveredMsg.createdAt) >= Date.parse(room.lastActivityAt)
@@ -1425,21 +1615,32 @@ export function familyChatStore(stateDir: string) {
         requestId,
       })),
     );
+    const existingPendingCancellations = (index.pendingRoomCancellations ?? []).filter(
+      (entry) => !recoveredKeySet.has(`${entry.workerId}:${entry.requestId}`),
+    );
+    const mergedPendingRoomCancellations = appendPendingRoomCancellations(
+      existingPendingCancellations,
+      newOrphanRoomCancellations,
+    );
     const pendingCleanupChanged =
       boundedPendingCleanupKeys.length !== (index.pendingSilentReturnCleanupKeys?.length ?? 0);
     const pendingAckChanged =
       boundedPendingAckDeliveries.length !== (index.pendingAckRoomDeliveries?.length ?? 0);
+    const pendingCancelsChanged =
+      mergedPendingRoomCancellations.length !== (index.pendingRoomCancellations?.length ?? 0);
 
     if (
       reconciled > 0 ||
       hasStaleWorkersIndex ||
       repairedRoomMetadata ||
       pendingCleanupChanged ||
-      pendingAckChanged
+      pendingAckChanged ||
+      pendingCancelsChanged
     ) {
       const {
         pendingSilentReturnCleanupKeys: _oldPending,
         pendingAckRoomDeliveries: _oldAck,
+        pendingRoomCancellations: _oldCancels,
         ...indexRest
       } = index;
       await writeIndex(coordinatorId, {
@@ -1451,6 +1652,9 @@ export function familyChatStore(stateDir: string) {
           : {}),
         ...(boundedPendingAckDeliveries.length > 0
           ? { pendingAckRoomDeliveries: boundedPendingAckDeliveries }
+          : {}),
+        ...(mergedPendingRoomCancellations.length > 0
+          ? { pendingRoomCancellations: mergedPendingRoomCancellations }
           : {}),
       });
     }
@@ -1466,8 +1670,31 @@ export function familyChatStore(stateDir: string) {
       recoveredCompletedWorkerDeliveries,
       pendingSilentReturnCleanupKeys: boundedPendingCleanupKeys,
       pendingAckRoomDeliveries: boundedPendingAckDeliveries,
+      pendingRoomCancellations: mergedPendingRoomCancellations,
       prunedOrphanWorkerFiles,
     };
+  }
+
+  async function acknowledgePendingRoomCancellations(
+    coordinatorId: string,
+    confirmedKeys: ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>,
+  ): Promise<void> {
+    if (confirmedKeys.length === 0) return;
+    const confirmedSet = new Set(
+      confirmedKeys.map((entry) => `${entry.workerId}:${entry.requestId}`),
+    );
+    const index = await readIndex(coordinatorId);
+    const existing = index.pendingRoomCancellations;
+    if (!existing || existing.length === 0) return;
+    const remaining = existing.filter(
+      (entry) => !confirmedSet.has(`${entry.workerId}:${entry.requestId}`),
+    );
+    if (remaining.length === existing.length) return;
+    const { pendingRoomCancellations: _oldCancels, ...indexRest } = index;
+    await writeIndex(coordinatorId, {
+      ...indexRest,
+      ...(remaining.length > 0 ? { pendingRoomCancellations: remaining } : {}),
+    });
   }
 
   async function acknowledgeSilentReturnCleanupKeys(
@@ -1539,6 +1766,7 @@ export function familyChatStore(stateDir: string) {
     reconcileOrphanedInvocationsWithDetails,
     acknowledgeSilentReturnCleanupKeys,
     acknowledgePendingRoomDeliveryAcks,
+    acknowledgePendingRoomCancellations,
   };
 }
 

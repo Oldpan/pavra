@@ -32,11 +32,15 @@ import {
 import * as Schema from "effect/Schema";
 
 import {
+  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT,
+  appendPendingRoomCancellations,
+  appendPendingSilentReturnCleanupKeys,
   defaultStoredFamilyChatIndex,
   defaultStoredFamilyChatRoomData,
   familyChatStore,
   isFamilyChatStoreError,
 } from "./familyChatStore.ts";
+import { taskKey } from "./taskLedger.ts";
 
 const HOST_ID = "a".repeat(64);
 const ROOM_ID = "11111111-1111-4111-8111-111111111111";
@@ -983,6 +987,10 @@ describe("familyChatStore", () => {
       await store.writeRoomData(HOST_ID, {
         ...hydratedRoom,
         nextSeq: 4,
+        ownerMessageTexts: {
+          ...hydratedRoom.ownerMessageTexts,
+          [WORKER_MSG_RECOVERED]: "Persisted worker result /Users/oldpan/.ssh/id_ed25519",
+        },
         messages: [
           ...hydratedRoom.messages,
           {
@@ -991,7 +999,7 @@ describe("familyChatStore", () => {
             seq: 3,
             clientMessageId: null,
             author: { kind: "worker", id: WORKER_A, name: "coder", avatar: null },
-            text: "Persisted worker result /Users/oldpan/.ssh/id_ed25519",
+            text: "Persisted worker result [redacted path]",
             mentions: [],
             replyToMessageId: TRIGGER_MSG_ORPHAN,
             invocationId: INV_CRASH_AFTER_WRITE_ROOM,
@@ -1045,6 +1053,201 @@ describe("familyChatStore", () => {
       const afterRollback = await store.readIndex(HOST_ID);
       expect(afterRollback.rooms[0]?.lastMessagePreview).toBe("Plain newer human message");
       expect(afterRollback.rooms[0]?.ownerLastMessagePreview).toBeUndefined();
+    });
+  });
+
+  it("repairs base room nextSeq before acking a partial sidecar write (P2-5) and never silently evicts unresolved recovery queues (P2-9)", async () => {
+    await withTempDir(async (dir) => {
+      const store = familyChatStore(dir);
+      const ROOM_ID = "12121212-1212-4121-8121-121212121212";
+      const WORKER_ID = "f".repeat(64);
+      const TRIGGER_MSG_ID = "23232323-2323-4232-8232-232323232323";
+      const WORKER_MSG_ID = "34343434-3434-4343-8343-343434343434";
+      const INV_PARTIAL = "45454545-4545-4454-8454-454545454545";
+
+      // Setup room with 1 human message (`nextSeq = 2`) and running worker invocation.
+      await store.writeIndex(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        rooms: [
+          {
+            id: ROOM_ID,
+            kind: "group",
+            title: "Partial Write Room",
+            participantIds: ["owner"],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:00:00.000Z",
+            lastSeq: 1,
+            lastMessagePreview: "@coder run",
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_ID,
+                workerName: "coder",
+                machineName: "Mac",
+                allowMemberMentions: false,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+        ],
+        readCursors: [],
+        directPavraRoomByMember: {},
+        dmRoomByPair: {},
+        invocations: [
+          {
+            id: INV_PARTIAL,
+            roomId: ROOM_ID,
+            triggerMessageId: TRIGGER_MSG_ID,
+            targetKind: "worker",
+            workerId: WORKER_ID,
+            workerName: "coder",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:05.000Z",
+            updatedAt: "2026-12-17T12:00:06.000Z",
+          },
+        ],
+      });
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_ID,
+        nextSeq: 2,
+        messages: [
+          {
+            id: TRIGGER_MSG_ID,
+            roomId: ROOM_ID,
+            seq: 1,
+            clientMessageId: "56565656-5656-4565-8565-565656565656",
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "@coder run",
+            mentions: [
+              {
+                target: { kind: "worker", workerId: WORKER_ID },
+                displayLabel: "coder",
+                offset: 0,
+                length: 6,
+              },
+            ],
+            replyToMessageId: null,
+            invocationId: INV_PARTIAL,
+            createdAt: "2026-12-17T12:00:05.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+      });
+
+      // Simulate crash right after writing `<roomId>.workers.json` (`seq === base.nextSeq === 2`)
+      // and BEFORE updating `<roomId>.json` (`base.nextSeq` is still `2`)!
+      const reqId = `family-room-${INV_PARTIAL}`;
+      await NodeFSP.writeFile(
+        store.roomWorkersFilePath(ROOM_ID),
+        JSON.stringify({
+          version: 1,
+          coordinatorId: HOST_ID,
+          roomId: ROOM_ID,
+          workerMessages: [
+            {
+              id: WORKER_MSG_ID,
+              roomId: ROOM_ID,
+              seq: 2,
+              clientMessageId: null,
+              author: {
+                kind: "worker",
+                id: WORKER_ID,
+                name: "coder",
+                avatar: null,
+                machineName: "Mac",
+              },
+              text: "Recovered partial sidecar reply",
+              mentions: [],
+              replyToMessageId: TRIGGER_MSG_ID,
+              invocationId: INV_PARTIAL,
+              createdAt: "2026-12-17T12:00:10.000Z",
+            },
+          ],
+          workerMentionsByMessageId: {
+            [TRIGGER_MSG_ID]: [
+              {
+                target: { kind: "worker", workerId: WORKER_ID },
+                displayLabel: "coder",
+                offset: 0,
+                length: 6,
+              },
+            ],
+          },
+          workerMessageMetaById: {
+            [WORKER_MSG_ID]: {
+              invocationId: INV_PARTIAL,
+              requestId: reqId,
+              sendKey: taskKey("direct-send", WORKER_ID, reqId),
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+
+      // Before reconciliation, `readRoomData` hides `seq = 2` because `base.nextSeq === 2`.
+      const beforeRepair = await store.readRoomData(HOST_ID, ROOM_ID);
+      expect(beforeRepair.messages.map((m) => m.seq)).toEqual([1]);
+
+      // Startup reconciliation MUST repair `<roomId>.json` (`nextSeq = 3`) FIRST, verify merged
+      // `readRoomData` includes `seq = 2`, mark invocation `completed`, and queue delivery ack!
+      const details = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:01:00.000Z",
+      );
+      expect(details.count).toBe(1);
+      expect(details.failedWorkerInvocations).toEqual([]);
+      expect(details.pendingSilentReturnCleanupKeys).toEqual([]);
+      expect(details.pendingAckRoomDeliveries).toEqual([{ workerId: WORKER_ID, requestId: reqId }]);
+
+      const afterRepair = await store.readRoomData(HOST_ID, ROOM_ID);
+      expect(afterRepair.nextSeq).toBe(3);
+      expect(afterRepair.messages.map((m) => m.seq)).toEqual([1, 2]);
+      expect(afterRepair.messages[1]?.text).toBe("Recovered partial sidecar reply");
+
+      // P2-9: Unresolved recovery queues (`pendingSilentReturnCleanupKeys`,
+      // `pendingAckRoomDeliveries`, `pendingRoomCancellations`) MUST NEVER be silently evicted
+      // even when exceeding 1,024 entries!
+      const overCapCount = PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT + 5;
+      const cleanupEntries = Array.from({ length: overCapCount }, (_, i) => ({
+        workerId: WORKER_ID,
+        requestId: `family-room-cleanup-${i}`,
+      }));
+      const cancelEntries = Array.from({ length: overCapCount }, (_, i) => {
+        const cancelReqId = `family-room-cancel-${i}`;
+        return {
+          workerId: WORKER_ID,
+          requestId: cancelReqId,
+          sendKey: taskKey("direct-send", WORKER_ID, cancelReqId),
+          roomId: ROOM_ID,
+          reason: "permission_revoked" as const,
+          createdAt: "2026-12-17T12:02:00.000Z",
+        };
+      });
+      expect(appendPendingSilentReturnCleanupKeys([], cleanupEntries)).toHaveLength(overCapCount);
+      expect(appendPendingRoomCancellations([], cancelEntries)).toHaveLength(overCapCount);
+
+      const idx = await store.readIndex(HOST_ID);
+      await store.writeIndex(HOST_ID, {
+        ...idx,
+        pendingSilentReturnCleanupKeys: cleanupEntries,
+        pendingAckRoomDeliveries: cleanupEntries,
+        pendingRoomCancellations: cancelEntries,
+      });
+      const reloaded = await store.readIndex(HOST_ID);
+      expect(reloaded.pendingSilentReturnCleanupKeys).toHaveLength(overCapCount);
+      expect(reloaded.pendingSilentReturnCleanupKeys?.[0]?.requestId).toBe("family-room-cleanup-0");
+      expect(reloaded.pendingAckRoomDeliveries).toHaveLength(overCapCount);
+      expect(reloaded.pendingRoomCancellations).toHaveLength(overCapCount);
+      expect(reloaded.pendingRoomCancellations?.[0]?.requestId).toBe("family-room-cancel-0");
     });
   });
 });

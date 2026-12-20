@@ -84,12 +84,20 @@ export interface PavraFamilyReplyContext {
   };
 }
 
+export interface PavraFamilyGeneratedReply {
+  readonly text: string;
+  readonly rawText: string;
+}
+
 export class PavraFamilyResponder extends Context.Service<
   PavraFamilyResponder,
   {
     readonly generateReply: (
       context: PavraFamilyReplyContext,
     ) => Effect.Effect<string, PavraFamilyFailure>;
+    readonly generateReplyWithRaw?: (
+      context: PavraFamilyReplyContext,
+    ) => Effect.Effect<PavraFamilyGeneratedReply, PavraFamilyFailure>;
   }
 >()("t3/pavra/PavraFamilyResponder") {}
 
@@ -317,7 +325,7 @@ const make = Effect.gen(function* () {
     return resolved;
   });
 
-  const generateReply = Effect.fn("PavraFamilyResponder.generateReply")(
+  const generateReplyWithRaw = Effect.fn("PavraFamilyResponder.generateReplyWithRaw")(
     function* (context: PavraFamilyReplyContext) {
       const chosen = yield* selected();
       if (!chosen) return yield* unavailable();
@@ -364,14 +372,17 @@ const make = Effect.gen(function* () {
       if (rawReply === null) return yield* unavailable();
       const sanitized = sanitizeFamilyMessageText(rawReply);
       if (sanitized === null) return yield* unavailable();
-      return sanitized;
+      return { text: sanitized, rawText: rawReply };
     },
     Effect.scoped,
     Effect.timeout("75 seconds"),
     Effect.mapError((error) => (isPavraFamilyFailure(error) ? error : unavailable())),
   );
 
-  return PavraFamilyResponder.of({ generateReply });
+  const generateReply = (context: PavraFamilyReplyContext) =>
+    Effect.map(generateReplyWithRaw(context), (generated) => generated.text);
+
+  return PavraFamilyResponder.of({ generateReply, generateReplyWithRaw });
 });
 
 export const layer = Layer.effect(PavraFamilyResponder, make).pipe(

@@ -22,6 +22,7 @@ import { useTheme, type Theme } from "../../ui/theme.ts";
 import { renameThreadGroup, ungroupThreadGroup } from "./threadGroupActions.ts";
 
 const SHELF_LABELS = {
+  assistant: msg({ context: "thread list section" })`Assistant tasks`,
   working: msg({ context: "thread list section" })`Working`,
   snoozed: msg({ context: "thread list section" })`Snoozed`,
   settled: msg({ context: "thread list section" })`Settled`,

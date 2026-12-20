@@ -1,6 +1,6 @@
 import {
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   isPavraPersonalThread,
 } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -777,7 +777,7 @@ function OpenCommandPaletteDialog(props: {
   });
   const projectPickerEntries = buildSidebarProjectPickerEntries({
     groups: pickableProjectGroups(projectGroups).filter(
-      (group) => !isPavraAssistantProject(group.id),
+      (group) => !isPavraInternalProject(group.id),
     ),
     preferredProjectRef: contextualProjectRef,
   });

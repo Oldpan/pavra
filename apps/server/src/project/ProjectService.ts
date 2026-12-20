@@ -1,6 +1,7 @@
 import {
   CommandId,
-  isPavraAssistantProject,
+  isPavraInternalProject,
+  isPavraWorkerProject,
   isListedThreadLineage,
   type OrchestrationProjectShell,
   PAVRA_ASSISTANT_PROJECT_PREFIX,
@@ -247,6 +248,9 @@ const isReservedPavraHomeRoot = (
       segments.every((segment) => segment !== "" && segment !== "." && segment !== "..")
     );
   };
+  if (isPavraWorkerProject(projectId)) {
+    return matches("workers", 1);
+  }
   return projectId.startsWith(PAVRA_SIDE_CHAT_PROJECT_PREFIX)
     ? matches("side-chats", 2)
     : matches("assistants", 1) || matches("supervisors", 1);
@@ -355,7 +359,7 @@ export const make = Effect.gen(function* () {
   });
 
   const hydrate = Effect.fn("ProjectService.hydrate")(function* (row: ProjectStore.ProjectRow) {
-    if (row.deletedAt === null && !isPavraAssistantProject(row.projectId)) {
+    if (row.deletedAt === null && !isPavraInternalProject(row.projectId)) {
       yield* syncFolders(row).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
     }
     const enrichment =
@@ -379,7 +383,7 @@ export const make = Effect.gen(function* () {
       path,
       stateDir: serverConfig.stateDir,
       pavraWorkspaceRoots: rows
-        .filter((row) => isPavraAssistantProject(row.projectId))
+        .filter((row) => isPavraInternalProject(row.projectId))
         .map((row) => row.workspaceRoot),
     });
   });
@@ -787,7 +791,7 @@ export const make = Effect.gen(function* () {
     input: ProjectCreateInput,
     options: { readonly allowReservedPavraProject: boolean },
   ) {
-    const reserved = isPavraAssistantProject(input.projectId);
+    const reserved = isPavraInternalProject(input.projectId);
     if (reserved && !options.allowReservedPavraProject) {
       return yield* new ProjectInvalidError({
         projectId: input.projectId,
@@ -854,7 +858,7 @@ export const make = Effect.gen(function* () {
 
   const update: ProjectService["Service"]["update"] = Effect.fn("ProjectService.update")(
     function* (input) {
-      if (isPavraAssistantProject(input.projectId) && !isAllowedPavraUnarchive(input)) {
+      if (isPavraInternalProject(input.projectId) && !isAllowedPavraUnarchive(input)) {
         return yield* new ProjectInvalidError({
           projectId: input.projectId,
           detail: "Pavra assistant projects are reserved and cannot be modified.",
@@ -984,7 +988,7 @@ export const make = Effect.gen(function* () {
   const finishClone: ProjectService["Service"]["finishClone"] = Effect.fn(
     "ProjectService.finishClone",
   )(function* (input) {
-    if (isPavraAssistantProject(input.projectId)) {
+    if (isPavraInternalProject(input.projectId)) {
       return yield* new ProjectInvalidError({
         projectId: input.projectId,
         detail: "Pavra assistant projects are reserved and cannot be modified.",
@@ -1015,7 +1019,7 @@ export const make = Effect.gen(function* () {
 
   const bootstrap: ProjectService["Service"]["bootstrap"] = Effect.fn("ProjectService.bootstrap")(
     function* (input) {
-      if (isPavraAssistantProject(input.projectId)) {
+      if (isPavraInternalProject(input.projectId)) {
         if ((input.trackedFolders?.length ?? 0) > 0) {
           return yield* new ProjectInvalidError({
             projectId: input.projectId,
@@ -1037,7 +1041,7 @@ export const make = Effect.gen(function* () {
       yield* rejectPavraWorkspacePath(input.projectId, expanded);
       const existing = yield* getByWorkspaceRoot(input.workspaceRoot);
       if (Option.isSome(existing)) {
-        if (isPavraAssistantProject(existing.value.id)) {
+        if (isPavraInternalProject(existing.value.id)) {
           return yield* new ProjectInvalidError({
             projectId: input.projectId,
             detail: "Pavra assistant project folders are reserved and cannot be used as a project.",
@@ -1181,7 +1185,7 @@ export const make = Effect.gen(function* () {
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
-      if (isPavraAssistantProject(projectId)) {
+      if (isPavraInternalProject(projectId)) {
         return yield* new ProjectInvalidError({
           projectId,
           detail: "Pavra assistant projects are reserved and cannot be deleted.",
@@ -1255,7 +1259,7 @@ export const make = Effect.gen(function* () {
   const listPage: ProjectService["Service"]["listPage"] = Effect.fn("ProjectService.listPage")(
     function* ({ cursor, limit }) {
       const rows = (yield* listRows).filter(
-        (project) => project.deletedAt === null && !isPavraAssistantProject(project.projectId),
+        (project) => project.deletedAt === null && !isPavraInternalProject(project.projectId),
       );
       const projects = yield* Effect.forEach(
         rows.slice(cursor, cursor + limit),

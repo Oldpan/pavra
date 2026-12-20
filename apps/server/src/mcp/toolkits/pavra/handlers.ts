@@ -102,7 +102,21 @@ const handlers = {
         ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
         ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
         ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
+        ...(input.workerName === undefined ? {} : { workerName: input.workerName }),
         ...(input.text === undefined ? {} : { text: input.text }),
+        ...(input.verbatimUserExcerpt === undefined
+          ? {}
+          : { verbatimUserExcerpt: input.verbatimUserExcerpt }),
+        ...(input.constraints === undefined ? {} : { constraints: input.constraints }),
+        ...(input.acceptance === undefined ? {} : { acceptance: input.acceptance }),
+        ...(input.providerInstanceId === undefined
+          ? {}
+          : { providerInstanceId: input.providerInstanceId }),
+        ...(input.model === undefined ? {} : { model: input.model }),
+        ...(input.content === undefined ? {} : { content: input.content }),
+        ...(input.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: input.expectedRevision }),
         ...(input.fileNames === undefined ? {} : { fileNames: input.fileNames }),
       });
     }),

@@ -85,7 +85,6 @@ import * as PavraJournalService from "../pavra/PavraJournalService.ts";
 import { JournalWriter, layer as layerJournalWriter } from "../pavra/JournalWriter.ts";
 import * as PavraTaskEngine from "../pavra/PavraTaskEngine.ts";
 import { sha256Hex } from "../pavra/taskDelivery.ts";
-import { taskKey } from "../pavra/taskLedger.ts";
 import { assistantHome } from "../pavra/assistantHome.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -4815,7 +4814,7 @@ const makePavraNetworkHostLayer = (prefix: string) => {
 
 describe("Pavra assistant network", () => {
   it.effect(
-    "separates coordinator personal assistant from member supervisor, delivers once across restart and launches only approved member projects",
+    "runs the 2-tier symmetric direct gateway across coordinator and supervisor-less member, enforcing project grants, sandbox isolation, machine notes, send resume, and cancel",
     () =>
       Effect.gen(function* () {
         const relayUrl = "ws://127.0.0.1:24931";
@@ -4833,8 +4832,10 @@ describe("Pavra assistant network", () => {
 
         const projectId = ProjectId.make("allowed-pavra-project");
         const unapprovedProjectId = ProjectId.make("unapproved-pavra-project");
+        const coordProjectId = ProjectId.make("coord-allowed-project");
+        const coordUnapprovedProjectId = ProjectId.make("coord-unapproved-project");
 
-        // 1. Provision isolated member host: supervisor only, never personal assistant or pavraHost.
+        // 1. Provision isolated member host: 2-tier pavraNode with NO auto-provisioned supervisor LLM.
         const memberSetup = yield* Effect.gen(function* () {
           const config = yield* ServerConfig.ServerConfig;
           const fs = yield* FileSystem.FileSystem;
@@ -4871,52 +4872,55 @@ describe("Pavra assistant network", () => {
             { mode: 0o600 },
           );
           const member = yield* PavraAssistant.make;
+          yield* member.provision;
           assert.isTrue(
             yield* Effect.isFailure(member.request({ action: "open", role: "supervisor" })),
           );
-          assert.isTrue(yield* Effect.isFailure(member.request({ action: "open" })));
-          assert.isUndefined(member.features().pavraMachine);
-          assert.isUndefined(member.features().pavraHost);
-          yield* member.provision;
-          const boss = yield* member.request({ action: "open", role: "supervisor" });
           assert.isTrue(yield* Effect.isFailure(member.request({ action: "open" })));
           assert.isUndefined(member.features().pavraAssistant);
           assert.isUndefined(member.features().pavraWorkspace);
           assert.isUndefined(member.features().pavraJournal);
           assert.isUndefined(member.features().pavraHost);
-          assert.isFalse("pavraHost" in member.features());
+          assert.isUndefined(member.features().pavraMachine);
           const memberNetwork = Option.getOrThrow(Option.fromNullishOr(member.network));
-          assert.deepEqual(member.features().pavraMachine, {
+          assert.deepEqual(member.features().pavraNode, {
             role: "member",
             id: memberNetwork.id,
             name: "Mac",
-            supervisorThreadId: boss.threadId,
             relayOrigin: memberNetwork.origin,
-            taskProgress: true,
             directDeliveries: true,
+            directWorkers: true,
+            machineNotes: true,
           });
-          yield* member.request({
-            action: "save",
-            role: "supervisor",
-            id: boss.id,
-            revision: boss.revision,
-            content: "Host only.",
-          });
-          return { member, boss, memberNetwork, threads, networkFile, fs };
+          return { member, memberNetwork, threads, networkFile, fs, config };
         }).pipe(Effect.provide(memberCtx));
 
-        const { member, boss, memberNetwork, threads: memberThreads } = memberSetup;
+        const { member, memberNetwork, threads: memberThreads } = memberSetup;
         const createMemberEngine = PavraTaskEngine.make.pipe(
           Effect.provideService(PavraAssistant.PavraAssistant, member),
           Effect.provide(memberCtx),
         );
         let memberEngine = yield* createMemberEngine;
 
-        // 2. Provision isolated coordinator host: personal assistant + pavraHost only, never supervisor or pavraMachine.
+        // 2. Provision isolated coordinator host with symmetric local project grants and pavraHost.
         const coordSetup = yield* Effect.gen(function* () {
           const config = yield* ServerConfig.ServerConfig;
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
+          const projects = yield* ProjectService.ProjectService;
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* projects.create({
+            commandId: CommandId.make("pavra-coord-project"),
+            projectId: coordProjectId,
+            title: "Spark Repo",
+            workspaceRoot: yield* fs.makeTempDirectoryScoped({ prefix: "pavra-coord-target-" }),
+          });
+          yield* projects.create({
+            commandId: CommandId.make("pavra-coord-unapproved"),
+            projectId: coordUnapprovedProjectId,
+            title: "Spark Secret Repo",
+            workspaceRoot: yield* fs.makeTempDirectoryScoped({ prefix: "pavra-coord-denied-" }),
+          });
           yield* fs.makeDirectory(config.secretsDir, { recursive: true, mode: 0o700 });
           yield* fs.writeFileString(
             path.join(config.secretsDir, "pavra-network.json"),
@@ -4924,7 +4928,7 @@ describe("Pavra assistant network", () => {
               version: 1,
               name: "Spark",
               role: "coordinator",
-              projects: [],
+              projects: [coordProjectId],
               secretKey: coordSecretHex,
               registrationKey: "55".repeat(32),
               relayUrl,
@@ -4932,21 +4936,12 @@ describe("Pavra assistant network", () => {
             }),
             { mode: 0o600 },
           );
-          // Seed a stale supervisor binding on disk to prove the coordinator refuses and never publishes it.
-          const staleSupervisorHome = assistantHome(config.stateDir, "supervisor");
-          const staleSupervisor = yield* Effect.promise(staleSupervisorHome.initialize);
-          yield* Effect.promise(() =>
-            staleSupervisorHome.storeBinding({ ...staleSupervisor, launched: true }),
-          );
-
           const coordinator = yield* PavraAssistant.make;
           yield* coordinator.provision;
           assert.isTrue(
             yield* Effect.isFailure(coordinator.request({ action: "open", role: "supervisor" })),
           );
-          assert.isTrue(yield* Effect.isFailure(coordinator.resolve("supervisor")));
           assert.isUndefined(coordinator.features().pavraMachine);
-          assert.isFalse("pavraMachine" in coordinator.features());
           const coordNetwork = Option.getOrThrow(Option.fromNullishOr(coordinator.network));
           assert.deepEqual(coordinator.features().pavraHost, {
             role: "coordinator",
@@ -4957,17 +4952,15 @@ describe("Pavra assistant network", () => {
             sideChatTasks: true,
             routines: true,
             deliveries: true,
+            directWorkers: true,
+            machineNotes: true,
           });
-          assert.isTrue(coordinator.features().pavraAssistant);
-          assert.isTrue(coordinator.features().pavraWorkspace);
-          assert.isTrue(coordinator.features().pavraJournal);
           const personal = yield* coordinator.request({ action: "open" });
-          assert.notEqual(personal.projectId, boss.projectId);
           assert.equal(personal.content, "");
-          return { coordinator, personal, coordNetwork };
+          return { coordinator, personal, coordNetwork, threads };
         }).pipe(Effect.provide(coordCtx));
 
-        const { coordinator, personal, coordNetwork } = coordSetup;
+        const { coordinator, personal, coordNetwork, threads: coordThreads } = coordSetup;
         const peerSender: PavraTaskEngine.PavraPeerSender = (peer, body) =>
           Effect.gen(function* () {
             assert.equal(peer.id, memberNetwork.id);
@@ -4981,132 +4974,207 @@ describe("Pavra assistant network", () => {
         );
         const coordEngine = yield* createCoordEngine;
 
-        // Coordinator rejects inbound peer requests (only members receive tasks),
-        // lists only bound members (never itself), and refuses local self-dispatch.
+        // Coordinator rejects inbound peer requests, lists BOTH itself (isLocal: true) and Mac (isLocal: false).
         assert.isTrue(
           yield* Effect.isFailure(
             coordEngine.receive(JSON.stringify({ id: "a".repeat(64), action: "status" })),
           ),
         );
-        const listedMachines = (yield* coordEngine.run(personal.threadId, { action: "machines" }))
-          .message;
-        assert.include(listedMachines, memberNetwork.id);
-        assert.notInclude(listedMachines, coordNetwork.id);
-        const initialOverview = yield* coordEngine.overview({ threadId: personal.threadId });
+        const listedMachines = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, { action: "machines" })).message,
+        ) as Array<{ readonly machineId: string; readonly isLocal: boolean }>;
         assert.deepEqual(
-          initialOverview.machines.map((machine) => ({ id: machine.id, state: machine.state })),
-          [{ id: memberNetwork.id, state: "unknown" }],
+          listedMachines.map((m) => [m.machineId, m.isLocal]),
+          [
+            [coordNetwork.id, true],
+            [memberNetwork.id, false],
+          ],
         );
 
-        const notify = {
-          action: "notify",
-          requestId: "intent-1",
+        // Symmetric projects, probe, and machine-notes on BOTH coordinator and member.
+        const coordProjects = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "projects",
+            machineId: coordNetwork.id,
+          })).message,
+        ) as { readonly projects: Array<{ readonly projectId: string }> };
+        assert.deepEqual(
+          coordProjects.projects.map((p) => p.projectId),
+          [coordProjectId],
+        );
+        const memberProjects = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "projects",
+            machineId: memberNetwork.id,
+          })).message,
+        ) as { readonly projects: Array<{ readonly projectId: string }> };
+        assert.deepEqual(
+          memberProjects.projects.map((p) => p.projectId),
+          [projectId],
+        );
+
+        const memberProbe = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "probe",
+            machineId: memberNetwork.id,
+          })).message,
+        ) as { readonly role: string; readonly projects: Array<{ readonly projectId: string }> };
+        assert.equal(memberProbe.role, "member");
+        assert.deepEqual(
+          memberProbe.projects.map((p) => p.projectId),
+          [projectId],
+        );
+
+        const initialNotes = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "readNotes",
+            machineId: memberNetwork.id,
+          })).message,
+        ) as { readonly content: string; readonly revision: string };
+        const savedNotes = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "writeNotes",
+            machineId: memberNetwork.id,
+            content: "Mac proxy: 127.0.0.1:7897",
+            expectedRevision: initialNotes.revision,
+          })).message,
+        ) as { readonly conflict: boolean; readonly content: string };
+        assert.equal(savedNotes.conflict, false);
+        assert.equal(savedNotes.content, "Mac proxy: 127.0.0.1:7897");
+
+        // Reject unapproved projects on BOTH coordinator and member.
+        assert.isTrue(
+          yield* Effect.isFailure(
+            coordEngine.run(personal.threadId, {
+              action: "dispatch",
+              machineId: coordNetwork.id,
+              requestId: "unapproved-coord",
+              workerName: "bad-coord",
+              projectId: coordUnapprovedProjectId,
+              text: "Must fail",
+            }),
+          ),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(
+            coordEngine.run(personal.threadId, {
+              action: "dispatch",
+              machineId: memberNetwork.id,
+              requestId: "unapproved-member",
+              workerName: "bad-member",
+              projectId: unapprovedProjectId,
+              text: "Must fail",
+            }),
+          ),
+        );
+
+        // Reject unavailable explicit provider/model with zero silent downgrade.
+        assert.isTrue(
+          yield* Effect.isFailure(
+            coordEngine.run(personal.threadId, {
+              action: "dispatch",
+              machineId: memberNetwork.id,
+              requestId: "bad-model",
+              workerName: "bad-model-worker",
+              projectId,
+              providerInstanceId: "nonexistent-provider",
+              text: "Must reject unavailable provider",
+            }),
+          ),
+        );
+
+        // Direct project worker on member (zero supervisor LLM hop, lossless brief, pavraWorker metadata).
+        const dispatchedMember = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: memberNetwork.id,
+            requestId: "member-proj-1",
+            workerName: "mac-build",
+            projectId,
+            text: "Verify build targets",
+            verbatimUserExcerpt: "Check why release fails on macOS",
+            constraints: ["Do not edit lockfiles"],
+            acceptance: ["Report exact failing command"],
+          })).message,
+        ) as {
+          readonly taskId: string;
+          readonly workerName: string;
+          readonly threadId: ThreadId;
+          readonly kind: string;
+        };
+        assert.equal(dispatchedMember.workerName, "mac-build");
+        assert.equal(dispatchedMember.kind, "project");
+        const memberProjection = yield* memberThreads.getThreadProjection(
+          dispatchedMember.threadId,
+        );
+        assert.equal(memberProjection.thread.projectId, projectId);
+        assert.equal(memberProjection.thread.runtimeMode, "approval-required");
+        assert.deepEqual(memberProjection.thread.pavraWorker, {
+          workerName: "mac-build",
+          taskId: dispatchedMember.taskId,
           machineId: memberNetwork.id,
-          text: "Inspect this project.",
-        } as const;
-        assert.isTrue(
-          yield* Effect.isFailure(
-            coordEngine.run(personal.threadId, { ...notify, machineId: coordNetwork.id }),
-          ),
-        );
-        assert.isTrue(yield* Effect.isFailure(memberEngine.run(boss.threadId, notify)));
-        assert.isTrue(
-          yield* Effect.isFailure(
-            coordEngine.run(ThreadId.make("pavra-assistant-impostor"), notify),
-          ),
-        );
-        const result = yield* coordEngine.run(personal.threadId, notify);
-        const taskId = taskKey(coordNetwork.id, personal.id, notify.requestId);
-        assert.include(result.message, taskId);
-        assert.isTrue(
-          yield* Effect.isFailure(
-            coordEngine.run(personal.threadId, { ...notify, text: "Different work." }),
-          ),
-        );
-
-        // Restart both hosts and deliver once across the coordinator -> member peer link.
-        const restartedCoord = yield* createCoordEngine;
-        memberEngine = yield* createMemberEngine;
-        yield* restartedCoord.tick;
-        yield* memberEngine.tick;
-        yield* memberEngine.tick;
-        yield* restartedCoord.run(personal.threadId, notify);
-        yield* restartedCoord.tick;
-        yield* memberEngine.tick;
-        const active = yield* restartedCoord.run(personal.threadId, { action: "status" });
-        assert.include(active.message, taskId);
-        assert.notInclude(active.message, notify.text);
+          kind: "project",
+        });
         assert.include(
-          (yield* memberEngine.run(boss.threadId, { action: "status" })).message,
-          taskId,
+          memberProjection.messages[0]?.text ?? "",
+          "Check why release fails on macOS",
         );
+        assert.include(memberProjection.messages[0]?.text ?? "", "Do not edit lockfiles");
+        assert.include(memberProjection.messages[0]?.text ?? "", "Report exact failing command");
 
-        // Cancelling before the member notifies its supervisor prevents any notice from reaching the supervisor thread.
-        const stopKey = "cancel-before-notice";
-        const stoppedId = taskKey(coordNetwork.id, personal.id, stopKey);
-        yield* restartedCoord.run(personal.threadId, { ...notify, requestId: stopKey });
-        yield* restartedCoord.tick;
-        yield* restartedCoord.run(personal.threadId, { action: "cancel", taskId: stoppedId });
-        yield* restartedCoord.tick;
+        // Direct sandbox worker on coordinator (omits projectId -> isolated 0o700 sandbox dir).
+        const dispatchedLocal = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordNetwork.id,
+            requestId: "coord-sandbox-1",
+            workerName: "spark-notes",
+            text: "Draft travel packing checklist",
+          })).message,
+        ) as {
+          readonly taskId: string;
+          readonly workerName: string;
+          readonly threadId: ThreadId;
+          readonly projectId: ProjectId;
+          readonly kind: string;
+        };
+        assert.equal(dispatchedLocal.workerName, "spark-notes");
+        assert.equal(dispatchedLocal.kind, "sandbox");
+        assert.isTrue(dispatchedLocal.projectId.startsWith("pavra-worker-"));
+        const localProjection = yield* coordThreads.getThreadProjection(dispatchedLocal.threadId);
+        assert.equal(localProjection.thread.worktreePath, null);
+        assert.equal(localProjection.thread.runtimeMode, "approval-required");
+        assert.equal(localProjection.thread.pavraWorker?.kind, "sandbox");
+
+        // Send direct follow-up and cancel across peer link.
+        const sent = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "send",
+            taskId: dispatchedMember.taskId,
+            requestId: "followup-1",
+            text: "Also check signing step",
+          })).message,
+        ) as { readonly workerName: string };
+        assert.equal(sent.workerName, "mac-build");
+        const cancelled = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "cancel",
+            taskId: dispatchedMember.taskId,
+          })).message,
+        ) as { readonly status: string };
+        assert.equal(cancelled.status, "cancelling");
+        yield* coordEngine.tick;
         yield* memberEngine.tick;
-        yield* restartedCoord.tick;
-        const dispatched = yield* memberThreads.getThreadProjection(boss.threadId);
-        assert.isFalse(dispatched.messages.some((m) => m.text.includes(stoppedId)));
-        assert.include(
-          (yield* restartedCoord.run(personal.threadId, { action: "status", taskId: stoppedId }))
-            .message,
-          "cancelled",
-        );
-        assert.equal(dispatched.messages.filter((m) => m.text.includes(taskId)).length, 1);
+        yield* coordEngine.tick;
+        const afterCancel = JSON.parse(
+          (yield* coordEngine.run(personal.threadId, {
+            action: "status",
+            taskId: dispatchedMember.taskId,
+          })).message,
+        ) as { readonly status: string };
+        assert.equal(afterCancel.status, "cancelled");
 
-        // Member supervisor launches only authorized local projects and rejects personal/supervisor/unapproved targets.
-        const assign = {
-          action: "assign",
-          taskId,
-          requestId: "unit-1",
-          text: "Inspect only",
-          projectId,
-        } as const;
-        assert.isTrue(yield* Effect.isFailure(restartedCoord.run(personal.threadId, assign)));
-        assert.isTrue(
-          yield* Effect.isFailure(
-            memberEngine.run(boss.threadId, { ...assign, projectId: boss.projectId }),
-          ),
-        );
-        assert.isTrue(
-          yield* Effect.isFailure(
-            memberEngine.run(boss.threadId, { ...assign, projectId: unapprovedProjectId }),
-          ),
-        );
-        const worker = yield* memberEngine.run(boss.threadId, assign);
-        const workerId = ThreadId.make("pavra-worker-" + taskKey(taskId, assign.requestId));
-        assert.include(worker.message, workerId);
-        memberEngine = yield* createMemberEngine;
-        assert.deepEqual(yield* memberEngine.run(boss.threadId, assign), worker);
-        const projection = yield* memberThreads.getThreadProjection(workerId);
-        assert.equal(projection.thread.projectId, projectId);
-        assert.equal(projection.thread.runtimeMode, "approval-required");
-        assert.equal(projection.messages[0]?.senderThreadId, boss.threadId);
-        assert.equal(projection.runs.length, 1);
-        assert.isTrue(
-          yield* Effect.isFailure(
-            memberEngine.run(boss.threadId, { action: "report", taskId, text: "Premature" }),
-          ),
-        );
-
-        // Cancelling from coordinator propagates across peer link and blocks new worker assignments on member.
-        const cancel = yield* restartedCoord.run(personal.threadId, { action: "cancel", taskId });
-        assert.include(cancel.message, "cancelling");
-        yield* restartedCoord.tick;
-        yield* memberEngine.tick;
-        yield* memberEngine.tick;
-        assert.isTrue(
-          yield* Effect.isFailure(
-            memberEngine.run(boss.threadId, { ...assign, requestId: "unit-2" }),
-          ),
-        );
-
-        // Re-binding a former member host as coordinator deactivates its old supervisor and keeps personal memory separate.
+        // Re-binding a former member host as coordinator publishes pavraHost cleanly.
         yield* Effect.gen(function* () {
           yield* memberSetup.fs.writeFileString(
             memberSetup.networkFile,
@@ -5127,11 +5195,9 @@ describe("Pavra assistant network", () => {
           assert.isTrue(
             yield* Effect.isFailure(switched.request({ action: "open", role: "supervisor" })),
           );
-          assert.isTrue(yield* Effect.isFailure(switched.resolve("supervisor")));
           assert.isUndefined(switched.features().pavraMachine);
           assert.equal(switched.features().pavraHost?.role, "coordinator");
           const freshPersonal = yield* switched.request({ action: "open" });
-          assert.notEqual(freshPersonal.projectId, boss.projectId);
           assert.equal(freshPersonal.content, "");
         }).pipe(Effect.provide(memberCtx));
       }).pipe(Effect.scoped),

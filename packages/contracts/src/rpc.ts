@@ -53,6 +53,8 @@ import * as Rpc from "effect/rpc/Rpc";
 import {
   PavraAssistantRequest,
   PavraAssistantSnapshot,
+  PavraMachineNotesRequest,
+  PavraMachineNotesSnapshot,
   PavraTaskDetails,
   PavraTaskId,
   PavraTaskSummary,
@@ -603,6 +605,7 @@ export const WS_METHODS = {
   pavraSubscribeTasks: "pavra.subscribeTasks",
   pavraTaskDetails: "pavra.taskDetails",
   pavraWorkOverview: "pavra.workOverview",
+  pavraMachineNotes: "pavra.machineNotes",
   pavraCancelTask: "pavra.cancelTask",
   pavraFamilyAdmin: "pavra.familyAdmin",
   pavraFamilyChatCommand: "pavra.familyChatCommand",
@@ -1997,6 +2000,11 @@ const WsPavraWorkOverviewRpc = Rpc.make(WS_METHODS.pavraWorkOverview, {
   success: PavraWorkOverview,
   error: PavraError,
 });
+const WsPavraMachineNotesRpc = Rpc.make(WS_METHODS.pavraMachineNotes, {
+  payload: PavraMachineNotesRequest,
+  success: PavraMachineNotesSnapshot,
+  error: PavraError,
+});
 const WsPavraCancelTaskRpc = Rpc.make(WS_METHODS.pavraCancelTask, {
   payload: PavraTaskTarget,
   success: Schema.Void,
@@ -3134,6 +3142,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraSubscribeTasksRpc,
   WsPavraTaskDetailsRpc,
   WsPavraWorkOverviewRpc,
+  WsPavraMachineNotesRpc,
   WsPavraCancelTaskRpc,
   WsPavraFamilyAdminRpc,
   WsPavraFamilyChatCommandRpc,

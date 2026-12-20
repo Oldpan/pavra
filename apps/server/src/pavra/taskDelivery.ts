@@ -112,6 +112,8 @@ export interface ResolvedDeliveryWorker {
   readonly projectId: ProjectId;
   readonly workspaceRoot: string;
   readonly attachments: readonly ChatAttachment[];
+  /** When set, verifies `workspaceRoot` matches this exact isolated 0o700 sandbox worker directory. */
+  readonly allowedSandboxRoot?: string | undefined;
 }
 
 interface ExpectedFileIdentity {
@@ -231,12 +233,18 @@ async function resolveProtectedRoots(roots: readonly string[]): Promise<readonly
 async function resolveVerifiedWorkspaceRoot(
   workspaceRoot: string,
   protectedRoots: readonly string[],
+  allowedSandboxRoot?: string,
 ): Promise<string | null> {
   if (!workspaceRoot.trim()) return null;
   const real = await NodeFSP.realpath(workspaceRoot).catch(() => null);
   if (!real) return null;
   const info = await NodeFSP.stat(real).catch(() => null);
   if (!info?.isDirectory()) return null;
+  if (allowedSandboxRoot !== undefined) {
+    const sandboxReal = await NodeFSP.realpath(allowedSandboxRoot).catch(() => null);
+    if (!sandboxReal || real !== sandboxReal) return null;
+    return real;
+  }
   if (protectedRoots.some((root) => isSameOrInsideProjectPath(root, real))) return null;
   return real;
 }
@@ -417,6 +425,7 @@ export async function listWorkerDeliverableFileNames(input: {
   const workspaceReal = await resolveVerifiedWorkspaceRoot(
     input.worker.workspaceRoot,
     protectedRoots,
+    input.worker.allowedSandboxRoot,
   );
   if (workspaceReal) {
     const taskDir = await resolveVerifiedTaskOutputDir(workspaceReal, input.taskId);
@@ -537,6 +546,7 @@ async function resolveWorkerCandidateForName(input: {
   const workspaceReal = await resolveVerifiedWorkspaceRoot(
     input.worker.workspaceRoot,
     input.protectedRoots,
+    input.worker.allowedSandboxRoot,
   );
   if (workspaceReal) {
     const taskDir = await resolveVerifiedTaskOutputDir(workspaceReal, input.taskId);
@@ -746,7 +756,11 @@ export async function readVerifiedDeliveryChunk(input: {
   }
 
   const protectedRoots = await resolveProtectedRoots(input.protectedRoots);
-  const workspaceReal = await resolveVerifiedWorkspaceRoot(worker.workspaceRoot, protectedRoots);
+  const workspaceReal = await resolveVerifiedWorkspaceRoot(
+    worker.workspaceRoot,
+    protectedRoots,
+    worker.allowedSandboxRoot,
+  );
   if (!workspaceReal) {
     throw new TaskDeliveryError({
       code: "capability_denied",

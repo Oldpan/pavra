@@ -7,7 +7,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   type EnvironmentId,
   type ProjectId,
   type ThreadId,
@@ -104,7 +104,7 @@ export function ThreadWorkspaceSheet({ route }: StaticScreenProps<WorkspaceTarge
     (project) =>
       project.environmentId === environmentId &&
       project.archivedAt == null &&
-      !isPavraAssistantProject(project.id) &&
+      !isPavraInternalProject(project.id) &&
       !project.isScratch &&
       (project.id !== thread?.projectId || thread.worktreePath !== null),
   );

@@ -35,7 +35,6 @@ import {
   nextDueRoutineAt,
   projectSnapshot,
   proposeRoutine,
-  pruneCoordinatorSelfTargets,
   pruneRetiredRoutines,
   routineDispatchRequestId,
   sameRoutinesSnapshot,
@@ -122,22 +121,9 @@ export const make = Effect.gen(function* () {
     return yield* assistant.resolvePersonalConversation(threadId);
   });
 
-  const coordinatorIdOf = () =>
-    assistant.network?.role === "coordinator" ? assistant.network.id : undefined;
-
   const readStore = (binding: Pick<Binding, "id">) => files(() => store.read(binding));
-  const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) => {
-    const coordinatorId = coordinatorIdOf();
-    return Effect.uninterruptible(
-      files(() =>
-        store.write(
-          binding,
-          next,
-          coordinatorId !== undefined ? { forbiddenMachineId: coordinatorId } : undefined,
-        ),
-      ),
-    );
-  };
+  const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) =>
+    Effect.uninterruptible(files(() => store.write(binding, next)));
 
   // Untraced: broadcast helper inside already-traced commit paths.
   const publish = Effect.fnUntraced(function* (
@@ -161,15 +147,8 @@ export const make = Effect.gen(function* () {
     );
 
   // Untraced: shares the enclosing subscribe, update, propose, or scheduler span.
-  const loadStore = Effect.fnUntraced(function* (binding: Pick<Binding, "id">, nowMs?: number) {
-    const raw = yield* readStore(binding);
-    const coordinatorId = coordinatorIdOf();
-    if (coordinatorId === undefined) return raw;
-    const cleaned = pruneCoordinatorSelfTargets(raw, coordinatorId);
-    if (cleaned === raw) return raw;
-    const ts = nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-    yield* commitStore(binding, cleaned, ts);
-    return cleaned;
+  const loadStore = Effect.fnUntraced(function* (binding: Pick<Binding, "id">, _nowMs?: number) {
+    return yield* readStore(binding);
   });
 
   const subscribe = (threadId: ThreadId): Stream.Stream<PavraRoutinesSnapshot, Failure> =>

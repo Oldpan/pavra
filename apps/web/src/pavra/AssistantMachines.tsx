@@ -1,6 +1,21 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useNavigate } from "@tanstack/react-router";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import { isPavraTaskSettled, type PavraTaskSummary } from "@t3tools/contracts";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  isPavraTaskSettled,
+  PAVRA_MEMORY_CHARS,
+  PAVRA_MEMORY_LINES,
+  type EnvironmentId,
+  type PavraMachineNotesSnapshot,
+  type PavraTaskSummary,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
@@ -8,16 +23,32 @@ import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { useGT, useMessages } from "gt-react";
 import {
   ChevronRightIcon,
+  ExternalLinkIcon,
+  FileTextIcon,
   MonitorIcon,
   RefreshCwIcon,
   ServerIcon,
   WifiOffIcon,
 } from "lucide-react";
+import { useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Textarea } from "~/components/ui/textarea";
+import { toastManager } from "~/components/ui/toast";
 import { projectEnvironment } from "~/state/projects";
-import { PavraTaskIcon, PavraTaskMetadata } from "./PavraTaskProgress";
+import { useAtomCommand } from "~/state/use-atom-command";
+import { buildThreadRouteParams } from "~/threadRoutes";
+import { PavraTaskIcon, PavraTaskMetadata, pavraTaskWorkerLinks } from "./PavraTaskProgress";
 
 const MACHINE_STATE_VARIANT = {
   local: "secondary",
@@ -25,6 +56,186 @@ const MACHINE_STATE_VARIANT = {
   unreachable: "warning",
   unknown: "outline",
 } as const;
+
+interface NotesEditorState {
+  readonly environmentId: EnvironmentId;
+  readonly machineId: string;
+  readonly machineName: string;
+  readonly snapshot: PavraMachineNotesSnapshot;
+}
+
+function MachineNotesDialog({
+  editor,
+  close,
+}: {
+  readonly editor: NotesEditorState;
+  readonly close: () => void;
+}) {
+  const m = useMessages();
+  const gt = useGT();
+  const tcopy = pavraTrackingCopy(m);
+  const runNotes = useAtomCommand(projectEnvironment.pavraMachineNotes, { reportFailure: false });
+  const [snapshot, setSnapshot] = useState(editor.snapshot);
+  const [content, setContent] = useState(editor.snapshot.content);
+  const [changed, setChanged] = useState<PavraMachineNotesSnapshot | null>(null);
+  const [saving, setSaving] = useState(false);
+  const lockRef = useRef(false);
+  const lines = content.trimEnd().split(/\r\n?|\n/).length;
+
+  const save = async () => {
+    if (lockRef.current) return;
+    lockRef.current = true;
+    setSaving(true);
+    const result = await runNotes({
+      environmentId: editor.environmentId,
+      input: {
+        action: "save",
+        machineId: editor.machineId,
+        content,
+        revision: snapshot.revision,
+      },
+    });
+    lockRef.current = false;
+    setSaving(false);
+    if (result._tag !== "Success") {
+      if (!isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: tcopy.notesSaveError,
+          description:
+            thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+            gt`Check the connection and try again.`,
+        });
+      }
+      return;
+    }
+    if (result.value.conflict) {
+      setChanged(result.value);
+      return;
+    }
+    toastManager.add({ type: "success", title: tcopy.notesSaved });
+    close();
+  };
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !saving) close();
+      }}
+    >
+      <DialogPopup className="sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle>
+            {tcopy.machineNotes} · {editor.machineName}
+          </DialogTitle>
+          <DialogDescription>{tcopy.machineNotesHint}</DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="grid gap-2">
+            <Textarea
+              rows={9}
+              value={content}
+              disabled={saving}
+              maxLength={PAVRA_MEMORY_CHARS}
+              placeholder={tcopy.machineNotesPlaceholder}
+              aria-label={`${tcopy.machineNotes} (${editor.machineName})`}
+              onChange={(event) => setContent(event.target.value)}
+            />
+            <div className="flex justify-between gap-2 text-xs text-muted-foreground">
+              <span>{gt`Leave out passwords and keys.`}</span>
+              <span className="tabular-nums">
+                {content.length.toLocaleString()} / {PAVRA_MEMORY_CHARS.toLocaleString()}
+              </span>
+            </div>
+            {lines > PAVRA_MEMORY_LINES ? (
+              <p role="alert" className="text-sm text-destructive">
+                {tcopy.notesTooLong}
+              </p>
+            ) : null}
+            {changed ? (
+              <div role="alert" className="grid gap-2 text-sm">
+                <p>{tcopy.notesConflict}</p>
+                <pre className="max-h-32 overflow-auto rounded-lg bg-muted p-3 whitespace-pre-wrap">
+                  {changed.content || tcopy.notesEmpty}
+                </pre>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSnapshot(changed);
+                      setContent(changed.content);
+                      setChanged(null);
+                    }}
+                  >
+                    {tcopy.loadLatest}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSnapshot(changed);
+                      setChanged(null);
+                    }}
+                  >
+                    {tcopy.keepDraft}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          <Button variant="outline" onClick={close} disabled={saving}>
+            {gt`Cancel`}
+          </Button>
+          <Button
+            disabled={
+              saving || !!changed || lines > PAVRA_MEMORY_LINES || content === snapshot.content
+            }
+            onClick={() => void save()}
+          >
+            {saving ? tcopy.savingNotes : tcopy.saveNotes}
+          </Button>
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function MachineTaskJumpButton({
+  threadRef,
+  task,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly task: PavraTaskSummary;
+}) {
+  const m = useMessages();
+  const taskCopy = pavraTaskCopy(m);
+  const navigate = useNavigate();
+  const workers = useAtomValue(pavraTaskWorkerLinks(threadRef, task));
+  const primary = workers[0];
+  if (!primary) return null;
+  return (
+    <Button
+      size="xs"
+      variant="ghost"
+      className="shrink-0"
+      title={taskCopy.openWorker}
+      aria-label={`${taskCopy.openWorker} · ${primary.title}`}
+      onClick={() => {
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(scopeThreadRef(primary.environmentId, primary.threadId)),
+        });
+      }}
+    >
+      <ExternalLinkIcon aria-hidden />
+      <span className="hidden sm:inline">{taskCopy.openWorker}</span>
+    </Button>
+  );
+}
 
 export function AssistantMachinesView({
   session,
@@ -50,12 +261,18 @@ export function AssistantMachinesView({
   const overviewAtom = projectEnvironment.pavraWorkOverviewAtom(session.threadRef);
   const progress = useAtomValue(overviewAtom);
   const refresh = useAtomRefresh(overviewAtom);
+  const canEditNotes = useAtomValue(
+    projectEnvironment.pavraMachineNotes.permissionAtom(session.threadRef.environmentId),
+  );
+  const runNotes = useAtomCommand(projectEnvironment.pavraMachineNotes, { reportFailure: false });
+  const [loadingNotesFor, setLoadingNotesFor] = useState<string | null>(null);
+  const [notesEditor, setNotesEditor] = useState<NotesEditorState | null>(null);
 
   const overview =
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
       ? progress.value
       : null;
-  const members = overview?.machines.filter((machine) => machine.state !== "local") ?? [];
+  const machines = overview?.machines ?? [];
   const threadMismatch =
     progress._tag === "Success" && progress.value.threadId !== session.threadRef.threadId;
   const loading = progress._tag === "Initial" || progress.waiting;
@@ -67,6 +284,37 @@ export function AssistantMachinesView({
     unreachable: tcopy.unreachable,
     unknown: tcopy.unknown,
   } as const;
+
+  const openMachineNotes = async (machineId: string, machineName: string) => {
+    if (loadingNotesFor !== null) return;
+    setLoadingNotesFor(machineId);
+    const result = await runNotes({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "read",
+        machineId,
+      },
+    });
+    setLoadingNotesFor(null);
+    if (result._tag !== "Success") {
+      if (!isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: tcopy.notesLoadError,
+          description:
+            thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+            gt`Check the connection and try again.`,
+        });
+      }
+      return;
+    }
+    setNotesEditor({
+      environmentId: session.threadRef.environmentId,
+      machineId,
+      machineName,
+      snapshot: result.value,
+    });
+  };
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -108,13 +356,13 @@ export function AssistantMachinesView({
         <p role="status" className="py-6 text-center text-sm text-muted-foreground">
           {gt`Loading…`}
         </p>
-      ) : members.length === 0 ? (
+      ) : machines.length === 0 ? (
         <p className="py-6 text-center text-sm text-muted-foreground">
           {gt`No machines are available for this chat.`}
         </p>
       ) : (
         <ul className="m-0 flex list-none flex-col divide-y divide-border p-0">
-          {members.map((machine) => {
+          {machines.map((machine) => {
             const activeTasks = tasks.filter(
               (task) => task.machineId === machine.id && !isPavraTaskSettled(task.status),
             );
@@ -157,7 +405,9 @@ export function AssistantMachinesView({
                       </Badge>
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-                      {machine.state !== "local" && <span>{tcopy.supervisor}</span>}
+                      <span>
+                        {machine.state === "local" ? tcopy.localHost : tcopy.directGateway}
+                      </span>
                       {machine.lastContactAt && (
                         <span className="inline-flex flex-wrap items-center gap-1">
                           <span>{tcopy.lastContact}</span>
@@ -181,6 +431,17 @@ export function AssistantMachinesView({
                       )}
                     </div>
                   </div>
+                  {canEditNotes && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={loadingNotesFor !== null}
+                      onClick={() => void openMachineNotes(machine.id, machine.name)}
+                    >
+                      <FileTextIcon aria-hidden />
+                      {loadingNotesFor === machine.id ? gt`Loading…` : tcopy.machineNotes}
+                    </Button>
+                  )}
                 </div>
 
                 {orderedTasks.length === 0 ? (
@@ -190,11 +451,11 @@ export function AssistantMachinesView({
                 ) : (
                   <ul className="m-0 flex list-none flex-col gap-1 ps-6 p-0">
                     {orderedTasks.map((task) => (
-                      <li key={task.id}>
+                      <li key={task.id} className="flex min-w-0 items-center gap-1">
                         <button
                           type="button"
                           onClick={() => onOpenTask(task.id, task.title)}
-                          className="flex min-h-10 w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                         >
                           <span className="mt-0.5 shrink-0">
                             <PavraTaskIcon unreachable={task.unreachable} />
@@ -222,6 +483,7 @@ export function AssistantMachinesView({
                             className="mt-1 size-4 shrink-0 text-muted-foreground"
                           />
                         </button>
+                        <MachineTaskJumpButton threadRef={session.threadRef} task={task} />
                       </li>
                     ))}
                   </ul>
@@ -231,6 +493,13 @@ export function AssistantMachinesView({
           })}
         </ul>
       )}
+      {notesEditor ? (
+        <MachineNotesDialog
+          key={`${notesEditor.environmentId}:${notesEditor.machineId}:${notesEditor.snapshot.revision}`}
+          editor={notesEditor}
+          close={() => setNotesEditor(null)}
+        />
+      ) : null}
     </div>
   );
 }

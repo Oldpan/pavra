@@ -115,7 +115,7 @@ describe("Pavra routines contracts, store and pure logic", () => {
   it("exposes member-only targets, cleans coordinator self records safely, and preserves slot idempotency across pause/save/resume", async () => {
     const schedule = { startAt: FIRST_SLOT, timeZone: "Asia/Shanghai", repeat: "daily" as const };
 
-    // boundMachinesOf returns only bound members (never coordinator self, never non-coordinator).
+    // boundMachinesOf returns the coordinator itself plus all bound members (never non-coordinator).
     const coordinatorNet = {
       version: 1,
       id: COORDINATOR_ID,
@@ -126,12 +126,12 @@ describe("Pavra routines contracts, store and pure logic", () => {
         { id: MACHINE_A, name: "Mac" },
       ],
     } as unknown as PavraNetwork;
-    const memberOnly = boundMachinesOf(coordinatorNet);
-    expect([...memberOnly.keys()]).toEqual([MACHINE_A]);
-    expect(memberOnly.has(COORDINATOR_ID)).toBe(false);
-    expect(
-      boundMachinesOf({ ...coordinatorNet, members: [] } as unknown as PavraNetwork).size,
-    ).toBe(0);
+    const bound = boundMachinesOf(coordinatorNet);
+    expect([...bound.keys()]).toEqual([COORDINATOR_ID, MACHINE_A]);
+    expect(bound.has(COORDINATOR_ID)).toBe(true);
+    expect([
+      ...boundMachinesOf({ ...coordinatorNet, members: [] } as unknown as PavraNetwork).keys(),
+    ]).toEqual([COORDINATOR_ID]);
     expect(
       boundMachinesOf({ ...coordinatorNet, role: "member", members: [] } as unknown as PavraNetwork)
         .size,

@@ -204,9 +204,12 @@ function resolveClientLabel(
 }
 
 function selfIdentityFromServerConfig(config: ServerConfig): SelfIdentity | null {
-  const machineId = config.pavraHost?.id ?? config.pavraMachine?.id ?? config.pavraMemberId;
+  const machineId =
+    config.pavraHost?.id ?? config.pavraNode?.id ?? config.pavraMachine?.id ?? config.pavraMemberId;
   const origin = normalizeFleetOrigin(
-    config.pavraHost?.relayOrigin ?? config.pavraMachine?.relayOrigin,
+    config.pavraHost?.relayOrigin ??
+      config.pavraNode?.relayOrigin ??
+      config.pavraMachine?.relayOrigin,
   );
   if (machineId === undefined && origin === null) return null;
   return { machineId, origin };

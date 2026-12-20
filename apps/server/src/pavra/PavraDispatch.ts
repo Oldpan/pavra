@@ -3,12 +3,32 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
 export interface PavraTaskInput {
-  readonly action: "machines" | "notify" | "projects" | "assign" | "status" | "cancel" | "report";
+  readonly action:
+    | "machines"
+    | "projects"
+    | "probe"
+    | "readNotes"
+    | "writeNotes"
+    | "dispatch"
+    | "send"
+    | "notify"
+    | "assign"
+    | "status"
+    | "cancel"
+    | "report";
   readonly machineId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly taskId?: string | undefined;
   readonly projectId?: string | undefined;
+  readonly workerName?: string | undefined;
   readonly text?: string | undefined;
+  readonly verbatimUserExcerpt?: string | undefined;
+  readonly constraints?: readonly string[] | undefined;
+  readonly acceptance?: readonly string[] | undefined;
+  readonly providerInstanceId?: string | undefined;
+  readonly model?: string | undefined;
+  readonly content?: string | undefined;
+  readonly expectedRevision?: string | undefined;
   readonly fileNames?: readonly string[] | undefined;
   /** Internal only, supplied by coordinator scheduling services. Never pass from model input. */
   readonly routine?: true | undefined;

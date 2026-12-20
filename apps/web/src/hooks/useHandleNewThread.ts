@@ -5,7 +5,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_SERVER_SETTINGS,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   type ScopedProjectRef,
   type T3ProjectFile,
   type ThreadGroup,
@@ -123,7 +123,7 @@ export function createNewThreadHandler(router: AnyRouter) {
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     // Archive and settle both request a draft in the previous thread's project.
-    if (isPavraAssistantProject(projectRef.projectId)) {
+    if (isPavraInternalProject(projectRef.projectId)) {
       return router.navigate({ to: "/", replace: true }).then(() => null);
     }
     const projects = readProjects();
@@ -458,7 +458,7 @@ export function resolveDefaultProjectRef(
   groupingSettings?: ProjectGroupingSettings,
 ): ScopedProjectRef | null {
   const liveProjects = projects.filter(
-    (project) => project.archivedAt == null && !isPavraAssistantProject(project.id),
+    (project) => project.archivedAt == null && !isPavraInternalProject(project.id),
   );
   const lastUsed = liveProjects.find(
     (project) =>

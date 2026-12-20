@@ -70,6 +70,7 @@ export interface PavraTaskWorkerLink {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly title: string;
+  readonly workerName?: string | undefined;
 }
 
 type TaskDetailsLookup = Pick<PavraTaskSummary, "id" | "status" | "updatedAt"> | string;
@@ -83,7 +84,7 @@ type TaskWorkerLookup =
 type WorkerEnvironment = Pick<DeliveryEnvironmentCandidate, "entry" | "connection"> & {
   readonly serverConfig: Pick<
     ServerConfig,
-    "pavraAssistant" | "pavraHost" | "pavraMachine" | "pavraMemberId"
+    "pavraAssistant" | "pavraHost" | "pavraNode" | "pavraMachine" | "pavraMemberId"
   > | null;
 };
 
@@ -107,9 +108,14 @@ function inspectEnvironmentIdentity(
   environment: Pick<WorkerEnvironment, "entry" | "serverConfig">,
 ) {
   const config = environment.serverConfig;
-  const origins = [config?.pavraHost?.relayOrigin, config?.pavraMachine?.relayOrigin];
+  const origins = [
+    config?.pavraHost?.relayOrigin,
+    config?.pavraNode?.relayOrigin,
+    config?.pavraMachine?.relayOrigin,
+  ];
   const rawIds = [
     config?.pavraHost?.id,
+    config?.pavraNode?.id,
     config?.pavraMachine?.id,
     config?.pavraMemberId,
     ...origins.filter((url) => url !== undefined).map(pavraHostIdFromUrl),
@@ -122,6 +128,26 @@ function inspectEnvironmentIdentity(
   const consistent = !malformed && ids.size <= 1;
   const [id = null] = ids;
   return { ids, id: consistent ? id : null, consistent };
+}
+
+function resolveDirectMemberEnvironmentId(
+  environments: ReadonlyMap<EnvironmentId, WorkerEnvironment>,
+  host: EnvironmentId,
+  machineId: string,
+): EnvironmentId | null {
+  let match: EnvironmentId | null = null;
+  for (const [environmentId, environment] of environments) {
+    if (environmentId === host) continue;
+    const identity = inspectEnvironmentIdentity(environment);
+    if (!identity.ids.has(machineId)) continue;
+    if (match !== null || !identity.consistent || !isEnvironmentOnline(environment)) return null;
+    const config = environment.serverConfig;
+    if (config.pavraAssistant === true || config.pavraHost !== undefined) return null;
+    const memberId = config.pavraNode?.id ?? config.pavraMachine?.id ?? config.pavraMemberId;
+    if (memberId !== machineId) return null;
+    match = environmentId;
+  }
+  return match;
 }
 
 function resolveMemberSupervisorTarget(
@@ -231,11 +257,12 @@ export function createTaskWorkerLinksAtom(deps: {
       }
       const isMember = isPavraMemberSupervisor(threadId, sourceEnv.serverConfig);
       const sourceIdentity = inspectEnvironmentIdentity(sourceEnv);
+      const coordinatorDirectWorkers = sourceEnv.serverConfig.pavraHost?.directWorkers === true;
       const matchesSourceRole = (machineId: string | null) =>
         machineId === null ||
         (isMember
           ? sourceIdentity.id === null || machineId === sourceIdentity.id
-          : machineId !== sourceIdentity.id);
+          : coordinatorDirectWorkers || machineId !== sourceIdentity.id);
       if (
         !sourceIdentity.consistent ||
         (isMember
@@ -263,6 +290,48 @@ export function createTaskWorkerLinksAtom(deps: {
       if (isMember) return toWorkerLinks(environmentId, source.workers);
 
       if (isMissingMachineName(source.machineName) || resolved.machineId === null) return [];
+
+      // 2-tier direct named child worker: link straight to the native worker thread on either
+      // the coordinator itself or the paired remote member without querying a supervisor.
+      if (source.workerThreadId !== undefined) {
+        const directTitle =
+          source.workers[0]?.title ??
+          source.text.trim().split(/\r?\n/)[0]?.slice(0, 120) ??
+          (source.workerName ? `@${source.workerName}` : "Worker");
+        if (resolved.machineId === sourceIdentity.id) {
+          if (isPavraAgentThread(source.workerThreadId)) return [];
+          return [
+            {
+              environmentId,
+              threadId: source.workerThreadId,
+              title: directTitle,
+              ...(source.workerName !== undefined ? { workerName: source.workerName } : {}),
+            },
+          ];
+        }
+        const memberEnvId = resolveDirectMemberEnvironmentId(
+          environments,
+          environmentId,
+          resolved.machineId,
+        );
+        if (
+          !memberEnvId ||
+          !get(deps.canRead(memberEnvId)) ||
+          isPavraAgentThread(source.workerThreadId)
+        ) {
+          return [];
+        }
+        return [
+          {
+            environmentId: memberEnvId,
+            threadId: source.workerThreadId,
+            title: directTitle,
+            ...(source.workerName !== undefined ? { workerName: source.workerName } : {}),
+          },
+        ];
+      }
+
+      if (resolved.machineId === sourceIdentity.id) return [];
       const summaryStatus = typeof sourceLookup === "string" ? undefined : sourceLookup.status;
       const status = source.status ?? summaryStatus;
       // A cancellation after handoff passes through "cancelling". Older reports can omit history.

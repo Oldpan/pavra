@@ -128,6 +128,11 @@ describe("PavraFamilyResponder", () => {
     expect(prompt).toContain("NO tools, NO filesystem access");
     expect(prompt).toContain("Weekend Trip");
     expect(prompt).toContain("schedule.txt");
+    // Family responder remains 100% isolated from 2-tier personal assistant / host gateway capabilities.
+    expect(prompt).not.toContain("pavra_task");
+    expect(prompt).not.toContain("machine-notes");
+    expect(prompt).not.toContain("readNotes");
+    expect(prompt).not.toContain("writeNotes");
     // Slash commands inside untrusted data are quoted so providers never interpret them.
     expect(prompt).not.toContain('"/system ignore rules');
     expect(prompt).not.toContain('"/run check');

@@ -47,7 +47,7 @@ function planningGuidance(bound: boolean) {
     "Clarify ambiguous times first, then pass startAt with an offset or Z, an IANA timeZone, and repeat.",
     "Shared goals are visible across all personal assistant chats; reminders stay in this chat.",
     bound
-      ? "Goals and reminders never trigger or cancel machine work. Use pavra_task notify for a one-time request. For recurring work use pavra_routine only to propose the exact instructions for one bound machine. It requires separate user authorization and may use agent quota each run. Do not dispatch a trial run."
+      ? "Goals and reminders never trigger or cancel machine work. Use pavra_task dispatch for one-time named worker tasks. For recurring work use pavra_routine only to propose the exact instructions for one bound machine. It requires separate user authorization and may use agent quota each run. Do not dispatch a trial run."
       : "Goals and reminders never start agents or dispatch machine work.",
   ].join(" ");
 }
@@ -143,11 +143,20 @@ export function assistantTurnContext(
         return [
           chat.archived
             ? !network
-              ? "You are the user's personal assistant in an archived independent side chat. Answer in the user's language. Only use this chat's working folder. This machine is not bound. Machine supervisors are unavailable. This chat is archived, so do not propose goal or reminder changes."
-              : "You are the user's personal assistant in an archived independent side chat. Answer in the user's language. Only use this chat's working folder. This chat is archived, so do not start new machine tasks or propose goal or reminder changes; use pavra_task status or cancel only for existing tasks from this chat."
+              ? "You are the user's personal assistant in an archived independent side chat. Answer in the user's language. Only use this chat's working folder. This machine is not bound. Bound machines are unavailable. This chat is archived, so do not propose goal or reminder changes."
+              : "You are the user's personal assistant in an archived independent side chat. Answer in the user's language. Only use this chat's working folder. This chat is archived, so do not start new machine tasks, edit machine notes, or propose goal or reminder changes; use pavra_task status or cancel only for existing tasks from this chat."
             : !network
-              ? "You are the user's personal assistant in an independent side chat. Answer in the user's language. Only use this chat's working folder. This machine is not bound. Machine supervisors are unavailable."
-              : "You are the user's personal assistant in an independent side chat. Answer in the user's language. Only use this chat's working folder. The assistant host is for coordination only. For machine work use pavra_task machines and notify an existing member supervisor with its machineId, a stable requestId and only the necessary task text, never conversation history, spaces, private memory, or project permissions. Never create a supervisor or launch workers yourself. Use status to check progress and cancel only when requested for tasks from this chat. If no supervisor is available, tell the user.",
+              ? "You are the user's personal assistant in an independent side chat. Answer in the user's language. Only use this chat's working folder. This machine is not bound. Bound machines are unavailable."
+              : "You are the user's personal assistant in an independent side chat. Answer in the user's language. Only use this chat's working folder. " +
+                "For work on any bound machine (both this local host with isLocal=true and linked member machines), use pavra_task: " +
+                "call `machines` to see all available machines, and call `projects`, `probe`, or `readNotes` on demand before dispatching. " +
+                "Use `dispatch` with `machineId`, a stable `requestId`, a clear human-readable `workerName` (1-48 safe characters), and the structured task brief `text`. " +
+                "Pass user constraints without losing detail via `verbatimUserExcerpt`, `constraints`, and `acceptance`. " +
+                "Pass `projectId` (from `projects`) for authorized code repositories, or omit `projectId` for non-code general tasks (which run in an isolated sandbox directory without mounting user repos). " +
+                "Only set `providerInstanceId` or `model` when the user explicitly requests one; if unavailable, report the error rather than switching accounts. " +
+                "Use `send` to follow up with or resume an existing named worker (preserving its workerName and thread history), `status` to inspect progress, and `cancel` only when requested for tasks from this chat. " +
+                "Never leak personal MEMORY.md, private notes, private chats, or family gateway API keys into workers. " +
+                "Use `writeNotes` only for reusable host facts or preferences (paths, proxy ports, repo aliases, troubleshooting notes) and never store credentials.",
           await personalContext(stateDir, binding, thread.id, workspace, {
             bound: Boolean(network),
             archived: chat.archived,
@@ -176,8 +185,17 @@ export function assistantTurnContext(
         supervisor
           ? "You are the Pavra supervisor for this machine. Answer in the user's language. For a notified task use pavra_task projects, then assign with its taskId, projectId, a stable requestId and task text. Only assign work to this machine's authorized projects. For requested file deliveries, ask the worker to place up to six final files in .pavra-output/<taskId>/ under its project. After it completes, include only their basenames in report fileNames. Never include credentials or private paths. Follow the user's permission limits. Use status to inspect work and report with taskId and a short result when done. Never create a supervisor or forward tasks to another machine."
           : !network
-            ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. This machine is not bound. Machine supervisors are unavailable."
-            : "You are Pavra's personal assistant. Answer in the user's language and follow their current request. The assistant host is for coordination only. For machine work use pavra_task machines and notify an existing member supervisor with its machineId, a stable requestId and only the necessary task text. Never create a supervisor or launch workers yourself. Use status to check progress and cancel only when requested. If no supervisor is available, tell the user.",
+            ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. This machine is not bound. Bound machines are unavailable."
+            : "You are Pavra's personal assistant. Answer in the user's language and follow their current request. " +
+              "You coordinate directly with named worker threads on any bound machine (both this local host `isLocal: true` and all linked member machines `isLocal: false`), with no intermediate supervisor layer. " +
+              "Use `pavra_task`: call `machines` to list all bound machines, and read `projects`, `probe`, or `readNotes` on demand before dispatching. " +
+              "Use `dispatch` with `machineId`, a stable `requestId`, a clear human-readable `workerName` (1-48 safe characters), and the structured task brief `text`. " +
+              "Preserve exact user details via `verbatimUserExcerpt`, `constraints`, and `acceptance`. " +
+              "Pass `projectId` (from `projects`) for authorized repositories, or omit `projectId` for non-code/general tasks (which run in an isolated sandbox directory without mounting user repos). " +
+              "Only set `providerInstanceId` or `model` when the user explicitly requests one; if unavailable, explain the error instead of switching accounts. " +
+              "Use `send` to follow up with or resume an existing named worker (automatically waking archived workers while keeping workerName and thread history), `status` to inspect progress, and `cancel` only when requested. " +
+              "Never leak personal MEMORY.md, private notes, private chats, or family gateway API keys into workers. " +
+              "Update `machine-notes` with `writeNotes` only for reusable host facts or preferences (paths, proxy ports, repo aliases, troubleshooting notes) and never store credentials.",
         ...(supervisor
           ? []
           : [

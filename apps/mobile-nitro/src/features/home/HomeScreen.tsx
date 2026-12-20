@@ -193,7 +193,7 @@ import {
 } from "./ThreadListRow.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
 
-type ShelfKind = "working" | "snoozed" | "settled";
+type ShelfKind = "assistant" | "working" | "snoozed" | "settled";
 
 const SELECTION_DISMISS_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [
   "back",
@@ -873,6 +873,7 @@ function ChatsContent() {
     settlementEnvironmentIds,
     snoozeEnvironmentIds,
   ]);
+  const [assistantTasksShelfExpanded, setAssistantTasksShelfExpanded] = useState(false);
   const {
     threadListWorkingShelfExpanded: workingShelfExpanded,
     threadListSnoozedShelfExpanded: snoozedShelfExpanded,
@@ -932,6 +933,7 @@ function ChatsContent() {
         snoozeEnvironmentIds,
         settledLimit: settledVisibleCount,
         now: layoutTime,
+        assistantTasksShelfExpanded,
         workingShelfEnabled,
         workingShelfExpanded,
         projectFolders,
@@ -958,6 +960,7 @@ function ChatsContent() {
       snoozeEnvironmentIds,
       settledVisibleCount,
       layoutTime,
+      assistantTasksShelfExpanded,
       workingShelfEnabled,
       workingShelfExpanded,
       projectFolders,
@@ -994,6 +997,9 @@ function ChatsContent() {
         items: layout.items,
         pendingTasks,
         projectFolders: layout.projectFolders,
+        assistantWorkerCount: layout.assistantWorkerCount,
+        assistantTasksShelfExpanded,
+        assistantTasksShelfHeaderIndex: layout.assistantTasksShelfHeaderIndex,
         workingCount: layout.workingCount,
         workingShelfExpanded,
         workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
@@ -1012,6 +1018,7 @@ function ChatsContent() {
     [
       layout,
       pendingTasks,
+      assistantTasksShelfExpanded,
       workingShelfExpanded,
       snoozedShelfExpanded,
       settledShelfExpanded,
@@ -1244,6 +1251,10 @@ function ChatsContent() {
     ],
   );
   const toggleShelf = useCallback((kind: ShelfKind) => {
+    if (kind === "assistant") {
+      setAssistantTasksShelfExpanded((value) => !value);
+      return;
+    }
     const key = SHELF_PREFERENCE[kind];
     void savePreferences({ [key]: !readPreferences()[key] });
   }, []);
@@ -1490,11 +1501,13 @@ function ChatsContent() {
         });
       } else {
         const kind: ShelfKind =
-          entry.type === "list-working-shelf"
-            ? "working"
-            : entry.type === "list-snoozed-shelf"
-              ? "snoozed"
-              : "settled";
+          entry.type === "list-assistant-tasks-shelf"
+            ? "assistant"
+            : entry.type === "list-working-shelf"
+              ? "working"
+              : entry.type === "list-snoozed-shelf"
+                ? "snoozed"
+                : "settled";
         listRows.push({
           type: "shelf",
           key: entry.key,

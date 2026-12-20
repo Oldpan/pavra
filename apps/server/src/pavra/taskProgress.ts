@@ -122,6 +122,12 @@ export function projectPersonalSummary(
     unreachable: !terminal(row.status) && unreachable.has(row.id),
     ...(history ? { history } : {}),
     ...(deliveryCount ? { deliveryCount } : {}),
+    ...(row.workerName !== undefined ? { workerName: row.workerName } : {}),
+    ...(row.workerThreadId !== undefined ? { workerThreadId: row.workerThreadId } : {}),
+    ...(row.workerKind !== undefined ? { workerKind: row.workerKind } : {}),
+    ...(row.pendingAttention !== undefined && row.status === "waiting"
+      ? { pendingAttention: row.pendingAttention }
+      : {}),
   };
 }
 
@@ -185,9 +191,24 @@ export function projectSupervisorSummaries(
 export function projectPersonalDetails(
   task: Outbox,
   machineNames: ReadonlyMap<string, string>,
+  localMachineId?: string,
 ): PavraTaskDetails {
   const history = projectTaskHistory(task.history);
   const deliveries = projectTaskDeliveries(task.deliveries);
+  const localWorkers =
+    task.direct === true &&
+    task.workerThreadId !== undefined &&
+    localMachineId !== undefined &&
+    task.machineId === localMachineId
+      ? [
+          {
+            threadId: task.workerThreadId,
+            title: summarizeTaskTitle(
+              task.workerName ? `@${task.workerName} · ${task.text}` : task.text,
+            ),
+          },
+        ]
+      : [];
   return {
     id: task.id,
     machineId: task.machineId,
@@ -197,8 +218,15 @@ export function projectPersonalDetails(
     ...(history ? { history } : {}),
     text: task.text,
     result: task.result ?? null,
-    workers: [],
+    workers: localWorkers,
     ...(deliveries ? { deliveries } : {}),
+    ...(task.workerName !== undefined ? { workerName: task.workerName } : {}),
+    ...(task.workerThreadId !== undefined ? { workerThreadId: task.workerThreadId } : {}),
+    ...(task.workerProjectId !== undefined ? { workerProjectId: task.workerProjectId } : {}),
+    ...(task.workerKind !== undefined ? { workerKind: task.workerKind } : {}),
+    ...(task.pendingAttention !== undefined && task.status === "waiting"
+      ? { pendingAttention: task.pendingAttention }
+      : {}),
   };
 }
 

@@ -92,7 +92,7 @@ describe("Paired delivery access", () => {
     () =>
       Effect.gen(function* () {
         const { state, coordinator, worker, tasks } = setup();
-        expect(host.projects).toEqual([]);
+        expect(host.projects).toEqual(["example"]);
         expect(member.projects).toEqual(["example"]);
         const ticket = yield* coordinator.authorize(request);
         expect(state.reads).toBe(0);

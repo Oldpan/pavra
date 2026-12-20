@@ -1183,6 +1183,21 @@ export const ServerConfig = Schema.Struct({
       sideChatTasks: Schema.optionalKey(Schema.Literal(true)),
       routines: Schema.optionalKey(Schema.Literal(true)),
       deliveries: Schema.optionalKey(Schema.Literal(true)),
+      directWorkers: Schema.optionalKey(Schema.Literal(true)),
+      machineNotes: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ),
+  // 2-tier supervisor-less execution member identity. Separate from legacy `pavraMachine`
+  // so older clients that require `pavraMachine.supervisorThreadId` still decode cleanly.
+  pavraNode: Schema.optionalKey(
+    Schema.Struct({
+      role: Schema.Literal("member"),
+      id: PavraTaskId,
+      name: TrimmedNonEmptyString,
+      relayOrigin: Schema.optionalKey(TrimmedNonEmptyString),
+      directDeliveries: Schema.optionalKey(Schema.Literal(true)),
+      directWorkers: Schema.optionalKey(Schema.Literal(true)),
+      machineNotes: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   pavraMachine: Schema.optionalKey(

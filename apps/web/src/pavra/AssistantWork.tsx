@@ -177,7 +177,7 @@ function WorkDialogBody({
   const overviewError =
     canReadOverview && (overviewProgress._tag === "Failure" || overviewMismatch);
   const overviewReady = overview !== null && !overviewError;
-  const machines = overview?.machines.filter((machine) => machine.state !== "local") ?? noMachines;
+  const machines = overview?.machines ?? noMachines;
 
   const archived = isSessionChatArchived(session);
   const sideChat =

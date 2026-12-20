@@ -28,7 +28,7 @@ export const isPavraMachineAdminAction = (value: string): value is PavraMachineA
   (PAVRA_MACHINE_ADMIN_ACTIONS as ReadonlyArray<string>).includes(value);
 
 export const PAVRA_MACHINE_ADMIN_ERROR_MESSAGE =
-  "Pavra could not apply that machine configuration. Only members accept project grants. Verify the role, relay address, unique names, private grant and profile permissions. Existing identities cannot be overwritten.";
+  "Pavra could not apply that machine configuration. Verify the role, relay address, unique names, private grant and profile permissions. Existing identities cannot be overwritten.";
 
 const PAVRA_MACHINE_NOT_BOUND_MESSAGE =
   "No Pavra machine binding found in this profile. Run `pavra machine init` to bind this machine.";
@@ -129,9 +129,6 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
     checkPavraDirectory(dir);
 
     if (input.action === "init") {
-      if (input.role !== "member" && input.projects && input.projects.length > 0) {
-        throw new Error("Only members accept project grants.");
-      }
       if (!input.name || !input.relay || !input.role) {
         throw new Error("Missing required init options.");
       }
@@ -200,7 +197,7 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
     }
 
     const next = JSON.parse(original) as Record<string, unknown>;
-    if (input.action === "projects" && config.role === "member") {
+    if (input.action === "projects") {
       next.projects = input.projects ? [...input.projects] : [];
     } else if (
       input.action === "invite" &&

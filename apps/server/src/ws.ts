@@ -509,16 +509,18 @@ const withLateConfigDiscovery = <E, R>(
         )
       : Stream.empty;
 
-  // A reconnect can beat supervisor provisioning, which runs after the socket starts listening.
+  // A reconnect can beat Pavra provisioning, which runs after the socket starts listening.
   const latePavra =
     boundPavra &&
-    ((!config.pavraMachine && !config.pavraHost) ||
+    ((!config.pavraMachine && !config.pavraHost && !config.pavraNode) ||
       config.pavraAssistantModelSettings?.projectId === null)
       ? Stream.fromEffect(boundPavra).pipe(
           Stream.filter(
             (features) =>
-              (features.pavraMachine !== undefined || features.pavraHost !== undefined) &&
-              ((!config.pavraMachine && !config.pavraHost) ||
+              (features.pavraMachine !== undefined ||
+                features.pavraHost !== undefined ||
+                features.pavraNode !== undefined) &&
+              ((!config.pavraMachine && !config.pavraHost && !config.pavraNode) ||
                 features.pavraAssistantModelSettings?.projectId !==
                   config.pavraAssistantModelSettings?.projectId),
           ),
@@ -1361,6 +1363,7 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraSubscribeTasks,
   WS_METHODS.pavraTaskDetails,
   WS_METHODS.pavraWorkOverview,
+  WS_METHODS.pavraMachineNotes,
   WS_METHODS.pavraCancelTask,
   WS_METHODS.pavraFamilyAdmin,
   WS_METHODS.pavraFamilyChatCommand,
@@ -3742,6 +3745,10 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
         [WS_METHODS.pavraWorkOverview]: (input) =>
           startup
             .enqueueCommand(pavraTasks.overview(input))
+            .pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraMachineNotes]: (input) =>
+          startup
+            .enqueueCommand(pavraTasks.machineNotes(input))
             .pipe(Effect.mapError(taskDispatchError)),
         [WS_METHODS.pavraCancelTask]: ({ threadId, taskId }) =>
           startup

@@ -18,14 +18,22 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type {
-  PavraGoalEvent,
-  PavraGoalWatch,
-  PavraPlanReview,
-  PavraRoutine,
-  PavraRoutineProposal,
-  PavraTaskSummary,
+import {
+  PAVRA_MEMORY_CHARS,
+  PAVRA_MEMORY_LINES,
+  type PavraGoalEvent,
+  type PavraGoalWatch,
+  type PavraMachineNotesSnapshot,
+  type PavraPlanReview,
+  type PavraRoutine,
+  type PavraRoutineProposal,
+  type PavraTaskSummary,
 } from "@t3tools/contracts";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import type { ThreadListStatusInput } from "@t3tools/client-runtime/state/thread-status";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
@@ -40,8 +48,9 @@ import { Keyboard, Pressable, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
-import { AppText as Text } from "../../components/ui/AppText";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
@@ -49,6 +58,7 @@ import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { useNowAfter, useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { projectEnvironment } from "../../state/projects";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import {
   activeTasksByMachine,
@@ -971,11 +981,17 @@ function ActivityTaskRow({
   const aCopy = pavraActivityCopy(m);
   const tCopy = pavraTaskCopy(m);
   const machineName = task.machineName ?? tCopy.unknownMachine;
-  const statusLabel = pavraTaskStatusLabel(task.status, m);
+  const statusLabel =
+    task.status === "waiting" && task.pendingAttention === "approval"
+      ? tCopy.waitingApproval
+      : task.status === "waiting" && task.pendingAttention === "input"
+        ? tCopy.waitingInput
+        : pavraTaskStatusLabel(task.status, m);
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={[
+        task.workerName ? `@${task.workerName}` : null,
         machineName,
         statusLabel,
         time,
@@ -991,12 +1007,22 @@ function ActivityTaskRow({
       <SymbolView name="server.rack" size={20} tintColorClassName="accent-foreground-muted" />
       <View className="min-w-0 flex-1 gap-1">
         <View className="flex-row flex-wrap items-center gap-1.5">
+          {task.workerName ? (
+            <View className="rounded bg-subtle px-1.5 py-0.5">
+              <Text numberOfLines={1} className="font-t3-medium text-2xs text-foreground">
+                @{task.workerName}
+              </Text>
+            </View>
+          ) : null}
           <Text
             numberOfLines={1}
             className="min-w-0 shrink font-t3-medium text-xs text-foreground-secondary"
           >
             {machineName}
           </Text>
+          {task.workerKind === "sandbox" ? (
+            <Text className="text-2xs text-foreground-muted">{tCopy.sandbox}</Text>
+          ) : null}
           <PavraTaskStatusBadge status={task.status} label={statusLabel} />
           {time ? (
             <Text className="text-2xs text-foreground-muted tabular-nums">{time}</Text>
@@ -1353,6 +1379,141 @@ const MACHINE_BADGE_TEXT = {
   unknown: "text-foreground-muted",
 } as const satisfies Record<WorkMachine["state"], string>;
 
+interface MachineNotesEditorState {
+  readonly machineId: string;
+  readonly machineName: string;
+  readonly snapshot: PavraMachineNotesSnapshot;
+}
+
+function MachineNotesSheet({
+  session,
+  editor,
+  onClose,
+}: {
+  readonly session: AssistantSession;
+  readonly editor: MachineNotesEditorState;
+  readonly onClose: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const trackCopy = pavraTrackingCopy(m);
+  const runNotes = useAtomCommand(projectEnvironment.pavraMachineNotes, { reportFailure: false });
+  const [snapshot, setSnapshot] = useState(editor.snapshot);
+  const [content, setContent] = useState(editor.snapshot.content);
+  const [changed, setChanged] = useState<PavraMachineNotesSnapshot | null>(null);
+  const [saving, setSaving] = useState(false);
+  const lockRef = useRef(false);
+  const tooLong = content.trimEnd().split(/\r\n?|\n/).length > PAVRA_MEMORY_LINES;
+
+  const save = async () => {
+    if (lockRef.current) return;
+    lockRef.current = true;
+    setSaving(true);
+    const result = await runNotes({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "save",
+        machineId: editor.machineId,
+        content,
+        revision: snapshot.revision,
+      },
+    });
+    lockRef.current = false;
+    setSaving(false);
+    if (result._tag !== "Success") {
+      if (!isAtomCommandInterrupted(result)) {
+        Dialog.alert(
+          trackCopy.notesSaveError,
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+            gt`Check the connection and try again.`,
+        );
+      }
+      return;
+    }
+    if (result.value.conflict) {
+      setChanged(result.value);
+      return;
+    }
+    onClose();
+  };
+
+  return (
+    <Sheet
+      title={`${trackCopy.machineNotes} · ${editor.machineName}`}
+      onClose={onClose}
+      dismissDisabled={saving}
+    >
+      <SheetScrollView
+        automaticallyAdjustKeyboardInsets
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{
+          paddingHorizontal: 20,
+          paddingTop: 12,
+          paddingBottom: 24,
+          gap: 12,
+        }}
+      >
+        <Text textRole="footnote" className="text-foreground-muted">
+          {trackCopy.machineNotesHint}
+        </Text>
+        <AppTextInput
+          multiline
+          className="min-h-36 max-h-72"
+          scrollEnabled
+          textAlignVertical="top"
+          maxLength={PAVRA_MEMORY_CHARS}
+          value={content}
+          editable={!saving}
+          accessibilityLabel={`${trackCopy.machineNotes} (${editor.machineName})`}
+          placeholder={trackCopy.machineNotesPlaceholder}
+          onChangeText={setContent}
+        />
+        <Text textRole="footnote" className="text-foreground-muted">
+          {gt`Leave out passwords and keys.`}
+        </Text>
+        {tooLong ? (
+          <Text textRole="footnote" className="text-danger-foreground">
+            {trackCopy.notesTooLong}
+          </Text>
+        ) : null}
+        {changed ? (
+          <View className="gap-3">
+            <Text textRole="body">{trackCopy.notesConflict}</Text>
+            <Text selectable textRole="footnote">
+              {changed.content || trackCopy.notesEmpty}
+            </Text>
+            <Button
+              tone="secondary"
+              label={trackCopy.loadLatest}
+              onPress={() => {
+                setSnapshot(changed);
+                setContent(changed.content);
+                setChanged(null);
+              }}
+            />
+            <Button
+              tone="secondary"
+              label={trackCopy.keepDraft}
+              onPress={() => {
+                setSnapshot(changed);
+                setChanged(null);
+              }}
+            />
+          </View>
+        ) : null}
+        <Button
+          fullWidth
+          tone="primary"
+          label={trackCopy.saveNotes}
+          loading={saving}
+          disabled={!!changed || tooLong || content === snapshot.content}
+          onPress={() => void save()}
+        />
+      </SheetScrollView>
+    </Sheet>
+  );
+}
+
 function MachinesOverviewPanel({
   session,
   tasks,
@@ -1364,6 +1525,7 @@ function MachinesOverviewPanel({
   readonly tasksFailed: boolean;
   readonly onRetryTasks: () => void;
 }) {
+  const gt = useGT();
   const m = useMessages();
   const aCopy = pavraActivityCopy(m);
   const tCopy = pavraTaskCopy(m);
@@ -1373,6 +1535,12 @@ function MachinesOverviewPanel({
   const overviewAtom = projectEnvironment.pavraWorkOverviewAtom(session.threadRef);
   const progress = useAtomValue(overviewAtom);
   const refresh = useAtomRefresh(overviewAtom);
+  const canEditNotes = useAtomValue(
+    projectEnvironment.pavraMachineNotes.permissionAtom(session.threadRef.environmentId),
+  );
+  const runNotes = useAtomCommand(projectEnvironment.pavraMachineNotes, { reportFailure: false });
+  const [loadingNotesFor, setLoadingNotesFor] = useState<string | null>(null);
+  const [notesEditor, setNotesEditor] = useState<MachineNotesEditorState | null>(null);
 
   const overview =
     progress._tag === "Success"
@@ -1388,12 +1556,35 @@ function MachinesOverviewPanel({
     unknown: trackCopy.unknown,
   };
 
-  const grouped = overview
-    ? activeTasksByMachine(
-        overview.machines.filter((machine) => machine.state !== "local"),
-        tasks,
-      )
-    : null;
+  const grouped = overview ? activeTasksByMachine(overview.machines, tasks) : null;
+
+  const openNotes = async (machineId: string, machineName: string) => {
+    if (loadingNotesFor !== null) return;
+    setLoadingNotesFor(machineId);
+    const result = await runNotes({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "read",
+        machineId,
+      },
+    });
+    setLoadingNotesFor(null);
+    if (result._tag !== "Success") {
+      if (!isAtomCommandInterrupted(result)) {
+        Dialog.alert(
+          trackCopy.notesLoadError,
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+            gt`Check the connection and try again.`,
+        );
+      }
+      return;
+    }
+    setNotesEditor({
+      machineId,
+      machineName,
+      snapshot: result.value,
+    });
+  };
 
   return (
     <View className="gap-4">
@@ -1504,11 +1695,9 @@ function MachinesOverviewPanel({
                       </View>
                     </View>
                     <View className="flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
-                      {machine.state !== "local" ? (
-                        <Text className="text-xs text-foreground-muted">
-                          {trackCopy.supervisor}
-                        </Text>
-                      ) : null}
+                      <Text className="text-xs text-foreground-muted">
+                        {machine.state === "local" ? trackCopy.localHost : trackCopy.directGateway}
+                      </Text>
                       {machine.lastContactAt ? (
                         <Text className="text-xs text-foreground-muted tabular-nums">
                           {`${trackCopy.lastContact} · ${format(machine.lastContactAt)}`}
@@ -1526,6 +1715,17 @@ function MachinesOverviewPanel({
                       ) : null}
                     </View>
                   </View>
+                  {canEditNotes ? (
+                    <Button
+                      size="compact"
+                      tone="secondary"
+                      icon="doc.text"
+                      label={trackCopy.machineNotes}
+                      loading={loadingNotesFor === machine.id}
+                      disabled={loadingNotesFor !== null}
+                      onPress={() => void openNotes(machine.id, machine.name)}
+                    />
+                  ) : null}
                 </View>
 
                 {orderedActive.length === 0 ? (
@@ -1563,6 +1763,14 @@ function MachinesOverviewPanel({
           ) : null}
         </View>
       )}
+      {notesEditor ? (
+        <MachineNotesSheet
+          key={`${notesEditor.machineId}:${notesEditor.snapshot.revision}`}
+          session={session}
+          editor={notesEditor}
+          onClose={() => setNotesEditor(null)}
+        />
+      ) : null}
     </View>
   );
 }

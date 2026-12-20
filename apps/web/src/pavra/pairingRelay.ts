@@ -9,14 +9,21 @@ import type { MessageResolver } from "../i18n/messages";
 const PAVRA_RELAY_ENDPOINT_ID_PREFIX = "pavra-relay:";
 export const PAVRA_RELAY_DEFAULT_PREFERENCE_KEY = "pavra-relay:https";
 
-type PavraBoundServerConfig = Pick<ServerConfig, "pavraHost" | "pavraMachine"> | null | undefined;
+type PavraBoundServerConfig =
+  | Pick<ServerConfig, "pavraHost" | "pavraNode" | "pavraMachine">
+  | null
+  | undefined;
 
 /**
  * Upstream T3 Connect and hosted app prompts do not apply to a bound Pavra host or machine.
  * Unbound machines keep the original behavior unchanged.
  */
 export function shouldHideUpstreamHostedGuidance(serverConfig: PavraBoundServerConfig): boolean {
-  return serverConfig?.pavraHost !== undefined || serverConfig?.pavraMachine !== undefined;
+  return (
+    serverConfig?.pavraHost !== undefined ||
+    serverConfig?.pavraNode !== undefined ||
+    serverConfig?.pavraMachine !== undefined
+  );
 }
 
 /**
@@ -29,7 +36,9 @@ export function resolvePavraMachineRelayOrigin(
   const raw = (
     serverConfig?.pavraHost !== undefined
       ? serverConfig.pavraHost.relayOrigin
-      : serverConfig?.pavraMachine?.relayOrigin
+      : serverConfig?.pavraNode !== undefined
+        ? serverConfig.pavraNode.relayOrigin
+        : serverConfig?.pavraMachine?.relayOrigin
   )?.trim();
   if (!raw) return null;
 

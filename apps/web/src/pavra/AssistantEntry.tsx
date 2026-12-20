@@ -17,7 +17,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
-import { BookOpenIcon, CheckIcon, ChevronDownIcon, ServerIcon } from "lucide-react";
+import { BookOpenIcon, ChevronDownIcon } from "lucide-react";
 import { useContext, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -30,16 +30,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "~/components/ui/dialog";
-import {
-  Menu,
-  MenuGroup,
-  MenuGroupLabel,
-  MenuItem,
-  MenuItemDetail,
-  MenuItemLabel,
-  MenuPopup,
-  MenuTrigger,
-} from "~/components/ui/menu";
+import { Menu, MenuItem, MenuItemLabel, MenuPopup, MenuTrigger } from "~/components/ui/menu";
 import { SidebarMenuButton } from "~/components/ui/sidebar";
 import { Textarea } from "~/components/ui/textarea";
 import { toastManager } from "~/components/ui/toast";
@@ -53,14 +44,10 @@ import {
   buildMemorySaveRequest,
   buildPersonalMemoryLoadRequest,
   buildPersonalOpenRequest,
-  buildSupervisorMemoryLoadRequest,
-  buildSupervisorOpenRequest,
   classifyMemorySaveResult,
   doesMemorySnapshotMatchTarget,
   isExpectedRoleThread,
   resolvePavraTargets,
-  type PavraAgentRole,
-  type PavraSupervisorTarget,
 } from "./assistantTargets.logic";
 
 interface Props {
@@ -70,7 +57,7 @@ interface Props {
   readonly onOpen?: (ref: ScopedThreadRef) => void | Promise<unknown>;
 }
 
-type BusyKind = "personal" | "supervisor" | "memory" | null;
+type BusyKind = "personal" | "memory" | null;
 
 function useAssistantCommand() {
   const registry = useContext(RegistryContext);
@@ -104,9 +91,7 @@ function useAssistantCommand() {
             ? gt`Could not save memory`
             : input.action === "read"
               ? gt`Could not load memory`
-              : input.role === "supervisor"
-                ? gt`Could not open machine supervisor`
-                : gt`Could not open your assistant`,
+              : gt`Could not open your assistant`,
         description:
           thrownErrorMessage(squashAtomCommandFailure(result), m) ??
           gt`Check the connection and try again.`,
@@ -117,7 +102,6 @@ function useAssistantCommand() {
 }
 
 interface Editor {
-  readonly role: PavraAgentRole;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly label: string;
@@ -131,16 +115,15 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
   const [content, setContent] = useState(snapshot.content);
   const [changed, setChanged] = useState<PavraAssistantSnapshot | null>(null);
   const lines = content.trimEnd().split(/\r\n?|\n/).length;
-  const isSupervisor = editor.role === "supervisor";
   const save = async () => {
     const result = await request(
       editor.environmentId,
-      buildMemorySaveRequest({ role: editor.role, snapshot, content }),
+      buildMemorySaveRequest({ role: "personal", snapshot, content }),
       "memory",
     );
     if (!result) return;
     const outcome = classifyMemorySaveResult({
-      role: editor.role,
+      role: "personal",
       expectedThreadId: editor.threadId,
       expectedId: snapshot.id,
       result,
@@ -148,9 +131,7 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
     if (outcome.kind === "mismatch") {
       toastManager.add({
         type: "error",
-        title: isSupervisor
-          ? gt`Reopen this machine supervisor to edit memory.`
-          : gt`Reopen your personal assistant to edit memory.`,
+        title: gt`Reopen your personal assistant to edit memory.`,
       });
       return;
     }
@@ -171,12 +152,10 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
       <DialogPopup className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>
-            {isSupervisor ? <T>Supervisor memory</T> : <T>Assistant memory</T>}
+            <T>Assistant memory</T>
           </DialogTitle>
           <DialogDescription>
-            {isSupervisor
-              ? gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with this machine's supervisor on your next message.`
-              : gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with the selected model on your next message.`}
+            {gt`Saved on ${{ computer: editor.label }}. Pavra shares these notes with the selected model on your next message.`}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -186,12 +165,8 @@ function MemoryDialog({ editor, close }: { readonly editor: Editor; readonly clo
               value={content}
               disabled={busy}
               maxLength={PAVRA_MEMORY_CHARS}
-              placeholder={
-                isSupervisor
-                  ? gt`What should this machine supervisor remember?`
-                  : gt`What should Pavra remember about you?`
-              }
-              aria-label={isSupervisor ? gt`Supervisor memory` : gt`Assistant memory`}
+              placeholder={gt`What should Pavra remember about you?`}
+              aria-label={gt`Assistant memory`}
               onChange={(event) => setContent(event.target.value)}
             />
             <div className="flex justify-between gap-2 text-xs text-muted-foreground">
@@ -295,24 +270,6 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
     await navigateTo(scopeThreadRef(target.environmentId, snapshot.threadId));
   };
 
-  const openSupervisor = async (supervisor: PavraSupervisorTarget) => {
-    if (!supervisor.connected) return;
-    const snapshot = await request(
-      supervisor.environmentId,
-      buildSupervisorOpenRequest(),
-      "supervisor",
-    );
-    if (!snapshot) return;
-    if (
-      !isExpectedRoleThread("supervisor", snapshot.threadId) ||
-      snapshot.threadId !== supervisor.supervisorThreadId
-    ) {
-      toastManager.add({ type: "error", title: gt`Could not open machine supervisor` });
-      return;
-    }
-    await navigateTo(scopeThreadRef(supervisor.environmentId, snapshot.threadId));
-  };
-
   const openPersonalMemory = async () => {
     const target = resolved.personalTarget;
     if (!target) return;
@@ -337,7 +294,6 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
       return;
     }
     edit({
-      role: "personal",
       environmentId: target.environmentId,
       threadId: snapshot.threadId,
       label: target.label,
@@ -345,37 +301,8 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
     });
   };
 
-  const openSupervisorMemory = async (supervisor: PavraSupervisorTarget) => {
-    if (!supervisor.connected) return;
-    const load = buildSupervisorMemoryLoadRequest(supervisor);
-    const snapshot = await request(supervisor.environmentId, load.request, "memory");
-    if (!snapshot) return;
-    if (
-      !doesMemorySnapshotMatchTarget({
-        role: "supervisor",
-        snapshot,
-        expectedThreadId: load.expectedThreadId,
-      })
-    ) {
-      toastManager.add({
-        type: "error",
-        title: gt`Reopen this machine supervisor to edit memory.`,
-      });
-      return;
-    }
-    edit({
-      role: "supervisor",
-      environmentId: supervisor.environmentId,
-      threadId: snapshot.threadId,
-      label: supervisor.machineName,
-      snapshot,
-    });
-  };
-
   const logo = <AssistantAvatar className="size-5 rounded-md" />;
   const personalLabel = busyKind === "personal" ? gt`Opening…` : gt`Personal assistant`;
-  const supervisorLabel = busyKind === "supervisor" ? gt`Opening…` : gt`Machine supervisor`;
-  const supervisorsLabel = busyKind === "supervisor" ? gt`Opening…` : gt`Machine supervisors`;
 
   if (placement === "welcome") {
     if (!resolved.personalTarget) return null;
@@ -405,58 +332,12 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
   }
 
   if (placement === "home") {
-    if (!resolved.personalTarget && resolved.connectedSupervisors.length === 0) return null;
-    const onlySupervisor =
-      resolved.connectedSupervisors.length === 1 ? resolved.connectedSupervisors[0] : null;
+    if (!resolved.personalTarget) return null;
     return (
-      <>
-        {resolved.personalTarget ? (
-          <Button size="sm" disabled={disabled || busy} onClick={() => void openPersonal()}>
-            {logo}
-            {personalLabel}
-          </Button>
-        ) : null}
-        {onlySupervisor ? (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={disabled || busy}
-            onClick={() => void openSupervisor(onlySupervisor)}
-          >
-            <ServerIcon />
-            <span>{supervisorLabel}</span>
-            <span className="max-w-28 truncate text-muted-foreground">
-              {onlySupervisor.machineName}
-            </span>
-          </Button>
-        ) : resolved.connectedSupervisors.length > 1 ? (
-          <Menu>
-            <MenuTrigger
-              render={<Button size="sm" variant="outline" disabled={disabled || busy} />}
-            >
-              <ServerIcon />
-              <span>{supervisorsLabel}</span>
-              <ChevronDownIcon />
-            </MenuTrigger>
-            <MenuPopup align="start">
-              <MenuGroup>
-                <MenuGroupLabel>
-                  <T>Machine supervisors</T>
-                </MenuGroupLabel>
-                {resolved.connectedSupervisors.map((machine) => (
-                  <MenuItem
-                    key={machine.environmentId}
-                    onClick={() => void openSupervisor(machine)}
-                  >
-                    <ServerIcon />
-                    <MenuItemLabel>{machine.machineName}</MenuItemLabel>
-                  </MenuItem>
-                ))}
-              </MenuGroup>
-            </MenuPopup>
-          </Menu>
-        ) : null}
-      </>
+      <Button size="sm" disabled={disabled || busy} onClick={() => void openPersonal()}>
+        {logo}
+        {personalLabel}
+      </Button>
     );
   }
 
@@ -469,213 +350,77 @@ export function AssistantEntry({ placement, environmentId, disabled, onOpen }: P
         (resolved.personalTargets.length > 0 && resolved.personalTarget === null);
   const showPersonalRow =
     resolved.mode === "bound" || resolved.personalTarget !== null || pickPersonalMachine;
-  const showSupervisorsRow = resolved.mode === "bound" && resolved.supervisors.length > 0;
-  const onlySupervisor = resolved.supervisors.length === 1 ? resolved.supervisors[0] : null;
-  const directMemorySupervisor = resolved.activeSupervisor?.connected
-    ? resolved.activeSupervisor
-    : resolved.connectedSupervisors.length === 1
-      ? (resolved.connectedSupervisors[0] ?? null)
-      : null;
 
-  if (!showPersonalRow && !showSupervisorsRow && !editor) return null;
+  if (!showPersonalRow && !editor) return null;
 
   return (
     <>
-      {showPersonalRow || showSupervisorsRow ? (
+      {showPersonalRow ? (
         <div className="@container/pavra grid gap-0.5">
-          {showPersonalRow ? (
-            <div className="flex min-w-0 items-center gap-0.5">
-              <SidebarMenuButton
-                isActive={
-                  resolved.personalTarget !== null &&
-                  resolved.activePersonalRoute?.environmentId ===
-                    resolved.personalTarget.environmentId
-                }
-                disabled={!resolved.personalTarget || busy}
-                title={
-                  resolved.coordinatorOffline
-                    ? resolved.offlineCoordinatorName
-                      ? gt`${{ machine: resolved.offlineCoordinatorName }} offline`
-                      : gt`Coordinator offline`
-                    : resolved.mode === "bound" && resolved.personalTarget
-                      ? personalLabel + " · " + resolved.personalTarget.label
-                      : personalLabel
-                }
-                onClick={() => void openPersonal()}
-              >
-                {logo}
-                <span className="min-w-0 flex-1 truncate">{personalLabel}</span>
-                {resolved.coordinatorOffline ? (
-                  <span className="shrink-0 truncate text-xs text-muted-foreground">
-                    <T>Offline</T>
-                  </span>
-                ) : resolved.mode === "bound" && resolved.personalTarget ? (
-                  <span className="max-w-20 shrink-0 truncate text-xs text-muted-foreground @max-[18rem]/pavra:sr-only">
-                    {resolved.personalTarget.label}
-                  </span>
-                ) : null}
-              </SidebarMenuButton>
-              {pickPersonalMachine ? (
-                <Menu>
-                  <MenuTrigger render={<Button size="sm" variant="ghost-muted" disabled={busy} />}>
-                    <span className="max-w-16 truncate">
-                      {resolved.personalTarget?.label ?? gt`Computer`}
-                    </span>
-                    <ChevronDownIcon />
-                  </MenuTrigger>
-                  <MenuPopup>
-                    {resolved.personalTargets.map((entry) => (
-                      <MenuItem
-                        key={entry.environmentId}
-                        onClick={() => select(entry.environmentId)}
-                      >
-                        <MenuItemLabel>{entry.label}</MenuItemLabel>
-                      </MenuItem>
-                    ))}
-                  </MenuPopup>
-                </Menu>
+          <div className="flex min-w-0 items-center gap-0.5">
+            <SidebarMenuButton
+              isActive={
+                resolved.personalTarget !== null &&
+                resolved.activePersonalRoute?.environmentId ===
+                  resolved.personalTarget.environmentId
+              }
+              disabled={!resolved.personalTarget || busy}
+              title={
+                resolved.coordinatorOffline
+                  ? resolved.offlineCoordinatorName
+                    ? gt`${{ machine: resolved.offlineCoordinatorName }} offline`
+                    : gt`Coordinator offline`
+                  : resolved.mode === "bound" && resolved.personalTarget
+                    ? personalLabel + " · " + resolved.personalTarget.label
+                    : personalLabel
+              }
+              onClick={() => void openPersonal()}
+            >
+              {logo}
+              <span className="min-w-0 flex-1 truncate">{personalLabel}</span>
+              {resolved.coordinatorOffline ? (
+                <span className="shrink-0 truncate text-xs text-muted-foreground">
+                  <T>Offline</T>
+                </span>
+              ) : resolved.mode === "bound" && resolved.personalTarget ? (
+                <span className="max-w-20 shrink-0 truncate text-xs text-muted-foreground @max-[18rem]/pavra:sr-only">
+                  {resolved.personalTarget.label}
+                </span>
               ) : null}
-              <Button
-                size="icon-sm"
-                variant="ghost-muted"
-                disabled={!resolved.personalTarget || busy}
-                title={gt`Assistant memory`}
-                aria-label={gt`Assistant memory`}
-                onClick={() => void openPersonalMemory()}
-              >
-                <BookOpenIcon />
-              </Button>
-            </div>
-          ) : null}
-
-          {showSupervisorsRow ? (
-            onlySupervisor ? (
-              <div className="flex min-w-0 items-center gap-0.5">
-                <SidebarMenuButton
-                  isActive={
-                    resolved.activeSupervisor?.environmentId === onlySupervisor.environmentId
-                  }
-                  disabled={!onlySupervisor.connected || busy}
-                  title={supervisorLabel + " · " + onlySupervisor.machineName}
-                  onClick={() => void openSupervisor(onlySupervisor)}
-                >
-                  <ServerIcon />
-                  <span className="min-w-0 flex-1 truncate">{supervisorLabel}</span>
-                  <span className="max-w-20 shrink-0 truncate text-xs text-muted-foreground @max-[18rem]/pavra:sr-only">
-                    {onlySupervisor.connected ? onlySupervisor.machineName : gt`Offline`}
+            </SidebarMenuButton>
+            {pickPersonalMachine ? (
+              <Menu>
+                <MenuTrigger render={<Button size="sm" variant="ghost-muted" disabled={busy} />}>
+                  <span className="max-w-16 truncate">
+                    {resolved.personalTarget?.label ?? gt`Computer`}
                   </span>
-                </SidebarMenuButton>
-                <Button
-                  size="icon-sm"
-                  variant="ghost-muted"
-                  disabled={!onlySupervisor.connected || busy}
-                  title={gt`Supervisor memory (${{ machine: onlySupervisor.machineName }})`}
-                  aria-label={gt`Supervisor memory (${{ machine: onlySupervisor.machineName }})`}
-                  onClick={() => void openSupervisorMemory(onlySupervisor)}
-                >
-                  <BookOpenIcon />
-                </Button>
-              </div>
-            ) : (
-              <div className="flex min-w-0 items-center gap-0.5">
-                <Menu>
-                  <MenuTrigger
-                    render={
-                      <SidebarMenuButton
-                        title={
-                          resolved.activeSupervisor
-                            ? supervisorsLabel + " · " + resolved.activeSupervisor.machineName
-                            : supervisorsLabel
-                        }
-                        isActive={resolved.activeSupervisor !== null}
-                        disabled={resolved.connectedSupervisors.length === 0 || busy}
-                      />
-                    }
-                  >
-                    <ServerIcon />
-                    <span className="min-w-0 flex-1 truncate">{supervisorsLabel}</span>
-                    <span className="max-w-20 shrink-0 truncate text-xs text-muted-foreground @max-[18rem]/pavra:sr-only">
-                      {resolved.activeSupervisor
-                        ? resolved.activeSupervisor.machineName
-                        : String(resolved.connectedSupervisors.length)}
-                    </span>
-                    <ChevronDownIcon className="shrink-0 opacity-70" />
-                  </MenuTrigger>
-                  <MenuPopup align="start">
-                    <MenuGroup>
-                      <MenuGroupLabel>
-                        <T>Machine supervisors</T>
-                      </MenuGroupLabel>
-                      {resolved.supervisors.map((machine) => (
-                        <MenuItem
-                          key={machine.environmentId}
-                          disabled={!machine.connected}
-                          onClick={() => void openSupervisor(machine)}
-                        >
-                          <ServerIcon />
-                          <MenuItemLabel>{machine.machineName}</MenuItemLabel>
-                          {!machine.connected ? (
-                            <MenuItemDetail>{gt`Offline`}</MenuItemDetail>
-                          ) : resolved.activeSupervisor?.environmentId === machine.environmentId ? (
-                            <CheckIcon className="ms-auto size-3.5 text-muted-foreground" />
-                          ) : null}
-                        </MenuItem>
-                      ))}
-                    </MenuGroup>
-                  </MenuPopup>
-                </Menu>
-                {directMemorySupervisor ? (
-                  <Button
-                    size="icon-sm"
-                    variant="ghost-muted"
-                    disabled={!directMemorySupervisor.connected || busy}
-                    title={gt`Supervisor memory (${{ machine: directMemorySupervisor.machineName }})`}
-                    aria-label={gt`Supervisor memory (${{ machine: directMemorySupervisor.machineName }})`}
-                    onClick={() => void openSupervisorMemory(directMemorySupervisor)}
-                  >
-                    <BookOpenIcon />
-                  </Button>
-                ) : (
-                  <Menu>
-                    <MenuTrigger
-                      render={
-                        <Button
-                          size="icon-sm"
-                          variant="ghost-muted"
-                          disabled={resolved.connectedSupervisors.length === 0 || busy}
-                          title={gt`Supervisor memory`}
-                          aria-label={gt`Supervisor memory`}
-                        />
-                      }
-                    >
-                      <BookOpenIcon />
-                    </MenuTrigger>
-                    <MenuPopup align="end">
-                      <MenuGroup>
-                        <MenuGroupLabel>
-                          <T>Supervisor memory</T>
-                        </MenuGroupLabel>
-                        {resolved.connectedSupervisors.map((machine) => (
-                          <MenuItem
-                            key={machine.environmentId}
-                            onClick={() => void openSupervisorMemory(machine)}
-                          >
-                            <BookOpenIcon />
-                            <MenuItemLabel>{machine.machineName}</MenuItemLabel>
-                          </MenuItem>
-                        ))}
-                      </MenuGroup>
-                    </MenuPopup>
-                  </Menu>
-                )}
-              </div>
-            )
-          ) : null}
+                  <ChevronDownIcon />
+                </MenuTrigger>
+                <MenuPopup>
+                  {resolved.personalTargets.map((entry) => (
+                    <MenuItem key={entry.environmentId} onClick={() => select(entry.environmentId)}>
+                      <MenuItemLabel>{entry.label}</MenuItemLabel>
+                    </MenuItem>
+                  ))}
+                </MenuPopup>
+              </Menu>
+            ) : null}
+            <Button
+              size="icon-sm"
+              variant="ghost-muted"
+              disabled={!resolved.personalTarget || busy}
+              title={gt`Assistant memory`}
+              aria-label={gt`Assistant memory`}
+              onClick={() => void openPersonalMemory()}
+            >
+              <BookOpenIcon />
+            </Button>
+          </div>
         </div>
       ) : null}
       {editor ? (
         <MemoryDialog
-          key={`${editor.role}:${editor.environmentId}:${editor.threadId}`}
+          key={`personal:${editor.environmentId}:${editor.threadId}`}
           editor={editor}
           close={() => edit(null)}
         />

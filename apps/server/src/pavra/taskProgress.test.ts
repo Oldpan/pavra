@@ -390,6 +390,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
     expect(tracker.snapshot(personalThread, { members: [] })).toEqual([]);
     const initialMain = tracker.snapshot(personalThread, network);
     expect(initialMain).toEqual([
+      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
       { id: macId, name: "Mac", state: "unknown", lastContactAt: null },
       { id: miniId, name: "Mini", state: "unknown", lastContactAt: null },
     ]);
@@ -401,19 +402,21 @@ describe("taskLedger transitions and taskProgress projections", () => {
     tracker.recordFailure(personalThread, miniId);
     tracker.recordSuccess(personalThread, macId, ts(10));
     expect(tracker.snapshot(personalThread, network)).toEqual([
+      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
       { id: macId, name: "Mac", state: "contacted", lastContactAt: ts(10) },
       { id: miniId, name: "Mini", state: "unreachable", lastContactAt: null },
     ]);
 
     // Other conversations never inherit contact state.
     expect(tracker.snapshot(otherPersonalThread, network)).toEqual([
+      { id: sparkId, name: "Spark", state: "local", lastContactAt: null },
       { id: macId, name: "Mac", state: "unknown", lastContactAt: null },
       { id: miniId, name: "Mini", state: "unknown", lastContactAt: null },
     ]);
 
     tracker.recordFailure(personalThread, macId);
     tracker.recordFailure(personalThread, macId);
-    expect(tracker.snapshot(personalThread, network)[0]).toEqual({
+    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
       id: macId,
       name: "Mac",
       state: "unreachable",
@@ -421,7 +424,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
     });
 
     tracker.recordSuccess(personalThread, macId, ts(25));
-    expect(tracker.snapshot(personalThread, network)[0]).toEqual({
+    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
       id: macId,
       name: "Mac",
       state: "contacted",
@@ -431,13 +434,13 @@ describe("taskLedger transitions and taskProgress projections", () => {
     // Retiring personalThread clears its memory while leaving otherPersonalThread intact.
     tracker.recordSuccess(otherPersonalThread, miniId, ts(30));
     tracker.retire(new Set([personalThread]));
-    expect(tracker.snapshot(personalThread, network)[0]).toEqual({
+    expect(tracker.snapshot(personalThread, network)[1]).toEqual({
       id: macId,
       name: "Mac",
       state: "unknown",
       lastContactAt: null,
     });
-    expect(tracker.snapshot(otherPersonalThread, network)[1]).toEqual({
+    expect(tracker.snapshot(otherPersonalThread, network)[2]).toEqual({
       id: miniId,
       name: "Mini",
       state: "contacted",
@@ -700,8 +703,15 @@ describe("taskLedger transitions and taskProgress projections", () => {
     expect("deliverySources" in supDetails).toBe(false);
   });
 
-  it("prunes only coordinator-local inbox and self-targeted outbox rows while keeping member tasks intact", () => {
+  it("prunes only legacy coordinator-local supervisor inbox rows while keeping direct coordinator and member outbox tasks intact", () => {
     const removedMemberId = taskKey("machine", "removed");
+    const localOutboxRow = makeOutbox({
+      id: taskKey("local-direct-outbox"),
+      machineId: sparkId,
+      status: "working",
+      direct: true,
+      workerName: "spark-worker",
+    });
     const memberRow = makeOutbox({
       id: taskKey("member-row"),
       machineId: macId,
@@ -724,7 +734,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
       version: 1,
       machineId: sparkId,
       inbox: [],
-      outbox: [memberRow, unlinkedRow],
+      outbox: [localOutboxRow, memberRow, unlinkedRow],
     };
     expect(pruneCoordinatorLocalTasks(cleanLedger)).toBe(cleanLedger);
 
@@ -732,11 +742,7 @@ describe("taskLedger transitions and taskProgress projections", () => {
       version: 1,
       machineId: sparkId,
       inbox: [makeInbox({ id: taskKey("stale-local-inbox"), status: "working" })],
-      outbox: [
-        makeOutbox({ id: taskKey("stale-self-outbox"), machineId: sparkId, status: "pending" }),
-        memberRow,
-        unlinkedRow,
-      ],
+      outbox: [localOutboxRow, memberRow, unlinkedRow],
     };
     const pruned = pruneCoordinatorLocalTasks(dirtyLedger);
     expect(pruned).not.toBe(dirtyLedger);

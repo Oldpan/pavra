@@ -26,7 +26,8 @@ type Row = Exclude<SidebarListItem, { kind: "marker" }>;
 type Layout = Parameters<SortingStrategy>[0];
 const isShelfHeader = (item: SidebarListItem | undefined) =>
   item?.kind === "marker" &&
-  (item.marker === "working-header" ||
+  (item.marker === "assistant-header" ||
+    item.marker === "working-header" ||
     item.marker === "snoozed-header" ||
     item.marker === "settled-header");
 
@@ -211,6 +212,7 @@ export function createSidebarSortingStrategy(input: {
     const groups: Record<SidebarSection, Row[]> = {
       pinned: [],
       active: [],
+      assistant: [],
       working: [],
       snoozed: [],
       settled: [],
@@ -229,7 +231,12 @@ export function createSidebarSortingStrategy(input: {
       if (item.kind === "thread" && item.hidden) continue;
       // Rows under a group heading have their own height.
       if (item.kind === "thread" && item.group === undefined) {
-        if (item.section === "pinned" || item.section === "active" || item.section === "working")
+        if (
+          item.section === "pinned" ||
+          item.section === "active" ||
+          item.section === "assistant" ||
+          item.section === "working"
+        )
           cardHeight ??= rects[index]?.height;
         else slimHeight ??= rects[index]?.height;
       }
@@ -296,6 +303,10 @@ export function createSidebarSortingStrategy(input: {
     projected.push(...groups.pinned);
     marker("pinned-divider");
     section("active");
+    if (items.some((item) => item.kind === "marker" && item.marker === "assistant-header")) {
+      marker("assistant-header");
+      projected.push(...groups.assistant);
+    }
     if (items.some((item) => item.kind === "marker" && item.marker === "working-header")) {
       marker("working-header");
       projected.push(...groups.working);
@@ -316,7 +327,10 @@ export function createSidebarSortingStrategy(input: {
       const fallback =
         item.kind === "thread" &&
         item.group === undefined &&
-        (item.section === "pinned" || item.section === "active" || item.section === "working")
+        (item.section === "pinned" ||
+          item.section === "active" ||
+          item.section === "assistant" ||
+          item.section === "working")
           ? cardHeight
           : slimHeight;
       const moved =

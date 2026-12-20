@@ -6,6 +6,9 @@ import {
   CommandId,
   isPavraAgentThread,
   isPavraAssistantProject,
+  isPavraInternalProject,
+  isPavraWorkerProject,
+  isPavraWorkerThread,
   WORKTREE_SETUP_STAGE_ORDER,
   type ChatAttachment,
   type MessageId,
@@ -13,6 +16,7 @@ import {
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
   type OrchestrationV2DelegatedFrom,
+  type OrchestrationV2PavraWorker,
   type OrchestrationV2WorkflowOrigin,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2LinkedSender,
@@ -89,10 +93,29 @@ function isInternalPavraHomeLaunch(input: ThreadLaunchInput): boolean {
     input.linkOrigin === undefined &&
     input.delegatedFrom === undefined &&
     input.workflowRun === undefined &&
+    input.pavraWorker === undefined &&
     input.workspaceStrategy.type === "root" &&
     input.threadId !== undefined &&
     isPavraAgentThread(input.threadId) &&
     isPavraAssistantProject(input.projectId)
+  );
+}
+
+function isInternalPavraWorkerLaunch(input: ThreadLaunchInput): boolean {
+  return (
+    input.createdBy === "agent" &&
+    input.reuseExistingThread !== true &&
+    input.importedNativeThread === undefined &&
+    input.linkOrigin === undefined &&
+    input.delegatedFrom === undefined &&
+    input.workflowRun === undefined &&
+    input.workspaceStrategy.type === "root" &&
+    input.threadId !== undefined &&
+    isPavraWorkerThread(input.threadId) &&
+    input.pavraWorker !== undefined &&
+    (input.pavraWorker.kind === "sandbox"
+      ? isPavraWorkerProject(input.projectId)
+      : !isPavraInternalProject(input.projectId))
   );
 }
 
@@ -160,6 +183,8 @@ export interface ThreadLaunchInput {
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  /** Pavra direct named child worker metadata stamped by PavraTaskEngine. */
+  readonly pavraWorker?: OrchestrationV2PavraWorker;
 }
 
 type PreparationInput = Pick<
@@ -512,7 +537,7 @@ const make = Effect.gen(function* () {
   const checkWorktreeBase: ThreadLaunchService["Service"]["checkWorktreeBase"] = Effect.fn(
     "ThreadLaunchService.checkWorktreeBase",
   )(function* (input) {
-    if (isPavraAssistantProject(input.projectId)) return;
+    if (isPavraInternalProject(input.projectId)) return;
     const strategy = input.workspaceStrategy;
     if (strategy.type !== "worktree") return;
     const commandId = input.commandId;
@@ -1571,10 +1596,14 @@ const make = Effect.gen(function* () {
         isInternalPavraHomeLaunch(request) &&
         (yield* Orchestrator.AllowPavraThreadCreate) &&
         Option.isNone(yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext));
+      const allowPavraWorkerLaunch =
+        isInternalPavraWorkerLaunch(request) && (yield* Orchestrator.AllowPavraThreadCreate);
       if (
         !allowPavraHomeLaunch &&
-        (isPavraAssistantProject(request.projectId) ||
-          (request.threadId !== undefined && isPavraAgentThread(request.threadId)))
+        !allowPavraWorkerLaunch &&
+        (isPavraInternalProject(request.projectId) ||
+          (request.threadId !== undefined && isPavraAgentThread(request.threadId)) ||
+          request.pavraWorker !== undefined)
       ) {
         return yield* mapError(
           request,
@@ -1738,6 +1767,7 @@ const make = Effect.gen(function* () {
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+              ...(input.pavraWorker === undefined ? {} : { pavraWorker: input.pavraWorker }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
               ...(initialMessage === undefined

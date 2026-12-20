@@ -214,11 +214,26 @@ describe("pavra machine", () => {
           });
           expect(clearedProjects.json.projects).toEqual([]);
 
-          // Coordinator rejects projects command.
-          const coordProjectsExit = yield* runForExit(
+          // Coordinator symmetrically accepts projects grants (2-tier direct workers).
+          const coordProjects = yield* runAndCaptureJson(
+            runCli([
+              "machine",
+              "projects",
+              "--base-dir",
+              coordinatorHome,
+              "--project",
+              "proj-coord",
+            ]),
+          );
+          expect(coordProjects.json.projects).toEqual(["proj-coord"]);
+          const coordWildcard = yield* runAndCaptureJson(
             runCli(["machine", "projects", "--base-dir", coordinatorHome, "--project", "*"]),
           );
-          expect(Exit.isFailure(coordProjectsExit)).toBe(true);
+          expect(coordWildcard.json.projects).toEqual(["*"]);
+          const coordCleared = yield* runAndCaptureJson(
+            runCli(["machine", "projects", "--base-dir", coordinatorHome]),
+          );
+          expect(coordCleared.json.projects).toEqual([]);
 
           // Toggle coordinator-brokered client pairing on member (stored in sibling policy file so
           // pavra-network.json stays unchanged and rollback-compatible).

@@ -2,7 +2,7 @@ import {
   CommandId,
   EventId,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   threadMoveMessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -140,7 +140,7 @@ const make = Effect.gen(function* () {
   const importThread: ThreadImportService["Service"]["importThread"] = Effect.fn(
     "ThreadImportService.importThread",
   )(function* (input) {
-    if (isPavraAssistantProject(input.projectId) || isPavraAgentThread(input.source.threadId)) {
+    if (isPavraInternalProject(input.projectId) || isPavraAgentThread(input.source.threadId)) {
       return yield* new ThreadImportReservedBoundaryError({
         projectId: input.projectId,
         sourceThreadId: input.source.threadId,

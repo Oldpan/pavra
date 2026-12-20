@@ -93,6 +93,7 @@ export class PavraAssistant extends Context.Service<
     readonly features: () => Pick<
       ClientServerConfig,
       | "pavraHost"
+      | "pavraNode"
       | "pavraMachine"
       | "pavraAssistant"
       | "pavraWorkspace"
@@ -224,7 +225,6 @@ export const make = Effect.gen(function* () {
   const workspaceChanges = yield* PubSub.sliding<WorkspaceBroadcast>(64);
   let workspaceSeq = 0;
   let personalProjectId: Binding["projectId"] | null = null;
-  let supervisor: Binding | null = null;
   // One permit for the server, shared by every socket and device.
   const serial = yield* Semaphore.make(1);
 
@@ -418,10 +418,7 @@ export const make = Effect.gen(function* () {
     }
     const home = assistantHome(config.stateDir, role);
     const binding = yield* files(home.readBinding);
-    if (
-      !binding?.launched ||
-      (role === "supervisor" && supervisor?.threadId !== binding.threadId)
-    ) {
+    if (!binding?.launched || role === "supervisor") {
       return yield* failed("This machine has no active binding for that role.");
     }
     const project = yield* projects.getById(binding.projectId);
@@ -1223,9 +1220,10 @@ export const make = Effect.gen(function* () {
   );
 
   // Startup precedes client writes. A legacy thread's creation model alone is only a placeholder.
+  // 2-tier gateway: member machines no longer auto-provision a supervisor LLM thread, while
+  // staying crash-safe if historical `pavra-supervisor-*` threads exist in SQLite.
   const provision = Effect.gen(function* () {
     if (network?.role === "member") {
-      supervisor = yield* open("supervisor", network.name + " · Supervisor");
       return;
     }
     const binding = yield* resolve("personal").pipe(Effect.option);
@@ -1315,18 +1313,20 @@ export const make = Effect.gen(function* () {
               sideChatTasks: true as const,
               routines: true as const,
               deliveries: true as const,
+              directWorkers: true as const,
+              machineNotes: true as const,
             },
           }
-        : network?.role === "member" && supervisor
+        : network?.role === "member"
           ? {
-              pavraMachine: {
+              pavraNode: {
                 role: "member" as const,
                 id: network.id,
                 name: network.name,
-                supervisorThreadId: supervisor.threadId,
                 relayOrigin: network.origin,
-                taskProgress: true as const,
                 directDeliveries: true as const,
+                directWorkers: true as const,
+                machineNotes: true as const,
               },
             }
           : {}),

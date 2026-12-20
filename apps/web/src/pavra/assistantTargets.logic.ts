@@ -15,7 +15,10 @@ import {
 
 export type PavraAgentRole = "personal" | "supervisor";
 
-type PavraTargetServerConfig = Pick<ServerConfig, "pavraAssistant" | "pavraHost" | "pavraMachine">;
+type PavraTargetServerConfig = Pick<
+  ServerConfig,
+  "pavraAssistant" | "pavraHost" | "pavraNode" | "pavraMachine"
+>;
 
 export interface PavraEnvironmentCandidate {
   readonly environmentId: EnvironmentId;
@@ -72,6 +75,11 @@ function resolveMemberMachine(config: PavraTargetServerConfig | null) {
   return config.pavraMachine?.role === "member" ? config.pavraMachine : null;
 }
 
+function isBoundMemberNode(config: PavraTargetServerConfig | null): boolean {
+  if (!config || config.pavraHost !== undefined) return false;
+  return config.pavraNode !== undefined || config.pavraMachine?.role === "member";
+}
+
 export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPavraTargets {
   const activePersonalRoute =
     input.route?.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX) &&
@@ -83,8 +91,7 @@ export function resolvePavraTargets(input: ResolvePavraTargetsInput): ResolvedPa
 
   const boundEntries = input.environments.filter(
     (entry) =>
-      resolveCoordinatorHost(entry.serverConfig) !== null ||
-      resolveMemberMachine(entry.serverConfig) !== null,
+      resolveCoordinatorHost(entry.serverConfig) !== null || isBoundMemberNode(entry.serverConfig),
   );
 
   if (boundEntries.length > 0) {

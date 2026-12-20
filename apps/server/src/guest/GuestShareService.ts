@@ -9,7 +9,7 @@ import {
   type GuestShareCreateResult,
   GuestShareId,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   type GuestRedeemRequest,
   type GuestStreamEvent,
   type GuestSubmitRequest,
@@ -347,7 +347,7 @@ const make = Effect.gen(function* () {
     if (
       !(yield* sharingEnabled) ||
       isPavraAgentThread(thread.id) ||
-      isPavraAssistantProject(thread.projectId) ||
+      isPavraInternalProject(thread.projectId) ||
       !share ||
       share.id !== claims.value.shareId ||
       thread.archivedAt !== null ||

@@ -3,7 +3,7 @@ import {
   type EnvironmentId,
   GitRefName,
   linkOriginIsFenced,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   MessageId,
   type ModelSelection,
   ThreadId,
@@ -224,7 +224,7 @@ const readToolProject = Effect.fn("mcp.readToolProject")(function* (
   projects: Project.ProjectService["Service"],
   projectId: ProjectId,
 ) {
-  const result = isPavraAssistantProject(projectId)
+  const result = isPavraInternalProject(projectId)
     ? Option.none()
     : yield* projects.getById(projectId).pipe(Effect.mapError(unavailable));
   if (Option.isNone(result)) {

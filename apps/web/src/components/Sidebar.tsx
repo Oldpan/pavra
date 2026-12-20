@@ -58,6 +58,7 @@ import {
   threadSearchSubject,
   type ShownOrder,
 } from "@t3tools/client-runtime/state/thread-search";
+import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
@@ -419,6 +420,7 @@ const REVEAL_ROW_CLASS_NAME =
 const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
 const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
 const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
+const ASSISTANT_TASKS_SHELF_EXPANDED_KEY = "t3code:sidebar:assistant-tasks-expanded";
 
 const inboxReturns = createInboxReturnTracker();
 
@@ -538,6 +540,11 @@ function useSidebarThreads(input: {
     false,
     Schema.Boolean,
   );
+  const [assistantTasksShelfExpanded, setAssistantTasksShelfExpanded] = useLocalStorage(
+    ASSISTANT_TASKS_SHELF_EXPANDED_KEY,
+    false,
+    Schema.Boolean,
+  );
   // Shared with the old per-project sidebar, so folders keep their open state.
   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
@@ -566,8 +573,14 @@ function useSidebarThreads(input: {
     clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
 
-  const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
-    partition;
+  const {
+    pinnedThreads,
+    activeThreads,
+    assistantWorkerThreads,
+    workingThreads,
+    snoozedThreads,
+    settledThreads,
+  } = partition;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: resolveOlderSettledScopes({
@@ -578,12 +591,15 @@ function useSidebarThreads(input: {
     visibleCount: settledVisibleCount,
   });
   const shelves = deriveThreadListShelves({
+    assistantWorkerThreads,
     workingThreads,
     snoozedThreads,
     settledThreads,
+    assistantTasksShelfExpanded,
     workingShelfExpanded,
     snoozedShelfExpanded,
     settledShelfExpanded,
+    assistantRouteThreadKey: routeRowThreadKey,
     workingRouteThreadKey: routeRowThreadKey,
     parkedRouteThreadKey: shelfRouteThreadKey,
     settledLimit: settledVisibleCount,
@@ -598,6 +614,7 @@ function useSidebarThreads(input: {
     settledCount,
     hiddenSettledCount,
     renderedSettledThreads,
+    visibleAssistantWorkerThreads,
     visibleSnoozedThreads,
     visibleWorkingThreads,
   } = shelves;
@@ -633,6 +650,7 @@ function useSidebarThreads(input: {
     ...(projectFolders === null
       ? activeThreads
       : projectFolders.flatMap((folder) => folder.threads)),
+    ...visibleAssistantWorkerThreads,
     ...visibleWorkingThreads,
     ...visibleSnoozedThreads,
     ...renderedSettledThreads,
@@ -641,6 +659,7 @@ function useSidebarThreads(input: {
   for (const [list, section] of [
     [pinnedThreads, "pinned"],
     [activeThreads, "active"],
+    [assistantWorkerThreads, "assistant"],
     [workingThreads, "working"],
     [snoozedThreads, "snoozed"],
     [settledThreads, "settled"],
@@ -653,6 +672,7 @@ function useSidebarThreads(input: {
     searchableThreads: [
       ...pinnedThreads,
       ...activeThreads,
+      ...assistantWorkerThreads,
       ...workingThreads,
       ...snoozedThreads,
       ...settledThreads,
@@ -673,6 +693,8 @@ function useSidebarThreads(input: {
     toggleSnoozedShelf: () => setSnoozedShelfExpanded((value) => !value),
     workingShelfExpanded,
     toggleWorkingShelf: () => setWorkingShelfExpanded((value) => !value),
+    assistantTasksShelfExpanded,
+    toggleAssistantTasksShelf: () => setAssistantTasksShelfExpanded((value) => !value),
     projectFolders,
     toggleProjectFolder: (group: SidebarProjectSnapshot) => {
       const keys = sidebarFolderExpansionKeys(group);
@@ -685,6 +707,7 @@ function useSidebarThreads(input: {
         return next;
       }),
     renderedSettledThreads,
+    visibleAssistantWorkerThreads,
     visibleSnoozedThreads,
     visibleWorkingThreads,
     orderedThreadKeys: orderedThreads.map(threadShellKey),
@@ -802,6 +825,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
             preferredIds: optimisticDrop.order,
             getId: threadShellKey,
           }),
+    assistantWorkerThreads: partition.assistantWorkerThreads,
     workingThreads: partition.workingThreads,
     snoozedThreads: partition.snoozedThreads,
     settledThreads: partition.settledThreads,
@@ -1401,6 +1425,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     pinnedThreads,
     draggableThreadKeys,
     activeThreads,
+    assistantWorkerThreads,
     workingThreads,
     snoozedThreads,
     settledThreads,
@@ -1418,10 +1443,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     toggleSnoozedShelf,
     workingShelfExpanded,
     toggleWorkingShelf,
+    assistantTasksShelfExpanded,
+    toggleAssistantTasksShelf,
     projectFolders,
     toggleProjectFolder,
     toggleProjectFolderShowAll,
     renderedSettledThreads,
+    visibleAssistantWorkerThreads,
     visibleSnoozedThreads,
     visibleWorkingThreads,
     orderedThreadKeys: allOrderedThreadKeys,
@@ -2443,6 +2471,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       !hasProjectFolders &&
       pinnedThreads.length +
         activeThreads.length +
+        assistantWorkerThreads.length +
         workingThreads.length +
         snoozedThreads.length +
         settledCount ===
@@ -2457,6 +2486,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const activeRows = rowsOf(activeThreads, "active");
     items.push({ kind: "marker", marker: "active-placeholder" });
     items.push(...activeRows);
+    if (assistantWorkerThreads.length > 0) {
+      items.push({ kind: "marker", marker: "assistant-header" });
+      items.push(...rowsOf(visibleAssistantWorkerThreads, "assistant"));
+    }
     if (workingThreads.length > 0) {
       items.push({ kind: "marker", marker: "working-header" });
       items.push(...rowsOf(visibleWorkingThreads, "working"));
@@ -2519,6 +2552,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
   const listMotionPass = { layoutKey: listMotionLayoutKey, animate: listMotionAnimate };
   const shelfLayoutKey = [
+    assistantTasksShelfExpanded,
     workingShelfExpanded,
     snoozedShelfExpanded,
     settledShelfExpanded,
@@ -3908,7 +3942,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         scopeThreadRef(thread.environmentId, thread.id),
                       );
                       const isCard =
-                        section === "active" || section === "pinned" || section === "working";
+                        section === "active" ||
+                        section === "pinned" ||
+                        section === "assistant" ||
+                        section === "working";
                       const outline = outlines.get(threadKey);
                       const rowVariant = outline
                         ? "outline"
@@ -4241,12 +4278,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             />,
                           );
                           break;
+                        case "assistant-header":
+                          items.push(
+                            <SidebarSectionHeader
+                              key="assistant-shelf-header"
+                              marker="assistant-header"
+                              className="mt-auto"
+                              label={pavraTaskCopy(messages).assistantTasks}
+                              count={assistantWorkerThreads.length}
+                              toggle={{
+                                expanded: assistantTasksShelfExpanded,
+                                onToggle: toggleAssistantTasksShelf,
+                              }}
+                            />,
+                          );
+                          break;
                         case "working-header":
                           items.push(
                             <SidebarSectionHeader
                               key="working-shelf-header"
                               marker="working-header"
-                              className="mt-auto"
+                              className={cn(assistantWorkerThreads.length === 0 && "mt-auto")}
                               label={gt({ context: "sidebar section" })`Working`}
                               count={workingThreads.length}
                               toggle={{
@@ -4261,7 +4313,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             <SidebarSectionHeader
                               key="snoozed-shelf-header"
                               marker="snoozed-header"
-                              className={cn(workingThreads.length === 0 && "mt-auto")}
+                              className={cn(
+                                assistantWorkerThreads.length + workingThreads.length === 0 &&
+                                  "mt-auto",
+                              )}
                               label={gt({ context: "sidebar section" })`Snoozed`}
                               count={snoozedThreads.length}
                               toggle={{
@@ -4277,7 +4332,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               key="settled-shelf-header"
                               marker="settled-header"
                               className={cn(
-                                workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
+                                assistantWorkerThreads.length +
+                                  workingThreads.length +
+                                  snoozedThreads.length ===
+                                  0 && "mt-auto",
                               )}
                               label={gt({ context: "sidebar section" })`Settled`}
                               count={settledCount}

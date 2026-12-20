@@ -345,9 +345,10 @@ it.effect(
 
       const coordinatorPrompt = yield* assistantTurnContext(personalTurn);
       expect(coordinatorPrompt).toContain("You are Pavra's personal assistant");
-      expect(coordinatorPrompt).toContain("The assistant host is for coordination only");
-      expect(coordinatorPrompt).toContain("pavra_task machines");
-      expect(coordinatorPrompt).toContain("member supervisor");
+      expect(coordinatorPrompt).toContain("named worker threads");
+      expect(coordinatorPrompt).toContain("no intermediate supervisor layer");
+      expect(coordinatorPrompt).toContain("`machines`");
+      expect(coordinatorPrompt).toContain("machine-notes");
       expect(coordinatorPrompt).toContain("pavra_routine");
       expect(coordinatorPrompt).toContain("Coordinator note");
       expect(coordinatorPrompt).not.toContain("/clear");
@@ -374,7 +375,7 @@ it.effect(
       ).toBe(true);
 
       const standalonePrompt = yield* assistantTurnContext(personalTurn);
-      expect(standalonePrompt).toContain("Machine supervisors are unavailable");
+      expect(standalonePrompt).toContain("Bound machines are unavailable");
       expect(standalonePrompt).not.toContain("pavra_task");
       expect(standalonePrompt).not.toContain("STALE_SUPERVISOR_SECRET");
 

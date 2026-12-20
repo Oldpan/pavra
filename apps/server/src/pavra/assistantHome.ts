@@ -9,6 +9,8 @@ import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   PAVRA_SIDE_CHAT_PREFIX,
+  PAVRA_WORKER_PROJECT_PREFIX,
+  PAVRA_WORKER_THREAD_PREFIX,
   PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_LINES,
   ProjectId,
@@ -149,6 +151,35 @@ export async function sideChatHome(
   const owner = NodePath.join(chats, binding.id);
   const directory = NodePath.join(owner, id);
   for (const path of [root, chats, owner, directory]) await ensureLocalDirectory(path, create);
+  return directory;
+}
+
+const HEX_64 = /^[a-f0-9]{64}$/;
+
+export function workerProjectId(workerId: string): ProjectId {
+  return ProjectId.make(PAVRA_WORKER_PROJECT_PREFIX + workerId);
+}
+
+export function workerThreadId(workerId: string): ThreadId {
+  return ThreadId.make(PAVRA_WORKER_THREAD_PREFIX + workerId);
+}
+
+/**
+ * Isolated 0o700 working directory for a project-less ("sandbox") direct named worker thread.
+ * Reuses the exact `sideChatHome` directory-by-directory O_NOFOLLOW/lstat verification pattern.
+ */
+export async function workerHome(
+  stateDir: string,
+  workerId: string,
+  create = false,
+): Promise<string> {
+  if (!HEX_64.test(workerId)) {
+    throw new AssistantFileError({ message: "Invalid worker identifier." });
+  }
+  const root = NodePath.join(stateDir, "pavra");
+  const workers = NodePath.join(root, "workers");
+  const directory = NodePath.join(workers, workerId);
+  for (const path of [root, workers, directory]) await ensureLocalDirectory(path, create);
   return directory;
 }
 

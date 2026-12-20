@@ -36,20 +36,18 @@ import {
   buildMemoryReadRequest,
   buildMemorySaveRequest,
   buildPersonalOpenRequest,
-  buildSupervisorOpenRequest,
   classifyMemorySaveResult,
   doesMemorySnapshotMatchTarget,
   isExpectedRoleThread,
   resolveMobilePavraTargets,
   resolveMobileThreadMemoryTarget,
-  type MobilePavraSupervisorTarget,
   type MobilePavraThreadMemoryTarget,
   type PavraAgentRole,
 } from "./assistantTargets.logic";
 
 export { resolveMobileThreadMemoryTarget };
 
-type BusyKind = "personal" | "supervisor" | "memory" | null;
+type BusyKind = "personal" | "memory" | null;
 
 function useAssistantCommand() {
   const gt = useGT();
@@ -75,9 +73,7 @@ function useAssistantCommand() {
           ? gt`Could not save memory`
           : input.action === "read"
             ? gt`Could not load memory`
-            : input.role === "supervisor"
-              ? gt`Could not open machine supervisor`
-              : gt`Could not open your assistant`,
+            : gt`Could not open your assistant`,
         thrownErrorMessage(squashAtomCommandFailure(result), m) ??
           gt`Check the connection and try again.`,
       );
@@ -182,8 +178,6 @@ export function AssistantEntry(props: {
 
   const personalLabel = gt`Personal assistant`;
   const personalAvatar = <AssistantAvatar size={24} />;
-  const supervisorLabel = gt`Machine supervisor`;
-  const supervisorsLabel = gt`Machine supervisors`;
 
   const openPersonal = async (environmentId: EnvironmentId) => {
     const result = await request(
@@ -197,24 +191,6 @@ export function AssistantEntry(props: {
       return;
     }
     props.onOpenThread({ environmentId, threadId: result.threadId });
-  };
-
-  const openSupervisor = async (supervisor: MobilePavraSupervisorTarget) => {
-    if (!supervisor.connected) return;
-    const result = await request(
-      supervisor.environmentId,
-      buildSupervisorOpenRequest(),
-      "supervisor",
-    );
-    if (!result) return;
-    if (
-      !isExpectedRoleThread("supervisor", result.threadId) ||
-      result.threadId !== supervisor.supervisorThreadId
-    ) {
-      Dialog.alert(gt`Could not open machine supervisor`);
-      return;
-    }
-    props.onOpenThread({ environmentId: supervisor.environmentId, threadId: result.threadId });
   };
 
   if (resolved.mode === "standalone") {
@@ -264,12 +240,6 @@ export function AssistantEntry(props: {
       : null;
   const showCoordinatorMenu =
     resolved.coordinators.length > 1 && resolved.personalTargets.length > 0;
-  const singleSupervisor =
-    resolved.visibleSupervisors.length === 1 ? resolved.visibleSupervisors[0] : null;
-  const connectedSupervisorCount = resolved.visibleSupervisors.filter(
-    (entry) => entry.connected,
-  ).length;
-  const count = connectedSupervisorCount;
 
   return (
     <View>
@@ -320,69 +290,6 @@ export function AssistantEntry(props: {
           onPress={() => {}}
         />
       )}
-
-      {resolved.visibleSupervisors.length > 0 ? (
-        <View className="border-t border-border-subtle">
-          {singleSupervisor ? (
-            <ListActionRow
-              icon="server.rack"
-              label={supervisorLabel}
-              detail={
-                singleSupervisor.connected
-                  ? singleSupervisor.machineName
-                  : gt`${{ machine: singleSupervisor.machineName }} offline`
-              }
-              loading={busyKind === "supervisor"}
-              disabled={!singleSupervisor.connected || busy}
-              onPress={() => void openSupervisor(singleSupervisor)}
-            />
-          ) : connectedSupervisorCount === 0 ? (
-            <ListActionRow
-              icon="server.rack"
-              label={supervisorsLabel}
-              detail={gt`Offline`}
-              disabled
-              onPress={() => {}}
-            />
-          ) : (
-            <Menu
-              accessibilityLabel={supervisorsLabel}
-              accessibilityRole="button"
-              title={supervisorsLabel}
-              actions={resolved.visibleSupervisors.map((entry) => ({
-                id: entry.environmentId,
-                title: entry.machineName,
-                subtitle: entry.connected ? undefined : gt`Offline`,
-                attributes: entry.connected ? undefined : { disabled: true },
-              }))}
-              onPressAction={({ nativeEvent }) => {
-                const selected = resolved.visibleSupervisors.find(
-                  (entry) => entry.environmentId === nativeEvent.event && entry.connected,
-                );
-                if (selected) void openSupervisor(selected);
-              }}
-            >
-              <View className="bg-grouped-card">
-                <ListRowLayout
-                  icon="server.rack"
-                  label={supervisorsLabel}
-                  detail={
-                    busyKind === "supervisor"
-                      ? gt`Opening…`
-                      : gt`${plural(
-                          { count },
-                          {
-                            one: part`${{ count }} machine`,
-                            other: part`${{ count }} machines`,
-                          },
-                        )}`
-                  }
-                />
-              </View>
-            </Menu>
-          )}
-        </View>
-      ) : null}
       {familyChatsRow}
     </View>
   );

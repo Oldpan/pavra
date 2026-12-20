@@ -1,26 +1,45 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Realpath verification against protected Pavra roots.
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import {
   CommandId,
+  DEFAULT_MODEL_BY_PROVIDER,
   MessageId,
   OrchestratorMcpFailure,
-  isPavraAssistantProject,
+  PAVRA_TASK_DELIVERIES_MAX,
+  isPavraInternalProject,
+  isProviderAvailable,
+  resolveProjectProviderInstanceEnabled,
+  type ModelSelection,
   type OrchestrationV2Run,
   type PavraTaskDelivery,
+  type PavraTaskPendingAttention,
+  type Project,
   type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ServerConfig } from "../config.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import { AllowPavraThreadCreate } from "../orchestration-v2/Orchestrator.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { initialSelection, PavraAssistant } from "./PavraAssistant.ts";
-import type { AgentRole } from "./assistantHome.ts";
+import {
+  isAssistantFileError,
+  workerHome,
+  workerProjectId,
+  type AgentRole,
+} from "./assistantHome.ts";
+import { collectMachineProbe } from "./machineProbe.ts";
 import {
   isTaskDeliveryError,
   listWorkerDeliverableFileNames,
@@ -29,11 +48,13 @@ import {
   workerDeliveryGuidance,
   type ResolvedDeliveryWorker,
 } from "./taskDelivery.ts";
-import type { DeliverySource, Worker } from "./taskLedger.ts";
+import type { DeliverySource, DirectWorkerRecord, Worker } from "./taskLedger.ts";
 import { summarizeTaskTitle } from "./taskProgress.ts";
 
 export const denied = (message: string) =>
   new OrchestratorMcpFailure({ code: "capability_denied", message });
+const badRequest = (message: string) =>
+  new OrchestratorMcpFailure({ code: "invalid_request", message });
 const modes = { runtimeMode: "approval-required", interactionMode: "default" } as const;
 const isSettled = (run: OrchestrationV2Run) =>
   run.status === "completed" ||
@@ -55,6 +76,51 @@ function currentRun(runs: readonly OrchestrationV2Run[], messageId: MessageId) {
 const command = (key: string) => CommandId.make("pavra-" + key);
 const message = (key: string) => MessageId.make("pavra-message-" + key);
 
+export function formatDirectWorkerPrompt(input: {
+  readonly taskId: string;
+  readonly text: string;
+  readonly verbatimUserExcerpt?: string | undefined;
+  readonly constraints?: readonly string[] | undefined;
+  readonly acceptance?: readonly string[] | undefined;
+}): string {
+  const sections: string[] = [input.text.trim()];
+  if (input.verbatimUserExcerpt?.trim()) {
+    sections.push(`## Verbatim User Request\n${input.verbatimUserExcerpt.trim()}`);
+  }
+  if (input.constraints && input.constraints.length > 0) {
+    sections.push(
+      `## Constraints\n${input.constraints.map((item) => `- ${item.trim()}`).join("\n")}`,
+    );
+  }
+  if (input.acceptance && input.acceptance.length > 0) {
+    sections.push(
+      `## Acceptance Criteria\n${input.acceptance.map((item) => `- ${item.trim()}`).join("\n")}`,
+    );
+  }
+  sections.push(workerDeliveryGuidance(input.taskId));
+  return sections.join("\n\n");
+}
+
+async function isInsideProtectedRoots(
+  workspaceRoot: string,
+  protectedRoots: readonly string[],
+): Promise<boolean> {
+  if (!workspaceRoot.trim()) return true;
+  const resolvedCandidate = NodePath.resolve(workspaceRoot);
+  const realCandidate = await NodeFSP.realpath(resolvedCandidate).catch(() => resolvedCandidate);
+  for (const root of protectedRoots) {
+    const resolvedRoot = NodePath.resolve(root);
+    const realRoot = await NodeFSP.realpath(resolvedRoot).catch(() => resolvedRoot);
+    if (
+      isSameOrInsideProjectPath(resolvedRoot, resolvedCandidate) ||
+      isSameOrInsideProjectPath(realRoot, realCandidate)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const makeNativeTasks = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const assistant = yield* PavraAssistant;
@@ -64,7 +130,11 @@ export const makeNativeTasks = Effect.gen(function* () {
   const launch = yield* ThreadLaunchService;
   const providers = yield* ProviderRegistry;
   const settings = yield* ServerSettingsService;
-  const protectedRoots = [config.stateDir, config.secretsDir] as const;
+  const protectedRoots = [
+    config.stateDir,
+    config.secretsDir,
+    NodePath.join(config.stateDir, "pavra"),
+  ] as const;
 
   const toDeliveryFailure = (cause: unknown) =>
     isTaskDeliveryError(cause)
@@ -76,29 +146,213 @@ export const makeNativeTasks = Effect.gen(function* () {
 
   function allowed(projectId: ProjectId) {
     return (
-      !isPavraAssistantProject(projectId) &&
-      network?.role === "member" &&
+      !isPavraInternalProject(projectId) &&
+      network !== null &&
+      (network.role === "member" || network.role === "coordinator") &&
       (network.projects.includes("*") || network.projects.includes(projectId))
     );
   }
-  const list = Effect.gen(function* () {
-    if (network?.role !== "member") return [];
+
+  const listAuthorizedProjectsWithRoots = Effect.fn("Pavra.listAuthorizedProjects")(function* () {
+    if (!network) return [];
     const rows = yield* projects.listShells();
-    return rows
-      .filter((row) => allowed(row.id) && !row.archivedAt)
-      .map((row) => ({ projectId: row.id, title: row.title }));
+    const result: Array<{
+      readonly projectId: ProjectId;
+      readonly title: string;
+      readonly workspaceRoot: string;
+    }> = [];
+    for (const row of rows) {
+      if (!allowed(row.id) || row.archivedAt !== null) continue;
+      const inProtected = yield* Effect.promise(() =>
+        isInsideProtectedRoots(row.workspaceRoot, protectedRoots),
+      );
+      if (inProtected) continue;
+      result.push({ projectId: row.id, title: row.title, workspaceRoot: row.workspaceRoot });
+    }
+    return result;
   });
+
+  const list = Effect.map(listAuthorizedProjectsWithRoots(), (rows) =>
+    rows.map(({ projectId, title }) => ({ projectId, title })),
+  );
+
+  const probe = Effect.fn("Pavra.probeHost")(function* () {
+    if (!network) {
+      return yield* denied("Bind this machine to a Pavra network first.");
+    }
+    const authorizedProjects = yield* listAuthorizedProjectsWithRoots();
+    const liveProviders = yield* providers.getProviders;
+    const os = yield* HostProcess.Platform;
+    const arch = yield* HostProcess.Architecture;
+    return yield* Effect.tryPromise({
+      try: () =>
+        collectMachineProbe({
+          machineId: network.id,
+          machineName: network.name,
+          role: network.role,
+          os,
+          arch,
+          authorizedProjects,
+          providers: liveProviders,
+        }),
+      catch: () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Could not collect host probe facts.",
+        }),
+    });
+  });
+
   const requireProject = Effect.fn("Pavra.requireProject")(function* (projectId: ProjectId) {
-    if (!allowed(projectId))
-      return yield* denied("The project is not enabled for this supervisor.");
+    if (!allowed(projectId)) {
+      return yield* denied("That project is not authorized for Pavra tasks on this machine.");
+    }
     const project = yield* projects.getById(projectId);
     if (
       Option.isNone(project) ||
       project.value.deletedAt !== null ||
       project.value.archivedAt !== null
-    )
+    ) {
       return yield* denied("Use an active local project.");
+    }
+    const inProtected = yield* Effect.promise(() =>
+      isInsideProtectedRoots(project.value.workspaceRoot, protectedRoots),
+    );
+    if (inProtected) {
+      return yield* denied("Protected Pavra directories cannot be used as task projects.");
+    }
     return project.value;
+  });
+
+  const resolveDirectModelSelection = Effect.fn("Pavra.resolveDirectModelSelection")(function* (
+    projectId: ProjectId,
+    project: Project,
+    kind: "project" | "sandbox",
+    requestedProviderInstanceId: string | undefined,
+    requestedModel: string | undefined,
+  ): Effect.fn.Return<ModelSelection, OrchestratorMcpFailure> {
+    const serverSettings = yield* settings.getSettings.pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not read target machine settings", { cause }),
+      ),
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Could not read target machine settings.",
+          }),
+      ),
+    );
+    const projectSettings = resolveProjectSettings(serverSettings, projectId, project).settings;
+    const liveProviders = yield* providers.getProviders;
+
+    if (requestedProviderInstanceId === undefined && requestedModel === undefined) {
+      return initialSelection(
+        { projectId },
+        projectSettings,
+        liveProviders,
+        DateTime.toEpochMillis(yield* DateTime.now),
+      );
+    }
+
+    const isUsable = (entry: (typeof liveProviders)[number]) =>
+      entry.enabled &&
+      entry.installed &&
+      entry.auth.status !== "unauthenticated" &&
+      isProviderAvailable(entry) &&
+      (kind === "sandbox" ||
+        resolveProjectProviderInstanceEnabled(projectSettings, projectId, entry.instanceId));
+
+    const usable = liveProviders.filter(isUsable);
+
+    if (requestedProviderInstanceId !== undefined) {
+      const target = liveProviders.find(
+        (entry) => entry.instanceId === requestedProviderInstanceId,
+      );
+      if (!target || !isUsable(target)) {
+        return yield* badRequest(
+          `Requested provider "${requestedProviderInstanceId}" is not available on this machine. Never substituting another account.`,
+        );
+      }
+      if (requestedModel !== undefined) {
+        const matched = target.models.find((entry) => entry.slug === requestedModel);
+        if (!matched) {
+          return yield* badRequest(
+            `Requested model "${requestedModel}" is not available on provider "${requestedProviderInstanceId}" on this machine.`,
+          );
+        }
+        return { instanceId: target.instanceId, model: matched.slug };
+      }
+      const defaultSlug =
+        target.models.find((entry) => entry.isDefault && !entry.isCustom)?.slug ??
+        target.models[0]?.slug ??
+        DEFAULT_MODEL_BY_PROVIDER[target.driver];
+      if (!defaultSlug) {
+        return yield* badRequest(
+          `Requested provider "${requestedProviderInstanceId}" has no available models on this machine.`,
+        );
+      }
+      return { instanceId: target.instanceId, model: defaultSlug };
+    }
+
+    // requestedModel !== undefined && requestedProviderInstanceId === undefined
+    const matchingProviders = usable.filter((entry) =>
+      entry.models.some((model) => model.slug === requestedModel),
+    );
+    if (matchingProviders.length === 0) {
+      return yield* badRequest(
+        `Requested model "${requestedModel}" is not available on any enabled provider on this machine.`,
+      );
+    }
+    if (matchingProviders.length === 1) {
+      const only = matchingProviders[0]!;
+      return { instanceId: only.instanceId, model: requestedModel! };
+    }
+    const preferredInstance = projectSettings.defaultModelSelection?.instanceId;
+    const preferredMatch =
+      preferredInstance !== undefined
+        ? matchingProviders.find((entry) => entry.instanceId === preferredInstance)
+        : undefined;
+    if (preferredMatch) {
+      return { instanceId: preferredMatch.instanceId, model: requestedModel! };
+    }
+    return yield* badRequest(
+      `Requested model "${requestedModel}" matches multiple providers (${matchingProviders.map((entry) => entry.instanceId).join(", ")}). Specify providerInstanceId explicitly.`,
+    );
+  });
+
+  const prepareSandboxProject = Effect.fn("Pavra.prepareSandboxProject")(function* (
+    workerId: string,
+  ) {
+    const projectId = workerProjectId(workerId);
+    const workspaceRoot = yield* Effect.tryPromise({
+      try: () => workerHome(config.stateDir, workerId, true),
+      catch: (cause) =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: isAssistantFileError(cause)
+            ? cause.message
+            : "Could not initialize isolated worker directory.",
+        }),
+    });
+    const existing = yield* projects.getById(projectId, { includeDeleted: true });
+    const project = Option.isSome(existing)
+      ? existing.value
+      : (yield* projects.bootstrap({
+          projectId,
+          commandId: CommandId.make("pavra-worker-open-" + workerId),
+          title: "Pavra worker",
+          workspaceRoot,
+        })).project;
+    if (
+      project.id !== projectId ||
+      project.workspaceRoot !== workspaceRoot ||
+      project.deletedAt !== null ||
+      project.archivedAt !== null
+    ) {
+      return yield* denied("Isolated worker sandbox directory is unavailable.");
+    }
+    return { project, workspaceRoot };
   });
 
   const tell = Effect.fn("Pavra.deliver")(function* (
@@ -138,6 +392,154 @@ export const makeNativeTasks = Effect.gen(function* () {
         projectId,
         threadId,
         messageId: message(key),
+        text,
+        attachments: [],
+        mode: "queue",
+        createdBy: "agent",
+        creationSource: "server",
+      })
+      .pipe(Effect.provideService(DispatchModeLimit, modes));
+  });
+
+  const validateDirectDispatch = Effect.fn("Pavra.validateDirectDispatch")(function* (input: {
+    readonly id: string;
+    readonly kind: "project" | "sandbox";
+    readonly projectId?: ProjectId | undefined;
+    readonly requestedProviderInstanceId?: string | undefined;
+    readonly requestedModel?: string | undefined;
+  }) {
+    if (!network) return yield* denied("Bind this machine to a Pavra network first.");
+    const project =
+      input.kind === "project"
+        ? yield* requireProject(input.projectId!)
+        : (yield* prepareSandboxProject(input.id)).project;
+    const modelSelection = yield* resolveDirectModelSelection(
+      project.id,
+      project,
+      input.kind,
+      input.requestedProviderInstanceId,
+      input.requestedModel,
+    );
+    return { project, modelSelection };
+  });
+
+  const startDirectWorker = Effect.fn("Pavra.startDirectWorker")(function* (
+    record: DirectWorkerRecord,
+    preValidated?: { readonly project: Project; readonly modelSelection: ModelSelection },
+  ) {
+    if (!network) return yield* denied("Bind this machine to a Pavra network first.");
+    const { project, modelSelection } =
+      preValidated ??
+      (yield* validateDirectDispatch({
+        id: record.id,
+        kind: record.kind,
+        ...(record.kind === "project" ? { projectId: record.projectId } : {}),
+        ...(record.requestedProviderInstanceId !== undefined
+          ? { requestedProviderInstanceId: record.requestedProviderInstanceId }
+          : {}),
+        ...(record.requestedModel !== undefined ? { requestedModel: record.requestedModel } : {}),
+      }));
+    const commandId = command(record.activeRequestKey);
+    const existing = yield* threads.getThreadShell(record.threadId);
+    if (existing || (yield* threads.hasReceipt(commandId))) {
+      if (
+        existing?.projectId === project.id &&
+        existing.worktreePath === null &&
+        (yield* threads.hasReceipt(commandId))
+      ) {
+        const { runs } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
+        if (currentRun(runs, message(record.activeRequestKey))) return;
+      }
+      return yield* denied("An earlier worker launch needs review. No second worker was started.");
+    }
+    const brief = formatDirectWorkerPrompt({
+      taskId: record.id,
+      text: record.text,
+      verbatimUserExcerpt: record.verbatimUserExcerpt,
+      constraints: record.constraints,
+      acceptance: record.acceptance,
+    });
+    const titlePrefix = `@${record.workerName}`;
+    const summary = summarizeTaskTitle(record.text);
+    const title = `${titlePrefix} · ${summary}`.slice(0, 120);
+    yield* launch
+      .launch({
+        threadId: record.threadId,
+        commandId,
+        projectId: project.id,
+        title,
+        titleRenamed: true,
+        modelSelection,
+        ...modes,
+        workspaceStrategy: { type: "root" },
+        createdBy: "agent",
+        creationSource: "server",
+        pavraWorker: {
+          workerName: record.workerName,
+          taskId: record.id,
+          machineId: network.id,
+          kind: record.kind,
+        },
+        initialMessage: {
+          messageId: message(record.activeRequestKey),
+          text: brief,
+          attachments: [],
+        },
+      })
+      .pipe(Effect.provideService(AllowPavraThreadCreate, true));
+  });
+
+  const sendDirectFollowUp = Effect.fn("Pavra.sendDirectFollowUp")(function* (
+    record: DirectWorkerRecord,
+    requestKey: string,
+    text: string,
+  ) {
+    if (!network) return yield* denied("Bind this machine to a Pavra network first.");
+    const shell = yield* threads.getThreadShell(record.threadId);
+    if (
+      !shell ||
+      shell.deletedAt !== null ||
+      shell.projectId !== record.projectId ||
+      shell.worktreePath !== null
+    ) {
+      return yield* denied("Worker thread is no longer available.");
+    }
+    if (record.kind === "project") {
+      yield* requireProject(record.projectId);
+    } else {
+      const sandboxDir = yield* Effect.tryPromise({
+        try: () => workerHome(config.stateDir, record.id, false),
+        catch: () => denied("Isolated worker directory is unavailable."),
+      });
+      const project = yield* projects.getById(record.projectId);
+      if (
+        Option.isNone(project) ||
+        project.value.deletedAt !== null ||
+        project.value.archivedAt !== null ||
+        project.value.workspaceRoot !== sandboxDir
+      ) {
+        return yield* denied("Isolated worker directory is unavailable.");
+      }
+    }
+    if (shell.archivedAt !== null) {
+      yield* threads.dispatch({
+        type: "thread.unarchive",
+        commandId: command("unarchive-" + requestKey),
+        threadId: record.threadId,
+      });
+    }
+    const commandId = command(requestKey);
+    if (yield* threads.hasReceipt(commandId)) {
+      const { runs } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
+      if (currentRun(runs, message(requestKey))) return;
+      return yield* denied("The previous follow-up delivery cannot be confirmed.");
+    }
+    yield* threads
+      .sendToThread({
+        commandId,
+        projectId: record.projectId,
+        threadId: record.threadId,
+        messageId: message(requestKey),
         text,
         attachments: [],
         mode: "queue",
@@ -240,6 +642,206 @@ export const makeNativeTasks = Effect.gen(function* () {
       workspaceRoot: project.value.value.workspaceRoot,
       attachments,
     };
+  });
+
+  // Untraced: shared helper for direct 2-tier worker deliveries (both project and sandbox).
+  const resolveDirectDeliveryWorker = Effect.fnUntraced(function* (
+    record: DirectWorkerRecord,
+  ): Effect.fn.Return<ResolvedDeliveryWorker | null> {
+    if (!record.started) return null;
+    let allowedSandboxRoot: string | undefined;
+    if (record.kind === "project") {
+      if (!allowed(record.projectId)) return null;
+    } else {
+      const sandboxDir = yield* Effect.tryPromise({
+        try: () => workerHome(config.stateDir, record.id, false),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (!sandboxDir) return null;
+      allowedSandboxRoot = sandboxDir;
+    }
+    const project = yield* projects.getById(record.projectId).pipe(Effect.option);
+    if (
+      Option.isNone(project) ||
+      Option.isNone(project.value) ||
+      project.value.value.deletedAt !== null ||
+      project.value.value.archivedAt !== null
+    ) {
+      return null;
+    }
+    if (
+      allowedSandboxRoot !== undefined &&
+      project.value.value.workspaceRoot !== allowedSandboxRoot
+    ) {
+      return null;
+    }
+    const shell = yield* threads.getThreadShell(record.threadId).pipe(Effect.option);
+    if (
+      Option.isNone(shell) ||
+      !shell.value ||
+      shell.value.deletedAt !== null ||
+      shell.value.projectId !== record.projectId ||
+      shell.value.worktreePath !== null
+    ) {
+      return null;
+    }
+    const projection = yield* threads.getThreadProjection(record.threadId).pipe(Effect.option);
+    if (Option.isNone(projection)) return null;
+    const run = currentRun(projection.value.runs, message(record.activeRequestKey));
+    if (!run || !isSettled(run) || run.status === "cancelled" || run.status === "rolled_back") {
+      return null;
+    }
+    const attachments = projection.value.messages.flatMap((m) =>
+      m.runId === run.id && m.role === "assistant" && !m.streaming ? m.attachments : [],
+    );
+    return {
+      request: record.activeRequestKey,
+      threadId: record.threadId,
+      projectId: record.projectId,
+      workspaceRoot: project.value.value.workspaceRoot,
+      attachments,
+      ...(allowedSandboxRoot !== undefined ? { allowedSandboxRoot } : {}),
+    };
+  });
+
+  const inspectDirectWorker = Effect.fn("Pavra.inspectDirectWorker")(function* (
+    record: DirectWorkerRecord,
+  ) {
+    const shell = yield* threads.getThreadShell(record.threadId);
+    if (!shell || shell.deletedAt !== null || shell.projectId !== record.projectId) {
+      return {
+        state: "unavailable" as const,
+        done: true,
+        summary: "Worker thread unavailable.",
+        pendingAttention: undefined as PavraTaskPendingAttention | undefined,
+        deliverableFiles: [] as readonly string[],
+      };
+    }
+    const projection = yield* threads.getThreadProjection(record.threadId);
+    const run = currentRun(projection.runs, message(record.activeRequestKey));
+    if (!run) {
+      return {
+        state: "unconfirmed" as const,
+        done: true,
+        summary: "The worker run could not be confirmed.",
+        pendingAttention: undefined as PavraTaskPendingAttention | undefined,
+        deliverableFiles: [] as readonly string[],
+      };
+    }
+    const reply = projection.messages.findLast(
+      (m) => m.runId === run.id && m.role === "assistant" && !m.streaming,
+    );
+    const done = isSettled(run);
+    let pendingAttention: PavraTaskPendingAttention | undefined;
+    if (!done && run.status === "waiting") {
+      pendingAttention = shell.pendingRuntimeRequest?.kind === "user_input" ? "input" : "approval";
+    }
+    let deliverableFiles: readonly string[] = [];
+    if (done && run.status === "completed" && shell.worktreePath === null) {
+      const resolved = yield* resolveDirectDeliveryWorker(record);
+      if (resolved) {
+        deliverableFiles = yield* Effect.tryPromise({
+          try: () =>
+            listWorkerDeliverableFileNames({
+              taskId: record.id,
+              worker: resolved,
+              attachmentsDir: config.attachmentsDir,
+              protectedRoots,
+            }),
+          catch: () => [] as readonly string[],
+        }).pipe(
+          Effect.map((files) => files.slice(0, PAVRA_TASK_DELIVERIES_MAX)),
+          Effect.orElseSucceed(() => [] as readonly string[]),
+        );
+      }
+    }
+    const summaryText =
+      reply?.text.trim().slice(0, 8000) ||
+      (run.status === "completed"
+        ? "Completed."
+        : run.status === "cancelled"
+          ? "Cancelled."
+          : shell.lastError?.trim().slice(0, 1000) || "Worker run failed.");
+    return {
+      state: run.status,
+      done,
+      summary: summaryText,
+      pendingAttention,
+      deliverableFiles,
+    };
+  });
+
+  const archiveSettledDirectWorker = Effect.fn("Pavra.archiveSettledDirectWorker")(function* (
+    threadId: ThreadId,
+    archiveKey: string,
+  ) {
+    const shell = yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
+    if (
+      !shell ||
+      shell.deletedAt !== null ||
+      shell.archivedAt !== null ||
+      shell.activeRunId !== null
+    ) {
+      return;
+    }
+    yield* threads
+      .dispatch({
+        type: "thread.archive",
+        commandId: command("archive-" + archiveKey),
+        threadId,
+      })
+      .pipe(Effect.ignore);
+  });
+
+  const prepareDirectDeliveries = Effect.fn("Pavra.prepareDirectDeliveries")(function* (
+    record: DirectWorkerRecord,
+    fileNames: readonly string[],
+  ) {
+    if (!network) return yield* denied("Bind this machine to a Pavra network first.");
+    const resolved = yield* resolveDirectDeliveryWorker(record);
+    if (!resolved) {
+      return {
+        deliveries: [] as readonly PavraTaskDelivery[],
+        deliverySources: [] as readonly DeliverySource[],
+      };
+    }
+    return yield* Effect.tryPromise({
+      try: () =>
+        prepareTaskDeliveries({
+          taskId: record.id,
+          fileNames: fileNames.slice(0, PAVRA_TASK_DELIVERIES_MAX),
+          workers: [resolved],
+          attachmentsDir: config.attachmentsDir,
+          protectedRoots,
+        }),
+      catch: toDeliveryFailure,
+    });
+  });
+
+  const readDirectDeliveryChunk = Effect.fn("Pavra.readDirectDeliveryChunk")(function* (input: {
+    readonly record: DirectWorkerRecord;
+    readonly delivery: PavraTaskDelivery;
+    readonly source: DeliverySource;
+    readonly offset: number;
+  }) {
+    if (!network) return yield* denied("Bind this machine to a Pavra network first.");
+    const resolved = yield* resolveDirectDeliveryWorker(input.record);
+    if (!resolved) {
+      return yield* denied("Delivery worker or project is no longer authorized.");
+    }
+    return yield* Effect.tryPromise({
+      try: () =>
+        readVerifiedDeliveryChunk({
+          taskId: input.record.id,
+          delivery: input.delivery,
+          source: input.source,
+          worker: resolved,
+          offset: input.offset,
+          attachmentsDir: config.attachmentsDir,
+          protectedRoots,
+        }),
+      catch: toDeliveryFailure,
+    });
   });
 
   const inspect = Effect.fn("Pavra.inspectWorker")(function* (taskId: string, worker: Worker) {
@@ -431,8 +1033,16 @@ export const makeNativeTasks = Effect.gen(function* () {
 
   return {
     list,
+    probe,
     requireProject,
     tell,
+    validateDirectDispatch,
+    startDirectWorker,
+    sendDirectFollowUp,
+    inspectDirectWorker,
+    archiveSettledDirectWorker,
+    prepareDirectDeliveries,
+    readDirectDeliveryChunk,
     start,
     inspect,
     prepareDeliveries,

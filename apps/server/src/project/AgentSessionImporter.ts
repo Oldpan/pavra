@@ -4,7 +4,7 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   isRuntimeModeAbove,
   AgentSessionImportProjectChangedError,
   AgentSessionImportProjectNotFoundError,
@@ -203,7 +203,7 @@ const make = Effect.gen(function* () {
       path,
       stateDir: serverConfig.stateDir,
       pavraWorkspaceRoots: shells
-        .filter((shell) => isPavraAssistantProject(shell.id))
+        .filter((shell) => isPavraInternalProject(shell.id))
         .map((shell) => shell.workspaceRoot),
     });
   });
@@ -211,7 +211,7 @@ const make = Effect.gen(function* () {
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
   ) {
-    if (isPavraAssistantProject(input.projectId)) {
+    if (isPavraInternalProject(input.projectId)) {
       return yield* new AgentSessionImportProjectNotFoundError({ projectId: input.projectId });
     }
     const project = yield* projects.getById(input.projectId).pipe(
@@ -224,7 +224,7 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
-    if (isPavraAssistantProject(project.id)) {
+    if (isPavraInternalProject(project.id)) {
       return yield* new AgentSessionImportProjectNotFoundError({ projectId: input.projectId });
     }
     const protectedRoots = yield* loadPavraProtectedRoots();
@@ -361,7 +361,7 @@ const make = Effect.gen(function* () {
           if (Option.isSome(existing)) {
             if (
               isPavraAgentThread(existing.value.thread.id) ||
-              isPavraAssistantProject(existing.value.thread.projectId)
+              isPavraInternalProject(existing.value.thread.projectId)
             ) {
               return yield* new AgentSessionReservedWorkspaceError({
                 projectId: input.projectId,
@@ -613,7 +613,7 @@ const make = Effect.gen(function* () {
     }
     const readThread = orchestrator.getThreadRecords(input.threadId, ["providerThreads", "runs"]);
     const records = yield* readThread;
-    if (isPavraAssistantProject(records.thread.projectId)) {
+    if (isPavraInternalProject(records.thread.projectId)) {
       return yield* new AgentSessionImportReservedTargetError({
         threadId: input.threadId,
         projectId: records.thread.projectId,
@@ -657,7 +657,7 @@ const make = Effect.gen(function* () {
           const current = yield* readThread;
           if (
             isPavraAgentThread(current.thread.id) ||
-            isPavraAssistantProject(current.thread.projectId) ||
+            isPavraInternalProject(current.thread.projectId) ||
             !isNativeHistoryPending({
               historyOrigin: current.thread.historyOrigin,
               hasRun: current.runs.length > 0,

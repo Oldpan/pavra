@@ -368,6 +368,7 @@ function makeHarness(options: {
         return Effect.succeed(details);
       }),
     overview: () => Effect.die("unused in routine tests"),
+    machineNotes: () => Effect.die("unused in routine tests"),
     readDelivery: () => Effect.die("unused in routine tests"),
   };
 
@@ -514,38 +515,47 @@ describe("PavraRoutines service", () => {
         }
 
         // Coordinator rejects supervisor, ordinary project and unknown threads without falling back,
-        // and rejects targeting the coordinator host itself (member-only targets).
+        // while allowing coordinator self-target routines in the 2-tier architecture.
+        const selfStateDir = yield* Effect.promise(makeTempStateDir);
+        const selfH = makeHarness({ stateDir: selfStateDir });
+        const { service: selfService } = yield* selfH.buildRoutinesWithManualScheduler();
+        const selfProposal = yield* selfService.propose(MAIN_THREAD, {
+          machineId: SPARK_ID,
+          text: "Local Spark check",
+          schedule,
+          requestId: "self-propose-1",
+        });
+        expect(selfProposal.machineId).toBe(SPARK_ID);
+        expect(selfProposal.machineName).toBe("Spark");
+        yield* selfService.update({
+          threadId: MAIN_THREAD,
+          revision: 1,
+          change: { action: "decide", id: selfProposal.id, decision: "dismiss" },
+        });
+        const selfSaved = yield* selfService.update({
+          threadId: MAIN_THREAD,
+          revision: 2,
+          change: {
+            action: "save",
+            id: ROUTINE_1,
+            machineId: SPARK_ID,
+            text: "Local Spark routine",
+            schedule,
+            confirmed: true,
+          },
+        });
+        expect(selfSaved.items).toHaveLength(1);
+        expect(selfSaved.items[0]!.machineId).toBe(SPARK_ID);
+        yield* selfService.update({
+          threadId: MAIN_THREAD,
+          revision: selfSaved.revision,
+          change: { action: "remove", id: ROUTINE_1 },
+        });
+
         const stateDir = yield* Effect.promise(makeTempStateDir);
         const h = makeHarness({ stateDir });
         const { service, registered } = yield* h.buildRoutinesWithManualScheduler();
         expect(registered.map((entry) => entry.name)).toEqual(["pavra.routines"]);
-
-        expect(
-          yield* Effect.isFailure(
-            service.propose(MAIN_THREAD, {
-              machineId: SPARK_ID,
-              text: "Self propose rejected",
-              schedule,
-              requestId: "self-propose-1",
-            }),
-          ),
-        ).toBe(true);
-        expect(
-          yield* Effect.isFailure(
-            service.update({
-              threadId: MAIN_THREAD,
-              revision: 0,
-              change: {
-                action: "save",
-                id: ROUTINE_1,
-                machineId: SPARK_ID,
-                text: "Self save rejected",
-                schedule,
-                confirmed: true,
-              },
-            }),
-          ),
-        ).toBe(true);
 
         for (const badThread of [SUPERVISOR_THREAD, ORDINARY_THREAD]) {
           expect(yield* Effect.isFailure(firstSnapshot(service, badThread))).toBe(true);
@@ -716,19 +726,17 @@ describe("PavraRoutines service", () => {
           repeat: "daily",
         };
 
-        // Coordinator self and unknown/unbound machines are rejected at proposal time.
-        for (const disallowedMachineId of [SPARK_ID, UNKNOWN_MACHINE_ID]) {
-          expect(
-            yield* Effect.isFailure(
-              service.propose(MAIN_THREAD, {
-                machineId: disallowedMachineId,
-                text: "Check logs",
-                schedule,
-                requestId: `req-bad-${disallowedMachineId.slice(0, 6)}`,
-              }),
-            ),
-          ).toBe(true);
-        }
+        // Unknown/unbound machines are rejected at proposal time.
+        expect(
+          yield* Effect.isFailure(
+            service.propose(MAIN_THREAD, {
+              machineId: UNKNOWN_MACHINE_ID,
+              text: "Check logs",
+              schedule,
+              requestId: `req-bad-${UNKNOWN_MACHINE_ID.slice(0, 6)}`,
+            }),
+          ),
+        ).toBe(true);
 
         // Propose creates pending review only (never self-confirms or arms Scheduler).
         const p1 = yield* service.propose(MAIN_THREAD, {
@@ -1813,8 +1821,8 @@ describe("PavraRoutines service", () => {
           receipts: [],
         });
 
-        // Path A: scheduler tick runs first on restart -> cleans self records before any dispatch,
-        // runs only the bound member, auto-pauses the revoked member, leaves SPACE untouched.
+        // Path A: scheduler tick runs on restart -> dispatches both coordinator-local and bound member routines,
+        // auto-pauses the revoked member, leaves SPACE untouched.
         const tickDir = yield* Effect.promise(makeTempStateDir);
         yield* Effect.promise(() =>
           routinesStore(tickDir).write({ id: BINDING_ID }, makeLegacyFile()),
@@ -1824,17 +1832,18 @@ describe("PavraRoutines service", () => {
           yield* tickHarness.buildRoutinesWithManualScheduler();
         yield* tickReg[0]!.run;
 
-        expect(tickHarness.runCalls).toHaveLength(1);
-        expect(tickHarness.runCalls[0]).toMatchObject({
-          threadId: MAIN_THREAD,
-          input: { action: "notify", machineId: MAC_ID, text: "Due bound member routine" },
-        });
+        expect(tickHarness.runCalls.map((call) => call.input.machineId).sort()).toEqual(
+          [SPARK_ID, SPARK_ID, MAC_ID].sort(),
+        );
 
         const mainAfterTick = Option.getOrThrow(yield* firstSnapshot(tickService, MAIN_THREAD));
-        expect(mainAfterTick.items.map((item) => item.id).sort()).toEqual([ROUTINE_3, ROUTINE_4]);
-        expect(mainAfterTick.items.every((item) => item.machineId !== SPARK_ID)).toBe(true);
-        expect(mainAfterTick.items.find((item) => item.id === ROUTINE_4)?.runs).toEqual([]);
-        expect(mainAfterTick.proposals.map((p) => p.machineId)).toEqual([MAC_ID]);
+        expect(mainAfterTick.items.map((item) => item.id).sort()).toEqual([
+          ROUTINE_1,
+          ROUTINE_2,
+          ROUTINE_3,
+          ROUTINE_4,
+        ]);
+        expect(mainAfterTick.proposals.map((p) => p.machineId)).toEqual([SPARK_ID, MAC_ID]);
 
         const sideAfterTick = Option.getOrThrow(yield* firstSnapshot(tickService, SIDE_THREAD));
         expect(sideAfterTick.items).toHaveLength(1);
@@ -1851,71 +1860,18 @@ describe("PavraRoutines service", () => {
         expect(spaceAfterTick.revision).toBe(1);
         expect(spaceAfterTick.items).toHaveLength(1);
 
-        const onDisk = yield* Effect.promise(() => routinesStore(tickDir).read({ id: BINDING_ID }));
-        expect(
-          onDisk.routines.some(
-            (row) => row.machineId === SPARK_ID || row.pendingDispatch?.machineId === SPARK_ID,
-          ),
-        ).toBe(false);
-        expect(onDisk.proposals.some((entry) => entry.proposal.machineId === SPARK_ID)).toBe(false);
-
         // Restarting again is strictly idempotent: no revision jumps, no extra dispatches.
         const { service: secondBoot, registered: secondReg } =
           yield* tickHarness.buildRoutinesWithManualScheduler();
         yield* secondReg[0]!.run;
-        expect(tickHarness.runCalls).toHaveLength(1);
+        expect(tickHarness.runCalls).toHaveLength(3);
         expect(Option.getOrThrow(yield* firstSnapshot(secondBoot, MAIN_THREAD))).toEqual(
           mainAfterTick,
         );
         expect(Option.getOrThrow(yield* firstSnapshot(secondBoot, SPACE_THREAD)).revision).toBe(1);
 
-        // Path B: concurrent subscribe + stale update + unaffected chat update + self propose + scheduler tick on restart.
-        const raceDir = yield* Effect.promise(makeTempStateDir);
-        yield* Effect.promise(() =>
-          routinesStore(raceDir).write({ id: BINDING_ID }, makeLegacyFile()),
-        );
-        const raceHarness = makeHarness({ stateDir: raceDir });
-        const { service: raceService, registered: raceReg } =
-          yield* raceHarness.buildRoutinesWithManualScheduler();
-        const [subSnap, staleMainUpdate, spaceUpdate, selfPropose] = yield* Effect.all(
-          [
-            firstSnapshot(raceService, MAIN_THREAD),
-            raceService
-              .update({
-                threadId: MAIN_THREAD,
-                revision: 3,
-                change: { action: "pause", id: ROUTINE_3 },
-              })
-              .pipe(Effect.result),
-            raceService
-              .update({
-                threadId: SPACE_THREAD,
-                revision: 1,
-                change: { action: "pause", id: ROUTINE_1 },
-              })
-              .pipe(Effect.result),
-            raceService
-              .propose(MAIN_THREAD, {
-                machineId: SPARK_ID,
-                text: "Rejected self proposal",
-                schedule: futureSchedule,
-                requestId: "race-self-1",
-              })
-              .pipe(Effect.result),
-            raceReg[0]!.run,
-          ],
-          { concurrency: "unbounded" },
-        );
-        expect(raceHarness.runCalls.every((call) => call.input.machineId !== SPARK_ID)).toBe(true);
-        expect(Result.isFailure(staleMainUpdate)).toBe(true);
-        expect(Result.isFailure(selfPropose)).toBe(true);
-        expect(Result.isSuccess(spaceUpdate)).toBe(true);
-        const observedMain = Option.getOrThrow(subSnap);
-        expect(observedMain.items.every((item) => item.machineId !== SPARK_ID)).toBe(true);
-        expect(observedMain.proposals.every((p) => p.machineId !== SPARK_ID)).toBe(true);
-
-        // Path C: coordinator with zero bound members cleans legacy self records on subscribe,
-        // keeps revoked member proposals dismissible, and blocks accept/save/propose.
+        // Path B: coordinator with zero remote members still allows coordinator-local routines,
+        // keeps revoked member proposals dismissible, and blocks accepting revoked member proposals.
         const zeroDir = yield* Effect.promise(makeTempStateDir);
         yield* Effect.promise(() =>
           routinesStore(zeroDir).write({ id: BINDING_ID }, makeLegacyFile()),
@@ -1927,8 +1883,7 @@ describe("PavraRoutines service", () => {
         });
         const zeroService = yield* zeroHarness.buildRoutines();
         const zeroMain = Option.getOrThrow(yield* firstSnapshot(zeroService, MAIN_THREAD));
-        expect(zeroMain.items.every((item) => item.machineId !== SPARK_ID)).toBe(true);
-        expect(zeroMain.proposals.every((p) => p.machineId !== SPARK_ID)).toBe(true);
+        expect(zeroMain.items.some((item) => item.machineId === SPARK_ID)).toBe(true);
         const zeroSide = Option.getOrThrow(yield* firstSnapshot(zeroService, SIDE_THREAD));
         expect(zeroSide.proposals).toHaveLength(1);
         expect(

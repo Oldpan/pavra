@@ -77,9 +77,8 @@ export function parseNetwork(
     names.add(label);
     return { ...member, id: machineId, endpoint };
   });
-  // Older profiles could name local projects on a coordinator. Such entries
-  // confer no authority on the personal assistant, even after a host upgrade.
-  const projects = config.role === "member" ? config.projects : [];
+  // Both coordinator and member hosts enforce explicit local project grants for direct workers.
+  const projects = config.projects;
   const allowClientPairing =
     config.role === "member" ? (options?.allowClientPairing ?? true) : false;
   return {

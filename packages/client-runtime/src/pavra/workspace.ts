@@ -1,5 +1,5 @@
 import {
-  isPavraAssistantProject,
+  isPavraInternalProject,
   isPavraPersonalThread,
   isPavraSideChat,
   isPavraTaskSettled,
@@ -100,7 +100,7 @@ export interface AssistantActions {
 export function supportsAssistantWorkspace(
   threadId: string,
   config:
-    | Pick<ServerConfig, "pavraAssistant" | "pavraMachine" | "pavraWorkspace">
+    | Pick<ServerConfig, "pavraAssistant" | "pavraNode" | "pavraMachine" | "pavraWorkspace">
     | null
     | undefined,
 ) {
@@ -108,6 +108,7 @@ export function supportsAssistantWorkspace(
     isPavraPersonalThread(threadId) &&
     config?.pavraAssistant === true &&
     config.pavraWorkspace === true &&
+    config.pavraNode === undefined &&
     config.pavraMachine?.role !== "member"
   );
 }
@@ -336,7 +337,7 @@ export function projectChoices(
         project.archivedAt == null &&
         project.deletedAt == null &&
         !project.isScratch &&
-        !isPavraAssistantProject(project.id),
+        !isPavraInternalProject(project.id),
     )
     .map(({ id, title }) => ({ id, title }));
 }

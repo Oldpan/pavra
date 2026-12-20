@@ -36,6 +36,11 @@ export function pavraTaskCopy(resolve: M = mSource) {
     more: resolve(msg("Show more tasks")),
     less: resolve(msg("Show fewer tasks")),
     workers: resolve(msg("Project threads")),
+    assistantTasks: resolve(msg("Assistant tasks")),
+    waitingApproval: resolve(msg("Waiting for approval")),
+    waitingInput: resolve(msg("Waiting for input")),
+    sandbox: resolve(msg("Sandbox")),
+    openWorker: resolve(msg("Open worker")),
     retry: resolve(msg("Try again")),
   };
 }

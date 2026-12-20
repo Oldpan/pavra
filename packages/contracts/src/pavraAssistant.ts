@@ -6,16 +6,27 @@ export const PAVRA_MEMORY_LINES = 200;
 export const PAVRA_MEMORY_CHARS = 16_000;
 // A UI hint only. The server verifies the stored identity, project, thread and working folder.
 export const PAVRA_ASSISTANT_PROJECT_PREFIX = "pavra-home-";
+export const PAVRA_WORKER_PROJECT_PREFIX = "pavra-worker-";
 export function isPavraAssistantProject(id: string): boolean {
   return id.startsWith(PAVRA_ASSISTANT_PROJECT_PREFIX);
 }
+export function isPavraWorkerProject(id: string): boolean {
+  return id.startsWith(PAVRA_WORKER_PROJECT_PREFIX);
+}
+export function isPavraInternalProject(id: string): boolean {
+  return isPavraAssistantProject(id) || isPavraWorkerProject(id);
+}
 export const PAVRA_ASSISTANT_THREAD_PREFIX = "pavra-assistant-";
 export const PAVRA_SUPERVISOR_THREAD_PREFIX = "pavra-supervisor-";
+export const PAVRA_WORKER_THREAD_PREFIX = "pavra-worker-";
 export function isPavraPersonalThread(id: string): boolean {
   return id.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX);
 }
 export function isPavraAgentThread(id: string): boolean {
   return isPavraPersonalThread(id) || id.startsWith(PAVRA_SUPERVISOR_THREAD_PREFIX);
+}
+export function isPavraWorkerThread(id: string): boolean {
+  return id.startsWith(PAVRA_WORKER_THREAD_PREFIX);
 }
 const role = Schema.optionalKey(Schema.Literals(["personal", "supervisor"]));
 
@@ -69,6 +80,44 @@ export function isPavraTaskSettled(status: PavraTaskStatus) {
 export const PAVRA_TASK_HISTORY_MAX = 12;
 export const PAVRA_TASK_DELIVERIES_MAX = 6;
 export const PAVRA_TASK_DELIVERY_MAX_BYTES = 256 * 1024 * 1024;
+export const PAVRA_WORKER_NAME_MAX = 48;
+export const PavraWorkerName = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(PAVRA_WORKER_NAME_MAX),
+  Schema.isPattern(
+    /^(?!\s)(?!.*\s$)[^\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF/\\]+$/u,
+  ),
+);
+export type PavraWorkerName = typeof PavraWorkerName.Type;
+
+export const PavraWorkerKind = Schema.Literals(["project", "sandbox"]);
+export type PavraWorkerKind = typeof PavraWorkerKind.Type;
+
+export const PavraTaskPendingAttention = Schema.Literals(["approval", "input"]);
+export type PavraTaskPendingAttention = typeof PavraTaskPendingAttention.Type;
+
+export const PavraMachineNotesRequest = Schema.Union([
+  Schema.Struct({
+    action: Schema.Literal("read"),
+    machineId: PavraTaskId,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("save"),
+    machineId: PavraTaskId,
+    revision: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+    content: Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)),
+  }),
+]);
+export type PavraMachineNotesRequest = typeof PavraMachineNotesRequest.Type;
+
+export const PavraMachineNotesSnapshot = Schema.Struct({
+  machineId: PavraTaskId,
+  machineName: Schema.String,
+  content: Schema.String,
+  revision: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  conflict: Schema.Boolean,
+});
+export type PavraMachineNotesSnapshot = typeof PavraMachineNotesSnapshot.Type;
 export const PavraTaskHistoryEntry = Schema.Struct({
   status: PavraTaskStatus,
   at: IsoDateTime,
@@ -124,12 +173,16 @@ export const PavraTaskSummary = Schema.Struct({
   deliveryCount: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: PAVRA_TASK_DELIVERIES_MAX })),
   ),
+  workerName: Schema.optionalKey(PavraWorkerName),
+  workerThreadId: Schema.optionalKey(ThreadId),
+  workerKind: Schema.optionalKey(PavraWorkerKind),
+  pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
 });
 export type PavraTaskSummary = typeof PavraTaskSummary.Type;
 
-// Keep the full request and report out of the live list. Only the owning supervisor
-// can link to its local project threads. Optional metadata lets linked tasks outside
-// the recent summary list render status and history without breaking older clients.
+// Keep the full request and report out of the live list. Optional metadata lets linked
+// tasks outside the recent summary list and 2-tier direct workers render status, worker
+// identity, and history without breaking older clients.
 export const PavraTaskDetails = Schema.Struct({
   id: PavraTaskId,
   machineId: Schema.optionalKey(PavraTaskId),
@@ -141,6 +194,11 @@ export const PavraTaskDetails = Schema.Struct({
   result: Schema.NullOr(taskText),
   workers: Schema.Array(Schema.Struct({ threadId: ThreadId, title: taskTitle })),
   deliveries: Schema.optionalKey(taskDeliveries),
+  workerName: Schema.optionalKey(PavraWorkerName),
+  workerThreadId: Schema.optionalKey(ThreadId),
+  workerProjectId: Schema.optionalKey(ProjectId),
+  workerKind: Schema.optionalKey(PavraWorkerKind),
+  pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
 });
 export type PavraTaskDetails = typeof PavraTaskDetails.Type;
 

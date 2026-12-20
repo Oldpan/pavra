@@ -199,7 +199,7 @@ export function PavraTaskProgressCard(
   props: ScopedThreadRef & {
     readonly serverConfig: Pick<
       ServerConfig,
-      "pavraMachine" | "pavraHost" | "pavraAssistant"
+      "pavraMachine" | "pavraNode" | "pavraHost" | "pavraAssistant"
     > | null;
   },
 ) {
@@ -307,7 +307,12 @@ function TaskList({ threadRef, review }: TaskListProps) {
 
   if (allFinished && !expanded) {
     const latestMachine = latest.machineName ?? copy.unknownMachine;
-    const latestStatus = pavraTaskStatusLabel(latest.status, m);
+    const latestStatus =
+      latest.status === "waiting" && latest.pendingAttention === "approval"
+        ? copy.waitingApproval
+        : latest.status === "waiting" && latest.pendingAttention === "input"
+          ? copy.waitingInput
+          : pavraTaskStatusLabel(latest.status, m);
     const latestTone = pavraTaskStatusTone(latest.status);
     const latestTime = latest.updatedAt ? formatTime(latest.updatedAt) : null;
     const latestDeliveryCount = canDisplayDeliveryCount({
@@ -326,6 +331,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
               accessibilityRole="button"
               accessibilityLabel={[
                 copy.more,
+                latest.workerName ? `@${latest.workerName}` : null,
                 latestMachine,
                 latestStatus,
                 latestDeliveryCount > 0 ? `${wcopy.fileCount} ${latestDeliveryCount}` : null,
@@ -342,6 +348,14 @@ function TaskList({ threadRef, review }: TaskListProps) {
               <View
                 className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT_CLASS[latestTone])}
               />
+              {latest.workerName ? (
+                <Text
+                  numberOfLines={1}
+                  className="max-w-[34%] shrink font-t3-medium text-xs text-foreground"
+                >
+                  @{latest.workerName}
+                </Text>
+              ) : null}
               <Text
                 numberOfLines={1}
                 className="max-w-[42%] shrink font-t3-medium text-xs text-foreground-secondary"
@@ -423,7 +437,12 @@ function TaskList({ threadRef, review }: TaskListProps) {
   const showHeader = !compactToggle && (tasks.length > 1 || (allFinished && expanded));
   const rows = (expanded ? tasks : tasks.slice(0, 1)).map((task, index) => {
     const machineName = task.machineName ?? copy.unknownMachine;
-    const status = pavraTaskStatusLabel(task.status, m);
+    const status =
+      task.status === "waiting" && task.pendingAttention === "approval"
+        ? copy.waitingApproval
+        : task.status === "waiting" && task.pendingAttention === "input"
+          ? copy.waitingInput
+          : pavraTaskStatusLabel(task.status, m);
     const time = task.updatedAt ? formatTime(task.updatedAt) : null;
     const deliveryCount = canDisplayDeliveryCount({
       session: matchingSession,
@@ -439,6 +458,7 @@ function TaskList({ threadRef, review }: TaskListProps) {
         accessibilityRole="button"
         accessibilityLabel={[
           copy.view,
+          task.workerName ? `@${task.workerName}` : null,
           machineName,
           status,
           deliveryCount > 0 ? `${wcopy.fileCount} ${deliveryCount}` : null,
@@ -472,6 +492,13 @@ function TaskList({ threadRef, review }: TaskListProps) {
           <SymbolView name="chevron.right" size={11} tintColorClassName="accent-primary-text" />
         </View>
         <View className="flex-row flex-wrap items-center gap-1.5">
+          {task.workerName ? (
+            <View className="rounded bg-subtle px-1.5 py-0.5">
+              <Text numberOfLines={1} className="font-t3-medium text-2xs text-foreground">
+                @{task.workerName}
+              </Text>
+            </View>
+          ) : null}
           <SymbolView name="server.rack" size={12} tintColorClassName="accent-icon-muted" />
           <Text
             numberOfLines={1}
@@ -479,6 +506,9 @@ function TaskList({ threadRef, review }: TaskListProps) {
           >
             {machineName}
           </Text>
+          {task.workerKind === "sandbox" ? (
+            <Text className="text-2xs text-foreground-muted">{copy.sandbox}</Text>
+          ) : null}
           <PavraTaskStatusBadge status={task.status} label={status} />
           {deliveryCount > 0 ? (
             <View className="shrink-0 flex-row items-center gap-0.5">
@@ -741,15 +771,35 @@ export function PavraTaskSheet({
       >
         {snapshot.hasMachineName || snapshot.status !== null || formattedTime ? (
           <View className="flex-row flex-wrap items-center gap-2">
+            {(task?.workerName ?? details?.workerName) ? (
+              <View className="rounded bg-subtle px-1.5 py-0.5">
+                <Text textRole="footnote" className="font-t3-medium text-foreground">
+                  @{task?.workerName ?? details?.workerName}
+                </Text>
+              </View>
+            ) : null}
             {snapshot.hasMachineName ? (
               <Text textRole="footnote" className="min-w-0 shrink text-foreground-secondary">
                 {snapshot.machineName ?? copy.unknownMachine}
               </Text>
             ) : null}
+            {(task?.workerKind ?? details?.workerKind) === "sandbox" ? (
+              <Text textRole="footnote" className="text-foreground-muted">
+                {copy.sandbox}
+              </Text>
+            ) : null}
             {snapshot.status !== null ? (
               <PavraTaskStatusBadge
                 status={snapshot.status}
-                label={pavraTaskStatusLabel(snapshot.status, m)}
+                label={
+                  snapshot.status === "waiting" &&
+                  (task?.pendingAttention ?? details?.pendingAttention) === "approval"
+                    ? copy.waitingApproval
+                    : snapshot.status === "waiting" &&
+                        (task?.pendingAttention ?? details?.pendingAttention) === "input"
+                      ? copy.waitingInput
+                      : pavraTaskStatusLabel(snapshot.status, m)
+                }
               />
             ) : null}
             {formattedTime ? (
@@ -791,7 +841,9 @@ export function PavraTaskSheet({
                   numberOfLines={2}
                   className="min-w-0 flex-1 font-t3-medium text-sm leading-snug text-foreground"
                 >
-                  {worker.title}
+                  {worker.workerName && !worker.title.startsWith(`@${worker.workerName}`)
+                    ? `@${worker.workerName} · ${worker.title}`
+                    : worker.title}
                 </Text>
                 <SymbolView name="chevron.right" size={13} tintColorClassName="accent-chevron" />
               </Pressable>

@@ -613,9 +613,13 @@ const ACTION_SUMMARIES: Readonly<
           ? "environment-links"
           : action === "projects"
             ? "project-list"
-            : action === "notify" || action === "report"
-              ? "thread-send"
-              : "delegate",
+            : action === "probe" || action === "readNotes"
+              ? "environment-read"
+              : action === "writeNotes"
+                ? "environment-update"
+                : action === "notify" || action === "report" || action === "send"
+                  ? "thread-send"
+                  : "delegate",
 };
 
 export function resolveT3McpSummaryAction(

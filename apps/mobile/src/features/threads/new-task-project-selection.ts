@@ -6,7 +6,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
-  isPavraAssistantProject,
+  isPavraInternalProject,
   repositoryGroupingKeyOf,
   type EnvironmentId,
   type ServerConfig,
@@ -31,7 +31,7 @@ function selectOpenProjectScopeMember(
   lastProject?: ProjectRef,
 ): EnvironmentProject | undefined {
   const open = scope.projects.filter(
-    (project) => isPickableProjectMember(project) && !isPavraAssistantProject(project.id),
+    (project) => isPickableProjectMember(project) && !isPavraInternalProject(project.id),
   );
   const remembered =
     lastProject &&
@@ -209,14 +209,14 @@ export function resolveDraftProjectSelection(
           (project) =>
             project.environmentId === draft.lastProject?.environmentId &&
             project.id === draft.lastProject.projectId &&
-            !isPavraAssistantProject(project.id) &&
+            !isPavraInternalProject(project.id) &&
             project.archivedAt == null,
         );
   if (last) {
     return { kind: "select", project: last };
   }
   const onlyScope = projectScopes.length === 1 ? projectScopes[0] : null;
-  return onlyScope && !isPavraAssistantProject(onlyScope.representative.id)
+  return onlyScope && !isPavraInternalProject(onlyScope.representative.id)
     ? { kind: "select", project: onlyScope.representative }
     : { kind: "pick" };
 }
@@ -260,7 +260,7 @@ export function newTaskDestination(options: {
   readonly lastProject: ProjectRef | undefined;
 }) {
   const find = (ref: ProjectRef | undefined) =>
-    ref && !isPavraAssistantProject(ref.projectId)
+    ref && !isPavraInternalProject(ref.projectId)
       ? options.projects.find(
           (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
         )

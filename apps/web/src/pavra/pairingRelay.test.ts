@@ -80,6 +80,21 @@ describe("pairingRelay", () => {
     expect(shouldHideUpstreamHostedGuidance({})).toBe(false);
     expect(shouldHideUpstreamHostedGuidance(null)).toBe(false);
     expect(shouldHideUpstreamHostedGuidance(undefined)).toBe(false);
+
+    // 2-tier supervisor-less pavraNode member is recognized for bound guidance and relay origins.
+    const nodeConfig = {
+      pavraNode: {
+        role: "member" as const,
+        id: MEMBER_ID,
+        name: "Mac",
+        relayOrigin,
+        directWorkers: true as const,
+        machineNotes: true as const,
+        directDeliveries: true as const,
+      },
+    };
+    expect(shouldHideUpstreamHostedGuidance(nodeConfig)).toBe(true);
+    expect(resolvePavraMachineRelayOrigin(nodeConfig)).toBe(relayOrigin);
   });
 
   it("resolves canonical *.pavra.invalid relay origins for pavraHost coordinators and rejects malformed URLs", () => {

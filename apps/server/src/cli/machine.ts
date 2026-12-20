@@ -28,7 +28,7 @@ const machineBaseDirFlag = Flag.String("base-dir").pipe(
 
 const projectFlag = Flag.String("project").pipe(
   Flag.withDescription(
-    "Authorized local project ID on a member machine. Repeat for multiple projects or pass '*' for all active projects.",
+    "Authorized local project ID on this machine (coordinator or member). Repeat for multiple projects or pass '*' for all active projects.",
   ),
   Flag.atLeast(0),
 );
@@ -155,7 +155,7 @@ const projectsCommand = Command.make("projects", {
   project: projectFlag,
 }).pipe(
   Command.withDescription(
-    "Replace a member machine's authorized project list (repeat --project, use '*' for all active projects, or omit to clear). Stop this Pavra host before editing its binding.",
+    "Replace this machine's authorized project list (repeat --project, use '*' for all active projects, or omit to clear). Works on both coordinator and member hosts. Stop this Pavra host before editing its binding.",
   ),
   Command.withHandler(
     Effect.fn("machine.projects")(function* (flags) {

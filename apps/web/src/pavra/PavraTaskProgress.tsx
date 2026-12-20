@@ -16,6 +16,7 @@ import {
 import {
   isPavraTaskSettled as isSettledTask,
   type EnvironmentId,
+  type PavraTaskPendingAttention,
   type PavraTaskStatus,
   type PavraTaskSummary,
   type ScopedThreadRef,
@@ -65,7 +66,7 @@ import {
 } from "./AssistantDeliveries.logic";
 import { GoalTaskLinkMenu, hasSessionActivity } from "./AssistantGoalTasks";
 
-const taskWorkerLinks = createTaskWorkerLinksAtom({
+export const pavraTaskWorkerLinks = createTaskWorkerLinksAtom({
   presentations: environmentPresentations.presentationsAtom,
   canRead: (id) => projectEnvironment.pavraTaskDetails.permissionAtom(id),
   details: projectEnvironment.pavraTaskDetailsAtom,
@@ -86,9 +87,22 @@ const STATUS_TONE_CLASS = {
   cancelled: "text-muted-foreground",
 } as const satisfies Record<PavraTaskTone, string>;
 
-function PavraTaskStatusBadge({ status }: { readonly status: PavraTaskStatus }) {
+function PavraTaskStatusBadge({
+  status,
+  pendingAttention,
+}: {
+  readonly status: PavraTaskStatus;
+  readonly pendingAttention?: PavraTaskPendingAttention | undefined;
+}) {
   const m = useMessages();
+  const copy = pavraTaskCopy(m);
   const tone = pavraTaskStatusTone(status);
+  const label =
+    status === "waiting" && pendingAttention === "approval"
+      ? copy.waitingApproval
+      : status === "waiting" && pendingAttention === "input"
+        ? copy.waitingInput
+        : pavraTaskStatusLabel(status, m);
   return (
     <span
       aria-live="polite"
@@ -98,7 +112,7 @@ function PavraTaskStatusBadge({ status }: { readonly status: PavraTaskStatus }) 
         aria-hidden
         data-pavra-working-dot={tone === "working" ? "" : undefined}
       />
-      <span>{pavraTaskStatusLabel(status, m)}</span>
+      <span>{label}</span>
     </span>
   );
 }
@@ -121,14 +135,18 @@ export function PavraTaskMetadata({
   truncateMachine = true,
   compact = false,
 }: {
-  readonly task: Pick<PavraTaskSummary, "machineName" | "status" | "updatedAt">;
+  readonly task: Pick<
+    PavraTaskSummary,
+    "machineName" | "status" | "updatedAt" | "workerName" | "workerKind" | "pendingAttention"
+  >;
   readonly timestampFormat: TimestampFormat;
   readonly className?: string;
   readonly truncateMachine?: boolean;
   readonly compact?: boolean;
 }) {
   const m = useMessages();
-  const machineName = task.machineName ?? pavraTaskCopy(m).unknownMachine;
+  const copy = pavraTaskCopy(m);
+  const machineName = task.machineName ?? copy.unknownMachine;
   return (
     <span
       className={cn(
@@ -136,6 +154,14 @@ export function PavraTaskMetadata({
         className,
       )}
     >
+      {task.workerName && (
+        <span
+          dir="auto"
+          className="max-w-36 truncate rounded bg-muted/70 px-1 py-px font-mono text-2xs font-medium text-foreground/85"
+        >
+          @{task.workerName}
+        </span>
+      )}
       {truncateMachine ? (
         <SharedTooltipTrigger
           render={<span className="min-w-0 max-w-[min(10.5rem,46%)] truncate" />}
@@ -146,7 +172,10 @@ export function PavraTaskMetadata({
       ) : (
         <span className="min-w-0 wrap-anywhere">{machineName}</span>
       )}
-      <PavraTaskStatusBadge status={task.status} />
+      {task.workerKind === "sandbox" && (
+        <span className="shrink-0 text-2xs text-muted-foreground/80">{copy.sandbox}</span>
+      )}
+      <PavraTaskStatusBadge status={task.status} pendingAttention={task.pendingAttention} />
       {task.updatedAt && (
         <TimelineRowTimestamp
           alwaysVisible
@@ -252,6 +281,17 @@ function SettledSummaryRow({
       <div className="flex min-w-0 items-center gap-2">
         <PavraTaskIcon unreachable={task.unreachable} />
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-muted-foreground *:data-[slot=composer-banner-separator]:mx-0 @min-[28rem]:flex-nowrap">
+          {task.workerName && (
+            <>
+              <span
+                dir="auto"
+                className="max-w-32 shrink-0 truncate font-mono text-2xs font-medium text-foreground/90"
+              >
+                @{task.workerName}
+              </span>
+              <ComposerBanner.Separator />
+            </>
+          )}
           <SharedTooltipTrigger
             render={
               <span className="min-w-0 max-w-[min(10rem,45%)] truncate font-medium text-foreground/85" />
@@ -261,7 +301,7 @@ function SettledSummaryRow({
             {machineName}
           </SharedTooltipTrigger>
           <ComposerBanner.Separator />
-          <PavraTaskStatusBadge status={task.status} />
+          <PavraTaskStatusBadge status={task.status} pendingAttention={task.pendingAttention} />
           {deliveryCount > 0 && (
             <>
               <ComposerBanner.Separator />
@@ -337,7 +377,7 @@ export function PavraTaskBody({
   );
   const registry = useContext(RegistryContext);
   const detailsAtom = projectEnvironment.pavraTaskDetailsAtom(threadRef, task);
-  const workerLinksAtom = taskWorkerLinks(threadRef, task);
+  const workerLinksAtom = pavraTaskWorkerLinks(threadRef, task);
   const result = useAtomValue(detailsAtom);
   const retry = useAtomRefresh(detailsAtom);
   const workers = useAtomValue(workerLinksAtom);
@@ -395,6 +435,11 @@ export function PavraTaskBody({
               machineName: details.machineName ?? null,
               status: details.status,
               updatedAt: details.updatedAt ?? null,
+              ...(details.workerName !== undefined ? { workerName: details.workerName } : {}),
+              ...(details.workerKind !== undefined ? { workerKind: details.workerKind } : {}),
+              ...(details.pendingAttention !== undefined
+                ? { pendingAttention: details.pendingAttention }
+                : {}),
             }}
             timestampFormat={resolvedTimestampFormat}
             truncateMachine={false}
@@ -434,7 +479,9 @@ export function PavraTaskBody({
                 <Button size="sm-multiline" variant="link" onClick={() => openWorker(worker)}>
                   <ExternalLinkIcon aria-hidden />
                   <span dir="auto" className="min-w-0 line-clamp-2 text-start wrap-anywhere">
-                    {worker.title}
+                    {worker.workerName && !worker.title.startsWith(`@${worker.workerName}`)
+                      ? `@${worker.workerName} · ${worker.title}`
+                      : worker.title}
                   </span>
                 </Button>
               </li>

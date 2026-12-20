@@ -444,6 +444,47 @@ describe("resolvePavraTargets", () => {
     expect(resolved.activePersonalRoute).toBeNull();
     expect(resolved.activeSupervisor).toBeNull();
   });
+
+  it("recognizes 2-tier supervisor-less pavraNode members as bound mode without exposing legacy supervisors", () => {
+    const nodeMember: PavraEnvironmentCandidate = {
+      environmentId: MAC_ENV,
+      label: "Mac",
+      connection: { phase: "connected" },
+      serverConfig: {
+        pavraNode: {
+          role: "member",
+          id: MAC_MACHINE_ID,
+          name: "Mac",
+          directWorkers: true,
+          machineNotes: true,
+          directDeliveries: true,
+        },
+      },
+    };
+    const resolved = resolvePavraTargets({
+      environments: [newCoordinatorEnv(true), nodeMember, standaloneEnv()],
+      route: scopeThreadRef(MAC_ENV, ORDINARY_THREAD),
+      primaryEnvironmentId: MAC_ENV,
+      selectedEnvironmentId: null,
+    });
+    expect(resolved.mode).toBe("bound");
+    expect(resolved.personalTarget).toEqual({
+      environmentId: SPARK_ENV,
+      label: "Spark",
+      role: "coordinator",
+    });
+    expect(resolved.supervisors).toEqual([]);
+
+    const offlineOnlyMember = resolvePavraTargets({
+      environments: [nodeMember, standaloneEnv()],
+      route: null,
+      primaryEnvironmentId: LOCAL_ENV,
+      selectedEnvironmentId: null,
+    });
+    expect(offlineOnlyMember.mode).toBe("bound");
+    expect(offlineOnlyMember.personalTarget).toBeNull();
+    expect(offlineOnlyMember.coordinatorOffline).toBe(true);
+  });
 });
 
 describe("pavra request and memory binding helpers", () => {

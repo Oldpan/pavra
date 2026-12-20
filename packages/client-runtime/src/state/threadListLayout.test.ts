@@ -8,6 +8,7 @@ import {
   buildThreadListRowItems,
   changeThreadSwipe,
   DEFAULT_THREAD_SWIPES,
+  isAssistantDispatchedWorkerThread,
   partitionThreadList,
   threadsAlongsidePavraShortcuts,
   resolveThreadSwipeButtons,
@@ -211,5 +212,69 @@ describe("buildThreadListItems", () => {
       "group:snoozed:group-b:true:true",
       `${settledOpen!.id}:end=true:active=true:wake=false:div=false`,
     ]);
+  });
+
+  it("folds assistant-dispatched named child threads into a default-collapsed shelf while keeping ordinary threads and selected workers visible", () => {
+    const workerA = {
+      ...active!,
+      id: ThreadId.make("pavra-worker-alpha"),
+      pavraWorker: {
+        workerName: "release-bot",
+        taskId: "a".repeat(64),
+        machineId: "b".repeat(64),
+        kind: "project" as const,
+      },
+    };
+    const workerB = {
+      ...working!,
+      id: ThreadId.make("pavra-worker-beta"),
+      pavraWorker: {
+        workerName: "sandbox-helper",
+        taskId: "c".repeat(64),
+        machineId: "b".repeat(64),
+        kind: "sandbox" as const,
+      },
+    };
+    expect(isAssistantDispatchedWorkerThread(active!)).toBe(false);
+    expect(isAssistantDispatchedWorkerThread(workerA)).toBe(true);
+    expect(isAssistantDispatchedWorkerThread(workerB)).toBe(true);
+
+    // Collapsed by default: hides unselected assistant-dispatched workers under the shelf,
+    // while keeping the selected worker inspectable and ordinary threads untouched.
+    const collapsedLayout = buildThreadListItems({
+      threads: [active!, workerA, workerB],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      assistantTasksShelfExpanded: false,
+      selectedThreadKey: `${workerA.environmentId}:${workerA.id}`,
+    });
+    expect(collapsedLayout.assistantWorkerCount).toBe(2);
+    expect(collapsedLayout.items.map((item) => item.thread.id)).toEqual([active!.id, workerA.id]);
+    const collapsedRows = buildThreadListRowItems({
+      ...collapsedLayout,
+      pendingTasks: [],
+      assistantTasksShelfExpanded: false,
+    });
+    expect(
+      collapsedRows.map((row) => (row.type === "list-thread" ? row.item.thread.id : row.type)),
+    ).toEqual([active!.id, "list-assistant-tasks-shelf", workerA.id]);
+
+    // Expanded: shows all assistant-dispatched workers under the shelf.
+    const expandedLayout = buildThreadListItems({
+      threads: [active!, workerA, workerB],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      assistantTasksShelfExpanded: true,
+    });
+    const expandedRows = buildThreadListRowItems({
+      ...expandedLayout,
+      pendingTasks: [],
+      assistantTasksShelfExpanded: true,
+    });
+    expect(
+      expandedRows.map((row) => (row.type === "list-thread" ? row.item.thread.id : row.type)),
+    ).toEqual([active!.id, "list-assistant-tasks-shelf", workerA.id, workerB.id]);
   });
 });

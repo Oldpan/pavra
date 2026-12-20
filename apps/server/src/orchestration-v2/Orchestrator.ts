@@ -38,6 +38,8 @@ import {
   isPavraAssistantProject,
   isPavraPersonalThread,
   isPavraSideChat,
+  isPavraWorkerProject,
+  isPavraWorkerThread,
   isProviderNativeSubagentThread,
   MessageId,
   type NodeId,
@@ -4668,6 +4670,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
+      ...(command.pavraWorker === undefined ? {} : { pavraWorker: command.pavraWorker }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,
@@ -18995,6 +18998,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.create": {
         const isPavraProject = isPavraAssistantProject(command.projectId);
         const isPavraThread = isPavraAgentThread(command.threadId);
+        const isWorkerProject = isPavraWorkerProject(command.projectId);
+        const hasPavraWorker = command.pavraWorker !== undefined;
         if (isPavraProject || isPavraThread) {
           const allowed = yield* AllowPavraThreadCreate;
           if (
@@ -19008,10 +19013,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command.importedNativeThread !== undefined ||
             command.linkOrigin !== undefined ||
             command.delegatedFrom !== undefined ||
-            command.workflowRun !== undefined
+            command.workflowRun !== undefined ||
+            hasPavraWorker
           ) {
             return yield* reject(
               "Pavra assistant projects and reserved role threads can only be created through Pavra.",
+            );
+          }
+        }
+        if (isWorkerProject || hasPavraWorker) {
+          const allowed = yield* AllowPavraThreadCreate;
+          if (
+            !allowed ||
+            !isPavraWorkerThread(command.threadId) ||
+            command.createdBy !== "agent" ||
+            command.worktreePath !== null ||
+            command.importedNativeThread !== undefined ||
+            command.linkOrigin !== undefined ||
+            command.delegatedFrom !== undefined ||
+            command.workflowRun !== undefined ||
+            (isWorkerProject && command.pavraWorker?.kind !== "sandbox") ||
+            (!isWorkerProject && command.pavraWorker?.kind === "sandbox")
+          ) {
+            return yield* reject(
+              "Pavra worker projects and direct worker metadata can only be created through Pavra.",
             );
           }
         }

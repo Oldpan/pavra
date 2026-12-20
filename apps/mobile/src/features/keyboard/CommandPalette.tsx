@@ -12,7 +12,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import {
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   THREAD_JUMP_KEYBINDING_COMMANDS,
 } from "@t3tools/contracts";
 import {
@@ -445,7 +445,7 @@ export function CommandPalette(props: {
     const activeProject = activeThread
       ? projectByKey.get(scopedProjectKey(activeThread.environmentId, activeThread.projectId))
       : null;
-    if (activeProject && !isPavraAssistantProject(activeProject.id)) {
+    if (activeProject && !isPavraInternalProject(activeProject.id)) {
       actions.unshift({
         key: "newThread",
         kind: "action",
@@ -526,7 +526,7 @@ export function CommandPalette(props: {
       }
     }
     const projectItems: CommandPaletteItem[] = sidebarOrderedProjects
-      .filter((project) => project.archivedAt == null && !isPavraAssistantProject(project.id))
+      .filter((project) => project.archivedAt == null && !isPavraInternalProject(project.id))
       .map((project) => {
         const pathTerm = projectSearchPathTerm(project.workspaceRoot);
         return {

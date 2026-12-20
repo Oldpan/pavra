@@ -1,7 +1,7 @@
 import {
   CommandId,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   type OrchestrationV2ThreadShell,
   ProjectId,
   type ThreadId,
@@ -99,7 +99,7 @@ const make = Effect.gen(function* () {
       path,
       stateDir,
       pavraWorkspaceRoots: shells
-        .filter((shell) => isPavraAssistantProject(shell.id))
+        .filter((shell) => isPavraInternalProject(shell.id))
         .map((shell) => shell.workspaceRoot),
     });
     return yield* isPathInPavraProtectedRoots({
@@ -122,7 +122,7 @@ const make = Effect.gen(function* () {
         () => new ThreadWorkspaceError({ reason: "Thread not found." }),
       ),
     );
-    if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+    if (isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId)) {
       return yield* new ThreadWorkspaceError({
         reason: "Pavra assistant threads cannot become a project.",
       });
@@ -153,7 +153,7 @@ const make = Effect.gen(function* () {
     const moveSet = new Map<ThreadId, OrchestrationV2ThreadShell>();
     if (isScratch) moveSet.set(thread.id, thread);
     for (const candidate of [...snapshot.threads, ...snapshot.archivedThreads]) {
-      if (isPavraAgentThread(candidate.id) || isPavraAssistantProject(candidate.projectId)) {
+      if (isPavraAgentThread(candidate.id) || isPavraInternalProject(candidate.projectId)) {
         continue;
       }
       if (yield* managedFolders.isScratchProject(candidate.projectId)) {
@@ -230,7 +230,7 @@ const make = Effect.gen(function* () {
       if (thread === null || thread.deletedAt !== null || thread.archivedAt !== null) {
         return yield* new ThreadWorkspaceError({ reason: "Thread is unavailable." });
       }
-      if (isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId)) {
+      if (isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId)) {
         return yield* new ThreadWorkspaceError({
           reason: "Pavra assistant threads cannot change workspace.",
         });
@@ -269,7 +269,7 @@ const make = Effect.gen(function* () {
           : target.type === "project"
             ? target.projectId
             : thread.projectId;
-      if (isPavraAssistantProject(projectId)) {
+      if (isPavraInternalProject(projectId)) {
         return yield* new ThreadWorkspaceError({
           reason: "Threads cannot be moved into a Pavra assistant project.",
         });

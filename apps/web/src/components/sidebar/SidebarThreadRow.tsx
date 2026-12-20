@@ -1420,6 +1420,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       )}
       dir={textDirection(thread.title)}
     >
+      {thread.pavraWorker?.workerName ? (
+        <span className="me-1.5 font-mono text-2xs font-medium text-muted-foreground">
+          @{thread.pavraWorker.workerName}
+        </span>
+      ) : null}
       {thread.title}
       {isRegeneratingTitle ? (
         <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
@@ -2525,6 +2530,11 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                     : "text-foreground",
               )}
             >
+              {thread.pavraWorker?.workerName ? (
+                <span className="me-1.5 font-mono text-2xs font-medium text-muted-foreground">
+                  @{thread.pavraWorker.workerName}
+                </span>
+              ) : null}
               {thread.title}
               {isRegeneratingTitle ? (
                 <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>

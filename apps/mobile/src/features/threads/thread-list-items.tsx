@@ -472,6 +472,19 @@ type ThreadListShelfHeaderProps = {
 const TRIAGE_MENU_ACTION_IDS = new Set(["select", "settle", "snooze", "unsettle", "unsnooze"]);
 
 const SHELF_COPY = {
+  assistant: {
+    label: msg({ context: "thread list section" })`Assistant tasks`,
+    count: ({ count }: { count: number }) =>
+      msg`${plural(
+        { count },
+        {
+          one: part`${{ count }} assistant task thread`,
+          other: part`${{ count }} assistant task threads`,
+        },
+      )}`,
+    collapse: msg("Collapses the assistant task threads."),
+    expand: msg("Expands the assistant task threads."),
+  },
   working: {
     label: msg({ context: "thread list section" })`Working`,
     count: ({ count }: { count: number }) =>
@@ -553,6 +566,12 @@ function ThreadListShelfHeader(
     </Pressable>
   );
 }
+
+export const ThreadListAssistantTasksShelfHeader = memo(
+  function ThreadListAssistantTasksShelfHeader(props: ThreadListShelfHeaderProps) {
+    return <ThreadListShelfHeader {...props} kind="assistant" />;
+  },
+);
 
 export const ThreadListWorkingShelfHeader = memo(function ThreadListWorkingShelfHeader(
   props: ThreadListShelfHeaderProps,
@@ -2546,7 +2565,9 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
               )}
               numberOfLines={1}
             >
-              {thread.title}
+              {thread.pavraWorker?.workerName
+                ? `@${thread.pavraWorker.workerName} · ${thread.title}`
+                : thread.title}
             </Text>
             {!inFolder && providerNameLabel ? (
               <Text

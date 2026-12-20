@@ -87,6 +87,7 @@ import { WorkspaceSidebarColumn } from "../layout/workspace/WorkspaceSidebarColu
 import { useThreadRowLayout, useThreadSwipes } from "./thread-row-layout";
 import {
   renderThreadListProjectFolderRow,
+  ThreadListAssistantTasksShelfHeader,
   ThreadListGroupHeader,
   ThreadListPendingRow,
   ThreadListRow,
@@ -320,6 +321,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   }
   const showMoreSettled = () =>
     setSettledVisibleCount((count) => count + THREAD_LIST_SETTLED_PAGE_COUNT);
+  const [assistantTasksShelfExpanded, setAssistantTasksShelfExpanded] = useState(false);
+  const toggleAssistantTasksShelf = () => setAssistantTasksShelfExpanded((value) => !value);
   const {
     loaded: shelfPreferencesLoaded,
     settledShelfExpanded,
@@ -395,6 +398,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     now,
     pendingOrder,
     shelfPreferencesLoaded,
+    assistantTasksShelfExpanded,
     workingShelfEnabled,
     workingShelfExpanded,
     projectFolders,
@@ -713,6 +717,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           onToggleShowAll: toggleProjectFolderShowAll,
           pane: "sidebar",
         });
+      case "list-assistant-tasks-shelf":
+        return (
+          <ThreadListAssistantTasksShelfHeader
+            count={item.count}
+            disabled={item.disabled}
+            expanded={item.expanded}
+            onToggle={toggleAssistantTasksShelf}
+            pane="sidebar"
+          />
+        );
       case "list-working-shelf":
         return (
           <ThreadListWorkingShelfHeader

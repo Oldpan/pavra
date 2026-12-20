@@ -15,7 +15,7 @@ export type PavraAgentRole = "personal" | "supervisor";
 
 type MobilePavraTargetServerConfig = Pick<
   ServerConfig,
-  "pavraAssistant" | "pavraHost" | "pavraMachine"
+  "pavraAssistant" | "pavraHost" | "pavraNode" | "pavraMachine"
 >;
 
 export interface MobilePavraEnvironmentCandidate {
@@ -75,14 +75,18 @@ function resolveMemberMachine(config: MobilePavraTargetServerConfig | null) {
   return config.pavraMachine?.role === "member" ? config.pavraMachine : null;
 }
 
+function isBoundMemberNode(config: MobilePavraTargetServerConfig | null): boolean {
+  if (!config || config.pavraHost !== undefined) return false;
+  return config.pavraNode !== undefined || config.pavraMachine?.role === "member";
+}
+
 export function resolveMobilePavraTargets(input: {
   readonly environments: ReadonlyArray<MobilePavraEnvironmentCandidate>;
   readonly selectedEnvironmentId: EnvironmentId | null;
 }): ResolvedMobilePavraTargets {
   const boundEntries = input.environments.filter(
     (entry) =>
-      resolveCoordinatorHost(entry.serverConfig) !== null ||
-      resolveMemberMachine(entry.serverConfig) !== null,
+      resolveCoordinatorHost(entry.serverConfig) !== null || isBoundMemberNode(entry.serverConfig),
   );
 
   if (boundEntries.length > 0) {
@@ -192,9 +196,9 @@ export function resolveMobileThreadMemoryTarget(input: {
     return null;
   }
 
-  const member = resolveMemberMachine(serverConfig);
-  if (member !== null) {
-    if (threadId === member.supervisorThreadId) {
+  if (isBoundMemberNode(serverConfig)) {
+    const member = resolveMemberMachine(serverConfig);
+    if (member !== null && threadId === member.supervisorThreadId) {
       return {
         role: "supervisor",
         environmentId,

@@ -86,7 +86,7 @@ export interface DeliveryEnvironmentCandidate {
   readonly connection: Pick<EnvironmentConnectionPresentation, "phase" | "awaitingApproval">;
   readonly serverConfig: Pick<
     EnvironmentServerConfig,
-    "pavraHost" | "pavraMachine" | "pavraMemberId"
+    "pavraHost" | "pavraNode" | "pavraMachine" | "pavraMemberId"
   > | null;
   readonly memberReadPermission: MemberPermissionStatus;
 }
@@ -189,17 +189,24 @@ function matchesMemberCandidate(
       savedPavraHostIds(env.entry).has(machineId);
     return { matched: wasMember, configContradiction: wasMember };
   }
+  const node = config?.pavraNode?.role === "member" ? config.pavraNode : null;
   const machine = config?.pavraMachine?.role === "member" ? config.pavraMachine : null;
+  const nodeConfigId = node && isPavraHexId(node.id) ? node.id : null;
   const machineConfigId = machine && isPavraHexId(machine.id) ? machine.id : null;
   const memberConfigId = isPavraHexId(config?.pavraMemberId) ? config.pavraMemberId : null;
-  if (machineConfigId && memberConfigId && machineConfigId !== memberConfigId) {
+  const distinctIds = new Set(
+    [nodeConfigId, machineConfigId, memberConfigId].filter(
+      (value): value is string => value !== null,
+    ),
+  );
+  if (distinctIds.size > 1) {
     return {
-      matched: machineConfigId === machineId || memberConfigId === machineId,
+      matched: distinctIds.has(machineId),
       configContradiction: true,
     };
   }
-  const machineRelayId = machine ? pavraHostIdFromUrl(machine.relayOrigin) : null;
-  const knownConfigId = machineConfigId ?? memberConfigId ?? machineRelayId;
+  const machineRelayId = pavraHostIdFromUrl(node?.relayOrigin ?? machine?.relayOrigin);
+  const knownConfigId = nodeConfigId ?? machineConfigId ?? memberConfigId ?? machineRelayId;
   if (knownConfigId !== null) {
     const matchesKnown = knownConfigId === machineId;
     const pinned = savedPavraHostIds(env.entry);
@@ -264,9 +271,11 @@ function evaluateMatchedMember(
     return { kind: "denied", reason: "member-permission", environmentId };
   }
   if (serverConfig !== null) {
+    const memberNode = serverConfig.pavraNode?.role === "member" ? serverConfig.pavraNode : null;
     const memberMachine =
       serverConfig.pavraMachine?.role === "member" ? serverConfig.pavraMachine : null;
-    if (memberMachine === null) {
+    const memberIdentity = memberNode ?? memberMachine;
+    if (memberIdentity === null) {
       return {
         kind: "denied",
         reason:
@@ -274,7 +283,7 @@ function evaluateMatchedMember(
         environmentId,
       };
     }
-    if (memberMachine.id !== machineId || memberMachine.directDeliveries !== true) {
+    if (memberIdentity.id !== machineId || memberIdentity.directDeliveries !== true) {
       return { kind: "denied", reason: "member-capability", environmentId };
     }
   }
@@ -312,10 +321,14 @@ export function resolveDeliveryRoute(input: ResolveDeliveryRouteInput): Delivery
       canSaveHostCopy: false,
     };
   }
+  const isCoordinatorLocalTask =
+    isPavraHexId(taskMachineId) &&
+    taskMachineId === hostServerConfig?.pavraHost?.id &&
+    hostServerConfig?.pavraHost?.directWorkers === true;
   if (
     taskMachineIdMismatch === true ||
     !isPavraHexId(taskMachineId) ||
-    taskMachineId === hostServerConfig?.pavraHost?.id
+    (taskMachineId === hostServerConfig?.pavraHost?.id && !isCoordinatorLocalTask)
   ) {
     return {
       kind: "denied",
@@ -336,6 +349,18 @@ export function resolveDeliveryRoute(input: ResolveDeliveryRouteInput): Delivery
       hostEnvironmentId,
       memberEnvironmentId: null,
       machineId: taskMachineId ?? null,
+      canSaveHostCopy: false,
+    };
+  }
+  if (isCoordinatorLocalTask) {
+    // Coordinator-local direct worker files already live on the connected coordinator host;
+    // fetch directly via the host without saving a redundant 24h copy.
+    return {
+      kind: "relay-choice",
+      reason: "member-unpaired",
+      hostEnvironmentId,
+      memberEnvironmentId: null,
+      machineId: taskMachineId,
       canSaveHostCopy: false,
     };
   }

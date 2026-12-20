@@ -110,6 +110,7 @@ export function withCreationProvenance(
         delegatedFrom: _delegatedFrom,
         initialMessage: _initialMessage,
         workflowRun: _workflowRun,
+        pavraWorker: _pavraWorker,
         ...rest
       } = command;
       return { ...rest, ...provenance };

@@ -514,4 +514,39 @@ describe("resolveMobileThreadMemoryTarget", () => {
       }),
     ).toEqual({ kind: "mismatch" });
   });
+
+  it("recognizes 2-tier supervisor-less pavraNode members as bound mode on mobile without exposing legacy supervisors", () => {
+    const nodeMember: MobilePavraEnvironmentCandidate = {
+      environmentId: MAC_ENV,
+      label: "Mac",
+      connection: { phase: "connected" },
+      serverConfig: {
+        pavraNode: {
+          role: "member",
+          id: MAC_MACHINE_ID,
+          name: "Mac",
+          directWorkers: true,
+          machineNotes: true,
+          directDeliveries: true,
+        },
+      },
+    };
+    const resolved = resolveMobilePavraTargets({
+      environments: [newCoordinatorEnv(true), nodeMember, standaloneEnv()],
+      selectedEnvironmentId: MAC_ENV,
+    });
+    expect(resolved.mode).toBe("bound");
+    expect(resolved.personalTargets).toEqual([
+      { environmentId: SPARK_ENV, label: "Spark", role: "coordinator" },
+    ]);
+    expect(resolved.visibleSupervisors).toEqual([]);
+
+    const offlineCoordinator = resolveMobilePavraTargets({
+      environments: [nodeMember, standaloneEnv()],
+      selectedEnvironmentId: null,
+    });
+    expect(offlineCoordinator.mode).toBe("bound");
+    expect(offlineCoordinator.personalTargets).toEqual([]);
+    expect(offlineCoordinator.coordinatorOffline).toBe(true);
+  });
 });

@@ -1,34 +1,57 @@
 import { RegistryContext } from "@effect/atom-react";
 import {
+  EnvironmentRegistry,
+  EnvironmentSupervisor,
   PrimaryConnectionTarget,
   type EnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import {
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   EnvironmentId,
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
   ThreadId,
+  WS_METHODS,
+  type AuthEnvironmentScope,
+  type AuthSessionState,
+  type PavraMachineNotesRequest,
+  type PavraMachineNotesSnapshot,
   type PavraTaskDetails,
   type PavraTaskSummary,
+  type PavraWorkOverview,
   type ScopedThreadRef,
   type ServerConfig,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, type LocatorSelectors } from "vite-plus/test/browser";
+import { SidebarProvider } from "~/components/ui/sidebar";
 import { environmentCatalog } from "~/connection/catalog";
 import { connectionAtomRuntime } from "~/connection/runtime";
 import "~/index.css";
 import { environmentPresentations } from "~/state/presentation";
+import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { projectEnvironment } from "~/state/projects";
+import { environmentSession } from "~/state/session";
 import { render } from "../../test/render";
-import { PavraTaskBody, PavraTaskDialog } from "./PavraTaskProgress";
+import { AssistantEntry } from "./AssistantEntry";
+import { AssistantMachinesView } from "./AssistantMachines";
+import { PavraTaskBody, PavraTaskDialog, PavraTaskMetadata } from "./PavraTaskProgress";
 
 const VIEWPORT = { width: 412, height: 915 } as const;
 
@@ -51,7 +74,7 @@ const ISO = "2026-12-15T10:00:00.000Z";
 
 type TestServerConfig = Pick<
   ServerConfig,
-  "pavraAssistant" | "pavraHost" | "pavraMachine" | "pavraMemberId"
+  "pavraAssistant" | "pavraHost" | "pavraNode" | "pavraMachine" | "pavraMemberId"
 >;
 
 const HOST_CONFIG: TestServerConfig = {
@@ -428,6 +451,481 @@ describe("PavraTaskProgress worker thread navigation", () => {
       );
       expect(sectionHeadings).toEqual(["Task report", "Task request", "Task history"]);
       expect(dialog.element().querySelector("ul")).toBeNull();
+    },
+  );
+});
+
+describe("Phase 1 2-tier Pavra UI (EN & ZH)", () => {
+  const LINUX_ENV = EnvironmentId.make("env-linux");
+  const LINUX_MACHINE_ID = "d".repeat(64);
+  const REV_1 = "1".repeat(64);
+  const REV_2 = "2".repeat(64);
+  const REV_3 = "3".repeat(64);
+  const DIRECT_LOCAL_TASK_ID = "4".repeat(64);
+  const DIRECT_MAC_TASK_ID = "5".repeat(64);
+  const LOCAL_WORKER_THREAD = ThreadId.make("pavra-worker-spark-sandbox");
+  const MAC_WORKER_THREAD = ThreadId.make("pavra-worker-mac-builder");
+
+  const HOST_2TIER_CONFIG: TestServerConfig = {
+    pavraAssistant: true,
+    pavraHost: {
+      role: "coordinator",
+      id: HOST_MACHINE_ID,
+      name: "Spark",
+      taskProgress: true,
+      sideChatTasks: true,
+      routines: true,
+      deliveries: true,
+      directWorkers: true,
+      machineNotes: true,
+    },
+  };
+
+  const MEMBER_2TIER_CONFIG: TestServerConfig = {
+    pavraMemberId: MEMBER_MACHINE_ID,
+    pavraNode: {
+      role: "member",
+      id: MEMBER_MACHINE_ID,
+      name: "Mac",
+      directWorkers: true,
+      machineNotes: true,
+      directDeliveries: true,
+    },
+  };
+
+  const LEGACY_LINUX_CONFIG: TestServerConfig = {
+    pavraMemberId: LINUX_MACHINE_ID,
+    pavraMachine: {
+      role: "member",
+      id: LINUX_MACHINE_ID,
+      name: "Linux",
+      supervisorThreadId: ThreadId.make(`${PAVRA_SUPERVISOR_THREAD_PREFIX}linux`),
+      taskProgress: true,
+    },
+  };
+
+  it.each([
+    { locale: "en", personalLabel: "Personal assistant", forbidden: /Machine supervisor/i },
+    { locale: "zh", personalLabel: "个人助理", forbidden: /机器主管/ },
+  ] as const)(
+    "omits legacy Machine supervisor entries from AssistantEntry in bound mode ($locale)",
+    async ({ locale, personalLabel, forbidden }) => {
+      await page.viewport(1024, 915);
+      const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
+        [HOST_ENV, makePresentation(HOST_ENV, "Spark", HOST_2TIER_CONFIG)],
+        [MEMBER_ENV, makePresentation(MEMBER_ENV, "Mac", MEMBER_2TIER_CONFIG)],
+        [LINUX_ENV, makePresentation(LINUX_ENV, "Linux", LEGACY_LINUX_CONFIG)],
+      ]);
+      const atoms: Array<Atom.Atom<unknown>> = [];
+      const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) => {
+        atoms.push(atom);
+        return skipInitialRun
+          ? Atom.initialValue(atom, value, { skipInitialRun: true })
+          : Atom.initialValue(atom, value);
+      };
+      const registry = AtomRegistry.make({
+        initialValues: [
+          seed(connectionAtomRuntime, AsyncResult.success(Context.empty() as never), true),
+          seed(
+            environmentCatalog.catalogAtom,
+            AsyncResult.success({ isReady: true, entries: new Map() }),
+            true,
+          ),
+          seed(environmentPresentations.presentationsAtom, presentations),
+          seed(primaryEnvironmentIdAtom, HOST_ENV),
+        ],
+      });
+      for (const atom of atoms) registry.mount(atom);
+      try {
+        await using screen = await render(
+          <RegistryContext value={registry}>
+            <SidebarProvider defaultOpen>
+              <div className="w-64">
+                <AssistantEntry placement="sidebar" />
+              </div>
+            </SidebarProvider>
+          </RegistryContext>,
+          { locale },
+        );
+        await expect.element(screen.getByText(personalLabel)).toBeVisible();
+        await expect.element(screen.getByText("Spark")).toBeVisible();
+        expect(screen.container.textContent).not.toMatch(forbidden);
+      } finally {
+        registry.dispose();
+      }
+    },
+  );
+
+  it.each([
+    {
+      locale: "en",
+      sandboxLabel: "Sandbox",
+      approvalLabel: "Waiting for approval",
+      inputLabel: "Waiting for input",
+    },
+    {
+      locale: "zh",
+      sandboxLabel: "沙箱",
+      approvalLabel: "等待批准",
+      inputLabel: "等待补充信息",
+    },
+  ] as const)(
+    "renders @workerName, sandbox badge, waiting-for-approval/input indicators, and direct jump links ($locale)",
+    async ({ locale, sandboxLabel, approvalLabel, inputLabel }) => {
+      await page.viewport(VIEWPORT.width, VIEWPORT.height);
+      const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
+      const approvalTask: PavraTaskSummary = {
+        id: DIRECT_MAC_TASK_ID,
+        machineId: MEMBER_MACHINE_ID,
+        machineName: "Mac",
+        title: "Build Android release",
+        status: "waiting",
+        updatedAt: ISO,
+        unreachable: false,
+        workerName: "mac-builder",
+        workerThreadId: MAC_WORKER_THREAD,
+        workerKind: "project",
+        pendingAttention: "approval",
+      };
+      const inputSandboxTask: PavraTaskSummary = {
+        id: DIRECT_LOCAL_TASK_ID,
+        machineId: HOST_MACHINE_ID,
+        machineName: "Spark",
+        title: "Draft travel budget",
+        status: "waiting",
+        updatedAt: ISO,
+        unreachable: false,
+        workerName: "budget-helper",
+        workerThreadId: LOCAL_WORKER_THREAD,
+        workerKind: "sandbox",
+        pendingAttention: "input",
+      };
+      const macDetails: PavraTaskDetails = {
+        id: DIRECT_MAC_TASK_ID,
+        machineId: MEMBER_MACHINE_ID,
+        machineName: "Mac",
+        status: "waiting",
+        updatedAt: ISO,
+        text: "Build Android release",
+        result: null,
+        workers: [],
+        workerName: "mac-builder",
+        workerThreadId: MAC_WORKER_THREAD,
+        workerKind: "project",
+        pendingAttention: "approval",
+      };
+
+      const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
+        [HOST_ENV, makePresentation(HOST_ENV, "Spark", HOST_2TIER_CONFIG)],
+        [MEMBER_ENV, makePresentation(MEMBER_ENV, "Mac", MEMBER_2TIER_CONFIG)],
+      ]);
+      const atoms: Array<Atom.Atom<unknown>> = [];
+      const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) => {
+        atoms.push(atom);
+        return skipInitialRun
+          ? Atom.initialValue(atom, value, { skipInitialRun: true })
+          : Atom.initialValue(atom, value);
+      };
+      const registry = AtomRegistry.make({
+        initialValues: [
+          seed(connectionAtomRuntime, AsyncResult.success(Context.empty() as never), true),
+          seed(
+            environmentCatalog.catalogAtom,
+            AsyncResult.success({ isReady: true, entries: new Map() }),
+            true,
+          ),
+          seed(environmentPresentations.presentationsAtom, presentations),
+          seed(projectEnvironment.pavraTaskDetails.permissionAtom(HOST_ENV), true),
+          seed(projectEnvironment.pavraTaskDetails.permissionAtom(MEMBER_ENV), true),
+          seed(projectEnvironment.pavraFetchDelivery.permissionAtom(HOST_ENV), false),
+          seed(projectEnvironment.pavraAuthorizeDelivery.permissionAtom(HOST_ENV), false),
+          seed(
+            projectEnvironment.pavraTaskDetailsAtom(sourceRef, approvalTask),
+            AsyncResult.success(macDetails),
+            true,
+          ),
+        ],
+      });
+      for (const atom of atoms) registry.mount(atom);
+      const onOpenThread = vi.fn<(threadId: ThreadId, environmentId?: EnvironmentId) => void>();
+
+      try {
+        await using screen = await render(
+          <RegistryContext value={registry}>
+            <div className="space-y-3 p-3">
+              <PavraTaskMetadata
+                task={approvalTask}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              />
+              <PavraTaskMetadata
+                task={inputSandboxTask}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              />
+              <TaskDialogHarness
+                threadRef={sourceRef}
+                task={approvalTask}
+                onOpenThread={onOpenThread}
+              />
+            </div>
+          </RegistryContext>,
+          { locale },
+        );
+
+        await expect.element(screen.getByText("@mac-builder").first()).toBeVisible();
+        await expect.element(screen.getByText(approvalLabel).first()).toBeVisible();
+        await expect.element(screen.getByText("@budget-helper")).toBeVisible();
+        await expect.element(screen.getByText(sandboxLabel)).toBeVisible();
+        await expect.element(screen.getByText(inputLabel)).toBeVisible();
+
+        const dialog = page.getByRole("dialog");
+        const directWorkerBtn = dialog.getByRole("button", {
+          name: "@mac-builder · Build Android release",
+        });
+        await expect.element(directWorkerBtn).toBeVisible();
+        await directWorkerBtn.click();
+        expect(onOpenThread).toHaveBeenCalledWith(MAC_WORKER_THREAD, MEMBER_ENV);
+      } finally {
+        registry.dispose();
+      }
+    },
+  );
+
+  it.each([
+    {
+      locale: "en",
+      localHostLabel: "Local host",
+      gatewayLabel: "Direct worker gateway",
+      notesButton: "Machine notes",
+      saveButton: "Save notes",
+      conflictText: "Machine notes changed elsewhere",
+      keepDraftButton: "Keep my draft",
+    },
+    {
+      locale: "zh",
+      localHostLabel: "本机宿主",
+      gatewayLabel: "直连工作网关",
+      notesButton: "机器备注",
+      saveButton: "保存备注",
+      conflictText: "机器备注已在别处更改",
+      keepDraftButton: "保留我的草稿",
+    },
+  ] as const)(
+    "displays local coordinator + remote member and edits machine-notes with revision conflict handling ($locale)",
+    async ({
+      locale,
+      localHostLabel,
+      gatewayLabel,
+      notesButton,
+      saveButton,
+      conflictText,
+      keepDraftButton,
+    }) => {
+      await page.viewport(540, 915);
+      const sourceRef = scopeThreadRef(HOST_ENV, MAIN_THREAD);
+      const notesCalls: PavraMachineNotesRequest[] = [];
+      let firstSave = true;
+
+      const target = new PrimaryConnectionTarget({
+        environmentId: HOST_ENV,
+        label: "Spark",
+        httpBaseUrl: "https://example.test",
+        wsBaseUrl: "wss://example.test",
+      });
+      const rpcSession = {
+        client: {
+          [WS_METHODS.pavraMachineNotes]: (input: PavraMachineNotesRequest) =>
+            Effect.sync((): PavraMachineNotesSnapshot => {
+              notesCalls.push(input);
+              if (input.action === "read") {
+                return {
+                  machineId: input.machineId,
+                  machineName: "Mac",
+                  content: "Proxy: 127.0.0.1:7897",
+                  revision: REV_1,
+                  conflict: false,
+                };
+              }
+              if (firstSave) {
+                firstSave = false;
+                return {
+                  machineId: input.machineId,
+                  machineName: "Mac",
+                  content: "Updated concurrently on Mac",
+                  revision: REV_2,
+                  conflict: true,
+                };
+              }
+              return {
+                machineId: input.machineId,
+                machineName: "Mac",
+                content: input.content,
+                revision: REV_3,
+                conflict: false,
+              };
+            }),
+        },
+      };
+      const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_envId, effect) =>
+        SubscriptionRef.make(Option.some(rpcSession)).pipe(
+          Effect.flatMap((sessionRef) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, {
+              target,
+              session: sessionRef,
+            } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
+          ),
+        );
+      const envRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+        run,
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+
+      const FULL_SCOPES: readonly AuthEnvironmentScope[] = [
+        AuthAccessReadScope,
+        AuthAccessWriteScope,
+        AuthOrchestrationReadScope,
+        AuthOrchestrationOperateScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+      ];
+      const sessionState = {
+        authenticated: true,
+        auth: { policy: "desktop-managed-local" },
+        sessionMethod: "bearer-session-token",
+        permissions: FULL_SCOPES,
+      } as unknown as AuthSessionState;
+      const httpClient = HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(sessionState))),
+      );
+      const runtimeContext = Context.make(
+        EnvironmentRegistry.EnvironmentRegistry,
+        envRegistry,
+      ).pipe(Context.add(HttpClient.HttpClient, httpClient));
+      const preparedConnection = {
+        environmentId: HOST_ENV,
+        target,
+        httpBaseUrl: "https://example.test",
+        wsBaseUrl: "wss://example.test",
+        authMode: "none" as const,
+      };
+      const overview: PavraWorkOverview = {
+        threadId: MAIN_THREAD,
+        machines: [
+          { id: HOST_MACHINE_ID, name: "Spark", state: "local", lastContactAt: null },
+          { id: MEMBER_MACHINE_ID, name: "Mac", state: "contacted", lastContactAt: ISO },
+        ],
+        reports: [],
+        nextBeforeTaskId: null,
+      };
+      const presentations = new Map<EnvironmentId, EnvironmentPresentation>([
+        [HOST_ENV, makePresentation(HOST_ENV, "Spark", HOST_2TIER_CONFIG)],
+        [MEMBER_ENV, makePresentation(MEMBER_ENV, "Mac", MEMBER_2TIER_CONFIG)],
+      ]);
+      const atoms: Array<Atom.Atom<unknown>> = [];
+      const seed = <A,>(atom: Atom.Atom<A>, value: A, skipInitialRun = false) => {
+        atoms.push(atom);
+        return skipInitialRun
+          ? Atom.initialValue(atom, value, { skipInitialRun: true })
+          : Atom.initialValue(atom, value);
+      };
+      const registry = AtomRegistry.make({
+        initialValues: [
+          seed(connectionAtomRuntime, AsyncResult.success(runtimeContext as never), true),
+          seed(
+            environmentCatalog.catalogAtom,
+            AsyncResult.success({ isReady: true, entries: new Map() }),
+            true,
+          ),
+          seed(
+            environmentSession.preparedConnectionAtom(HOST_ENV),
+            AsyncResult.success(Option.some(preparedConnection as never)),
+            true,
+          ),
+          seed(
+            environmentSession.transportSessionAtom(HOST_ENV),
+            AsyncResult.success(Option.some(rpcSession as never)),
+            true,
+          ),
+          seed(
+            environmentSession.sessionStateAtom(HOST_ENV),
+            AsyncResult.success(sessionState),
+            true,
+          ),
+          seed(environmentPresentations.presentationsAtom, presentations),
+          seed(
+            projectEnvironment.pavraWorkOverviewAtom(sourceRef),
+            AsyncResult.success(overview),
+            true,
+          ),
+          seed(projectEnvironment.pavraMachineNotes.permissionAtom(HOST_ENV), true),
+          seed(projectEnvironment.pavraTaskDetails.permissionAtom(HOST_ENV), true),
+          seed(projectEnvironment.pavraTaskDetails.permissionAtom(MEMBER_ENV), true),
+        ],
+      });
+      for (const atom of atoms) registry.mount(atom);
+
+      const session = {
+        threadRef: sourceRef,
+        isCoordinator: true,
+      } as unknown as AssistantSession;
+
+      try {
+        await using screen = await render(
+          <RegistryContext value={registry}>
+            <div className="p-4">
+              <AssistantMachinesView
+                session={session}
+                tasks={[]}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onOpenTask={() => {}}
+              />
+            </div>
+          </RegistryContext>,
+          { locale },
+        );
+
+        await expect.element(screen.getByText("Spark")).toBeVisible();
+        await expect.element(screen.getByText(localHostLabel)).toBeVisible();
+        await expect.element(screen.getByText("Mac")).toBeVisible();
+        await expect.element(screen.getByText(gatewayLabel)).toBeVisible();
+
+        // Click "Machine notes" for the second machine (Mac).
+        const noteButtons = screen.getByRole("button", { name: notesButton });
+        await noteButtons.nth(1).click();
+
+        const dialog = page.getByRole("dialog");
+        await expect.element(dialog).toBeVisible();
+        const textarea = dialog.getByRole("textbox");
+        await expect.element(textarea).toHaveValue("Proxy: 127.0.0.1:7897");
+
+        await textarea.fill("Proxy: 127.0.0.1:7897\nRepo: /Users/oldpan/work");
+        await dialog.getByRole("button", { name: saveButton }).click();
+
+        // First save returns optimistic revision conflict -> user sees conflict banner and keeps draft.
+        await expect.element(dialog.getByText(new RegExp(conflictText))).toBeVisible();
+        await expect.element(dialog.getByText("Updated concurrently on Mac")).toBeVisible();
+        await dialog.getByRole("button", { name: keepDraftButton }).click();
+
+        // Second save retries with updated REV_2 revision and closes cleanly.
+        await dialog.getByRole("button", { name: saveButton }).click();
+        await expect.element(dialog).not.toBeInTheDocument();
+
+        expect(notesCalls).toEqual([
+          { action: "read", machineId: MEMBER_MACHINE_ID },
+          {
+            action: "save",
+            machineId: MEMBER_MACHINE_ID,
+            revision: REV_1,
+            content: "Proxy: 127.0.0.1:7897\nRepo: /Users/oldpan/work",
+          },
+          {
+            action: "save",
+            machineId: MEMBER_MACHINE_ID,
+            revision: REV_2,
+            content: "Proxy: 127.0.0.1:7897\nRepo: /Users/oldpan/work",
+          },
+        ]);
+      } finally {
+        registry.dispose();
+      }
     },
   );
 });

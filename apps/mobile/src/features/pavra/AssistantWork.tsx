@@ -155,7 +155,7 @@ function AssistantWorkSheetBody({
     canReadOverview &&
     (overviewProgress._tag === "Failure" ||
       (overviewProgress._tag === "Success" && overview === null));
-  const machines = overview?.machines.filter((machine) => machine.state !== "local") ?? noMachines;
+  const machines = overview?.machines ?? noMachines;
 
   const currentDraftKey = workDraftKey(draft);
   const initialMinuteMs = useNowMinuteMs(true);

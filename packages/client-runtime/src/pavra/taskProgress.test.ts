@@ -51,7 +51,7 @@ const ordinaryThreadId = ThreadId.make("thread-ordinary");
 
 type TaskProgressServerConfig = Pick<
   ServerConfig,
-  "pavraAssistant" | "pavraHost" | "pavraMachine" | "pavraMemberId"
+  "pavraAssistant" | "pavraHost" | "pavraNode" | "pavraMachine" | "pavraMemberId"
 >;
 
 const newCoordinatorConfig: TaskProgressServerConfig = {
@@ -1739,5 +1739,160 @@ it("resolves live and older linked task snapshots without fabricating timestamps
     unreachable: false,
     history: [],
     waitingForMachine: false,
+  });
+});
+
+describe("2-tier direct named worker links", () => {
+  const HOST_ENV = EnvironmentId.make("host-2tier");
+  const MEMBER_ENV = EnvironmentId.make("member-2tier");
+  const TASK_LOCAL = "1".repeat(64);
+  const TASK_REMOTE = "2".repeat(64);
+  const LOCAL_WORKER_THREAD = ThreadId.make("pavra-worker-local-1");
+  const REMOTE_WORKER_THREAD = ThreadId.make("pavra-worker-remote-1");
+  const ISO = "2026-12-20T10:00:00.000Z";
+
+  const makePresentation = (
+    environmentId: EnvironmentId,
+    label: string,
+    httpBaseUrl: string,
+    serverConfig: TaskProgressServerConfig,
+  ) => ({
+    entry: {
+      target: new PrimaryConnectionTarget({
+        environmentId,
+        label,
+        httpBaseUrl,
+        wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+      }),
+      profile: Option.none(),
+      enabled: true,
+    } satisfies ConnectionCatalogEntry,
+    connection: { phase: "connected" as const },
+    serverConfig,
+  });
+
+  it("links directly to coordinator-local and supervisor-less pavraNode member worker threads without querying a supervisor", () => {
+    const envs = new Map([
+      [
+        HOST_ENV,
+        makePresentation(HOST_ENV, "Spark", HOST_RELAY_ORIGIN, {
+          pavraAssistant: true,
+          pavraHost: {
+            role: "coordinator",
+            id: HOST_ID,
+            name: "Spark",
+            relayOrigin: HOST_RELAY_ORIGIN,
+            taskProgress: true,
+            sideChatTasks: true,
+            routines: true,
+            deliveries: true,
+            directWorkers: true,
+            machineNotes: true,
+          },
+        }),
+      ],
+      [
+        MEMBER_ENV,
+        makePresentation(MEMBER_ENV, "Mac", MEMBER_RELAY_ORIGIN, {
+          pavraMemberId: MEMBER_ID,
+          pavraNode: {
+            role: "member",
+            id: MEMBER_ID,
+            name: "Mac",
+            relayOrigin: MEMBER_RELAY_ORIGIN,
+            directWorkers: true,
+            machineNotes: true,
+            directDeliveries: true,
+          },
+        }),
+      ],
+    ]);
+
+    const localDetails: PavraTaskDetails = {
+      id: TASK_LOCAL,
+      machineId: HOST_ID,
+      machineName: "Spark",
+      status: "working",
+      updatedAt: ISO,
+      text: "Local sandbox task",
+      result: null,
+      workers: [],
+      workerName: "spark-helper",
+      workerThreadId: LOCAL_WORKER_THREAD,
+      workerKind: "sandbox",
+    };
+    const remoteDetails: PavraTaskDetails = {
+      id: TASK_REMOTE,
+      machineId: MEMBER_ID,
+      machineName: "Mac",
+      status: "waiting",
+      updatedAt: ISO,
+      text: "Remote Mac build",
+      result: null,
+      workers: [],
+      workerName: "mac-builder",
+      workerThreadId: REMOTE_WORKER_THREAD,
+      workerKind: "project",
+      pendingAttention: "approval",
+    };
+
+    const detailsCalls: ScopedThreadRef[] = [];
+    const links = createTaskWorkerLinksAtom({
+      presentations: Atom.make(envs),
+      canRead: () => Atom.make(true),
+      details: (ref, task) => {
+        detailsCalls.push(ref);
+        const id = typeof task === "string" ? task : task.id;
+        return Atom.make(AsyncResult.success(id === TASK_LOCAL ? localDetails : remoteDetails));
+      },
+    });
+    const registry = AtomRegistry.make();
+    try {
+      const localResult = registry.get(
+        links(
+          { environmentId: HOST_ENV, threadId: mainThreadId },
+          {
+            id: TASK_LOCAL,
+            machineId: HOST_ID,
+            machineName: "Spark",
+            status: "working",
+            updatedAt: ISO,
+          },
+        ),
+      );
+      expect(localResult).toEqual([
+        {
+          environmentId: HOST_ENV,
+          threadId: LOCAL_WORKER_THREAD,
+          title: "Local sandbox task",
+          workerName: "spark-helper",
+        },
+      ]);
+
+      const remoteResult = registry.get(
+        links(
+          { environmentId: HOST_ENV, threadId: mainThreadId },
+          {
+            id: TASK_REMOTE,
+            machineId: MEMBER_ID,
+            machineName: "Mac",
+            status: "waiting",
+            updatedAt: ISO,
+          },
+        ),
+      );
+      expect(remoteResult).toEqual([
+        {
+          environmentId: MEMBER_ENV,
+          threadId: REMOTE_WORKER_THREAD,
+          title: "Remote Mac build",
+          workerName: "mac-builder",
+        },
+      ]);
+      // Zero supervisor queries on member: only coordinator details were read.
+      expect(detailsCalls.every((ref) => ref.environmentId === HOST_ENV)).toBe(true);
+    } finally {
+      registry.dispose();
+    }
   });
 });

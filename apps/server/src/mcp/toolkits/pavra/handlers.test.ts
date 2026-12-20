@@ -555,23 +555,33 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
 
       const pavraTool = assistantTools.find((tool) => tool.name === PAVRA_TASK_TOOL_NAME);
       expect(pavraTool?.description).toContain("machines");
-      expect(pavraTool?.description).toContain("notify");
       expect(pavraTool?.description).toContain("projects");
-      expect(pavraTool?.description).toContain("assign");
-      expect(pavraTool?.description).toContain("report");
+      expect(pavraTool?.description).toContain("probe");
+      expect(pavraTool?.description).toContain("readNotes");
+      expect(pavraTool?.description).toContain("writeNotes");
+      expect(pavraTool?.description).toContain("dispatch");
+      expect(pavraTool?.description).toContain("send");
+      expect(pavraTool?.description).toContain("notify");
       expect(pavraTool?.description).toContain("status");
       expect(pavraTool?.description).toContain("cancel");
       expect(pavraTool?.description).toContain("requestId");
-      expect(pavraTool?.description).toContain("never creates a supervisor");
       const properties = Object.keys(pavraTool?.inputSchema?.properties ?? {}).sort();
       expect(properties).toEqual([
+        "acceptance",
         "action",
+        "constraints",
+        "content",
+        "expectedRevision",
         "fileNames",
         "machineId",
+        "model",
         "projectId",
+        "providerInstanceId",
         "requestId",
         "taskId",
         "text",
+        "verbatimUserExcerpt",
+        "workerName",
       ]);
 
       expect((yield* assistantDeferred.listTools).map((t) => t.name).sort()).toEqual([
@@ -1582,7 +1592,7 @@ it.effect(
         }
         const archivedBound = yield* assistantTurnContext(archivedSideTurn);
         expect(archivedBound).toContain(
-          "do not start new machine tasks or propose goal or reminder changes",
+          "do not start new machine tasks, edit machine notes, or propose goal or reminder changes",
         );
         expect(archivedBound).not.toContain(PAVRA_GOAL_TOOL_NAME);
 

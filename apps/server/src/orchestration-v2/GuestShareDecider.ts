@@ -3,7 +3,7 @@ import {
   GUEST_PENDING_MESSAGE_LIMIT,
   GUEST_RESOLVED_MESSAGE_LIMIT,
   isPavraAgentThread,
-  isPavraAssistantProject,
+  isPavraInternalProject,
   type GuestMessageAttribution,
   type GuestMessageId,
   type OrchestrationMessageContext,
@@ -39,7 +39,7 @@ const isExpired = (share: ThreadGuestShare, now: DateTime.Utc) =>
   DateTime.toEpochMillis(now) >= Date.parse(share.expiresAt);
 
 const isPavraReservedThread = (thread: Pick<OrchestrationV2AppThread, "id" | "projectId">) =>
-  isPavraAgentThread(thread.id) || isPavraAssistantProject(thread.projectId);
+  isPavraAgentThread(thread.id) || isPavraInternalProject(thread.projectId);
 
 const pendingAttachments = (share: ThreadGuestShare | null) =>
   share?.messages.flatMap((message) =>

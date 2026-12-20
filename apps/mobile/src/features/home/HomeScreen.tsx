@@ -91,6 +91,7 @@ import { showMoreOlderSettled } from "../../state/olderSettledShelf";
 import { useThreadRowLayout, useThreadSwipes } from "../threads/thread-row-layout";
 import {
   renderThreadListProjectFolderRow,
+  ThreadListAssistantTasksShelfHeader,
   ThreadListGroupHeader,
   ThreadListPendingRow,
   ThreadListRow,
@@ -480,6 +481,8 @@ export function HomeScreen(props: HomeScreenProps) {
   }
   const showMoreSettled = () =>
     setSettledVisibleCount((count) => count + THREAD_LIST_SETTLED_PAGE_COUNT);
+  const [assistantTasksShelfExpanded, setAssistantTasksShelfExpanded] = useState(false);
+  const toggleAssistantTasksShelf = () => setAssistantTasksShelfExpanded((value) => !value);
   const {
     loaded: shelfPreferencesLoaded,
     settledShelfExpanded,
@@ -556,6 +559,7 @@ export function HomeScreen(props: HomeScreenProps) {
     now,
     pendingOrder,
     shelfPreferencesLoaded,
+    assistantTasksShelfExpanded,
     workingShelfEnabled,
     workingShelfExpanded,
     projectFolders,
@@ -741,6 +745,17 @@ export function HomeScreen(props: HomeScreenProps) {
         onToggleShowAll: toggleProjectFolderShowAll,
         pane: sidebarSurface ? "sidebar" : "screen",
       });
+    }
+    if (item.type === "list-assistant-tasks-shelf") {
+      return (
+        <ThreadListAssistantTasksShelfHeader
+          count={item.count}
+          disabled={item.disabled}
+          expanded={item.expanded}
+          onToggle={toggleAssistantTasksShelf}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      );
     }
     if (item.type === "list-working-shelf") {
       return (

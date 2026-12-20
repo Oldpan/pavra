@@ -2,7 +2,7 @@ import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { deadlineAfter } from "@t3tools/client-runtime/clock";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { isPavraAssistantProject } from "@t3tools/contracts";
+import { isPavraInternalProject } from "@t3tools/contracts";
 import { createFileRoute, Navigate, useLocation, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
@@ -84,9 +84,7 @@ function IndexDraftLanding() {
   const timedOut = useDeadlinePassed(waitingForPrimary ? deadline : null);
 
   const recentProjects = sortScopedProjectsForSidebar(
-    projects.filter(
-      (project) => project.archivedAt == null && !isPavraAssistantProject(project.id),
-    ),
+    projects.filter((project) => project.archivedAt == null && !isPavraInternalProject(project.id)),
     threads,
     "updated_at",
   );

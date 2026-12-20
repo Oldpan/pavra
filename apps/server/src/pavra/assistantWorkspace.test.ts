@@ -966,6 +966,8 @@ it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on 
       sideChatTasks: true,
       routines: true,
       deliveries: true,
+      directWorkers: true,
+      machineNotes: true,
     });
     expect(
       Result.isFailure(
@@ -1025,23 +1027,44 @@ it.effect("exposes pavraWorkspace on standalone and coordinator hosts, never on 
       ),
     ).toBe(true);
     yield* member.provision;
-    const memberSupervisor = yield* member.request({ action: "open", role: "supervisor" });
+    // Member startup no longer auto-provisions a supervisor LLM thread; it publishes pavraNode only.
+    expect(
+      Result.isFailure(
+        yield* Effect.result(member.request({ action: "open", role: "supervisor" })),
+      ),
+    ).toBe(true);
     expect(member.features().pavraWorkspace).toBeUndefined();
     expect(member.features().pavraAssistant).toBeUndefined();
     expect(member.features().pavraJournal).toBeUndefined();
     expect(member.features().pavraAssistantModelSettings).toBeUndefined();
     expect(member.features().pavraHost).toBeUndefined();
     expect("pavraHost" in member.features()).toBe(false);
-    expect(member.features().pavraMachine).toEqual({
+    expect(member.features().pavraMachine).toBeUndefined();
+    expect(member.features().pavraNode).toEqual({
       role: "member",
       id: member.network!.id,
       name: "Mac",
-      supervisorThreadId: memberSupervisor.threadId,
       relayOrigin: member.network!.origin,
-      taskProgress: true,
+      directWorkers: true,
+      machineNotes: true,
       directDeliveries: true,
     });
-    expect(member.features().pavraMachine?.sideChatTasks).toBeUndefined();
+
+    // Crash-safe compatibility: if a historical supervisor binding exists on disk, member still loads cleanly.
+    const legacyMemberSupHome = assistantHome(memberDir, "supervisor");
+    const legacyMemberSup = {
+      ...(yield* Effect.promise(legacyMemberSupHome.initialize)),
+      launched: true,
+    };
+    yield* Effect.promise(() => legacyMemberSupHome.storeBinding(legacyMemberSup));
+    memberHarness.addProject(legacyMemberSup.projectId, {
+      workspaceRoot: legacyMemberSupHome.directory(legacyMemberSup),
+    });
+    memberHarness.addThread(legacyMemberSup.threadId, legacyMemberSup.projectId);
+    const reloadedMember = yield* memberHarness.buildAssistant();
+    yield* reloadedMember.provision;
+    expect(reloadedMember.features().pavraNode?.role).toBe("member");
+    expect(reloadedMember.features().pavraMachine).toBeUndefined();
 
     // Even if a stale personal binding exists on disk, a member machine must refuse workspace and personal access.
     const staleHome = assistantHome(memberDir, "personal");
@@ -1577,28 +1600,26 @@ it.effect(
         ),
       ).toBe(true);
 
-      // A real provisioned supervisor on a separate member host is also denied workspace access.
+      // A 2-tier member host exposes pavraNode without auto-provisioning a supervisor LLM and denies workspace access.
       const memberDir = yield* Effect.promise(makeTempStateDir);
       yield* Effect.promise(() => writeNetworkFile(memberDir, "member"));
       const memberAssistant = yield* makeHarness({ stateDir: memberDir }).buildAssistant();
       yield* memberAssistant.provision;
-      const memberSupervisor = yield* memberAssistant.request({
-        action: "open",
-        role: "supervisor",
+      expect(memberAssistant.features().pavraNode).toMatchObject({
+        role: "member",
+        directWorkers: true,
+        machineNotes: true,
       });
+      expect(memberAssistant.features().pavraMachine).toBeUndefined();
       expect(
         Result.isFailure(
-          yield* Effect.result(firstWorkspace(memberAssistant, memberSupervisor.threadId)),
+          yield* Effect.result(memberAssistant.request({ action: "open", role: "supervisor" })),
         ),
       ).toBe(true);
       expect(
         Result.isFailure(
           yield* Effect.result(
-            memberAssistant.updateWorkspace({
-              threadId: memberSupervisor.threadId,
-              revision: 0,
-              change: { action: "rename", displayName: "MemberHijack" },
-            }),
+            firstWorkspace(memberAssistant, ThreadId.make("pavra-supervisor-1")),
           ),
         ),
       ).toBe(true);
@@ -1644,10 +1665,11 @@ it.effect(
       const sideTurnContext = yield* assistantTurnContext(turn);
       expect(yield* assistantTurnContext({ ...turn, validateOnly: true })).toBe("");
       expect(sideTurnContext).not.toContain("TOP_SECRET_PERSONAL_NOTE");
-      expect(sideTurnContext).toContain("The assistant host is for coordination only");
+      expect(sideTurnContext).toContain("isLocal=true");
       expect(sideTurnContext).toContain("pavra_task");
-      expect(sideTurnContext).toContain("member supervisor");
-      expect(sideTurnContext).toContain("only the necessary task text");
+      expect(sideTurnContext).toContain("workerName");
+      expect(sideTurnContext).toContain("isolated sandbox directory");
+      expect(sideTurnContext).toContain("Never leak personal MEMORY.md");
       expect(sideTurnContext).not.toContain("Trip ideas");
       expect(
         yield* Effect.isFailure(assistantTurnContext({ ...turn, cwd: home.directory(binding) })),
@@ -1675,15 +1697,15 @@ it.effect(
       const sideMachines = yield* taskEngine.run(sideChatId, { action: "machines" });
       expect(sideMachines.message).toContain(boundMember.id);
       expect(sideMachines.message).toContain(boundMember.name);
-      expect(sideMachines.message).not.toContain(assistant.network!.id);
+      expect(sideMachines.message).toContain(assistant.network!.id);
       expect(
         Result.isFailure(
           yield* Effect.result(
             taskEngine.run(sideChatId, {
               action: "notify",
-              machineId: assistant.network!.id,
-              requestId: "deny-self-dispatch",
-              text: "Never run locally on coordinator",
+              machineId: "0".repeat(64),
+              requestId: "deny-unknown-dispatch",
+              text: "Never run on unknown host",
             }),
           ),
         ),
@@ -1936,7 +1958,7 @@ it.effect(
         });
       };
       const sideStandaloneText = yield* profile(side);
-      expect(sideStandaloneText).toContain("Machine supervisors are unavailable");
+      expect(sideStandaloneText).toContain("Bound machines are unavailable");
       expect(sideStandaloneText).not.toContain("pavra_task");
       for (const thread of [main, side]) {
         const text = yield* profile(thread);
@@ -2222,13 +2244,14 @@ it.effect(
         Effect.provide(coordHarness.dependencies),
         Effect.provideService(PavraAssistant.PavraAssistant, coordAssistant),
       );
+      // Unknown machines are still denied; bound member tasks remain isolated per conversation.
       expect(
         yield* Effect.isFailure(
           coordEngine.run(coordSide, {
             action: "notify",
-            machineId: coordAssistant.network!.id,
-            requestId: "space-self-denied",
-            text: "Local coordinator dispatch must fail",
+            machineId: "0".repeat(64),
+            requestId: "space-unknown-denied",
+            text: "Unknown machine dispatch must fail",
           }),
         ),
       ).toBe(true);

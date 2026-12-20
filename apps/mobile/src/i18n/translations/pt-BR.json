@@ -683,6 +683,7 @@
     ]
   ],
   "1f2a2df3d9d79339": [["section"], " (", ["count"], ")"],
+  "ad6b7f53bcc775ca": "Assistant tasks",
   "d5b0e09ba936e07b": "Trabalhando",
   "9d9449dceadb1b2c": [
     [
@@ -13208,6 +13209,18 @@
   "fcbb0fb807f28ffe": "Mostrar conta do provedor",
   "ee1504893044fff8": "Maximizar thread",
   "97ef817cf428fd96": "Fechar thread",
+  "b16d3b0ce538f9b5": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " assistant task thread"],
+        "other": [["count"], " assistant task threads"]
+      }
+    ]
+  ],
+  "1e579691f4004507": "Collapses the assistant task threads.",
+  "43ca9cc173107cba": "Expands the assistant task threads.",
   "d6b473a058bd2034": [
     [
       "count",
@@ -14748,21 +14761,9 @@
   "d3acf50609bc5c48": "Relay criptografado do Pavra",
   "b6f246a4b6091c37": "Use o relay criptografado do Pavra ou um endereço local. As credenciais do modelo ficam na máquina.",
   "3a3ae2f4f40d974f": "Não foi possível carregar a memória",
-  "024f47045b95a2d7": "Não foi possível abrir o supervisor da máquina",
   "544eb92f21eb8e7b": "Supervisor da máquina",
-  "f14108a30adb313d": "Supervisores das máquinas",
   "673bd82dc1f6be42": [["machine"], " offline"],
   "b476a742b0ed7afc": "Coordenador offline",
-  "7de5e681d2cb7dc4": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " máquina"],
-        "other": [["count"], " máquinas"]
-      }
-    ]
-  ],
   "8a048b7f834d12ff": "Reabra este supervisor de máquina para editar a memória.",
   "6bb4b89cc052df4a": "Memória do supervisor",
   "fc258432e945534d": [
@@ -14820,6 +14821,9 @@
   "7c61e51cfc93c4b2": "Mostrar mais tarefas",
   "db959cbdc54ec6cf": "Mostrar menos tarefas",
   "2de68bff8fcb9184": "Conversas do projeto",
+  "8e3b7a174bf4aa92": "Assistant tasks",
+  "5737875718619901": "Sandbox",
+  "e2d822a16278d7de": "Open worker",
   "4840b89e13ba704b": "Atividade",
   "016a481c2175139c": "Ideias",
   "e20d7c867c0e1d18": "Metas",
@@ -15080,6 +15084,18 @@
   "063404cd5a667474": "Profile",
   "75ed4171ade55fbd": "Back to assistant status",
   "22e18a62399d020f": "Coordinator",
+  "16428be5925e7c88": "Local host",
+  "814e4c1efc991547": "Direct worker gateway",
+  "0a027b360bc7b25b": "Machine notes",
+  "be93ebfbb1b4256f": "Host-specific paths, proxy ports, repo aliases, and troubleshooting notes. Leave out passwords and keys.",
+  "9869aaba68c3bb70": "Paths, proxy ports, repo aliases, or host-specific tips…",
+  "8af9e1952b9dce0c": "Save notes",
+  "f5c9b298c94d90e2": "Machine notes saved",
+  "9552a18ff62a077a": "Could not load machine notes.",
+  "f9e8a752cf17dd22": "Could not save machine notes.",
+  "c75f04ea828c42ad": "Machine notes changed elsewhere. Compare the latest version before saving.",
+  "a7a5c9f3bd57ff6b": "No notes yet.",
+  "b14b0cd843f392fc": "Keep machine notes within 200 lines.",
   "57571a8679d22beb": "Contacted",
   "26f6b61fdc2ca406": "No contact yet",
   "74408d84631c3ee2": "Last contact",

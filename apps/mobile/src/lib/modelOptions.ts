@@ -324,6 +324,7 @@ export function needsMobileAssistantSetup(
   const canResume =
     platform === "android" &&
     config.pavraAssistant === true &&
+    config.pavraNode === undefined &&
     config.pavraMachine?.role !== "member" &&
     !config.pavraWorkspace &&
     !config.pavraAssistantModelSettings &&

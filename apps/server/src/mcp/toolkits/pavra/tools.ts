@@ -1,6 +1,7 @@
 import {
   OrchestratorMcpFailure,
   TrimmedNonEmptyString,
+  PAVRA_MEMORY_CHARS,
   PAVRA_TASK_DELIVERIES_MAX,
   PavraTaskDeliveryName,
   PavraRoutineSpec,
@@ -22,8 +23,13 @@ import {
 
 const PavraTaskAction = Schema.Literals([
   "machines",
-  "notify",
   "projects",
+  "probe",
+  "readNotes",
+  "writeNotes",
+  "dispatch",
+  "send",
+  "notify",
   "assign",
   "status",
   "cancel",
@@ -58,28 +64,82 @@ const PavraTaskIdField = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
   description:
-    "Pavra role-scoped task dispatch. Caller identity is verified server-side from the calling local thread; never creates a supervisor. Personal assistant (main or side chat): `machines` (list allowed machines), `notify` (`machineId`, `requestId`, `text`: necessary task text only; never conversation history, spaces, private memory, or project permissions). Supervisor: `projects` (list local projects), `assign` (`taskId`, `projectId`, `requestId`, `text`), `report` (`taskId`, `text`, optional `fileNames` from the assigned worker). Both roles: `status` (optional `taskId`), `cancel` (`taskId`). Reuse `requestId` when retrying the same intent; use a new `requestId` for a new intent.",
+    "Pavra 2-tier direct multi-machine task gateway. Caller identity is verified server-side from the calling local thread. Personal assistant (main or side chat): `machines` (list all bound machines including this local host `isLocal: true` and linked members), `projects` (`machineId`: list authorized projects on that machine), `probe` (`machineId`: read-only host facts), `readNotes` (`machineId`: read machine-notes.md), `writeNotes` (`machineId`, `content`, optional `expectedRevision`: save reusable host facts/preferences, never credentials), `dispatch` (`machineId`, `requestId`, `workerName`, `text`, optional `projectId` (omit for isolated sandbox dir), optional lossless `verbatimUserExcerpt`, `constraints`, `acceptance`, optional explicit `providerInstanceId`/`model`), `send` (`taskId`, `requestId`, `text`: follow up or resume an existing named worker preserving workerName and history), `status` (optional `taskId`), `cancel` (`taskId`), and legacy `notify` (`machineId`, `requestId`, `text`). Never include private MEMORY.md, private chats, or credentials in worker briefs. Reuse `requestId` only when retrying the exact same intent.",
   parameters: Schema.Struct({
     action: PavraTaskAction,
     machineId: Schema.optional(
       PavraTaskIdField.annotate({
-        description: "Target machine id from `machines` (for `notify`).",
+        description:
+          "Target machine id from `machines` (for `projects`, `probe`, `readNotes`, `writeNotes`, `dispatch`, or `notify`).",
       }),
     ),
     requestId: Schema.optional(
       PavraTaskIdField.annotate({
         description:
-          "Idempotency key for `notify` and `assign`. Reuse the same `requestId` when retrying the same intent.",
+          "Idempotency key for `dispatch`, `send`, `notify`, and `assign`. Reuse the same `requestId` only when retrying the exact same intent.",
       }),
     ),
     taskId: Schema.optional(
       PavraTaskIdField.annotate({
-        description: "Task id for `assign`, `report`, `status`, or `cancel`.",
+        description: "Task id for `send`, `status`, `cancel`, `assign`, or `report`.",
       }),
     ),
     projectId: Schema.optional(
       PavraTaskIdField.annotate({
-        description: "Local project id from `projects` (for `assign`).",
+        description:
+          "Authorized project id from `projects` (for `dispatch` or `assign`). Omit on `dispatch` for an isolated non-code sandbox directory.",
+      }),
+    ),
+    workerName: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(64)).annotate({
+        description:
+          "Human-readable worker handle for `dispatch` (1-48 safe characters, no control/bidi chars or path separators; deduplicated per host).",
+      }),
+    ),
+    verbatimUserExcerpt: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(8000)).annotate({
+        description:
+          "Optional verbatim excerpt of the user's request passed directly to the worker on `dispatch` without rewriting.",
+      }),
+    ),
+    constraints: Schema.optional(
+      Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1000)))
+        .check(Schema.isMaxLength(20))
+        .annotate({
+          description:
+            "Optional list of hard constraints passed directly to the worker on `dispatch`.",
+        }),
+    ),
+    acceptance: Schema.optional(
+      Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(1000)))
+        .check(Schema.isMaxLength(20))
+        .annotate({
+          description:
+            "Optional list of acceptance criteria passed directly to the worker on `dispatch`.",
+        }),
+    ),
+    providerInstanceId: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(120)).annotate({
+        description:
+          "Optional explicit provider instance id on the target machine (only when requested by the user; fails explicitly if unavailable).",
+      }),
+    ),
+    model: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(160)).annotate({
+        description:
+          "Optional explicit model slug on the target machine (only when requested by the user; fails explicitly if unavailable).",
+      }),
+    ),
+    content: Schema.optional(
+      Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)).annotate({
+        description:
+          "Full replacement text for `writeNotes` (up to 200 lines / 16,000 characters; empty string clears notes). Never store credentials.",
+      }),
+    ),
+    expectedRevision: Schema.optional(
+      PavraTaskIdField.annotate({
+        description:
+          "Optional SHA-256 revision from `readNotes` for optimistic conflict protection on `writeNotes`.",
       }),
     ),
     fileNames: Schema.optional(
@@ -87,12 +147,13 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
         .check(Schema.isMinLength(1), Schema.isMaxLength(PAVRA_TASK_DELIVERIES_MAX))
         .annotate({
           description:
-            "Only on report. Up to six requested basenames from the completed worker's .pavra-output/<taskId>/ folder. No paths. The user selects which to retrieve.",
+            "Only on legacy supervisor report. Up to six requested basenames from the completed worker's .pavra-output/<taskId>/ folder.",
         }),
     ),
     text: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(120_000)).annotate({
-        description: "Request, assignment, or report text.",
+        description:
+          "Structured task brief (`dispatch`), follow-up message (`send`), legacy `notify`/`assign`/`report` text.",
       }),
     ),
   }),

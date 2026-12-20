@@ -22,12 +22,16 @@ import { ActionRow, Note, SettingsPage } from "./controls.tsx";
 import { type SettingsTarget, settingsTargetsAtom } from "./EnvironmentPicker.tsx";
 
 type PavraSettingsServerConfig =
-  | Pick<ServerConfig, "pavraHost" | "pavraMachine">
+  | Pick<ServerConfig, "pavraHost" | "pavraNode" | "pavraMachine">
   | null
   | undefined;
 
 function isBoundPavraServer(config: PavraSettingsServerConfig): boolean {
-  return config?.pavraHost !== undefined || config?.pavraMachine !== undefined;
+  return (
+    config?.pavraHost !== undefined ||
+    config?.pavraNode !== undefined ||
+    config?.pavraMachine !== undefined
+  );
 }
 
 function isPavraCoordinatorServer(config: PavraSettingsServerConfig): boolean {

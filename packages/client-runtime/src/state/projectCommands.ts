@@ -374,6 +374,15 @@ export function createProjectEnvironmentAtoms<R, E>(
       pavraTasks({ environmentId, input: { threadId } }),
     pavraTaskDetails,
     pavraWorkOverview,
+    pavraMachineNotes: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:machine-notes",
+      tag: WS_METHODS.pavraMachineNotes,
+      scheduler: projectScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.machineId]),
+      },
+    }),
     pavraWorkOverviewAtom: ({ environmentId, threadId }: ScopedThreadRef, beforeTaskId?: string) =>
       workOverview(JSON.stringify([environmentId, threadId, beforeTaskId ?? null])),
     // A new status must not reuse an earlier report, even during a slow read on another device.

@@ -134,9 +134,21 @@ function PermissionGate({ threadRef }: { readonly threadRef: ScopedThreadRef }) 
 function TaskMetadata({ task }: { readonly task: PavraTaskSummary }) {
   const theme = useTheme();
   const m = useMessages();
+  const copy = pavraTaskCopy(m);
   const formatTime = usePavraTimeFormatter();
+  const statusLabel =
+    task.status === "waiting" && task.pendingAttention === "approval"
+      ? copy.waitingApproval
+      : task.status === "waiting" && task.pendingAttention === "input"
+        ? copy.waitingInput
+        : pavraTaskStatusLabel(task.status, m);
   return (
     <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+      {task.workerName ? (
+        <Text fontSize={11} fontWeight="semibold" color={theme.foreground} numberOfLines={1}>
+          @{task.workerName}
+        </Text>
+      ) : null}
       <Icon name="server.rack" size={12} color={theme.iconMuted} />
       <Text
         fontSize={12}
@@ -145,9 +157,9 @@ function TaskMetadata({ task }: { readonly task: PavraTaskSummary }) {
         numberOfLines={1}
         layout={{ flexShrink: 1 }}
       >
-        {task.machineName ?? pavraTaskCopy(m).unknownMachine}
+        {task.machineName ?? copy.unknownMachine}
       </Text>
-      <PavraTaskStatusBadge status={task.status} label={pavraTaskStatusLabel(task.status, m)} />
+      <PavraTaskStatusBadge status={task.status} label={statusLabel} />
       {task.updatedAt ? (
         <Text fontSize={11} color={theme.muted} numberOfLines={1}>
           {formatTime(task.updatedAt)}

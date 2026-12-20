@@ -1,6 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
-  isPavraAssistantProject,
+  isPavraInternalProject,
   type DesktopBridge,
   type DesktopPendingSnapShot,
   type DesktopSnapShotEvent,
@@ -565,10 +565,10 @@ function useRememberLastUsedProject(route: ThreadRouteTarget | null) {
     const draft = route
       ? store.getDraftThread(route.kind === "server" ? route.threadRef : route.draftId)
       : null;
-    return draft && !isPavraAssistantProject(draft.projectId) ? scopedProjectKey(draft) : null;
+    return draft && !isPavraInternalProject(draft.projectId) ? scopedProjectKey(draft) : null;
   });
   const projectKey =
-    routeThreadRef && workspace && !isPavraAssistantProject(workspace.projectId)
+    routeThreadRef && workspace && !isPavraInternalProject(workspace.projectId)
       ? scopedProjectKey({
           environmentId: routeThreadRef.environmentId,
           projectId: workspace.projectId,

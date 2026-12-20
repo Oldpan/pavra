@@ -1121,4 +1121,66 @@ describe("deliveryRoute", () => {
       }),
     ).not.toBe(base);
   });
+
+  it("supports direct delivery for supervisor-less pavraNode members and coordinator-local direct worker tasks", () => {
+    const nodeMember = makeMemberCandidate({
+      serverConfig: {
+        pavraMemberId: MEMBER_MACHINE_ID,
+        pavraNode: {
+          role: "member",
+          id: MEMBER_MACHINE_ID,
+          name: "Mac",
+          relayOrigin: pavraRelayOrigin("wss://relay.example", MEMBER_KEY),
+          directWorkers: true,
+          machineNotes: true,
+          directDeliveries: true,
+        },
+      },
+    });
+    const hostWithDirectWorkers = makeHostServerConfig({
+      pavraHost: {
+        ...makeHostServerConfig().pavraHost!,
+        directWorkers: true,
+        machineNotes: true,
+      },
+    });
+
+    expect(
+      resolveDeliveryRoute({
+        catalogReady: true,
+        hostEnvironmentId: HOST_ENV,
+        hostCanAuthorize: true,
+        hostCanFetch: true,
+        hostServerConfig: hostWithDirectWorkers,
+        taskMachineId: MEMBER_MACHINE_ID,
+        environments: [nodeMember],
+      }),
+    ).toEqual({
+      kind: "direct",
+      hostEnvironmentId: HOST_ENV,
+      memberEnvironmentId: MEMBER_ENV,
+      machineId: MEMBER_MACHINE_ID,
+      canSaveHostCopy: true,
+    });
+
+    const localRoute = resolveDeliveryRoute({
+      catalogReady: true,
+      hostEnvironmentId: HOST_ENV,
+      hostCanAuthorize: true,
+      hostCanFetch: true,
+      hostServerConfig: hostWithDirectWorkers,
+      taskMachineId: HOST_MACHINE_ID,
+      environments: [nodeMember],
+    });
+    expect(localRoute).toEqual({
+      kind: "relay-choice",
+      reason: "member-unpaired",
+      hostEnvironmentId: HOST_ENV,
+      memberEnvironmentId: null,
+      machineId: HOST_MACHINE_ID,
+      canSaveHostCopy: false,
+    });
+    expect(canStartDeliveryMode(localRoute, "relay")).toBe(true);
+    expect(canStartDeliveryMode(localRoute, "host-copy")).toBe(false);
+  });
 });

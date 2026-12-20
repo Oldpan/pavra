@@ -47,7 +47,8 @@ export const sameRoutinesSnapshot = Schema.toEquivalence(PavraRoutinesSnapshot);
 export function boundMachinesOf(network: PavraNetwork | null): ReadonlyMap<string, BoundMachine> {
   const machines = new Map<string, BoundMachine>();
   if (!network || network.role !== "coordinator") return machines;
-  // Only bound member supervisors can execute tasks; the coordinator has no supervisor.
+  // 2-tier gateway: both the coordinator host and all linked members can execute tasks.
+  machines.set(network.id, { id: network.id, name: network.name });
   for (const member of network.members) {
     if (member.id === network.id) continue;
     machines.set(member.id, { id: member.id, name: member.name });

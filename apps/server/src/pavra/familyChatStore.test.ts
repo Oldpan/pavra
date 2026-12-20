@@ -1546,7 +1546,13 @@ describe("familyChatStore", () => {
           ?.triggerAuthorId,
       ).toBe(ALICE_ID);
       expect(details.pendingAckRoomDeliveries).toEqual([
-        { workerId: WORKER_C, requestId: P26_REQ_ID },
+        {
+          workerId: WORKER_C,
+          requestId: P26_REQ_ID,
+          roomId: ROOM_P26,
+          replyMessageId: P26_WORKER_MSG,
+          replySeq: 2,
+        },
       ]);
 
       const rawIndexAfterRepair = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
@@ -2138,6 +2144,188 @@ describe("familyChatStore", () => {
       expect(verified.has(pendingRecoveryEntryKey(ackMissingRecent))).toBe(false);
       expect(verified.has(pendingRecoveryEntryKey(ackAgedOut))).toBe(true);
       expect(verified.has(pendingRecoveryEntryKey(ackLegacyInconclusive))).toBe(false);
+
+      // 3. [P1] Missing `index.json` while recovery/worker files exist MUST fail closed without
+      //    deleting `workers-index.json`, pruning `<roomId>.workers.json`, or verifying acks!
+      const ROOM_INDEX_LOSS = "aaaaaaaa-0000-4000-8000-000000000004";
+      const INV_INDEX_LOSS = "dddddddd-0000-4000-8000-000000000006";
+      const TRIGGER_INDEX_LOSS = "cccccccc-0000-4000-8000-000000000030";
+      const REPLY_INDEX_LOSS = "cccccccc-0000-4000-8000-000000000031";
+      const ackIndexLoss = {
+        workerId: WORKER_A,
+        requestId: `family-room-${INV_INDEX_LOSS}`,
+        roomId: ROOM_INDEX_LOSS,
+        replyMessageId: REPLY_INDEX_LOSS,
+        replySeq: 2,
+      };
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_INDEX_LOSS,
+        nextSeq: 3,
+        messages: [
+          {
+            id: TRIGGER_INDEX_LOSS,
+            roomId: ROOM_INDEX_LOSS,
+            seq: 1,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "@alpha check before index loss",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: INV_INDEX_LOSS,
+            createdAt: "2026-12-17T12:10:00.000Z",
+          },
+          {
+            id: REPLY_INDEX_LOSS,
+            roomId: ROOM_INDEX_LOSS,
+            seq: 2,
+            clientMessageId: null,
+            author: { kind: "worker", id: WORKER_A, name: "alpha", avatar: null },
+            text: "Worker reply intact across index loss",
+            mentions: [],
+            replyToMessageId: TRIGGER_INDEX_LOSS,
+            invocationId: INV_INDEX_LOSS,
+            createdAt: "2026-12-17T12:11:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+      });
+      await store.writeIndex(HOST_ID, {
+        ...defaultStoredFamilyChatIndex(HOST_ID),
+        rooms: [
+          {
+            id: ROOM_INDEX_LOSS,
+            kind: "group",
+            title: "Index Loss Room",
+            participantIds: ["owner"],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:10:00.000Z",
+            lastActivityAt: "2026-12-17T12:11:00.000Z",
+            lastSeq: 2,
+            lastMessagePreview: "Worker reply intact across index loss",
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_A,
+                workerName: "alpha",
+                allowMemberMentions: false,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:10:00.000Z",
+              },
+            ],
+          },
+        ],
+        invocations: [
+          {
+            id: INV_INDEX_LOSS,
+            roomId: ROOM_INDEX_LOSS,
+            triggerMessageId: TRIGGER_INDEX_LOSS,
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "alpha",
+            status: "completed",
+            replyMessageId: REPLY_INDEX_LOSS,
+            errorCode: null,
+            createdAt: "2026-12-17T12:10:00.000Z",
+            updatedAt: "2026-12-17T12:11:00.000Z",
+          },
+        ],
+        pendingAckRoomDeliveries: [ackIndexLoss],
+      });
+
+      const indexBackup = await NodeFSP.readFile(store.indexPath, "utf8");
+      await NodeFSP.rm(store.indexPath);
+      await expect(store.readIndex(HOST_ID)).rejects.toThrow();
+      await expect(
+        store.reconcileOrphanedInvocationsWithDetails(HOST_ID, "2026-12-17T12:12:00.000Z"),
+      ).rejects.toThrow();
+      expect(await store.repairPendingAckRoomSummaries(HOST_ID, [ackIndexLoss])).toEqual(new Set());
+      // Both `workers-index.json` and `<ROOM_INDEX_LOSS>.workers.json` MUST remain intact!
+      await expect(NodeFSP.stat(store.workersIndexPath)).resolves.toBeDefined();
+      await expect(NodeFSP.stat(store.roomWorkersFilePath(ROOM_INDEX_LOSS))).resolves.toBeDefined();
+      const visibleAfterIndexLoss = await store.readRoomData(HOST_ID, ROOM_INDEX_LOSS);
+      expect(visibleAfterIndexLoss.messages.some((m) => m.id === REPLY_INDEX_LOSS)).toBe(true);
+      await NodeFSP.writeFile(store.indexPath, indexBackup, { mode: 0o600 });
+
+      // 4. [P2] Startup enriches legacy pending ack provenance from raw worker invocations before
+      //    pruning stale invocations for a genuinely deleted room.
+      const ROOM_DELETED = "aaaaaaaa-0000-4000-8000-000000000005";
+      const INV_DELETED_LEGACY = "dddddddd-0000-4000-8000-000000000007";
+      const TRIGGER_DELETED = "cccccccc-0000-4000-8000-000000000032";
+      const REPLY_DELETED = "cccccccc-0000-4000-8000-000000000033";
+      const reqDeletedLegacy = `family-room-${INV_DELETED_LEGACY}`;
+      await NodeFSP.writeFile(
+        store.indexPath,
+        JSON.stringify(defaultStoredFamilyChatIndex(HOST_ID)),
+        { mode: 0o600 },
+      );
+      await NodeFSP.writeFile(
+        store.workersIndexPath,
+        JSON.stringify({
+          version: 1,
+          coordinatorId: HOST_ID,
+          roomWorkers: {},
+          workerInvocations: [
+            {
+              id: INV_DELETED_LEGACY,
+              roomId: ROOM_DELETED,
+              triggerMessageId: TRIGGER_DELETED,
+              targetKind: "worker",
+              workerId: WORKER_A,
+              workerName: "alpha",
+              status: "completed",
+              replyMessageId: REPLY_DELETED,
+              errorCode: null,
+              createdAt: "2026-12-17T12:10:00.000Z",
+              updatedAt: "2026-12-17T12:11:00.000Z",
+            },
+          ],
+          pendingAckRoomDeliveries: [{ workerId: WORKER_A, requestId: reqDeletedLegacy }],
+        }),
+        { mode: 0o600 },
+      );
+
+      const reconciledDeleted = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:15:00.000Z",
+      );
+      expect(reconciledDeleted.pendingAckRoomDeliveries).toEqual([
+        {
+          workerId: WORKER_A,
+          requestId: reqDeletedLegacy,
+          roomId: ROOM_DELETED,
+          replyMessageId: REPLY_DELETED,
+        },
+      ]);
+      // Verify enriched provenance survives in `workers-index.json` even after stale invocation
+      // was pruned, AND `repairPendingAckRoomSummaries` verifies the deleted room cleanly!
+      const rawWorkersAfterReconcile = JSON.parse(
+        await NodeFSP.readFile(store.workersIndexPath, "utf8"),
+      ) as {
+        workerInvocations: unknown[];
+        pendingAckRoomDeliveries?: Array<Record<string, unknown>>;
+      };
+      expect(rawWorkersAfterReconcile.workerInvocations).toEqual([]);
+      expect(rawWorkersAfterReconcile.pendingAckRoomDeliveries).toEqual([
+        {
+          workerId: WORKER_A,
+          requestId: reqDeletedLegacy,
+          roomId: ROOM_DELETED,
+          replyMessageId: REPLY_DELETED,
+        },
+      ]);
+      const verifiedAfterReconcile = await store.repairPendingAckRoomSummaries(
+        HOST_ID,
+        reconciledDeleted.pendingAckRoomDeliveries,
+      );
+      expect(
+        verifiedAfterReconcile.has(
+          pendingRecoveryEntryKey({ workerId: WORKER_A, requestId: reqDeletedLegacy }),
+        ),
+      ).toBe(true);
     });
   });
 });

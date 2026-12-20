@@ -5751,6 +5751,80 @@ describe("PavraFamilyChat", () => {
         expect(
           (yield* Effect.promise(() => deliveriesStoreRef!.read())).receipts[p22LSendKey],
         ).toBeDefined();
+
+        // 7. [P1 & P2 End-to-End] Missing `index.json` fails closed on `reconcileOrphans` + `tick`
+        //    without deleting worker sidecars or retiring receipts, and legacy deleted-room ack
+        //    provenance is enriched and drained cleanly once `index.json` is present.
+        const indexBackupE2E = yield* Effect.promise(() =>
+          NodeFSP.readFile(store.indexPath, "utf8"),
+        );
+        yield* Effect.promise(() => NodeFSP.rm(store.indexPath));
+        const acksBeforeMissingIndex = ackCalls.length;
+        yield* hRestart.chat.reconcileOrphans;
+        yield* hRestart.chat.tick;
+        expect(ackCalls.length).toBe(acksBeforeMissingIndex);
+        expect(
+          (yield* Effect.promise(() => deliveriesStoreRef!.read())).receipts[p22LSendKey],
+        ).toBeDefined();
+        yield* Effect.promise(() => NodeFSP.stat(store.workersIndexPath));
+        yield* Effect.promise(() => NodeFSP.stat(store.roomWorkersFilePath(p21RoomId)));
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(store.indexPath, indexBackupE2E, { mode: 0o600 }),
+        );
+
+        const DELETED_E2E_ROOM = "a9000000-0000-4000-8000-000000000001";
+        const DELETED_E2E_INV = "a9000000-0000-4000-8000-000000000002";
+        const DELETED_E2E_TRIGGER = "a9000000-0000-4000-8000-000000000003";
+        const DELETED_E2E_REPLY = "a9000000-0000-4000-8000-000000000004";
+        const deletedE2eReqId = `family-room-${DELETED_E2E_INV}`;
+        const deletedE2eSendKey = taskKey("direct-send", WORKER_2, deletedE2eReqId);
+        yield* Effect.promise(async () => {
+          const rawW = JSON.parse(await NodeFSP.readFile(store.workersIndexPath, "utf8")) as {
+            workerInvocations: unknown[];
+            pendingAckRoomDeliveries?: unknown[];
+          };
+          rawW.workerInvocations.push({
+            id: DELETED_E2E_INV,
+            roomId: DELETED_E2E_ROOM,
+            triggerMessageId: DELETED_E2E_TRIGGER,
+            targetKind: "worker",
+            workerId: WORKER_2,
+            workerName: "reviewer",
+            status: "completed",
+            replyMessageId: DELETED_E2E_REPLY,
+            errorCode: null,
+            createdAt: p24Iso,
+            updatedAt: p24Iso,
+          });
+          rawW.pendingAckRoomDeliveries = [
+            ...(rawW.pendingAckRoomDeliveries ?? []),
+            { workerId: WORKER_2, requestId: deletedE2eReqId },
+          ];
+          await NodeFSP.writeFile(store.workersIndexPath, JSON.stringify(rawW), { mode: 0o600 });
+          const curDeliveries = await deliveriesStoreRef!.read();
+          await deliveriesStoreRef!.write(
+            withRoomWorkerDeliveryReceipt(curDeliveries, {
+              workerId: WORKER_2,
+              requestKey: deletedE2eSendKey,
+              generation: 1,
+              status: "completed",
+              assistant: SIDE_THREAD_ID,
+              machineId: coordinatorId,
+              workerName: "reviewer",
+              reply: "Reply in deleted room",
+              finishedAt: p24Iso,
+            }),
+          );
+        });
+        const acksBeforeLegacyDrain = ackCalls.length;
+        yield* hRestart.chat.reconcileOrphans;
+        expect(ackCalls.slice(acksBeforeLegacyDrain)).toContainEqual({
+          workerId: WORKER_2,
+          requestId: deletedE2eReqId,
+        });
+        expect(
+          (yield* Effect.promise(() => deliveriesStoreRef!.read())).receipts[deletedE2eSendKey],
+        ).toBeUndefined();
       }).pipe(Effect.scoped, Effect.provide(Logger.layer([fallbackFailureObserverLogger])));
     },
   );

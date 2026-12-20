@@ -954,8 +954,31 @@ export function familyChatStore(stateDir: string) {
     }
   }
 
-  async function readIndex(coordinatorId: string): Promise<StoredFamilyChatIndex> {
-    let base: StoredFamilyChatIndex;
+  async function hasAnyPersistedRecoveryOrRoomState(): Promise<boolean> {
+    try {
+      await NodeFSP.lstat(workersIndexPath);
+      return true;
+    } catch (cause) {
+      if (!isMissingFileError(cause)) {
+        return true;
+      }
+    }
+    try {
+      const entries = await NodeFSP.readdir(roomsDir);
+      if (entries.length > 0) {
+        return true;
+      }
+    } catch (cause) {
+      if (!isMissingFileError(cause)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function readBaseIndexIfExists(
+    coordinatorId: string,
+  ): Promise<StoredFamilyChatIndex | null> {
     try {
       await ensureTree(false);
       const raw = await readPrivateFile(indexPath, {
@@ -965,16 +988,30 @@ export function familyChatStore(stateDir: string) {
       if (utf8Encoder.encode(raw).byteLength > MAX_INDEX_BYTES) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
-      base = decodeStoredBaseIndex(raw);
+      const base = decodeStoredBaseIndex(raw);
       if (!validateStoredIndex(base, coordinatorId)) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
+      return base;
     } catch (cause) {
       if (isMissingFileError(cause)) {
-        return defaultStoredFamilyChatIndex(coordinatorId);
+        return null;
       }
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
+  }
+
+  async function readIndex(coordinatorId: string): Promise<StoredFamilyChatIndex> {
+    const existingBase = await readBaseIndexIfExists(coordinatorId);
+    if (existingBase === null) {
+      // Fail closed when `index.json` is missing while `workers-index.json` or room files exist on
+      // disk, so recovery never mistakes a missing index for a fresh/empty store.
+      if (await hasAnyPersistedRecoveryOrRoomState()) {
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+      return defaultStoredFamilyChatIndex(coordinatorId);
+    }
+    const base = existingBase;
 
     const workersIndex = await readWorkersIndex(coordinatorId);
     if (workersIndex === null) {
@@ -1755,6 +1792,23 @@ export function familyChatStore(stateDir: string) {
     readonly pendingRoomCancellations: ReadonlyArray<StoredPendingRoomCancellation>;
     readonly prunedOrphanWorkerFiles: number;
   }> {
+    const existingBaseIndex = await readBaseIndexIfExists(coordinatorId);
+    if (existingBaseIndex === null) {
+      // Fail closed before rewriting indexes or pruning sidecars when `index.json` is missing
+      // alongside persisted recovery or room files.
+      if (await hasAnyPersistedRecoveryOrRoomState()) {
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+      return {
+        count: 0,
+        failedWorkerInvocations: [],
+        recoveredCompletedWorkerDeliveries: [],
+        pendingSilentReturnCleanupKeys: [],
+        pendingAckRoomDeliveries: [],
+        pendingRoomCancellations: [],
+        prunedOrphanWorkerFiles: 0,
+      };
+    }
     const rawWorkersIndex = await readWorkersIndex(coordinatorId);
     const index = await readIndex(coordinatorId);
     const liveRoomIds = new Set(index.rooms.map((room) => room.id));
@@ -2194,8 +2248,71 @@ export function familyChatStore(stateDir: string) {
       existingPendingCleanup,
       failedWorkerInvocations.map(({ workerId, requestId }) => ({ workerId, requestId })),
     );
+    // Enrich legacy pending acks from matching raw worker invocations (and retained sidecar
+    // replies) BEFORE pruning stale worker invocations in `writeIndex`, so genuine deleted-room
+    // and owner-left-room provenance survives reconciliation in the same atomic index write.
+    let enrichedExistingPendingAck = false;
+    const enrichedExistingPendingAcks: StoredPendingAckRoomDelivery[] = [];
+    for (const ack of index.pendingAckRoomDeliveries ?? []) {
+      const invocationId = ack.requestId.startsWith("family-room-")
+        ? ack.requestId.slice("family-room-".length)
+        : null;
+      const rawInv = invocationId !== null ? invocationById.get(invocationId) : undefined;
+      const roomId = ack.roomId ?? rawInv?.roomId;
+      let replyMessageId = ack.replyMessageId ?? rawInv?.replyMessageId ?? undefined;
+      let replySeq = ack.replySeq;
+      if (
+        roomId !== undefined &&
+        liveRoomIds.has(roomId) &&
+        (replyMessageId === undefined || replySeq === undefined)
+      ) {
+        try {
+          const workersData = await loadRoomWorkersCached(roomId);
+          const expectedSendKey = taskKey("direct-send", ack.workerId, ack.requestId);
+          const matched = workersData?.workerMessages.find((msg) => {
+            if (replyMessageId !== undefined && msg.id === replyMessageId) return true;
+            const meta = workersData.workerMessageMetaById?.[msg.id];
+            if (meta) {
+              return (
+                meta.sendKey === expectedSendKey ||
+                meta.requestId === ack.requestId ||
+                (invocationId !== null && meta.invocationId === invocationId)
+              );
+            }
+            return (
+              msg.author.kind === "worker" &&
+              msg.author.id === ack.workerId &&
+              invocationId !== null &&
+              msg.invocationId === invocationId
+            );
+          });
+          if (matched) {
+            replyMessageId ??= matched.id;
+            replySeq ??= matched.seq;
+          }
+        } catch {
+          // Keep whatever provenance was already recovered from `rawInv`.
+        }
+      }
+      if (
+        roomId !== ack.roomId ||
+        replyMessageId !== ack.replyMessageId ||
+        replySeq !== ack.replySeq
+      ) {
+        enrichedExistingPendingAck = true;
+        enrichedExistingPendingAcks.push({
+          workerId: ack.workerId,
+          requestId: ack.requestId,
+          ...(roomId !== undefined ? { roomId } : {}),
+          ...(replyMessageId !== undefined ? { replyMessageId } : {}),
+          ...(replySeq !== undefined ? { replySeq } : {}),
+        });
+      } else {
+        enrichedExistingPendingAcks.push(ack);
+      }
+    }
     const boundedPendingAckDeliveries = appendPendingAckRoomDeliveries(
-      index.pendingAckRoomDeliveries,
+      enrichedExistingPendingAcks,
       recoveredCompletedWorkerDeliveries.map(
         ({ workerId, requestId, roomId, replyMessageId, replySeq }) => ({
           workerId,
@@ -2216,7 +2333,9 @@ export function familyChatStore(stateDir: string) {
     const pendingCleanupChanged =
       boundedPendingCleanupKeys.length !== (index.pendingSilentReturnCleanupKeys?.length ?? 0);
     const pendingAckChanged =
-      boundedPendingAckDeliveries.length !== (index.pendingAckRoomDeliveries?.length ?? 0);
+      enrichedExistingPendingAck ||
+      boundedPendingAckDeliveries.length !== (index.pendingAckRoomDeliveries?.length ?? 0) ||
+      recoveredCompletedWorkerDeliveries.length > 0;
     const pendingCancelsChanged =
       mergedPendingRoomCancellations.length !== (index.pendingRoomCancellations?.length ?? 0);
 
@@ -2368,6 +2487,9 @@ export function familyChatStore(stateDir: string) {
   ): Promise<ReadonlySet<string>> {
     const verifiedAckKeys = new Set<string>();
     if (ackEntries.length === 0) return verifiedAckKeys;
+    // Never treat any room as deleted when `index.json` is absent on disk.
+    const existingBaseIndex = await readBaseIndexIfExists(coordinatorId);
+    if (existingBaseIndex === null) return verifiedAckKeys;
     const rawWorkersIndex = await readWorkersIndex(coordinatorId);
     const index = await readIndex(coordinatorId);
     const liveRoomById = new Map(index.rooms.map((room) => [room.id, room]));

@@ -587,6 +587,7 @@ export const layerExecutor: Layer.Layer<
                   : { restoreFiles: effect.request.restoreFiles }),
               })
               .pipe(
+                Effect.ensuring(providerTurnStart.invalidateAssistantContext(effect.threadId)),
                 Effect.tapCause((cause) =>
                   willRetry || Cause.hasInterruptsOnly(cause)
                     ? Effect.void
@@ -713,6 +714,7 @@ export const layerExecutor: Layer.Layer<
           }
           case "thread-content.purge":
             return projectionMaintenance.purgeDeletedThread(effect.threadId).pipe(
+              Effect.ensuring(providerTurnStart.invalidateAssistantContext(effect.threadId)),
               Effect.asVoid,
               Effect.mapError(
                 (cause) =>

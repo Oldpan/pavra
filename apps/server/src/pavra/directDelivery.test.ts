@@ -92,18 +92,18 @@ describe("Paired delivery access", () => {
     () =>
       Effect.gen(function* () {
         const { state, coordinator, worker, tasks } = setup();
-        // Legacy coordinator configs without grantsVersion: 2 fail closed (projects: []).
+        // Legacy coordinator configs without a matching sibling v2 grants marker fail closed (projects: []).
         expect(host.projects).toEqual([]);
         expect(
           parseNetwork(
             stringify({
               ...options,
-              grantsVersion: 2,
               role: "coordinator",
               name: "Assistant",
               secretKey: "33".repeat(32),
               members: [{ name: member.name, origin: member.origin, token }],
             }),
+            { coordinatorGrantsV2: true },
           ).projects,
         ).toEqual(["example"]);
         expect(member.projects).toEqual(["example"]);

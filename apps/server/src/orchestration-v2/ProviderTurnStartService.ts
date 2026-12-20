@@ -440,6 +440,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly rootNodeId: NodeId;
     readonly message?: string;
   }) => Effect.Effect<void, ProviderTurnStartError | ProviderTurnStartRunStateMissingError>;
+  readonly invalidateAssistantContext: (threadId: ThreadId) => Effect.Effect<void>;
 }
 
 export class ProviderTurnStartServiceV2 extends Context.Service<
@@ -1705,6 +1706,7 @@ export const layer: Layer.Layer<
           ],
         });
         if (!settled.committed) return;
+        assistantContextTracker.invalidate(projection.thread.id);
         // The restarted start captures the same baseline; never let the two write at once.
         yield* baseline;
         return CUT_TURN_SETTLED;
@@ -1752,6 +1754,7 @@ export const layer: Layer.Layer<
         });
         if (applied === "settled" || applied === "stopped") return;
         if (applied === "switched") {
+          assistantContextTracker.invalidate(projection.thread.id);
           yield* baseline;
           return CUT_TURN_SETTLED;
         }
@@ -2856,12 +2859,17 @@ export const layer: Layer.Layer<
         | {
             readonly sessionKey: string;
             readonly compactionCount: number;
+            readonly rollbackEpoch: number;
+            readonly isFull: boolean;
             readonly fingerprint: AssistantContextFingerprint;
           }
         | undefined;
       if (assistantTurn) {
         const sessionKey = assistantSessionKey(loadedProviderThread);
         const compactionCount = yield* countCompletedCompactions(projection.thread.id);
+        const rollbackEpoch = projection.runs.filter(
+          (candidate) => candidate.status === "rolled_back",
+        ).length;
         const forceFull =
           resumeFellBack ||
           run.freshContext === true ||
@@ -2871,6 +2879,8 @@ export const layer: Layer.Layer<
           threadId: projection.thread.id,
           sessionKey,
           compactionCount,
+          rollbackEpoch,
+          driver: session.driver,
           forceFull,
         });
         const personal = yield* assistantTurnContextDelivery(assistantTurn, {
@@ -2890,6 +2900,8 @@ export const layer: Layer.Layer<
           pendingAssistantDelivery = {
             sessionKey,
             compactionCount,
+            rollbackEpoch,
+            isFull: personal.success.kind === "full",
             fingerprint: personal.success.fingerprint,
           };
         }
@@ -3271,6 +3283,11 @@ export const layer: Layer.Layer<
               refusedBeforePrompt(error) || nativeSessionLoadFailed(error)
                 ? Effect.all(
                     [
+                      nativeSessionLoadFailed(error)
+                        ? Effect.sync(() => {
+                            assistantContextTracker.invalidate(projection.thread.id);
+                          })
+                        : Effect.void,
                       delivery.unsent,
                       ...(redeliveredSideChatHandoff === undefined
                         ? []
@@ -3452,6 +3469,10 @@ export const layer: Layer.Layer<
                 : {
                     sessionKey: assistantSessionKey(recoveredThread),
                     compactionCount: yield* countCompletedCompactions(projection.thread.id),
+                    rollbackEpoch: projection.runs.filter(
+                      (candidate) => candidate.status === "rolled_back",
+                    ).length,
+                    isFull: true,
                     fingerprint: recoveredDelivery.fingerprint,
                   };
           }
@@ -3477,9 +3498,10 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
+      const deliverySession =
+        carriesPendingContext || pendingAssistantDelivery !== undefined
+          ? makeDeliverySession(session, startWithHandoffs)
+          : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -3524,6 +3546,7 @@ export const layer: Layer.Layer<
           inlineDeliveryLock.withPermits(1)(
             Effect.sync(() => {
               promptDroppedOnTerminal = true;
+              assistantContextTracker.invalidate(projection.thread.id);
               return inlineDeliveredHandoffs;
             }),
           ),
@@ -3634,6 +3657,13 @@ export const layer: Layer.Layer<
     );
     return ProviderTurnStartServiceV2.of({
       start: startWithWorkspaceLease,
+      invalidateAssistantContext: Effect.fn(
+        "ProviderTurnStartServiceV2.invalidateAssistantContext",
+      )(function* (threadId) {
+        yield* Effect.sync(() => {
+          assistantContextTracker.invalidate(threadId);
+        });
+      }),
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
         function* ({ threadId, runId, attemptId, rootNodeId, message }) {
           const projection = yield* projectionStore.getTurnStartContext(threadId, runId);

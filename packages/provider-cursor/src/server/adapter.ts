@@ -16,6 +16,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   isOrchestrationV2WorkActive,
   isPavraAgentThread,
+  isPavraWorkerThread,
   defaultInstanceIdForDriver,
   type ChatAttachment,
   type ModelSelection,
@@ -2988,6 +2989,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             readonly runtime: string | undefined;
           },
           interrupted: string | undefined,
+          pavraWorker: boolean,
         ) {
           const rawText = turnInput.message.text;
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
@@ -2999,7 +3001,9 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
-          const newText = isPavraAgentThread(turnInput.threadId)
+          const pavraAgent = isPavraAgentThread(turnInput.threadId);
+          const suppressT3Orchestration = pavraAgent || pavraWorker;
+          const newText = suppressT3Orchestration
             ? messageWithAttachments
             : t3OrchestrationPrompt({
                 prompt: messageWithAttachments,
@@ -3052,10 +3056,14 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             });
           }
           const runtimeInstructions = buildRuntimeInstructions({
-            agentFeedback: mcpServers === undefined ? "off" : (turnInput.agentFeedback ?? "off"),
+            agentFeedback:
+              suppressT3Orchestration || mcpServers === undefined
+                ? "off"
+                : (turnInput.agentFeedback ?? "off"),
             harness: "Cursor",
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
+            ...(suppressT3Orchestration ? { pullRequestLinking: false } : {}),
           });
           // Resend only on a new/compacted/rewound conversation or when the instructions change.
           const sendRuntimeInstructions = delivered.runtime !== runtimeInstructions;
@@ -3166,6 +3174,9 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                         hasBrowserTools,
                         delivered,
                         dropped?.text,
+                        mcpSession?.pavraWorker === true ||
+                          turnInput.appThread.pavraWorker !== undefined ||
+                          isPavraWorkerThread(turnInput.threadId),
                       );
               const compacted = resume === undefined && prompt === undefined;
               // Every inline server goes only here, read again each turn: Cursor checks an agent's own

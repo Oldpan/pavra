@@ -45,6 +45,7 @@ import {
   type RunId,
   type RuntimeRequestId,
   isPavraAgentThread,
+  isPavraWorkerThread,
   ThreadId,
 } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
@@ -5034,22 +5035,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       yield* prepareUserMcp(state, turnInput.threadId, directory, mcpSession);
       const pavraAgent = isPavraAgentThread(turnInput.threadId);
+      const pavraWorker =
+        mcpSession?.pavraWorker === true ||
+        turnInput.appThread.pavraWorker !== undefined ||
+        isPavraWorkerThread(turnInput.threadId);
+      const suppressT3Orchestration = pavraAgent || pavraWorker;
       const instructions = [
         buildRuntimeInstructions({
-          agentFeedback: !pavraAgent && mcpAvailable ? (turnInput.agentFeedback ?? "off") : "off",
+          agentFeedback:
+            !suppressT3Orchestration && mcpAvailable ? (turnInput.agentFeedback ?? "off") : "off",
           harness: "OpenCode",
           model: turnInput.modelSelection.model,
           runtimePolicy: turnInput.runtimePolicy,
-          ...(pavraAgent ? { pullRequestLinking: false } : {}),
+          ...(suppressT3Orchestration ? { pullRequestLinking: false } : {}),
         }),
-        pavraAgent
+        suppressT3Orchestration
           ? undefined
           : t3OrchestrationSystemPrompt(
               mcpAvailable,
               mcpSession?.capabilities?.has("device") === true,
               mcpSession?.capabilities?.has("preview") === true,
             ),
-        !pavraAgent && mcpAvailable
+        !suppressT3Orchestration && mcpAvailable
           ? 'To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: ["<shellId>"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.'
           : undefined,
       ]

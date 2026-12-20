@@ -64,6 +64,7 @@ import {
   type ServerProviderModel,
   isDelegatedAppThread,
   isPavraAgentThread,
+  isPavraWorkerThread,
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
@@ -1048,6 +1049,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly deviceToolsAvailable?: boolean;
     readonly homeWidgetsAvailable?: boolean;
     readonly pavraAgent?: boolean;
+    readonly pavraWorker?: boolean;
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
@@ -1095,6 +1097,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
               nativeSubagents: input.subscriptionSharing !== true,
               homeWidgets: input.homeWidgetsAvailable === true,
               ...(input.pavraAgent === true ? { pavraAgent: true } : {}),
+              ...(input.pavraWorker === true ? { pavraWorker: true } : {}),
             },
           )
         : undefined;
@@ -9101,6 +9104,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               pavraAgent: isPavraAgentThread(turnInput.threadId),
+              pavraWorker:
+                mcpSession?.pavraWorker === true ||
+                turnInput.appThread.pavraWorker !== undefined ||
+                isPavraWorkerThread(turnInput.threadId),
               homeWidgetsAvailable: Option.exists(
                 yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
                 (flags) => flags.homeWidgets,

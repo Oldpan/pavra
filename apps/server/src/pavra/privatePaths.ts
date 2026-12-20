@@ -2,6 +2,7 @@ import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
+import { PAVRA_CLIENT_PAIRING_POLICY_FILE, PAVRA_COORDINATOR_GRANTS_FILE } from "./network.ts";
 
 interface ResolvedPavraRoot {
   readonly resolved: string;
@@ -37,6 +38,8 @@ export const resolvePavraProtectedRoots = Effect.fnUntraced(function* (input: {
   const uniqueRoots = new Set<string>([
     path.resolve(stateDir, "pavra"),
     path.resolve(stateDir, "secrets"),
+    path.resolve(stateDir, "secrets", PAVRA_CLIENT_PAIRING_POLICY_FILE),
+    path.resolve(stateDir, "secrets", PAVRA_COORDINATOR_GRANTS_FILE),
     ...(baseDir === undefined ? [] : [path.resolve(baseDir, "pavra-workers")]),
     ...pavraWorkspaceRoots.map((root) => path.resolve(root)),
   ]);

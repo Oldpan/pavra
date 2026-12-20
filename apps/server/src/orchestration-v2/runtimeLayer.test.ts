@@ -1,7 +1,7 @@
 import { FetchHttpClient } from "effect/http";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
-import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
+import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -4926,7 +4926,6 @@ describe("Pavra assistant network", () => {
             path.join(config.secretsDir, "pavra-network.json"),
             JSON.stringify({
               version: 1,
-              grantsVersion: 2,
               name: "Spark",
               role: "coordinator",
               projects: [coordProjectId],
@@ -4935,6 +4934,14 @@ describe("Pavra assistant network", () => {
               relayUrl,
               members: [{ name: "Mac", origin: memberOrigin, token: linkToken }],
             }),
+            { mode: 0o600 },
+          );
+          const coordId = pavraHostId(
+            noisePublicKey(Uint8Array.from(Buffer.from(coordSecretHex, "hex"))),
+          );
+          yield* fs.writeFileString(
+            path.join(config.secretsDir, "pavra-coordinator-grants.json"),
+            JSON.stringify({ version: 2, machineId: coordId }),
             { mode: 0o600 },
           );
           const coordinator = yield* PavraAssistant.make;

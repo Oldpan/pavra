@@ -7,7 +7,9 @@ import * as Schema from "effect/Schema";
 import {
   parseNetwork,
   PAVRA_CLIENT_PAIRING_POLICY_FILE,
+  PAVRA_COORDINATOR_GRANTS_FILE,
   readClientPairingPolicySync,
+  readCoordinatorGrantsMarkerSync,
   type PavraNetwork,
 } from "./network.ts";
 import { registrationPublicKey } from "./registration.ts";
@@ -102,6 +104,25 @@ const writePrivateFile = (filePath: string, value: unknown): void => {
   NodeFS.writeFileSync(filePath, contents, { mode: 0o600, flag: "wx", flush: true });
 };
 
+const writeCoordinatorGrantsMarkerSync = (secretsDir: string, machineId: string): void => {
+  const markerFile = NodePath.join(secretsDir, PAVRA_COORDINATOR_GRANTS_FILE);
+  try {
+    const stat = NodeFS.lstatSync(markerFile);
+    if (stat.isDirectory()) {
+      throw new Error("Invalid coordinator grants marker path.");
+    }
+  } catch (error) {
+    if (!isEnoent(error)) throw error;
+  }
+  const temp = `${markerFile}.${NodeCrypto.randomUUID()}.tmp`;
+  try {
+    writePrivateFile(temp, { version: 2, machineId });
+    NodeFS.renameSync(temp, markerFile);
+  } finally {
+    NodeFS.rmSync(temp, { force: true });
+  }
+};
+
 const summarizeNetwork = (config: PavraNetwork): PavraMachineSummary => ({
   name: config.name,
   role: config.role,
@@ -141,12 +162,14 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
         secretKey: randomHex32(),
         registrationKey: randomHex32(),
         projects,
-        ...(projects.length > 0 ? { grantsVersion: 2 as const } : {}),
         members: [],
       };
-      parseNetwork(JSON.stringify(fresh));
+      const initialized = parseNetwork(JSON.stringify(fresh));
       NodeFS.mkdirSync(dir, { mode: 0o700, recursive: true });
       writePrivateFile(file, fresh);
+      if (initialized.role === "coordinator" && projects.length > 0) {
+        writeCoordinatorGrantsMarkerSync(dir, initialized.id);
+      }
     }
 
     let original: string;
@@ -161,8 +184,11 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
     const baseConfig = parseNetwork(original);
     const allowClientPairing =
       baseConfig.role === "member" ? readClientPairingPolicySync(dir) : false;
-    const config =
-      baseConfig.role === "member" ? parseNetwork(original, { allowClientPairing }) : baseConfig;
+    const coordinatorGrantsV2 =
+      baseConfig.role === "coordinator"
+        ? readCoordinatorGrantsMarkerSync(dir, baseConfig.id)
+        : false;
+    const config = parseNetwork(original, { allowClientPairing, coordinatorGrantsV2 });
     if (input.action === "init" || input.action === "show") {
       return summarizeNetwork(config);
     }
@@ -201,7 +227,6 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
     const next = JSON.parse(original) as Record<string, unknown>;
     if (input.action === "projects") {
       next.projects = input.projects ? [...input.projects] : [];
-      next.grantsVersion = 2;
     } else if (
       input.action === "invite" &&
       config.role === "member" &&
@@ -246,13 +271,21 @@ export function runPavraMachineAdmin(input: PavraMachineAdminInput): PavraMachin
       throw new Error("Unsupported machine action or role.");
     }
 
-    const validated = parseNetwork(JSON.stringify(next), { allowClientPairing });
+    const nextCoordinatorGrantsV2 =
+      config.role === "coordinator" ? input.action === "projects" || coordinatorGrantsV2 : false;
+    const validated = parseNetwork(JSON.stringify(next), {
+      allowClientPairing,
+      coordinatorGrantsV2: nextCoordinatorGrantsV2,
+    });
     const temp = `${file}.${NodeCrypto.randomUUID()}.tmp`;
     try {
       writePrivateFile(temp, next);
       NodeFS.renameSync(temp, file);
     } finally {
       NodeFS.rmSync(temp, { force: true });
+    }
+    if (config.role === "coordinator" && input.action === "projects") {
+      writeCoordinatorGrantsMarkerSync(dir, validated.id);
     }
     return summarizeNetwork(validated);
   } catch (error) {

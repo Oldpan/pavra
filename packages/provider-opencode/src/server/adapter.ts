@@ -40,6 +40,7 @@ import {
   type RuntimeRequestId,
   type ThreadId,
   isPavraAgentThread,
+  isPavraWorkerThread,
   settingsSecretLiteral,
 } from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
@@ -1324,7 +1325,9 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
         const mcpSession = yield* mcpSessions.read(input.threadId);
         const hasT3Mcp = mcpSession !== undefined && !connection.external;
         const pavraAgent = isPavraAgentThread(input.threadId);
-        const orchestrationSystemPrompt = pavraAgent
+        const pavraWorker = mcpSession?.pavraWorker === true || isPavraWorkerThread(input.threadId);
+        const suppressT3Orchestration = pavraAgent || pavraWorker;
+        const orchestrationSystemPrompt = suppressT3Orchestration
           ? undefined
           : t3OrchestrationSystemPrompt(
               hasT3Mcp,
@@ -3862,8 +3865,9 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
               buildRuntimeInstructions({
                 harness: "OpenCode",
                 model: turn.modelSelection.model,
-                agentFeedback: hasT3Mcp ? turn.agentFeedback : "off",
+                agentFeedback: !suppressT3Orchestration && hasT3Mcp ? turn.agentFeedback : "off",
                 runtimePolicy: turn.runtimePolicy,
+                ...(suppressT3Orchestration ? { pullRequestLinking: false } : {}),
               }),
             ]
               .filter(Boolean)

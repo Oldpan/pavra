@@ -34,6 +34,7 @@ import {
   type ThreadTokenUsageSnapshot,
   type ThreadId,
   isPavraAgentThread,
+  isPavraWorkerThread,
   isRuntimeModeAbove,
   parseGoalCommand,
   type TurnTokenUsage,
@@ -12210,14 +12211,22 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           const pavraAgent = isPavraAgentThread(turnInput.threadId);
+          const pavraWorker =
+            mcpSession?.pavraWorker === true ||
+            turnInput.appThread.pavraWorker !== undefined ||
+            isPavraWorkerThread(turnInput.threadId);
+          const suppressT3Orchestration = pavraAgent || pavraWorker;
           const toolExposure = mcpToolExposureMode(flavor.deferMcpTools);
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
-            hasDeviceTools: !pavraAgent && mcpSession?.capabilities?.has("device") === true,
-            hasBrowserTools: !pavraAgent && mcpSession?.capabilities?.has("preview") === true,
+            hasDeviceTools:
+              !suppressT3Orchestration && mcpSession?.capabilities?.has("device") === true,
+            hasBrowserTools:
+              !suppressT3Orchestration && mcpSession?.capabilities?.has("preview") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
             ...(pavraAgent ? { pavraAgent: true } : {}),
+            ...(pavraWorker ? { pavraWorker: true } : {}),
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -12261,12 +12270,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const sessionSetup = yield* Ref.get(activeSessionSetup);
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback:
-              !pavraAgent && instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
+              !suppressT3Orchestration && instructionState.hasT3Mcp
+                ? (turnInput.agentFeedback ?? "off")
+                : "off",
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
             pullRequestLinking:
-              !pavraAgent &&
+              !suppressT3Orchestration &&
               (sessionSetup === null ||
                 flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true),
           });

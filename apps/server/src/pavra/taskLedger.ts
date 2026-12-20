@@ -100,6 +100,7 @@ const DirectWorkerRecord = Schema.Struct({
   acceptance: Schema.optionalKey(briefItemList),
   requestedProviderInstanceId: Schema.optionalKey(providerIdText),
   requestedModel: Schema.optionalKey(modelSlugText),
+  origin: Schema.optionalKey(Schema.Literals(["user", "routine"])),
   routine: Schema.optionalKey(Schema.Literal(true)),
   status: PavraTaskStatus,
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
@@ -221,6 +222,10 @@ export const listProjectsRequestSchema = Schema.Struct({
   action: Schema.Literal("listProjects"),
 });
 
+export const capabilitiesRequestSchema = Schema.Struct({
+  action: Schema.Literal("capabilities"),
+});
+
 export const probeRequestSchema = Schema.Struct({
   action: Schema.Literal("probe"),
 });
@@ -245,6 +250,7 @@ export const requestSchema = Schema.Union([
     routine: Schema.optionalKey(Schema.Literal(true)),
   }),
   deliveryRequestSchema,
+  capabilitiesRequestSchema,
   listProjectsRequestSchema,
   probeRequestSchema,
   readNotesRequestSchema,
@@ -282,6 +288,16 @@ const peerErrorReply = Schema.Struct({
   code: peerErrorCode,
   message: Schema.String.check(Schema.isMaxLength(1000)),
 });
+
+export const peerCapabilitiesReplySchema = Schema.Union([
+  Schema.Struct({
+    ok: Schema.Literal(true),
+    directWorkers: Schema.Boolean,
+    machineNotes: Schema.Boolean,
+    probe: Schema.Boolean,
+  }),
+  peerErrorReply,
+]);
 
 export const peerProjectsReplySchema = Schema.Union([
   Schema.Struct({
@@ -460,38 +476,45 @@ export function deduplicateWorkerName(desired: string, existingNames: Iterable<s
 }
 
 const MAX_SETTLED_ROUTINE_DIRECT_WORKERS = 32;
-const MAX_SETTLED_DIRECT_WORKERS = 128;
 const MAX_SETTLED_ROUTINE_OUTBOX = 64;
 
+const isRoutineDirectWorker = (row: Pick<DirectWorkerRecord, "origin" | "routine">): boolean =>
+  row.origin === "routine" || row.routine === true;
+
+const updatedAtTimestampMs = (iso: string | undefined): number => {
+  if (!iso) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+};
+
 /**
- * Caps settled routine (and overall settled) direct worker records oldest-first so recurring runs
- * do not grow the ledger or sandbox project table unbounded. Returns the kept rows and the pruned
- * records so callers can clean up orphaned sandbox project shells/directories.
+ * Caps settled routine-spawned direct worker records oldest-first by `updatedAt` so recurring
+ * runs do not grow the ledger or sandbox project table unbounded, while NEVER pruning
+ * user-dispatched named workers (even past 128 settled workers). Returns the kept rows and the
+ * pruned records so callers can clean up orphaned routine sandbox project shells/directories.
  */
 export function pruneSettledDirectWorkers(
   rows: readonly DirectWorkerRecord[],
   limits: {
     readonly maxSettledRoutine?: number;
-    readonly maxSettledTotal?: number;
   } = {},
 ): {
   readonly kept: readonly DirectWorkerRecord[];
   readonly pruned: readonly DirectWorkerRecord[];
 } {
   const maxRoutine = limits.maxSettledRoutine ?? MAX_SETTLED_ROUTINE_DIRECT_WORKERS;
-  const maxTotal = limits.maxSettledTotal ?? MAX_SETTLED_DIRECT_WORKERS;
   const prunedIds = new Set<string>();
 
-  const settledRoutine = rows.filter((row) => row.routine === true && terminal(row.status));
+  const settledRoutine = rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => isRoutineDirectWorker(row) && terminal(row.status));
   if (settledRoutine.length > maxRoutine) {
-    for (const row of settledRoutine.slice(0, settledRoutine.length - maxRoutine)) {
-      prunedIds.add(row.id);
-    }
-  }
-
-  const remainingSettled = rows.filter((row) => !prunedIds.has(row.id) && terminal(row.status));
-  if (remainingSettled.length > maxTotal) {
-    for (const row of remainingSettled.slice(0, remainingSettled.length - maxTotal)) {
+    settledRoutine.sort(
+      (a, b) =>
+        updatedAtTimestampMs(a.row.updatedAt) - updatedAtTimestampMs(b.row.updatedAt) ||
+        a.index - b.index,
+    );
+    for (const { row } of settledRoutine.slice(0, settledRoutine.length - maxRoutine)) {
       prunedIds.add(row.id);
     }
   }
@@ -503,17 +526,22 @@ export function pruneSettledDirectWorkers(
   };
 }
 
-/** Caps settled, returned routine outbox rows oldest-first so recurring schedules stay bounded. */
+/** Caps settled, returned routine outbox rows oldest-first by `updatedAt` so recurring schedules stay bounded. */
 export function pruneSettledRoutineOutbox(
   rows: readonly Outbox[],
   maxSettledRoutine = MAX_SETTLED_ROUTINE_OUTBOX,
 ): readonly Outbox[] {
-  const settledRoutine = rows.filter(
-    (row) => row.routine === true && row.returned && terminal(row.status),
-  );
+  const settledRoutine = rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => row.routine === true && row.returned && terminal(row.status));
   if (settledRoutine.length <= maxSettledRoutine) return rows;
+  settledRoutine.sort(
+    (a, b) =>
+      updatedAtTimestampMs(a.row.updatedAt) - updatedAtTimestampMs(b.row.updatedAt) ||
+      a.index - b.index,
+  );
   const dropIds = new Set(
-    settledRoutine.slice(0, settledRoutine.length - maxSettledRoutine).map((row) => row.id),
+    settledRoutine.slice(0, settledRoutine.length - maxSettledRoutine).map(({ row }) => row.id),
   );
   return rows.filter((row) => !dropIds.has(row.id));
 }

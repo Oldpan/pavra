@@ -9,7 +9,11 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { t3AcpPromptWithInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  t3AcpPromptWithInstructions,
+  t3OrchestrationPrompt,
+  t3OrchestrationSystemPrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as SecretResolverCore from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
@@ -51,7 +55,11 @@ import {
 } from "../mcp/pavraPolicy.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { assistantHome } from "../pavra/assistantHome.ts";
-import { assistantTurnContext } from "../pavra/turnContext.ts";
+import {
+  AssistantContextDeliveryTracker,
+  assistantTurnContext,
+  assistantTurnContextDelivery,
+} from "../pavra/turnContext.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
 import {
@@ -502,13 +510,32 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
             ({ tool }) => tool.name === PAVRA_TASK_TOOL_NAME,
           )?.tool;
           expect(pavraTaskTool).toBeDefined();
-          const pavraTaskProps = Object.keys(
-            (pavraTaskTool?.inputSchema as { properties?: Record<string, unknown> })?.properties ??
-              {},
-          );
+          const pavraTaskSchema = pavraTaskTool?.inputSchema as {
+            readonly properties?: Record<string, unknown>;
+          };
+          const pavraTaskProps = Object.keys(pavraTaskSchema?.properties ?? {});
           expect(pavraTaskProps).not.toContain("fileNames");
-          expect(pavraTaskProps).not.toContain("assign");
-          expect(pavraTaskProps).not.toContain("report");
+          const actionSchema = pavraTaskSchema?.properties?.action as
+            | {
+                readonly enum?: ReadonlyArray<unknown>;
+                readonly anyOf?: ReadonlyArray<{
+                  readonly const?: unknown;
+                  readonly enum?: ReadonlyArray<unknown>;
+                }>;
+              }
+            | undefined;
+          const actionValues = [
+            ...(actionSchema?.enum ?? []),
+            ...(actionSchema?.anyOf ?? []).flatMap((branch) => [
+              ...(branch.const !== undefined ? [branch.const] : []),
+              ...(branch.enum ?? []),
+            ]),
+          ];
+          expect(actionValues).toContain("dispatch");
+          expect(actionValues).toContain("send");
+          expect(actionValues).toContain("machines");
+          expect(actionValues).not.toContain("assign");
+          expect(actionValues).not.toContain("report");
 
           // Zero orchestration / cross-project / cross-thread / Pavra assistant tools leak to workers.
           for (const workerScope of workerScopes) {
@@ -543,14 +570,58 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           );
           const home = assistantHome(stateDir, "personal");
           const binding = yield* Effect.promise(home.initialize);
-          const emptyTurnContext = yield* assistantTurnContext({
+          const turnInput = {
             stateDir,
             cwd: home.directory(binding),
             thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
-          });
+          };
+          const tracker = new AssistantContextDeliveryTracker();
+          const sessionKey = {
+            threadId: binding.threadId,
+            sessionKey: "budget-session",
+            compactionCount: 0,
+            rollbackEpoch: 0,
+            driver: "codex",
+          };
+          const emptyTurnContext = yield* assistantTurnContext(turnInput);
           expect(utf8Bytes(emptyTurnContext)).toBeLessThanOrEqual(3_000);
 
-          // Personal Assistant provider system prompts suppress T3 coding/orchestration/browser/device boilerplate.
+          // Turn 1 full -> Turn 2 unchanged (0 B) -> Turn 3 MEMORY.md edit delta (< 500 B).
+          const turn1Delivery = yield* assistantTurnContextDelivery(turnInput, {
+            previous: tracker.previousFor(sessionKey),
+          });
+          expect(turn1Delivery.kind).toBe("full");
+          expect(utf8Bytes(turn1Delivery.text)).toBeLessThanOrEqual(3_000);
+          tracker.record({
+            ...sessionKey,
+            isFull: true,
+            fingerprint: turn1Delivery.fingerprint!,
+          });
+
+          const turn2Delivery = yield* assistantTurnContextDelivery(turnInput, {
+            previous: tracker.previousFor(sessionKey),
+          });
+          expect(turn2Delivery.kind).toBe("empty");
+          expect(utf8Bytes(turn2Delivery.text)).toBe(0);
+          tracker.record({
+            ...sessionKey,
+            isFull: false,
+            fingerprint: turn2Delivery.fingerprint!,
+          });
+
+          const initialMem = yield* Effect.promise(() => home.readMemory(binding));
+          yield* Effect.promise(() =>
+            home.saveMemory(binding, initialMem.revision, "Remember: prefer concise output."),
+          );
+          const turn3Delivery = yield* assistantTurnContextDelivery(turnInput, {
+            previous: tracker.previousFor(sessionKey),
+          });
+          expect(turn3Delivery.kind).toBe("delta");
+          expect(turn3Delivery.text).toContain("Remember: prefer concise output.");
+          expect(utf8Bytes(turn3Delivery.text)).toBeLessThan(500);
+
+          // Personal Assistant AND Pavra Worker provider system prompts suppress T3
+          // orchestration/browser/device/PR-linking boilerplate while workers preserve workspace folders.
           const claudePersonal = makeClaudeQueryOptions({
             modelSelection: {
               instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
@@ -586,15 +657,79 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
             },
           });
 
+          const claudeWorker = makeClaudeQueryOptions({
+            modelSelection: {
+              instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
+              model: "claude-opus-5-5",
+            },
+            nativeThreadId: "pavra-worker-budget",
+            resume: false,
+            cwd: "/workspace/repo",
+            workspace: {
+              folders: [{ name: "repo", path: "/workspace/repo", isGitRepository: true }],
+              extraRoots: [],
+            },
+            mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+            pavraWorker: true,
+          }).systemPrompt;
+          const claudeWorkerAppend =
+            typeof claudeWorker === "object" && "append" in claudeWorker ? claudeWorker.append : "";
+          const codexWorkerAppend = Object.values(
+            buildCodexAdditionalContext(
+              { model: "gpt-6.1-sol", modelName: "GPT-6.1 Sol", reasoningEffort: "high" },
+              { browser: true, device: true, pavraWorker: true },
+            ),
+          )
+            .map((entry) => entry.value)
+            .join("");
+          const acpWorkerPrompt = t3AcpPromptWithInstructions({
+            prompt: "run tests",
+            state: {
+              interactionMode: "default",
+              hasT3Mcp: true,
+              hasDeviceTools: true,
+              hasBrowserTools: true,
+              toolExposure: "deferred-proxy",
+              pavraWorker: true,
+            },
+          });
+          const cursorWorkerPrompt = t3OrchestrationPrompt({
+            prompt: "run tests",
+            hasT3Mcp: true,
+            hasDeviceTools: true,
+            hasBrowserTools: true,
+            orchestrationDelivered: false,
+            deviceInstructionsDelivered: false,
+            browserInstructionsDelivered: false,
+            pavraWorker: true,
+          });
+          const openCodeWorkerPrompt = t3OrchestrationSystemPrompt(true, true, true, {
+            pavraWorker: true,
+          });
+
           expect(utf8Bytes(claudePersonalAppend)).toBeLessThanOrEqual(1_200);
           expect(utf8Bytes(codexPersonalAppend)).toBeLessThanOrEqual(1_000);
           expect(utf8Bytes(acpPersonalPrompt)).toBeLessThanOrEqual(1_000);
-          for (const promptText of [claudePersonalAppend, codexPersonalAppend, acpPersonalPrompt]) {
+          expect(utf8Bytes(claudeWorkerAppend)).toBeLessThanOrEqual(1_500);
+          expect(utf8Bytes(codexWorkerAppend)).toBeLessThanOrEqual(1_000);
+          expect(utf8Bytes(acpWorkerPrompt)).toBeLessThanOrEqual(1_000);
+          expect(claudeWorkerAppend).toContain("<workspace_folders>");
+          expect(cursorWorkerPrompt).toBe("run tests");
+          expect(openCodeWorkerPrompt).toBeUndefined();
+          for (const promptText of [
+            claudePersonalAppend,
+            codexPersonalAppend,
+            acpPersonalPrompt,
+            claudeWorkerAppend,
+            codexWorkerAppend,
+            acpWorkerPrompt,
+          ]) {
             expect(promptText).not.toContain("orchestrator_capabilities");
             expect(promptText).not.toContain("delegate_task");
             expect(promptText).not.toContain("preview_status");
             expect(promptText).not.toContain("device_open");
             expect(promptText).not.toContain("link_pull_request");
+            expect(promptText).not.toContain("t3_background_wait");
           }
         }).pipe(Effect.provide(NodeServices.layer)),
       ),

@@ -4,16 +4,24 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { ProjectId, ThreadId, PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts";
+import {
+  ProjectId,
+  ThreadId,
+  PAVRA_MEMORY_CHARS,
+  PAVRA_MEMORY_LINES,
+  PAVRA_SIDE_CHAT_PREFIX,
+} from "@t3tools/contracts";
 import {
   assistantHome,
   ensureLocalDirectory,
   newBinding,
+  sideChatHome,
+  sideChatProjectId,
   workerHome,
   workerSandboxRoot,
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
-import { sharedFile } from "./journalStore.ts";
+import { editorId, sharedFile } from "./journalStore.ts";
 import {
   AssistantContextDeliveryTracker,
   assistantTurnContext,
@@ -233,7 +241,9 @@ it.effect(
 
       const prompt = yield* context();
       expect(prompt).toContain("You are the Pavra supervisor for this machine");
-      expect(prompt).toContain("pavra_task projects/assign/status/report");
+      expect(prompt).toContain("pavra_task projects or status");
+      expect(prompt).not.toContain("assign");
+      expect(prompt).not.toContain("report");
       expect(prompt).toContain("Member supervisor note");
       expect(prompt).not.toContain("/clear");
       expect(prompt).toContain("/\u2060clear");
@@ -360,6 +370,17 @@ it.effect(
       expect(coordinatorPrompt).toContain("machines/projects/probe/readNotes");
       expect(coordinatorPrompt).toContain("machine-notes");
       expect(coordinatorPrompt).toContain("pavra_routine");
+      expect(coordinatorPrompt).toContain("Do not claim a change until it succeeds.");
+      expect(coordinatorPrompt).toContain("Use your file tools to remember or forget.");
+      expect(coordinatorPrompt).toContain("Cancel only when the user asks.");
+      expect(coordinatorPrompt).toContain("Only the user can approve a shared summary.");
+      expect(coordinatorPrompt).toContain(
+        "Clarify ambiguous times; startAt needs an offset or Z plus an IANA time zone.",
+      );
+      expect(coordinatorPrompt).toContain("Use a stable requestId on retries.");
+      expect(coordinatorPrompt).toContain(
+        "Routines need separate user authorization and may use agent quota on each run.",
+      );
       expect(coordinatorPrompt).toContain("Coordinator note");
       expect(coordinatorPrompt).not.toContain("/clear");
       expect(coordinatorPrompt).toContain("/\u2060clear");
@@ -553,5 +574,159 @@ it.effect(
       });
       expect(turn6.kind).toBe("full");
       expect(turn6.text).toContain("You are Pavra's personal assistant");
+      tracker.record({ ...sessionB, isFull: true, fingerprint: turn6.fingerprint! });
+
+      // Turn 7 (conversation rollback with same native sessionKey): rollbackEpoch change forces full resend!
+      const sessionBRolledBack = { ...sessionB, rollbackEpoch: 1 };
+      expect(tracker.previousFor(sessionBRolledBack)).toBeUndefined();
+      const turn7 = yield* assistantTurnContextDelivery(turn, {
+        previous: tracker.previousFor(sessionBRolledBack),
+      });
+      expect(turn7.kind).toBe("full");
+      tracker.record({ ...sessionBRolledBack, isFull: true, fingerprint: turn7.fingerprint! });
+
+      // Periodic full refresh for drivers without explicit compaction events (`cursor` / `acp` / `opencode`)
+      // vs no arbitrary refresh for explicit compaction-reporting drivers (`claudeAgent` / `codex`).
+      const silentDriverTracker = new AssistantContextDeliveryTracker({ maxEntries: 2 });
+      const silentSession = {
+        threadId: binding.threadId,
+        sessionKey: "silent-session",
+        compactionCount: 0,
+        rollbackEpoch: 0,
+        driver: "cursor",
+      };
+      const firstSilent = yield* assistantTurnContextDelivery(turn, {
+        previous: silentDriverTracker.previousFor(silentSession),
+      });
+      expect(firstSilent.kind).toBe("full");
+      silentDriverTracker.record({
+        ...silentSession,
+        isFull: true,
+        fingerprint: firstSilent.fingerprint!,
+      });
+      // Turns 2..8 stay 0B empty (7/8 = 87.5% savings), then Turn 9 forces a full refresh!
+      for (let turnIndex = 2; turnIndex <= 8; turnIndex += 1) {
+        const nextSilent = yield* assistantTurnContextDelivery(turn, {
+          previous: silentDriverTracker.previousFor(silentSession),
+        });
+        expect(nextSilent.kind).toBe("empty");
+        silentDriverTracker.record({
+          ...silentSession,
+          isFull: false,
+          fingerprint: nextSilent.fingerprint!,
+        });
+      }
+      expect(silentDriverTracker.previousFor(silentSession)).toBeUndefined();
+      const turn9Silent = yield* assistantTurnContextDelivery(turn, {
+        previous: silentDriverTracker.previousFor(silentSession),
+      });
+      expect(turn9Silent.kind).toBe("full");
+
+      // Explicit compaction-reporting driver (`codex`) stays cached beyond 8 turns without compaction.
+      const codexSession = {
+        threadId: ThreadId.make("pavra-assistant-codex"),
+        sessionKey: "codex-session",
+        compactionCount: 0,
+        rollbackEpoch: 0,
+        driver: "codex",
+      };
+      silentDriverTracker.record({
+        ...codexSession,
+        isFull: true,
+        fingerprint: firstSilent.fingerprint!,
+      });
+      for (let i = 0; i < 12; i += 1) {
+        expect(silentDriverTracker.previousFor(codexSession)).toBeDefined();
+        silentDriverTracker.record({
+          ...codexSession,
+          isFull: false,
+          fingerprint: firstSilent.fingerprint!,
+        });
+      }
+      expect(silentDriverTracker.previousFor(codexSession)).toBeDefined();
+
+      // Bounded LRU cap evicts oldest entries so deleted side chats never accumulate.
+      expect(silentDriverTracker.size).toBe(2);
+      silentDriverTracker.record({
+        threadId: ThreadId.make("pavra-assistant-overflow"),
+        sessionKey: "overflow",
+        compactionCount: 0,
+        isFull: true,
+        fingerprint: firstSilent.fingerprint!,
+      });
+      expect(silentDriverTracker.size).toBe(2);
+      expect(silentDriverTracker.previousFor(silentSession)).toBeUndefined();
+
+      // Optional section removal (`page` detached) emits a compact cleared notice instead of empty "".
+      const spaceRecord = {
+        id: "22222222-2222-4222-8222-222222222222",
+        title: "Trip notes",
+        projectId: null,
+        updatedAt: "2026-12-20T00:00:00.000Z" as const,
+      };
+      const sideChatId = ThreadId.make(
+        `${PAVRA_SIDE_CHAT_PREFIX}${editorId(binding, spaceRecord)}`,
+      );
+      const sideDir = yield* Effect.promise(() =>
+        sideChatHome(stateDir, binding, sideChatId, true),
+      );
+      const wsBeforePage = yield* Effect.promise(() => wsStore.read(binding));
+      const bindingWithLaunched = { ...binding, launched: true };
+      yield* Effect.promise(() =>
+        NodeFSP.writeFile(
+          NodePath.join(stateDir, "pavra", "assistant.json"),
+          JSON.stringify(bindingWithLaunched),
+        ),
+      );
+      yield* Effect.promise(() =>
+        wsStore.write(binding, {
+          ...wsBeforePage,
+          revision: wsBeforePage.revision + 1,
+          spaces: [spaceRecord],
+          chats: [
+            {
+              threadId: sideChatId,
+              title: "Trip editor",
+              spaceId: spaceRecord.id,
+              updatedAt: "2026-12-20T00:00:00.000Z",
+              archived: false,
+            },
+          ],
+        }),
+      );
+      const sideTurn = {
+        stateDir,
+        cwd: sideDir,
+        thread: {
+          id: sideChatId,
+          projectId: sideChatProjectId(binding, sideChatId),
+          worktreePath: null,
+        },
+      };
+      const sideTurn1 = yield* assistantTurnContextDelivery(sideTurn);
+      expect(sideTurn1.kind).toBe("full");
+      expect(sideTurn1.text).toContain("Trip notes");
+      const wsAfterDetach = yield* Effect.promise(() => wsStore.read(binding));
+      yield* Effect.promise(() =>
+        wsStore.write(binding, {
+          ...wsAfterDetach,
+          revision: wsAfterDetach.revision + 1,
+          spaces: [],
+          chats: [
+            {
+              threadId: sideChatId,
+              title: "Trip editor",
+              spaceId: null,
+              updatedAt: "2026-12-20T00:01:00.000Z",
+              archived: false,
+            },
+          ],
+        }),
+      );
+      const sideTurnAfterDetach = yield* assistantTurnContextDelivery(sideTurn, {
+        previous: sideTurn1.fingerprint,
+      });
+      expect(sideTurnAfterDetach.kind).toBe("delta");
+      expect(sideTurnAfterDetach.text).toContain("Space page detached");
     }),
 );

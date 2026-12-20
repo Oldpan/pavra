@@ -12,6 +12,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { FetchHttpClient } from "effect/http";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
@@ -22,6 +23,34 @@ import {
   PavraMachineAdminError,
   type PavraMachineSummary,
 } from "../pavra/machineAdmin.ts";
+import { PAVRA_COORDINATOR_GRANTS_FILE, readNetwork } from "../pavra/network.ts";
+
+// Strict legacy r11 `pavra-network.json` schema with `onExcessProperty: "error"` to guarantee
+// rollback compatibility after `init`, `projects`, `link`, `pairing`, and `revoke`.
+const legacyR11Secret = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+const legacyR11Name = Schema.String.check(Schema.isPattern(/^[^\x00-\x1f\x7f]{1,64}$/));
+const decodeLegacyR11Network = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      name: legacyR11Name,
+      role: Schema.Literals(["coordinator", "member"]),
+      relayUrl: Schema.String,
+      secretKey: legacyR11Secret,
+      registrationKey: legacyR11Secret,
+      projects: Schema.Array(Schema.String),
+      coordinatorDigest: Schema.optionalKey(legacyR11Secret),
+      members: Schema.Array(
+        Schema.Struct({
+          name: legacyR11Name,
+          origin: Schema.String,
+          token: legacyR11Secret,
+        }),
+      ),
+    }),
+  ),
+  { errors: "first", onExcessProperty: "error" },
+);
 
 const layerCliRuntime = Layer.mergeAll(
   NodeServices.layer,
@@ -214,12 +243,13 @@ describe("pavra machine", () => {
           });
           expect(clearedProjects.json.projects).toEqual([]);
 
-          // Coordinator symmetrically accepts projects grants (2-tier direct workers) and writes grantsVersion: 2.
-          const coordNetworkFile = NodePath.join(
-            coordinatorHome,
-            "userdata",
-            "secrets",
-            "pavra-network.json",
+          // Coordinator symmetrically accepts projects grants (2-tier direct workers) via sibling
+          // `pavra-coordinator-grants.json` while keeping `pavra-network.json` strictly legacy r11-compatible.
+          const coordSecretsDir = NodePath.join(coordinatorHome, "userdata", "secrets");
+          const coordNetworkFile = NodePath.join(coordSecretsDir, "pavra-network.json");
+          const coordGrantsMarkerFile = NodePath.join(
+            coordSecretsDir,
+            PAVRA_COORDINATOR_GRANTS_FILE,
           );
           const coordProjects = yield* runAndCaptureJson(
             runCli([
@@ -232,7 +262,15 @@ describe("pavra machine", () => {
             ]),
           );
           expect(coordProjects.json.projects).toEqual(["proj-coord"]);
-          expect(JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8")).grantsVersion).toBe(2);
+          const rawCoordNetworkAfterProjects = NodeFS.readFileSync(coordNetworkFile, "utf8");
+          expect(() => decodeLegacyR11Network(rawCoordNetworkAfterProjects)).not.toThrow();
+          expect("grantsVersion" in JSON.parse(rawCoordNetworkAfterProjects)).toBe(false);
+          expect(NodeFS.existsSync(coordGrantsMarkerFile)).toBe(true);
+          expect(NodeFS.statSync(coordGrantsMarkerFile).mode & 0o077).toBe(0);
+          expect(JSON.parse(NodeFS.readFileSync(coordGrantsMarkerFile, "utf8"))).toEqual({
+            version: 2,
+            machineId: coordProjects.json.id,
+          });
           const coordWildcard = yield* runAndCaptureJson(
             runCli(["machine", "projects", "--base-dir", coordinatorHome, "--project", "*"]),
           );
@@ -242,18 +280,46 @@ describe("pavra machine", () => {
           );
           expect(coordCleared.json.projects).toEqual([]);
 
-          // Legacy coordinator files without grantsVersion: 2 fail closed (projects: []) until explicitly re-authorized.
+          // Legacy coordinator files without sibling `pavra-coordinator-grants.json` (or with a
+          // mismatched machineId) fail closed (`projects: []`) until explicitly re-authorized.
           const legacyCoordPayload = JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8"));
-          delete legacyCoordPayload.grantsVersion;
           legacyCoordPayload.projects = ["*"];
           NodeFS.writeFileSync(
             coordNetworkFile,
             `${JSON.stringify(legacyCoordPayload, null, 2)}\n`,
           );
+          NodeFS.unlinkSync(coordGrantsMarkerFile);
           const legacyShown = yield* runAndCaptureJson(
             runCli(["machine", "show", "--base-dir", coordinatorHome]),
           );
           expect(legacyShown.json.projects).toEqual([]);
+          expect(
+            (yield* Effect.promise(() => readNetwork(NodePath.join(coordinatorHome, "userdata"))))
+              ?.projects,
+          ).toEqual([]);
+
+          // Marker scoped to a different machineId also fails closed (`projects: []`).
+          NodeFS.writeFileSync(
+            coordGrantsMarkerFile,
+            JSON.stringify({ version: 2, machineId: "0".repeat(64) }),
+            { mode: 0o600 },
+          );
+          const mismatchedMarkerShown = yield* runAndCaptureJson(
+            runCli(["machine", "show", "--base-dir", coordinatorHome]),
+          );
+          expect(mismatchedMarkerShown.json.projects).toEqual([]);
+
+          // World-readable marker fails closed on readNetwork.
+          NodeFS.chmodSync(coordGrantsMarkerFile, 0o644);
+          const insecureMarkerErr = yield* Effect.promise(() =>
+            readNetwork(NodePath.join(coordinatorHome, "userdata")).then(
+              () => null,
+              (err: unknown) => err,
+            ),
+          );
+          expect(insecureMarkerErr).toBeInstanceOf(Error);
+          NodeFS.unlinkSync(coordGrantsMarkerFile);
+
           const reauthorizedCoord = yield* runAndCaptureJson(
             runCli([
               "machine",
@@ -265,8 +331,53 @@ describe("pavra machine", () => {
             ]),
           );
           expect(reauthorizedCoord.json.projects).toEqual(["proj-reauthorized"]);
-          expect(JSON.parse(NodeFS.readFileSync(coordNetworkFile, "utf8")).grantsVersion).toBe(2);
+          const rawCoordReauth = NodeFS.readFileSync(coordNetworkFile, "utf8");
+          expect(() => decodeLegacyR11Network(rawCoordReauth)).not.toThrow();
+          expect("grantsVersion" in JSON.parse(rawCoordReauth)).toBe(false);
+          expect(JSON.parse(NodeFS.readFileSync(coordGrantsMarkerFile, "utf8"))).toEqual({
+            version: 2,
+            machineId: reauthorizedCoord.json.id,
+          });
+          expect(
+            (yield* Effect.promise(() => readNetwork(NodePath.join(coordinatorHome, "userdata"))))
+              ?.projects,
+          ).toEqual(["proj-reauthorized"]);
           yield* runAndCaptureJson(runCli(["machine", "projects", "--base-dir", coordinatorHome]));
+
+          // Coordinator `init --project` writes sibling marker and preserves legacy r11 `pavra-network.json`.
+          const initWithProjHome = NodePath.join(root, "coordinator-init-proj");
+          const coordInitWithProj = yield* runAndCaptureJson(
+            runCli([
+              "machine",
+              "init",
+              "--base-dir",
+              initWithProjHome,
+              "--role",
+              "coordinator",
+              "--name",
+              "InitProjSpark",
+              "--relay",
+              "wss://relay.example.com",
+              "--project",
+              "proj-from-init",
+            ]),
+          );
+          expect(coordInitWithProj.json.projects).toEqual(["proj-from-init"]);
+          const initProjSecretsDir = NodePath.join(initWithProjHome, "userdata", "secrets");
+          const rawInitProjNetwork = NodeFS.readFileSync(
+            NodePath.join(initProjSecretsDir, "pavra-network.json"),
+            "utf8",
+          );
+          expect(() => decodeLegacyR11Network(rawInitProjNetwork)).not.toThrow();
+          expect("grantsVersion" in JSON.parse(rawInitProjNetwork)).toBe(false);
+          expect(
+            JSON.parse(
+              NodeFS.readFileSync(
+                NodePath.join(initProjSecretsDir, PAVRA_COORDINATOR_GRANTS_FILE),
+                "utf8",
+              ),
+            ),
+          ).toEqual({ version: 2, machineId: coordInitWithProj.json.id });
 
           // Toggle coordinator-brokered client pairing on member (stored in sibling policy file so
           // pavra-network.json stays unchanged and rollback-compatible).
@@ -275,6 +386,7 @@ describe("pavra machine", () => {
             NodePath.join(memberSecretsDir, "pavra-network.json"),
             "utf8",
           );
+          expect(() => decodeLegacyR11Network(networkBeforePairing)).not.toThrow();
           const policyFilePath = NodePath.join(memberSecretsDir, "pavra-client-pairing.json");
 
           const pairingOff = yield* runAndCaptureJson(runCli(["machine", "pairing", "off"]), {

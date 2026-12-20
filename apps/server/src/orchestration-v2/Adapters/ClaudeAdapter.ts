@@ -163,6 +163,7 @@ import {
   resolveIdleCompaction,
   isDelegatedAppThread,
   isPavraAgentThread,
+  isPavraWorkerThread,
 } from "@t3tools/contracts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
@@ -2964,6 +2965,7 @@ export function makeClaudeQueryOptions(input: {
   readonly homeWidgetsAvailable?: boolean;
   /** Pavra Personal Assistant / supervisor threads omit T3 coding-agent orchestration instructions. */
   readonly pavraAgent?: boolean;
+  readonly pavraWorker?: boolean;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -3134,13 +3136,16 @@ export function makeClaudeQueryOptions(input: {
       append: [
         buildRuntimeInstructions({
           harness: "Claude Code",
-          agentFeedback: input.pavraAgent === true ? "off" : agentFeedback,
-          ...(input.pavraAgent === true ? { pullRequestLinking: false } : {}),
+          agentFeedback:
+            input.pavraAgent === true || input.pavraWorker === true ? "off" : agentFeedback,
+          ...(input.pavraAgent === true || input.pavraWorker === true
+            ? { pullRequestLinking: false }
+            : {}),
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
         }) +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
-            : input.pavraAgent === true
+            : input.pavraAgent === true || input.pavraWorker === true
               ? CLAUDE_SEND_TO_USER_INSTRUCTIONS
               : t3CodeOrchestrationInstructions({
                   widgetRouting: input.homeWidgetsAvailable === true,
@@ -3154,11 +3159,15 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...((input.pavraAgent !== true && (deviceInstructions || browserInstructions)) ||
+    ...((input.pavraAgent !== true &&
+      input.pavraWorker !== true &&
+      (deviceInstructions || browserInstructions)) ||
     input.onStop !== undefined
       ? {
           hooks: {
-            ...(input.pavraAgent !== true && (deviceInstructions || browserInstructions)
+            ...(input.pavraAgent !== true &&
+            input.pavraWorker !== true &&
+            (deviceInstructions || browserInstructions)
               ? {
                   SubagentStart: [
                     {
@@ -15869,6 +15878,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             browserToolsAvailable: mcpSession?.capabilities?.has("preview") === true,
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             pavraAgent: isPavraAgentThread(turnInput.threadId),
+            pavraWorker:
+              mcpSession?.pavraWorker === true ||
+              turnInput.appThread.pavraWorker !== undefined ||
+              isPavraWorkerThread(turnInput.threadId),
             homeWidgetsAvailable: Option.exists(
               yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
               (flags) => flags.homeWidgets,

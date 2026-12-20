@@ -113,6 +113,8 @@ export interface T3AcpInstructionState {
   readonly toolExposure?: McpToolExposureMode | undefined;
   /** Pavra Personal Assistant / supervisor threads omit T3 coding-agent orchestration instructions. */
   readonly pavraAgent?: boolean | undefined;
+  /** Pavra-dispatched worker threads omit T3 orchestration/browser/device instructions denied by their allowlist. */
+  readonly pavraWorker?: boolean | undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -129,16 +131,19 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
     input.previousState.toolExposure === input.state.toolExposure &&
-    (input.previousState.pavraAgent === true) === (input.state.pavraAgent === true)
+    (input.previousState.pavraAgent === true) === (input.state.pavraAgent === true) &&
+    (input.previousState.pavraWorker === true) === (input.state.pavraWorker === true)
   ) {
     return input.prompt;
   }
+  const suppressT3Orchestration =
+    input.state.pavraAgent === true || input.state.pavraWorker === true;
   const instructions = [
     input.state.interactionMode === "plan"
       ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasT3Mcp
-      ? input.state.pavraAgent === true
+      ? suppressT3Orchestration
         ? input.state.toolExposure === "deferred-proxy"
           ? [T3_CODE_ACP_PAVRA_DEFERRED_PROXY_INSTRUCTIONS]
           : []
@@ -178,8 +183,11 @@ export function t3OrchestrationPrompt(input: {
   readonly providerInstructions?: string;
   readonly providerInstructionsDelivered?: boolean;
   readonly pavraAgent?: boolean;
+  readonly pavraWorker?: boolean;
 }): string {
-  if (!input.hasT3Mcp || input.pavraAgent === true) return input.prompt;
+  if (!input.hasT3Mcp || input.pavraAgent === true || input.pavraWorker === true) {
+    return input.prompt;
+  }
   const instructions = [
     ...(input.orchestrationDelivered
       ? [
@@ -202,8 +210,8 @@ export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
-  options?: { readonly pavraAgent?: boolean },
+  options?: { readonly pavraAgent?: boolean; readonly pavraWorker?: boolean },
 ): string | undefined {
-  if (!hasT3Mcp || options?.pavraAgent === true) return undefined;
+  if (!hasT3Mcp || options?.pavraAgent === true || options?.pavraWorker === true) return undefined;
   return orchestrationInstructions(hasDeviceTools, hasBrowserTools);
 }

@@ -865,16 +865,42 @@ export const layerWithOptions = (
             if (Option.getOrElse(backgroundWait, () => false)) {
               capabilities.add("background-wait");
             }
-            const { subagent, pavraWorker } = yield* projectionStore.getThread(threadId).pipe(
-              Effect.map((thread) => ({
-                subagent: thread.lineage.relationshipToParent === "subagent",
-                pavraWorker: thread.pavraWorker !== undefined || isPavraWorkerThread(threadId),
-              })),
-              Effect.orElseSucceed(() => ({
-                subagent: false,
-                pavraWorker: isPavraWorkerThread(threadId),
-              })),
-            );
+            let subagent = false;
+            let pavraWorker = isPavraWorkerThread(threadId);
+            const self = yield* projectionStore.getThread(threadId).pipe(Effect.option);
+            if (Option.isSome(self)) {
+              const thread = self.value;
+              subagent = thread.lineage.relationshipToParent === "subagent";
+              pavraWorker = thread.pavraWorker !== undefined || isPavraWorkerThread(threadId);
+              if (!pavraWorker && subagent) {
+                if (isPavraWorkerThread(thread.lineage.rootThreadId)) {
+                  pavraWorker = true;
+                } else {
+                  let current = thread;
+                  const visited = new Set<ThreadId>([threadId]);
+                  for (
+                    let depth = 0;
+                    depth < 16 && current.lineage.relationshipToParent === "subagent";
+                    depth += 1
+                  ) {
+                    const parentId = current.lineage.parentThreadId;
+                    if (parentId === null || visited.has(parentId)) break;
+                    visited.add(parentId);
+                    if (isPavraWorkerThread(parentId)) {
+                      pavraWorker = true;
+                      break;
+                    }
+                    const parent = yield* projectionStore.getThread(parentId).pipe(Effect.option);
+                    if (Option.isNone(parent)) break;
+                    if (parent.value.pavraWorker !== undefined) {
+                      pavraWorker = true;
+                      break;
+                    }
+                    current = parent.value;
+                  }
+                }
+              }
+            }
             const existing = yield* mcpSessions.read(threadId);
             if (existing !== undefined) {
               // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -910,6 +936,7 @@ export const layerWithOptions = (
                 yield* Effect.gen(function* () {
                   yield* mcpSessions.set({
                     ...existing,
+                    ...(pavraWorker ? { pavraWorker: true } : {}),
                     mcpProject,
                     ...gatewaySignInRequiredFor(threadId),
                     tools: yield* routeThroughGateway(
@@ -951,6 +978,7 @@ export const layerWithOptions = (
             yield* mcpSessions.set({
               ...credential.config,
               subagent,
+              ...(pavraWorker ? { pavraWorker: true } : {}),
               mcpProject,
               ...gatewaySignInRequiredFor(threadId),
               tools: yield* routeThroughGateway(

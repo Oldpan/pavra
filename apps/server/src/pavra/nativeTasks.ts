@@ -11,6 +11,7 @@ import {
   isProviderAvailable,
   resolveProjectProviderInstanceEnabled,
   type ModelSelection,
+  type OrchestrationV2PendingRuntimeRequestSummary,
   type OrchestrationV2Run,
   type PavraTaskDelivery,
   type PavraTaskPendingAttention,
@@ -89,6 +90,15 @@ const APPROVAL_REQUEST_KINDS: ReadonlySet<string> = new Set([
   "mcp-elicitation",
   "permission",
 ]);
+
+function blockingUserRuntimeRequest(
+  request: OrchestrationV2PendingRuntimeRequestSummary | null,
+): OrchestrationV2PendingRuntimeRequestSummary | null {
+  if (request === null) return null;
+  if (request.blocking === false) return null;
+  if (request.kind === "dynamic_tool_call") return null;
+  return request;
+}
 
 export function formatDirectWorkerPrompt(input: {
   readonly taskId: string;
@@ -340,6 +350,8 @@ export const makeNativeTasks = Effect.gen(function* () {
     workerId: string,
   ) {
     const projectId = workerProjectId(workerId);
+    const existingBefore = yield* projects.getById(projectId, { includeDeleted: true });
+    const createdProject = Option.isNone(existingBefore);
     const workspaceRoot = yield* Effect.tryPromise({
       try: () => workerHome(config.baseDir, workerId, true),
       catch: (cause) =>
@@ -350,15 +362,23 @@ export const makeNativeTasks = Effect.gen(function* () {
             : "Could not initialize isolated worker directory.",
         }),
     });
-    const existing = yield* projects.getById(projectId, { includeDeleted: true });
-    const project = Option.isSome(existing)
-      ? existing.value
-      : (yield* projects.bootstrap({
-          projectId,
-          commandId: CommandId.make("pavra-worker-open-" + workerId),
-          title: "Pavra worker",
-          workspaceRoot,
-        })).project;
+    const project = Option.isSome(existingBefore)
+      ? existingBefore.value
+      : (yield* projects
+          .bootstrap({
+            projectId,
+            commandId: CommandId.make("pavra-worker-open-" + workerId),
+            title: "Pavra worker",
+            workspaceRoot,
+          })
+          .pipe(
+            Effect.onError(() =>
+              Effect.tryPromise({
+                try: () => NodeFSP.rm(workspaceRoot, { recursive: true, force: true }),
+                catch: () => undefined,
+              }).pipe(Effect.ignore),
+            ),
+          )).project;
     if (
       project.id !== projectId ||
       project.workspaceRoot !== workspaceRoot ||
@@ -367,7 +387,7 @@ export const makeNativeTasks = Effect.gen(function* () {
     ) {
       return yield* denied("Isolated worker sandbox directory is unavailable.");
     }
-    return { project, workspaceRoot };
+    return { project, workspaceRoot, createdSandbox: createdProject };
   });
 
   const cleanupSandboxWorker = Effect.fn("Pavra.cleanupSandboxWorker")(function* (
@@ -454,7 +474,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         input.requestedProviderInstanceId,
         input.requestedModel,
       );
-      return { project, modelSelection };
+      return { project, modelSelection, createdSandbox: false };
     }
     // Validate explicit provider/model availability BEFORE creating the sandbox dir or project row.
     const sandboxProjectId = workerProjectId(input.id);
@@ -465,8 +485,8 @@ export const makeNativeTasks = Effect.gen(function* () {
       input.requestedProviderInstanceId,
       input.requestedModel,
     );
-    const { project } = yield* prepareSandboxProject(input.id);
-    return { project, modelSelection };
+    const { project, createdSandbox } = yield* prepareSandboxProject(input.id);
+    return { project, modelSelection, createdSandbox };
   });
 
   const startDirectWorker = Effect.fn("Pavra.startDirectWorker")(function* (
@@ -569,7 +589,8 @@ export const makeNativeTasks = Effect.gen(function* () {
     }
     const { runs: liveRuns } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
     const activeRun = currentRun(liveRuns, message(record.activeRequestKey));
-    if (shell.pendingRuntimeRequest !== null || activeRun?.status === "waiting") {
+    const blockingPendingReq = blockingUserRuntimeRequest(shell.pendingRuntimeRequest);
+    if (blockingPendingReq !== null || activeRun?.status === "waiting") {
       return yield* badRequest(
         "This worker is waiting for approval or input. Respond in the worker thread or cancel it before sending a follow-up.",
       );
@@ -787,7 +808,7 @@ export const makeNativeTasks = Effect.gen(function* () {
       (m) => m.runId === run.id && m.role === "assistant" && !m.streaming,
     );
     const done = isSettled(run);
-    const pendingReq = shell.pendingRuntimeRequest;
+    const pendingReq = blockingUserRuntimeRequest(shell.pendingRuntimeRequest);
     let pendingAttention: PavraTaskPendingAttention | undefined;
     if (!done) {
       if (pendingReq !== null) {

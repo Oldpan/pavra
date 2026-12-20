@@ -18,6 +18,8 @@ export interface T3CodeToolAvailability {
   readonly homeWidgets?: boolean;
   /** Pavra Personal Assistant / supervisor threads omit T3 coding-agent orchestration instructions. */
   readonly pavraAgent?: boolean;
+  /** Pavra-dispatched worker threads omit T3 orchestration/browser/device instructions denied by their allowlist. */
+  readonly pavraWorker?: boolean;
 }
 
 const normalizeAvailability = (
@@ -47,7 +49,7 @@ export function buildCodexAdditionalContext(
   toolsAvailable: boolean | T3CodeToolAvailability = true,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const availability = normalizeAvailability(toolsAvailable);
-  if (availability.pavraAgent === true) {
+  if (availability.pavraAgent === true || availability.pavraWorker === true) {
     return {
       t3_code_runtime: {
         kind: "application",

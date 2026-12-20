@@ -16,9 +16,6 @@ const NetworkFile = Schema.Struct({
   secretKey: secret,
   registrationKey: secret,
   projects: Schema.Array(Schema.String),
-  // Explicit v2 grants flag prevents legacy coordinator `projects` from silently activating
-  // on upgrade; `pavra machine projects` writes `grantsVersion: 2`.
-  grantsVersion: Schema.optionalKey(Schema.Literal(2)),
   // A member accepts only messages authenticated by its coordinator (task delivery and,
   // unless opted out via `pavra-client-pairing.json` / `pavra machine pairing off`,
   // coordinator-brokered client pairing). A relay credential has no authority to deliver
@@ -34,6 +31,7 @@ const decodeNetwork = Schema.decodeUnknownSync(Schema.fromJsonString(NetworkFile
 // Stored separately from `pavra-network.json` so rolling back to an older Pavra server
 // that rejects unknown keys in `pavra-network.json` continues to work cleanly.
 export const PAVRA_CLIENT_PAIRING_POLICY_FILE = "pavra-client-pairing.json";
+export const PAVRA_COORDINATOR_GRANTS_FILE = "pavra-coordinator-grants.json";
 
 const ClientPairingPolicyFile = Schema.Struct({
   version: Schema.Literal(1),
@@ -44,13 +42,30 @@ const decodeClientPairingPolicy = Schema.decodeUnknownSync(
   { errors: "first", onExcessProperty: "error" },
 );
 
+const CoordinatorGrantsMarkerFile = Schema.Struct({
+  version: Schema.Literal(2),
+  machineId: secret,
+});
+const decodeCoordinatorGrantsMarker = Schema.decodeUnknownSync(
+  Schema.fromJsonString(CoordinatorGrantsMarkerFile),
+  { errors: "first", onExcessProperty: "error" },
+);
+
 function parseClientPairingPolicy(contents: string): boolean {
   return decodeClientPairingPolicy(contents).allowClientPairing;
 }
 
+function parseCoordinatorGrantsMarker(contents: string, expectedMachineId: string): boolean {
+  const marker = decodeCoordinatorGrantsMarker(contents);
+  return marker.version === 2 && marker.machineId === expectedMachineId;
+}
+
 export function parseNetwork(
   contents: string,
-  options?: { readonly allowClientPairing?: boolean | undefined },
+  options?: {
+    readonly allowClientPairing?: boolean | undefined;
+    readonly coordinatorGrantsV2?: boolean | undefined;
+  },
 ) {
   const config = decodeNetwork(contents);
   if (
@@ -81,11 +96,11 @@ export function parseNetwork(
     return { ...member, id: machineId, endpoint };
   });
   // Both coordinator and member hosts enforce explicit local project grants for direct workers.
-  // Legacy coordinator files without `grantsVersion: 2` stay fail-closed (`projects: []`) until
-  // the owner explicitly authorizes projects with `pavra machine projects`.
+  // Legacy coordinator files without a matching sibling `pavra-coordinator-grants.json` stay
+  // fail-closed (`projects: []`) until the owner explicitly runs `pavra machine projects`.
   const projects =
     config.role === "coordinator"
-      ? config.grantsVersion === 2
+      ? options?.coordinatorGrantsV2 === true
         ? config.projects
         : []
       : config.projects;
@@ -137,6 +152,37 @@ export function readClientPairingPolicySync(secretsDir: string): boolean {
   }
 }
 
+/**
+ * Reads `<secretsDir>/pavra-coordinator-grants.json` synchronously for offline CLI administration.
+ * Absent file defaults to `false` (fail-closed); any unreadable, symlinked, insecure, or malformed
+ * file throws.
+ */
+export function readCoordinatorGrantsMarkerSync(
+  secretsDir: string,
+  expectedMachineId: string,
+): boolean {
+  const filePath = NodePath.join(secretsDir, PAVRA_COORDINATOR_GRANTS_FILE);
+  let fd: number;
+  try {
+    fd = NodeFS.openSync(
+      filePath,
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+    );
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return false;
+    throw cause;
+  }
+  try {
+    const stat = NodeFS.fstatSync(fd);
+    if (!isStrictPrivateRegularFile(stat, 4096)) {
+      throw new TypeError("Insecure Pavra coordinator grants marker file.");
+    }
+    return parseCoordinatorGrantsMarker(NodeFS.readFileSync(fd, "utf8"), expectedMachineId);
+  } finally {
+    NodeFS.closeSync(fd);
+  }
+}
+
 async function readClientPairingPolicy(secretsDir: string): Promise<boolean> {
   const filePath = NodePath.join(secretsDir, PAVRA_CLIENT_PAIRING_POLICY_FILE);
   let handle: NodeFSP.FileHandle;
@@ -155,6 +201,32 @@ async function readClientPairingPolicy(secretsDir: string): Promise<boolean> {
       throw new TypeError("Insecure Pavra client pairing policy file.");
     }
     return parseClientPairingPolicy(await handle.readFile("utf8"));
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readCoordinatorGrantsMarker(
+  secretsDir: string,
+  expectedMachineId: string,
+): Promise<boolean> {
+  const filePath = NodePath.join(secretsDir, PAVRA_COORDINATOR_GRANTS_FILE);
+  let handle: NodeFSP.FileHandle;
+  try {
+    handle = await NodeFSP.open(
+      filePath,
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+    );
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return false;
+    throw cause;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!isStrictPrivateRegularFile(stat, 4096)) {
+      throw new TypeError("Insecure Pavra coordinator grants marker file.");
+    }
+    return parseCoordinatorGrantsMarker(await handle.readFile("utf8"), expectedMachineId);
   } finally {
     await handle.close();
   }
@@ -182,8 +254,9 @@ export async function readNetwork(stateDir: string): Promise<PavraNetwork | null
       await handle.close();
     }
     const parsed = parseNetwork(rawNetwork);
-    if (parsed.role !== "member") {
-      return parsed;
+    if (parsed.role === "coordinator") {
+      const coordinatorGrantsV2 = await readCoordinatorGrantsMarker(directory, parsed.id);
+      return coordinatorGrantsV2 ? parseNetwork(rawNetwork, { coordinatorGrantsV2: true }) : parsed;
     }
     const allowClientPairing = await readClientPairingPolicy(directory);
     return allowClientPairing === parsed.allowClientPairing

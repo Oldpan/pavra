@@ -12,10 +12,8 @@ export interface PavraTaskInput {
     | "dispatch"
     | "send"
     | "notify"
-    | "assign"
     | "status"
-    | "cancel"
-    | "report";
+    | "cancel";
   readonly machineId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly taskId?: string | undefined;
@@ -29,7 +27,6 @@ export interface PavraTaskInput {
   readonly model?: string | undefined;
   readonly content?: string | undefined;
   readonly expectedRevision?: string | undefined;
-  readonly fileNames?: readonly string[] | undefined;
   /** Internal only, supplied by coordinator scheduling services. Never pass from model input. */
   readonly routine?: true | undefined;
 }

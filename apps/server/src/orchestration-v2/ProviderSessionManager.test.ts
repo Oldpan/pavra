@@ -2805,3 +2805,129 @@ it.effect(
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000, unloads })), Effect.scoped);
     }),
 );
+
+it.effect(
+  "ProviderSessionManagerV2 propagates pavraWorker credentials to native subagent descendants",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const mcpRegistry = yield* McpSessionRegistry.McpSessionRegistry;
+        const now = yield* DateTime.now;
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+
+        const workerThreadId = ThreadId.make("thread-pavra-worker-lineage-root");
+        const workerChildId = ThreadId.make("thread-pavra-worker-lineage-child");
+        const workerGrandchildId = ThreadId.make("thread-pavra-worker-lineage-grandchild");
+        const normalThreadId = ThreadId.make("thread-normal-lineage-root");
+        const normalChildId = ThreadId.make("thread-normal-lineage-child");
+
+        const workerCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: workerThreadId,
+          now,
+        });
+        const workerChildCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: workerChildId,
+          now,
+          delegatedBy: workerThreadId,
+        });
+        const workerGrandchildCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: workerGrandchildId,
+          now,
+          delegatedBy: workerChildId,
+        });
+        const normalCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: normalThreadId,
+          now,
+        });
+        const normalChildCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: normalChildId,
+          now,
+          delegatedBy: normalThreadId,
+        });
+
+        yield* eventSink.write({
+          events: [
+            {
+              ...workerCreated,
+              payload: {
+                ...workerCreated.payload,
+                pavraWorker: {
+                  workerName: "mac-builder",
+                  taskId: "a".repeat(64),
+                  machineId: "b".repeat(64),
+                  kind: "project",
+                },
+              },
+            },
+            workerChildCreated,
+            {
+              ...workerGrandchildCreated,
+              payload: {
+                ...workerGrandchildCreated.payload,
+                lineage: {
+                  parentThreadId: workerChildId,
+                  relationshipToParent: "subagent",
+                  rootThreadId: workerThreadId,
+                },
+              },
+            },
+            normalCreated,
+            normalChildCreated,
+          ],
+        });
+
+        const inspectCredential = (threadId: ThreadId) =>
+          Effect.gen(function* () {
+            yield* manager.open({
+              threadId,
+              providerSessionId,
+              modelSelection,
+              runtimePolicy,
+            });
+            const config = yield* mcpSessions.read(threadId);
+            assert.isDefined(config);
+            const rawToken = config!.authorizationHeader.replace(/^Bearer\s+/, "");
+            const resolved = yield* mcpRegistry.resolve(rawToken);
+            assert.isDefined(resolved);
+            return { config: config!, resolved: resolved! };
+          });
+
+        const workerCred = yield* inspectCredential(workerThreadId);
+        assert.equal(workerCred.config.pavraWorker, true);
+        assert.equal(workerCred.resolved.thread.pavraWorker, true);
+        assert.equal(workerCred.resolved.thread.subagent, false);
+
+        const workerChildCred = yield* inspectCredential(workerChildId);
+        assert.equal(workerChildCred.config.pavraWorker, true);
+        assert.equal(workerChildCred.resolved.thread.pavraWorker, true);
+        assert.equal(workerChildCred.resolved.thread.subagent, true);
+
+        const workerGrandchildCred = yield* inspectCredential(workerGrandchildId);
+        assert.equal(workerGrandchildCred.config.pavraWorker, true);
+        assert.equal(workerGrandchildCred.resolved.thread.pavraWorker, true);
+        assert.equal(workerGrandchildCred.resolved.thread.subagent, true);
+
+        const normalCred = yield* inspectCredential(normalThreadId);
+        assert.isUndefined(normalCred.config.pavraWorker);
+        assert.notEqual(normalCred.resolved.thread.pavraWorker, true);
+        assert.equal(normalCred.resolved.thread.subagent, false);
+
+        const normalChildCred = yield* inspectCredential(normalChildId);
+        assert.isUndefined(normalChildCred.config.pavraWorker);
+        assert.notEqual(normalChildCred.resolved.thread.pavraWorker, true);
+        assert.equal(normalChildCred.resolved.thread.subagent, true);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })), Effect.scoped);
+    }),
+);

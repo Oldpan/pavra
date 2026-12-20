@@ -71,6 +71,7 @@ import * as PavraFamilyChat from "./PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
 import {
   PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT,
+  canonicalContentDigest,
   familyChatStore,
 } from "./familyChatStore.ts";
 import {
@@ -78,6 +79,11 @@ import {
   type PavraFamilyWorkerBridgeService,
 } from "./familyWorkerBridge.ts";
 import type { PavraNetwork } from "./network.ts";
+import {
+  roomWorkerDeliveriesStore,
+  withRoomWorkerDeliveryReceipt,
+  withoutRoomWorkerDeliveryReceipt,
+} from "./taskFencingStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const START_MS = Date.parse("2026-12-17T12:00:00.000Z");
@@ -4127,24 +4133,35 @@ describe("PavraFamilyChat", () => {
         });
 
         // Raw `<roomId>.json` and `index.json` MUST be rewritten member-safely (2.12.0-compatible)
-        // while `<roomId>.workers.json` stores `ownerMessageTexts` + `canonicalMemberSafeMessageIds`!
+        // while `<roomId>.workers.json` stores `ownerMessageTexts` + `canonicalMemberSafeMessageDigests`!
         const rawMigratedRoomText = yield* Effect.promise(() =>
           NodeFSP.readFile(NodePath.join(store.roomsDir, `${LEGACY_ROOM_MIGRATE}.json`), "utf8"),
         );
         expect(rawMigratedRoomText).not.toContain("/home/example");
         expect(rawMigratedRoomText).not.toContain("Sample1234");
         expect(rawMigratedRoomText).toContain("https://example.com/home/docs");
+        expect(rawMigratedRoomText).not.toContain("canonicalMemberSafeMessageDigests");
         expect(rawMigratedRoomText).not.toContain("canonicalMemberSafeMessageIds");
+        const rawMigratedRoom = JSON.parse(rawMigratedRoomText) as {
+          messages: Array<{ id: string; text: string }>;
+        };
+        const migratedSafeText = rawMigratedRoom.messages.find(
+          (msg) => msg.id === LEGACY_PAVRA_MSG_1,
+        )!.text;
         const rawMigratedWorkers = JSON.parse(
           yield* Effect.promise(() =>
             NodeFSP.readFile(store.roomWorkersFilePath(LEGACY_ROOM_MIGRATE), "utf8"),
           ),
         ) as {
           ownerMessageTexts?: Record<string, string>;
+          canonicalMemberSafeMessageDigests?: Record<string, string>;
           canonicalMemberSafeMessageIds?: string[];
         };
         expect(rawMigratedWorkers.ownerMessageTexts?.[LEGACY_PAVRA_MSG_1]).toBe(legacyText);
-        expect(rawMigratedWorkers.canonicalMemberSafeMessageIds).toContain(LEGACY_PAVRA_MSG_1);
+        expect(rawMigratedWorkers.canonicalMemberSafeMessageDigests?.[LEGACY_PAVRA_MSG_1]).toBe(
+          canonicalContentDigest(migratedSafeText),
+        );
+        expect(rawMigratedWorkers.canonicalMemberSafeMessageIds).toBeUndefined();
 
         // Member modern & legacy projections + sync previews redact historical items while
         // preserving `https://example.com/home/docs`; owner views retain originals!
@@ -4647,7 +4664,9 @@ describe("PavraFamilyChat", () => {
               },
             ],
             idempotencyIndex: [],
-            canonicalMemberSafeMessageIds: [P26_REPLY_ID],
+            canonicalMemberSafeMessageDigests: {
+              [P26_REPLY_ID]: canonicalContentDigest("Build report finalized cleanly"),
+            },
           }),
         );
 
@@ -4732,6 +4751,785 @@ describe("PavraFamilyChat", () => {
         expect(
           (yield* Effect.promise(() => store.readIndex(h3.network!.id))).pendingAckRoomDeliveries,
         ).toBeUndefined();
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "enforces digest-bound canonical provenance across split-write crashes (P1-1), retryable fallback barriers on double persistence failure (P2-2), terminal fallback transitions & reply recovery (P2-3), and verified merged visibility before acknowledging deliveries (P2-4)",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_1 = "5".repeat(64);
+        const WORKER_2 = "6".repeat(64);
+        const attachable: PavraFamilyAttachableWorker[] = [
+          {
+            workerId: WORKER_1,
+            workerName: "coder",
+            machineName: "Mac",
+            status: "completed",
+            kind: "project",
+          },
+          {
+            workerId: WORKER_2,
+            workerName: "reviewer",
+            machineName: "Mac",
+            status: "completed",
+            kind: "project",
+          },
+        ];
+
+        const capturedPavraPrompts: Array<
+          readonly { readonly authorKind: string; readonly text: string }[]
+        > = [];
+        const capturedWorkerPrompts: string[] = [];
+        const clearCalls: Array<
+          ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>
+        > = [];
+        const cancelCalls: Array<{ readonly workerId: string; readonly requestId: string }> = [];
+        const ackCalls: Array<{ readonly workerId: string; readonly requestId: string }> = [];
+        let cancelConfirmed = false;
+        let deliveriesStoreRef: ReturnType<typeof roomWorkerDeliveriesStore> | null = null;
+        let workerInvokeHandler:
+          | ((input: {
+              readonly workerId: string;
+              readonly requestId: string;
+              readonly prompt: string;
+              readonly onTimedOut?: (cancelResult: { readonly confirmedTerminal: boolean }) => void;
+              readonly onSettled?: () => void;
+            }) => Effect.Effect<string, PavraFamilyFailure>)
+          | null = null;
+
+        const makeBridge = (): PavraFamilyWorkerBridgeService => ({
+          listAttachableWorkers: () => Effect.succeed(attachable),
+          getAttachableWorker: (workerId) =>
+            Effect.succeed(attachable.find((w) => w.workerId === workerId) ?? null),
+          invokeRoomWorker: (input) => {
+            capturedWorkerPrompts.push(input.prompt);
+            if (workerInvokeHandler) {
+              return workerInvokeHandler(input);
+            }
+            return Effect.succeed("Worker ack");
+          },
+          cancelRoomWorker: (input) =>
+            Effect.sync(() => {
+              cancelCalls.push({ workerId: input.workerId, requestId: input.requestId });
+              return { confirmedTerminal: cancelConfirmed };
+            }),
+          clearSilentReturnKeys: (keys) =>
+            Effect.sync(() => {
+              clearCalls.push(keys);
+            }),
+          acknowledgeRoomWorkerDelivery: (input) =>
+            Effect.promise(async () => {
+              ackCalls.push({ workerId: input.workerId, requestId: input.requestId });
+              if (deliveriesStoreRef) {
+                const current = await deliveriesStoreRef.read();
+                const sendKey = taskKey("direct-send", input.workerId, input.requestId);
+                await deliveriesStoreRef.write(withoutRoomWorkerDeliveryReceipt(current, sendKey));
+              }
+            }).pipe(Effect.orDie),
+        });
+
+        const h1 = yield* makeHarness({
+          workerBridge: makeBridge(),
+          responder: (context) =>
+            Effect.sync(() => {
+              capturedPavraPrompts.push(
+                context.recentMessages.map((msg) => ({
+                  authorKind: msg.authorKind,
+                  text: msg.text,
+                })),
+              );
+              return "Pavra summary reply";
+            }),
+        });
+        const store = familyChatStore(h1.stateDir);
+        const coordinatorId = h1.network!.id;
+        deliveriesStoreRef = roomWorkerDeliveriesStore(h1.stateDir, coordinatorId);
+        const alice = yield* h1.joinMember("Alice", "thumb-alice-final5");
+        const bob = yield* h1.joinMember("Bob", "thumb-bob-final5");
+
+        // Ensure store directories stay writable even if an assertion fails mid-test.
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(async () => {
+            await NodeFSP.chmod(store.rootDir, 0o700).catch(() => undefined);
+            await NodeFSP.chmod(store.roomsDir, 0o700).catch(() => undefined);
+          }),
+        );
+
+        // 1. [P1-1] Crash tests at BOTH split-write boundaries.
+        const CRASH_ROOM_MSG = "a1000000-0000-4000-8000-000000000001";
+        const CRASH_ROOM_PREVIEW = "a1000000-0000-4000-8000-000000000002";
+        const CRASH_PAVRA_MSG_1 = "a2000000-0000-4000-8000-000000000001";
+        const CRASH_PAVRA_MSG_2 = "a2000000-0000-4000-8000-000000000002";
+        const unredactedHistorical =
+          "Legacy note wordA/home/example secret wordApassword=Sample1234 link https://example.com/home/docs";
+        const redactedHistorical =
+          "Legacy note wordA[redacted path] secret wordApassword=[redacted] link https://example.com/home/docs";
+
+        // Seed crash states at both `<roomId>.workers.json` vs `<roomId>.json` and
+        // `workers-index.json` vs `index.json` boundaries with unreplaced legacy text/preview.
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(store.roomsDir, { recursive: true, mode: 0o700 });
+          await store.writeIndex(coordinatorId, {
+            version: 1,
+            coordinatorId,
+            rooms: [
+              {
+                id: CRASH_ROOM_MSG,
+                kind: "group",
+                title: "Crash Msg Boundary",
+                participantIds: ["owner", alice.memberId],
+                createdBy: "owner",
+                createdAt: "2026-12-17T10:00:00.000Z",
+                lastActivityAt: "2026-12-17T10:01:00.000Z",
+                lastSeq: 1,
+                lastMessagePreview: unredactedHistorical,
+                assistantEnabled: true,
+                readOnly: false,
+                origin: null,
+                workers: [
+                  {
+                    workerId: WORKER_1,
+                    workerName: "coder",
+                    allowMemberMentions: true,
+                    joinedAfterSeq: 0,
+                    joinedAt: "2026-12-17T10:00:00.000Z",
+                  },
+                ],
+              },
+              {
+                id: CRASH_ROOM_PREVIEW,
+                kind: "group",
+                title: "Crash Preview Boundary",
+                participantIds: ["owner", alice.memberId],
+                createdBy: "owner",
+                createdAt: "2026-12-17T10:00:00.000Z",
+                lastActivityAt: "2026-12-17T10:01:00.000Z",
+                lastSeq: 1,
+                lastMessagePreview: redactedHistorical,
+                hasCanonicalPreview: true,
+                assistantEnabled: true,
+                readOnly: false,
+                origin: null,
+              },
+            ],
+            readCursors: [],
+            directPavraRoomByMember: {},
+            dmRoomByPair: {},
+            invocations: [],
+          });
+
+          // Boundary A: `<CRASH_ROOM_MSG>.workers.json` has canonical digest of `redactedHistorical`
+          // while `<CRASH_ROOM_MSG>.json` STILL has unreplaced `unredactedHistorical`!
+          await NodeFSP.writeFile(
+            NodePath.join(store.roomsDir, `${CRASH_ROOM_MSG}.json`),
+            JSON.stringify({
+              version: 1,
+              coordinatorId,
+              roomId: CRASH_ROOM_MSG,
+              nextSeq: 2,
+              messages: [
+                {
+                  id: CRASH_PAVRA_MSG_1,
+                  roomId: CRASH_ROOM_MSG,
+                  seq: 1,
+                  clientMessageId: null,
+                  author: { kind: "pavra", id: "pavra", name: "Pavra", avatar: null },
+                  text: unredactedHistorical,
+                  mentions: [],
+                  replyToMessageId: null,
+                  invocationId: null,
+                  createdAt: "2026-12-17T10:01:00.000Z",
+                },
+              ],
+              idempotencyIndex: [],
+            }),
+            { mode: 0o600 },
+          );
+          await NodeFSP.writeFile(
+            store.roomWorkersFilePath(CRASH_ROOM_MSG),
+            JSON.stringify({
+              version: 1,
+              coordinatorId,
+              roomId: CRASH_ROOM_MSG,
+              workerMessages: [],
+              workerMentionsByMessageId: {},
+              canonicalMemberSafeMessageDigests: {
+                [CRASH_PAVRA_MSG_1]: canonicalContentDigest(redactedHistorical),
+              },
+              // Legacy bare ID list also present and MUST be ignored.
+              canonicalMemberSafeMessageIds: [CRASH_PAVRA_MSG_1],
+            }),
+            { mode: 0o600 },
+          );
+
+          // Boundary B: `workers-index.json` has canonical preview digest of `redactedHistorical`
+          // for `CRASH_ROOM_PREVIEW` while `index.json` STILL has unreplaced `unredactedHistorical`!
+          await NodeFSP.writeFile(
+            NodePath.join(store.roomsDir, `${CRASH_ROOM_PREVIEW}.json`),
+            JSON.stringify({
+              version: 1,
+              coordinatorId,
+              roomId: CRASH_ROOM_PREVIEW,
+              nextSeq: 2,
+              messages: [
+                {
+                  id: CRASH_PAVRA_MSG_2,
+                  roomId: CRASH_ROOM_PREVIEW,
+                  seq: 1,
+                  clientMessageId: null,
+                  author: { kind: "pavra", id: "pavra", name: "Pavra", avatar: null },
+                  text: unredactedHistorical,
+                  mentions: [],
+                  replyToMessageId: null,
+                  invocationId: null,
+                  createdAt: "2026-12-17T10:01:00.000Z",
+                },
+              ],
+              idempotencyIndex: [],
+            }),
+            { mode: 0o600 },
+          );
+          const rawBaseIndex = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
+            rooms: Array<Record<string, unknown>>;
+          };
+          await NodeFSP.writeFile(
+            store.indexPath,
+            JSON.stringify({
+              ...rawBaseIndex,
+              rooms: rawBaseIndex.rooms.map((r) =>
+                r.id === CRASH_ROOM_PREVIEW
+                  ? { ...r, lastMessagePreview: unredactedHistorical }
+                  : r,
+              ),
+            }),
+            { mode: 0o600 },
+          );
+        });
+
+        // Restart into fresh harness `hRestart`:
+        const hRestart = yield* makeHarness({
+          stateDir: h1.stateDir,
+          workerBridge: makeBridge(),
+          responder: (context) =>
+            Effect.sync(() => {
+              capturedPavraPrompts.push(
+                context.recentMessages.map((msg) => ({
+                  authorKind: msg.authorKind,
+                  text: msg.text,
+                })),
+              );
+              return "Pavra summary reply";
+            }),
+        });
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* Stream.runForEach(
+          hRestart.chat.subscribeOwnerEvents({ supportsWorkers: true }),
+          (event) => Queue.offer(ownerEvents, event),
+        ).pipe(Effect.forkScoped);
+
+        // Verify Boundary B (`workers-index.json` digest vs stale `index.json` preview):
+        // member sync preview MUST still conservatively redact `wordA/home/example` & `Sample1234`!
+        for (const supportsWorkers of [true, false] as const) {
+          const syncRes = yield* hRestart.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "sync" },
+            { supportsWorkers },
+          );
+          if (syncRes.command !== "sync") throw new Error("expected sync");
+          const previewRoom = syncRes.rooms.find((r) => r.id === CRASH_ROOM_PREVIEW)!;
+          expect(previewRoom.lastMessagePreview).not.toContain("/home/example");
+          expect(previewRoom.lastMessagePreview).not.toContain("Sample1234");
+          expect(previewRoom.lastMessagePreview).toContain("https://example.com/home/docs");
+        }
+
+        // Verify Boundary A (`<roomId>.workers.json` digest vs stale `<roomId>.json` text):
+        // 1) Member modern & legacy getMessages projections MUST still conservatively redact!
+        for (const supportsWorkers of [true, false] as const) {
+          const msgsRes = yield* hRestart.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "getMessages", roomId: CRASH_ROOM_MSG },
+            { supportsWorkers },
+          );
+          if (msgsRes.command !== "getMessages") throw new Error("expected getMessages");
+          const text = msgsRes.messages[0]!.text;
+          expect(text).not.toContain("/home/example");
+          expect(text).not.toContain("Sample1234");
+          expect(text).toContain("https://example.com/home/docs");
+        }
+
+        // 2) Shared `@Pavra` prompt MUST still conservatively redact!
+        const pavraTurn = yield* hRestart.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sendMessage",
+          roomId: CRASH_ROOM_MSG,
+          clientMessageId: "a3000000-0000-4000-8000-000000000001",
+          text: "@Pavra check",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        if (pavraTurn.command !== "sendMessage" || !pavraTurn.invocation) {
+          throw new Error("expected pavra invocation");
+        }
+        while (true) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === pavraTurn.invocation.id &&
+            ev.invocation.status === "completed"
+          ) {
+            break;
+          }
+        }
+        const pavraPromptJoined = capturedPavraPrompts
+          .at(-1)!
+          .map((m) => m.text)
+          .join("\n");
+        expect(pavraPromptJoined).not.toContain("/home/example");
+        expect(pavraPromptJoined).not.toContain("Sample1234");
+        expect(pavraPromptJoined).toContain("https://example.com/home/docs");
+
+        // 3) Shared `@worker` prompt MUST still conservatively redact!
+        const workerTurn = yield* hRestart.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId: CRASH_ROOM_MSG,
+            clientMessageId: "a3000000-0000-4000-8000-000000000002",
+            text: "@coder check",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+          },
+          { supportsWorkers: true },
+        );
+        if (workerTurn.command !== "sendMessage" || !workerTurn.invocation) {
+          throw new Error("expected worker invocation");
+        }
+        while (true) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === workerTurn.invocation.id &&
+            ev.invocation.status === "completed"
+          ) {
+            break;
+          }
+        }
+        expect(capturedWorkerPrompts.at(-1)!).not.toContain("/home/example");
+        expect(capturedWorkerPrompts.at(-1)!).not.toContain("Sample1234");
+        expect(capturedWorkerPrompts.at(-1)!).toContain("https://example.com/home/docs");
+
+        // 4) Subsequent `updateGroupParticipants` migration MUST detect the digest mismatch and
+        //    conservatively redact `<roomId>.json` AND `index.json` cleanly!
+        yield* hRestart.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId: CRASH_ROOM_MSG,
+          participantIds: ["owner", alice.memberId, bob.memberId],
+          supportsWorkers: true,
+        });
+        yield* hRestart.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId: CRASH_ROOM_PREVIEW,
+          participantIds: ["owner", alice.memberId, bob.memberId],
+          supportsWorkers: true,
+        });
+        const rawCrashMsgBase = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(store.roomsDir, `${CRASH_ROOM_MSG}.json`), "utf8"),
+        );
+        expect(rawCrashMsgBase).not.toContain("/home/example");
+        expect(rawCrashMsgBase).not.toContain("Sample1234");
+        const rawIndexAfterMigration = yield* Effect.promise(() =>
+          NodeFSP.readFile(store.indexPath, "utf8"),
+        );
+        expect(rawIndexAfterMigration).not.toContain("/home/example");
+        expect(rawIndexAfterMigration).not.toContain("Sample1234");
+
+        // 2. [P2-2] Double persistence failure during unconfirmed member timeout returns `false`,
+        //    blocks cleanup, and recovers via `tick`.
+        const p22Group = yield* hRestart.chat.ownerCommand({
+          command: "createGroup",
+          title: "Double Failure Room",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (p22Group.command !== "createGroup") throw new Error("expected createGroup");
+        const p22RoomId = p22Group.room.id;
+        yield* hRestart.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId: p22RoomId,
+          workerId: WORKER_2,
+          allowMemberMentions: true,
+        });
+
+        const p22Entered = yield* Deferred.make<void>();
+        const p22Release = yield* Deferred.make<void>();
+        workerInvokeHandler = (input) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(p22Entered, undefined);
+            yield* Deferred.await(p22Release);
+            input.onTimedOut?.({ confirmedTerminal: false });
+            return yield* new PavraFamilyFailure({ code: "unavailable" });
+          });
+
+        const p22Send = yield* hRestart.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId: p22RoomId,
+            clientMessageId: "a4000000-0000-4000-8000-000000000001",
+            text: "@reviewer timeout under disk write failure",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_2 }, offset: 0, length: 9 }],
+          },
+          { supportsWorkers: true },
+        );
+        if (p22Send.command !== "sendMessage" || !p22Send.invocation) {
+          throw new Error("expected p22 worker invocation");
+        }
+        const p22InvId = p22Send.invocation.id;
+        const p22ReqId = `family-room-${p22InvId}`;
+        yield* Deferred.await(p22Entered);
+
+        // Make `store.rootDir` read-only (`0o500`): `readIndex` succeeds (seeing NO
+        // `pendingRoomCancellations` on disk), while settlement & fallback `writeIndex` both fail.
+        cancelConfirmed = false;
+        const clearsBeforeP22 = clearCalls.length;
+        const cancelsBeforeP22 = cancelCalls.length;
+        yield* Effect.promise(() => NodeFSP.chmod(store.rootDir, 0o500));
+        workerInvokeHandler = null;
+        yield* Deferred.succeed(p22Release, undefined);
+        // Serialize several lock + read cycles while `rootDir` is read-only (`0o500`) so the
+        // worker fiber completes both failed writes before we restore `0o700`.
+        for (let round = 0; round < 5; round += 1) {
+          yield* Effect.yieldNow;
+          yield* hRestart.chat.ownerCommand({ command: "sync" });
+          yield* hRestart.chat.tick;
+        }
+
+        // CRITICAL P2-2 ASSERTION: `clearSilentReturnKeys` MUST NOT have been called!
+        expect(clearCalls.length).toBe(clearsBeforeP22);
+        expect(cancelCalls.length).toBe(cancelsBeforeP22);
+        // Invocation is still `running` on disk while writes fail.
+        expect(
+          (yield* Effect.promise(() => store.readIndex(coordinatorId))).invocations.find(
+            (inv) => inv.id === p22InvId,
+          )?.status,
+        ).toBe("running");
+
+        // Restore writes (`0o700`): verify invocation was still `running` before `tick`, then
+        // `tick` persists durable cancellation + cleanup intent + `failed` status cleanly.
+        yield* Effect.promise(() => NodeFSP.chmod(store.rootDir, 0o700));
+        expect(
+          (yield* Effect.promise(() => store.readIndex(coordinatorId))).invocations.find(
+            (inv) => inv.id === p22InvId,
+          )?.status,
+        ).toBe("running");
+        yield* hRestart.chat.tick;
+
+        // `tick` MUST have persisted `failed` status + durable `pendingRoomCancellations` +
+        // `pendingSilentReturnCleanupKeys`, AND invoked `cancelRoomWorker` while STILL gating
+        // `clearSilentReturnKeys` because `cancelConfirmed === false`!
+        const idxAfterP22Tick = yield* Effect.promise(() => store.readIndex(coordinatorId));
+        expect(idxAfterP22Tick.invocations.find((inv) => inv.id === p22InvId)?.status).toBe(
+          "failed",
+        );
+        expect(idxAfterP22Tick.pendingRoomCancellations).toContainEqual(
+          expect.objectContaining({
+            workerId: WORKER_2,
+            requestId: p22ReqId,
+            reason: "member_timeout",
+          }),
+        );
+        expect(idxAfterP22Tick.pendingSilentReturnCleanupKeys).toContainEqual({
+          workerId: WORKER_2,
+          requestId: p22ReqId,
+        });
+        expect(cancelCalls.slice(cancelsBeforeP22)).toContainEqual({
+          workerId: WORKER_2,
+          requestId: p22ReqId,
+        });
+        expect(clearCalls.length).toBe(clearsBeforeP22);
+
+        // Once cancellation confirms terminal, next `tick` runs `clearSilentReturnKeys` cleanly!
+        cancelConfirmed = true;
+        yield* hRestart.chat.tick;
+        expect(clearCalls.slice(clearsBeforeP22)).toEqual([
+          [{ workerId: WORKER_2, requestId: p22ReqId }],
+        ]);
+        const idxAfterP22Drain = yield* Effect.promise(() => store.readIndex(coordinatorId));
+        expect(idxAfterP22Drain.pendingRoomCancellations).toBeUndefined();
+        expect(idxAfterP22Drain.pendingSilentReturnCleanupKeys).toBeUndefined();
+
+        // 3. [P2-3] Fallback transitions still-running invocation to `failed` when no reply was
+        //    persisted (so next `@worker` succeeds immediately) or `completed` if reply exists.
+        const p23aEntered = yield* Deferred.make<void>();
+        const p23aRelease = yield* Deferred.make<string>();
+        workerInvokeHandler = () =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(p23aEntered, undefined);
+            return yield* Deferred.await(p23aRelease);
+          });
+
+        const p23aSend = yield* hRestart.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: p22RoomId,
+          clientMessageId: "a5000000-0000-4000-8000-000000000001",
+          text: "@reviewer fail before room write",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_2 }, offset: 0, length: 9 }],
+        });
+        if (p23aSend.command !== "sendMessage" || !p23aSend.invocation) {
+          throw new Error("expected p23a invocation");
+        }
+        const p23aInvId = p23aSend.invocation.id;
+        yield* Deferred.await(p23aEntered);
+
+        yield* Effect.promise(() => NodeFSP.chmod(store.roomsDir, 0o500));
+        workerInvokeHandler = null;
+        yield* Deferred.succeed(p23aRelease, "Reply that fails writeRoomData");
+
+        // Wait for fallback to transition `p23aInvId` out of `running` to `failed`!
+        while (true) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === p23aInvId &&
+            ev.invocation.status === "failed"
+          ) {
+            break;
+          }
+        }
+        yield* Effect.promise(() => NodeFSP.chmod(store.roomsDir, 0o700));
+        expect(
+          (yield* Effect.promise(() => store.readIndex(coordinatorId))).invocations.find(
+            (inv) => inv.id === p23aInvId,
+          )?.status,
+        ).toBe("failed");
+
+        // Immediately send a subsequent `@reviewer` mention with ZERO restart -> MUST succeed
+        // without hitting `"conflict"`!
+        const p23aNext = yield* hRestart.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: p22RoomId,
+          clientMessageId: "a5000000-0000-4000-8000-000000000002",
+          text: "@reviewer immediate follow-up without conflict",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_2 }, offset: 0, length: 9 }],
+        });
+        if (p23aNext.command !== "sendMessage" || !p23aNext.invocation) {
+          throw new Error("expected p23a follow-up invocation");
+        }
+        while (true) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === p23aNext.invocation.id &&
+            ev.invocation.status === "completed"
+          ) {
+            break;
+          }
+        }
+
+        // (3b) Settlement persists worker reply to `<roomId>.workers.json` + `<roomId>.json`
+        //      (`roomsDir = 0o700`), then fails `writeIndex` (`rootDir = 0o500`): when writes
+        //      recover, fallback recovers the persisted reply to `completed` (NOT `failed`!),
+        //      repairs `index.json`, and queues + replays `pendingAckRoomDeliveries`!
+        const p23bEntered = yield* Deferred.make<void>();
+        const p23bRelease = yield* Deferred.make<string>();
+        workerInvokeHandler = () =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(p23bEntered, undefined);
+            return yield* Deferred.await(p23bRelease);
+          });
+
+        const p23bSend = yield* hRestart.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: p22RoomId,
+          clientMessageId: "a5000000-0000-4000-8000-000000000003",
+          text: "@reviewer reply persisted before index failure",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_2 }, offset: 0, length: 9 }],
+        });
+        if (p23bSend.command !== "sendMessage" || !p23bSend.invocation) {
+          throw new Error("expected p23b invocation");
+        }
+        const p23bInvId = p23bSend.invocation.id;
+        const p23bReqId = `family-room-${p23bInvId}`;
+        yield* Deferred.await(p23bEntered);
+
+        const acksBeforeP23b = ackCalls.length;
+        const clearsBeforeP23b = clearCalls.length;
+        yield* Effect.promise(() => NodeFSP.chmod(store.rootDir, 0o500));
+        workerInvokeHandler = null;
+        yield* Deferred.succeed(p23bRelease, "Persisted reply recovered cleanly");
+        // Wait for `writeRoomData` to commit the reply on disk (while `writeIndex` fails):
+        yield* Effect.promise(() =>
+          expect
+            .poll(async () => {
+              const rd = await store.readRoomData(coordinatorId, p22RoomId);
+              return rd.messages.some((m) => m.invocationId === p23bInvId);
+            })
+            .toBe(true),
+        );
+        // Serialize once so the worker fiber finishes its failed fallback attempt cleanly.
+        yield* hRestart.chat.ownerCommand({ command: "sync" });
+        // Restore `rootDir` and run `tick`:
+        yield* Effect.promise(() => NodeFSP.chmod(store.rootDir, 0o700));
+        yield* hRestart.chat.tick;
+
+        const idxAfterP23b = yield* Effect.promise(() => store.readIndex(coordinatorId));
+        const p23bInvAfter = idxAfterP23b.invocations.find((inv) => inv.id === p23bInvId)!;
+        expect(p23bInvAfter.status).toBe("completed");
+        expect(p23bInvAfter.replyMessageId).not.toBeNull();
+        expect(idxAfterP23b.rooms.find((r) => r.id === p22RoomId)?.lastMessagePreview).toBe(
+          "Persisted reply recovered cleanly",
+        );
+        expect(ackCalls.slice(acksBeforeP23b)).toContainEqual({
+          workerId: WORKER_2,
+          requestId: p23bReqId,
+        });
+        expect(clearCalls.length).toBe(clearsBeforeP23b);
+
+        // 4. [P2-4] Removing `<roomId>.json` while room exists in `index.json` with a completed
+        //    reply in `<roomId>.workers.json` + pending ack keeps ack & receipt intact.
+        const p24RoomRes = yield* hRestart.chat.ownerCommand({
+          command: "createGroup",
+          title: "Missing Base Ack Room",
+          participantIds: ["owner"],
+        });
+        if (p24RoomRes.command !== "createGroup") throw new Error("expected createGroup");
+        const p24RoomId = p24RoomRes.room.id;
+        const P24_INV_ID = "a6000000-0000-4000-8000-000000000001";
+        const P24_TRIGGER_ID = "a6000000-0000-4000-8000-000000000002";
+        const P24_REPLY_ID = "a6000000-0000-4000-8000-000000000003";
+        const p24ReqId = `family-room-${P24_INV_ID}`;
+        const p24SendKey = taskKey("direct-send", WORKER_2, p24ReqId);
+        const p24Iso = "2026-12-17T12:50:00.000Z";
+
+        yield* Effect.promise(async () => {
+          await store.writeRoomData(coordinatorId, {
+            version: 1,
+            coordinatorId,
+            roomId: p24RoomId,
+            nextSeq: 3,
+            messages: [
+              {
+                id: P24_TRIGGER_ID,
+                roomId: p24RoomId,
+                seq: 1,
+                clientMessageId: null,
+                author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+                text: "@reviewer ship check",
+                mentions: [],
+                replyToMessageId: null,
+                invocationId: P24_INV_ID,
+                createdAt: p24Iso,
+              },
+              {
+                id: P24_REPLY_ID,
+                roomId: p24RoomId,
+                seq: 2,
+                clientMessageId: null,
+                author: { kind: "worker", id: WORKER_2, name: "reviewer", avatar: null },
+                text: "Ship check complete",
+                mentions: [],
+                replyToMessageId: P24_TRIGGER_ID,
+                invocationId: P24_INV_ID,
+                createdAt: p24Iso,
+              },
+            ],
+            idempotencyIndex: [],
+            canonicalMemberSafeMessageDigests: {
+              [P24_REPLY_ID]: canonicalContentDigest("Ship check complete"),
+            },
+          });
+          const curIdx = await store.readIndex(coordinatorId);
+          await store.writeIndex(coordinatorId, {
+            ...curIdx,
+            rooms: curIdx.rooms.map((room) =>
+              room.id === p24RoomId
+                ? {
+                    ...room,
+                    lastSeq: 1,
+                    lastActivityAt: p24Iso,
+                    lastMessagePreview: "@reviewer ship check",
+                  }
+                : room,
+            ),
+            invocations: [
+              ...curIdx.invocations,
+              {
+                id: P24_INV_ID,
+                roomId: p24RoomId,
+                triggerMessageId: P24_TRIGGER_ID,
+                targetKind: "worker",
+                workerId: WORKER_2,
+                workerName: "reviewer",
+                status: "completed",
+                replyMessageId: P24_REPLY_ID,
+                errorCode: null,
+                createdAt: p24Iso,
+                updatedAt: p24Iso,
+              },
+            ],
+            pendingAckRoomDeliveries: [{ workerId: WORKER_2, requestId: p24ReqId }],
+          });
+          // Persist real receipt in `pavra-room-deliveries.json`:
+          const existingDeliveries = await deliveriesStoreRef!.read();
+          await deliveriesStoreRef!.write(
+            withRoomWorkerDeliveryReceipt(existingDeliveries, {
+              workerId: WORKER_2,
+              requestKey: p24SendKey,
+              generation: 1,
+              status: "completed",
+              assistant: SIDE_THREAD_ID,
+              machineId: coordinatorId,
+              workerName: "reviewer",
+              reply: "Ship check complete",
+              finishedAt: p24Iso,
+            }),
+          );
+        });
+
+        // Backup & remove `<p24RoomId>.json` while keeping `<p24RoomId>.workers.json`, `index.json`,
+        // `workers-index.json` pending ack, and `pavra-room-deliveries.json` receipt!
+        const p24BasePath = NodePath.join(store.roomsDir, `${p24RoomId}.json`);
+        const p24BaseBackup = yield* Effect.promise(() => NodeFSP.readFile(p24BasePath, "utf8"));
+        yield* Effect.promise(() => NodeFSP.rm(p24BasePath));
+
+        const acksBeforeP24 = ackCalls.length;
+        yield* hRestart.chat.tick;
+
+        // ASSERTIONS:
+        // 1) `acknowledgeRoomWorkerDelivery` MUST NOT be called!
+        expect(ackCalls.length).toBe(acksBeforeP24);
+        // 2) Pending ack MUST remain in `workers-index.json`!
+        const rawWorkersIndexAfterP24 = JSON.parse(
+          yield* Effect.promise(() => NodeFSP.readFile(store.workersIndexPath, "utf8")),
+        ) as { pendingAckRoomDeliveries?: Array<{ workerId: string; requestId: string }> };
+        expect(rawWorkersIndexAfterP24.pendingAckRoomDeliveries).toContainEqual({
+          workerId: WORKER_2,
+          requestId: p24ReqId,
+        });
+        // 3) Receipt MUST remain in `pavra-room-deliveries.json`!
+        const deliveriesAfterMissing = yield* Effect.promise(() => deliveriesStoreRef!.read());
+        expect(deliveriesAfterMissing.receipts[p24SendKey]).toBeDefined();
+
+        // Now restore `<p24RoomId>.json` (even with stale `nextSeq: 2`!) -> `tick` repairs
+        // `base.nextSeq` + `index.json`, verifies merged visibility, calls ack, retires pending
+        // ack from `workers-index.json`, and deletes the receipt from `pavra-room-deliveries.json`!
+        const staleBaseObj = JSON.parse(p24BaseBackup) as Record<string, unknown>;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(p24BasePath, JSON.stringify({ ...staleBaseObj, nextSeq: 2 }), {
+            mode: 0o600,
+          }),
+        );
+        yield* hRestart.chat.tick;
+        expect(ackCalls.slice(acksBeforeP24)).toContainEqual({
+          workerId: WORKER_2,
+          requestId: p24ReqId,
+        });
+        const idxAfterP24Restore = yield* Effect.promise(() => store.readIndex(coordinatorId));
+        expect(idxAfterP24Restore.pendingAckRoomDeliveries).toBeUndefined();
+        expect(idxAfterP24Restore.rooms.find((r) => r.id === p24RoomId)?.lastSeq).toBe(2);
+        const deliveriesAfterRestore = yield* Effect.promise(() => deliveriesStoreRef!.read());
+        expect(deliveriesAfterRestore.receipts[p24SendKey]).toBeUndefined();
       }).pipe(Effect.scoped),
   );
 });

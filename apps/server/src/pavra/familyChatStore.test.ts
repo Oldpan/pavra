@@ -35,10 +35,12 @@ import {
   PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT,
   appendPendingRoomCancellations,
   appendPendingSilentReturnCleanupKeys,
+  canonicalContentDigest,
   defaultStoredFamilyChatIndex,
   defaultStoredFamilyChatRoomData,
   familyChatStore,
   isFamilyChatStoreError,
+  pendingRecoveryEntryKey,
 } from "./familyChatStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
@@ -1297,8 +1299,10 @@ describe("familyChatStore", () => {
         idempotencyIndex: [],
       });
 
-      // 2. P2-6 & P1-2: Room with trigger seq=1 and completed worker reply seq=2 persisted on disk
-      //    (including `canonicalMemberSafeMessageIds` in `<roomId>.workers.json`).
+      // 2. P2-6 & P1-1: Room with trigger seq=1 and completed worker reply seq=2 persisted on disk
+      //    (including `canonicalMemberSafeMessageDigests` in `<roomId>.workers.json`).
+      const p26SafeText = "Summary ready for [redacted path]";
+      const p26SafeDigest = canonicalContentDigest(p26SafeText);
       await store.writeRoomData(HOST_ID, {
         version: 1,
         coordinatorId: HOST_ID,
@@ -1340,19 +1344,28 @@ describe("familyChatStore", () => {
         ownerMessageTexts: {
           [P26_WORKER_MSG]: "Summary ready for /Users/oldpan/secret",
         },
-        canonicalMemberSafeMessageIds: [P26_WORKER_MSG],
+        canonicalMemberSafeMessageDigests: {
+          [P26_WORKER_MSG]: p26SafeDigest,
+        },
       });
 
-      // Verify `<roomId>.json` stays 2.12.0-clean (no `canonicalMemberSafeMessageIds`) while
-      // `<roomId>.workers.json` stores `canonicalMemberSafeMessageIds`.
+      // Verify `<roomId>.json` stays 2.12.0-clean (no `canonicalMemberSafeMessageDigests` or legacy
+      // `canonicalMemberSafeMessageIds`) while `<roomId>.workers.json` stores digest provenance.
       const rawP26Room = JSON.parse(
         await NodeFSP.readFile(NodePath.join(store.roomsDir, `${ROOM_P26}.json`), "utf8"),
       ) as Record<string, unknown>;
+      expect(rawP26Room).not.toHaveProperty("canonicalMemberSafeMessageDigests");
       expect(rawP26Room).not.toHaveProperty("canonicalMemberSafeMessageIds");
       const rawP26Workers = JSON.parse(
         await NodeFSP.readFile(store.roomWorkersFilePath(ROOM_P26), "utf8"),
-      ) as { canonicalMemberSafeMessageIds?: string[] };
-      expect(rawP26Workers.canonicalMemberSafeMessageIds).toEqual([P26_WORKER_MSG]);
+      ) as {
+        canonicalMemberSafeMessageDigests?: Record<string, string>;
+        canonicalMemberSafeMessageIds?: string[];
+      };
+      expect(rawP26Workers.canonicalMemberSafeMessageDigests).toEqual({
+        [P26_WORKER_MSG]: p26SafeDigest,
+      });
+      expect(rawP26Workers.canonicalMemberSafeMessageIds).toBeUndefined();
 
       // Write full index first, then overwrite ONLY `index.json` back to stale pre-completion
       // metadata (`lastSeq: 1`, old preview, old `lastActivityAt`) to simulate a crash between
@@ -1536,6 +1549,291 @@ describe("familyChatStore", () => {
       const hydratedP26 = hydratedAfterRepair.rooms.find((r) => r.id === ROOM_P26)!;
       expect(hydratedP26.ownerLastMessagePreview).toBe("Summary ready for /Users/oldpan/secret");
       expect(hydratedP26.hasCanonicalPreview).toBe(true);
+    });
+  });
+
+  it("binds canonical message & preview provenance to SHA-256 digests across split-write crashes and ignores untrusted bare IDs/seqs (P1-1), and refuses to verify pending acks when <roomId>.json is missing (P2-4)", async () => {
+    await withTempDir(async (stateDir) => {
+      const store = familyChatStore(stateDir);
+      const ROOM_DIGEST = "e1000000-0000-4000-8000-000000000001";
+      const ROOM_MISSING_BASE = "e1000000-0000-4000-8000-000000000002";
+      const ROOM_HEALTHY = "e1000000-0000-4000-8000-000000000003";
+      const PAVRA_MSG_ID = "e2000000-0000-4000-8000-000000000001";
+      const WORKER_A = "7".repeat(64);
+      const WORKER_B = "8".repeat(64);
+      const INV_MISSING = "e3000000-0000-4000-8000-000000000001";
+      const INV_HEALTHY = "e3000000-0000-4000-8000-000000000002";
+      const TRIGGER_MISSING = "e4000000-0000-4000-8000-000000000001";
+      const REPLY_MISSING = "e4000000-0000-4000-8000-000000000002";
+      const TRIGGER_HEALTHY = "e4000000-0000-4000-8000-000000000003";
+      const REPLY_HEALTHY = "e4000000-0000-4000-8000-000000000004";
+      const reqMissing = `family-room-${INV_MISSING}`;
+      const reqHealthy = `family-room-${INV_HEALTHY}`;
+
+      const unredactedText = "wordA/home/example";
+      const safeRedactedText = "wordA[redacted path]";
+
+      // 1. [P1-1] Write `<roomId>.json` with unredacted legacy `@Pavra` text and
+      //    `<roomId>.workers.json` with canonical digest of the redacted text (simulating crash
+      //    after sidecar write, before base `<roomId>.json` replace), PLUS legacy bare IDs.
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_DIGEST,
+        nextSeq: 2,
+        messages: [
+          {
+            id: PAVRA_MSG_ID,
+            roomId: ROOM_DIGEST,
+            seq: 1,
+            clientMessageId: null,
+            author: { kind: "pavra", id: "pavra", name: "Pavra", avatar: null },
+            text: unredactedText,
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+      });
+      await NodeFSP.writeFile(
+        store.roomWorkersFilePath(ROOM_DIGEST),
+        JSON.stringify({
+          version: 1,
+          coordinatorId: HOST_ID,
+          roomId: ROOM_DIGEST,
+          workerMessages: [],
+          workerMentionsByMessageId: {},
+          canonicalMemberSafeMessageDigests: {
+            [PAVRA_MSG_ID]: canonicalContentDigest(safeRedactedText),
+          },
+          canonicalMemberSafeMessageIds: [PAVRA_MSG_ID],
+        }),
+        { mode: 0o600 },
+      );
+      const readDigestMismatch = await store.readRoomData(HOST_ID, ROOM_DIGEST);
+      // Digest mismatch MUST fail closed (NOT trust canonical provenance or legacy bare IDs)!
+      expect(readDigestMismatch.canonicalMemberSafeMessageDigests).toBeUndefined();
+
+      // Same check at `workers-index.json` vs `index.json` boundary:
+      await store.writeIndex(HOST_ID, {
+        ...defaultStoredFamilyChatIndex(HOST_ID),
+        rooms: [
+          {
+            id: ROOM_DIGEST,
+            kind: "group",
+            title: "Digest Crash",
+            participantIds: ["owner", ALICE_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:00:00.000Z",
+            lastSeq: 1,
+            lastMessagePreview: safeRedactedText,
+            hasCanonicalPreview: true,
+            assistantEnabled: true,
+            readOnly: false,
+            origin: null,
+          },
+        ],
+      });
+      // Rewind ONLY `index.json` preview back to unredacted legacy text (same `lastSeq: 1`), and
+      // also inject legacy untrusted `canonicalPreviewSeqByRoomId` into `workers-index.json`.
+      const rawIdx = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
+        rooms: Array<Record<string, unknown>>;
+      };
+      await NodeFSP.writeFile(
+        store.indexPath,
+        JSON.stringify({
+          ...rawIdx,
+          rooms: rawIdx.rooms.map((r) =>
+            r.id === ROOM_DIGEST ? { ...r, lastMessagePreview: unredactedText } : r,
+          ),
+        }),
+        { mode: 0o600 },
+      );
+      const rawWIdx = JSON.parse(await NodeFSP.readFile(store.workersIndexPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      await NodeFSP.writeFile(
+        store.workersIndexPath,
+        JSON.stringify({
+          ...rawWIdx,
+          canonicalPreviewSeqByRoomId: { [ROOM_DIGEST]: 1 },
+        }),
+        { mode: 0o600 },
+      );
+      const hydratedMismatchIdx = await store.readIndex(HOST_ID);
+      expect(
+        hydratedMismatchIdx.rooms.find((r) => r.id === ROOM_DIGEST)?.hasCanonicalPreview,
+      ).toBeUndefined();
+
+      // 2. [P2-4] Missing `<roomId>.json` MUST leave that room's pending ack unverified while
+      //    verifying an unrelated healthy room's pending ack in the same batch.
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_MISSING_BASE,
+        nextSeq: 3,
+        messages: [
+          {
+            id: TRIGGER_MISSING,
+            roomId: ROOM_MISSING_BASE,
+            seq: 1,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "@alpha check",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: INV_MISSING,
+            createdAt: "2026-12-17T12:00:00.000Z",
+          },
+          {
+            id: REPLY_MISSING,
+            roomId: ROOM_MISSING_BASE,
+            seq: 2,
+            clientMessageId: null,
+            author: { kind: "worker", id: WORKER_A, name: "alpha", avatar: null },
+            text: "Alpha completed reply",
+            mentions: [],
+            replyToMessageId: TRIGGER_MISSING,
+            invocationId: INV_MISSING,
+            createdAt: "2026-12-17T12:01:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+        canonicalMemberSafeMessageDigests: {
+          [REPLY_MISSING]: canonicalContentDigest("Alpha completed reply"),
+        },
+      });
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_HEALTHY,
+        nextSeq: 3,
+        messages: [
+          {
+            id: TRIGGER_HEALTHY,
+            roomId: ROOM_HEALTHY,
+            seq: 1,
+            clientMessageId: null,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "@beta check",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: INV_HEALTHY,
+            createdAt: "2026-12-17T12:00:00.000Z",
+          },
+          {
+            id: REPLY_HEALTHY,
+            roomId: ROOM_HEALTHY,
+            seq: 2,
+            clientMessageId: null,
+            author: { kind: "worker", id: WORKER_B, name: "beta", avatar: null },
+            text: "Beta completed reply",
+            mentions: [],
+            replyToMessageId: TRIGGER_HEALTHY,
+            invocationId: INV_HEALTHY,
+            createdAt: "2026-12-17T12:02:00.000Z",
+          },
+        ],
+        idempotencyIndex: [],
+        canonicalMemberSafeMessageDigests: {
+          [REPLY_HEALTHY]: canonicalContentDigest("Beta completed reply"),
+        },
+      });
+      const ackMissing = { workerId: WORKER_A, requestId: reqMissing };
+      const ackHealthy = { workerId: WORKER_B, requestId: reqHealthy };
+      await store.writeIndex(HOST_ID, {
+        ...defaultStoredFamilyChatIndex(HOST_ID),
+        rooms: [
+          {
+            id: ROOM_MISSING_BASE,
+            kind: "group",
+            title: "Missing Base",
+            participantIds: ["owner"],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:01:00.000Z",
+            lastSeq: 2,
+            lastMessagePreview: "Alpha completed reply",
+            hasCanonicalPreview: true,
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_A,
+                workerName: "alpha",
+                allowMemberMentions: false,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+          {
+            id: ROOM_HEALTHY,
+            kind: "group",
+            title: "Healthy Room",
+            participantIds: ["owner"],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:00:00.000Z",
+            lastSeq: 1,
+            lastMessagePreview: "@beta check",
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_B,
+                workerName: "beta",
+                allowMemberMentions: false,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+        ],
+        invocations: [
+          {
+            id: INV_MISSING,
+            roomId: ROOM_MISSING_BASE,
+            triggerMessageId: TRIGGER_MISSING,
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "alpha",
+            status: "completed",
+            replyMessageId: REPLY_MISSING,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+            updatedAt: "2026-12-17T12:01:00.000Z",
+          },
+          {
+            id: INV_HEALTHY,
+            roomId: ROOM_HEALTHY,
+            triggerMessageId: TRIGGER_HEALTHY,
+            targetKind: "worker",
+            workerId: WORKER_B,
+            workerName: "beta",
+            status: "completed",
+            replyMessageId: REPLY_HEALTHY,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+            updatedAt: "2026-12-17T12:02:00.000Z",
+          },
+        ],
+        pendingAckRoomDeliveries: [ackMissing, ackHealthy],
+      });
+
+      // Remove `<ROOM_MISSING_BASE>.json` while keeping `<ROOM_MISSING_BASE>.workers.json` +
+      // `index.json` + pending ack!
+      await NodeFSP.rm(NodePath.join(store.roomsDir, `${ROOM_MISSING_BASE}.json`));
+
+      const verified = await store.repairPendingAckRoomSummaries(HOST_ID, [ackMissing, ackHealthy]);
+      expect(verified.has(pendingRecoveryEntryKey(ackMissing))).toBe(false);
+      expect(verified.has(pendingRecoveryEntryKey(ackHealthy))).toBe(true);
     });
   });
 });

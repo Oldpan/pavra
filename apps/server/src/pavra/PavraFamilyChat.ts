@@ -85,9 +85,13 @@ import {
   PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT,
   appendPendingRoomCancellations,
   appendPendingSilentReturnCleanupKeys,
+  buildRepairedRoomFromMessage,
+  canonicalContentDigest,
   defaultStoredFamilyChatRoomData,
   familyChatStore,
+  isCanonicalMemberSafeMessage,
   isFamilyChatStoreError,
+  pendingRecoveryEntryKey,
   resolveWorkerInvocationTriggerAuthor,
   type FamilyFileSnapshotWriteInput,
   type StoredFamilyChatIndex,
@@ -463,10 +467,29 @@ const make = Effect.gen(function* () {
   const activeWorkerFibers = new Map<string, ActiveWorkerFiberEntry>();
   const settledPendingCancelKeys = new Set<string>();
 
+  interface PendingUnpersistedFallback {
+    readonly coordinatorId: string;
+    readonly roomId: PavraFamilyRoomId;
+    readonly invocationId: string;
+    readonly workerId: string;
+    readonly requestId: string;
+    readonly sendKey: string;
+    readonly needsCancellation: boolean;
+    readonly triggerAuthorKind: "owner" | "member";
+    readonly triggerAuthorId: PavraFamilyHumanActorId;
+    readonly errorCode: PavraFamilyErrorCode;
+    readonly finishedAt: string;
+  }
+
+  // In-memory retryable barrier keyed by `sendKey` for settlement fallbacks whose durable write
+  // failed. Blocks `flushPendingSilentReturnCleanupKeys` until durable cancellation/terminal state
+  // is written on disk, and is retried by `familyChat.tick` and before any cleanup flush.
+  const pendingUnpersistedFallbacks = new Map<string, PendingUnpersistedFallback>();
+
   const pendingCancelEntryKey = (entry: {
     readonly workerId: string;
     readonly requestId: string;
-  }): string => `${entry.workerId}:${entry.requestId}`;
+  }): string => pendingRecoveryEntryKey(entry);
 
   const buildPendingRoomCancellation = (input: {
     readonly invocation: PavraFamilyInvocation;
@@ -871,6 +894,225 @@ const make = Effect.gen(function* () {
       ? { workerId: invocation.workerId, requestId: `family-room-${invocation.id}` }
       : null;
 
+  const persistSettlementFallback = Effect.fn("PavraFamilyChat.persistSettlementFallback")(
+    function* (
+      entry: PendingUnpersistedFallback,
+      options: { readonly flushAfter: boolean },
+    ): Effect.fn.Return<boolean> {
+      const cleanupKey: StoredPendingSilentReturnCleanupKey = {
+        workerId: entry.workerId,
+        requestId: entry.requestId,
+      };
+      const compositeKey = pendingCancelEntryKey(cleanupKey);
+
+      const result = yield* withStoreLock(
+        Effect.gen(function* () {
+          const index = yield* readIndex(entry.coordinatorId);
+          const room = index.rooms.find((r) => r.id === entry.roomId);
+          const currentInvocation = index.invocations.find((inv) => inv.id === entry.invocationId);
+          if (currentInvocation?.status === "completed") {
+            return { kind: "already_completed" as const, ackEntry: cleanupKey };
+          }
+
+          // P2-3: Check whether a worker reply was already durably persisted in
+          // `<roomId>.workers.json` (repairing `base.nextSeq` if needed) before failing the
+          // invocation. If visible in merged `readRoomData`, transition to `completed` cleanly!
+          const recovered =
+            room !== undefined &&
+            currentInvocation !== undefined &&
+            (currentInvocation.status === "running" || currentInvocation.status === "queued")
+              ? yield* Effect.tryPromise({
+                  try: () =>
+                    store.recoverPersistedWorkerReplyIfPresent(
+                      entry.coordinatorId,
+                      entry.roomId,
+                      entry.invocationId,
+                      entry.workerId,
+                      entry.requestId,
+                    ),
+                  catch: mapStoreError,
+                })
+              : null;
+
+          if (recovered !== null && room !== undefined && currentInvocation !== undefined) {
+            const completedInvocation: PavraFamilyInvocation = {
+              ...currentInvocation,
+              status: "completed",
+              replyMessageId: recovered.message.id,
+              errorCode: null,
+              updatedAt: recovered.message.createdAt,
+            };
+            const updatedRoom =
+              buildRepairedRoomFromMessage(room, recovered.message, {
+                ownerText: recovered.ownerText,
+                isCanonical: recovered.isCanonical,
+              }) ?? room;
+            const nextPendingAckDeliveries = appendPendingSilentReturnCleanupKeys(
+              index.pendingAckRoomDeliveries,
+              [cleanupKey],
+            );
+            const nextPendingCleanupKeys = (index.pendingSilentReturnCleanupKeys ?? []).filter(
+              (item) => pendingCancelEntryKey(item) !== compositeKey,
+            );
+            const nextPendingCancels = (index.pendingRoomCancellations ?? []).filter(
+              (item) => pendingCancelEntryKey(item) !== compositeKey,
+            );
+            const {
+              pendingSilentReturnCleanupKeys: _oldPending,
+              pendingAckRoomDeliveries: _oldAcks,
+              pendingRoomCancellations: _oldCancels,
+              ...indexRest
+            } = index;
+            yield* writeIndex(entry.coordinatorId, {
+              ...indexRest,
+              rooms: index.rooms.map((item) => (item.id === room.id ? updatedRoom : item)),
+              invocations: index.invocations.map((item) =>
+                item.id === entry.invocationId ? completedInvocation : item,
+              ),
+              pendingAckRoomDeliveries: nextPendingAckDeliveries,
+              ...(nextPendingCleanupKeys.length > 0
+                ? { pendingSilentReturnCleanupKeys: nextPendingCleanupKeys }
+                : {}),
+              ...(nextPendingCancels.length > 0
+                ? { pendingRoomCancellations: nextPendingCancels }
+                : {}),
+            });
+            const hasFamilyMembers = updatedRoom.participantIds.some((id) => id !== "owner");
+            const broadcastMessage: PavraFamilyMessage =
+              !hasFamilyMembers &&
+              recovered.ownerText !== undefined &&
+              recovered.ownerText !== recovered.message.text
+                ? { ...recovered.message, text: recovered.ownerText }
+                : recovered.message;
+            return {
+              kind: "completed" as const,
+              message: broadcastMessage,
+              invocation: completedInvocation,
+              room: updatedRoom,
+              ackEntry: cleanupKey,
+              targets: new Set<PavraFamilyHumanActorId>(updatedRoom.participantIds),
+            };
+          }
+
+          // Atomically transition any still-running/queued invocation to `failed` in the SAME
+          // `writeIndex` write that records `pendingSilentReturnCleanupKeys` (and
+          // `pendingRoomCancellations` when cancellation is needed) so the worker never wedges in
+          // permanent `conflict` until restart.
+          const transitionedInvocation: PavraFamilyInvocation | null =
+            currentInvocation !== undefined &&
+            (currentInvocation.status === "running" || currentInvocation.status === "queued")
+              ? {
+                  ...currentInvocation,
+                  status: "failed",
+                  replyMessageId: null,
+                  errorCode: entry.errorCode,
+                  updatedAt: entry.finishedAt,
+                }
+              : null;
+          const nextInvocations =
+            transitionedInvocation !== null
+              ? index.invocations.map((item) =>
+                  item.id === entry.invocationId ? transitionedInvocation : item,
+                )
+              : index.invocations;
+          const nextPendingCleanupKeys = appendPendingSilentReturnCleanupKeys(
+            index.pendingSilentReturnCleanupKeys,
+            [cleanupKey],
+          );
+          const pendingCancel: StoredPendingRoomCancellation | null =
+            entry.needsCancellation && !settledPendingCancelKeys.has(compositeKey)
+              ? {
+                  workerId: entry.workerId,
+                  requestId: entry.requestId,
+                  sendKey: entry.sendKey,
+                  roomId: entry.roomId,
+                  invocationId: entry.invocationId,
+                  triggerAuthorKind: entry.triggerAuthorKind,
+                  triggerAuthorId: entry.triggerAuthorId,
+                  reason: "member_timeout",
+                  createdAt: entry.finishedAt,
+                }
+              : null;
+          const nextPendingCancels =
+            pendingCancel !== null
+              ? appendPendingRoomCancellations(index.pendingRoomCancellations, [pendingCancel])
+              : index.pendingRoomCancellations;
+          const {
+            pendingSilentReturnCleanupKeys: _oldPending,
+            pendingRoomCancellations: _oldCancels,
+            ...indexRest
+          } = index;
+          yield* writeIndex(entry.coordinatorId, {
+            ...indexRest,
+            invocations: nextInvocations,
+            pendingSilentReturnCleanupKeys: nextPendingCleanupKeys,
+            ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
+              ? { pendingRoomCancellations: nextPendingCancels }
+              : {}),
+          });
+          return {
+            kind: "failed" as const,
+            cleanupKey,
+            transitionedInvocation,
+            targets:
+              transitionedInvocation !== null && room !== undefined
+                ? new Set<PavraFamilyHumanActorId>(room.participantIds)
+                : null,
+          };
+        }),
+      ).pipe(Effect.result);
+
+      if (result._tag === "Failure") {
+        // P2-2: Never swallow fallback persistence failure as `true` — retain entry in
+        // `pendingUnpersistedFallbacks` so cleanup stays blocked until a retry persists durably!
+        pendingUnpersistedFallbacks.set(entry.sendKey, entry);
+        return false;
+      }
+
+      pendingUnpersistedFallbacks.delete(entry.sendKey);
+      const outcome = result.success;
+      if (outcome.kind === "completed") {
+        if (options.flushAfter) {
+          yield* replayPendingDeliveryAcks(entry.coordinatorId, [outcome.ackEntry]);
+        }
+        broadcastRoomEvent(outcome.targets, {
+          type: "message.created",
+          message: outcome.message,
+          invocation: outcome.invocation,
+        });
+        broadcastRoomEvent(outcome.targets, {
+          type: "invocation.updated",
+          invocation: outcome.invocation,
+        });
+        broadcastRoomUpsert(outcome.targets, outcome.room);
+      } else if (outcome.kind === "failed") {
+        if (outcome.transitionedInvocation !== null && outcome.targets !== null) {
+          broadcastRoomEvent(outcome.targets, {
+            type: "invocation.updated",
+            invocation: outcome.transitionedInvocation,
+          });
+        }
+        if (options.flushAfter) {
+          yield* flushPendingSilentReturnCleanupKeys(entry.coordinatorId, [outcome.cleanupKey]);
+        }
+      }
+      return true;
+    },
+  );
+
+  const retryPendingUnpersistedFallbacks = (coordinatorId: string): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const entries = [...pendingUnpersistedFallbacks.values()].filter(
+        (entry) => entry.coordinatorId === coordinatorId,
+      );
+      if (entries.length === 0) return Effect.void;
+      return Effect.forEach(
+        entries,
+        (entry) => persistSettlementFallback(entry, { flushAfter: false }).pipe(Effect.asVoid),
+        { concurrency: 1, discard: true },
+      );
+    });
+
   const flushPendingSilentReturnCleanupKeys = (
     coordinatorId: string,
     keys: ReadonlyArray<StoredPendingSilentReturnCleanupKey>,
@@ -878,25 +1120,37 @@ const make = Effect.gen(function* () {
     if (keys.length === 0 || !workerBridge?.clearSilentReturnKeys) return Effect.void;
     const clearSilentReturnKeys = workerBridge.clearSilentReturnKeys;
     return Effect.gen(function* () {
+      yield* retryPendingUnpersistedFallbacks(coordinatorId);
       yield* drainSettledPendingCancelKeys(coordinatorId);
-      const activeCancels = yield* withStoreLock(
+      const blockedKeys = yield* withStoreLock(
         readIndex(coordinatorId).pipe(
-          Effect.map(
-            (index) =>
-              new Set(
-                (index.pendingRoomCancellations ?? [])
-                  .map(pendingCancelEntryKey)
-                  .filter((composite) => !settledPendingCancelKeys.has(composite)),
-              ),
-          ),
+          Effect.map((index) => {
+            const blocked = new Set<string>();
+            for (const entry of index.pendingRoomCancellations ?? []) {
+              const composite = pendingCancelEntryKey(entry);
+              if (!settledPendingCancelKeys.has(composite)) {
+                blocked.add(composite);
+              }
+            }
+            for (const entry of index.pendingAckRoomDeliveries ?? []) {
+              blocked.add(pendingCancelEntryKey(entry));
+            }
+            return blocked;
+          }),
         ),
       ).pipe(Effect.orElseSucceed(() => null));
       // Fail closed: if reading `workers-index.json` / pending cancellation state failed, defer
       // `clearSilentReturnKeys` completely until cancellation state can be established.
-      if (activeCancels === null) return;
-      // Never run `clearSilentReturnKeys` for an invocation that still has an active
-      // `pendingRoomCancellation` until `cancelRoomWorker` returns `confirmedTerminal: true`.
-      const eligible = keys.filter((entry) => !activeCancels.has(pendingCancelEntryKey(entry)));
+      if (blockedKeys === null) return;
+      // Never run `clearSilentReturnKeys` for an invocation that still has an unpersisted
+      // fallback, an active `pendingRoomCancellation`, or an unretired `pendingAckRoomDelivery`.
+      const eligible = keys.filter((entry) => {
+        const entrySendKey = taskKey("direct-send", entry.workerId, entry.requestId);
+        return (
+          !pendingUnpersistedFallbacks.has(entrySendKey) &&
+          !blockedKeys.has(pendingCancelEntryKey(entry))
+        );
+      });
       if (eligible.length === 0) return;
       yield* clearSilentReturnKeys(eligible).pipe(
         Effect.andThen(
@@ -926,20 +1180,22 @@ const make = Effect.gen(function* () {
           ),
         ).pipe(Effect.orElseSucceed(() => [] as readonly StoredPendingSilentReturnCleanupKey[])));
       if (keys.length === 0) return;
-      // P2-6: Durably repair `index.json` room summaries (and `base.nextSeq` if needed) BEFORE
-      // calling `acknowledgeRoomWorkerDelivery` and retiring any pending ack!
-      const repairedOk = yield* withStoreLock(
+      // P2-4 & P2-6: Durably repair `index.json` room summaries (and `base.nextSeq` if needed) and
+      // require verified merged visibility BEFORE calling `acknowledgeRoomWorkerDelivery` and
+      // retiring any pending ack!
+      const verifiedAckKeys = yield* withStoreLock(
         Effect.tryPromise({
           try: () => store.repairPendingAckRoomSummaries(coordinatorId, keys),
           catch: mapStoreError,
         }),
-      ).pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
+      ).pipe(Effect.orElseSucceed(() => null));
+      if (verifiedAckKeys === null || verifiedAckKeys.size === 0) return;
+      const eligibleKeys = keys.filter((entry) =>
+        verifiedAckKeys.has(pendingCancelEntryKey(entry)),
       );
-      if (!repairedOk) return;
+      if (eligibleKeys.length === 0) return;
       const ackedKeys: StoredPendingSilentReturnCleanupKey[] = [];
-      for (const entry of keys) {
+      for (const entry of eligibleKeys) {
         const ok = yield* ackDelivery(entry).pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
@@ -960,6 +1216,7 @@ const make = Effect.gen(function* () {
   const replayAllPendingRecovery = Effect.fn("PavraFamilyChat.replayAllPendingRecovery")(function* (
     coordinatorId: string,
   ) {
+    yield* retryPendingUnpersistedFallbacks(coordinatorId);
     yield* replayPendingRoomCancellations(coordinatorId);
     yield* replayPendingDeliveryAcks(coordinatorId);
     const pendingCleanupKeys = yield* withStoreLock(
@@ -1375,7 +1632,6 @@ const make = Effect.gen(function* () {
               return entry ? [{ kind: entry.kind, name: entry.name }] : [];
             });
             const hasFamilyMembersAtStart = room.participantIds.some((id) => id !== "owner");
-            const canonicalIds = new Set(roomData.canonicalMemberSafeMessageIds ?? []);
             const context: PavraFamilyResponder.PavraFamilyReplyContext = {
               roomId: room.id,
               roomKind: room.kind,
@@ -1388,7 +1644,7 @@ const make = Effect.gen(function* () {
                 authorName: msg.author.name,
                 text: hasFamilyMembersAtStart
                   ? msg.author.kind === "worker" || msg.author.kind === "pavra"
-                    ? canonicalIds.has(msg.id)
+                    ? isCanonicalMemberSafeMessage(roomData, msg)
                       ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
                       : (sanitizeAndRedactHistoricalFamilyAssistantReply(msg.text) ?? "[redacted]")
                     : msg.text
@@ -1525,7 +1781,8 @@ const make = Effect.gen(function* () {
 
             // Persist unconditionally member-safe text into `<roomId>.json` and keep any
             // owner-only unredacted original in `<roomId>.workers.json` (`ownerMessageTexts`).
-            const persistedMemberSafeText = memberSafeReply ?? "[redacted]";
+            const persistedMemberSafeText =
+              sanitizeAndRedactFamilyWorkerReply(memberSafeReply ?? "[redacted]") ?? "[redacted]";
             const roomData = yield* readRoomData(input.coordinatorId, input.roomId);
             const replyMessageId = yield* generateUuid();
             const persistedReplyMessage: PavraFamilyMessage = {
@@ -1569,10 +1826,10 @@ const make = Effect.gen(function* () {
                     [replyMessageId]: effectiveReply,
                   }
                 : roomData.ownerMessageTexts;
-            const nextCanonicalIds = [
-              ...(roomData.canonicalMemberSafeMessageIds ?? []),
-              replyMessageId,
-            ];
+            const nextCanonicalDigests = {
+              ...roomData.canonicalMemberSafeMessageDigests,
+              [replyMessageId]: canonicalContentDigest(persistedMemberSafeText),
+            };
             yield* writeRoomData(
               input.coordinatorId,
               {
@@ -1582,7 +1839,7 @@ const make = Effect.gen(function* () {
                 ...(nextOwnerMessageTexts !== undefined
                   ? { ownerMessageTexts: nextOwnerMessageTexts }
                   : {}),
-                canonicalMemberSafeMessageIds: nextCanonicalIds,
+                canonicalMemberSafeMessageDigests: nextCanonicalDigests,
               },
               activeIds,
             );
@@ -1754,7 +2011,6 @@ const make = Effect.gen(function* () {
             ];
             // Strict post-join history boundary: NEVER include messages with seq <= worker.joinedAfterSeq.
             const hasFamilyMembersAtStart = room.participantIds.some((id) => id !== "owner");
-            const canonicalIds = new Set(roomData.canonicalMemberSafeMessageIds ?? []);
             const postJoinMessages = roomData.messages
               .filter(
                 (msg) => msg.seq > worker.joinedAfterSeq && msg.id !== input.triggerMessage.id,
@@ -1766,7 +2022,7 @@ const make = Effect.gen(function* () {
                 authorName: msg.author.name,
                 text: hasFamilyMembersAtStart
                   ? msg.author.kind === "worker" || msg.author.kind === "pavra"
-                    ? canonicalIds.has(msg.id)
+                    ? isCanonicalMemberSafeMessage(roomData, msg)
                       ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
                       : (sanitizeAndRedactHistoricalFamilyAssistantReply(msg.text) ?? "[redacted]")
                     : msg.text
@@ -2012,7 +2268,8 @@ const make = Effect.gen(function* () {
             // Persist canonical member-safe text into `<roomId>.workers.json` `workerMessages` and
             // keep any owner-only unredacted original in `ownerMessageTexts` (derived independently
             // from the raw reply BEFORE zero-width sanitization).
-            const persistedMemberSafeText = memberSafeReply ?? "[redacted]";
+            const persistedMemberSafeText =
+              sanitizeAndRedactFamilyWorkerReply(memberSafeReply ?? "[redacted]") ?? "[redacted]";
             const roomData = yield* readRoomData(input.coordinatorId, input.roomId);
             const replyMessageId = yield* generateUuid();
             const persistedReplyMessage: PavraFamilyMessage = {
@@ -2057,10 +2314,10 @@ const make = Effect.gen(function* () {
                     [replyMessageId]: effectiveReply,
                   }
                 : roomData.ownerMessageTexts;
-            const nextCanonicalIds = [
-              ...(roomData.canonicalMemberSafeMessageIds ?? []),
-              replyMessageId,
-            ];
+            const nextCanonicalDigests = {
+              ...roomData.canonicalMemberSafeMessageDigests,
+              [replyMessageId]: canonicalContentDigest(persistedMemberSafeText),
+            };
             yield* writeRoomData(
               input.coordinatorId,
               {
@@ -2070,7 +2327,7 @@ const make = Effect.gen(function* () {
                 ...(nextOwnerMessageTexts !== undefined
                   ? { ownerMessageTexts: nextOwnerMessageTexts }
                   : {}),
-                canonicalMemberSafeMessageIds: nextCanonicalIds,
+                canonicalMemberSafeMessageDigests: nextCanonicalDigests,
               },
               activeIds,
             );
@@ -2120,59 +2377,26 @@ const make = Effect.gen(function* () {
         ).pipe(Effect.orElseSucceed(() => null));
 
         if (!settled) {
-          // Settlement failed or invocation left `running` concurrently: record durable cleanup
-          // (and any unconfirmed timeout cancel) and route through the cancellation gate.
-          const cleanupKey: StoredPendingSilentReturnCleanupKey = {
+          // Register retryable fallback barrier, then recover persisted reply or transition
+          // running invocation to `failed` + durable cleanup/cancel; hold barrier if write fails.
+          const fallbackSendKey = taskKey("direct-send", input.workerId, workerRequestId);
+          const fallbackErrorCode: PavraFamilyErrorCode =
+            generationResult._tag === "Failure" ? generationResult.failure.code : "unavailable";
+          const fallbackEntry: PendingUnpersistedFallback = {
+            coordinatorId: input.coordinatorId,
+            roomId: input.roomId,
+            invocationId: input.invocationId,
             workerId: input.workerId,
             requestId: workerRequestId,
+            sendKey: fallbackSendKey,
+            needsCancellation: memberTimeoutUnconfirmed && !settledPendingCancelKeys.has(cancelKey),
+            triggerAuthorKind: triggerAuthorKind === "owner" ? "owner" : "member",
+            triggerAuthorId,
+            errorCode: fallbackErrorCode,
+            finishedAt: finishNowIso,
           };
-          const shouldFlush = yield* withStoreLock(
-            Effect.gen(function* () {
-              const index = yield* readIndex(input.coordinatorId);
-              const currentInvocation = index.invocations.find(
-                (entry) => entry.id === input.invocationId,
-              );
-              if (currentInvocation?.status === "completed") {
-                return false;
-              }
-              const nextPendingCleanupKeys = appendPendingSilentReturnCleanupKeys(
-                index.pendingSilentReturnCleanupKeys,
-                [cleanupKey],
-              );
-              const pendingCancel =
-                memberTimeoutUnconfirmed &&
-                !settledPendingCancelKeys.has(cancelKey) &&
-                currentInvocation !== undefined
-                  ? buildPendingRoomCancellation({
-                      invocation: currentInvocation,
-                      reason: "member_timeout",
-                      createdAt: finishNowIso,
-                      triggerAuthorKind: "member",
-                      triggerAuthorId,
-                    })
-                  : null;
-              const nextPendingCancels =
-                pendingCancel !== null
-                  ? appendPendingRoomCancellations(index.pendingRoomCancellations, [pendingCancel])
-                  : index.pendingRoomCancellations;
-              const {
-                pendingSilentReturnCleanupKeys: _oldPending,
-                pendingRoomCancellations: _oldCancels,
-                ...indexRest
-              } = index;
-              yield* writeIndex(input.coordinatorId, {
-                ...indexRest,
-                pendingSilentReturnCleanupKeys: nextPendingCleanupKeys,
-                ...(nextPendingCancels !== undefined && nextPendingCancels.length > 0
-                  ? { pendingRoomCancellations: nextPendingCancels }
-                  : {}),
-              });
-              return true;
-            }),
-          ).pipe(Effect.orElseSucceed(() => true));
-          if (shouldFlush) {
-            yield* flushPendingSilentReturnCleanupKeys(input.coordinatorId, [cleanupKey]);
-          }
+          pendingUnpersistedFallbacks.set(fallbackSendKey, fallbackEntry);
+          yield* persistSettlementFallback(fallbackEntry, { flushAfter: true });
           return;
         }
         if (settled.kind === "failed") {
@@ -2351,7 +2575,6 @@ const make = Effect.gen(function* () {
             }
             // Project BEFORE enforcing `effectivePageMaxBytes` so redaction expansion (e.g. short
             // paths -> `[redacted path]`) and outer WebSocket framing can never exceed 256 KiB.
-            const canonicalIds = new Set(roomData.canonicalMemberSafeMessageIds ?? []);
             const page = paginateRoomMessages(roomData.messages, {
               beforeSeq: command.beforeSeq,
               limit: command.limit,
@@ -2368,7 +2591,7 @@ const make = Effect.gen(function* () {
                   supportsWorkers,
                   isHistoricalUnprovenanced:
                     (msg.author.kind === "pavra" || msg.author.kind === "worker") &&
-                    !canonicalIds.has(msg.id),
+                    !isCanonicalMemberSafeMessage(roomData, msg),
                 });
               },
             });
@@ -2779,7 +3002,8 @@ const make = Effect.gen(function* () {
                 (index.pendingAckRoomDeliveries?.length ?? 0) >=
                   PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT ||
                 (index.pendingRoomCancellations?.length ?? 0) >=
-                  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT
+                  PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT ||
+                pendingUnpersistedFallbacks.size >= PAVRA_FAMILY_PENDING_RECOVERY_BACKPRESSURE_LIMIT
               ) {
                 return yield* fail("limit");
               }
@@ -3480,30 +3704,31 @@ const make = Effect.gen(function* () {
               : undefined;
             let nextHasCanonicalPreview = room.hasCanonicalPreview === true;
             if (needsLegacySanitizeCheck && roomDataForUpdate !== null) {
-              const existingCanonicalIds = new Set(
-                roomDataForUpdate.canonicalMemberSafeMessageIds ?? [],
-              );
-              const updatedCanonicalIds = new Set(existingCanonicalIds);
+              const updatedCanonicalDigests: Record<string, string> = {
+                ...roomDataForUpdate.canonicalMemberSafeMessageDigests,
+              };
               let needsRoomRewrite = false;
               const updatedOwnerMessageTexts: Record<string, string> = {
                 ...roomDataForUpdate.ownerMessageTexts,
               };
               const sanitizedMessages = roomDataForUpdate.messages.map((msg) => {
                 if (msg.author.kind !== "pavra" && msg.author.kind !== "worker") return msg;
-                const isCanonical = existingCanonicalIds.has(msg.id);
+                const isCanonical = isCanonicalMemberSafeMessage(roomDataForUpdate, msg);
                 const safeText = isCanonical
                   ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
                   : (sanitizeAndRedactHistoricalFamilyAssistantReply(msg.text) ?? "[redacted]");
+                const canonicalSafeText =
+                  sanitizeAndRedactFamilyWorkerReply(safeText) ?? "[redacted]";
                 if (!isCanonical) {
-                  updatedCanonicalIds.add(msg.id);
+                  updatedCanonicalDigests[msg.id] = canonicalContentDigest(canonicalSafeText);
                   needsRoomRewrite = true;
                 }
-                if (safeText === msg.text) return msg;
+                if (canonicalSafeText === msg.text) return msg;
                 needsRoomRewrite = true;
                 if (!hadNonOwnerMembers && updatedOwnerMessageTexts[msg.id] === undefined) {
                   updatedOwnerMessageTexts[msg.id] = msg.text;
                 }
-                return { ...msg, text: safeText };
+                return { ...msg, text: canonicalSafeText };
               });
               if (needsRoomRewrite) {
                 yield* writeRoomData(
@@ -3514,8 +3739,8 @@ const make = Effect.gen(function* () {
                     ...(Object.keys(updatedOwnerMessageTexts).length > 0
                       ? { ownerMessageTexts: updatedOwnerMessageTexts }
                       : {}),
-                    ...(updatedCanonicalIds.size > 0
-                      ? { canonicalMemberSafeMessageIds: [...updatedCanonicalIds] }
+                    ...(Object.keys(updatedCanonicalDigests).length > 0
+                      ? { canonicalMemberSafeMessageDigests: updatedCanonicalDigests }
                       : {}),
                   },
                   activeTriggerMessageIdsForRoom(index, room.id),
@@ -3527,8 +3752,10 @@ const make = Effect.gen(function* () {
                   ? redactFamilyMessagePreview(room.lastMessagePreview)
                   : redactHistoricalFamilyMessagePreview(room.lastMessagePreview);
               if (
-                lastSanitizedMsg?.author.kind === "worker" ||
-                lastSanitizedMsg?.author.kind === "pavra"
+                lastSanitizedMsg !== undefined &&
+                lastSanitizedMsg.seq === room.lastSeq &&
+                (lastSanitizedMsg.author.kind === "worker" ||
+                  lastSanitizedMsg.author.kind === "pavra")
               ) {
                 memberSafePreview = formatMessagePreview(lastSanitizedMsg.text);
               }

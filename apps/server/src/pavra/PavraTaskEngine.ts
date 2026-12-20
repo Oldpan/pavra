@@ -736,12 +736,12 @@ export const make = Effect.gen(function* () {
       try: fencingStorage.read,
       catch: () => failed("The Pavra task fencing ledger is unavailable."),
     });
-    const observedAt = yield* nowIso;
-    const migrated = migrateLegacyCancelledRequestKeys(raw, observedAt);
+    const observedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const migrated = migrateLegacyCancelledRequestKeys(raw, observedAtMs);
     if (migrated !== raw) {
-      // P2-7: Durably migrate legacy plain-string tombstones to timestamped `{ key, recordedAt }`
-      // entries on first observation so they remain active for `tombstoneRetentionMs` and expire
-      // cleanly afterward instead of permanently exhausting worker tombstone capacity.
+      // P2-5: Stamp a single compact top-level `legacyTombstoneObservedAt` timestamp instead of
+      // expanding every legacy plain-string tombstone into an object, keeping large ledgers well
+      // under the 2 MiB cap while expiring legacy keys cleanly past `tombstoneRetentionMs`.
       yield* commitFencing(migrated);
       return migrated;
     }

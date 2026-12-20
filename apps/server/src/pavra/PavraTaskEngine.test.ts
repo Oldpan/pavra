@@ -11001,9 +11001,11 @@ it.effect(
           deliveriesStore.write({ version: 1, machineId: coordNet.id, receipts: {} }),
         );
 
-        // 3. [P2-7] 64 legacy plain-string tombstones durably migrate to `{ key, recordedAt: t0 }`
-        //    on load, hold backpressure before `t0 + retentionMs`, and expire cleanly afterward.
-        const t0Iso = DateTime.formatIso(yield* DateTime.now);
+        // 3. [P2-5 / P2-7] 64 legacy plain-string tombstones stamp compact top-level
+        //    `legacyTombstoneObservedAt` on load (without expanding strings into objects), hold
+        //    backpressure before `t0 + retentionMs`, expire cleanly afterward, and clear
+        //    `legacyTombstoneObservedAt` once no legacy plain-string entries remain.
+        const t0Ms = DateTime.toEpochMillis(yield* DateTime.now);
         const legacy64Keys = Array.from({ length: MAX_CANCELLED_REQUEST_KEYS_PER_WORKER }, (_, i) =>
           taskKey("direct-send", localWorker.taskId, `legacy-string-tombstone-${i}`),
         );
@@ -11022,17 +11024,12 @@ it.effect(
           ),
         );
 
-        // Loading the engine at `t0` durably migrates all 64 legacy plain-string tombstones!
+        // Loading the engine at `t0` stamps compact top-level `legacyTombstoneObservedAt`!
         const p27Engine = yield* coordinator.recreateEngine();
         const migratedOnDisk = yield* Effect.promise(() => coordFencingStore.read());
+        expect(migratedOnDisk.legacyTombstoneObservedAt).toBe(t0Ms);
         const migratedEntries = migratedOnDisk.cancelledRequestKeys[localWorker.taskId] ?? [];
-        expect(migratedEntries).toHaveLength(MAX_CANCELLED_REQUEST_KEYS_PER_WORKER);
-        for (let i = 0; i < MAX_CANCELLED_REQUEST_KEYS_PER_WORKER; i += 1) {
-          expect(migratedEntries[i]).toEqual({
-            key: legacy64Keys[i],
-            recordedAt: t0Iso,
-          });
-        }
+        expect(migratedEntries).toEqual(legacy64Keys);
 
         // Before `t0 + retentionMs` (default 15 minutes): backpressure MUST hold (`"limit"`).
         yield* TestClock.adjust(Duration.minutes(10));
@@ -11069,11 +11066,94 @@ it.effect(
         );
         yield* p27Engine.tick;
         expect(yield* Fiber.join(p27SendFiber)).toBe("Legacy string tombstones expired cleanly");
-        expect(
-          (yield* Effect.promise(() => coordFencingStore.read())).cancelledRequestKeys[
-            localWorker.taskId
-          ],
-        ).toBeUndefined();
+        const afterSingleExpiry = yield* Effect.promise(() => coordFencingStore.read());
+        expect(afterSingleExpiry.cancelledRequestKeys[localWorker.taskId]).toBeUndefined();
+        expect(afterSingleExpiry.legacyTombstoneObservedAt).toBeUndefined();
+
+        // 4. [P2-5 Scale Regression] 300 workers × 64 legacy plain-string keys (~1.31 MB):
+        //    migration persists a single top-level `legacyTombstoneObservedAt` with < 100 bytes
+        //    growth (staying well under the 2 MiB fencing cap), holds backpressure while
+        //    `< t0 + retentionMs`, and expires all 19,200 legacy keys cleanly past retention!
+        const scaleT0Ms = DateTime.toEpochMillis(yield* DateTime.now);
+        const scaleCancelled: Record<string, string[]> = {};
+        const scaleWorkerIds: string[] = [localWorker.taskId];
+        for (let w = 1; w < 300; w += 1) {
+          scaleWorkerIds.push(taskKey("scale-legacy-worker", `worker-${w}`));
+        }
+        for (const wId of scaleWorkerIds) {
+          scaleCancelled[wId] = Array.from(
+            { length: MAX_CANCELLED_REQUEST_KEYS_PER_WORKER },
+            (_, k) => taskKey("direct-send", wId, `scale-legacy-${k}`),
+          );
+        }
+        const scaleRawBefore = JSON.stringify({
+          version: 1,
+          machineId: coordNet.id,
+          pendingSendTimestamps: {},
+          cancelledRequestKeys: scaleCancelled,
+        });
+        const scaleBytesBefore = Buffer.byteLength(scaleRawBefore, "utf8");
+        expect(scaleBytesBefore).toBeGreaterThan(1_200_000);
+        expect(scaleBytesBefore).toBeLessThan(1_500_000);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(coordFencingStore.path, scaleRawBefore, { mode: 0o600 }),
+        );
+
+        const scaleEngine = yield* coordinator.recreateEngine();
+        const scaleBytesAfter = (yield* Effect.promise(() => NodeFSP.stat(coordFencingStore.path)))
+          .size;
+        expect(scaleBytesAfter - scaleBytesBefore).toBeGreaterThan(0);
+        expect(scaleBytesAfter - scaleBytesBefore).toBeLessThan(100);
+        expect(scaleBytesAfter).toBeLessThan(2 * 1024 * 1024);
+
+        const scaleMigrated = yield* Effect.promise(() => coordFencingStore.read());
+        expect(scaleMigrated.legacyTombstoneObservedAt).toBe(scaleT0Ms);
+        expect(Object.keys(scaleMigrated.cancelledRequestKeys)).toHaveLength(300);
+        expect(typeof scaleMigrated.cancelledRequestKeys[localWorker.taskId]![0]).toBe("string");
+
+        // Before `scaleT0Ms + retentionMs`: backpressure MUST hold (`"limit"`).
+        yield* TestClock.adjust(Duration.minutes(10));
+        const scaleBlockedErr = yield* Effect.flip(
+          scaleEngine.familyWorkerBridge.invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: "family-room-p25-scale-blocked",
+            prompt: "Blocked by 300x64 legacy tombstone retention window",
+          }),
+        );
+        expect(scaleBlockedErr.code).toBe("limit");
+
+        // Advance past `scaleT0Ms + retentionMs` and run `tick`: ALL 19,200 legacy keys across
+        // all 300 workers MUST expire cleanly and `legacyTombstoneObservedAt` MUST be cleared!
+        yield* TestClock.adjust(Duration.minutes(6));
+        yield* scaleEngine.tick;
+        const scaleAfterExpiry = yield* Effect.promise(() => coordFencingStore.read());
+        expect(Object.keys(scaleAfterExpiry.cancelledRequestKeys)).toHaveLength(0);
+        expect(scaleAfterExpiry.legacyTombstoneObservedAt).toBeUndefined();
+
+        // Confirm a fresh room send on `localWorker` succeeds cleanly afterward:
+        const scaleAfterReqId = "family-room-p25-scale-unblocked";
+        const scaleAfterKey = taskKey("direct-send", localWorker.taskId, scaleAfterReqId);
+        const scaleWorkingFiber = yield* awaitWorkerWorking(scaleEngine, localWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const scaleSendFiber = yield* scaleEngine.familyWorkerBridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: scaleAfterReqId,
+            prompt: "Succeeds cleanly after all 19,200 legacy keys expire",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(scaleWorkingFiber);
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          scaleAfterKey,
+          "completed",
+          "All 19,200 legacy tombstones expired cleanly",
+        );
+        yield* scaleEngine.tick;
+        expect(yield* Fiber.join(scaleSendFiber)).toBe(
+          "All 19,200 legacy tombstones expired cleanly",
+        );
       }),
     ),
 );

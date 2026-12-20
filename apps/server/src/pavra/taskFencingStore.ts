@@ -73,6 +73,11 @@ const TaskFencingStateSchema = Schema.Struct({
   // Preserve all unexpired tombstones on read/write; capacity is enforced via backpressure on new
   // room sends rather than silently dropping active tombstones.
   cancelledRequestKeys: Schema.Record(PavraTaskId, Schema.Array(StoredCancelledRequestKeySchema)),
+  // Compact top-level observation timestamp (epoch ms) for legacy plain-string tombstones so
+  // large ledgers never blow past the 2 MiB cap by expanding strings into per-entry objects.
+  legacyTombstoneObservedAt: Schema.optionalKey(
+    Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+  ),
   pendingDispatches: Schema.optionalKey(Schema.Record(PavraTaskId, PendingDispatchSchema)),
 });
 export type TaskFencingState = typeof TaskFencingStateSchema.Type;
@@ -137,14 +142,32 @@ function cancelledRequestKeyOf(entry: StoredCancelledRequestKey): string {
   return typeof entry === "string" ? entry : entry.key;
 }
 
+function hasAnyLegacyPlainStringTombstones(
+  cancelledRequestKeys: Readonly<Record<string, readonly StoredCancelledRequestKey[]>>,
+): boolean {
+  for (const entries of Object.values(cancelledRequestKeys)) {
+    for (const entry of entries) {
+      if (typeof entry === "string") return true;
+    }
+  }
+  return false;
+}
+
 function isCancelledRequestKeyExpired(
   entry: StoredCancelledRequestKey,
   nowMs: number,
   retentionMs: number,
+  legacyTombstoneObservedAt?: number,
 ): boolean {
-  if (typeof entry === "string") return false;
+  if (typeof entry === "string") {
+    return (
+      legacyTombstoneObservedAt !== undefined &&
+      Number.isFinite(legacyTombstoneObservedAt) &&
+      nowMs - legacyTombstoneObservedAt >= retentionMs
+    );
+  }
   const recordedMs = Date.parse(entry.recordedAt);
-  return Number.isFinite(recordedMs) && recordedMs + retentionMs <= nowMs;
+  return Number.isFinite(recordedMs) && nowMs - recordedMs >= retentionMs;
 }
 
 export function hasCancelledRequestKey(
@@ -167,7 +190,7 @@ export function countUnexpiredCancelledRequestKeys(
   if (!existing || existing.length === 0) return 0;
   let count = 0;
   for (const entry of existing) {
-    if (!isCancelledRequestKeyExpired(entry, nowMs, retentionMs)) {
+    if (!isCancelledRequestKeyExpired(entry, nowMs, retentionMs, state.legacyTombstoneObservedAt)) {
       count += 1;
     }
   }
@@ -176,32 +199,23 @@ export function countUnexpiredCancelledRequestKeys(
 
 export function migrateLegacyCancelledRequestKeys(
   state: TaskFencingState,
-  observedAt: IsoDateTime,
+  observedAtMs: number,
 ): TaskFencingState {
-  let changed = false;
-  const nextCancelled: Record<string, readonly StoredCancelledRequestKey[]> = {
-    ...state.cancelledRequestKeys,
-  };
-  for (const [workerId, entries] of Object.entries(state.cancelledRequestKeys)) {
-    if (!entries.some((entry) => typeof entry === "string")) continue;
-    changed = true;
-    const existingTimestampByKey = new Map<string, CancelledRequestKeyEntry>();
-    for (const entry of entries) {
-      if (typeof entry !== "string") {
-        existingTimestampByKey.set(entry.key, entry);
-      }
+  const hasLegacy = hasAnyLegacyPlainStringTombstones(state.cancelledRequestKeys);
+  if (hasLegacy) {
+    if (state.legacyTombstoneObservedAt !== undefined) {
+      return state;
     }
-    const seen = new Set<string>();
-    const migrated: CancelledRequestKeyEntry[] = [];
-    for (const entry of entries) {
-      const key = typeof entry === "string" ? entry : entry.key;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      migrated.push(existingTimestampByKey.get(key) ?? { key, recordedAt: observedAt });
-    }
-    nextCancelled[workerId] = migrated;
+    return {
+      ...state,
+      legacyTombstoneObservedAt: observedAtMs,
+    };
   }
-  return changed ? { ...state, cancelledRequestKeys: nextCancelled } : state;
+  if (state.legacyTombstoneObservedAt !== undefined) {
+    const { legacyTombstoneObservedAt: _cleared, ...rest } = state;
+    return rest;
+  }
+  return state;
 }
 
 export function pruneExpiredCancelledRequestKeys(
@@ -216,14 +230,14 @@ export function pruneExpiredCancelledRequestKeys(
         ? [workerId]
         : []
       : Object.keys(state.cancelledRequestKeys);
-  if (workerIds.length === 0) return state;
   let changed = false;
   const nextCancelled = { ...state.cancelledRequestKeys };
   for (const id of workerIds) {
     const entries = nextCancelled[id];
     if (!entries) continue;
     const kept = entries.filter(
-      (entry) => !isCancelledRequestKeyExpired(entry, nowMs, retentionMs),
+      (entry) =>
+        !isCancelledRequestKeyExpired(entry, nowMs, retentionMs, state.legacyTombstoneObservedAt),
     );
     if (kept.length !== entries.length) {
       changed = true;
@@ -234,7 +248,15 @@ export function pruneExpiredCancelledRequestKeys(
       }
     }
   }
-  return changed ? { ...state, cancelledRequestKeys: nextCancelled } : state;
+  const shouldClearLegacyObservedAt =
+    state.legacyTombstoneObservedAt !== undefined &&
+    !hasAnyLegacyPlainStringTombstones(nextCancelled);
+  if (!changed && !shouldClearLegacyObservedAt) return state;
+  if (shouldClearLegacyObservedAt) {
+    const { legacyTombstoneObservedAt: _cleared, ...rest } = state;
+    return { ...rest, cancelledRequestKeys: nextCancelled };
+  }
+  return { ...state, cancelledRequestKeys: nextCancelled };
 }
 
 export function withCancelledRequestKey(
@@ -249,15 +271,27 @@ export function withCancelledRequestKey(
   const retained = existing.filter(
     (entry) =>
       cancelledRequestKeyOf(entry) !== requestKey &&
-      (!Number.isFinite(nowMs) || !isCancelledRequestKeyExpired(entry, nowMs, retentionMs)),
+      (!Number.isFinite(nowMs) ||
+        !isCancelledRequestKeyExpired(entry, nowMs, retentionMs, state.legacyTombstoneObservedAt)),
   );
   // Never silently evict unexpired tombstones; backpressure rejects new room sends at capacity.
+  const nextCancelled: Record<string, readonly StoredCancelledRequestKey[]> = {
+    ...state.cancelledRequestKeys,
+    [workerId]: [...retained, { key: requestKey, recordedAt }],
+  };
+  if (
+    state.legacyTombstoneObservedAt !== undefined &&
+    !hasAnyLegacyPlainStringTombstones(nextCancelled)
+  ) {
+    const { legacyTombstoneObservedAt: _cleared, ...rest } = state;
+    return {
+      ...rest,
+      cancelledRequestKeys: nextCancelled,
+    };
+  }
   return {
     ...state,
-    cancelledRequestKeys: {
-      ...state.cancelledRequestKeys,
-      [workerId]: [...retained, { key: requestKey, recordedAt }],
-    },
+    cancelledRequestKeys: nextCancelled,
   };
 }
 
@@ -356,10 +390,16 @@ export function pruneFencingForRemovedWorkers(
     }
   }
   if (!changed) return state;
-  const { pendingDispatches: _old, ...rest } = state;
+  const clearLegacyObservedAt =
+    state.legacyTombstoneObservedAt !== undefined &&
+    !hasAnyLegacyPlainStringTombstones(nextCancelled);
+  const { pendingDispatches: _old, legacyTombstoneObservedAt: _oldLegacy, ...rest } = state;
   return {
     ...rest,
     cancelledRequestKeys: nextCancelled,
+    ...(!clearLegacyObservedAt && state.legacyTombstoneObservedAt !== undefined
+      ? { legacyTombstoneObservedAt: state.legacyTombstoneObservedAt }
+      : {}),
     ...(nextPendingDispatches && Object.keys(nextPendingDispatches).length > 0
       ? { pendingDispatches: nextPendingDispatches }
       : {}),

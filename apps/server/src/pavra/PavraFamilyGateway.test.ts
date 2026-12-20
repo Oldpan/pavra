@@ -1278,6 +1278,116 @@ describe("PavraFamilyGateway coordinator HTTP catalog and WS proxy", () => {
         });
         expect(proxyFrames[0]).toMatchObject({ type: "response", status: 200 });
         expect(proxyFrames.at(-1)).toEqual({ type: "end" });
+
+        // 4. Per-channel proxyUrl routes HTTPS CONNECT via ProxyAgent even with empty env or overriding a broken HTTPS_PROXY + NO_PROXY.
+        observedConnectTarget = undefined;
+        observedBody = "";
+        const proxiedChannelRes = yield* h.gateway.admin({
+          action: "upsert",
+          name: "Per-Channel Proxy",
+          protocol: "openai-responses",
+          upstreamBaseUrl: `https://${targetHost}/v1`,
+          proxyUrl: `${proxyUrl}/`,
+          apiKey: SECRET_API_KEY,
+          models: [{ id: "gpt-5.4" }],
+          defaultModel: "gpt-5.4",
+          allowedMemberIds: "all",
+          rpmLimit: 30,
+          dailyRequestLimit: 100,
+          enabled: true,
+        });
+        const perChannel = proxiedChannelRes.channels.find((c) => c.name === "Per-Channel Proxy")!;
+        expect(perChannel.proxyUrl).toBe(proxyUrl);
+
+        // Catalog must never expose proxyUrl to family devices.
+        const catalogAfter = yield* h.callCatalog({ key: alice.key, deviceId: alice.deviceId });
+        const catalogJson = catalogAfter.json as PavraFamilyGatewayCatalogResponse;
+        expect(JSON.stringify(catalogJson)).not.toContain(proxyUrl);
+        expect(catalogJson.channels.every((channel) => !("proxyUrl" in channel))).toBe(true);
+
+        // Works with completely empty proxyEnv (like Spark systemd `env -i`).
+        const perChannelFrames = yield* h.runWsRequest({
+          leaseToken: catalogJson.lease.token,
+          channelId: perChannel.id,
+          method: "POST",
+          path: "/v1/responses",
+          bodyText: JSON.stringify({ model: "gpt-5.4", input: "per-channel-proxy-empty-env" }),
+          proxyEnv: {},
+          tlsCa: cert,
+        });
+        expect(observedConnectTarget).toBe(`${targetHost}:443`);
+        expect(JSON.parse(observedBody)).toEqual({
+          model: "gpt-5.4",
+          store: false,
+          input: "per-channel-proxy-empty-env",
+        });
+        expect(perChannelFrames[0]).toMatchObject({ type: "response", status: 200 });
+        expect(perChannelFrames.at(-1)).toEqual({ type: "end" });
+
+        // Overrides a broken host HTTPS_PROXY + NO_PROXY when channel proxyUrl is explicitly set.
+        observedConnectTarget = undefined;
+        const overrideFrames = yield* h.runWsRequest({
+          leaseToken: catalogJson.lease.token,
+          channelId: perChannel.id,
+          method: "POST",
+          path: "/v1/responses",
+          bodyText: JSON.stringify({ model: "gpt-5.4", input: "per-channel-proxy-override" }),
+          proxyEnv: { HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: targetHost },
+          tlsCa: cert,
+        });
+        expect(observedConnectTarget).toBe(`${targetHost}:443`);
+        expect(overrideFrames[0]).toMatchObject({ type: "response", status: 200 });
+        expect(overrideFrames.at(-1)).toEqual({ type: "end" });
+
+        // Editing without proxyUrl preserves it; setting proxyUrl: null clears it; non-loopback proxyUrl is rejected.
+        const preserved = yield* h.gateway.admin({
+          action: "upsert",
+          id: perChannel.id,
+          name: "Per-Channel Proxy Renamed",
+          protocol: "openai-responses",
+          upstreamBaseUrl: `https://${targetHost}/v1`,
+          models: [{ id: "gpt-5.4" }],
+          defaultModel: "gpt-5.4",
+          allowedMemberIds: "all",
+          rpmLimit: 30,
+          dailyRequestLimit: 100,
+          enabled: true,
+        });
+        expect(preserved.channels.find((c) => c.id === perChannel.id)?.proxyUrl).toBe(proxyUrl);
+
+        const cleared = yield* h.gateway.admin({
+          action: "upsert",
+          id: perChannel.id,
+          name: "Per-Channel Proxy Renamed",
+          protocol: "openai-responses",
+          upstreamBaseUrl: `https://${targetHost}/v1`,
+          proxyUrl: null,
+          models: [{ id: "gpt-5.4" }],
+          defaultModel: "gpt-5.4",
+          allowedMemberIds: "all",
+          rpmLimit: 30,
+          dailyRequestLimit: 100,
+          enabled: true,
+        });
+        expect(cleared.channels.find((c) => c.id === perChannel.id)?.proxyUrl).toBeNull();
+
+        const rejectedProxy = yield* h.gateway
+          .admin({
+            action: "upsert",
+            id: perChannel.id,
+            name: "Bad Proxy",
+            protocol: "openai-responses",
+            upstreamBaseUrl: `https://${targetHost}/v1`,
+            proxyUrl: "http://192.168.0.149:7893",
+            models: [{ id: "gpt-5.4" }],
+            defaultModel: "gpt-5.4",
+            allowedMemberIds: "all",
+            rpmLimit: 30,
+            dailyRequestLimit: 100,
+            enabled: true,
+          })
+          .pipe(Effect.exit);
+        expect(Exit.isFailure(rejectedProxy)).toBe(true);
       }).pipe(Effect.scoped),
   );
 

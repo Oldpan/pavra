@@ -10347,6 +10347,13 @@
   "5f69cec8c08fab64": "Loading shared model channels…",
   "0359e7f06871fa23": "No shared model channels configured yet. Add an OpenAI API channel to let family members run Codex CLI with zero local key setup.",
   "a040e36ee64e5a66": "Local loopback",
+  "9c4b390c7b09ca74": [
+    "Proxy: ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "c30fb4f0a65cceb1": "Edit profile",
   "0638fea7a6aac2f8": "This is a Pavra family membership on this device. The host owner can view and intervene in tasks run through the family service.",
   "8070df08effbd61b": "Your devices",
@@ -12209,6 +12216,7 @@
   "9385f987daca11fb": "A channel can include at most 50 models.",
   "75a422a39deb2a25": "Enter a channel name between 1 and 64 characters.",
   "fa334923fa4a6f3d": "Enter an OpenAI API base URL.",
+  "9f5a9cfe1789cedd": "Enter a local HTTP proxy URL with port, such as http://127.0.0.1:7893.",
   "3953f93ff514ab4f": "An API key is required when switching away from a local loopback upstream.",
   "9a74e2e545e30651": "Enter an API key for this channel.",
   "6e56ee44ebdc6719": "Add at least one allowed model.",
@@ -16967,6 +16975,8 @@
   "8f1f7654d0d546fc": "Channel name",
   "032cc67c58885536": "OpenAI base URL",
   "206ad48193d1ad34": "Allow local loopback upstream (http://127.0.0.1 or http://[::1])",
+  "3589780555523ba2": "Local HTTP proxy (optional)",
+  "e2568c54b1e99f4a": "Optional local proxy on the coordinator for model requests (http://127.0.0.1:<port> or http://[::1]:<port>). Leave blank to use the coordinator default.",
   "3b20ef0670ae4b0b": "Rechner über SSH",
   "121ccffacb6b8c6d": "Expo-Simulatoren",
   "130b55a1410a8030": "Simlock-Pool (Alpha)",

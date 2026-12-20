@@ -95,6 +95,7 @@ const gatewayModelId = Schema.String.check(Schema.isPattern(SAFE_RAW_TEXT)).pipe
 const gatewayChannelName = boundedSafeText(64);
 const gatewayCoordinatorName = boundedSafeText(64);
 const gatewayUpstreamUrl = boundedSafeText(512);
+const gatewayProxyUrl = boundedSafeText(256);
 const gatewayApiKeyHint = boundedSafeText(64);
 const gatewayHeaderValue = boundedSafeText(256);
 const gatewayLeaseToken = TrimmedNonEmptyString.check(
@@ -192,6 +193,7 @@ export const PavraFamilyGatewayChannelAdmin = Schema.Struct({
   ...channelPublicFields,
   upstreamBaseUrl: gatewayUpstreamUrl,
   allowLoopbackUpstream: Schema.Boolean,
+  proxyUrl: Schema.optionalKey(Schema.NullOr(gatewayProxyUrl)),
   hasApiKey: Schema.Boolean,
   apiKeyHint: Schema.NullOr(gatewayApiKeyHint),
   allowedMemberIds: PavraFamilyGatewayAllowedMembers,
@@ -250,6 +252,9 @@ export const PavraFamilyGatewayAdminInput = Schema.Union([
     protocol: PavraFamilyGatewayProtocol,
     upstreamBaseUrl: gatewayUpstreamUrl,
     allowLoopbackUpstream: Schema.optionalKey(Schema.Boolean),
+    proxyUrl: Schema.optionalKey(
+      Schema.NullOr(Schema.String.check(Schema.isMaxLength(256), Schema.isPattern(SAFE_RAW_TEXT))),
+    ),
     apiKey: Schema.optionalKey(
       Schema.String.check(Schema.isMaxLength(4_096), Schema.isPattern(SAFE_RAW_TEXT)),
     ),

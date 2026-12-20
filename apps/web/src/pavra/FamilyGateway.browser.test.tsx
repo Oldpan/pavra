@@ -259,6 +259,12 @@ describe("Family Gateway web UI", () => {
             targetDriver: "codex",
             upstreamBaseUrl: input.upstreamBaseUrl,
             allowLoopbackUpstream: Boolean(input.allowLoopbackUpstream),
+            proxyUrl:
+              input.proxyUrl === undefined
+                ? (existing?.proxyUrl ?? null)
+                : input.proxyUrl && input.proxyUrl.trim().length > 0
+                  ? input.proxyUrl.trim()
+                  : null,
             hasApiKey: Boolean(input.apiKey) || Boolean(existing?.hasApiKey),
             apiKeyHint: input.apiKey ? "••••9999" : (existing?.apiKeyHint ?? null),
             models: input.models,
@@ -336,21 +342,45 @@ describe("Family Gateway web UI", () => {
     expect(calls.filter((c) => c.action === "upsert")).toHaveLength(0);
     await userEvent.click(page.getByRole("button", { name: "Cancel" }));
 
-    // Edit existing channel leaving API key blank -> upsert omits apiKey so stored key is preserved.
+    // Edit existing channel leaving API key blank -> upsert omits apiKey so stored key is preserved, and setting proxyUrl saves and renders it.
     await userEvent.click(editButtons.nth(0));
     const nameInput = page.getByLabelText("Channel name");
     await userEvent.clear(nameInput);
     await userEvent.type(nameInput, "Spark OpenAI Pro");
+    const proxyInput = page.getByLabelText("Local HTTP proxy (optional)");
+    await userEvent.type(proxyInput, "http://192.168.0.10:7893");
+    await userEvent.click(page.getByRole("button", { name: "Save changes" }));
+    await expect
+      .element(
+        page.getByText("Enter a local HTTP proxy URL with port, such as http://127.0.0.1:7893."),
+      )
+      .toBeVisible();
+    await userEvent.clear(proxyInput);
+    await userEvent.type(proxyInput, "http://127.0.0.1:7893");
     await userEvent.click(page.getByRole("button", { name: "Save changes" }));
 
     await expect.element(screen.getByText("Spark OpenAI Pro")).toBeVisible();
+    await expect.element(screen.getByText("Proxy: http://127.0.0.1:7893")).toBeVisible();
     const editCall = calls.find((call) => call.action === "upsert");
     expect(editCall).toMatchObject({
       action: "upsert",
       id: CHANNEL_ID,
       name: "Spark OpenAI Pro",
+      proxyUrl: "http://127.0.0.1:7893",
     });
     expect(editCall && "apiKey" in editCall).toBe(false);
+
+    // Clearing proxyUrl sends null and removes the proxy badge.
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }).nth(0));
+    await userEvent.clear(page.getByLabelText("Local HTTP proxy (optional)"));
+    await userEvent.click(page.getByRole("button", { name: "Save changes" }));
+    await expect.element(screen.getByText("Proxy: http://127.0.0.1:7893")).not.toBeInTheDocument();
+    const clearProxyCall = calls.filter((call) => call.action === "upsert").at(-1);
+    expect(clearProxyCall).toMatchObject({
+      action: "upsert",
+      id: CHANNEL_ID,
+      proxyUrl: null,
+    });
 
     // Toggle channel off -> calls setEnabled(false).
     await userEvent.click(screen.getByRole("switch", { name: "Enable channel Spark OpenAI Pro" }));

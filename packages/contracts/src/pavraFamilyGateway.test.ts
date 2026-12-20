@@ -14,6 +14,7 @@ import {
   PavraFamilyGatewayAdminInput,
   PavraFamilyGatewayCatalogRequest,
   PavraFamilyGatewayCatalogResponse,
+  PavraFamilyGatewayChannelAdmin,
   PavraFamilyGatewayChannelPublic,
   PavraFamilyGatewayLocalInput,
   PavraFamilyGatewayLocalResult,
@@ -81,6 +82,25 @@ describe("Pavra family gateway contracts", () => {
     };
 
     expect(Exit.isSuccess(decode({ ...validBase, apiKey: "sk-test-secret" }, STRICT))).toBe(true);
+    expect(
+      Exit.isSuccess(
+        decode(
+          { ...validBase, apiKey: "sk-test-secret", proxyUrl: "http://127.0.0.1:7893" },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isSuccess(decode({ ...validBase, apiKey: "sk-test-secret", proxyUrl: null }, STRICT)),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(
+        decode(
+          { ...validBase, apiKey: "sk-test-secret", proxyUrl: "http://127.0.0.1:7893\n" },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
     // Create without apiKey requires allowLoopbackUpstream: true.
     expect(Exit.isFailure(decode(validBase, STRICT))).toBe(true);
     expect(Exit.isSuccess(decode({ ...validBase, allowLoopbackUpstream: true }, STRICT))).toBe(
@@ -138,6 +158,42 @@ describe("Pavra family gateway contracts", () => {
     expect(
       Exit.isFailure(
         decodePublic({ ...publicChannel, upstreamBaseUrl: "https://api.openai.com/v1" }, STRICT),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isFailure(decodePublic({ ...publicChannel, proxyUrl: "http://127.0.0.1:7893" }, STRICT)),
+    ).toBe(true);
+
+    const decodeAdmin = Schema.decodeUnknownExit(PavraFamilyGatewayChannelAdmin);
+    expect(
+      Exit.isSuccess(
+        decodeAdmin(
+          {
+            ...publicChannel,
+            upstreamBaseUrl: "https://api.openai.com/v1",
+            allowLoopbackUpstream: false,
+            proxyUrl: "http://127.0.0.1:7893",
+            hasApiKey: true,
+            apiKeyHint: "••••1234",
+            allowedMemberIds: "all",
+          },
+          STRICT,
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      Exit.isSuccess(
+        decodeAdmin(
+          {
+            ...publicChannel,
+            upstreamBaseUrl: "https://api.openai.com/v1",
+            allowLoopbackUpstream: false,
+            hasApiKey: true,
+            apiKeyHint: "••••1234",
+            allowedMemberIds: "all",
+          },
+          STRICT,
+        ),
       ),
     ).toBe(true);
 

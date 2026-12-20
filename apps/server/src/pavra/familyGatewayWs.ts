@@ -22,6 +22,7 @@ import * as Socket from "effect/socket/Socket";
 import {
   Agent as UndiciAgent,
   EnvHttpProxyAgent,
+  ProxyAgent,
   fetch as undiciFetch,
   type Dispatcher,
   type RequestInit as UndiciRequestInit,
@@ -38,6 +39,7 @@ import {
   isIpLiteralHostname,
   resolveAndValidateGatewayUpstream,
   resolveGatewayUpstreamRequestUrl,
+  validateGatewayProxyUrl,
   validateGatewayUpstreamUrl,
 } from "./PavraFamilyGatewayStore.ts";
 
@@ -716,11 +718,26 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
     return;
   }
   const targetUrl = resolveGatewayUpstreamRequestUrl(validatedUrl.normalizedUrl, open.path);
+  let validatedChannelProxyUrl: string | null = null;
+  if (openAuth.proxyUrl !== null) {
+    validatedChannelProxyUrl = validateGatewayProxyUrl(openAuth.proxyUrl);
+    if (validatedChannelProxyUrl === null) {
+      yield* failAndClose("denied", 403, "Upstream proxy is not permitted.");
+      return;
+    }
+  }
   const proxyEnv = options.env ?? process.env;
+  const channelProxyUrl =
+    options.fetch === undefined &&
+    !validatedUrl.isLoopback &&
+    targetUrl.protocol === "https:" &&
+    !isIpLiteralHostname(targetUrl.hostname)
+      ? validatedChannelProxyUrl
+      : null;
   const useExplicitProxy =
     options.fetch === undefined &&
     !validatedUrl.isLoopback &&
-    shouldUseExplicitEnvProxy(targetUrl, proxyEnv);
+    (channelProxyUrl !== null || shouldUseExplicitEnvProxy(targetUrl, proxyEnv));
 
   let pinnedAddresses: ReadonlyArray<GatewayDnsRecord> = [];
   if (!useExplicitProxy) {
@@ -760,7 +777,8 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
   const auth = committedResult.success;
   if (
     auth.upstreamBaseUrl !== openAuth.upstreamBaseUrl ||
-    auth.allowLoopbackUpstream !== openAuth.allowLoopbackUpstream
+    auth.allowLoopbackUpstream !== openAuth.allowLoopbackUpstream ||
+    auth.proxyUrl !== openAuth.proxyUrl
   ) {
     yield* failAndClose("unavailable", 503, "Channel upstream changed during request.");
     return;
@@ -795,6 +813,15 @@ export const runFamilyGatewaySocket = Effect.fn("PavraFamilyGatewayWs.runSocket"
   if (options.fetch === undefined) {
     const dispatcherResult = yield* Effect.try({
       try: (): Dispatcher | undefined => {
+        if (channelProxyUrl !== null) {
+          return new ProxyAgent({
+            uri: channelProxyUrl,
+            requestTls: {
+              rejectUnauthorized: true,
+              ...(options.tlsCa !== undefined ? { ca: normalizeTlsCa(options.tlsCa) } : {}),
+            },
+          });
+        }
         if (useExplicitProxy) {
           const httpProxy = proxyEnv.http_proxy?.trim() || proxyEnv.HTTP_PROXY?.trim();
           const httpsProxy = proxyEnv.https_proxy?.trim() || proxyEnv.HTTPS_PROXY?.trim();

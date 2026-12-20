@@ -17,6 +17,7 @@ import {
   resolveGatewayUpstreamRequestUrl,
   type StoredGatewayChannel,
   type StoredGatewayLedger,
+  validateGatewayProxyUrl,
   validateGatewayUpstreamUrl,
 } from "./PavraFamilyGatewayStore.ts";
 
@@ -97,8 +98,34 @@ describe("PavraFamilyGatewayStore", () => {
     expect(adminView.hasApiKey).toBe(true);
     expect(adminView.apiKeyHint).toBe("••••7890");
     expect(adminView.apiKeyHint).toBe(maskApiKeyHint(channel.apiKey));
+    expect(adminView.proxyUrl).toBeNull();
     expect("apiKey" in adminView).toBe(false);
     expect(JSON.stringify(adminView)).not.toContain(channel.apiKey);
+
+    // Persisting and loading a channel with a local loopback proxyUrl works and never exposes proxyUrl publicly.
+    const proxiedChannel = sampleChannel({ proxyUrl: "http://127.0.0.1:7893" });
+    await store.write(COORDINATOR_ID, {
+      version: 1,
+      coordinatorId: COORDINATOR_ID,
+      channels: [proxiedChannel],
+      usage: [],
+    });
+    const reloadedProxied = await store.read(COORDINATOR_ID);
+    expect(reloadedProxied.channels[0]?.proxyUrl).toBe("http://127.0.0.1:7893");
+    expect(projectChannelAdmin(reloadedProxied.channels[0]!).proxyUrl).toBe(
+      "http://127.0.0.1:7893",
+    );
+    expect("proxyUrl" in projectChannelPublic(reloadedProxied.channels[0]!)).toBe(false);
+
+    // Tampered non-loopback proxyUrl on disk fails closed.
+    await expect(
+      store.write(COORDINATOR_ID, {
+        version: 1,
+        coordinatorId: COORDINATOR_ID,
+        channels: [sampleChannel({ proxyUrl: "http://192.168.1.10:7893" })],
+        usage: [],
+      }),
+    ).rejects.toThrow();
 
     // Keys shorter than 12 chars reveal zero characters; >= 12 chars show only last 4 without prefix.
     expect(maskApiKeyHint("")).toBeNull();
@@ -250,6 +277,33 @@ describe("PavraFamilyGateway SSRF validation", () => {
     expect(validateGatewayUpstreamUrl("http://localhost:4000/v1", true)).toBeNull();
     expect(validateGatewayUpstreamUrl("http://192.168.1.5:4000/v1", true)).toBeNull();
     expect(validateGatewayUpstreamUrl("https://169.254.169.254/v1", true)).toBeNull();
+  });
+
+  it("validates optional per-channel proxyUrl strictly as local loopback HTTP with explicit port", () => {
+    expect(validateGatewayProxyUrl("http://127.0.0.1:7893")).toBe("http://127.0.0.1:7893");
+    expect(validateGatewayProxyUrl("  http://127.0.0.1:7897/  ")).toBe("http://127.0.0.1:7897");
+    expect(validateGatewayProxyUrl("http://[::1]:7893")).toBe("http://[::1]:7893");
+
+    const invalidProxies = [
+      "",
+      "   ",
+      "http://127.0.0.1",
+      "http://127.0.0.1:80",
+      "http://localhost:7893",
+      "https://127.0.0.1:7893",
+      "socks5://127.0.0.1:7893",
+      "http://user:pass@127.0.0.1:7893",
+      "http://127.0.0.1:7893/path",
+      "http://127.0.0.1:7893?a=1",
+      "http://127.0.0.1:7893#frag",
+      "http://192.168.0.149:7893",
+      "http://10.0.0.1:7893",
+      "http://169.254.169.254:8080",
+      "http://proxy.example.com:7893",
+    ];
+    for (const candidate of invalidProxies) {
+      expect(validateGatewayProxyUrl(candidate), candidate).toBeNull();
+    }
   });
 
   it("rejects DNS records resolving to private/metadata/loopback addresses at request time", async () => {

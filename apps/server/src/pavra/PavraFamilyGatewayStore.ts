@@ -43,6 +43,9 @@ const StoredGatewayChannelSchema = Schema.Struct({
   targetDriver: PavraFamilyGatewayTargetDriver,
   upstreamBaseUrl: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512)),
   allowLoopbackUpstream: Schema.Boolean,
+  proxyUrl: Schema.optionalKey(
+    Schema.NullOr(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
+  ),
   apiKey: Schema.String.check(Schema.isMaxLength(4_096)),
   models: Schema.Array(PavraFamilyGatewayModel).check(
     Schema.isMinLength(1),
@@ -367,6 +370,35 @@ export function validateGatewayUpstreamUrl(
   return { normalizedUrl, url: new URL(normalizedUrl), isLoopback: false };
 }
 
+/**
+ * Validates an optional per-channel local loopback HTTP proxy URL
+ * (for example, `http://127.0.0.1:7893` on Spark or `http://127.0.0.1:7897` on Mac).
+ * Only strict loopback literals (`127.0.0.1` or `[::1]`) with an explicit non-default port
+ * over `http:` and no credentials/path/query/fragment are permitted.
+ */
+export function validateGatewayProxyUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:") return null;
+  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+    return null;
+  }
+  if (url.pathname !== "" && url.pathname !== "/") {
+    return null;
+  }
+  if (!isStrictLoopbackLiteral(url.hostname)) return null;
+  if (url.port === "") return null;
+  const port = Number(url.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return url.origin;
+}
+
 export function resolveGatewayUpstreamRequestUrl(
   upstreamBaseUrl: string,
   path: PavraFamilyGatewayPath,
@@ -479,6 +511,7 @@ export function projectChannelAdmin(channel: StoredGatewayChannel): PavraFamilyG
     ...projectChannelPublic(channel),
     upstreamBaseUrl: channel.upstreamBaseUrl,
     allowLoopbackUpstream: channel.allowLoopbackUpstream,
+    proxyUrl: channel.proxyUrl ?? null,
     hasApiKey: channel.apiKey.length > 0,
     apiKeyHint: maskApiKeyHint(channel.apiKey),
     allowedMemberIds: channel.allowedMemberIds === "all" ? "all" : [...channel.allowedMemberIds],
@@ -513,6 +546,13 @@ function validateStoredGatewayLedger(
     if (!validInstant(channel.createdAt) || !validInstant(channel.updatedAt)) return false;
     if (
       validateGatewayUpstreamUrl(channel.upstreamBaseUrl, channel.allowLoopbackUpstream) === null
+    ) {
+      return false;
+    }
+    if (
+      channel.proxyUrl !== undefined &&
+      channel.proxyUrl !== null &&
+      validateGatewayProxyUrl(channel.proxyUrl) === null
     ) {
       return false;
     }

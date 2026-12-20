@@ -38,6 +38,7 @@ import {
   type StoredGatewayLedger,
   type StoredGatewayUsage,
   utcDayKey,
+  validateGatewayProxyUrl,
   validateGatewayUpstreamUrl,
 } from "./PavraFamilyGatewayStore.ts";
 
@@ -54,6 +55,7 @@ export interface AuthorizedGatewayUpstreamRequest {
   readonly channelId: string;
   readonly upstreamBaseUrl: string;
   readonly allowLoopbackUpstream: boolean;
+  readonly proxyUrl: string | null;
   readonly apiKey: string;
   readonly models: ReadonlyArray<PavraFamilyGatewayModel>;
 }
@@ -415,22 +417,41 @@ const make = Effect.gen(function* () {
             }
             const trimmedKey = input.apiKey?.trim() ?? "";
 
+            const resolveProxyUrl = (
+              previousProxyUrl: string | null,
+            ): { readonly ok: true; readonly value: string | null } | { readonly ok: false } => {
+              if (input.proxyUrl === undefined) {
+                return { ok: true, value: previousProxyUrl };
+              }
+              if (input.proxyUrl === null || input.proxyUrl.trim().length === 0) {
+                return { ok: true, value: null };
+              }
+              const validatedProxy = validateGatewayProxyUrl(input.proxyUrl);
+              return validatedProxy === null ? { ok: false } : { ok: true, value: validatedProxy };
+            };
+
             if (input.id !== undefined) {
               const existing = ledger.channels.find((channel) => channel.id === input.id);
               if (!existing) {
+                return yield* fail("invalid");
+              }
+              const nextProxy = resolveProxyUrl(existing.proxyUrl ?? null);
+              if (!nextProxy.ok) {
                 return yield* fail("invalid");
               }
               const nextApiKey = trimmedKey.length > 0 ? trimmedKey : existing.apiKey;
               if (!allowLoopback && nextApiKey.length === 0) {
                 return yield* fail("invalid");
               }
+              const { proxyUrl: _previousProxyUrl, ...existingWithoutProxy } = existing;
               const updatedChannel: StoredGatewayChannel = {
-                ...existing,
+                ...existingWithoutProxy,
                 name: input.name,
                 protocol: input.protocol,
                 targetDriver: "codex",
                 upstreamBaseUrl: validatedUrl.normalizedUrl,
                 allowLoopbackUpstream: allowLoopback,
+                ...(nextProxy.value !== null ? { proxyUrl: nextProxy.value } : {}),
                 apiKey: nextApiKey,
                 models: [...input.models],
                 defaultModel: input.defaultModel,
@@ -451,6 +472,10 @@ const make = Effect.gen(function* () {
             if (ledger.channels.length >= PAVRA_FAMILY_GATEWAY_MAX_CHANNELS) {
               return yield* fail("limit");
             }
+            const nextProxy = resolveProxyUrl(null);
+            if (!nextProxy.ok) {
+              return yield* fail("invalid");
+            }
             if (!allowLoopback && trimmedKey.length === 0) {
               return yield* fail("invalid");
             }
@@ -462,6 +487,7 @@ const make = Effect.gen(function* () {
               targetDriver: "codex",
               upstreamBaseUrl: validatedUrl.normalizedUrl,
               allowLoopbackUpstream: allowLoopback,
+              ...(nextProxy.value !== null ? { proxyUrl: nextProxy.value } : {}),
               apiKey: trimmedKey,
               models: [...input.models],
               defaultModel: input.defaultModel,
@@ -599,6 +625,7 @@ const make = Effect.gen(function* () {
           channelId: channel.id,
           upstreamBaseUrl: channel.upstreamBaseUrl,
           allowLoopbackUpstream: channel.allowLoopbackUpstream,
+          proxyUrl: channel.proxyUrl ?? null,
           apiKey: channel.apiKey,
           models: channel.models,
         };
@@ -736,6 +763,7 @@ const make = Effect.gen(function* () {
             channelId: channel.id,
             upstreamBaseUrl: channel.upstreamBaseUrl,
             allowLoopbackUpstream: channel.allowLoopbackUpstream,
+            proxyUrl: channel.proxyUrl ?? null,
             apiKey: channel.apiKey,
             models: channel.models,
           };

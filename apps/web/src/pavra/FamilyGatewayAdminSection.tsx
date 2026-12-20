@@ -53,12 +53,32 @@ import { FamilyConfirmAlertDialog } from "./FamilySharedUi";
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 const MODEL_ID_PATTERN = /^[A-Za-z0-9._:@/-]+$/;
 
+function isValidLoopbackProxyUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:") return false;
+  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+    return false;
+  }
+  if (url.pathname !== "" && url.pathname !== "/") return false;
+  const host = url.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "[::1]" && host !== "::1") return false;
+  if (url.port === "") return false;
+  const port = Number(url.port);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 interface ChannelFormDraft {
   readonly id?: string | undefined;
   readonly hasExistingKey: boolean;
   readonly name: string;
   readonly upstreamBaseUrl: string;
   readonly allowLoopbackUpstream: boolean;
+  readonly proxyUrl: string;
   readonly apiKey: string;
   readonly models: ReadonlyArray<PavraFamilyGatewayModel>;
   readonly defaultModel: string;
@@ -76,6 +96,7 @@ function createInitialDraft(channel: PavraFamilyGatewayChannelAdmin | null): Cha
       name: "",
       upstreamBaseUrl: DEFAULT_OPENAI_BASE_URL,
       allowLoopbackUpstream: false,
+      proxyUrl: "",
       apiKey: "",
       models: [{ id: "gpt-5.4" }],
       defaultModel: "gpt-5.4",
@@ -92,6 +113,7 @@ function createInitialDraft(channel: PavraFamilyGatewayChannelAdmin | null): Cha
     name: channel.name,
     upstreamBaseUrl: channel.upstreamBaseUrl,
     allowLoopbackUpstream: channel.allowLoopbackUpstream,
+    proxyUrl: channel.proxyUrl ?? "",
     apiKey: "",
     models: channel.models.map((model) => ({
       id: model.id,
@@ -376,6 +398,15 @@ export function FamilyGatewayAdminSection({
                           <T>Local loopback</T>
                         </Badge>
                       ) : null}
+                      {channel.proxyUrl ? (
+                        <Badge size="sm" variant="outline">
+                          <span className="font-mono">
+                            <T>
+                              Proxy: <Var>{channel.proxyUrl}</Var>
+                            </T>
+                          </span>
+                        </Badge>
+                      ) : null}
                     </div>
                     <p className="truncate font-mono text-2xs text-muted-foreground">
                       {channel.upstreamBaseUrl}
@@ -586,6 +617,7 @@ function FamilyGatewayChannelDialog({
     if (busy) return;
     const trimmedName = draft.name.trim();
     const trimmedUrl = draft.upstreamBaseUrl.trim();
+    const trimmedProxyUrl = draft.proxyUrl.trim();
     const trimmedKey = draft.apiKey.trim();
     const rpm = Number(draft.rpmLimit);
     const daily = Number(draft.dailyRequestLimit);
@@ -596,6 +628,10 @@ function FamilyGatewayChannelDialog({
     }
     if (trimmedUrl.length === 0) {
       setFormError(gt`Enter an OpenAI API base URL.`);
+      return;
+    }
+    if (trimmedProxyUrl.length > 0 && !isValidLoopbackProxyUrl(trimmedProxyUrl)) {
+      setFormError(gt`Enter a local HTTP proxy URL with port, such as http://127.0.0.1:7893.`);
       return;
     }
     if (!draft.allowLoopbackUpstream && !draft.hasExistingKey && trimmedKey.length === 0) {
@@ -634,6 +670,7 @@ function FamilyGatewayChannelDialog({
       protocol: "openai-responses",
       upstreamBaseUrl: trimmedUrl,
       allowLoopbackUpstream: draft.allowLoopbackUpstream,
+      proxyUrl: trimmedProxyUrl.length > 0 ? trimmedProxyUrl : null,
       ...(trimmedKey.length > 0 ? { apiKey: trimmedKey } : {}),
       models: draft.models,
       defaultModel,
@@ -720,6 +757,28 @@ function FamilyGatewayChannelDialog({
                     <T>Allow local loopback upstream (http://127.0.0.1 or http://[::1])</T>
                   </span>
                 </label>
+              </div>
+
+              <div className="grid gap-1.5">
+                <Label htmlFor={`${baseId}-proxy`}>
+                  <T>Local HTTP proxy (optional)</T>
+                </Label>
+                <Input
+                  id={`${baseId}-proxy`}
+                  size="sm"
+                  maxLength={256}
+                  value={draft.proxyUrl}
+                  placeholder="http://127.0.0.1:7893"
+                  spellCheck={false}
+                  onChange={(event) => setDraft({ ...draft, proxyUrl: event.target.value })}
+                />
+                <p className="text-2xs leading-relaxed text-muted-foreground">
+                  <T>
+                    Optional local proxy on the coordinator for model requests
+                    (http://127.0.0.1:&lt;port&gt; or http://[::1]:&lt;port&gt;). Leave blank to use
+                    the coordinator default.
+                  </T>
+                </p>
               </div>
 
               <div className="grid gap-1.5">

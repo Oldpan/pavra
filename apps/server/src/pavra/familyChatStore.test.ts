@@ -797,4 +797,134 @@ describe("familyChatStore", () => {
       ]);
     });
   });
+
+  it("isolates unsafe orphan .workers.json errors, persists retryable pendingSilentReturnCleanupKeys, and stores rollback-safe memberLastMessagePreviews in workers-index.json (P2-5, P3-1)", async () => {
+    await withTempDir(async (stateDir) => {
+      const store = familyChatStore(stateDir);
+      const ROOM_LIVE = "77777777-7777-4777-8777-777777777701";
+      const ROOM_ORPHAN_UNSAFE = "77777777-7777-4777-8777-777777777702";
+      const ROOM_ORPHAN_CLEAN = "77777777-7777-4777-8777-777777777703";
+      const INV_ORPHAN_WORKER = "88888888-8888-4888-8888-888888888801";
+      const TRIGGER_MSG_ORPHAN = "88888888-8888-4888-8888-888888888802";
+      const WORKER_A = "c1".repeat(32);
+
+      await store.writeIndex(HOST_ID, {
+        ...defaultStoredFamilyChatIndex(HOST_ID),
+        rooms: [
+          {
+            id: ROOM_LIVE,
+            kind: "group",
+            title: "Owner Collab",
+            participantIds: ["owner"],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:01:00.000Z",
+            lastSeq: 2,
+            lastMessagePreview: "Owner unredacted /Users/oldpan/.ssh/id_ed25519",
+            memberLastMessagePreview: "Owner unredacted [redacted path]",
+            assistantEnabled: true,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_A,
+                workerName: "coder",
+                allowMemberMentions: true,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+        ],
+        invocations: [
+          {
+            id: INV_ORPHAN_WORKER,
+            roomId: ROOM_LIVE,
+            triggerMessageId: TRIGGER_MSG_ORPHAN,
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "coder",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:10.000Z",
+            updatedAt: "2026-12-17T12:00:11.000Z",
+          },
+        ],
+      });
+
+      // Verify `index.json` stays strictly 2.12.0-compatible (no `memberLastMessagePreview` field)
+      // while `workers-index.json` carries `memberLastMessagePreviews`.
+      const rawIndexJson = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
+        rooms: Array<Record<string, unknown>>;
+      };
+      expect(rawIndexJson.rooms[0]).not.toHaveProperty("memberLastMessagePreview");
+      expect(rawIndexJson.rooms[0]?.lastMessagePreview).toBe(
+        "Owner unredacted /Users/oldpan/.ssh/id_ed25519",
+      );
+
+      // Plant TWO orphan `.workers.json` files: one with unsafe permissions (0o644) and one clean (0o600).
+      await NodeFSP.mkdir(store.roomsDir, { recursive: true, mode: 0o700 });
+      const unsafeOrphanPath = store.roomWorkersFilePath(ROOM_ORPHAN_UNSAFE);
+      const cleanOrphanPath = store.roomWorkersFilePath(ROOM_ORPHAN_CLEAN);
+      await NodeFSP.writeFile(unsafeOrphanPath, "{}", { mode: 0o644 });
+      await NodeFSP.chmod(unsafeOrphanPath, 0o644);
+      await NodeFSP.writeFile(cleanOrphanPath, "{}", { mode: 0o600 });
+
+      // First reconciliation MUST NOT throw on the unsafe orphan file, MUST prune the clean orphan,
+      // and MUST persist `pendingSilentReturnCleanupKeys` in `workers-index.json`.
+      const first = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:05:00.000Z",
+      );
+      expect(first.count).toBe(1);
+      expect(first.prunedOrphanWorkerFiles).toBe(1);
+      expect(first.pendingSilentReturnCleanupKeys).toEqual([
+        { workerId: WORKER_A, requestId: `family-room-${INV_ORPHAN_WORKER}` },
+      ]);
+      await expect(NodeFSP.stat(cleanOrphanPath)).rejects.toThrow();
+      await expect(NodeFSP.stat(unsafeOrphanPath)).resolves.toBeDefined();
+
+      // Simulate crash BEFORE `acknowledgeSilentReturnCleanupKeys`: second reconciliation still
+      // returns the pending key so `clearSilentReturnKeys` retries automatically on next startup!
+      const second = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:06:00.000Z",
+      );
+      expect(second.count).toBe(0);
+      expect(second.pendingSilentReturnCleanupKeys).toEqual([
+        { workerId: WORKER_A, requestId: `family-room-${INV_ORPHAN_WORKER}` },
+      ]);
+
+      // After `acknowledgeSilentReturnCleanupKeys`, pending keys are cleared from `workers-index.json`.
+      await store.acknowledgeSilentReturnCleanupKeys(
+        HOST_ID,
+        second.pendingSilentReturnCleanupKeys,
+      );
+      const third = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:07:00.000Z",
+      );
+      expect(third.pendingSilentReturnCleanupKeys).toEqual([]);
+
+      // Hydrated room preserves BOTH owner's unredacted preview and memberLastMessagePreview.
+      const loaded = await store.readIndex(HOST_ID);
+      expect(loaded.rooms[0]?.lastMessagePreview).toBe(
+        "Owner unredacted /Users/oldpan/.ssh/id_ed25519",
+      );
+      expect(loaded.rooms[0]?.memberLastMessagePreview).toBe("Owner unredacted [redacted path]");
+
+      // If a 2.12.0 rollback advances `lastSeq` in `index.json`, stale `memberLastMessagePreviews`
+      // for the older `seq` is ignored on read!
+      const rolledBack = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
+        rooms: Array<{ lastSeq: number; lastMessagePreview: string | null }>;
+      };
+      rolledBack.rooms[0]!.lastSeq = 3;
+      rolledBack.rooms[0]!.lastMessagePreview = "Plain newer human message";
+      await NodeFSP.writeFile(store.indexPath, JSON.stringify(rolledBack), { mode: 0o600 });
+      const afterRollback = await store.readIndex(HOST_ID);
+      expect(afterRollback.rooms[0]?.lastMessagePreview).toBe("Plain newer human message");
+      expect(afterRollback.rooms[0]?.memberLastMessagePreview).toBeUndefined();
+    });
+  });
 });

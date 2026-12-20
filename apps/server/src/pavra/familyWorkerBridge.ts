@@ -32,9 +32,13 @@ export interface PavraFamilyWorkerBridgeService {
     readonly workerId: string;
     readonly requestId: string;
   }) => Effect.Effect<PavraFamilyCancelRoomWorkerResult>;
+  readonly acknowledgeRoomWorkerDelivery?: (input: {
+    readonly workerId: string;
+    readonly requestId: string;
+  }) => Effect.Effect<void>;
   readonly clearSilentReturnKeys?: (
     entries: ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>,
-  ) => Effect.Effect<void>;
+  ) => Effect.Effect<void, PavraFamilyFailure>;
 }
 
 export const PavraFamilyWorkerBridge = Context.Reference<PavraFamilyWorkerBridgeService | null>(

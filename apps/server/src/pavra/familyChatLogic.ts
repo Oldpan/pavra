@@ -81,21 +81,152 @@ const UNIX_ABSOLUTE_PATH_PATTERN =
   /(?<![A-Za-z0-9._-])(?:\/Users\/[^/\s"'`<>()[\]{},;]+(?:\/[^\s"'`<>()[\]{},;]*)?|\/home\/[^/\s"'`<>()[\]{},;]+(?:\/[^\s"'`<>()[\]{},;]*)?|\/root(?:\/[^\s"'`<>()[\]{},;]+)+|\/(?:private\/(?:var|tmp|etc)|var\/(?:folders|lib|log|run)|etc|opt|Library)\/[^\s"'`<>()[\]{},;]+|~\/\.(?:pavra-next|ssh|codex|claude|config|aws|gnupg|npmrc|netrc)(?:\/[^\s"'`<>()[\]{},;]*)?)/g;
 const WINDOWS_ABSOLUTE_PATH_PATTERN = /(?<![A-Za-z0-9._-])[A-Za-z]:[\\/][^\s"'`<>()[\]{},;]+/g;
 
+// Strip ALL Unicode format/invisible characters (including `\u200D` ZWJ, `\u2060` WJ, `\u180E`,
+// `\u034F`, variation selectors, and Unicode tags) when building the detection view so invisible
+// characters inserted inside tokens or paths can never bypass redaction, while preserving
+// legitimate emoji ZWJ sequences (e.g. `👨‍👩‍👧‍👦`) in ordinary unredacted text.
+const REDACTION_INVISIBLE_CHAR_PATTERN =
+  /[\p{Cf}\u034F\u180E\u2060-\u2064\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+
+interface RedactionRule {
+  readonly pattern: RegExp;
+  readonly replacement: string;
+  readonly preserveGroup1Prefix?: boolean;
+  readonly isSecret: boolean;
+}
+
+const REDACTION_RULES: readonly RedactionRule[] = [
+  { pattern: PEM_PRIVATE_KEY_BLOCK_PATTERN, replacement: "[redacted secret]", isSecret: true },
+  { pattern: KNOWN_SECRET_TOKEN_PATTERN, replacement: "[redacted secret]", isSecret: true },
+  { pattern: PAIRING_TOKEN_URL_PATTERN, replacement: "/pair?[redacted]", isSecret: true },
+  {
+    pattern: URL_CREDENTIALS_PATTERN,
+    replacement: "[redacted]@",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+  },
+  {
+    pattern: BEARER_TOKEN_PATTERN,
+    replacement: "[redacted]",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+  },
+  {
+    pattern: LABELED_SECRET_PATTERN,
+    replacement: "[redacted]",
+    preserveGroup1Prefix: true,
+    isSecret: true,
+  },
+  { pattern: FILE_URI_PATH_PATTERN, replacement: "[redacted path]", isSecret: false },
+  { pattern: UNIX_ABSOLUTE_PATH_PATTERN, replacement: "[redacted path]", isSecret: false },
+  { pattern: WINDOWS_ABSOLUTE_PATH_PATTERN, replacement: "[redacted path]", isSecret: false },
+];
+
+interface MappedRedactionSpan {
+  origStart: number;
+  origEnd: number;
+  replacement: string;
+  readonly priority: number;
+  isSecret: boolean;
+}
+
 /**
- * Redacts common secret/credential tokens and absolute local filesystem paths from worker replies
- * before posting into rooms that include non-owner family members.
+ * Redacts secrets and local paths using a UTF-16 index-mapped view stripped of invisible format
+ * chars (`\p{Cf}`, `\u2060`, `\u200D`, `\u180E`, variation selectors), splicing only matched
+ * ranges so ordinary emoji ZWJ sequences (`👨‍👩‍👧‍👦`) stay intact.
  */
 export function redactFamilyWorkerReply(raw: string): string {
-  return raw
-    .replace(PEM_PRIVATE_KEY_BLOCK_PATTERN, "[redacted secret]")
-    .replace(KNOWN_SECRET_TOKEN_PATTERN, "[redacted secret]")
-    .replace(PAIRING_TOKEN_URL_PATTERN, "/pair?[redacted]")
-    .replace(URL_CREDENTIALS_PATTERN, "$1[redacted]@")
-    .replace(BEARER_TOKEN_PATTERN, "$1[redacted]")
-    .replace(LABELED_SECRET_PATTERN, "$1[redacted]")
-    .replace(FILE_URI_PATH_PATTERN, "[redacted path]")
-    .replace(UNIX_ABSOLUTE_PATH_PATTERN, "[redacted path]")
-    .replace(WINDOWS_ABSOLUTE_PATH_PATTERN, "[redacted path]");
+  if (raw.length === 0) return raw;
+
+  let stripped = "";
+  const origStartByUnit: number[] = [];
+  const origEndByUnit: number[] = [];
+  for (let index = 0; index < raw.length;) {
+    const codePoint = raw.codePointAt(index)!;
+    const step = codePoint > 0xffff ? 2 : 1;
+    const ch = raw.slice(index, index + step);
+    if (!REDACTION_INVISIBLE_CHAR_PATTERN.test(ch)) {
+      stripped += ch;
+      origStartByUnit.push(index);
+      origEndByUnit.push(index + 1);
+      if (step === 2) {
+        origStartByUnit.push(index + 1);
+        origEndByUnit.push(index + 2);
+      }
+    }
+    index += step;
+  }
+
+  if (stripped.length === 0) return raw;
+
+  const spans: MappedRedactionSpan[] = [];
+  for (let priority = 0; priority < REDACTION_RULES.length; priority += 1) {
+    const rule = REDACTION_RULES[priority]!;
+    for (const match of stripped.matchAll(rule.pattern)) {
+      const matchStart = match.index;
+      const fullLength = match[0].length;
+      if (matchStart === undefined || fullLength === 0) continue;
+      const prefixLength = rule.preserveGroup1Prefix ? (match[1]?.length ?? 0) : 0;
+      const strippedStart = matchStart + prefixLength;
+      const strippedEnd = matchStart + fullLength;
+      if (strippedStart >= strippedEnd || strippedEnd > stripped.length) continue;
+      const origStart = origStartByUnit[strippedStart]!;
+      const origEnd = origEndByUnit[strippedEnd - 1]!;
+      if (origStart >= origEnd) continue;
+      spans.push({
+        origStart,
+        origEnd,
+        replacement: rule.replacement,
+        priority,
+        isSecret: rule.isSecret,
+      });
+    }
+  }
+
+  if (spans.length === 0) return raw;
+
+  spans.sort(
+    (left, right) =>
+      left.origStart - right.origStart ||
+      right.origEnd - left.origEnd ||
+      left.priority - right.priority,
+  );
+
+  const merged: MappedRedactionSpan[] = [];
+  for (const span of spans) {
+    const prev = merged.at(-1);
+    if (!prev || span.origStart >= prev.origEnd) {
+      merged.push({ ...span });
+      continue;
+    }
+    if (span.origEnd > prev.origEnd) {
+      prev.origEnd = span.origEnd;
+      if (span.replacement === "[redacted]@") {
+        prev.replacement = "[redacted]@";
+        prev.isSecret = true;
+      } else if (span.isSecret && !prev.isSecret) {
+        prev.replacement = "[redacted secret]";
+        prev.isSecret = true;
+      }
+    } else if (span.isSecret && !prev.isSecret) {
+      prev.replacement = "[redacted secret]";
+      prev.isSecret = true;
+    }
+  }
+
+  let output = "";
+  let cursor = 0;
+  for (const span of merged) {
+    if (span.origStart > cursor) {
+      output += raw.slice(cursor, span.origStart);
+    }
+    output += span.replacement;
+    cursor = span.origEnd;
+  }
+  if (cursor < raw.length) {
+    output += raw.slice(cursor);
+  }
+  return output;
 }
 
 /**
@@ -122,7 +253,9 @@ export function redactFamilyMessagePreview(preview: string | null): string | nul
 
 /**
  * Downgrades worker messages/mentions for legacy viewers, omits machineName for members, and
- * enforces projection-time redaction for worker-authored messages shown to non-owner members.
+ * enforces projection-time redaction for BOTH worker-authored and `@Pavra`-authored messages
+ * shown to non-owner members (preventing owner-only worker secrets echoed by `@Pavra` from
+ * leaking when a member later joins the room).
  */
 export function projectFamilyMessageForViewer(
   message: PavraFamilyMessage,
@@ -131,10 +264,12 @@ export function projectFamilyMessageForViewer(
     readonly supportsWorkers: boolean;
   },
 ): PavraFamilyMessage {
-  const projectedText =
-    options.viewerKind === "member" && message.author.kind === "worker"
-      ? (sanitizeAndRedactFamilyWorkerReply(message.text) ?? "[redacted]")
-      : message.text;
+  const shouldRedactForMember =
+    options.viewerKind === "member" &&
+    (message.author.kind === "worker" || message.author.kind === "pavra");
+  const projectedText = shouldRedactForMember
+    ? (sanitizeAndRedactFamilyWorkerReply(message.text) ?? "[redacted]")
+    : message.text;
 
   if (!options.supportsWorkers) {
     if (message.author.kind === "worker") {
@@ -160,13 +295,18 @@ export function projectFamilyMessageForViewer(
       };
     }
     const hadWorkerMention = message.mentions.some((mention) => mention.target.kind === "worker");
-    if (!hadWorkerMention) {
+    if (!hadWorkerMention && !shouldRedactForMember) {
       return message;
     }
     return {
       ...message,
-      mentions: message.mentions.filter((mention) => mention.target.kind !== "worker"),
-      invocationId: null,
+      ...(shouldRedactForMember ? { text: projectedText } : {}),
+      ...(hadWorkerMention
+        ? {
+            mentions: message.mentions.filter((mention) => mention.target.kind !== "worker"),
+            invocationId: null,
+          }
+        : {}),
     };
   }
   if (options.viewerKind === "member" && message.author.kind === "worker") {
@@ -175,6 +315,12 @@ export function projectFamilyMessageForViewer(
       ...message,
       text: projectedText,
       author: memberSafeAuthor,
+    };
+  }
+  if (shouldRedactForMember && projectedText !== message.text) {
+    return {
+      ...message,
+      text: projectedText,
     };
   }
   return message;
@@ -734,10 +880,18 @@ export function sortRoomSummaries(
 
 /**
  * Dual-bounded paging by BOTH message count (`<= 50`) and UTF-8 JSON byte budget (`<= 256 KiB`).
+ * When `projectMessage` is supplied, projects each candidate BEFORE measuring its UTF-8 JSON byte
+ * size so projection-time redaction expansion (e.g. short paths -> `[redacted path]`) can never
+ * push a page over the byte budget.
  */
 export function paginateRoomMessages(
   messages: ReadonlyArray<PavraFamilyMessage>,
-  options: { readonly beforeSeq?: number | undefined; readonly limit?: number | undefined } = {},
+  options: {
+    readonly beforeSeq?: number | undefined;
+    readonly limit?: number | undefined;
+    readonly maxBytes?: number | undefined;
+    readonly projectMessage?: ((message: PavraFamilyMessage) => PavraFamilyMessage) | undefined;
+  } = {},
 ): {
   readonly messages: readonly PavraFamilyMessage[];
   readonly hasMore: boolean;
@@ -746,6 +900,10 @@ export function paginateRoomMessages(
   const maxCount = Math.max(
     1,
     Math.min(options.limit ?? PAVRA_FAMILY_PAGE_MAX, PAVRA_FAMILY_PAGE_MAX),
+  );
+  const maxBytes = Math.max(
+    1,
+    Math.min(options.maxBytes ?? PAVRA_FAMILY_PAGE_MAX_BYTES, PAVRA_FAMILY_PAGE_MAX_BYTES),
   );
   const eligible =
     options.beforeSeq === undefined
@@ -758,11 +916,12 @@ export function paginateRoomMessages(
   let accumulatedBytes = 2; // "[]"
   for (let index = eligible.length - 1; index >= 0; index -= 1) {
     if (selectedReverse.length >= maxCount) break;
-    const candidate = eligible[index]!;
+    const rawCandidate = eligible[index]!;
+    const candidate = options.projectMessage ? options.projectMessage(rawCandidate) : rawCandidate;
     const entryBytes =
       utf8Encoder.encode(JSON.stringify(candidate)).byteLength +
       (selectedReverse.length > 0 ? 1 : 0);
-    if (selectedReverse.length > 0 && accumulatedBytes + entryBytes > PAVRA_FAMILY_PAGE_MAX_BYTES) {
+    if (selectedReverse.length > 0 && accumulatedBytes + entryBytes > maxBytes) {
       break;
     }
     selectedReverse.push(candidate);
@@ -794,7 +953,7 @@ export interface PrunableRoomData {
   readonly idempotencyIndex: readonly StoredIdempotencyEntry[];
 }
 
-function encodedUtf8Bytes(value: unknown): number {
+export function encodedUtf8Bytes(value: unknown): number {
   return utf8Encoder.encode(JSON.stringify(value)).byteLength;
 }
 

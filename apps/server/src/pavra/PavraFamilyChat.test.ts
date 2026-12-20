@@ -11,6 +11,7 @@ import {
   OrchestrationDispatchCommandError,
   PAVRA_FAMILY_MENTIONS_MAX,
   PAVRA_FAMILY_PAGE_MAX,
+  PAVRA_FAMILY_PAGE_MAX_BYTES,
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
   PavraFamilyAvatar,
@@ -38,6 +39,7 @@ import {
   TurnItemId,
   type PavraFamilyAttachableWorker,
   type PavraFamilyChatEvent,
+  type PavraFamilyChatMemberResult,
   type PavraFamilyChatOwnerEvent,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -2092,11 +2094,586 @@ describe("PavraFamilyChat", () => {
           }),
         );
 
+        const clearedBeforeReconcile = clearedSilentKeys.length;
         const reconciled = yield* h.chat.reconcileOrphans;
         expect(reconciled).toBe(1);
-        expect(clearedSilentKeys).toEqual([
+        expect(clearedSilentKeys.slice(clearedBeforeReconcile)).toEqual([
           [{ workerId: WORKER_1, requestId: `family-room-${ORPHAN_INV_ID}` }],
         ]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "protects @Pavra derived output & prompts against owner-only worker secrets (P1-1), preserves owner preview while redacting member preview across add/remove (P3-1), enforces acknowledgeRoomWorkerDelivery lifecycle (P2-4), retries startup recovery despite unsafe orphan files & bridge failures (P2-5), and enforces 256 KiB getMessages cap after member redaction expansion (P3-2)",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_1 = "f1".repeat(32);
+        const attachables: readonly PavraFamilyAttachableWorker[] = [
+          {
+            workerId: WORKER_1,
+            workerName: "coder",
+            machineName: "OwnerMacBook",
+            status: "completed",
+            kind: "project",
+          },
+        ];
+
+        const capturedPavraContexts: PavraFamilyResponder.PavraFamilyReplyContext[] = [];
+        const capturedWorkerPrompts: string[] = [];
+        const acknowledgedDeliveries: Array<{
+          readonly workerId: string;
+          readonly requestId: string;
+        }> = [];
+        const clearedSilentCalls: Array<
+          ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>
+        > = [];
+        let failClearSilentKeys = false;
+        let pavraBlockDeferred: Deferred.Deferred<string, PavraFamilyFailure> | null = null;
+        let pavraStartedDeferred: Deferred.Deferred<void> | null = null;
+        let workerBlockDeferred: Deferred.Deferred<string, PavraFamilyFailure> | null = null;
+        let workerStartedDeferred: Deferred.Deferred<void> | null = null;
+        let nextWorkerReply = `${"a".repeat(108)} ghp_1234567890abcdefghijklmnop /Users/oldpan/.ssh/id_ed25519`;
+        let nextPavraReply =
+          "Echoed secret ghp_1234567890abcdefghijklmnop and /Users/oldpan/.ssh/id_ed25519";
+
+        const workerBridge: PavraFamilyWorkerBridgeService = {
+          listAttachableWorkers: () => Effect.succeed(attachables),
+          getAttachableWorker: (id) =>
+            Effect.succeed(attachables.find((entry) => entry.workerId === id) ?? null),
+          invokeRoomWorker: (input) =>
+            Effect.gen(function* () {
+              capturedWorkerPrompts.push(input.prompt);
+              if (workerBlockDeferred !== null) {
+                if (workerStartedDeferred !== null) {
+                  yield* Deferred.succeed(workerStartedDeferred, undefined).pipe(Effect.ignore);
+                }
+                return yield* Deferred.await(workerBlockDeferred);
+              }
+              return nextWorkerReply;
+            }),
+          cancelRoomWorker: () => Effect.succeed({ confirmedTerminal: true }),
+          acknowledgeRoomWorkerDelivery: (input) =>
+            Effect.sync(() => {
+              acknowledgedDeliveries.push(input);
+            }),
+          clearSilentReturnKeys: (entries) =>
+            Effect.suspend(() => {
+              clearedSilentCalls.push(entries);
+              if (failClearSilentKeys) {
+                return Effect.fail(new PavraFamilyFailure({ code: "unavailable" }));
+              }
+              return Effect.void;
+            }),
+        };
+
+        const h = yield* makeHarness({
+          workerBridge,
+          responder: (context) =>
+            Effect.gen(function* () {
+              capturedPavraContexts.push(context);
+              if (pavraBlockDeferred !== null) {
+                if (pavraStartedDeferred !== null) {
+                  yield* Deferred.succeed(pavraStartedDeferred, undefined).pipe(Effect.ignore);
+                }
+                return yield* Deferred.await(pavraBlockDeferred);
+              }
+              return nextPavraReply;
+            }),
+        });
+        const alice = yield* h.joinMember("Alice", "thumb-alice-signoff");
+
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
+          Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
+          Effect.forkScoped,
+        );
+        const aliceEvents: PavraFamilyChatEvent[] = [];
+        const aliceWsRes = h.chat.acquirePendingWs()!;
+        h.chat.promoteWsSession(aliceWsRes, {
+          deviceId: alice.deviceId,
+          memberId: alice.memberId,
+          revocationVersion: h.family.currentRevocationVersion(),
+          supportsWorkers: true,
+          sendEvent: (ev) => aliceEvents.push(ev),
+          close: () => {},
+          onRevoked: () => {},
+        });
+        yield* Effect.yieldNow;
+
+        // 1. [P3-1 + P2-4] Owner-only worker secret spanning preview boundary preserves owner
+        //    preview across add/remove while member sees redacted preview; ack fires post-commit.
+        const group = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "Secret Collab",
+          participantIds: ["owner"],
+        });
+        if (group.command !== "createGroup") throw new Error("expected createGroup");
+        const roomId = group.room.id;
+        yield* h.chat.ownerCommand({
+          command: "setAssistantEnabled",
+          roomId,
+          enabled: true,
+          supportsWorkers: true,
+        });
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId,
+          workerId: WORKER_1,
+          allowMemberMentions: true,
+        });
+
+        const MSG_1 = "91000000-0000-4000-8000-000000000001";
+        const sentWorker1 = yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_1,
+          text: "@coder show token",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+        });
+        if (sentWorker1.command !== "sendMessage" || !sentWorker1.invocation) {
+          throw new Error("expected worker invocation");
+        }
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === roomId &&
+            ev.message.author.kind === "worker"
+          ) {
+            break;
+          }
+        }
+        expect(acknowledgedDeliveries).toContainEqual({
+          workerId: WORKER_1,
+          requestId: `family-room-${sentWorker1.invocation.id}`,
+        });
+
+        const ownerSyncBeforeAdd = yield* h.chat.ownerCommand({
+          command: "sync",
+          supportsWorkers: true,
+        });
+        if (ownerSyncBeforeAdd.command !== "sync") throw new Error("expected sync");
+        const ownerOriginalPreview = ownerSyncBeforeAdd.rooms.find(
+          (r) => r.id === roomId,
+        )?.lastMessagePreview;
+        expect(ownerOriginalPreview).toContain("ghp_");
+
+        // Add Alice -> Alice sees redacted preview (even across truncation boundary!), owner keeps original!
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner", alice.memberId],
+          supportsWorkers: true,
+        });
+        const aliceUpsertAfterWorker = aliceEvents.findLast(
+          (ev): ev is Extract<PavraFamilyChatEvent, { readonly type: "room.upsert" }> =>
+            ev.type === "room.upsert" && ev.room.id === roomId,
+        );
+        expect(aliceUpsertAfterWorker?.room.lastMessagePreview).not.toContain("ghp_");
+        expect(aliceUpsertAfterWorker?.room.lastMessagePreview).not.toContain("123456");
+
+        const aliceSyncAfterWorker = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          { command: "sync" },
+          { supportsWorkers: true },
+        );
+        if (aliceSyncAfterWorker.command !== "sync") throw new Error("expected sync");
+        expect(
+          aliceSyncAfterWorker.rooms.find((r) => r.id === roomId)?.lastMessagePreview,
+        ).not.toContain("ghp_");
+
+        // Remove Alice -> owner STILL retains the exact original unredacted preview!
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner"],
+          supportsWorkers: true,
+        });
+        const ownerSyncAfterRemove = yield* h.chat.ownerCommand({
+          command: "sync",
+          supportsWorkers: true,
+        });
+        if (ownerSyncAfterRemove.command !== "sync") throw new Error("expected sync");
+        expect(ownerSyncAfterRemove.rooms.find((r) => r.id === roomId)?.lastMessagePreview).toBe(
+          ownerOriginalPreview,
+        );
+
+        // 2. [P1-1] Owner-only @Pavra repeating worker secret: redacts for members added after OR
+        //    during generation (message.created/sync/getMessages) and in follow-up prompt context.
+        const MSG_PAVRA_AFTER = "91000000-0000-4000-8000-000000000002";
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_PAVRA_AFTER,
+          text: "@Pavra repeat the worker secret",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        let pavraOwnerOnlySeq = 0;
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === roomId &&
+            ev.message.author.kind === "pavra"
+          ) {
+            expect(ev.message.text).toContain("ghp_1234567890abcdefghijklmnop");
+            pavraOwnerOnlySeq = ev.message.seq;
+            break;
+          }
+        }
+        expect(pavraOwnerOnlySeq).toBeGreaterThan(0);
+
+        // Add Alice AFTER @Pavra replied -> Alice sees redacted @Pavra reply & preview!
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner", alice.memberId],
+          supportsWorkers: true,
+        });
+        for (const supportsWorkers of [true, false]) {
+          const aliceSync = yield* h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "sync" },
+            { supportsWorkers },
+          );
+          if (aliceSync.command !== "sync") throw new Error("expected sync");
+          const summary = aliceSync.rooms.find((r) => r.id === roomId);
+          expect(summary?.lastMessagePreview).not.toContain("ghp_");
+          expect(summary?.lastMessagePreview).not.toContain("/Users/oldpan");
+          expect(summary?.lastMessagePreview).toContain("[redacted secret]");
+
+          const aliceMsgs = yield* h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "getMessages", roomId },
+            { supportsWorkers },
+          );
+          if (aliceMsgs.command !== "getMessages") throw new Error("expected getMessages");
+          const echoedPavraMsg = aliceMsgs.messages.find((m) => m.seq === pavraOwnerOnlySeq);
+          expect(echoedPavraMsg?.text).not.toContain("ghp_");
+          expect(echoedPavraMsg?.text).not.toContain("/Users/oldpan");
+          expect(echoedPavraMsg?.text).toContain("[redacted secret]");
+          expect(echoedPavraMsg?.text).toContain("[redacted path]");
+        }
+        // Owner STILL sees unredacted @Pavra reply and preview!
+        const ownerMsgsAfterPavra = yield* h.chat.ownerCommand({
+          command: "getMessages",
+          roomId,
+          supportsWorkers: true,
+        });
+        if (ownerMsgsAfterPavra.command !== "getMessages") throw new Error("expected getMessages");
+        expect(
+          ownerMsgsAfterPavra.messages.find((m) => m.seq === pavraOwnerOnlySeq)?.text,
+        ).toContain("ghp_1234567890abcdefghijklmnop");
+        expect(ownerMsgsAfterPavra.room.lastMessagePreview).toContain(
+          "ghp_1234567890abcdefghijklmnop",
+        );
+
+        // Now test member added DURING @Pavra generation!
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner"],
+          supportsWorkers: true,
+        });
+        pavraBlockDeferred = yield* Deferred.make<string, PavraFamilyFailure>();
+        pavraStartedDeferred = yield* Deferred.make<void>();
+        const MSG_PAVRA_DURING = "91000000-0000-4000-8000-000000000003";
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_PAVRA_DURING,
+          text: "@Pavra repeat again while generating",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        yield* Deferred.await(pavraStartedDeferred);
+
+        // Add Alice while @Pavra is still generating!
+        aliceEvents.length = 0;
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner", alice.memberId],
+          supportsWorkers: true,
+        });
+        // Complete @Pavra generation with a secret -> settlement sees Alice in room and redacts!
+        yield* Deferred.succeed(
+          pavraBlockDeferred,
+          "Live generated ghp_\u20601234567890abcdefghijklmnop and /Us\u200ders/oldpan/secret",
+        );
+        pavraBlockDeferred = null;
+        pavraStartedDeferred = null;
+
+        let duringReplySeq = 0;
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === roomId &&
+            ev.message.author.kind === "pavra" &&
+            ev.message.seq > pavraOwnerOnlySeq
+          ) {
+            duringReplySeq = ev.message.seq;
+            expect(ev.message.text).not.toContain("ghp_");
+            expect(ev.message.text).not.toContain("/Users/oldpan");
+            expect(ev.message.text).toContain("[redacted secret]");
+            expect(ev.message.text).toContain("[redacted path]");
+            break;
+          }
+        }
+        expect(duringReplySeq).toBeGreaterThan(pavraOwnerOnlySeq);
+
+        // Alice's live `message.created`, `sync`, and `getMessages` ALL show redacted @Pavra reply!
+        const aliceLivePavra = aliceEvents.find(
+          (ev): ev is Extract<PavraFamilyChatEvent, { readonly type: "message.created" }> =>
+            ev.type === "message.created" && ev.message.seq === duringReplySeq,
+        );
+        expect(aliceLivePavra).toBeDefined();
+        expect(aliceLivePavra?.message.text).not.toContain("ghp_");
+        expect(aliceLivePavra?.message.text).not.toContain("oldpan");
+        expect(aliceLivePavra?.message.text).toContain("[redacted secret]");
+        expect(aliceLivePavra?.message.text).toContain("[redacted path]");
+
+        // Prompt context sent to BOTH @Pavra and @worker when Alice is in the room MUST redact
+        // BOTH earlier `worker` AND earlier `pavra` messages!
+        nextPavraReply = "Clean follow-up from Pavra";
+        nextWorkerReply = "Clean follow-up from worker";
+        const pavraContextCountBefore = capturedPavraContexts.length;
+        const workerPromptCountBefore = capturedWorkerPrompts.length;
+
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "91000000-0000-4000-8000-000000000004",
+          text: "@Pavra summarize room",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 6 }],
+        });
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.author.kind === "pavra" &&
+            ev.message.text === "Clean follow-up from Pavra"
+          ) {
+            break;
+          }
+        }
+        const latestPavraCtx = capturedPavraContexts.at(pavraContextCountBefore)!;
+        expect(latestPavraCtx).toBeDefined();
+        const historyTextsForPavra = latestPavraCtx.recentMessages.map((m) => m.text).join("\n");
+        expect(historyTextsForPavra).not.toContain("ghp_1234567890abcdefghijklmnop");
+        expect(historyTextsForPavra).not.toContain("/Users/oldpan/.ssh/id_ed25519");
+
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: "91000000-0000-4000-8000-000000000005",
+          text: "@coder summarize room",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+        });
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.author.kind === "worker" &&
+            ev.message.text === "Clean follow-up from worker"
+          ) {
+            break;
+          }
+        }
+        const latestWorkerPrompt = capturedWorkerPrompts.at(workerPromptCountBefore)!;
+        expect(latestWorkerPrompt).not.toContain("ghp_1234567890abcdefghijklmnop");
+        expect(latestWorkerPrompt).not.toContain("/Users/oldpan/.ssh/id_ed25519");
+
+        // 3. [P2-4] Revocation before settlement skips acknowledge and calls clearSilentReturnKeys.
+        workerBlockDeferred = yield* Deferred.make<string, PavraFamilyFailure>();
+        workerStartedDeferred = yield* Deferred.make<void>();
+        const ackCountBeforeRevoke = acknowledgedDeliveries.length;
+        const clearedBeforeRevoke = clearedSilentCalls.length;
+        const memberMention = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId,
+            clientMessageId: "91000000-0000-4000-8000-000000000006",
+            text: "@coder run before revoke",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+          },
+          { supportsWorkers: true },
+        );
+        if (memberMention.command !== "sendMessage" || !memberMention.invocation) {
+          throw new Error("expected memberMention invocation");
+        }
+        yield* Deferred.await(workerStartedDeferred);
+
+        // Disable allowMemberMentions in store right before worker returns (simulate settlement race).
+        const store = familyChatStore(h.stateDir);
+        const idxBeforeRevoke = yield* Effect.promise(() => store.readIndex(h.network!.id));
+        yield* Effect.promise(() =>
+          store.writeIndex(h.network!.id, {
+            ...idxBeforeRevoke,
+            rooms: idxBeforeRevoke.rooms.map((r) =>
+              r.id === roomId
+                ? {
+                    ...r,
+                    workers: (r.workers ?? []).map((w) =>
+                      w.workerId === WORKER_1 ? { ...w, allowMemberMentions: false } : w,
+                    ),
+                  }
+                : r,
+            ),
+          }),
+        );
+        yield* Deferred.succeed(workerBlockDeferred, "Settled right as permission revoked");
+        workerBlockDeferred = null;
+        workerStartedDeferred = null;
+
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === memberMention.invocation.id &&
+            ev.invocation.status === "failed"
+          ) {
+            break;
+          }
+        }
+        expect(acknowledgedDeliveries.length).toBe(ackCountBeforeRevoke);
+        expect(clearedSilentCalls.slice(clearedBeforeRevoke)).toEqual([
+          [{ workerId: WORKER_1, requestId: `family-room-${memberMention.invocation.id}` }],
+        ]);
+
+        // 4. [P2-5] Unsafe orphan `.workers.json` never blocks clearSilentReturnKeys, and a
+        //    clearSilentReturnKeys failure retries cleanly on the next reconcileOrphans call.
+        const ORPHAN_ROOM_BAD_PERM = "92000000-0000-4000-8000-000000000099";
+        const ORPHAN_INV_RETRY = "93000000-0000-4000-8000-000000000099";
+        const unsafeOrphanPath = store.roomWorkersFilePath(ORPHAN_ROOM_BAD_PERM);
+        yield* Effect.promise(async () => {
+          await NodeFSP.writeFile(unsafeOrphanPath, "{}", { mode: 0o644 });
+          await NodeFSP.chmod(unsafeOrphanPath, 0o644);
+        });
+        const idxForOrphan = yield* Effect.promise(() => store.readIndex(h.network!.id));
+        yield* Effect.promise(() =>
+          store.writeIndex(h.network!.id, {
+            ...idxForOrphan,
+            invocations: [
+              ...idxForOrphan.invocations,
+              {
+                id: ORPHAN_INV_RETRY,
+                roomId,
+                triggerMessageId: MSG_1,
+                targetKind: "worker",
+                workerId: WORKER_1,
+                workerName: "coder",
+                status: "running",
+                replyMessageId: null,
+                errorCode: null,
+                createdAt: "2026-12-17T12:02:00.000Z",
+                updatedAt: "2026-12-17T12:02:01.000Z",
+              },
+            ],
+          }),
+        );
+
+        // First startup: clearSilentReturnKeys FAILS AND unsafe orphan file exists!
+        failClearSilentKeys = true;
+        const clearedBeforeStartup1 = clearedSilentCalls.length;
+        expect(yield* h.chat.reconcileOrphans).toBe(1);
+        expect(clearedSilentCalls.slice(clearedBeforeStartup1)).toEqual([
+          [{ workerId: WORKER_1, requestId: `family-room-${ORPHAN_INV_RETRY}` }],
+        ]);
+
+        // Second startup: clearSilentReturnKeys now succeeds -> retries the persisted pending key!
+        failClearSilentKeys = false;
+        const clearedBeforeStartup2 = clearedSilentCalls.length;
+        expect(yield* h.chat.reconcileOrphans).toBe(0);
+        expect(clearedSilentCalls.slice(clearedBeforeStartup2)).toEqual([
+          [{ workerId: WORKER_1, requestId: `family-room-${ORPHAN_INV_RETRY}` }],
+        ]);
+
+        // Third startup: pending cleanup key was acknowledged and removed -> no duplicate calls!
+        const clearedBeforeStartup3 = clearedSilentCalls.length;
+        expect(yield* h.chat.reconcileOrphans).toBe(0);
+        expect(clearedSilentCalls.slice(clearedBeforeStartup3)).toEqual([]);
+
+        // 5. [P3-2] 50 short-path messages expanding on member projection stay <= 262,144 bytes.
+        const pagingGroup = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "Paging Redaction Room",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (pagingGroup.command !== "createGroup") throw new Error("expected createGroup");
+        const pagingRoomId = pagingGroup.room.id;
+
+        const shortPathText = Array.from({ length: 500 }, () => "~/.ssh/a").join(" ");
+        const fiftyMessages = Array.from({ length: 50 }, (_, idx) => ({
+          id: `94000000-0000-4000-8000-${(idx + 1).toString(16).padStart(12, "0")}`,
+          roomId: pagingRoomId,
+          seq: idx + 1,
+          clientMessageId: null,
+          author: {
+            kind: "worker" as const,
+            id: WORKER_1,
+            name: "coder",
+            avatar: null,
+            machineName: "OwnerMacBook",
+          },
+          text: shortPathText,
+          mentions: [],
+          replyToMessageId: null,
+          invocationId: null,
+          createdAt: "2026-12-17T12:10:00.000Z",
+        }));
+        yield* Effect.promise(() =>
+          store.writeRoomData(h.network!.id, {
+            version: 1,
+            coordinatorId: h.network!.id,
+            roomId: pagingRoomId,
+            nextSeq: 51,
+            messages: fiftyMessages,
+            idempotencyIndex: [],
+          }),
+        );
+
+        for (const supportsWorkers of [true, false]) {
+          const collectedSeqs: number[] = [];
+          let beforeSeq: number | undefined = undefined;
+          let pageCount = 0;
+          while (true) {
+            const res: PavraFamilyChatMemberResult = yield* h.chat.memberCommand(
+              alice.memberId,
+              alice.deviceId,
+              {
+                command: "getMessages",
+                roomId: pagingRoomId,
+                limit: 50,
+                ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+              },
+              { supportsWorkers },
+            );
+            if (res.command !== "getMessages") throw new Error("expected getMessages");
+            const serializedBytes = Buffer.byteLength(JSON.stringify(res), "utf8");
+            expect(serializedBytes).toBeLessThanOrEqual(PAVRA_FAMILY_PAGE_MAX_BYTES);
+            for (const msg of res.messages) {
+              expect(msg.text).not.toContain("~/.ssh/a");
+              expect(msg.text).toContain("[redacted path]");
+              collectedSeqs.push(msg.seq);
+            }
+            pageCount += 1;
+            if (!res.hasMore) break;
+            expect(res.nextBeforeSeq).not.toBeNull();
+            beforeSeq = res.nextBeforeSeq!;
+            if (pageCount > 10) throw new Error("unexpected infinite paging loop");
+          }
+          expect(pageCount).toBeGreaterThanOrEqual(2);
+          // All 50 messages retrieved cleanly across pages with zero gaps or duplicates!
+          expect(collectedSeqs.toSorted((a, b) => a - b)).toEqual(
+            Array.from({ length: 50 }, (_, idx) => idx + 1),
+          );
+        }
       }).pipe(Effect.scoped),
   );
 });

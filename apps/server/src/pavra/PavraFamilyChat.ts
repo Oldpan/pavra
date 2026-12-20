@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import {
   PAVRA_FAMILY_NAME_MAX,
   PAVRA_FAMILY_PAGE_MAX,
+  PAVRA_FAMILY_PAGE_MAX_BYTES,
   PAVRA_FAMILY_ROOM_TITLE_MAX,
   PAVRA_FAMILY_ROOM_WORKERS_MAX,
   PAVRA_FAMILY_ROOMS_MAX,
@@ -60,6 +61,7 @@ import {
   PAVRA_FAMILY_OWNER_NAME,
   buildMentionCandidates,
   canonicalDmPairKey,
+  encodedUtf8Bytes,
   formatMessagePreview,
   hasRoomWorkerNameCollision,
   paginateRoomMessages,
@@ -249,7 +251,9 @@ function projectRoomSummary(
   const projectedWorkers = projectRoomWorkersForViewer(room.workers, options);
   const lastMessagePreview =
     options.viewerKind === "member"
-      ? redactFamilyMessagePreview(room.lastMessagePreview)
+      ? room.memberLastMessagePreview !== undefined
+        ? room.memberLastMessagePreview
+        : redactFamilyMessagePreview(room.lastMessagePreview)
       : room.lastMessagePreview;
   return {
     id: room.id,
@@ -589,6 +593,34 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const broadcastRoomUpsert = (
+    targetActorIds: ReadonlySet<PavraFamilyHumanActorId>,
+    room: StoredFamilyChatRoom,
+  ): void => {
+    if (targetActorIds.has("owner")) {
+      for (const subscriber of ownerSubscribers) {
+        Queue.offerUnsafe(subscriber.queue, {
+          type: "room.upsert",
+          room: projectRoomSummary(room, {
+            viewerKind: "owner",
+            supportsWorkers: subscriber.supportsWorkers,
+          }),
+        });
+      }
+    }
+    for (const { handle } of activeWsByDevice.values()) {
+      if (targetActorIds.has(handle.memberId)) {
+        handle.sendEvent({
+          type: "room.upsert",
+          room: projectRoomSummary(room, {
+            viewerKind: "member",
+            supportsWorkers: handle.supportsWorkers === true,
+          }),
+        });
+      }
+    }
+  };
+
   const broadcastDirectory = (directory: readonly PavraFamilyDirectoryEntry[]): void => {
     const event: PavraFamilyChatOwnerEvent = {
       type: "directory.updated",
@@ -769,7 +801,7 @@ const make = Effect.gen(function* () {
       | {
           readonly kind: "upsert";
           readonly targets: ReadonlySet<PavraFamilyHumanActorId>;
-          readonly room: PavraFamilyRoomSummary;
+          readonly room: StoredFamilyChatRoom;
         }
       | {
           readonly kind: "removed";
@@ -783,7 +815,6 @@ const make = Effect.gen(function* () {
         }
     > = [];
     const roomsToDelete: PavraFamilyRoomId[] = [];
-    const ownerRoomProjection = { viewerKind: "owner" as const, supportsWorkers: true };
 
     yield* withStoreLock(
       Effect.gen(function* () {
@@ -822,7 +853,7 @@ const make = Effect.gen(function* () {
               notifications.push({
                 kind: "upsert",
                 targets: new Set(activeRemaining),
-                room: projectRoomSummary(updated, ownerRoomProjection),
+                room: updated,
               });
             } else {
               nextRooms.push(room);
@@ -848,7 +879,7 @@ const make = Effect.gen(function* () {
               notifications.push({
                 kind: "upsert",
                 targets: new Set(remaining),
-                room: projectRoomSummary(updated, ownerRoomProjection),
+                room: updated,
               });
             }
             continue;
@@ -942,7 +973,7 @@ const make = Effect.gen(function* () {
     }
     for (const item of notifications) {
       if (item.kind === "upsert") {
-        broadcastRoomEvent(item.targets, { type: "room.upsert", room: item.room });
+        broadcastRoomUpsert(item.targets, item.room);
       } else if (item.kind === "invocation") {
         broadcastRoomEvent(item.targets, {
           type: "invocation.updated",
@@ -1073,7 +1104,8 @@ const make = Effect.gen(function* () {
                 authorKind: msg.author.kind,
                 authorName: msg.author.name,
                 text:
-                  hasFamilyMembersAtStart && msg.author.kind === "worker"
+                  hasFamilyMembersAtStart &&
+                  (msg.author.kind === "worker" || msg.author.kind === "pavra")
                     ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
                     : msg.text,
                 createdAt: msg.createdAt,
@@ -1168,9 +1200,12 @@ const make = Effect.gen(function* () {
               };
             }
 
+            const hasFamilyMembers = room.participantIds.some((id) => id !== "owner");
             const sanitizedReply =
               generationResult._tag === "Success"
-                ? sanitizeFamilyMessageText(generationResult.success)
+                ? hasFamilyMembers
+                  ? sanitizeAndRedactFamilyWorkerReply(generationResult.success)
+                  : sanitizeFamilyMessageText(generationResult.success)
                 : null;
             if (generationResult._tag === "Failure" || sanitizedReply === null) {
               const errorCode: PavraFamilyErrorCode =
@@ -1245,6 +1280,9 @@ const make = Effect.gen(function* () {
               lastSeq: replyMessage.seq,
               lastActivityAt: finishNowIso,
               lastMessagePreview: formatMessagePreview(sanitizedReply),
+              memberLastMessagePreview: formatMessagePreview(
+                sanitizeAndRedactFamilyWorkerReply(sanitizedReply) ?? "[redacted]",
+              ),
             };
             yield* writeIndex(input.coordinatorId, {
               ...index,
@@ -1255,7 +1293,7 @@ const make = Effect.gen(function* () {
               kind: "completed" as const,
               message: replyMessage,
               invocation: completedInvocation,
-              room: projectRoomSummary(updatedRoom, { viewerKind: "owner", supportsWorkers: true }),
+              room: updatedRoom,
               targets: new Set<PavraFamilyHumanActorId>(room.participantIds),
             };
           }),
@@ -1280,10 +1318,7 @@ const make = Effect.gen(function* () {
           type: "invocation.updated",
           invocation: settled.invocation,
         });
-        broadcastRoomEvent(settled.targets, {
-          type: "room.upsert",
-          room: settled.room,
-        });
+        broadcastRoomUpsert(settled.targets, settled.room);
       }),
     );
   });
@@ -1399,7 +1434,8 @@ const make = Effect.gen(function* () {
                 authorKind: msg.author.kind,
                 authorName: msg.author.name,
                 text:
-                  hasFamilyMembersAtStart && msg.author.kind === "worker"
+                  hasFamilyMembersAtStart &&
+                  (msg.author.kind === "worker" || msg.author.kind === "pavra")
                     ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
                     : msg.text,
                 createdAt: msg.createdAt,
@@ -1624,6 +1660,9 @@ const make = Effect.gen(function* () {
               lastSeq: replyMessage.seq,
               lastActivityAt: finishNowIso,
               lastMessagePreview: formatMessagePreview(sanitizedReply),
+              memberLastMessagePreview: formatMessagePreview(
+                sanitizeAndRedactFamilyWorkerReply(sanitizedReply) ?? "[redacted]",
+              ),
             };
             yield* writeIndex(input.coordinatorId, {
               ...index,
@@ -1634,14 +1673,30 @@ const make = Effect.gen(function* () {
               kind: "completed" as const,
               message: replyMessage,
               invocation: completedInvocation,
-              room: projectRoomSummary(updatedRoom, { viewerKind: "owner", supportsWorkers: true }),
+              room: updatedRoom,
               targets: new Set<PavraFamilyHumanActorId>(room.participantIds),
             };
           }),
         ).pipe(Effect.orElseSucceed(() => null));
 
-        if (!settled) return;
+        if (!settled) {
+          // Store lock/persistence failed before room reply was committed: do NOT acknowledge;
+          // clear `silentReturnKey` so the worker's real outcome recovers to owner personal chat.
+          if (workerBridge.clearSilentReturnKeys) {
+            yield* workerBridge
+              .clearSilentReturnKeys([{ workerId: input.workerId, requestId: workerRequestId }])
+              .pipe(Effect.ignore);
+          }
+          return;
+        }
         if (settled.kind === "failed") {
+          // Room reply was not persisted (e.g., revoked permission or worker removed): clear
+          // `silentReturnKey` without acknowledging so any real worker outcome reaches owner chat.
+          if (workerBridge.clearSilentReturnKeys) {
+            yield* workerBridge
+              .clearSilentReturnKeys([{ workerId: input.workerId, requestId: workerRequestId }])
+              .pipe(Effect.ignore);
+          }
           if (settled.targets) {
             broadcastRoomEvent(settled.targets, {
               type: "invocation.updated",
@@ -1649,6 +1704,15 @@ const make = Effect.gen(function* () {
             });
           }
           return;
+        }
+        // Only acknowledge room delivery AFTER `familyChatStore` has durably persisted the reply!
+        if (workerBridge.acknowledgeRoomWorkerDelivery) {
+          yield* workerBridge
+            .acknowledgeRoomWorkerDelivery({
+              workerId: input.workerId,
+              requestId: workerRequestId,
+            })
+            .pipe(Effect.ignore);
         }
         broadcastRoomEvent(settled.targets, {
           type: "message.created",
@@ -1659,10 +1723,7 @@ const make = Effect.gen(function* () {
           type: "invocation.updated",
           invocation: settled.invocation,
         });
-        broadcastRoomEvent(settled.targets, {
-          type: "room.upsert",
-          room: settled.room,
-        });
+        broadcastRoomUpsert(settled.targets, settled.room);
       }),
     );
   });
@@ -1686,7 +1747,6 @@ const make = Effect.gen(function* () {
     const directory = projectDirectory(members);
     const directoryById = new Map(directory.map((entry) => [entry.id, entry]));
     const activeActorIds = new Set<PavraFamilyHumanActorId>(directory.map((entry) => entry.id));
-    const ownerBroadcastProjection = { viewerKind: "owner" as const, supportsWorkers: true };
 
     if (caller.kind === "member") {
       const activeMember = members.find((entry) => entry.id === caller.actorId);
@@ -1781,34 +1841,78 @@ const make = Effect.gen(function* () {
               return yield* fail("denied");
             }
             const roomData = yield* readRoomData(network.id, room.id);
+            const roomDetail = projectRoomDetail(room, index, directory, caller.actorId, {
+              supportsWorkers,
+              pavraDisplayName,
+            });
+            const roomInvocations = index.invocations.filter(
+              (invocation) =>
+                invocation.roomId === room.id &&
+                (supportsWorkers || invocation.targetKind !== "worker"),
+            );
+            const activeRoomInvocations = roomInvocations
+              .filter(
+                (invocation) => invocation.status === "queued" || invocation.status === "running",
+              )
+              .slice(-PAVRA_FAMILY_PAGE_MAX);
+            const baseEnvelopeBytes = encodedUtf8Bytes({
+              command: "getMessages",
+              room: roomDetail,
+              messages: [],
+              invocations: activeRoomInvocations,
+              hasMore: true,
+              nextBeforeSeq: roomData.nextSeq,
+            });
+            // Project BEFORE enforcing `PAVRA_FAMILY_PAGE_MAX_BYTES` so redaction expansion
+            // (e.g. short paths -> `[redacted path]`) can never exceed the 256 KiB page cap.
             const page = paginateRoomMessages(roomData.messages, {
               beforeSeq: command.beforeSeq,
               limit: command.limit,
-            });
-            const pageMessageIds = new Set(page.messages.map((msg) => msg.id));
-            const invocations = index.invocations
-              .filter(
-                (invocation) =>
-                  invocation.roomId === room.id &&
-                  (supportsWorkers || invocation.targetKind !== "worker") &&
-                  (invocation.status === "queued" ||
-                    invocation.status === "running" ||
-                    pageMessageIds.has(invocation.triggerMessageId)),
-              )
-              .slice(-PAVRA_FAMILY_PAGE_MAX);
-            return {
-              command: "getMessages" as const,
-              room: projectRoomDetail(room, index, directory, caller.actorId, {
-                supportsWorkers,
-                pavraDisplayName,
-              }),
-              messages: page.messages.map((msg) =>
+              maxBytes: Math.max(1, PAVRA_FAMILY_PAGE_MAX_BYTES - baseEnvelopeBytes),
+              projectMessage: (msg) =>
                 projectFamilyMessageForViewer(msg, { viewerKind: caller.kind, supportsWorkers }),
-              ),
-              invocations,
-              hasMore: page.hasMore,
-              nextBeforeSeq: page.nextBeforeSeq,
+            });
+            let messages = [...page.messages];
+            let hasMore = page.hasMore;
+            const buildInvocationsForMessages = (selected: readonly PavraFamilyMessage[]) => {
+              const selectedIds = new Set(selected.map((msg) => msg.id));
+              return roomInvocations
+                .filter(
+                  (invocation) =>
+                    invocation.status === "queued" ||
+                    invocation.status === "running" ||
+                    selectedIds.has(invocation.triggerMessageId),
+                )
+                .slice(-PAVRA_FAMILY_PAGE_MAX);
             };
+            let invocations = buildInvocationsForMessages(messages);
+            let nextBeforeSeq = hasMore && messages.length > 0 ? messages[0]!.seq : null;
+            let response = {
+              command: "getMessages" as const,
+              room: roomDetail,
+              messages,
+              invocations,
+              hasMore,
+              nextBeforeSeq,
+            };
+            while (
+              messages.length > 1 &&
+              encodedUtf8Bytes(response) > PAVRA_FAMILY_PAGE_MAX_BYTES
+            ) {
+              messages = messages.slice(1);
+              hasMore = true;
+              invocations = buildInvocationsForMessages(messages);
+              nextBeforeSeq = messages[0]!.seq;
+              response = {
+                command: "getMessages" as const,
+                room: roomDetail,
+                messages,
+                invocations,
+                hasMore,
+                nextBeforeSeq,
+              };
+            }
+            return response;
           }),
         );
       }
@@ -1893,10 +1997,7 @@ const make = Effect.gen(function* () {
           }),
         );
         if (created.created) {
-          broadcastRoomEvent(new Set(created.room.participantIds), {
-            type: "room.upsert",
-            room: projectRoomSummary(created.room, ownerBroadcastProjection),
-          });
+          broadcastRoomUpsert(new Set(created.room.participantIds), created.room);
         }
         return { command: "createDm" as const, room: created.detail };
       }
@@ -1952,10 +2053,7 @@ const make = Effect.gen(function* () {
             };
           }),
         );
-        broadcastRoomEvent(new Set(created.room.participantIds), {
-          type: "room.upsert",
-          room: projectRoomSummary(created.room, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(new Set(created.room.participantIds), created.room);
         return { command: "createGroup" as const, room: created.detail };
       }
 
@@ -2029,10 +2127,7 @@ const make = Effect.gen(function* () {
             };
           }),
         );
-        broadcastRoomEvent(new Set(created.room.participantIds), {
-          type: "room.upsert",
-          room: projectRoomSummary(created.room, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(new Set(created.room.participantIds), created.room);
         return { command: "createTopic" as const, room: created.detail };
       }
 
@@ -2237,8 +2332,10 @@ const make = Effect.gen(function* () {
               },
               activeTriggerIds,
             );
+            const { memberLastMessagePreview: _clearedMemberPreview, ...roomWithoutMemberPreview } =
+              room;
             const updatedRoom: StoredFamilyChatRoom = {
-              ...room,
+              ...roomWithoutMemberPreview,
               lastSeq: seq,
               lastActivityAt: nowIso,
               lastMessagePreview: formatMessagePreview(command.text),
@@ -2265,10 +2362,7 @@ const make = Effect.gen(function* () {
             message: persisted.message,
             invocation: persisted.invocation,
           });
-          broadcastRoomEvent(targets, {
-            type: "room.upsert",
-            room: projectRoomSummary(persisted.room, ownerBroadcastProjection),
-          });
+          broadcastRoomUpsert(targets, persisted.room);
           if (persisted.invocation !== null) {
             if (persisted.invocation.targetKind === "worker" && persisted.invocation.workerId) {
               const workerInvocationId = persisted.invocation.id;
@@ -2512,10 +2606,7 @@ const make = Effect.gen(function* () {
               invocation: failedInv,
             });
           }
-          broadcastRoomEvent(remainingTargets, {
-            type: "room.upsert",
-            room: projectRoomSummary(outcome.updatedRoom, ownerBroadcastProjection),
-          });
+          broadcastRoomUpsert(remainingTargets, outcome.updatedRoom);
         }
         return { command: "leaveRoom" as const, roomId: command.roomId };
       }
@@ -2619,7 +2710,6 @@ const make = Effect.gen(function* () {
     const directory = projectDirectory(members);
     const directoryById = new Map(directory.map((entry) => [entry.id, entry]));
     const activeActorIds = new Set<PavraFamilyHumanActorId>(directory.map((entry) => entry.id));
-    const ownerBroadcastProjection = { viewerKind: "owner" as const, supportsWorkers: true };
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
     const nowIso = DateTime.formatIso(now);
@@ -2654,10 +2744,7 @@ const make = Effect.gen(function* () {
             };
           }),
         );
-        broadcastRoomEvent(new Set(updated.room.participantIds), {
-          type: "room.upsert",
-          room: projectRoomSummary(updated.room, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(new Set(updated.room.participantIds), updated.room);
         return { command: "setAssistantEnabled" as const, room: updated.detail };
       }
 
@@ -2700,7 +2787,10 @@ const make = Effect.gen(function* () {
                   (invocation.status === "queued" || invocation.status === "running"),
               );
             const needsPreviewRedactionCheck =
-              !hadNonOwnerMembers && nowHasNonOwnerMembers && room.lastSeq > 0;
+              !hadNonOwnerMembers &&
+              nowHasNonOwnerMembers &&
+              room.lastSeq > 0 &&
+              room.memberLastMessagePreview === undefined;
             const roomDataForUpdate =
               needsRemovedMemberScan || needsPreviewRedactionCheck
                 ? yield* readRoomData(network.id, room.id)
@@ -2712,11 +2802,13 @@ const make = Effect.gen(function* () {
                   .map((msg) => msg.id),
               );
             }
-            let nextLastMessagePreview = room.lastMessagePreview;
+            // Preserve owner's stored `room.lastMessagePreview`; lazily populate member-safe
+            // `memberLastMessagePreview` (in `workers-index.json`) from full worker/pavra text.
+            let nextMemberLastMessagePreview = room.memberLastMessagePreview;
             if (needsPreviewRedactionCheck && roomDataForUpdate !== null) {
               const lastMsg = roomDataForUpdate.messages.at(-1);
-              if (lastMsg?.author.kind === "worker") {
-                nextLastMessagePreview = formatMessagePreview(
+              if (lastMsg?.author.kind === "worker" || lastMsg?.author.kind === "pavra") {
+                nextMemberLastMessagePreview = formatMessagePreview(
                   sanitizeAndRedactFamilyWorkerReply(lastMsg.text) ?? "[redacted]",
                 );
               }
@@ -2724,7 +2816,9 @@ const make = Effect.gen(function* () {
             const nextRoom: StoredFamilyChatRoom = {
               ...(ownerRemains ? room : roomWithoutWorkers),
               participantIds: [...command.participantIds],
-              lastMessagePreview: nextLastMessagePreview,
+              ...(nextMemberLastMessagePreview !== undefined
+                ? { memberLastMessagePreview: nextMemberLastMessagePreview }
+                : {}),
               // Reset assistantEnabled=false and detach all workers whenever owner is removed from group.
               assistantEnabled: ownerRemains ? room.assistantEnabled : false,
             };
@@ -2791,10 +2885,7 @@ const make = Effect.gen(function* () {
             invocation: failedInv,
           });
         }
-        broadcastRoomEvent(remainingTargets, {
-          type: "room.upsert",
-          room: projectRoomSummary(updated.nextRoom, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(remainingTargets, updated.nextRoom);
         return {
           command: "updateGroupParticipants" as const,
           roomId: command.roomId,
@@ -2959,10 +3050,7 @@ const make = Effect.gen(function* () {
           }),
         );
 
-        broadcastRoomEvent(new Set(created.room.participantIds), {
-          type: "room.upsert",
-          room: projectRoomSummary(created.room, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(new Set(created.room.participantIds), created.room);
         return { command: "shareSideChat" as const, room: created.detail };
       }
 
@@ -3059,10 +3147,7 @@ const make = Effect.gen(function* () {
             };
           }),
         );
-        broadcastRoomEvent(new Set(updated.room.participantIds), {
-          type: "room.upsert",
-          room: projectRoomSummary(updated.room, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(new Set(updated.room.participantIds), updated.room);
         return { command: "addRoomWorker" as const, room: updated.detail };
       }
 
@@ -3133,10 +3218,7 @@ const make = Effect.gen(function* () {
             invocation: failedInv,
           });
         }
-        broadcastRoomEvent(targets, {
-          type: "room.upsert",
-          room: projectRoomSummary(updated.room, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(targets, updated.room);
         return { command: "removeRoomWorker" as const, room: updated.detail };
       }
 
@@ -3229,10 +3311,7 @@ const make = Effect.gen(function* () {
             invocation: failedInv,
           });
         }
-        broadcastRoomEvent(targets, {
-          type: "room.upsert",
-          room: projectRoomSummary(updated.room, ownerBroadcastProjection),
-        });
+        broadcastRoomUpsert(targets, updated.room);
         return { command: "setRoomWorkerPermissions" as const, room: updated.detail };
       }
     }
@@ -3280,18 +3359,32 @@ const make = Effect.gen(function* () {
           readonly workerId: string;
           readonly requestId: string;
         }>,
+        pendingSilentReturnCleanupKeys: [] as ReadonlyArray<{
+          readonly workerId: string;
+          readonly requestId: string;
+        }>,
         prunedOrphanWorkerFiles: 0,
       })),
     );
-    if (workerBridge?.clearSilentReturnKeys && result.failedWorkerInvocations.length > 0) {
-      yield* workerBridge
-        .clearSilentReturnKeys(
-          result.failedWorkerInvocations.map(({ workerId, requestId }) => ({
-            workerId,
-            requestId,
-          })),
-        )
-        .pipe(Effect.ignore);
+    if (workerBridge?.clearSilentReturnKeys && result.pendingSilentReturnCleanupKeys.length > 0) {
+      const cleared = yield* workerBridge
+        .clearSilentReturnKeys(result.pendingSilentReturnCleanupKeys)
+        .pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+      if (cleared) {
+        yield* withStoreLock(
+          Effect.tryPromise({
+            try: () =>
+              store.acknowledgeSilentReturnCleanupKeys(
+                network.id,
+                result.pendingSilentReturnCleanupKeys,
+              ),
+            catch: mapStoreError,
+          }),
+        ).pipe(Effect.ignore);
+      }
     }
     return result.count;
   });

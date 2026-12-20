@@ -734,4 +734,185 @@ describe("familyChatLogic", () => {
     expect(memberLegacy.text).toContain("[redacted path]");
     expect(memberLegacy.text).toContain("[redacted secret]");
   });
+
+  it("eliminates invisible format-character redaction bypasses (\\u2060, \\u200D, \\u180E, \\u034F, \\uFE0F) while preserving legitimate emoji ZWJ sequences (P1-2)", () => {
+    // Word Joiner (U+2060), ZWJ (U+200D), Mongolian Vowel Separator (U+180E), CGJ (U+034F), VS16 (U+FE0F)
+    // inserted inside tokens or paths MUST NEVER bypass redaction.
+    const bypassCases = [
+      {
+        input: "ghp_\u20601234567890abcdefghijklmnop",
+        forbidden: ["ghp_", "1234567890"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "ghp_\u200d1234567890abcdefghijklmnop",
+        forbidden: ["ghp_", "1234567890"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "ghp_\u180e1234567890abcdefghijklmnop",
+        forbidden: ["ghp_", "1234567890"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "sk-\u034fproj-abcdefghijklmnopqrstuvwxyz123456",
+        forbidden: ["sk-", "abcdefgh"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "ghp_\ufe0f1234567890abcdefghijklmnop",
+        forbidden: ["ghp_", "1234567890"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "ghp_\u{e0100}1234567890abcdefghijklmnop",
+        forbidden: ["ghp_", "1234567890"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "ghp_\u20621234567890abcdefghijklmnop",
+        forbidden: ["ghp_", "1234567890"],
+        expectTag: "[redacted secret]",
+      },
+      {
+        input: "/Us\u2060ers/alice/key",
+        forbidden: ["alice/key", "/Us"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "/Us\u200ders/alice/key",
+        forbidden: ["alice/key", "/Us"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "/Us\u180eers/alice/key",
+        forbidden: ["alice/key", "/Us"],
+        expectTag: "[redacted path]",
+      },
+      {
+        input: "https://alice:\u2060supersecret@example.com/ok",
+        forbidden: ["supersecret"],
+        expectTag: "https://[redacted]@example.com/ok",
+      },
+      {
+        input: "Bearer \u200dsuperSecretBearerToken999999",
+        forbidden: ["superSecretBearerToken999999"],
+        expectTag: "[redacted]",
+      },
+      { input: "password: \u2060hunter\u200d2", forbidden: ["hunter"], expectTag: "[redacted]" },
+    ] as const;
+
+    for (const tc of bypassCases) {
+      const redacted = redactFamilyWorkerReply(tc.input);
+      for (const piece of tc.forbidden) {
+        expect(redacted).not.toContain(piece);
+      }
+      expect(redacted).toContain(tc.expectTag);
+
+      const sanitizedAndRedacted = sanitizeAndRedactFamilyWorkerReply(tc.input);
+      expect(sanitizedAndRedacted).not.toBeNull();
+      for (const piece of tc.forbidden) {
+        expect(sanitizedAndRedacted!).not.toContain(piece);
+      }
+      expect(sanitizedAndRedacted!).toContain(tc.expectTag);
+    }
+
+    // Legitimate emoji ZWJ sequences in ordinary text MUST remain 100% intact.
+    const familyEmojiText = "Family 👨‍👩‍👧‍👦 checked src/app.ts and ❤️ the result!";
+    expect(redactFamilyWorkerReply(familyEmojiText)).toBe(familyEmojiText);
+    expect(sanitizeAndRedactFamilyWorkerReply(familyEmojiText)).toBe(familyEmojiText);
+
+    // Mixed text: emoji ZWJ outside secret/path stays intact while obfuscated secret & path are redacted.
+    const mixed =
+      "Family 👨‍👩‍👧‍👦 found ghp_\u200d1234567890abcdefghijklmnop at /Us\u2060ers/alice/key and /Us\u180eers/bob/secret";
+    const redactedMixed = sanitizeAndRedactFamilyWorkerReply(mixed);
+    expect(redactedMixed).toBe(
+      "Family 👨‍👩‍👧‍👦 found [redacted secret] at [redacted path] and [redacted path]",
+    );
+  });
+
+  it("redacts @Pavra messages for member viewers on both modern and legacy paths while keeping owner view intact (P1-1)", () => {
+    const pavraMsg: PavraFamilyMessage = {
+      id: "11111111-1111-4111-8111-111111111198",
+      roomId: ROOM_ID,
+      seq: 3,
+      clientMessageId: null,
+      author: {
+        kind: "pavra",
+        id: "pavra",
+        name: "Pavra",
+        avatar: null,
+      },
+      text: "Repeating worker note: ghp_\u20601234567890abcdefghijklmnop at /Users/alice/key",
+      mentions: [],
+      replyToMessageId: null,
+      invocationId: null,
+      createdAt: "2026-12-20T12:00:00.000Z",
+    };
+
+    const ownerView = projectFamilyMessageForViewer(pavraMsg, {
+      viewerKind: "owner",
+      supportsWorkers: true,
+    });
+    expect(ownerView.text).toBe(pavraMsg.text);
+
+    for (const supportsWorkers of [true, false]) {
+      const memberView = projectFamilyMessageForViewer(pavraMsg, {
+        viewerKind: "member",
+        supportsWorkers,
+      });
+      expect(memberView.author.kind).toBe("pavra");
+      expect(memberView.text).not.toContain("ghp_");
+      expect(memberView.text).not.toContain("1234567890");
+      expect(memberView.text).not.toContain("/Users/alice");
+      expect(memberView.text).toContain("[redacted secret]");
+      expect(memberView.text).toContain("[redacted path]");
+    }
+  });
+
+  it("paginates against projected message sizes so redaction expansion never exceeds PAVRA_FAMILY_PAGE_MAX_BYTES (P3-2)", () => {
+    const WORKER_ID = "d".repeat(64);
+    // Each short path `~/.ssh/a` is 8 chars raw -> `[redacted path]` is 15 chars (+7 chars each).
+    // 500 copies * 9 chars = 4,500 chars raw (~235 KiB for 50 messages -> fits raw!),
+    // but expands to 500 * 16 = 8,000 chars projected (~410 KiB for 50 messages -> exceeds 256 KiB!).
+    const shortPathBurst = Array.from({ length: 500 }, () => "~/.ssh/a").join(" ");
+    const messages: PavraFamilyMessage[] = Array.from({ length: 50 }, (_, idx) => ({
+      id: `55555555-5555-4555-8555-${(idx + 1).toString(16).padStart(12, "0")}`,
+      roomId: ROOM_ID,
+      seq: idx + 1,
+      clientMessageId: null,
+      author: {
+        kind: "worker",
+        id: WORKER_ID,
+        name: "coder",
+        avatar: null,
+        machineName: "OwnerMac",
+      },
+      text: shortPathBurst,
+      mentions: [],
+      replyToMessageId: null,
+      invocationId: null,
+      createdAt: "2026-12-20T12:00:00.000Z",
+    }));
+
+    // Raw 50 messages fit within 256 KiB.
+    expect(new TextEncoder().encode(JSON.stringify(messages)).byteLength).toBeLessThan(
+      PAVRA_FAMILY_PAGE_MAX_BYTES,
+    );
+
+    const memberPage = paginateRoomMessages(messages, {
+      limit: 50,
+      projectMessage: (msg) =>
+        projectFamilyMessageForViewer(msg, { viewerKind: "member", supportsWorkers: true }),
+    });
+    expect(memberPage.messages.length).toBeLessThan(50);
+    expect(memberPage.messages.length).toBeGreaterThan(0);
+    expect(memberPage.hasMore).toBe(true);
+    expect(memberPage.nextBeforeSeq).toBe(memberPage.messages[0]!.seq);
+    expect(
+      new TextEncoder().encode(JSON.stringify(memberPage.messages)).byteLength,
+    ).toBeLessThanOrEqual(PAVRA_FAMILY_PAGE_MAX_BYTES);
+    expect(memberPage.messages[0]!.text).toContain("[redacted path]");
+    expect(memberPage.messages[0]!.text).not.toContain("~/.ssh/a");
+  });
 });

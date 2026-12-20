@@ -8310,7 +8310,10 @@ it.effect(
           (m) => m.threadId === personal.threadId,
         );
         expect(noticesAfterMemberLateFinish.length).toBe(noticesBeforeMemberTimeout + 1);
-        expect(noticesAfterMemberLateFinish.at(-1)?.text).toContain('"status":"cancelled"');
+        expect(noticesAfterMemberLateFinish.at(-1)?.text).toContain('"status":"completed"');
+        expect(noticesAfterMemberLateFinish.at(-1)?.text).toContain(
+          "Member timed-out worker finished edits anyway",
+        );
 
         // 3. [P3-1] `cancelRoomWorker` / `localDirectCancel` bound to `expectedRequestKey` no-ops
         //    atomically if a newer turn has already started!
@@ -8424,6 +8427,553 @@ it.effect(
         );
         expect(noticesAfterRestart.length).toBe(noticesBeforeRestart + 1);
         expect(noticesAfterRestart.at(-1)?.text).toContain("Post-restart completed worker report");
+      }),
+    ),
+);
+
+it.effect(
+  "enforces Phase 2 sign-off fixes: inconclusive older-gen cancel while pending (P2-1), fenced remote directCancel + 2.12.0 precheck (P2-2), completed-before-cancel status & deliverables preservation (P2-3), and recoverable delivery until acknowledgeRoomWorkerDelivery (P2-4)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkRepoDir = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-p2-signoff-repo-")),
+          ),
+          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+        );
+        const sparkProjId = ProjectId.make("proj-spark-p2-signoff");
+        const macProjId = ProjectId.make("proj-mac-p2-signoff");
+        const legacyMacProjId = ProjectId.make("proj-legacy-mac-p2-signoff");
+        const macSecret = "b1".repeat(32);
+        const legacyMacSecret = "b2".repeat(32);
+
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          coordinatorGrantsV2: true,
+          projects: [sparkProjId],
+          members: [
+            { name: "MacCapable", secretHex: macSecret },
+            { name: "MacLegacy212", secretHex: legacyMacSecret },
+          ],
+        });
+        const macId = coordinatorNetwork.members[0]!.id;
+        const legacyMacId = coordinatorNetwork.members[1]!.id;
+        const capableMacNetwork = buildNetwork({
+          role: "member",
+          name: "MacCapable",
+          secretHex: macSecret,
+          coordinatorDigest: "b4".repeat(32),
+          projects: [macProjId],
+        });
+        const legacyMacNetwork = buildNetwork({
+          role: "member",
+          name: "MacLegacy212",
+          secretHex: legacyMacSecret,
+          coordinatorDigest: "b5".repeat(32),
+          projects: [legacyMacProjId],
+        });
+
+        const capableMember = yield* makeHarness({
+          network: capableMacNetwork,
+          supervisorBinding: null,
+          projects: [
+            { id: macProjId, title: "Capable Mac Repo", deletedAt: null, archivedAt: null },
+          ],
+        });
+        const legacyMember = yield* makeHarness({
+          network: legacyMacNetwork,
+          supervisorBinding: null,
+          projects: [
+            { id: legacyMacProjId, title: "Legacy Mac Repo", deletedAt: null, archivedAt: null },
+          ],
+        });
+
+        let dropCapableDirectSendOnce: string | null = null;
+        let savedDroppedDirectSendBody: string | null = null;
+        const capableDirectCancelPayloads: Array<{
+          readonly id: string;
+          readonly expectedRequestKey?: string;
+        }> = [];
+        let legacyDirectCancelCount = 0;
+
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProjId,
+              title: "Spark Signoff Repo",
+              workspaceRoot: sparkRepoDir,
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          peerSender: (peer, body) =>
+            Effect.gen(function* () {
+              const req = decodeJson(body) as {
+                readonly action: string;
+                readonly id?: string;
+                readonly requestId?: string;
+                readonly expectedRequestKey?: string;
+              };
+              if (peer.id === macId) {
+                if (
+                  req.action === "directSend" &&
+                  dropCapableDirectSendOnce !== null &&
+                  req.requestId === dropCapableDirectSendOnce
+                ) {
+                  dropCapableDirectSendOnce = null;
+                  savedDroppedDirectSendBody = body;
+                  return yield* new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Target machine is offline or unreachable.",
+                  });
+                }
+                if (req.action === "directCancel") {
+                  capableDirectCancelPayloads.push({
+                    id: req.id ?? "",
+                    ...(req.expectedRequestKey !== undefined
+                      ? { expectedRequestKey: req.expectedRequestKey }
+                      : {}),
+                  });
+                }
+                return yield* capableMember.engine.receive(body);
+              }
+              // Legacy 2.12.0 peer: omits `directCancelFenced` and `roomWorkerPrompts` in
+              // capabilities and STRICTLY rejects `expectedRequestKey` on `directCancel`.
+              if (req.action === "capabilities") {
+                return encodeJson({
+                  ok: true,
+                  directWorkers: true,
+                  machineNotes: true,
+                  probe: true,
+                });
+              }
+              if (req.action === "directCancel") {
+                expect(req.expectedRequestKey).toBeUndefined();
+                legacyDirectCancelCount += 1;
+              }
+              return yield* legacyMember.engine.receive(body);
+            }),
+        });
+
+        const personal = coordinator.personalBinding!;
+        const bridge = coordinator.engine.familyWorkerBridge;
+
+        const settleInitial = (
+          harness: typeof coordinator,
+          worker: { readonly threadId: ThreadId },
+          msgId: string,
+        ) => {
+          const thread = harness.threads.get(worker.threadId)!;
+          thread.runs[0] = { ...thread.runs[0]!, status: "completed" };
+          thread.messages.push({
+            id: MessageId.make(msgId),
+            threadId: thread.id,
+            runId: thread.runs[0]!.id,
+            nodeId: null,
+            role: "assistant",
+            text: "Initial done.",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+            updatedAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+          });
+        };
+
+        const localWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProjId,
+            requestId: "disp-local-signoff",
+            workerName: "local-signoff",
+            text: "Init local signoff worker",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+        const capableRemoteWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: macId,
+            projectId: macProjId,
+            requestId: "disp-capable-signoff",
+            workerName: "capable-signoff",
+            text: "Init capable remote worker",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+        const legacyRemoteWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: legacyMacId,
+            projectId: legacyMacProjId,
+            requestId: "disp-legacy-signoff",
+            workerName: "legacy-signoff",
+            text: "Init legacy 2.12.0 remote worker",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        settleInitial(coordinator, localWorker, "init-local-signoff");
+        settleInitial(capableMember, capableRemoteWorker, "init-capable-signoff");
+        settleInitial(legacyMember, legacyRemoteWorker, "init-legacy-signoff");
+        yield* capableMember.engine.tick;
+        yield* legacyMember.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const awaitWorkerWorking = (workerId: string) =>
+          coordinator.engine.subscribe(personal.threadId).pipe(
+            Stream.filter((tasks) =>
+              tasks.some((task) => task.id === workerId && task.status === "working"),
+            ),
+            Stream.runHead,
+          );
+
+        // 1. [P2-1] Transient directSend failure clears inFlightDirectSends before cancelRoomWorker;
+        //    an older-gen reply while pendingSendKey is unresolved MUST stay inconclusive.
+        const p21ReqId = "family-room-p21-delayed-commit";
+        dropCapableDirectSendOnce = p21ReqId;
+        let p21TimedOutRes: { readonly confirmedTerminal: boolean } | null = null;
+        let p21SettledFired = false;
+
+        const p21Outcome = yield* Effect.result(
+          bridge.invokeRoomWorker({
+            workerId: capableRemoteWorker.taskId,
+            requestId: p21ReqId,
+            prompt: "Delayed commit member prompt",
+            roomTrigger: { authorKind: "member", roomTitle: "Family Ops" },
+            onTimedOut: (res) => {
+              p21TimedOutRes = res;
+            },
+            onSettled: () => {
+              p21SettledFired = true;
+            },
+          }),
+        );
+        expect(Result.isFailure(p21Outcome)).toBe(true);
+        // MUST stay inconclusive (`confirmedTerminal: false`), NOT falsely confirmed!
+        expect(p21TimedOutRes).toEqual({ confirmedTerminal: false });
+        expect(p21SettledFired).toBe(false);
+        expect(savedDroppedDirectSendBody).not.toBeNull();
+
+        // Now the delayed `directSend` actually commits on the remote peer!
+        yield* capableMember.engine.receive(savedDroppedDirectSendBody!);
+        yield* coordinator.engine.tick;
+        // Coordinator adopted the delayed send -> worker is working; watcher STILL active!
+        expect((yield* bridge.getAttachableWorker(capableRemoteWorker.taskId))?.status).toBe(
+          "working",
+        );
+        expect(p21SettledFired).toBe(false);
+
+        // Retry `cancelRoomWorker` now catches and cancels the late-committed turn cleanly!
+        const p21RetryCancel = yield* bridge.cancelRoomWorker!({
+          workerId: capableRemoteWorker.taskId,
+          requestId: p21ReqId,
+        });
+        expect(p21RetryCancel).toEqual({ confirmedTerminal: false });
+        yield* capableMember.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(p21SettledFired).toBe(true);
+        expect((yield* bridge.getAttachableWorker(capableRemoteWorker.taskId))?.status).toBe(
+          "cancelled",
+        );
+
+        // 2. [P2-2] Capable peers fence directCancel with expectedRequestKey; 2.12.0 peers
+        //    precheck directStatus and abort if newer turn B is active.
+        const turnAReqId = "family-room-p22-turn-a";
+        const turnAKey = taskKey("direct-send", capableRemoteWorker.taskId, turnAReqId);
+        const turnBReqId = "owner-p22-turn-b";
+        const turnBKey = taskKey("direct-send", capableRemoteWorker.taskId, turnBReqId);
+        // Start owner turn B directly on the capable remote worker.
+        yield* coordinator.engine.run(personal.threadId, {
+          action: "send",
+          taskId: capableRemoteWorker.taskId,
+          requestId: turnBReqId,
+          text: "Owner newer turn B",
+        });
+        expect((yield* bridge.getAttachableWorker(capableRemoteWorker.taskId))?.status).toBe(
+          "working",
+        );
+        // Simulate a delayed fenced `directCancel` wire call for older turn A hitting capable member!
+        const fencedCancelReply = decodeJson(
+          yield* capableMember.engine.receive(
+            encodeJson({
+              action: "directCancel",
+              id: capableRemoteWorker.taskId,
+              expectedRequestKey: turnAKey,
+            }),
+          ),
+        ) as { readonly ok: boolean; readonly status?: string; readonly activeRequestKey?: string };
+        expect(fencedCancelReply.ok).toBe(true);
+        // Turn B stays `"working"` completely undisturbed!
+        expect(fencedCancelReply.status).toBe("working");
+        expect(fencedCancelReply.activeRequestKey).toBe(turnBKey);
+
+        // Verify coordinator's own `cancelRoomWorker` includes `expectedRequestKey` on capable peer.
+        expect(capableDirectCancelPayloads.some((p) => p.expectedRequestKey !== undefined)).toBe(
+          true,
+        );
+
+        // Finish turn B cleanly.
+        capableMember.setRunStatus(
+          capableRemoteWorker.threadId,
+          turnBKey,
+          "completed",
+          "Owner turn B completed cleanly",
+        );
+        yield* capableMember.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).at(-1)?.text,
+        ).toContain("Owner turn B completed cleanly");
+
+        // (2b) Legacy 2.12.0 peer without `directCancelFenced`: when a newer turn B is already
+        //      active on the legacy peer while coordinator still thinks turn A is pending/active,
+        //      `cancelRoomWorker` queries `directStatus` first and ABORTS without sending `directCancel`!
+        const legacyTurnAReqId = "family-room-p22-legacy-a";
+        const legacyTurnAKey = taskKey("direct-send", legacyRemoteWorker.taskId, legacyTurnAReqId);
+        const legacyTurnBReqId = "owner-p22-legacy-b";
+        const legacyTurnBKey = taskKey("direct-send", legacyRemoteWorker.taskId, legacyTurnBReqId);
+
+        const legacyAWorking = yield* awaitWorkerWorking(legacyRemoteWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const legacyAFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: legacyRemoteWorker.taskId,
+            requestId: legacyTurnAReqId,
+            prompt: "Legacy turn A",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(legacyAWorking);
+
+        // Complete turn A on the legacy member and start newer turn B directly on legacy member
+        // (before coordinator polls turn B!).
+        legacyMember.setRunStatus(legacyRemoteWorker.threadId, legacyTurnAKey, "completed", "A ok");
+        yield* legacyMember.engine.tick;
+        yield* legacyMember.engine.receive(
+          encodeJson({
+            action: "directSend",
+            id: legacyRemoteWorker.taskId,
+            requestId: legacyTurnBReqId,
+            text: "Newer turn B on 2.12.0 peer",
+          }),
+        );
+
+        const legacyCancelCountBefore = legacyDirectCancelCount;
+        const legacyCancelRes = yield* bridge.cancelRoomWorker!({
+          workerId: legacyRemoteWorker.taskId,
+          requestId: legacyTurnAReqId,
+        });
+        expect(legacyCancelRes).toEqual({ confirmedTerminal: true });
+        // MUST NOT have sent `directCancel` to the 2.12.0 peer because `directStatus` showed turn B!
+        expect(legacyDirectCancelCount).toBe(legacyCancelCountBefore);
+
+        // Verify turn B on the 2.12.0 peer is STILL `"working"`!
+        const legacyStatusAfter = decodeJson(
+          yield* legacyMember.engine.receive(
+            encodeJson({ action: "directStatus", id: legacyRemoteWorker.taskId }),
+          ),
+        ) as { readonly status: string; readonly activeRequestKey?: string };
+        expect(legacyStatusAfter.status).toBe("working");
+        expect(legacyStatusAfter.activeRequestKey).toBe(legacyTurnBKey);
+
+        // Finish turn B cleanly.
+        legacyMember.setRunStatus(
+          legacyRemoteWorker.threadId,
+          legacyTurnBKey,
+          "completed",
+          "Legacy turn B finished untouched",
+        );
+        yield* legacyMember.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* Fiber.join(legacyAFiber);
+
+        // 3. [P2-3] Completed-before-cancel preserves status, reply, and deliverables.
+        const p23ReqId = "family-room-p23-completed-with-deliverable";
+        const p23Key = taskKey("direct-send", localWorker.taskId, p23ReqId);
+        const noticesBeforeP23 = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        const p23Working = yield* awaitWorkerWorking(localWorker.taskId).pipe(Effect.forkScoped);
+        const p23Fiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: p23ReqId,
+            prompt: "Write deliverable before cancel",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(p23Working);
+
+        // Worker writes deliverable and finishes its native run BEFORE `cancelRoomWorker` arrives!
+        const outputDir = NodePath.join(sparkRepoDir, PAVRA_OUTPUT_DIR_NAME, localWorker.taskId);
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(outputDir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(outputDir, "edits.txt"), "Real edits done!\n");
+        });
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          p23Key,
+          "completed",
+          "Finished edits and wrote edits.txt before cancel",
+        );
+
+        const p23Cancel = yield* bridge.cancelRoomWorker!({
+          workerId: localWorker.taskId,
+          requestId: p23ReqId,
+        });
+        expect(p23Cancel).toEqual({ confirmedTerminal: true });
+        yield* coordinator.engine.tick;
+        yield* Fiber.join(p23Fiber);
+
+        const p23Notices = coordinator.sentMessages.filter((m) => m.threadId === personal.threadId);
+        expect(p23Notices.length).toBe(noticesBeforeP23 + 1);
+        expect(p23Notices.at(-1)?.text).toContain('"status":"completed"');
+        expect(p23Notices.at(-1)?.text).toContain(
+          "Finished edits and wrote edits.txt before cancel",
+        );
+        expect(p23Notices.at(-1)?.text).toContain('"deliveredFiles":["edits.txt"]');
+
+        // 4. [P2-4] Delivery remains recoverable until acknowledgeRoomWorkerDelivery:
+        //    (4a) Acknowledged turn stays silent; (4b) pre-ack crash/revocation recovers to owner.
+        const ackReqId = "family-room-p24-acked";
+        const ackKey = taskKey("direct-send", localWorker.taskId, ackReqId);
+        const noticesBeforeAck = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        const ackWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(Effect.forkScoped);
+        const ackFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: ackReqId,
+            prompt: "Acknowledged room turn",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(ackWorking);
+        coordinator.setRunStatus(localWorker.threadId, ackKey, "completed", "Acked room reply");
+        yield* coordinator.engine.tick;
+        expect(yield* Fiber.join(ackFiber)).toBe("Acked room reply");
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(noticesBeforeAck);
+
+        yield* bridge.acknowledgeRoomWorkerDelivery!({
+          workerId: localWorker.taskId,
+          requestId: ackReqId,
+        });
+        yield* bridge.clearSilentReturnKeys!([
+          { workerId: localWorker.taskId, requestId: ackReqId },
+        ]);
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(noticesBeforeAck);
+
+        // (4b-local) Crash AFTER local worker settles, BEFORE `acknowledgeRoomWorkerDelivery` ->
+        //            startup `clearSilentReturnKeys` recovers and delivers to owner personal chat!
+        const crashLocalReqId = "family-room-p24-crash-local";
+        const crashLocalKey = taskKey("direct-send", localWorker.taskId, crashLocalReqId);
+        const noticesBeforeCrashLocal = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        const crashLocalWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const crashLocalFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: crashLocalReqId,
+            prompt: "Local turn crashing before room store commit",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(crashLocalWorking);
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          crashLocalKey,
+          "completed",
+          "Recovered local outcome after pre-ack crash",
+        );
+        yield* coordinator.engine.tick;
+        expect(yield* Fiber.join(crashLocalFiber)).toBe(
+          "Recovered local outcome after pre-ack crash",
+        );
+        // Suppressed before ack/recovery:
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(noticesBeforeCrashLocal);
+
+        // Simulate crash before `acknowledgeRoomWorkerDelivery` -> startup calls `clearSilentReturnKeys`!
+        yield* bridge.clearSilentReturnKeys!([
+          { workerId: localWorker.taskId, requestId: crashLocalReqId },
+        ]);
+        yield* coordinator.engine.tick;
+        const noticesAfterCrashLocal = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        );
+        expect(noticesAfterCrashLocal.length).toBe(noticesBeforeCrashLocal + 1);
+        expect(noticesAfterCrashLocal.at(-1)?.text).toContain(
+          "Recovered local outcome after pre-ack crash",
+        );
+
+        // (4b-remote) Revocation AFTER remote worker settles, BEFORE `acknowledgeRoomWorkerDelivery` ->
+        //             `cancelRoomWorker` recovers and delivers to owner personal chat!
+        const revokeRemoteReqId = "family-room-p24-revoke-remote";
+        const revokeRemoteKey = taskKey(
+          "direct-send",
+          capableRemoteWorker.taskId,
+          revokeRemoteReqId,
+        );
+        const noticesBeforeRevokeRemote = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        const revokeRemoteWorking = yield* awaitWorkerWorking(capableRemoteWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const revokeRemoteFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: capableRemoteWorker.taskId,
+            requestId: revokeRemoteReqId,
+            prompt: "Remote turn revoked before room store commit",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(revokeRemoteWorking);
+        capableMember.setRunStatus(
+          capableRemoteWorker.threadId,
+          revokeRemoteKey,
+          "completed",
+          "Recovered remote outcome after pre-ack revocation",
+        );
+        yield* capableMember.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(yield* Fiber.join(revokeRemoteFiber)).toBe(
+          "Recovered remote outcome after pre-ack revocation",
+        );
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter((m) => m.threadId === personal.threadId).length,
+        ).toBe(noticesBeforeRevokeRemote);
+
+        // Revocation fires `cancelRoomWorker` before `acknowledgeRoomWorkerDelivery` -> owner receives it!
+        const revokeRemoteCancel = yield* bridge.cancelRoomWorker!({
+          workerId: capableRemoteWorker.taskId,
+          requestId: revokeRemoteReqId,
+        });
+        expect(revokeRemoteCancel).toEqual({ confirmedTerminal: true });
+        yield* coordinator.engine.tick;
+        const noticesAfterRevokeRemote = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        );
+        expect(noticesAfterRevokeRemote.length).toBe(noticesBeforeRevokeRemote + 1);
+        expect(noticesAfterRevokeRemote.at(-1)?.text).toContain(
+          "Recovered remote outcome after pre-ack revocation",
+        );
       }),
     ),
 );

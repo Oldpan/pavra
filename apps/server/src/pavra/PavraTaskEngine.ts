@@ -59,6 +59,7 @@ import {
 import {
   DIRECT_WORKER_FOLLOWUPS_MAX,
   PAVRA_TASK_DELIVERY_CHUNK_BYTES,
+  type DeliverySource,
   type DirectDispatchRequest,
   type DirectSendRequest,
   type DirectWorkerRecord,
@@ -474,6 +475,7 @@ export const make = Effect.gen(function* () {
       getAttachableWorker: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
       invokeRoomWorker: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
       cancelRoomWorker: () => Effect.succeed({ confirmedTerminal: true }),
+      acknowledgeRoomWorkerDelivery: () => Effect.void,
       clearSilentReturnKeys: () => Effect.void,
     };
     return PavraTaskEngine.of({
@@ -556,18 +558,21 @@ export const make = Effect.gen(function* () {
     readonly machineNotes: boolean;
     readonly probe: boolean;
     readonly roomWorkerPrompts: boolean;
+    readonly directCancelFenced: boolean;
   }
   const FULL_PEER_CAPABILITIES: PeerCapabilities = {
     directWorkers: true,
     machineNotes: true,
     probe: true,
     roomWorkerPrompts: false,
+    directCancelFenced: false,
   };
   const LEGACY_PEER_CAPABILITIES: PeerCapabilities = {
     directWorkers: false,
     machineNotes: false,
     probe: false,
     roomWorkerPrompts: false,
+    directCancelFenced: false,
   };
   const PEER_CAPABILITY_CACHE_TTL_MS = 60_000;
   const peerCapabilities = new Map<
@@ -1137,6 +1142,61 @@ export const make = Effect.gen(function* () {
     return directReplyOf(record);
   }, locked);
 
+  // Inspects a direct worker's ACTUAL native terminal outcome after `interruptDirectWorker`
+  // confirms all runs settled so a run that finished (`completed` or `failed`) before cancel
+  // took effect preserves its real status, reply text, and deliverables instead of falsely
+  // reporting `"cancelled"`.
+  const resolveActualCancelledOrFinishedOutcome = Effect.fn(
+    "Pavra.resolveActualCancelledOrFinishedOutcome",
+  )(function* (record: DirectWorkerRecord) {
+    if (!record.started) {
+      return {
+        done: true as const,
+        status: "cancelled" as const,
+        result: undefined as string | undefined,
+        deliveries: [] as readonly PavraTaskDelivery[],
+        deliverySources: [] as readonly DeliverySource[],
+      };
+    }
+    const progress = yield* native
+      .inspectDirectWorker(record)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (progress !== null && !progress.done) {
+      return { done: false as const };
+    }
+    if (progress?.state === "completed") {
+      const prepared =
+        progress.deliverableFiles.length > 0
+          ? yield* native
+              .prepareDirectDeliveries(record, progress.deliverableFiles)
+              .pipe(Effect.orElseSucceed(() => ({ deliveries: [], deliverySources: [] })))
+          : { deliveries: [] as readonly PavraTaskDelivery[], deliverySources: [] };
+      return {
+        done: true as const,
+        status: "completed" as const,
+        result: progress.summary,
+        deliveries: prepared.deliveries,
+        deliverySources: prepared.deliverySources,
+      };
+    }
+    if (progress?.state === "failed") {
+      return {
+        done: true as const,
+        status: "failed" as const,
+        result: progress.summary,
+        deliveries: [] as readonly PavraTaskDelivery[],
+        deliverySources: [] as readonly DeliverySource[],
+      };
+    }
+    return {
+      done: true as const,
+      status: "cancelled" as const,
+      result: undefined as string | undefined,
+      deliveries: [] as readonly PavraTaskDelivery[],
+      deliverySources: [] as readonly DeliverySource[],
+    };
+  });
+
   const localDirectCancel = Effect.fn("Pavra.localDirectCancel")(function* (
     id: string,
     expectedRequestKey?: string,
@@ -1172,30 +1232,47 @@ export const make = Effect.gen(function* () {
       .pipe(Effect.orElseSucceed(() => false));
     if (!settled) return directReplyOf(step.record);
 
-    const cancelled = yield* locked(
+    const outcome = yield* resolveActualCancelledOrFinishedOutcome(step.record);
+    if (!outcome.done) return directReplyOf(step.record);
+
+    const finalized = yield* locked(
       Effect.gen(function* () {
         const ledger = yield* load;
         const current = (ledger.directWorkers ?? []).find((row) => row.id === id);
         if (!current || terminal(current.status)) return current ?? step.record;
-        if (expectedRequestKey !== undefined && current.activeRequestKey !== expectedRequestKey) {
+        if (
+          (expectedRequestKey !== undefined && current.activeRequestKey !== expectedRequestKey) ||
+          current.activeRequestKey !== step.record.activeRequestKey
+        ) {
           return current;
         }
-        const { pendingAttention: _cleared, ...rest } = current;
+        const {
+          pendingAttention: _cleared,
+          result: _oldResult,
+          deliveries: _oldDeliveries,
+          deliverySources: _oldSources,
+          ...rest
+        } = current;
         return yield* putDirectWorker({
           ...rest,
-          status: "cancelled",
+          status: outcome.status,
+          ...(outcome.result !== undefined ? { result: outcome.result } : {}),
+          ...(outcome.status === "completed" && outcome.deliveries.length > 0
+            ? { deliveries: outcome.deliveries, deliverySources: outcome.deliverySources }
+            : {}),
           archivedAfterSettle: true,
         });
       }),
     );
     if (
-      cancelled.status === "cancelled" &&
-      (expectedRequestKey === undefined || cancelled.activeRequestKey === expectedRequestKey)
+      terminal(finalized.status) &&
+      (expectedRequestKey === undefined || finalized.activeRequestKey === expectedRequestKey) &&
+      finalized.activeRequestKey === step.record.activeRequestKey
     ) {
-      yield* native.archiveSettledDirectWorker(cancelled.threadId, cancelled.activeRequestKey);
+      yield* native.archiveSettledDirectWorker(finalized.threadId, finalized.activeRequestKey);
       yield* pruneDirectWorkersIfNeeded();
     }
-    return directReplyOf(cancelled);
+    return directReplyOf(finalized);
   });
 
   // Legacy member inbox acceptance (kept for backward-compatibility with older coordinators).
@@ -1386,6 +1463,7 @@ export const make = Effect.gen(function* () {
           machineNotes: true,
           probe: true,
           roomWorkerPrompts: true,
+          directCancelFenced: true,
         });
       }
       case "listProjects": {
@@ -1441,7 +1519,9 @@ export const make = Effect.gen(function* () {
         );
       }
       case "directCancel": {
-        const outcome = yield* Effect.result(localDirectCancel(request.id));
+        const outcome = yield* Effect.result(
+          localDirectCancel(request.id, request.expectedRequestKey),
+        );
         return serializeDirectWorkerReply(
           Result.isSuccess(outcome) ? outcome.success : peerErrorOf(outcome.failure),
         );
@@ -1545,6 +1625,7 @@ export const make = Effect.gen(function* () {
         {
           ...FULL_PEER_CAPABILITIES,
           roomWorkerPrompts: existing?.capabilities.roomWorkerPrompts === true,
+          directCancelFenced: existing?.capabilities.directCancelFenced === true,
         },
         existing?.fromCapabilitiesRpc === true,
       );
@@ -1584,6 +1665,7 @@ export const make = Effect.gen(function* () {
         machineNotes: capsOutcome.success.machineNotes,
         probe: capsOutcome.success.probe,
         roomWorkerPrompts: capsOutcome.success.roomWorkerPrompts === true,
+        directCancelFenced: capsOutcome.success.directCancelFenced === true,
       };
       yield* recordPeerCapabilities(remote.id, capabilities, true);
       return { reachable: true, capabilities };
@@ -2728,7 +2810,9 @@ export const make = Effect.gen(function* () {
         .interruptDirectWorker(initial)
         .pipe(Effect.orElseSucceed(() => false));
       if (!done) return;
-      const cancelled = yield* locked(
+      const outcome = yield* resolveActualCancelledOrFinishedOutcome(initial);
+      if (!outcome.done) return;
+      const finalized = yield* locked(
         Effect.gen(function* () {
           const ledger = yield* load;
           const current = (ledger.directWorkers ?? []).find((row) => row.id === id);
@@ -2739,16 +2823,26 @@ export const make = Effect.gen(function* () {
           ) {
             return null;
           }
-          const { pendingAttention: _cleared, ...rest } = current;
+          const {
+            pendingAttention: _cleared,
+            result: _oldResult,
+            deliveries: _oldDeliveries,
+            deliverySources: _oldSources,
+            ...rest
+          } = current;
           return yield* putDirectWorker({
             ...rest,
-            status: "cancelled",
+            status: outcome.status,
+            ...(outcome.result !== undefined ? { result: outcome.result } : {}),
+            ...(outcome.status === "completed" && outcome.deliveries.length > 0
+              ? { deliveries: outcome.deliveries, deliverySources: outcome.deliverySources }
+              : {}),
             archivedAfterSettle: true,
           });
         }),
       );
-      if (cancelled) {
-        yield* native.archiveSettledDirectWorker(cancelled.threadId, cancelled.activeRequestKey);
+      if (finalized) {
+        yield* native.archiveSettledDirectWorker(finalized.threadId, finalized.activeRequestKey);
         yield* pruneDirectWorkersIfNeeded();
       }
       return;
@@ -2832,7 +2926,7 @@ export const make = Effect.gen(function* () {
     const nextStatus =
       progress.state === "completed"
         ? ("completed" as const)
-        : progress.state === "cancelled"
+        : progress.state === "cancelled" || progress.state === "interrupted"
           ? ("cancelled" as const)
           : ("failed" as const);
 
@@ -2986,8 +3080,14 @@ export const make = Effect.gen(function* () {
         if (!row || (row.returned && !hasPendingSend)) return null;
         if (!row.returned && terminal(row.status)) {
           if (isSilentReturnOutbox(row)) {
-            const { silentReturnKey: _clearedSilent, ...rest } = row;
-            yield* putOutbox({ ...rest, returned: true }, false);
+            if (row.routine === true) {
+              const { silentReturnKey: _clearedSilent, ...rest } = row;
+              yield* putOutbox({ ...rest, returned: true }, false);
+            }
+            // Room-originated turns (`row.silentReturnKey === activeRequestKey`) suppress
+            // automatic personal-chat delivery WITHOUT marking `returned: true` or clearing
+            // `silentReturnKey` until `PavraFamilyChat` confirms durable room persistence via
+            // `acknowledgeRoomWorkerDelivery`.
             return null;
           }
           const resultKey =
@@ -3014,7 +3114,7 @@ export const make = Effect.gen(function* () {
               ? direct.deliveries
               : undefined;
           const nextAttention = direct.status === "waiting" ? direct.pendingAttention : undefined;
-          const silentForDirect = isSilentReturnOutbox(row, direct.activeRequestKey);
+          const isRoutineSilent = row.routine === true;
           let updatedRow = row;
           if (
             row.status !== direct.status ||
@@ -3030,9 +3130,7 @@ export const make = Effect.gen(function* () {
               ...rest
             } = row;
             const keepSilentKey =
-              !terminal(direct.status) &&
-              row.silentReturnKey !== undefined &&
-              row.silentReturnKey === direct.activeRequestKey;
+              row.silentReturnKey !== undefined && row.silentReturnKey === direct.activeRequestKey;
             const bumpLocalTurnSeq =
               direct.activeRequestKey !== undefined &&
               row.activeRequestKey !== direct.activeRequestKey &&
@@ -3047,13 +3145,15 @@ export const make = Effect.gen(function* () {
               ...(nextAttention !== undefined ? { pendingAttention: nextAttention } : {}),
               ...(direct.result !== undefined ? { result: direct.result } : {}),
               ...(nextDeliveries ? { deliveries: nextDeliveries } : {}),
-              ...(silentForDirect && terminal(direct.status) ? { returned: true } : {}),
+              ...(isRoutineSilent && terminal(direct.status) ? { returned: true } : {}),
             });
           }
           if (terminal(updatedRow.status) && !updatedRow.returned) {
             if (isSilentReturnOutbox(updatedRow, direct.activeRequestKey)) {
-              const { silentReturnKey: _clearedSilent, ...rest } = updatedRow;
-              yield* putOutbox({ ...rest, returned: true }, false);
+              if (updatedRow.routine === true) {
+                const { silentReturnKey: _clearedSilent, ...rest } = updatedRow;
+                yield* putOutbox({ ...rest, returned: true }, false);
+              }
             } else {
               const resultKey =
                 updatedRow.turnSeq && updatedRow.turnSeq > 0
@@ -3086,9 +3186,19 @@ export const make = Effect.gen(function* () {
     const remote = findRemoteMember(task.machineId);
 
     if (task.direct === true) {
+      const remoteCaps = remote ? peerCapabilities.get(remote.id) : undefined;
+      const canFenceRemoteCancel =
+        remoteCaps?.fromCapabilitiesRpc === true &&
+        remoteCaps.capabilities.directCancelFenced === true;
       const request: Request =
         task.status === "cancelling"
-          ? { action: "directCancel", id }
+          ? {
+              action: "directCancel",
+              id,
+              ...(canFenceRemoteCancel && task.activeRequestKey !== undefined
+                ? { expectedRequestKey: task.activeRequestKey }
+                : {}),
+            }
           : { action: "directStatus", id };
       const outcome = yield* Effect.result(
         remote
@@ -3137,11 +3247,16 @@ export const make = Effect.gen(function* () {
                   current.status === "cancelling" && permanentFailure.code === "invalid_request"
                     ? ("cancelled" as const)
                     : ("failed" as const);
+                const keepSilentKey =
+                  current.routine !== true &&
+                  current.silentReturnKey !== undefined &&
+                  isSilentReturnOutbox(current);
                 yield* putOutbox({
                   ...rest,
+                  ...(keepSilentKey ? { silentReturnKey: current.silentReturnKey } : {}),
                   status: settledStatus,
                   result: permanentFailure.message.slice(0, 8000),
-                  ...(isSilentReturnOutbox(current) ? { returned: true } : {}),
+                  ...(current.routine === true ? { returned: true } : {}),
                 });
                 return;
               }
@@ -3259,9 +3374,8 @@ export const make = Effect.gen(function* () {
           ) {
             const clearPending = shouldClearPendingOnAdopt || shouldClearUncommittedPendingSend;
             const resolvedRequestKey = reply.activeRequestKey ?? current.activeRequestKey;
-            const silentForReply = isSilentReturnOutbox(current, resolvedRequestKey);
+            const isRoutineSilent = current.routine === true;
             const keepSilentKey =
-              !terminal(reply.status) &&
               current.silentReturnKey !== undefined &&
               (resolvedRequestKey === undefined || resolvedRequestKey === current.silentReturnKey);
             const {
@@ -3298,7 +3412,7 @@ export const make = Effect.gen(function* () {
               workerKind: reply.kind,
               ...(bumpTurnSeq ? { turnSeq: (current.turnSeq ?? 0) + 1 } : {}),
               ...(adoptedNewerGeneration
-                ? { returned: silentForReply && terminal(reply.status) }
+                ? { returned: isRoutineSilent && terminal(reply.status) }
                 : {}),
               ...(nextActiveGeneration !== undefined
                 ? { activeGeneration: nextActiveGeneration }
@@ -3309,7 +3423,7 @@ export const make = Effect.gen(function* () {
               ...(nextAttention !== undefined ? { pendingAttention: nextAttention } : {}),
               ...(reply.result !== undefined ? { result: reply.result } : {}),
               ...(nextDeliveries ? { deliveries: nextDeliveries } : {}),
-              ...(silentForReply && terminal(reply.status) ? { returned: true } : {}),
+              ...(isRoutineSilent && terminal(reply.status) ? { returned: true } : {}),
             }).pipe(
               Effect.onError(() =>
                 Effect.sync(() => {
@@ -3733,9 +3847,34 @@ export const make = Effect.gen(function* () {
       }),
     ).pipe(Effect.ignore);
 
+  const acknowledgeRoomWorkerDelivery = Effect.fn("PavraTaskEngine.acknowledgeRoomWorkerDelivery")(
+    function* (input: { readonly workerId: string; readonly requestId: string }) {
+      if (network.role !== "coordinator") return;
+      if (!isHex64(input.workerId) || !validKey(input.requestId)) return;
+      const sendKey = taskKey("direct-send", input.workerId, input.requestId);
+      yield* locked(
+        Effect.gen(function* () {
+          const ledger = yield* load;
+          const current = ledger.outbox.find((row) => row.id === input.workerId);
+          if (!current || current.silentReturnKey !== sendKey) return;
+          if (current.activeRequestKey !== undefined && current.activeRequestKey !== sendKey)
+            return;
+          const { silentReturnKey: _clearedSilent, ...rest } = current;
+          yield* putOutbox(
+            {
+              ...rest,
+              ...(terminal(current.status) ? { returned: true } : {}),
+            },
+            false,
+          );
+        }),
+      ).pipe(Effect.ignore);
+    },
+  );
+
   const clearSilentReturnKeys = Effect.fn("PavraTaskEngine.clearSilentReturnKeys")(function* (
     entries: ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>,
-  ) {
+  ): Effect.fn.Return<void, PavraFamilyFailure> {
     if (network.role !== "coordinator" || entries.length === 0) return;
     const keyByWorkerId = new Map<string, Set<string>>();
     for (const entry of entries) {
@@ -3749,7 +3888,7 @@ export const make = Effect.gen(function* () {
       }
     }
     if (keyByWorkerId.size === 0) return;
-    yield* locked(
+    const terminalRowIds = yield* locked(
       Effect.gen(function* () {
         const ledger = yield* load;
         const matchedRows: Outbox[] = [];
@@ -3759,6 +3898,7 @@ export const make = Effect.gen(function* () {
           if (!expectedKeys.has(row.silentReturnKey)) continue;
           matchedRows.push(row);
         }
+        const readyForDelivery: string[] = [];
         for (const row of matchedRows) {
           const { silentReturnKey: _clearedSilent, ...rest } = row;
           yield* putOutbox(
@@ -3768,14 +3908,29 @@ export const make = Effect.gen(function* () {
             },
             false,
           );
+          if (terminal(row.status) && !row.returned) {
+            readyForDelivery.push(row.id);
+          }
         }
+        return readyForDelivery;
       }),
-    ).pipe(Effect.ignore);
+    ).pipe(
+      Effect.tapError((cause) =>
+        Effect.logDebug("PavraTaskEngine.clearSilentReturnKeys failed", { cause }),
+      ),
+      Effect.mapError(() => new PavraFamilyFailure({ code: "unavailable" })),
+    );
+    if (terminalRowIds.length > 0) {
+      yield* Effect.forEach(terminalRowIds, (id) => sync(id).pipe(Effect.ignore), {
+        discard: true,
+      });
+    }
   });
 
   // Best-effort cancellation of a room-triggered worker turn on revocation, timeout, or removal.
   // Never touches a worker whose turn moved on; clears `silentReturnKey` + bumps `turnSeq`
-  // whenever cancellation is not confirmed terminal so late completions still reach the owner.
+  // whenever cancellation is not confirmed terminal (or worker actually completed) so late
+  // completions still reach the owner's personal chat.
   const cancelRoomWorker = Effect.fn("PavraTaskEngine.cancelRoomWorker")(function* (input: {
     readonly workerId: string;
     readonly requestId: string;
@@ -3804,6 +3959,9 @@ export const make = Effect.gen(function* () {
             return { kind: "already_done" as const };
           }
           if (direct.activeRequestKey === sendKey && terminal(direct.status)) {
+            if (task.silentReturnKey === sendKey && direct.status === "cancelled") {
+              return { kind: "ack_cancelled_local" as const, taskId: task.id };
+            }
             if (task.silentReturnKey === sendKey && direct.status !== "cancelled") {
               const { silentReturnKey: _clearedSilent, ...rest } = task;
               yield* putOutbox(
@@ -3824,6 +3982,11 @@ export const make = Effect.gen(function* () {
           return { kind: "already_done" as const };
         }
         if (task.activeRequestKey === sendKey && terminal(task.status)) {
+          if (task.silentReturnKey === sendKey && task.status === "cancelled") {
+            const { silentReturnKey: _clearedSilent, ...rest } = task;
+            yield* putOutbox({ ...rest, returned: true }, false);
+            return { kind: "already_done" as const };
+          }
           if (task.silentReturnKey === sendKey && task.status !== "cancelled" && !task.returned) {
             const { silentReturnKey: _clearedSilent, ...rest } = task;
             yield* putOutbox(
@@ -3844,6 +4007,14 @@ export const make = Effect.gen(function* () {
     if (target.kind === "already_done") {
       return { confirmedTerminal: true };
     }
+    if (target.kind === "ack_cancelled_local") {
+      yield* sync(target.taskId).pipe(Effect.ignore);
+      yield* acknowledgeRoomWorkerDelivery({
+        workerId: input.workerId,
+        requestId: input.requestId,
+      });
+      return { confirmedTerminal: true };
+    }
     if (target.kind === "sync_only") {
       yield* sync(target.taskId).pipe(Effect.ignore);
       return { confirmedTerminal: true };
@@ -3858,15 +4029,24 @@ export const make = Effect.gen(function* () {
         Result.isSuccess(cancelOutcome) &&
         (cancelOutcome.success.activeRequestKey !== sendKey ||
           terminal(cancelOutcome.success.status));
+      const cancelledCleanly =
+        Result.isSuccess(cancelOutcome) &&
+        cancelOutcome.success.activeRequestKey === sendKey &&
+        cancelOutcome.success.status === "cancelled";
       if (
-        !confirmedTerminal ||
-        (Result.isSuccess(cancelOutcome) &&
-          cancelOutcome.success.activeRequestKey === sendKey &&
-          cancelOutcome.success.status !== "cancelled")
+        !cancelledCleanly &&
+        (!confirmedTerminal ||
+          (Result.isSuccess(cancelOutcome) && cancelOutcome.success.activeRequestKey === sendKey))
       ) {
         yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
       }
       yield* sync(target.taskId).pipe(Effect.ignore);
+      if (cancelledCleanly) {
+        yield* acknowledgeRoomWorkerDelivery({
+          workerId: input.workerId,
+          requestId: input.requestId,
+        });
+      }
       return { confirmedTerminal };
     }
 
@@ -3875,13 +4055,112 @@ export const make = Effect.gen(function* () {
       yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
       return { confirmedTerminal: false };
     }
-    const cancelOutcome = yield* sendPeerTyped(
-      remote,
-      { action: "directCancel", id: target.taskId },
-      readDirectWorkerReply,
-    ).pipe(Effect.timeoutOption(ROOM_WORKER_CANCEL_TIMEOUT), Effect.result);
-    if (Result.isSuccess(cancelOutcome) && Option.isSome(cancelOutcome.success)) {
-      const reply = cancelOutcome.success.value;
+    const probedOpt = yield* probePeerCapabilities(remote, {
+      requireCapabilitiesProbe: true,
+    }).pipe(Effect.timeoutOption(ROOM_WORKER_CANCEL_TIMEOUT));
+    if (Option.isNone(probedOpt) || !probedOpt.value.reachable) {
+      yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+      return { confirmedTerminal: false };
+    }
+    const canFenceCancel = probedOpt.value.capabilities.directCancelFenced;
+
+    let reply: Extract<DirectWorkerReply, { readonly ok: true }> | null = null;
+    if (canFenceCancel) {
+      const cancelOutcome = yield* sendPeerTyped(
+        remote,
+        { action: "directCancel", id: target.taskId, expectedRequestKey: sendKey },
+        readDirectWorkerReply,
+      ).pipe(Effect.timeoutOption(ROOM_WORKER_CANCEL_TIMEOUT), Effect.result);
+      if (Result.isSuccess(cancelOutcome) && Option.isSome(cancelOutcome.success)) {
+        reply = cancelOutcome.success.value;
+      }
+    } else {
+      // Legacy 2.12.0 peer without fenced `directCancel`: query `directStatus` first and abort
+      // cancellation if a newer generation/key is already active (and omit `expectedRequestKey`
+      // on `directCancel` so strict 2.12.0 decode never rejects).
+      const statusOutcome = yield* sendPeerTyped(
+        remote,
+        { action: "directStatus", id: target.taskId },
+        readDirectWorkerReply,
+      ).pipe(Effect.timeoutOption(ROOM_WORKER_CANCEL_TIMEOUT), Effect.result);
+      if (!Result.isSuccess(statusOutcome) || Option.isNone(statusOutcome.success)) {
+        yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+        return { confirmedTerminal: false };
+      }
+      const statusReply = statusOutcome.success.value;
+      const precheck = yield* locked(
+        Effect.gen(function* () {
+          const ledger = yield* load;
+          const current = ledger.outbox.find((row) => row.id === target.taskId);
+          if (
+            !current ||
+            (current.activeRequestKey !== sendKey && current.pendingSendKey !== sendKey)
+          ) {
+            return "already_done" as const;
+          }
+          const isPendingOnly =
+            current.activeRequestKey !== sendKey && current.pendingSendKey === sendKey;
+          const isOlderGenReply =
+            (isPendingOnly &&
+              statusReply.activeRequestKey !== sendKey &&
+              (current.pendingSendMinGeneration === undefined ||
+                statusReply.runGeneration === undefined ||
+                statusReply.runGeneration < current.pendingSendMinGeneration)) ||
+            (current.activeGeneration !== undefined &&
+              statusReply.runGeneration !== undefined &&
+              statusReply.runGeneration < current.activeGeneration);
+          if (isOlderGenReply) {
+            if (current.silentReturnKey === sendKey) {
+              const { silentReturnKey: _oldSilentKey, ...rest } = current;
+              yield* putOutbox({ ...rest, turnSeq: (current.turnSeq ?? 0) + 1 }, false);
+            }
+            return "older_inconclusive" as const;
+          }
+          const expectedGen = isPendingOnly
+            ? current.pendingSendMinGeneration
+            : current.activeGeneration;
+          const movedToNewerTurn =
+            (statusReply.activeRequestKey !== undefined &&
+              statusReply.activeRequestKey !== sendKey) ||
+            (expectedGen !== undefined &&
+              statusReply.runGeneration !== undefined &&
+              statusReply.runGeneration > expectedGen);
+          if (movedToNewerTurn) {
+            if (current.silentReturnKey === sendKey) {
+              const { silentReturnKey: _oldSilentKey, ...rest } = current;
+              yield* putOutbox({ ...rest, turnSeq: (current.turnSeq ?? 0) + 1 }, false);
+            }
+            return "newer_abort" as const;
+          }
+          return terminal(statusReply.status)
+            ? ("already_terminal" as const)
+            : ("proceed_cancel" as const);
+        }),
+      ).pipe(Effect.orElseSucceed(() => "error" as const));
+
+      if (precheck === "already_done" || precheck === "newer_abort") {
+        return { confirmedTerminal: true };
+      }
+      if (precheck === "older_inconclusive" || precheck === "error") {
+        yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+        return { confirmedTerminal: false };
+      }
+      if (precheck === "already_terminal") {
+        reply = statusReply;
+      } else {
+        const cancelOutcome = yield* sendPeerTyped(
+          remote,
+          { action: "directCancel", id: target.taskId },
+          readDirectWorkerReply,
+        ).pipe(Effect.timeoutOption(ROOM_WORKER_CANCEL_TIMEOUT), Effect.result);
+        if (Result.isSuccess(cancelOutcome) && Option.isSome(cancelOutcome.success)) {
+          reply = cancelOutcome.success.value;
+        }
+      }
+    }
+
+    if (reply !== null) {
+      const settledReply = reply;
       const outcome = yield* locked(
         Effect.gen(function* () {
           const ledger = yield* load;
@@ -3894,14 +4173,16 @@ export const make = Effect.gen(function* () {
           }
           const isPendingOnly =
             current.activeRequestKey !== sendKey && current.pendingSendKey === sendKey;
-          const isOlderGenWhilePending =
-            isPendingOnly &&
-            reply.activeRequestKey !== sendKey &&
-            (current.pendingSendMinGeneration === undefined ||
-              reply.runGeneration === undefined ||
-              reply.runGeneration < current.pendingSendMinGeneration);
-          if (isOlderGenWhilePending) {
-            const inFlight = isDirectSendInFlight(target.taskId);
+          const isOlderGenReply =
+            (isPendingOnly &&
+              settledReply.activeRequestKey !== sendKey &&
+              (current.pendingSendMinGeneration === undefined ||
+                settledReply.runGeneration === undefined ||
+                settledReply.runGeneration < current.pendingSendMinGeneration)) ||
+            (current.activeGeneration !== undefined &&
+              settledReply.runGeneration !== undefined &&
+              settledReply.runGeneration < current.activeGeneration);
+          if (isOlderGenReply) {
             if (current.silentReturnKey === sendKey) {
               const { silentReturnKey: _oldSilentKey, ...rest } = current;
               yield* putOutbox(
@@ -3912,10 +4193,14 @@ export const make = Effect.gen(function* () {
                 false,
               );
             }
-            return { confirmedTerminal: !inFlight, shouldSyncDelivery: false };
+            // Must remain inconclusive (`confirmedTerminal: false`) even if `inFlightDirectSends`
+            // was cleared after a transient send error, because the peer may still commit the
+            // delayed send until `sync` authoritatively resolves `pendingSendKey`.
+            return { confirmedTerminal: false, shouldSyncDelivery: false };
           }
           const movedToNewerTurn =
-            reply.activeRequestKey !== undefined && reply.activeRequestKey !== sendKey;
+            settledReply.activeRequestKey !== undefined &&
+            settledReply.activeRequestKey !== sendKey;
           if (movedToNewerTurn) {
             if (current.silentReturnKey === sendKey) {
               const { silentReturnKey: _oldSilentKey, ...rest } = current;
@@ -3929,11 +4214,11 @@ export const make = Effect.gen(function* () {
             }
             return { confirmedTerminal: true, shouldSyncDelivery: false };
           }
-          const settledNow = terminal(reply.status);
-          const cancelledCleanly = reply.status === "cancelled";
+          const settledNow = terminal(settledReply.status);
+          const cancelledCleanly = settledReply.status === "cancelled";
           const hadMatchingSilentKey = current.silentReturnKey === sendKey;
           const keepPendingSend =
-            !settledNow && isPendingOnly && reply.activeRequestKey !== sendKey;
+            !settledNow && isPendingOnly && settledReply.activeRequestKey !== sendKey;
           const {
             pendingAttention: _oldAttention,
             pendingSendKey: _oldPendingKey,
@@ -3943,19 +4228,19 @@ export const make = Effect.gen(function* () {
             ...rest
           } = current;
           const nextGeneration =
-            reply.runGeneration !== undefined
-              ? Math.max(current.activeGeneration ?? 0, reply.runGeneration)
+            settledReply.runGeneration !== undefined
+              ? Math.max(current.activeGeneration ?? 0, settledReply.runGeneration)
               : current.activeGeneration;
           yield* putOutbox({
             ...rest,
-            status: reply.status,
+            status: settledReply.status,
             returned: cancelledCleanly,
             ...(!cancelledCleanly && hadMatchingSilentKey
               ? { turnSeq: (current.turnSeq ?? 0) + 1 }
               : {}),
             ...(nextGeneration !== undefined ? { activeGeneration: nextGeneration } : {}),
-            ...(reply.activeRequestKey !== undefined
-              ? { activeRequestKey: reply.activeRequestKey }
+            ...(settledReply.activeRequestKey !== undefined
+              ? { activeRequestKey: settledReply.activeRequestKey }
               : {}),
             ...(keepPendingSend
               ? {
@@ -3965,9 +4250,11 @@ export const make = Effect.gen(function* () {
                     : {}),
                 }
               : {}),
-            ...(reply.result !== undefined && settledNow ? { result: reply.result } : {}),
-            ...(reply.status === "completed" && reply.deliveries?.length
-              ? { deliveries: reply.deliveries }
+            ...(settledReply.result !== undefined && settledNow
+              ? { result: settledReply.result }
+              : {}),
+            ...(settledReply.status === "completed" && settledReply.deliveries?.length
+              ? { deliveries: settledReply.deliveries }
               : {}),
           });
           return {
@@ -4303,7 +4590,10 @@ export const make = Effect.gen(function* () {
             const saved = yield* putOutbox({
               ...rest,
               status: reply.status,
-              returned: settledNow,
+              // Keep `returned: false` and `silentReturnKey: sendKey` even if immediately terminal
+              // so `PavraFamilyChat` must acknowledge durable room persistence via
+              // `acknowledgeRoomWorkerDelivery` before clearing recoverable delivery state.
+              returned: false,
               workerName: reply.workerName,
               workerThreadId: reply.threadId,
               workerProjectId: reply.projectId,
@@ -4312,7 +4602,7 @@ export const make = Effect.gen(function* () {
                 isNewTurn && wasReturned ? (current.turnSeq ?? 0) + 1 : (current.turnSeq ?? 0),
               activeGeneration: nextGeneration,
               activeRequestKey: resolvedKey,
-              ...(!settledNow ? { silentReturnKey: sendKey } : {}),
+              silentReturnKey: sendKey,
               ...(reply.pendingAttention !== undefined && reply.status === "waiting"
                 ? { pendingAttention: reply.pendingAttention }
                 : {}),
@@ -4484,6 +4774,7 @@ export const make = Effect.gen(function* () {
     getAttachableWorker,
     invokeRoomWorker,
     cancelRoomWorker,
+    acknowledgeRoomWorkerDelivery,
     clearSilentReturnKeys,
   };
 

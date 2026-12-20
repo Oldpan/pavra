@@ -236,6 +236,7 @@ export type DirectStatusRequest = typeof directStatusRequestSchema.Type;
 export const directCancelRequestSchema = Schema.Struct({
   action: Schema.Literal("directCancel"),
   id: PavraTaskId,
+  expectedRequestKey: Schema.optionalKey(PavraTaskId),
 });
 export type DirectCancelRequest = typeof directCancelRequestSchema.Type;
 
@@ -317,6 +318,7 @@ export const peerCapabilitiesReplySchema = Schema.Union([
     machineNotes: Schema.Boolean,
     probe: Schema.Boolean,
     roomWorkerPrompts: Schema.optionalKey(Schema.Boolean),
+    directCancelFenced: Schema.optionalKey(Schema.Boolean),
   }),
   peerErrorReply,
 ]);

@@ -857,7 +857,7 @@ export const makeNativeTasks = Effect.gen(function* () {
       reply?.text.trim().slice(0, 8000) ||
       (run.status === "completed"
         ? "Completed."
-        : run.status === "cancelled"
+        : run.status === "cancelled" || run.status === "interrupted"
           ? "Cancelled."
           : shell.lastError?.trim().slice(0, 1000) || "Worker run failed.");
     return {

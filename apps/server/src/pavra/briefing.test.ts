@@ -281,6 +281,7 @@ const briefingHarness = Effect.fn("test.briefingHarness")(function* (coordinator
 
   const dependencies = Layer.mergeAll(
     Layer.succeed(ServerConfig, {
+      baseDir: stateDir,
       stateDir,
       secretsDir: NodePath.join(stateDir, "secrets"),
     } as ServerConfig["Service"]),

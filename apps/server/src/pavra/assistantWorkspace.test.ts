@@ -4082,3 +4082,45 @@ it.effect("reorders and reparents goals while remaining decodable by older clien
     expect(decodedByLegacy.goals.find((g) => g.id === UUID_2)?.parentId).toBe(UUID_3);
   }),
 );
+
+it.effect(
+  "resets PavraAssistant.displayName cache immediately when displayName is reverted or cleared without restart (P3-2)",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.promise(makeTempStateDir);
+      const harness = makeHarness({ stateDir });
+      const assistant = yield* harness.buildAssistant();
+      const opened = yield* assistant.request({ action: "open" });
+
+      expect(yield* assistant.displayName!()).toBe("Pavra");
+
+      yield* assistant.updateWorkspace({
+        threadId: opened.threadId,
+        revision: 0,
+        change: { action: "rename", displayName: "Nova" },
+      });
+      expect(yield* assistant.displayName!()).toBe("Nova");
+
+      // Reverting displayName back to "Pavra" updates the cache immediately without restarting.
+      yield* assistant.updateWorkspace({
+        threadId: opened.threadId,
+        revision: 1,
+        change: { action: "rename", displayName: "Pavra" },
+      });
+      expect(yield* assistant.displayName!()).toBe("Pavra");
+
+      // Set custom name again, then simulate replacing/clearing the binding on open -> cache resets!
+      yield* assistant.updateWorkspace({
+        threadId: opened.threadId,
+        revision: 2,
+        change: { action: "rename", displayName: "Astra" },
+      });
+      expect(yield* assistant.displayName!()).toBe("Astra");
+
+      const home = assistantHome(stateDir, "personal");
+      const freshBinding = { ...newBinding(), launched: false };
+      yield* Effect.promise(() => home.storeBinding(freshBinding));
+      yield* assistant.request({ action: "open" });
+      expect(yield* assistant.displayName!()).toBe("Pavra");
+    }),
+);

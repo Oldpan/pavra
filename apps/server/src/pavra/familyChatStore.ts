@@ -562,15 +562,24 @@ export function familyChatStore(stateDir: string) {
       return base;
     }
 
-    const roomIds = new Set(base.rooms.map((room) => room.id));
+    const ownerManagedRoomIds = new Set(
+      base.rooms
+        .filter(
+          (room) =>
+            (room.kind === "group" || room.kind === "topic") &&
+            room.participantIds.includes("owner"),
+        )
+        .map((room) => room.id),
+    );
     const mergedRooms: StoredFamilyChatRoom[] = base.rooms.map((room) => {
+      if (!ownerManagedRoomIds.has(room.id)) return room;
       const attached = workersIndex.roomWorkers[room.id];
       return attached !== undefined && attached.length > 0 ? { ...room, workers: attached } : room;
     });
     const seenInvocationIds = new Set(base.invocations.map((inv) => inv.id));
     const mergedInvocations: PavraFamilyInvocation[] = [...base.invocations];
     for (const inv of workersIndex.workerInvocations) {
-      if (!roomIds.has(inv.roomId) || seenInvocationIds.has(inv.id)) continue;
+      if (!ownerManagedRoomIds.has(inv.roomId) || seenInvocationIds.has(inv.id)) continue;
       seenInvocationIds.add(inv.id);
       mergedInvocations.push(inv);
     }
@@ -966,15 +975,96 @@ export function familyChatStore(stateDir: string) {
     }
   }
 
-  async function reconcileOrphanedInvocations(
+  async function pruneOrphanedRoomWorkersFiles(liveRoomIds: ReadonlySet<string>): Promise<number> {
+    let entries: string[];
+    try {
+      await ensureTree(false);
+      await ensurePrivateDirectory(roomsDir, false);
+      entries = await NodeFSP.readdir(roomsDir);
+    } catch (cause) {
+      if (isMissingFileError(cause)) return 0;
+      throw new FamilyChatStoreError({ reason: "unavailable" });
+    }
+    let pruned = 0;
+    for (const name of entries) {
+      if (!name.endsWith(".workers.json")) continue;
+      const roomId = name.slice(0, -".workers.json".length);
+      if (!isUuid(roomId) || liveRoomIds.has(roomId)) continue;
+      await removePrivateFileIfExists(NodePath.join(roomsDir, name));
+      pruned += 1;
+    }
+    return pruned;
+  }
+
+  async function reconcileOrphanedInvocationsWithDetails(
     coordinatorId: string,
     nowIso: string,
-  ): Promise<number> {
+  ): Promise<{
+    readonly count: number;
+    readonly failedWorkerInvocations: ReadonlyArray<{
+      readonly invocationId: string;
+      readonly workerId: string;
+      readonly requestId: string;
+    }>;
+    readonly prunedOrphanWorkerFiles: number;
+  }> {
+    const rawWorkersIndex = await readWorkersIndex(coordinatorId);
     const index = await readIndex(coordinatorId);
+    const liveRoomIds = new Set(index.rooms.map((room) => room.id));
+    const ownerManagedRoomIds = new Set(
+      index.rooms
+        .filter(
+          (room) =>
+            (room.kind === "group" || room.kind === "topic") &&
+            room.participantIds.includes("owner"),
+        )
+        .map((room) => room.id),
+    );
+
+    const failedWorkerInvocations: Array<{
+      readonly invocationId: string;
+      readonly workerId: string;
+      readonly requestId: string;
+    }> = [];
+    const seenFailedWorkerInvocations = new Set<string>();
+    const recordFailedWorkerInvocation = (invocation: PavraFamilyInvocation) => {
+      if (
+        invocation.targetKind !== "worker" ||
+        invocation.workerId === undefined ||
+        seenFailedWorkerInvocations.has(invocation.id)
+      ) {
+        return;
+      }
+      seenFailedWorkerInvocations.add(invocation.id);
+      failedWorkerInvocations.push({
+        invocationId: invocation.id,
+        workerId: invocation.workerId,
+        requestId: `family-room-${invocation.id}`,
+      });
+    };
+
+    let hasStaleWorkersIndex = false;
+    if (rawWorkersIndex !== null) {
+      for (const roomId of Object.keys(rawWorkersIndex.roomWorkers)) {
+        if (!ownerManagedRoomIds.has(roomId)) {
+          hasStaleWorkersIndex = true;
+        }
+      }
+      for (const inv of rawWorkersIndex.workerInvocations) {
+        if (!ownerManagedRoomIds.has(inv.roomId)) {
+          hasStaleWorkersIndex = true;
+          if (inv.status === "queued" || inv.status === "running") {
+            recordFailedWorkerInvocation(inv);
+          }
+        }
+      }
+    }
+
     let reconciled = 0;
     const nextInvocations = index.invocations.map((invocation) => {
       if (invocation.status === "queued" || invocation.status === "running") {
         reconciled += 1;
+        recordFailedWorkerInvocation(invocation);
         return {
           ...invocation,
           status: "failed" as const,
@@ -984,9 +1074,24 @@ export function familyChatStore(stateDir: string) {
       }
       return invocation;
     });
-    if (reconciled === 0) return 0;
-    await writeIndex(coordinatorId, { ...index, invocations: nextInvocations });
-    return reconciled;
+
+    if (reconciled > 0 || hasStaleWorkersIndex) {
+      await writeIndex(coordinatorId, { ...index, invocations: nextInvocations });
+    }
+    const prunedOrphanWorkerFiles = await pruneOrphanedRoomWorkersFiles(liveRoomIds);
+    return {
+      count: reconciled,
+      failedWorkerInvocations,
+      prunedOrphanWorkerFiles,
+    };
+  }
+
+  async function reconcileOrphanedInvocations(
+    coordinatorId: string,
+    nowIso: string,
+  ): Promise<number> {
+    const result = await reconcileOrphanedInvocationsWithDetails(coordinatorId, nowIso);
+    return result.count;
   }
 
   return {
@@ -1005,7 +1110,9 @@ export function familyChatStore(stateDir: string) {
     readFileSnapshot,
     deleteRoomFiles,
     deleteRoomStorage,
+    pruneOrphanedRoomWorkersFiles,
     reconcileOrphanedInvocations,
+    reconcileOrphanedInvocationsWithDetails,
   };
 }
 

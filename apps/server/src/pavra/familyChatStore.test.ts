@@ -553,4 +553,248 @@ describe("familyChatStore", () => {
       await expect(NodeFSP.stat(store.roomWorkersFilePath(ROOM_ID))).rejects.toThrow();
     });
   });
+
+  it("drops workers-index entries for deleted or ownerless rooms on read and prunes orphaned rooms/*.workers.json during reconciliation (P3-4)", async () => {
+    await withTempDir(async (dir) => {
+      const store = familyChatStore(dir);
+      const ROOM_OWNER_LEFT = "11111111-1111-4111-8111-111111111101";
+      const ROOM_DELETED_IN_ROLLBACK = "11111111-1111-4111-8111-111111111102";
+      const ROOM_LIVE = "11111111-1111-4111-8111-111111111103";
+      const WORKER_A = "a".repeat(64);
+      const WORKER_B = "b".repeat(64);
+      const WORKER_C = "c".repeat(64);
+      const INV_OWNER_LEFT = "99999999-9999-4999-8999-999999999901";
+      const INV_DELETED_RUNNING = "99999999-9999-4999-8999-999999999902";
+      const INV_LIVE_RUNNING = "99999999-9999-4999-8999-999999999903";
+      const MSG_A = "88888888-8888-4888-8888-888888888801";
+      const MSG_B = "88888888-8888-4888-8888-888888888802";
+      const MSG_C = "88888888-8888-4888-8888-888888888803";
+
+      await store.writeIndex(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        rooms: [
+          {
+            id: ROOM_OWNER_LEFT,
+            kind: "group",
+            title: "Owner Left Room",
+            participantIds: ["owner", ALICE_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:00:00.000Z",
+            lastSeq: 1,
+            lastMessagePreview: "hi",
+            assistantEnabled: true,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_A,
+                workerName: "worker-a",
+                machineName: "Mac",
+                allowMemberMentions: true,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+          {
+            id: ROOM_DELETED_IN_ROLLBACK,
+            kind: "group",
+            title: "Deleted In Rollback",
+            participantIds: ["owner", ALICE_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:00:00.000Z",
+            lastSeq: 1,
+            lastMessagePreview: "bye",
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_B,
+                workerName: "worker-b",
+                machineName: "Mac",
+                allowMemberMentions: true,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+          {
+            id: ROOM_LIVE,
+            kind: "group",
+            title: "Live Room",
+            participantIds: ["owner", ALICE_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:00:00.000Z",
+            lastSeq: 1,
+            lastMessagePreview: "active",
+            assistantEnabled: false,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_C,
+                workerName: "worker-c",
+                machineName: "Mac",
+                allowMemberMentions: true,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+        ],
+        readCursors: [],
+        directPavraRoomByMember: {},
+        dmRoomByPair: {},
+        invocations: [
+          {
+            id: INV_OWNER_LEFT,
+            roomId: ROOM_OWNER_LEFT,
+            triggerMessageId: MSG_A,
+            targetKind: "worker",
+            workerId: WORKER_A,
+            workerName: "worker-a",
+            status: "completed",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+            updatedAt: "2026-12-17T12:00:05.000Z",
+          },
+          {
+            id: INV_DELETED_RUNNING,
+            roomId: ROOM_DELETED_IN_ROLLBACK,
+            triggerMessageId: MSG_B,
+            targetKind: "worker",
+            workerId: WORKER_B,
+            workerName: "worker-b",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:10.000Z",
+            updatedAt: "2026-12-17T12:00:11.000Z",
+          },
+          {
+            id: INV_LIVE_RUNNING,
+            roomId: ROOM_LIVE,
+            triggerMessageId: MSG_C,
+            targetKind: "worker",
+            workerId: WORKER_C,
+            workerName: "worker-c",
+            status: "running",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:12.000Z",
+            updatedAt: "2026-12-17T12:00:13.000Z",
+          },
+        ],
+      });
+
+      // Write `.workers.json` files for both the deleted room and live room.
+      for (const [roomId, workerId, msgId] of [
+        [ROOM_DELETED_IN_ROLLBACK, WORKER_B, MSG_B],
+        [ROOM_LIVE, WORKER_C, MSG_C],
+      ] as const) {
+        await store.writeRoomData(HOST_ID, {
+          version: 1,
+          coordinatorId: HOST_ID,
+          roomId,
+          nextSeq: 2,
+          messages: [
+            {
+              id: msgId,
+              roomId,
+              seq: 1,
+              clientMessageId: null,
+              author: {
+                kind: "worker",
+                id: workerId,
+                name: "worker",
+                avatar: null,
+              },
+              text: "Worker reply",
+              mentions: [],
+              replyToMessageId: null,
+              invocationId: null,
+              createdAt: "2026-12-17T12:00:10.000Z",
+            },
+          ],
+          idempotencyIndex: [],
+        });
+      }
+
+      // Simulate a 2.12.0 rollback: owner leaves ROOM_OWNER_LEFT and ROOM_DELETED_IN_ROLLBACK
+      // is deleted from `index.json` + `rooms/<id>.json`, leaving `workers-index.json` and
+      // `rooms/<ROOM_DELETED_IN_ROLLBACK>.workers.json` untouched on disk!
+      const rawBase = JSON.parse(await NodeFSP.readFile(store.indexPath, "utf8")) as {
+        rooms: Array<{
+          id: string;
+          participantIds: string[];
+          assistantEnabled: boolean;
+        }>;
+      };
+      rawBase.rooms = rawBase.rooms
+        .filter((r) => r.id !== ROOM_DELETED_IN_ROLLBACK)
+        .map((r) =>
+          r.id === ROOM_OWNER_LEFT
+            ? { ...r, participantIds: [ALICE_ID], assistantEnabled: false }
+            : r,
+        );
+      await NodeFSP.writeFile(store.indexPath, JSON.stringify(rawBase), { mode: 0o600 });
+      await NodeFSP.rm(NodePath.join(store.roomsDir, `${ROOM_DELETED_IN_ROLLBACK}.json`), {
+        force: true,
+      });
+
+      // On read/load: stale workers and worker invocations for deleted OR ownerless rooms are dropped!
+      const loaded = await store.readIndex(HOST_ID);
+      expect(loaded.rooms.find((r) => r.id === ROOM_OWNER_LEFT)?.workers).toBeUndefined();
+      expect(loaded.rooms.find((r) => r.id === ROOM_LIVE)?.workers?.[0]?.workerId).toBe(WORKER_C);
+      expect(loaded.invocations.map((inv) => inv.id)).toEqual([INV_LIVE_RUNNING]);
+
+      // On startup reconciliation: rewrites workers-index.json cleanly, reports failed worker
+      // invocations (including orphaned running worker invocation from deleted room), and prunes
+      // orphaned `rooms/<ROOM_DELETED_IN_ROLLBACK>.workers.json` while keeping live room files!
+      const details = await store.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:05:00.000Z",
+      );
+      expect(details.count).toBe(1);
+      expect(details.prunedOrphanWorkerFiles).toBe(1);
+      expect(details.failedWorkerInvocations).toEqual(
+        expect.arrayContaining([
+          {
+            invocationId: INV_DELETED_RUNNING,
+            workerId: WORKER_B,
+            requestId: `family-room-${INV_DELETED_RUNNING}`,
+          },
+          {
+            invocationId: INV_LIVE_RUNNING,
+            workerId: WORKER_C,
+            requestId: `family-room-${INV_LIVE_RUNNING}`,
+          },
+        ]),
+      );
+
+      // Orphaned `.workers.json` was removed; live room's `.workers.json` remains intact.
+      await expect(
+        NodeFSP.stat(store.roomWorkersFilePath(ROOM_DELETED_IN_ROLLBACK)),
+      ).rejects.toThrow();
+      await expect(NodeFSP.stat(store.roomWorkersFilePath(ROOM_LIVE))).resolves.toBeDefined();
+
+      // Rewritten `workers-index.json` only contains ROOM_LIVE's workers and invocations.
+      const cleanedWorkersIndex = JSON.parse(
+        await NodeFSP.readFile(store.workersIndexPath, "utf8"),
+      ) as {
+        readonly roomWorkers: Record<string, unknown>;
+        readonly workerInvocations: ReadonlyArray<{ readonly id: string }>;
+      };
+      expect(Object.keys(cleanedWorkersIndex.roomWorkers)).toEqual([ROOM_LIVE]);
+      expect(cleanedWorkersIndex.workerInvocations.map((inv) => inv.id)).toEqual([
+        INV_LIVE_RUNNING,
+      ]);
+    });
+  });
 });

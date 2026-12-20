@@ -64,7 +64,8 @@ import {
   hasRoomWorkerNameCollision,
   paginateRoomMessages,
   projectFamilyMessageForViewer,
-  redactFamilyWorkerReply,
+  redactFamilyMessagePreview,
+  sanitizeAndRedactFamilyWorkerReply,
   sanitizeFamilyMessageText,
   sniffAndVerifySharedFileMime,
   sortRoomSummaries,
@@ -246,6 +247,10 @@ function projectRoomSummary(
   options: { readonly viewerKind: "owner" | "member"; readonly supportsWorkers: boolean },
 ): PavraFamilyRoomSummary {
   const projectedWorkers = projectRoomWorkersForViewer(room.workers, options);
+  const lastMessagePreview =
+    options.viewerKind === "member"
+      ? redactFamilyMessagePreview(room.lastMessagePreview)
+      : room.lastMessagePreview;
   return {
     id: room.id,
     kind: room.kind,
@@ -255,7 +260,7 @@ function projectRoomSummary(
     createdAt: room.createdAt,
     lastActivityAt: room.lastActivityAt,
     lastSeq: room.lastSeq,
-    lastMessagePreview: room.lastMessagePreview,
+    lastMessagePreview,
     assistantEnabled: room.assistantEnabled,
     readOnly: room.readOnly,
     originSummary: summarizeRoomOrigin(room.origin),
@@ -302,10 +307,16 @@ function projectEventForAudience(
     case "room.upsert": {
       const { workers, ...restRoom } = event.room;
       const projectedWorkers = projectRoomWorkersForViewer(workers, options);
+      const lastMessagePreview =
+        options.viewerKind === "member"
+          ? redactFamilyMessagePreview(restRoom.lastMessagePreview)
+          : restRoom.lastMessagePreview;
       return {
         type: "room.upsert",
         room:
-          projectedWorkers !== undefined ? { ...restRoom, workers: projectedWorkers } : restRoom,
+          projectedWorkers !== undefined
+            ? { ...restRoom, lastMessagePreview, workers: projectedWorkers }
+            : { ...restRoom, lastMessagePreview },
       };
     }
     case "invocation.updated": {
@@ -414,44 +425,116 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => PAVRA_FAMILY_ASSISTANT_NAME),
     );
 
-  interface ActiveWorkerFiberEntry {
+  const MAX_TIMED_OUT_MEMBER_TURNS = 128;
+
+  interface TrackedWorkerTurn {
     readonly roomId: PavraFamilyRoomId;
     readonly workerId: string;
     readonly requestId: string;
     readonly triggerAuthorKind: "owner" | "member";
     readonly triggerAuthorId: PavraFamilyHumanActorId;
+  }
+
+  interface ActiveWorkerFiberEntry extends TrackedWorkerTurn {
     readonly fiber: Fiber.Fiber<void, never>;
   }
+
+  interface TimedOutMemberWorkerEntry extends TrackedWorkerTurn {
+    readonly triggerAuthorKind: "member";
+  }
+
   const activeWorkerFibers = new Map<string, ActiveWorkerFiberEntry>();
+  const timedOutMemberWorkerTurns = new Map<string, TimedOutMemberWorkerEntry>();
+
+  const recordTimedOutMemberTurn = (
+    invocationId: string,
+    entry: TimedOutMemberWorkerEntry,
+  ): void => {
+    timedOutMemberWorkerTurns.delete(invocationId);
+    timedOutMemberWorkerTurns.set(invocationId, entry);
+    while (timedOutMemberWorkerTurns.size > MAX_TIMED_OUT_MEMBER_TURNS) {
+      const oldestKey = timedOutMemberWorkerTurns.keys().next().value;
+      if (oldestKey === undefined) break;
+      timedOutMemberWorkerTurns.delete(oldestKey);
+    }
+  };
 
   const interruptWorkerFibers = (
-    predicate: (entry: ActiveWorkerFiberEntry) => boolean,
+    predicate: (entry: TrackedWorkerTurn) => boolean,
   ): Effect.Effect<void> =>
     Effect.suspend(() => {
-      const matched: ActiveWorkerFiberEntry[] = [];
+      const matchedActive: Array<readonly [string, ActiveWorkerFiberEntry]> = [];
+      const matchedActiveIds = new Set<string>();
       for (const [invocationId, entry] of activeWorkerFibers.entries()) {
         if (predicate(entry)) {
           activeWorkerFibers.delete(invocationId);
-          matched.push(entry);
+          timedOutMemberWorkerTurns.delete(invocationId);
+          matchedActiveIds.add(invocationId);
+          matchedActive.push([invocationId, entry]);
         }
       }
-      if (matched.length === 0) return Effect.void;
+      const matchedTimedOut: Array<readonly [string, TimedOutMemberWorkerEntry]> = [];
+      for (const [invocationId, entry] of timedOutMemberWorkerTurns.entries()) {
+        if (!matchedActiveIds.has(invocationId) && predicate(entry)) {
+          matchedTimedOut.push([invocationId, entry]);
+        }
+      }
+      if (matchedActive.length === 0 && matchedTimedOut.length === 0) return Effect.void;
       return Effect.gen(function* () {
-        yield* Effect.forEach(matched, (entry) => Fiber.interrupt(entry.fiber), {
-          concurrency: "unbounded",
-          discard: true,
-        });
+        if (matchedActive.length > 0) {
+          yield* Effect.forEach(matchedActive, ([, entry]) => Fiber.interrupt(entry.fiber), {
+            concurrency: "unbounded",
+            discard: true,
+          });
+        }
         if (workerBridge?.cancelRoomWorker) {
           const cancelRoomWorker = workerBridge.cancelRoomWorker;
           yield* Effect.forEach(
-            matched,
-            (entry) =>
+            matchedActive,
+            ([invocationId, entry]) =>
               cancelRoomWorker({
                 workerId: entry.workerId,
                 requestId: entry.requestId,
-              }).pipe(Effect.ignore),
+              }).pipe(
+                Effect.orElseSucceed(() => ({ confirmedTerminal: false })),
+                Effect.tap((res) =>
+                  Effect.sync(() => {
+                    if (!res.confirmedTerminal && entry.triggerAuthorKind === "member") {
+                      recordTimedOutMemberTurn(invocationId, {
+                        roomId: entry.roomId,
+                        workerId: entry.workerId,
+                        requestId: entry.requestId,
+                        triggerAuthorKind: "member",
+                        triggerAuthorId: entry.triggerAuthorId,
+                      });
+                    }
+                  }),
+                ),
+              ),
             { concurrency: "unbounded", discard: true },
           );
+          yield* Effect.forEach(
+            matchedTimedOut,
+            ([invocationId, entry]) =>
+              cancelRoomWorker({
+                workerId: entry.workerId,
+                requestId: entry.requestId,
+              }).pipe(
+                Effect.orElseSucceed(() => ({ confirmedTerminal: false })),
+                Effect.tap((res) =>
+                  Effect.sync(() => {
+                    if (res.confirmedTerminal) {
+                      timedOutMemberWorkerTurns.delete(invocationId);
+                    }
+                  }),
+                ),
+              ),
+            { concurrency: "unbounded", discard: true },
+          );
+        } else {
+          for (const [invocationId] of matchedTimedOut) {
+            timedOutMemberWorkerTurns.delete(invocationId);
+          }
         }
       });
     });
@@ -978,6 +1061,7 @@ const make = Effect.gen(function* () {
               const entry = directoryMap.get(id);
               return entry ? [{ kind: entry.kind, name: entry.name }] : [];
             });
+            const hasFamilyMembersAtStart = room.participantIds.some((id) => id !== "owner");
             const context: PavraFamilyResponder.PavraFamilyReplyContext = {
               roomId: room.id,
               roomKind: room.kind,
@@ -988,7 +1072,10 @@ const make = Effect.gen(function* () {
               recentMessages: roomData.messages.slice(-24).map((msg) => ({
                 authorKind: msg.author.kind,
                 authorName: msg.author.name,
-                text: msg.text,
+                text:
+                  hasFamilyMembersAtStart && msg.author.kind === "worker"
+                    ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
+                    : msg.text,
                 createdAt: msg.createdAt,
               })),
               triggerMessage: {
@@ -1301,6 +1388,7 @@ const make = Effect.gen(function* () {
               })),
             ];
             // Strict post-join history boundary: NEVER include messages with seq <= worker.joinedAfterSeq.
+            const hasFamilyMembersAtStart = room.participantIds.some((id) => id !== "owner");
             const postJoinMessages = roomData.messages
               .filter(
                 (msg) => msg.seq > worker.joinedAfterSeq && msg.id !== input.triggerMessage.id,
@@ -1310,7 +1398,10 @@ const make = Effect.gen(function* () {
                 seq: msg.seq,
                 authorKind: msg.author.kind,
                 authorName: msg.author.name,
-                text: msg.text,
+                text:
+                  hasFamilyMembersAtStart && msg.author.kind === "worker"
+                    ? (sanitizeAndRedactFamilyWorkerReply(msg.text) ?? "[redacted]")
+                    : msg.text,
                 createdAt: msg.createdAt,
               }));
             const triggerKind: "owner" | "member" =
@@ -1359,10 +1450,11 @@ const make = Effect.gen(function* () {
         });
 
         // Execute worker follow-up completely outside the store lock.
+        const workerRequestId = `family-room-${input.invocationId}`;
         const generationResult = yield* workerBridge
           .invokeRoomWorker({
             workerId: prepared.worker.workerId,
-            requestId: `family-room-${input.invocationId}`,
+            requestId: workerRequestId,
             prompt: PavraFamilyResponder.buildRoomWorkerPrompt(prepared.promptContext),
             buildPromptForBudget: (maxPromptChars) =>
               PavraFamilyResponder.buildRoomWorkerPrompt(prepared.promptContext, {
@@ -1372,6 +1464,24 @@ const make = Effect.gen(function* () {
               authorKind: prepared.triggerKind,
               roomTitle: prepared.roomTitle,
             },
+            ...(prepared.triggerKind === "member"
+              ? {
+                  onTimedOut: (cancelResult) => {
+                    if (!cancelResult.confirmedTerminal) {
+                      recordTimedOutMemberTurn(input.invocationId, {
+                        roomId: input.roomId,
+                        workerId: prepared.worker.workerId,
+                        requestId: workerRequestId,
+                        triggerAuthorKind: "member",
+                        triggerAuthorId,
+                      });
+                    }
+                  },
+                  onSettled: () => {
+                    timedOutMemberWorkerTurns.delete(input.invocationId);
+                  },
+                }
+              : {}),
           })
           .pipe(Effect.result);
 
@@ -1436,11 +1546,9 @@ const make = Effect.gen(function* () {
             const hasFamilyMembers = room.participantIds.some((id) => id !== "owner");
             const sanitizedReply =
               generationResult._tag === "Success"
-                ? sanitizeFamilyMessageText(
-                    hasFamilyMembers
-                      ? redactFamilyWorkerReply(generationResult.success)
-                      : generationResult.success,
-                  )
+                ? hasFamilyMembers
+                  ? sanitizeAndRedactFamilyWorkerReply(generationResult.success)
+                  : sanitizeFamilyMessageText(generationResult.success)
                 : null;
             if (generationResult._tag === "Failure" || sanitizedReply === null) {
               const errorCode: PavraFamilyErrorCode =
@@ -2573,20 +2681,16 @@ const make = Effect.gen(function* () {
             }
             const removedIds = room.participantIds.filter((id) => !nextSet.has(id));
             const ownerRemains = nextSet.has("owner");
+            const hadNonOwnerMembers = room.participantIds.some((id) => id !== "owner");
+            const nowHasNonOwnerMembers = command.participantIds.some((id) => id !== "owner");
             const { workers: _clearedWorkers, ...roomWithoutWorkers } = room;
-            const nextRoom: StoredFamilyChatRoom = {
-              ...(ownerRemains ? room : roomWithoutWorkers),
-              participantIds: [...command.participantIds],
-              // Reset assistantEnabled=false and detach all workers whenever owner is removed from group.
-              assistantEnabled: ownerRemains ? room.assistantEnabled : false,
-            };
             const removedSet = new Set<string>(removedIds);
             const nextCursors = index.readCursors.filter(
               (cursor) => !(cursor.roomId === room.id && removedSet.has(cursor.actorId)),
             );
             const failedInvocations: PavraFamilyInvocation[] = [];
             let removedMemberTriggerIds: ReadonlySet<string> | null = null;
-            if (
+            const needsRemovedMemberScan =
               ownerRemains &&
               removedIds.length > 0 &&
               index.invocations.some(
@@ -2594,15 +2698,36 @@ const make = Effect.gen(function* () {
                   invocation.roomId === room.id &&
                   invocation.targetKind === "worker" &&
                   (invocation.status === "queued" || invocation.status === "running"),
-              )
-            ) {
-              const roomData = yield* readRoomData(network.id, room.id);
+              );
+            const needsPreviewRedactionCheck =
+              !hadNonOwnerMembers && nowHasNonOwnerMembers && room.lastSeq > 0;
+            const roomDataForUpdate =
+              needsRemovedMemberScan || needsPreviewRedactionCheck
+                ? yield* readRoomData(network.id, room.id)
+                : null;
+            if (needsRemovedMemberScan && roomDataForUpdate !== null) {
               removedMemberTriggerIds = new Set(
-                roomData.messages
+                roomDataForUpdate.messages
                   .filter((msg) => msg.author.kind === "member" && removedSet.has(msg.author.id))
                   .map((msg) => msg.id),
               );
             }
+            let nextLastMessagePreview = room.lastMessagePreview;
+            if (needsPreviewRedactionCheck && roomDataForUpdate !== null) {
+              const lastMsg = roomDataForUpdate.messages.at(-1);
+              if (lastMsg?.author.kind === "worker") {
+                nextLastMessagePreview = formatMessagePreview(
+                  sanitizeAndRedactFamilyWorkerReply(lastMsg.text) ?? "[redacted]",
+                );
+              }
+            }
+            const nextRoom: StoredFamilyChatRoom = {
+              ...(ownerRemains ? room : roomWithoutWorkers),
+              participantIds: [...command.participantIds],
+              lastMessagePreview: nextLastMessagePreview,
+              // Reset assistantEnabled=false and detach all workers whenever owner is removed from group.
+              assistantEnabled: ownerRemains ? room.assistantEnabled : false,
+            };
             const nextInvocations = index.invocations.map((invocation) => {
               if (
                 invocation.roomId !== room.id ||
@@ -3142,12 +3267,33 @@ const make = Effect.gen(function* () {
     const network = assistant.network;
     if (network?.role !== "coordinator") return 0;
     const nowIso = DateTime.formatIso(yield* DateTime.now);
-    return yield* withStoreLock(
+    const result = yield* withStoreLock(
       Effect.tryPromise({
-        try: () => store.reconcileOrphanedInvocations(network.id, nowIso),
+        try: () => store.reconcileOrphanedInvocationsWithDetails(network.id, nowIso),
         catch: mapStoreError,
       }),
-    ).pipe(Effect.orElseSucceed(() => 0));
+    ).pipe(
+      Effect.orElseSucceed(() => ({
+        count: 0,
+        failedWorkerInvocations: [] as ReadonlyArray<{
+          readonly invocationId: string;
+          readonly workerId: string;
+          readonly requestId: string;
+        }>,
+        prunedOrphanWorkerFiles: 0,
+      })),
+    );
+    if (workerBridge?.clearSilentReturnKeys && result.failedWorkerInvocations.length > 0) {
+      yield* workerBridge
+        .clearSilentReturnKeys(
+          result.failedWorkerInvocations.map(({ workerId, requestId }) => ({
+            workerId,
+            requestId,
+          })),
+        )
+        .pipe(Effect.ignore);
+    }
+    return result.count;
   });
 
   return PavraFamilyChat.of({

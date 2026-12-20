@@ -38,6 +38,7 @@ import {
 } from "./assistantHome.ts";
 import {
   PavraFamilyWorkerBridge,
+  type PavraFamilyCancelRoomWorkerResult,
   type PavraFamilyRoomWorkerTrigger,
   type PavraFamilyWorkerBridgeService,
 } from "./familyWorkerBridge.ts";
@@ -472,7 +473,8 @@ export const make = Effect.gen(function* () {
       listAttachableWorkers: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
       getAttachableWorker: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
       invokeRoomWorker: () => Effect.fail(new PavraFamilyFailure({ code: "denied" })),
-      cancelRoomWorker: () => Effect.void,
+      cancelRoomWorker: () => Effect.succeed({ confirmedTerminal: true }),
+      clearSilentReturnKeys: () => Effect.void,
     };
     return PavraTaskEngine.of({
       run: Effect.fn("Pavra.unbound")(() => offline),
@@ -591,8 +593,58 @@ export const make = Effect.gen(function* () {
   });
   const changes = yield* PubSub.sliding<TaskSnapshot>(64);
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+  const MAX_ROOM_TURN_SETTLE_WATCHERS = 128;
+  interface RoomTurnSettleWatcher {
+    readonly workerId: string;
+    readonly sendKey: string;
+    readonly isLocal: boolean;
+    readonly onSettled: () => void;
+  }
+  const roomTurnSettleWatchers = new Map<string, RoomTurnSettleWatcher>();
+
+  const isRoomTurnSettledInLedger = (
+    ledger: Ledger,
+    watcher: Pick<RoomTurnSettleWatcher, "workerId" | "sendKey" | "isLocal">,
+  ): boolean => {
+    if (watcher.isLocal) {
+      const direct = (ledger.directWorkers ?? []).find((entry) => entry.id === watcher.workerId);
+      if (!direct) return true;
+      return direct.activeRequestKey !== watcher.sendKey || terminal(direct.status);
+    }
+    const row = ledger.outbox.find((entry) => entry.id === watcher.workerId);
+    if (!row) return true;
+    if (row.activeRequestKey !== watcher.sendKey && row.pendingSendKey !== watcher.sendKey) {
+      return true;
+    }
+    return row.activeRequestKey === watcher.sendKey && terminal(row.status);
+  };
+
+  const registerRoomTurnSettleWatcher = (key: string, watcher: RoomTurnSettleWatcher): void => {
+    roomTurnSettleWatchers.delete(key);
+    roomTurnSettleWatchers.set(key, watcher);
+    while (roomTurnSettleWatchers.size > MAX_ROOM_TURN_SETTLE_WATCHERS) {
+      const oldestKey = roomTurnSettleWatchers.keys().next().value;
+      if (oldestKey === undefined) break;
+      roomTurnSettleWatchers.delete(oldestKey);
+    }
+  };
+
+  const notifySettledRoomTurnWatchers = (ledger: Ledger): void => {
+    if (roomTurnSettleWatchers.size === 0) return;
+    for (const [key, watcher] of roomTurnSettleWatchers.entries()) {
+      if (!isRoomTurnSettledInLedger(ledger, watcher)) continue;
+      roomTurnSettleWatchers.delete(key);
+      try {
+        watcher.onSettled();
+      } catch {
+        // Ignore listener errors so ledger publishing stays resilient.
+      }
+    }
+  };
+
   const publish = Effect.fnUntraced(function* (ledger: Ledger, retired?: ReadonlySet<ThreadId>) {
     revision += 1;
+    notifySettledRoomTurnWatchers(ledger);
     yield* PubSub.publish(changes, {
       revision,
       ledger,
@@ -1085,12 +1137,24 @@ export const make = Effect.gen(function* () {
     return directReplyOf(record);
   }, locked);
 
-  const localDirectCancel = Effect.fn("Pavra.localDirectCancel")(function* (id: string) {
+  const localDirectCancel = Effect.fn("Pavra.localDirectCancel")(function* (
+    id: string,
+    expectedRequestKey?: string,
+  ) {
     const step = yield* locked(
       Effect.gen(function* () {
         const ledger = yield* load;
         const record = (ledger.directWorkers ?? []).find((row) => row.id === id);
         if (!record) return yield* badRequest("Unknown worker task.");
+        if (expectedRequestKey !== undefined) {
+          const outboxRow = ledger.outbox.find((row) => row.id === id);
+          const matchesExpected =
+            record.activeRequestKey === expectedRequestKey ||
+            outboxRow?.pendingSendKey === expectedRequestKey;
+          if (!matchesExpected) {
+            return { kind: "mismatch" as const, record };
+          }
+        }
         if (terminal(record.status)) {
           return { kind: "done" as const, record };
         }
@@ -1101,7 +1165,7 @@ export const make = Effect.gen(function* () {
         return { kind: "interrupt" as const, record: next };
       }),
     );
-    if (step.kind === "done") return directReplyOf(step.record);
+    if (step.kind === "mismatch" || step.kind === "done") return directReplyOf(step.record);
 
     const settled = yield* native
       .interruptDirectWorker(step.record)
@@ -1113,6 +1177,9 @@ export const make = Effect.gen(function* () {
         const ledger = yield* load;
         const current = (ledger.directWorkers ?? []).find((row) => row.id === id);
         if (!current || terminal(current.status)) return current ?? step.record;
+        if (expectedRequestKey !== undefined && current.activeRequestKey !== expectedRequestKey) {
+          return current;
+        }
         const { pendingAttention: _cleared, ...rest } = current;
         return yield* putDirectWorker({
           ...rest,
@@ -1121,8 +1188,13 @@ export const make = Effect.gen(function* () {
         });
       }),
     );
-    yield* native.archiveSettledDirectWorker(cancelled.threadId, cancelled.activeRequestKey);
-    yield* pruneDirectWorkersIfNeeded();
+    if (
+      cancelled.status === "cancelled" &&
+      (expectedRequestKey === undefined || cancelled.activeRequestKey === expectedRequestKey)
+    ) {
+      yield* native.archiveSettledDirectWorker(cancelled.threadId, cancelled.activeRequestKey);
+      yield* pruneDirectWorkersIfNeeded();
+    }
     return directReplyOf(cancelled);
   });
 
@@ -3644,6 +3716,279 @@ export const make = Effect.gen(function* () {
     return new PavraFamilyFailure({ code: "unavailable" });
   };
 
+  const clearSilentReturnKeyForTurn = (taskId: string, sendKey: string): Effect.Effect<void> =>
+    locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        const current = ledger.outbox.find((row) => row.id === taskId);
+        if (!current || current.silentReturnKey !== sendKey) return;
+        const { silentReturnKey: _clearedSilent, ...rest } = current;
+        yield* putOutbox(
+          {
+            ...rest,
+            turnSeq: (current.turnSeq ?? 0) + 1,
+          },
+          false,
+        );
+      }),
+    ).pipe(Effect.ignore);
+
+  const clearSilentReturnKeys = Effect.fn("PavraTaskEngine.clearSilentReturnKeys")(function* (
+    entries: ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>,
+  ) {
+    if (network.role !== "coordinator" || entries.length === 0) return;
+    const keyByWorkerId = new Map<string, Set<string>>();
+    for (const entry of entries) {
+      if (!isHex64(entry.workerId) || !validKey(entry.requestId)) continue;
+      const sendKey = taskKey("direct-send", entry.workerId, entry.requestId);
+      const existing = keyByWorkerId.get(entry.workerId);
+      if (existing) {
+        existing.add(sendKey);
+      } else {
+        keyByWorkerId.set(entry.workerId, new Set([sendKey]));
+      }
+    }
+    if (keyByWorkerId.size === 0) return;
+    yield* locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        const matchedRows: Outbox[] = [];
+        for (const row of ledger.outbox) {
+          const expectedKeys = keyByWorkerId.get(row.id);
+          if (!expectedKeys || row.silentReturnKey === undefined) continue;
+          if (!expectedKeys.has(row.silentReturnKey)) continue;
+          matchedRows.push(row);
+        }
+        for (const row of matchedRows) {
+          const { silentReturnKey: _clearedSilent, ...rest } = row;
+          yield* putOutbox(
+            {
+              ...rest,
+              turnSeq: (row.turnSeq ?? 0) + 1,
+            },
+            false,
+          );
+        }
+      }),
+    ).pipe(Effect.ignore);
+  });
+
+  // Best-effort cancellation of a room-triggered worker turn on revocation, timeout, or removal.
+  // Never touches a worker whose turn moved on; clears `silentReturnKey` + bumps `turnSeq`
+  // whenever cancellation is not confirmed terminal so late completions still reach the owner.
+  const cancelRoomWorker = Effect.fn("PavraTaskEngine.cancelRoomWorker")(function* (input: {
+    readonly workerId: string;
+    readonly requestId: string;
+  }): Effect.fn.Return<PavraFamilyCancelRoomWorkerResult> {
+    if (network.role !== "coordinator") return { confirmedTerminal: true };
+    if (!isHex64(input.workerId) || !validKey(input.requestId)) {
+      return { confirmedTerminal: true };
+    }
+    const sendKey = taskKey("direct-send", input.workerId, input.requestId);
+    const target = yield* locked(
+      Effect.gen(function* () {
+        const ledger = yield* load;
+        const task = ledger.outbox.find(
+          (entry): entry is AttachableOutboxRow =>
+            entry.id === input.workerId && isAttachableDirectRow(entry),
+        );
+        if (!task) return { kind: "already_done" as const };
+        const machine = machines.find((entry) => entry.id === task.machineId);
+        if (!machine) {
+          return { kind: "unconfirmed" as const, taskId: task.id };
+        }
+        if (machine.isLocal) {
+          const direct = (ledger.directWorkers ?? []).find((entry) => entry.id === task.id);
+          if (!direct) return { kind: "already_done" as const };
+          if (direct.activeRequestKey !== sendKey && task.pendingSendKey !== sendKey) {
+            return { kind: "already_done" as const };
+          }
+          if (direct.activeRequestKey === sendKey && terminal(direct.status)) {
+            if (task.silentReturnKey === sendKey && direct.status !== "cancelled") {
+              const { silentReturnKey: _clearedSilent, ...rest } = task;
+              yield* putOutbox(
+                {
+                  ...rest,
+                  turnSeq: (task.turnSeq ?? 0) + 1,
+                },
+                false,
+              );
+              return { kind: "sync_only" as const, taskId: task.id };
+            }
+            return { kind: "already_done" as const };
+          }
+          return { kind: "local" as const, taskId: task.id };
+        }
+        const matchesTurn = task.activeRequestKey === sendKey || task.pendingSendKey === sendKey;
+        if (!matchesTurn) {
+          return { kind: "already_done" as const };
+        }
+        if (task.activeRequestKey === sendKey && terminal(task.status)) {
+          if (task.silentReturnKey === sendKey && task.status !== "cancelled" && !task.returned) {
+            const { silentReturnKey: _clearedSilent, ...rest } = task;
+            yield* putOutbox(
+              {
+                ...rest,
+                turnSeq: (task.turnSeq ?? 0) + 1,
+              },
+              false,
+            );
+            return { kind: "sync_only" as const, taskId: task.id };
+          }
+          return { kind: "already_done" as const };
+        }
+        return { kind: "remote" as const, taskId: task.id, machineId: machine.id };
+      }),
+    ).pipe(Effect.orElseSucceed(() => ({ kind: "unconfirmed" as const, taskId: input.workerId })));
+
+    if (target.kind === "already_done") {
+      return { confirmedTerminal: true };
+    }
+    if (target.kind === "sync_only") {
+      yield* sync(target.taskId).pipe(Effect.ignore);
+      return { confirmedTerminal: true };
+    }
+    if (target.kind === "unconfirmed") {
+      yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+      return { confirmedTerminal: false };
+    }
+    if (target.kind === "local") {
+      const cancelOutcome = yield* Effect.result(localDirectCancel(target.taskId, sendKey));
+      const confirmedTerminal =
+        Result.isSuccess(cancelOutcome) &&
+        (cancelOutcome.success.activeRequestKey !== sendKey ||
+          terminal(cancelOutcome.success.status));
+      if (
+        !confirmedTerminal ||
+        (Result.isSuccess(cancelOutcome) &&
+          cancelOutcome.success.activeRequestKey === sendKey &&
+          cancelOutcome.success.status !== "cancelled")
+      ) {
+        yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+      }
+      yield* sync(target.taskId).pipe(Effect.ignore);
+      return { confirmedTerminal };
+    }
+
+    const remote = findRemoteMember(target.machineId);
+    if (!remote) {
+      yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+      return { confirmedTerminal: false };
+    }
+    const cancelOutcome = yield* sendPeerTyped(
+      remote,
+      { action: "directCancel", id: target.taskId },
+      readDirectWorkerReply,
+    ).pipe(Effect.timeoutOption(ROOM_WORKER_CANCEL_TIMEOUT), Effect.result);
+    if (Result.isSuccess(cancelOutcome) && Option.isSome(cancelOutcome.success)) {
+      const reply = cancelOutcome.success.value;
+      const outcome = yield* locked(
+        Effect.gen(function* () {
+          const ledger = yield* load;
+          const current = ledger.outbox.find((row) => row.id === target.taskId);
+          if (
+            !current ||
+            (current.activeRequestKey !== sendKey && current.pendingSendKey !== sendKey)
+          ) {
+            return { confirmedTerminal: true, shouldSyncDelivery: false };
+          }
+          const isPendingOnly =
+            current.activeRequestKey !== sendKey && current.pendingSendKey === sendKey;
+          const isOlderGenWhilePending =
+            isPendingOnly &&
+            reply.activeRequestKey !== sendKey &&
+            (current.pendingSendMinGeneration === undefined ||
+              reply.runGeneration === undefined ||
+              reply.runGeneration < current.pendingSendMinGeneration);
+          if (isOlderGenWhilePending) {
+            const inFlight = isDirectSendInFlight(target.taskId);
+            if (current.silentReturnKey === sendKey) {
+              const { silentReturnKey: _oldSilentKey, ...rest } = current;
+              yield* putOutbox(
+                {
+                  ...rest,
+                  turnSeq: (current.turnSeq ?? 0) + 1,
+                },
+                false,
+              );
+            }
+            return { confirmedTerminal: !inFlight, shouldSyncDelivery: false };
+          }
+          const movedToNewerTurn =
+            reply.activeRequestKey !== undefined && reply.activeRequestKey !== sendKey;
+          if (movedToNewerTurn) {
+            if (current.silentReturnKey === sendKey) {
+              const { silentReturnKey: _oldSilentKey, ...rest } = current;
+              yield* putOutbox(
+                {
+                  ...rest,
+                  turnSeq: (current.turnSeq ?? 0) + 1,
+                },
+                false,
+              );
+            }
+            return { confirmedTerminal: true, shouldSyncDelivery: false };
+          }
+          const settledNow = terminal(reply.status);
+          const cancelledCleanly = reply.status === "cancelled";
+          const hadMatchingSilentKey = current.silentReturnKey === sendKey;
+          const keepPendingSend =
+            !settledNow && isPendingOnly && reply.activeRequestKey !== sendKey;
+          const {
+            pendingAttention: _oldAttention,
+            pendingSendKey: _oldPendingKey,
+            pendingSendMinGeneration: _oldPendingMinGen,
+            silentReturnKey: _oldSilentKey,
+            deliveries: _oldDeliveries,
+            ...rest
+          } = current;
+          const nextGeneration =
+            reply.runGeneration !== undefined
+              ? Math.max(current.activeGeneration ?? 0, reply.runGeneration)
+              : current.activeGeneration;
+          yield* putOutbox({
+            ...rest,
+            status: reply.status,
+            returned: cancelledCleanly,
+            ...(!cancelledCleanly && hadMatchingSilentKey
+              ? { turnSeq: (current.turnSeq ?? 0) + 1 }
+              : {}),
+            ...(nextGeneration !== undefined ? { activeGeneration: nextGeneration } : {}),
+            ...(reply.activeRequestKey !== undefined
+              ? { activeRequestKey: reply.activeRequestKey }
+              : {}),
+            ...(keepPendingSend
+              ? {
+                  pendingSendKey: current.pendingSendKey,
+                  ...(current.pendingSendMinGeneration !== undefined
+                    ? { pendingSendMinGeneration: current.pendingSendMinGeneration }
+                    : {}),
+                }
+              : {}),
+            ...(reply.result !== undefined && settledNow ? { result: reply.result } : {}),
+            ...(reply.status === "completed" && reply.deliveries?.length
+              ? { deliveries: reply.deliveries }
+              : {}),
+          });
+          return {
+            confirmedTerminal: settledNow,
+            shouldSyncDelivery: settledNow && !cancelledCleanly,
+          };
+        }),
+      ).pipe(Effect.orElseSucceed(() => ({ confirmedTerminal: false, shouldSyncDelivery: false })));
+      if (!outcome.confirmedTerminal) {
+        yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+      }
+      if (outcome.shouldSyncDelivery) {
+        yield* sync(target.taskId).pipe(Effect.ignore);
+      }
+      return { confirmedTerminal: outcome.confirmedTerminal };
+    }
+
+    yield* clearSilentReturnKeyForTurn(target.taskId, sendKey);
+    return { confirmedTerminal: false };
+  });
+
   const invokeRoomWorker = Effect.fn("PavraTaskEngine.invokeRoomWorker")(
     function* (input: {
       readonly workerId: string;
@@ -3651,6 +3996,8 @@ export const make = Effect.gen(function* () {
       readonly prompt: string;
       readonly buildPromptForBudget?: (maxPromptChars: number) => string;
       readonly roomTrigger?: PavraFamilyRoomWorkerTrigger;
+      readonly onTimedOut?: (result: PavraFamilyCancelRoomWorkerResult) => void;
+      readonly onSettled?: () => void;
     }) {
       if (network.role !== "coordinator") {
         return yield* new PavraFamilyFailure({ code: "denied" });
@@ -3878,8 +4225,32 @@ export const make = Effect.gen(function* () {
                   );
                 }),
               ).pipe(Effect.ignore);
-            } else if (outcome.failure.code === "orchestration_error") {
-              contacts.recordFailure(staged.task.assistant, remote.id);
+            } else {
+              if (outcome.failure.code === "orchestration_error") {
+                contacts.recordFailure(staged.task.assistant, remote.id);
+              }
+              yield* clearSilentReturnKeyForTurn(staged.task.id, sendKey);
+              if (input.roomTrigger?.authorKind === "member") {
+                const cancelRes = yield* cancelRoomWorker({
+                  workerId: input.workerId,
+                  requestId: input.requestId,
+                });
+                input.onTimedOut?.(cancelRes);
+                if (!cancelRes.confirmedTerminal && input.onSettled) {
+                  registerRoomTurnSettleWatcher(sendKey, {
+                    workerId: staged.task.id,
+                    sendKey,
+                    isLocal: false,
+                    onSettled: input.onSettled,
+                  });
+                  yield* locked(load).pipe(
+                    Effect.tap((ledger) =>
+                      Effect.sync(() => notifySettledRoomTurnWatchers(ledger)),
+                    ),
+                    Effect.ignore,
+                  );
+                }
+              }
             }
             return yield* mapRoomWorkerSendFailure(outcome.failure);
           }
@@ -4056,18 +4427,32 @@ export const make = Effect.gen(function* () {
       const timedWait = yield* waitForSettlement.pipe(Effect.timeoutOption(ROOM_WORKER_TIMEOUT));
 
       if (Option.isNone(timedWait)) {
-        // Timed out (e.g. long coding turn > 5m): clear `silentReturnKey` (if still matching
-        // `sendKey`) so the eventual completion routes back to the owner's originating chat
-        // instead of being silently swallowed.
-        yield* locked(
-          Effect.gen(function* () {
-            const ledger = yield* load;
-            const current = ledger.outbox.find((row) => row.id === staged.task.id);
-            if (!current || current.silentReturnKey !== sendKey) return;
-            const { silentReturnKey: _clearedSilent, ...rest } = current;
-            yield* putOutbox(rest, false);
-          }),
-        ).pipe(Effect.ignore);
+        if (input.roomTrigger?.authorKind === "member") {
+          // Member-triggered turns must not continue past timeout unchecked: immediately attempt
+          // cancellation and notify the caller so unconfirmed cancels stay tracked for retries.
+          const cancelRes = yield* cancelRoomWorker({
+            workerId: input.workerId,
+            requestId: input.requestId,
+          });
+          input.onTimedOut?.(cancelRes);
+          if (!cancelRes.confirmedTerminal && input.onSettled) {
+            registerRoomTurnSettleWatcher(sendKey, {
+              workerId: staged.task.id,
+              sendKey,
+              isLocal: staged.machine.isLocal,
+              onSettled: input.onSettled,
+            });
+            yield* locked(load).pipe(
+              Effect.tap((ledger) => Effect.sync(() => notifySettledRoomTurnWatchers(ledger))),
+              Effect.ignore,
+            );
+          }
+        } else {
+          // Owner-triggered long coding turn (> 5m): let it finish cleanly and clear
+          // `silentReturnKey` (+ bump `turnSeq`) so late results deliver to the owner's personal
+          // chat instead of being silently swallowed.
+          yield* clearSilentReturnKeyForTurn(staged.task.id, sendKey);
+        }
         return yield* new PavraFamilyFailure({ code: "unavailable" });
       }
 
@@ -4094,90 +4479,12 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  // Best-effort cancellation of an active room-triggered worker turn on revocation, worker
-  // removal, or room deletion. Never touches a worker whose active turn moved on to another key.
-  const cancelRoomWorker = Effect.fn("PavraTaskEngine.cancelRoomWorker")(function* (input: {
-    readonly workerId: string;
-    readonly requestId: string;
-  }) {
-    if (network.role !== "coordinator") return;
-    if (!isHex64(input.workerId) || !validKey(input.requestId)) return;
-    const sendKey = taskKey("direct-send", input.workerId, input.requestId);
-    const target = yield* locked(
-      Effect.gen(function* () {
-        const ledger = yield* load;
-        const task = ledger.outbox.find(
-          (entry): entry is AttachableOutboxRow =>
-            entry.id === input.workerId && isAttachableDirectRow(entry),
-        );
-        if (!task) return null;
-        const machine = machines.find((entry) => entry.id === task.machineId);
-        if (!machine) return null;
-        if (machine.isLocal) {
-          const direct = (ledger.directWorkers ?? []).find((entry) => entry.id === task.id);
-          if (!direct || direct.activeRequestKey !== sendKey || terminal(direct.status)) {
-            return null;
-          }
-          return { kind: "local" as const, taskId: task.id };
-        }
-        const matchesTurn = task.activeRequestKey === sendKey || task.pendingSendKey === sendKey;
-        if (!matchesTurn || (task.activeRequestKey === sendKey && terminal(task.status))) {
-          return null;
-        }
-        return { kind: "remote" as const, taskId: task.id, machineId: machine.id };
-      }),
-    ).pipe(Effect.orElseSucceed(() => null));
-
-    if (!target) return;
-    if (target.kind === "local") {
-      yield* localDirectCancel(target.taskId).pipe(Effect.ignore);
-      yield* sync(target.taskId).pipe(Effect.ignore);
-      return;
-    }
-    const remote = findRemoteMember(target.machineId);
-    if (!remote) return;
-    const cancelOutcome = yield* sendPeerTyped(
-      remote,
-      { action: "directCancel", id: target.taskId },
-      readDirectWorkerReply,
-    ).pipe(Effect.timeoutOption(ROOM_WORKER_CANCEL_TIMEOUT), Effect.result);
-    if (Result.isSuccess(cancelOutcome) && Option.isSome(cancelOutcome.success)) {
-      const reply = cancelOutcome.success.value;
-      yield* locked(
-        Effect.gen(function* () {
-          const ledger = yield* load;
-          const current = ledger.outbox.find((row) => row.id === target.taskId);
-          if (
-            !current ||
-            (current.activeRequestKey !== sendKey && current.pendingSendKey !== sendKey)
-          ) {
-            return;
-          }
-          const settledNow = terminal(reply.status);
-          const {
-            pendingAttention: _oldAttention,
-            pendingSendKey: _oldPendingKey,
-            pendingSendMinGeneration: _oldPendingMinGen,
-            silentReturnKey: _oldSilentKey,
-            ...rest
-          } = current;
-          yield* putOutbox({
-            ...rest,
-            status: reply.status,
-            returned: settledNow,
-            ...(!settledNow ? { silentReturnKey: sendKey } : {}),
-            ...(reply.result !== undefined && settledNow ? { result: reply.result } : {}),
-          });
-        }),
-      ).pipe(Effect.ignore);
-    }
-  });
-
   const familyWorkerBridge: PavraFamilyWorkerBridgeService = {
     listAttachableWorkers,
     getAttachableWorker,
     invokeRoomWorker,
     cancelRoomWorker,
+    clearSilentReturnKeys,
   };
 
   return PavraTaskEngine.of({

@@ -172,7 +172,8 @@ export function buildFamilyReplyPrompt(context: PavraFamilyReplyContext): string
 }
 
 function formatFamilyMemberWorkerPrefix(roomTitle: string): string {
-  return `[Family member request in "${quoteSlashCommands(roomTitle)}"]`;
+  const safeTitle = quoteSlashCommands(roomTitle.replace(/[\r\n]+/g, " ").trim());
+  return `[Family member request in ${JSON.stringify(safeTitle)}]`;
 }
 
 /** Post-join room prompt bounded post-JSON by maxPromptChars (24k/8k) and 48 KiB UTF-8. */

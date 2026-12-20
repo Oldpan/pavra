@@ -98,7 +98,32 @@ export function redactFamilyWorkerReply(raw: string): string {
     .replace(WINDOWS_ABSOLUTE_PATH_PATTERN, "[redacted path]");
 }
 
-/** Downgrades worker messages/mentions for legacy viewers and omits machineName for members. */
+/**
+ * Sanitizes invisible/control characters FIRST so they cannot split secrets or paths across regex
+ * boundaries, redacts secrets and absolute filesystem paths, then re-sanitizes to enforce max
+ * message length and multiline safety after replacement expansion.
+ */
+export function sanitizeAndRedactFamilyWorkerReply(raw: string): string | null {
+  const sanitized = sanitizeFamilyMessageText(raw);
+  if (sanitized === null) return null;
+  return sanitizeFamilyMessageText(redactFamilyWorkerReply(sanitized));
+}
+
+/**
+ * Redacts secrets and local paths from a room's `lastMessagePreview` for non-owner family members,
+ * sanitizing invisible characters first and re-enforcing preview formatting bounds.
+ */
+export function redactFamilyMessagePreview(preview: string | null): string | null {
+  if (preview === null) return null;
+  const sanitized = sanitizeFamilyMessageText(preview);
+  if (sanitized === null) return null;
+  return formatMessagePreview(redactFamilyWorkerReply(sanitized));
+}
+
+/**
+ * Downgrades worker messages/mentions for legacy viewers, omits machineName for members, and
+ * enforces projection-time redaction for worker-authored messages shown to non-owner members.
+ */
 export function projectFamilyMessageForViewer(
   message: PavraFamilyMessage,
   options: {
@@ -106,6 +131,11 @@ export function projectFamilyMessageForViewer(
     readonly supportsWorkers: boolean;
   },
 ): PavraFamilyMessage {
+  const projectedText =
+    options.viewerKind === "member" && message.author.kind === "worker"
+      ? (sanitizeAndRedactFamilyWorkerReply(message.text) ?? "[redacted]")
+      : message.text;
+
   if (!options.supportsWorkers) {
     if (message.author.kind === "worker") {
       const candidateName = truncateCodeUnitsSafely(
@@ -118,6 +148,7 @@ export function projectFamilyMessageForViewer(
           : PAVRA_FAMILY_ASSISTANT_NAME;
       return {
         ...message,
+        text: projectedText,
         author: {
           kind: "pavra",
           id: "pavra",
@@ -142,6 +173,7 @@ export function projectFamilyMessageForViewer(
     const { machineName: _omittedMachineName, ...memberSafeAuthor } = message.author;
     return {
       ...message,
+      text: projectedText,
       author: memberSafeAuthor,
     };
   }

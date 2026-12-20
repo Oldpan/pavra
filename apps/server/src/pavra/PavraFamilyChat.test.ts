@@ -57,6 +57,7 @@ import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraFamily from "./PavraFamily.ts";
 import * as PavraFamilyChat from "./PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
+import { familyChatStore } from "./familyChatStore.ts";
 import {
   PavraFamilyWorkerBridge,
   type PavraFamilyWorkerBridgeService,
@@ -1468,6 +1469,7 @@ describe("PavraFamilyChat", () => {
           cancelRoomWorker: (input) =>
             Effect.sync(() => {
               cancelledCalls.push(input);
+              return { confirmedTerminal: true };
             }),
         };
 
@@ -1718,6 +1720,383 @@ describe("PavraFamilyChat", () => {
           workerId: WORKER_B,
         });
         expect(cancelledCalls.some((call) => call.workerId === WORKER_B)).toBe(true);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "redacts earlier 0-member worker replies & previews at projection time when a member is added later, catches invisible-char obfuscated secrets/paths, retries timed-out member cancels, and notifies clearSilentReturnKeys on reconcileOrphans (P1, P2-a, P2-b, P2-c)",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_1 = "e1".repeat(32);
+        const WORKER_2 = "e2".repeat(32);
+        const attachables: readonly PavraFamilyAttachableWorker[] = [
+          {
+            workerId: WORKER_1,
+            workerName: "coder",
+            machineName: "OwnerMacBook",
+            status: "completed",
+            kind: "project",
+          },
+          {
+            workerId: WORKER_2,
+            workerName: "helper",
+            machineName: "OwnerMacBook",
+            status: "completed",
+            kind: "sandbox",
+          },
+        ];
+
+        let workerReplyMode: "plain_secret" | "invisible_obfuscated" | "timeout_unconfirmed" =
+          "plain_secret";
+        let cancelShouldConfirm = false;
+        let capturedOnSettled: (() => void) | undefined;
+        const cancelCalls: Array<{ readonly workerId: string; readonly requestId: string }> = [];
+        const clearedSilentKeys: Array<
+          ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>
+        > = [];
+
+        const workerBridge: PavraFamilyWorkerBridgeService = {
+          listAttachableWorkers: () => Effect.succeed(attachables),
+          getAttachableWorker: (id) =>
+            Effect.succeed(attachables.find((entry) => entry.workerId === id) ?? null),
+          invokeRoomWorker: (input) => {
+            if (workerReplyMode === "plain_secret") {
+              return Effect.succeed(
+                "Loaded /Users/oldpan/.ssh/id_ed25519 with token ghp_1234567890abcdefghijklmnop ready.",
+              );
+            }
+            if (workerReplyMode === "invisible_obfuscated") {
+              return Effect.succeed(
+                "Obfuscated token ghp_\u200b1234567890abcdefghijklmnop and path /Us\u00ADers/oldpan/.ssh/id_ed25519 ok.",
+              );
+            }
+            capturedOnSettled = input.onSettled;
+            input.onTimedOut?.({ confirmedTerminal: false });
+            return Effect.fail(new PavraFamilyFailure({ code: "unavailable" }));
+          },
+          cancelRoomWorker: (input) =>
+            Effect.sync(() => {
+              cancelCalls.push(input);
+              return { confirmedTerminal: cancelShouldConfirm };
+            }),
+          clearSilentReturnKeys: (entries) =>
+            Effect.sync(() => {
+              clearedSilentKeys.push(entries);
+            }),
+        };
+
+        const h = yield* makeHarness({ workerBridge });
+        const alice = yield* h.joinMember("Alice", "thumb-alice-p1");
+
+        const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
+          Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
+          Effect.forkScoped,
+        );
+        const aliceModernEvents: PavraFamilyChatEvent[] = [];
+        const aliceWsRes = h.chat.acquirePendingWs()!;
+        h.chat.promoteWsSession(aliceWsRes, {
+          deviceId: alice.deviceId,
+          memberId: alice.memberId,
+          revocationVersion: h.family.currentRevocationVersion(),
+          supportsWorkers: true,
+          sendEvent: (ev) => aliceModernEvents.push(ev),
+          close: () => {},
+          onRevoked: () => {},
+        });
+        yield* Effect.yieldNow;
+
+        // 1. [P1] Owner creates 0-member room -> worker replies with private path + GitHub token.
+        const privateGroup = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "Private Dev",
+          participantIds: ["owner"],
+        });
+        if (privateGroup.command !== "createGroup") throw new Error("expected createGroup");
+        const roomId = privateGroup.room.id;
+
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId,
+          workerId: WORKER_1,
+          allowMemberMentions: true,
+        });
+
+        const MSG_OWNER_1 = "77777777-7777-4777-8777-777777777701";
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_OWNER_1,
+          text: "@coder check key",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+        });
+
+        // Wait for worker reply to post.
+        let ownerWorkerReplyText = "";
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === roomId &&
+            ev.message.author.kind === "worker"
+          ) {
+            ownerWorkerReplyText = ev.message.text;
+            break;
+          }
+        }
+        // Owner sees full unredacted text while room is owner-only.
+        expect(ownerWorkerReplyText).toContain("/Users/oldpan/.ssh/id_ed25519");
+        expect(ownerWorkerReplyText).toContain("ghp_1234567890abcdefghijklmnop");
+
+        // Owner later adds Alice to the previously 0-member room!
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner", alice.memberId],
+          supportsWorkers: true,
+        });
+
+        // Alice's live `room.upsert` MUST NOT leak unredacted path or token in `lastMessagePreview`.
+        const aliceUpsert = aliceModernEvents.find(
+          (ev): ev is Extract<PavraFamilyChatEvent, { readonly type: "room.upsert" }> =>
+            ev.type === "room.upsert" && ev.room.id === roomId,
+        );
+        expect(aliceUpsert).toBeDefined();
+        expect(aliceUpsert?.room.lastMessagePreview).not.toContain("/Users/oldpan");
+        expect(aliceUpsert?.room.lastMessagePreview).not.toContain("ghp_");
+        expect(aliceUpsert?.room.lastMessagePreview).toContain("[redacted path]");
+        expect(aliceUpsert?.room.lastMessagePreview).toContain("[redacted secret]");
+
+        // Alice's `sync` (both modern and legacy 2.12.0) MUST have redacted `lastMessagePreview`.
+        for (const supportsWorkers of [true, false]) {
+          const synced = yield* h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "sync" },
+            { supportsWorkers },
+          );
+          if (synced.command !== "sync") throw new Error("expected sync");
+          const roomSummary = synced.rooms.find((r) => r.id === roomId);
+          expect(roomSummary?.lastMessagePreview).not.toContain("/Users/oldpan");
+          expect(roomSummary?.lastMessagePreview).not.toContain("ghp_");
+          expect(roomSummary?.lastMessagePreview).toContain("[redacted path]");
+          expect(roomSummary?.lastMessagePreview).toContain("[redacted secret]");
+        }
+
+        // Alice's `getMessages` (both modern `supportsWorkers: true` AND legacy 2.12.0 `false`)
+        // MUST receive redacted text for the earlier worker reply!
+        for (const supportsWorkers of [true, false]) {
+          const msgs = yield* h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            { command: "getMessages", roomId },
+            { supportsWorkers },
+          );
+          if (msgs.command !== "getMessages") throw new Error("expected getMessages");
+          const workerMsg = msgs.messages.find((m) => m.seq === 2);
+          expect(workerMsg).toBeDefined();
+          expect(workerMsg?.text).not.toContain("/Users/oldpan");
+          expect(workerMsg?.text).not.toContain("ghp_");
+          expect(workerMsg?.text).toContain("[redacted path]");
+          expect(workerMsg?.text).toContain("[redacted secret]");
+          if (supportsWorkers) {
+            expect(workerMsg?.author.kind).toBe("worker");
+            if (workerMsg?.author.kind === "worker") {
+              expect(workerMsg.author.machineName).toBeUndefined();
+            }
+          } else {
+            expect(workerMsg?.author.kind).toBe("pavra");
+            expect(workerMsg?.author.name).toBe("@coder");
+          }
+        }
+
+        // Owner still sees the full unredacted text of the original message in `getMessages`!
+        const ownerMsgs = yield* h.chat.ownerCommand({
+          command: "getMessages",
+          roomId,
+          supportsWorkers: true,
+        });
+        if (ownerMsgs.command !== "getMessages") throw new Error("expected getMessages");
+        expect(ownerMsgs.messages.find((m) => m.seq === 2)?.text).toContain(
+          "/Users/oldpan/.ssh/id_ed25519",
+        );
+
+        // 2. [P2-a] Write-time redaction in a family room strips invisible chars BEFORE regexes.
+        workerReplyMode = "invisible_obfuscated";
+        const MSG_OBFUSCATED = "77777777-7777-4777-8777-777777777702";
+        yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId,
+            clientMessageId: MSG_OBFUSCATED,
+            text: "@coder report obfuscated",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+          },
+          { supportsWorkers: true },
+        );
+        let obfuscatedPostedText = "";
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === roomId &&
+            ev.message.author.kind === "worker" &&
+            ev.message.seq === 4
+          ) {
+            obfuscatedPostedText = ev.message.text;
+            break;
+          }
+        }
+        expect(obfuscatedPostedText).not.toContain("ghp_");
+        expect(obfuscatedPostedText).not.toContain("/Users/oldpan");
+        expect(obfuscatedPostedText).toContain("[redacted secret]");
+        expect(obfuscatedPostedText).toContain("[redacted path]");
+
+        // 3. [P2-b] Timed-out member-triggered turn with unconfirmed cancel remains tracked in
+        //    `timedOutMemberWorkerTurns` and retries `cancelRoomWorker` on subsequent revocations
+        //    until confirmed terminal (or settled).
+        workerReplyMode = "timeout_unconfirmed";
+        cancelShouldConfirm = false;
+        const MSG_TIMEOUT_1 = "77777777-7777-4777-8777-777777777703";
+        const sentTimeout = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId,
+            clientMessageId: MSG_TIMEOUT_1,
+            text: "@coder run slow member task",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 6 }],
+          },
+          { supportsWorkers: true },
+        );
+        if (sentTimeout.command !== "sendMessage" || !sentTimeout.invocation) {
+          throw new Error("expected sendMessage invocation");
+        }
+        const timedOutReqId = `family-room-${sentTimeout.invocation.id}`;
+        // Wait for the invocation to fail after timeout (room fiber exits!).
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === sentTimeout.invocation.id &&
+            ev.invocation.status === "failed"
+          ) {
+            break;
+          }
+        }
+        // First revocation (disable allowMemberMentions): retries cancel (still unconfirmed).
+        yield* h.chat.ownerCommand({
+          command: "setRoomWorkerPermissions",
+          roomId,
+          workerId: WORKER_1,
+          allowMemberMentions: false,
+        });
+        expect(cancelCalls).toEqual([{ workerId: WORKER_1, requestId: timedOutReqId }]);
+
+        // Second revocation (removeRoomWorker): retries cancel again, now confirmed terminal!
+        cancelShouldConfirm = true;
+        yield* h.chat.ownerCommand({
+          command: "removeRoomWorker",
+          roomId,
+          workerId: WORKER_1,
+        });
+        expect(cancelCalls).toHaveLength(2);
+        expect(cancelCalls[1]).toEqual({ workerId: WORKER_1, requestId: timedOutReqId });
+
+        // Once confirmed terminal, removing Alice does NOT retry again!
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner"],
+          supportsWorkers: true,
+        });
+        expect(cancelCalls).toHaveLength(2);
+
+        // Also verify `onSettled()` cleans up timed-out tracking so later revocation does not retry.
+        yield* h.chat.ownerCommand({
+          command: "updateGroupParticipants",
+          roomId,
+          participantIds: ["owner", alice.memberId],
+          supportsWorkers: true,
+        });
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId,
+          workerId: WORKER_2,
+          allowMemberMentions: true,
+        });
+        capturedOnSettled = undefined;
+        const MSG_TIMEOUT_2 = "77777777-7777-4777-8777-777777777704";
+        const sentTimeout2 = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId,
+            clientMessageId: MSG_TIMEOUT_2,
+            text: "@helper slow task that settles",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_2 }, offset: 0, length: 7 }],
+          },
+          { supportsWorkers: true },
+        );
+        if (sentTimeout2.command !== "sendMessage" || !sentTimeout2.invocation) {
+          throw new Error("expected sendMessage invocation 2");
+        }
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(ownerEvents);
+          if (
+            ev.type === "invocation.updated" &&
+            ev.invocation.id === sentTimeout2.invocation.id &&
+            ev.invocation.status === "failed"
+          ) {
+            break;
+          }
+        }
+        expect(capturedOnSettled).toBeDefined();
+        capturedOnSettled!();
+        const cancelCountBeforeRevoke = cancelCalls.length;
+        yield* h.chat.ownerCommand({
+          command: "removeRoomWorker",
+          roomId,
+          workerId: WORKER_2,
+        });
+        expect(cancelCalls.length).toBe(cancelCountBeforeRevoke);
+
+        // 4. [P2-c] Startup `reconcileOrphans` notifies `workerBridge.clearSilentReturnKeys` for
+        //    failed in-flight worker invocations so restarts never swallow late worker results!
+        const store = familyChatStore(h.stateDir);
+        const currentIndex = yield* Effect.promise(() => store.readIndex(h.network!.id));
+        const ORPHAN_INV_ID = "88888888-8888-4888-8888-888888888899";
+        yield* Effect.promise(() =>
+          store.writeIndex(h.network!.id, {
+            ...currentIndex,
+            invocations: [
+              ...currentIndex.invocations,
+              {
+                id: ORPHAN_INV_ID,
+                roomId,
+                triggerMessageId: MSG_OWNER_1,
+                targetKind: "worker",
+                workerId: WORKER_1,
+                workerName: "coder",
+                status: "running",
+                replyMessageId: null,
+                errorCode: null,
+                createdAt: "2026-12-17T12:01:00.000Z",
+                updatedAt: "2026-12-17T12:01:01.000Z",
+              },
+            ],
+          }),
+        );
+
+        const reconciled = yield* h.chat.reconcileOrphans;
+        expect(reconciled).toBe(1);
+        expect(clearedSilentKeys).toEqual([
+          [{ workerId: WORKER_1, requestId: `family-room-${ORPHAN_INV_ID}` }],
+        ]);
       }).pipe(Effect.scoped),
   );
 });

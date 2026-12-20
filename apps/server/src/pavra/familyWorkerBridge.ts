@@ -7,6 +7,10 @@ export interface PavraFamilyRoomWorkerTrigger {
   readonly roomTitle: string;
 }
 
+export interface PavraFamilyCancelRoomWorkerResult {
+  readonly confirmedTerminal: boolean;
+}
+
 export interface PavraFamilyWorkerBridgeService {
   readonly listAttachableWorkers: () => Effect.Effect<
     readonly PavraFamilyAttachableWorker[],
@@ -21,11 +25,16 @@ export interface PavraFamilyWorkerBridgeService {
     readonly prompt: string;
     readonly buildPromptForBudget?: (maxPromptChars: number) => string;
     readonly roomTrigger?: PavraFamilyRoomWorkerTrigger;
+    readonly onTimedOut?: (result: PavraFamilyCancelRoomWorkerResult) => void;
+    readonly onSettled?: () => void;
   }) => Effect.Effect<string, PavraFamilyFailure>;
   readonly cancelRoomWorker?: (input: {
     readonly workerId: string;
     readonly requestId: string;
-  }) => Effect.Effect<void>;
+  }) => Effect.Effect<PavraFamilyCancelRoomWorkerResult>;
+  readonly clearSilentReturnKeys?: (
+    entries: ReadonlyArray<{ readonly workerId: string; readonly requestId: string }>,
+  ) => Effect.Effect<void>;
 }
 
 export const PavraFamilyWorkerBridge = Context.Reference<PavraFamilyWorkerBridgeService | null>(

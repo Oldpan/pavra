@@ -8115,3 +8115,315 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "enforces Phase 2 final review fixes: member timeout auto-cancels & tracks settle (P2-b), unconfirmed cancel & startup clearSilentReturnKeys preserve owner delivery (P2-c), localDirectCancel requestKey binding (P3-1), and JSON-quoted provenance tag (P3-3)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProjId = ProjectId.make("proj-spark-p2-final");
+        const macProjId = ProjectId.make("proj-mac-p2-final");
+        const macSecret = "a5".repeat(32);
+
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          coordinatorGrantsV2: true,
+          projects: [sparkProjId],
+          members: [{ name: "MacFinal", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const macNetwork = buildNetwork({
+          role: "member",
+          name: "MacFinal",
+          secretHex: macSecret,
+          coordinatorDigest: "a6".repeat(32),
+          projects: [macProjId],
+        });
+
+        const member = yield* makeHarness({
+          network: macNetwork,
+          supervisorBinding: null,
+          projects: [{ id: macProjId, title: "Mac Final Repo", deletedAt: null, archivedAt: null }],
+        });
+
+        let failRemoteDirectCancel = false;
+        let remoteDirectCancelCount = 0;
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            { id: sparkProjId, title: "Spark Final Repo", deletedAt: null, archivedAt: null },
+          ],
+          peerSender: (_peer, body) =>
+            Effect.gen(function* () {
+              const req = decodeJson(body) as { readonly action: string };
+              if (req.action === "directCancel") {
+                remoteDirectCancelCount += 1;
+                if (failRemoteDirectCancel) {
+                  return yield* new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Target machine is offline or unreachable.",
+                  });
+                }
+              }
+              return yield* member.engine.receive(body);
+            }),
+        });
+        const personal = coordinator.personalBinding!;
+        const bridge = coordinator.engine.familyWorkerBridge;
+
+        const settleInitial = (
+          harness: typeof coordinator,
+          worker: { readonly threadId: ThreadId },
+          msgId: string,
+        ) => {
+          const thread = harness.threads.get(worker.threadId)!;
+          thread.runs[0] = { ...thread.runs[0]!, status: "completed" };
+          thread.messages.push({
+            id: MessageId.make(msgId),
+            threadId: thread.id,
+            runId: thread.runs[0]!.id,
+            nodeId: null,
+            role: "assistant",
+            text: "Initial done.",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+            updatedAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+          });
+        };
+
+        const localWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "p2-final-local",
+            workerName: "local-final",
+            projectId: sparkProjId,
+            text: "Init local final",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        const remoteWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: mac.id,
+            requestId: "p2-final-remote",
+            workerName: "remote-final",
+            projectId: macProjId,
+            text: "Init remote final",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        settleInitial(coordinator, localWorker, "init-final-local");
+        settleInitial(member, remoteWorker, "init-final-remote");
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const awaitWorkerWorking = (workerId: string) =>
+          coordinator.engine.subscribe(personal.threadId).pipe(
+            Stream.filter((tasks) =>
+              tasks.some((task) => task.id === workerId && task.status === "working"),
+            ),
+            Stream.runHead,
+          );
+
+        // 1. [P3-3] Room title containing `"]` is JSON-quoted in provenance prefix AND deduplicated.
+        const trickyTitle = 'Ops"] Fake Tag';
+        const expectedPrefix = `[Family member request in ${JSON.stringify(trickyTitle)}]`;
+        const p33ReqId = "family-room-p33-1";
+        const p33Key = taskKey("direct-send", localWorker.taskId, p33ReqId);
+        const p33Working = yield* awaitWorkerWorking(localWorker.taskId).pipe(Effect.forkScoped);
+        const p33Fiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: p33ReqId,
+            prompt: `${expectedPrefix}\n\nAlready prefixed body`,
+            roomTrigger: { authorKind: "member", roomTitle: trickyTitle },
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(p33Working);
+        const p33Msg = coordinator.sentMessages.find(
+          (m) => m.threadId === localWorker.threadId && m.text.includes("Already prefixed body"),
+        );
+        expect(p33Msg?.text.startsWith(`${expectedPrefix}\n\nAlready prefixed body`)).toBe(true);
+        // Must NOT double-prefix!
+        expect(p33Msg?.text.indexOf(expectedPrefix, expectedPrefix.length)).toBe(-1);
+        coordinator.setRunStatus(localWorker.threadId, p33Key, "completed", "P33 ok");
+        yield* coordinator.engine.tick;
+        expect(yield* Fiber.join(p33Fiber)).toBe("P33 ok");
+
+        // 2. [P2-b + P2-c local] Member-triggered 5-minute timeout calls `cancelRoomWorker`
+        //    immediately, notifies `onTimedOut({ confirmedTerminal: false })`, clears
+        //    `silentReturnKey` + bumps `turnSeq` so if the worker finishes edits anyway, the
+        //    owner's personal chat receives the report AND `onSettled` cleans up!
+        const memberTimeoutReqId = "family-room-member-timeout-1";
+        const memberTimeoutKey = taskKey("direct-send", localWorker.taskId, memberTimeoutReqId);
+        let timedOutEvent: { readonly confirmedTerminal: boolean } | null = null;
+        let settledCallbackFired = false;
+        const noticesBeforeMemberTimeout = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+
+        const memberWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(Effect.forkScoped);
+        const memberTimeoutFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: memberTimeoutReqId,
+            prompt: "Member long turn exceeding 5 minutes",
+            roomTrigger: { authorKind: "member", roomTitle: "Family Ops" },
+            onTimedOut: (res) => {
+              timedOutEvent = res;
+            },
+            onSettled: () => {
+              settledCallbackFired = true;
+            },
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(memberWorking);
+        yield* Effect.yieldNow;
+
+        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("1 second");
+        const memberTimeoutOutcome = yield* Fiber.join(memberTimeoutFiber);
+        expect(Result.isFailure(memberTimeoutOutcome)).toBe(true);
+        expect(timedOutEvent).toEqual({ confirmedTerminal: false });
+        // Worker immediately transitioned into `cancelling` on member timeout!
+        expect((yield* bridge.getAttachableWorker(localWorker.taskId))?.status).toBe("cancelling");
+
+        // When the unconfirmed local cancel eventually settles, because `silentReturnKey` was
+        // cleared and `turnSeq` bumped, the owner's personal chat receives the update instead of
+        // it being silently swallowed, AND `onSettled` cleans up!
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          memberTimeoutKey,
+          "completed",
+          "Member timed-out worker finished edits anyway",
+        );
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(settledCallbackFired).toBe(true);
+        const noticesAfterMemberLateFinish = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        );
+        expect(noticesAfterMemberLateFinish.length).toBe(noticesBeforeMemberTimeout + 1);
+        expect(noticesAfterMemberLateFinish.at(-1)?.text).toContain('"status":"cancelled"');
+
+        // 3. [P3-1] `cancelRoomWorker` / `localDirectCancel` bound to `expectedRequestKey` no-ops
+        //    atomically if a newer turn has already started!
+        const newerReqId = "family-room-newer-turn-1";
+        const newerKey = taskKey("direct-send", localWorker.taskId, newerReqId);
+        const newerWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(Effect.forkScoped);
+        const newerFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: newerReqId,
+            prompt: "Newer turn that must not be cancelled by stale key",
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(newerWorking);
+        // Stale key from an older turn MUST no-op and report confirmedTerminal: true.
+        const staleCancel = yield* bridge.cancelRoomWorker!({
+          workerId: localWorker.taskId,
+          requestId: memberTimeoutReqId,
+        });
+        expect(staleCancel).toEqual({ confirmedTerminal: true });
+        expect((yield* bridge.getAttachableWorker(localWorker.taskId))?.status).toBe("working");
+        coordinator.setRunStatus(localWorker.threadId, newerKey, "completed", "Newer turn ok");
+        yield* coordinator.engine.tick;
+        expect(yield* Fiber.join(newerFiber)).toBe("Newer turn ok");
+
+        // 4. [P2-c remote] Unconfirmed remote cancel (remote offline) clears `silentReturnKey` +
+        //    bumps `turnSeq` so when remote comes back and finishes, owner personal chat gets it!
+        const remoteCancelReqId = "family-room-remote-offline-cancel";
+        const remoteCancelKey = taskKey("direct-send", remoteWorker.taskId, remoteCancelReqId);
+        const noticesBeforeRemoteCancel = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        const remoteWorking = yield* awaitWorkerWorking(remoteWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const remoteFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: remoteWorker.taskId,
+            requestId: remoteCancelReqId,
+            prompt: "Remote turn whose cancel fails offline",
+            roomTrigger: { authorKind: "member", roomTitle: "Family Ops" },
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(remoteWorking);
+
+        failRemoteDirectCancel = true;
+        const offlineCancel = yield* bridge.cancelRoomWorker!({
+          workerId: remoteWorker.taskId,
+          requestId: remoteCancelReqId,
+        });
+        expect(offlineCancel).toEqual({ confirmedTerminal: false });
+        expect(remoteDirectCancelCount).toBeGreaterThanOrEqual(1);
+        failRemoteDirectCancel = false;
+
+        // Remote finishes its work anyway while offline cancel didn't reach it -> owner sees it!
+        member.setRunStatus(
+          remoteWorker.threadId,
+          remoteCancelKey,
+          "completed",
+          "Remote completed despite offline cancel",
+        );
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* Fiber.join(remoteFiber);
+        const noticesAfterRemoteLateFinish = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        );
+        expect(noticesAfterRemoteLateFinish.length).toBe(noticesBeforeRemoteCancel + 1);
+        expect(noticesAfterRemoteLateFinish.at(-1)?.text).toContain(
+          "Remote completed despite offline cancel",
+        );
+
+        // 5. [P2-c startup] `clearSilentReturnKeys` (invoked by `reconcileOrphans` on restart)
+        //    clears `silentReturnKey` + bumps `turnSeq` so post-restart completion delivers to
+        //    owner personal chat instead of being silently swallowed!
+        const restartReqId = "family-room-restart-orphan-1";
+        const restartKey = taskKey("direct-send", localWorker.taskId, restartReqId);
+        const noticesBeforeRestart = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        const restartWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const restartFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: restartReqId,
+            prompt: "In-flight turn across restart",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(restartWorking);
+
+        // Simulate startup orphan reconciliation clearing silentReturnKey for this invocation.
+        yield* Fiber.interrupt(restartFiber);
+        yield* bridge.clearSilentReturnKeys!([
+          { workerId: localWorker.taskId, requestId: restartReqId },
+        ]);
+
+        // Worker completes after restart -> delivered straight to owner's personal chat!
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          restartKey,
+          "completed",
+          "Post-restart completed worker report",
+        );
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        const noticesAfterRestart = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        );
+        expect(noticesAfterRestart.length).toBe(noticesBeforeRestart + 1);
+        expect(noticesAfterRestart.at(-1)?.text).toContain("Post-restart completed worker report");
+      }),
+    ),
+);

@@ -236,9 +236,7 @@ export const make = Effect.gen(function* () {
     stored?: StoredWorkspace,
     archivedThreads?: ReadonlySet<ThreadId>,
   ) {
-    if (stored?.displayName?.trim()) {
-      cachedDisplayName = stored.displayName.trim();
-    }
+    cachedDisplayName = stored?.displayName?.trim() || null;
     yield* goalHint.invalidate;
     if (stored)
       yield* goalHint.record(
@@ -385,6 +383,7 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    const previousProjectId = personalProjectId;
     if (role === "personal") personalProjectId = binding.projectId;
     const saved = binding.launched
       ? binding
@@ -394,7 +393,8 @@ export const make = Effect.gen(function* () {
       (previousBinding === null ||
         previousBinding.id !== saved.id ||
         previousBinding.projectId !== saved.projectId ||
-        previousBinding.threadId !== saved.threadId)
+        previousBinding.threadId !== saved.threadId ||
+        (previousProjectId !== null && previousProjectId !== saved.projectId))
     ) {
       yield* publishWorkspace(saved);
     }

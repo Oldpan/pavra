@@ -618,7 +618,7 @@ export const makeNativeTasks = Effect.gen(function* () {
       const safeTitle = quoteSlashCommands(
         options.roomTrigger.roomTitle.replace(/[\r\n]+/g, " ").trim(),
       );
-      const prefix = `[Family member request in "${safeTitle}"]`;
+      const prefix = `[Family member request in ${JSON.stringify(safeTitle)}]`;
       return text.startsWith(prefix) ? text : `${prefix}\n\n${text}`;
     })();
     yield* threads

@@ -371,6 +371,7 @@ export function FamilyChatsView(props: {
         <FamilyCreateRoomSheet
           mode={createMode}
           role={props.role}
+          workersSupported={snapshot.workersSupported}
           controller={props.controller}
           selfActorId={snapshot.selfActorId}
           directory={snapshot.directory}

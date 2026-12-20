@@ -131,6 +131,7 @@ export class PavraAssistant extends Context.Service<
       page: Page,
       proposalEditor?: ThreadId,
     ) => Effect.Effect<boolean, OrchestrationDispatchCommandError>;
+    readonly displayName?: () => Effect.Effect<string>;
   }
 >()("t3/pavra/PavraAssistant") {}
 
@@ -225,6 +226,7 @@ export const make = Effect.gen(function* () {
   const workspaceChanges = yield* PubSub.sliding<WorkspaceBroadcast>(64);
   let workspaceSeq = 0;
   let personalProjectId: Binding["projectId"] | null = null;
+  let cachedDisplayName: string | null = null;
   // One permit for the server, shared by every socket and device.
   const serial = yield* Semaphore.make(1);
 
@@ -234,6 +236,9 @@ export const make = Effect.gen(function* () {
     stored?: StoredWorkspace,
     archivedThreads?: ReadonlySet<ThreadId>,
   ) {
+    if (stored?.displayName?.trim()) {
+      cachedDisplayName = stored.displayName.trim();
+    }
     yield* goalHint.invalidate;
     if (stored)
       yield* goalHint.record(
@@ -1282,6 +1287,24 @@ export const make = Effect.gen(function* () {
   const scheduler = yield* Effect.serviceOption(Scheduler);
   if (network?.role !== "member" && Option.isSome(scheduler))
     yield* scheduler.value.register("pavra.goal-reminders", runDueGoals);
+  const displayName = Effect.fn("PavraAssistant.displayName")(function* () {
+    if (cachedDisplayName !== null) return cachedDisplayName;
+    const binding = yield* Effect.tryPromise({
+      try: () => assistantHome(config.stateDir, "personal").readBinding(),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (!binding) return "Pavra";
+    const stored = yield* Effect.tryPromise({
+      try: () => workspaceStore.read(binding),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    const trimmed = stored?.displayName?.trim();
+    if (trimmed && trimmed.length > 0) {
+      cachedDisplayName = trimmed;
+      return trimmed;
+    }
+    return "Pavra";
+  });
   return PavraAssistant.of({
     plan,
     request,
@@ -1293,6 +1316,7 @@ export const make = Effect.gen(function* () {
     subscribeWorkspace,
     updateWorkspace,
     commitPage,
+    displayName,
     features: () => ({
       ...(network?.role === "member"
         ? {}

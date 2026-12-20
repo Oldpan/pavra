@@ -234,11 +234,11 @@ function acquireOwnerRuntime(
       }
       throw squashAtomCommandFailure(outcome);
     },
-    subscribeEvents: (handlers) =>
+    subscribeEvents: (handlers, streamOptions) =>
       projectEnvironment.pavraFamilyChatSubscribe.subscribe(
         appAtomRegistry,
         environmentId,
-        {},
+        streamOptions?.supportsWorkers ? { supportsWorkers: true } : {},
         handlers,
       ),
   });

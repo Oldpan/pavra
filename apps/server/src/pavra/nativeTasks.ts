@@ -26,6 +26,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ServerConfig } from "../config.ts";
+import { quoteSlashCommands } from "../orchestration-v2/ContextHandoffDelivery.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import { AllowPavraThreadCreate } from "../orchestration-v2/Orchestrator.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
@@ -54,6 +55,7 @@ import {
   taskKey,
   type DeliverySource,
   type DirectWorkerRecord,
+  type DirectWorkerRoomTrigger,
   type Worker,
 } from "./taskLedger.ts";
 import { summarizeTaskTitle } from "./taskProgress.ts";
@@ -559,6 +561,9 @@ export const makeNativeTasks = Effect.gen(function* () {
     record: DirectWorkerRecord,
     requestKey: string,
     text: string,
+    options?: {
+      readonly roomTrigger?: DirectWorkerRoomTrigger | undefined;
+    },
   ) {
     if (!network) return yield* denied("Bind this machine to a Pavra network first.");
     const shell = yield* threads.getThreadShell(record.threadId);
@@ -608,13 +613,21 @@ export const makeNativeTasks = Effect.gen(function* () {
       if (currentRun(runs, message(requestKey))) return;
       return yield* denied("The previous follow-up delivery cannot be confirmed.");
     }
+    const deliveredText = (() => {
+      if (options?.roomTrigger?.authorKind !== "member") return text;
+      const safeTitle = quoteSlashCommands(
+        options.roomTrigger.roomTitle.replace(/[\r\n]+/g, " ").trim(),
+      );
+      const prefix = `[Family member request in "${safeTitle}"]`;
+      return text.startsWith(prefix) ? text : `${prefix}\n\n${text}`;
+    })();
     yield* threads
       .sendToThread({
         commandId,
         projectId: record.projectId,
         threadId: record.threadId,
         messageId: message(requestKey),
-        text,
+        text: deliveredText,
         attachments: [],
         mode: "queue",
         createdBy: "agent",

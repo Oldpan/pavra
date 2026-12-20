@@ -204,6 +204,8 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
     return;
   }
   const authFrame = parsedFirst.value;
+  const supportsWorkers =
+    authFrame.capabilities?.includes(PAVRA_FAMILY_WORKERS_CAPABILITY) === true;
 
   // Burn nonce synchronously BEFORE any async verification so a single challenge can never be retried.
   const burnedNonce = activeNonce;
@@ -291,6 +293,7 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
       deviceId: activeResult.success.device.id,
       memberId: activeResult.success.member.id,
       revocationVersion: activeResult.success.revocationVersion,
+      supportsWorkers,
       sendEvent: sendEventCallback,
       close: closeCallback,
       onRevoked: onRevokedCallback,
@@ -389,7 +392,9 @@ export const runFamilyChatSocket = Effect.fn("PavraFamilyWs.runSocket")(function
       const reqEffect = Effect.gen(function* () {
         if (closed) return;
         const result = yield* familyChat
-          .memberCommand(verifiedDevice.member.id, verifiedDevice.device.id, frame.payload)
+          .memberCommand(verifiedDevice.member.id, verifiedDevice.device.id, frame.payload, {
+            supportsWorkers,
+          })
           .pipe(Effect.result);
         if (closed) return;
         if (Result.isFailure(result)) {

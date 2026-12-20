@@ -82,10 +82,22 @@ const Worker = Schema.Struct({
   returned: Schema.Boolean,
 });
 export type Worker = typeof Worker.Type;
+const DirectWorkerFollowUpOrigin = Schema.Literals(["personal", "room"]);
+export type DirectWorkerFollowUpOrigin = typeof DirectWorkerFollowUpOrigin.Type;
+const DirectWorkerRoomTrigger = Schema.Struct({
+  authorKind: Schema.Literals(["owner", "member"]),
+  roomTitle: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80)),
+});
+export type DirectWorkerRoomTrigger = typeof DirectWorkerRoomTrigger.Type;
 const DirectWorkerFollowUp = Schema.Struct({
   requestId: requestKeyText,
   key: PavraTaskId,
-  text: directSendText,
+  // Kept <= 8,000 chars for rollback compatibility with 2.12.0 ledger decoding.
+  text: taskText,
+  // SHA-256 of the full follow-up prompt so >8,000-char room prompts keep exact idempotency.
+  textDigest: Schema.optionalKey(PavraTaskId),
+  origin: Schema.optionalKey(DirectWorkerFollowUpOrigin),
+  roomTrigger: Schema.optionalKey(DirectWorkerRoomTrigger),
   sentAt: IsoDateTime,
 });
 export type DirectWorkerFollowUp = typeof DirectWorkerFollowUp.Type;
@@ -210,6 +222,8 @@ export const directSendRequestSchema = Schema.Struct({
   id: PavraTaskId,
   requestId: requestKeyText,
   text: directSendText,
+  origin: Schema.optionalKey(DirectWorkerFollowUpOrigin),
+  roomTrigger: Schema.optionalKey(DirectWorkerRoomTrigger),
 });
 export type DirectSendRequest = typeof directSendRequestSchema.Type;
 
@@ -302,6 +316,7 @@ export const peerCapabilitiesReplySchema = Schema.Union([
     directWorkers: Schema.Boolean,
     machineNotes: Schema.Boolean,
     probe: Schema.Boolean,
+    roomWorkerPrompts: Schema.optionalKey(Schema.Boolean),
   }),
   peerErrorReply,
 ]);
@@ -413,6 +428,40 @@ export const deliveryReplySchema = Schema.Struct({
 export const terminal = isPavraTaskSettled;
 export function taskKey(...parts: readonly string[]) {
   return NodeCrypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+export function directFollowUpTextDigest(text: string): string {
+  return NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+export function truncateTaskTextSafely(value: string, maxUnits = 8000): string {
+  if (value.length <= maxUnits) return value;
+  const sliced = value.slice(0, maxUnits);
+  const lastCode = sliced.charCodeAt(sliced.length - 1);
+  return lastCode >= 0xd800 && lastCode <= 0xdbff ? sliced.slice(0, -1) : sliced;
+}
+export const DIRECT_WORKER_FOLLOWUPS_MAX = 64;
+const isRoomFollowUpRecord = (entry: DirectWorkerFollowUp): boolean =>
+  entry.origin === "room" || entry.requestId.startsWith("family-room-");
+/**
+ * Prunes the oldest settled room-originated follow-up records when a worker's follow-up ledger
+ * reaches capacity so repeated room `@workerName` mentions never exhaust the 64-entry cap,
+ * while preserving all personal follow-ups, the active turn key, and recent room idempotency keys.
+ */
+export function pruneRoomFollowUpsForCapacity(
+  followUps: readonly DirectWorkerFollowUp[],
+  activeRequestKey: string,
+  maxEntries = DIRECT_WORKER_FOLLOWUPS_MAX,
+): readonly DirectWorkerFollowUp[] {
+  if (followUps.length < maxEntries) return followUps;
+  const neededDrops = followUps.length - (maxEntries - 1);
+  const dropIndices = new Set<number>();
+  for (let index = 0; index < followUps.length && dropIndices.size < neededDrops; index += 1) {
+    const entry = followUps[index]!;
+    if (entry.key !== activeRequestKey && isRoomFollowUpRecord(entry)) {
+      dropIndices.add(index);
+    }
+  }
+  if (dropIndices.size === 0) return followUps;
+  return followUps.filter((_, index) => !dropIndices.has(index));
 }
 export function upsert<T extends { readonly id: string }>(rows: readonly T[], entry: T) {
   return rows.some((r) => r.id === entry.id)

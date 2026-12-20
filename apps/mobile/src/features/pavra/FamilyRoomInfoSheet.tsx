@@ -7,6 +7,7 @@ import {
   type PavraFamilyRoomId,
 } from "@t3tools/contracts";
 import {
+  pavraFamilyAllowMemberMentionsConfirm,
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatCopy,
   pavraFamilyChatErrorMessage,
@@ -408,13 +409,15 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
                         >
                           @{worker.workerName}
                         </Text>
-                        <Text
-                          textRole="caption"
-                          className="text-foreground-muted"
-                          numberOfLines={1}
-                        >
-                          {worker.machineName}
-                        </Text>
+                        {worker.machineName ? (
+                          <Text
+                            textRole="caption"
+                            className="text-foreground-muted"
+                            numberOfLines={1}
+                          >
+                            {worker.machineName}
+                          </Text>
+                        ) : null}
                       </View>
                     </View>
                     {canManageWorkers ? (
@@ -443,9 +446,24 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
                         label={copy.allowMemberMentions}
                         value={worker.allowMemberMentions}
                         disabled={busyAction !== null}
-                        onValueChange={(next) =>
-                          void handleToggleWorkerMemberMentions(worker.workerId, next)
-                        }
+                        onValueChange={(next) => {
+                          if (!next) {
+                            void handleToggleWorkerMemberMentions(worker.workerId, false);
+                            return;
+                          }
+                          const confirmCopy = pavraFamilyAllowMemberMentionsConfirm(
+                            worker.workerName,
+                            m,
+                          );
+                          void Dialog.confirm({
+                            title: confirmCopy.title,
+                            message: confirmCopy.description,
+                            confirmText: confirmCopy.confirmLabel,
+                            onConfirm: () => {
+                              void handleToggleWorkerMemberMentions(worker.workerId, true);
+                            },
+                          });
+                        }}
                       />
                     </View>
                   ) : null}
@@ -695,6 +713,7 @@ export function FamilyRoomInfoSheet({ route }: FamilyRoomInfoRouteProps) {
         <FamilyCreateRoomSheet
           mode={{ kind: "topic", sourceRoom: room }}
           role={role}
+          workersSupported={snapshot.workersSupported}
           controller={controller}
           selfActorId={snapshot.selfActorId}
           directory={snapshot.directory}

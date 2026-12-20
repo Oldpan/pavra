@@ -3,6 +3,7 @@ import {
   PAVRA_FAMILY_MENTIONS_MAX,
   PAVRA_FAMILY_MESSAGE_MAX_CHARS,
   PAVRA_FAMILY_MESSAGE_PREVIEW_MAX_CHARS,
+  PAVRA_FAMILY_NAME_MAX,
   PAVRA_FAMILY_PAGE_MAX,
   PAVRA_FAMILY_PAGE_MAX_BYTES,
   PAVRA_FAMILY_ROOM_MESSAGES_MAX,
@@ -64,6 +65,89 @@ export function truncateCodeUnitsSafely(value: string, maxUnits: number): string
  * Normalizes line endings, strips disallowed control/BiDi/invisible characters, and enforces
  * `PAVRA_FAMILY_MESSAGE_MAX_CHARS`. Returns `null` when nothing safe remains.
  */
+// Patterns shared with release privacy & memory screening to redact secrets and local paths
+// before posting worker output into any room containing non-owner family members.
+const PEM_PRIVATE_KEY_BLOCK_PATTERN =
+  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/g;
+const KNOWN_SECRET_TOKEN_PATTERN =
+  /(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-|live-|test-)?|xox[baprs]-|AIza)[A-Za-z0-9._-]{16,}|\bAKIA[A-Z0-9]{16}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const PAIRING_TOKEN_URL_PATTERN = /\/pair[?#]token=[\w-]{8,}/gi;
+const URL_CREDENTIALS_PATTERN = /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi;
+const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi;
+const LABELED_SECRET_PATTERN =
+  /((?:\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passphrase|passwd)\b|密钥|私钥|密码|口令|配对码)\s*[:：=]\s*["']?)[^\s"',;`\n]{4,}/giu;
+const FILE_URI_PATH_PATTERN = /file:\/\/\/[^\s"'`<>()[\]{},;]+/gi;
+const UNIX_ABSOLUTE_PATH_PATTERN =
+  /(?<![A-Za-z0-9._-])(?:\/Users\/[^/\s"'`<>()[\]{},;]+(?:\/[^\s"'`<>()[\]{},;]*)?|\/home\/[^/\s"'`<>()[\]{},;]+(?:\/[^\s"'`<>()[\]{},;]*)?|\/root(?:\/[^\s"'`<>()[\]{},;]+)+|\/(?:private\/(?:var|tmp|etc)|var\/(?:folders|lib|log|run)|etc|opt|Library)\/[^\s"'`<>()[\]{},;]+|~\/\.(?:pavra-next|ssh|codex|claude|config|aws|gnupg|npmrc|netrc)(?:\/[^\s"'`<>()[\]{},;]*)?)/g;
+const WINDOWS_ABSOLUTE_PATH_PATTERN = /(?<![A-Za-z0-9._-])[A-Za-z]:[\\/][^\s"'`<>()[\]{},;]+/g;
+
+/**
+ * Redacts common secret/credential tokens and absolute local filesystem paths from worker replies
+ * before posting into rooms that include non-owner family members.
+ */
+export function redactFamilyWorkerReply(raw: string): string {
+  return raw
+    .replace(PEM_PRIVATE_KEY_BLOCK_PATTERN, "[redacted secret]")
+    .replace(KNOWN_SECRET_TOKEN_PATTERN, "[redacted secret]")
+    .replace(PAIRING_TOKEN_URL_PATTERN, "/pair?[redacted]")
+    .replace(URL_CREDENTIALS_PATTERN, "$1[redacted]@")
+    .replace(BEARER_TOKEN_PATTERN, "$1[redacted]")
+    .replace(LABELED_SECRET_PATTERN, "$1[redacted]")
+    .replace(FILE_URI_PATH_PATTERN, "[redacted path]")
+    .replace(UNIX_ABSOLUTE_PATH_PATTERN, "[redacted path]")
+    .replace(WINDOWS_ABSOLUTE_PATH_PATTERN, "[redacted path]");
+}
+
+/** Downgrades worker messages/mentions for legacy viewers and omits machineName for members. */
+export function projectFamilyMessageForViewer(
+  message: PavraFamilyMessage,
+  options: {
+    readonly viewerKind: "owner" | "member";
+    readonly supportsWorkers: boolean;
+  },
+): PavraFamilyMessage {
+  if (!options.supportsWorkers) {
+    if (message.author.kind === "worker") {
+      const candidateName = truncateCodeUnitsSafely(
+        `@${message.author.name}`,
+        PAVRA_FAMILY_NAME_MAX,
+      ).trim();
+      const safeName =
+        candidateName.length > 0 && PAVRA_FAMILY_SAFE_SINGLE_LINE_PATTERN.test(candidateName)
+          ? candidateName
+          : PAVRA_FAMILY_ASSISTANT_NAME;
+      return {
+        ...message,
+        author: {
+          kind: "pavra",
+          id: "pavra",
+          name: safeName,
+          avatar: null,
+        },
+        mentions: [],
+        invocationId: null,
+      };
+    }
+    const hadWorkerMention = message.mentions.some((mention) => mention.target.kind === "worker");
+    if (!hadWorkerMention) {
+      return message;
+    }
+    return {
+      ...message,
+      mentions: message.mentions.filter((mention) => mention.target.kind !== "worker"),
+      invocationId: null,
+    };
+  }
+  if (options.viewerKind === "member" && message.author.kind === "worker") {
+    const { machineName: _omittedMachineName, ...memberSafeAuthor } = message.author;
+    return {
+      ...message,
+      author: memberSafeAuthor,
+    };
+  }
+  return message;
+}
+
 export function sanitizeFamilyMessageText(raw: string): string | null {
   const normalized = raw.replace(/\r\n?/g, "\n").replace(DISALLOWED_MULTILINE_CHARS, "").trim();
   if (normalized.length === 0) return null;
@@ -107,7 +191,9 @@ export function hasRoomWorkerNameCollision(input: {
   const targetKey = normalizeFamilyMentionKey(input.candidateName);
   if (targetKey.length === 0) return true;
   if (
-    targetKey === normalizeFamilyMentionKey(input.pavraDisplayName ?? PAVRA_FAMILY_ASSISTANT_NAME)
+    targetKey === normalizeFamilyMentionKey(PAVRA_FAMILY_ASSISTANT_NAME) ||
+    (input.pavraDisplayName !== undefined &&
+      targetKey === normalizeFamilyMentionKey(input.pavraDisplayName))
   ) {
     return true;
   }
@@ -554,6 +640,7 @@ export function buildMentionCandidates(input: {
   readonly pavraDisplayName?: string;
   readonly viewerActorId?: PavraFamilyHumanActorId;
   readonly workers?: ReadonlyArray<PavraFamilyRoomWorker>;
+  readonly supportsWorkers?: boolean;
 }): readonly PavraFamilyMentionCandidate[] {
   const byId = new Map(input.directory.map((entry) => [entry.id, entry]));
   const candidates: PavraFamilyMentionCandidate[] = [];
@@ -568,7 +655,11 @@ export function buildMentionCandidates(input: {
       invocable: true,
     });
   }
-  if ((input.roomKind === "group" || input.roomKind === "topic") && input.workers) {
+  if (
+    input.supportsWorkers !== false &&
+    (input.roomKind === "group" || input.roomKind === "topic") &&
+    input.workers
+  ) {
     const isOwnerViewer = input.viewerActorId === "owner";
     for (const worker of input.workers) {
       if (!isOwnerViewer && !worker.allowMemberMentions) continue;
@@ -577,7 +668,9 @@ export function buildMentionCandidates(input: {
         label: worker.workerName,
         avatar: null,
         invocable: true,
-        machineName: worker.machineName,
+        ...(isOwnerViewer && worker.machineName !== undefined
+          ? { machineName: worker.machineName }
+          : {}),
       });
     }
   }

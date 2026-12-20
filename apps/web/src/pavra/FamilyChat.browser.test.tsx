@@ -1695,4 +1695,170 @@ describe("FamilyChat Web UI", () => {
     controller.dispose();
     resetOwnerFamilyChatStateForTests();
   });
+
+  it("requires explicit confirmation before enabling Allow members to @, gates 0-member owner groups on workersSupported, and hides machineName for members", async () => {
+    await page.viewport(DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height);
+    resetOwnerFamilyChatStateForTests();
+
+    const WORKER_1 = "2".repeat(64);
+    const familyGroup = makeStandardRooms()[2]!;
+    const roomWithWorker = {
+      ...familyGroup,
+      workers: [
+        {
+          workerId: WORKER_1,
+          workerName: "coder",
+          machineName: "MacStudio",
+          allowMemberMentions: false,
+          joinedAfterSeq: 0,
+          joinedAt: ISO_T1,
+        },
+      ],
+    };
+
+    // 1. Confirmation dialog on enabling Allow members to @ (P1-3).
+    const ownerHarness = createFakeFamilyChatHarness({
+      role: "owner",
+      workersSupported: true,
+      rooms: [roomWithWorker],
+    });
+    const ownerController = ownerHarness.createController();
+    ownerController.start();
+
+    using ownerEnv = makeOwnerTestRegistry({ chatSupported: true, workersSupported: true });
+    {
+      await using screen = await render(
+        <RegistryContext.Provider value={ownerEnv.registry}>
+          <PavraFamilyChatProvider
+            acquireOwnerController={() => ({
+              controller: ownerController,
+              release: () => {},
+            })}
+          >
+            <SidebarProvider>
+              <FamilyOwnerChatsPage />
+            </SidebarProvider>
+          </PavraFamilyChatProvider>
+        </RegistryContext.Provider>,
+        { router: "/family-chats" },
+      );
+
+      await userEvent.click(screen.getByRole("button", { name: /Family Home/i }));
+      await userEvent.click(screen.getByRole("button", { name: "Room info" }));
+      const toggle = page.getByRole("switch", { name: "Allow members to mention coder" });
+      await userEvent.click(toggle);
+
+      // Warning dialog appears explaining prior thread history and worker-machine tools; cancelling sends NOTHING.
+      await expect.element(page.getByText("Allow members to mention @coder?")).toBeVisible();
+      await expect
+        .element(page.getByText(/keeps its own prior thread history and context/i))
+        .toBeVisible();
+      await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+      expect(
+        ownerHarness.sentCommands.some((cmd) => cmd.command === "setRoomWorkerPermissions"),
+      ).toBe(false);
+
+      // Re-clicking and confirming sends `setRoomWorkerPermissions(..., true)`.
+      await userEvent.click(toggle);
+      await userEvent.click(page.getByRole("button", { name: "Allow members to @" }));
+      await vi.waitFor(() => {
+        expect(ownerHarness.sentCommands).toContainEqual({
+          command: "setRoomWorkerPermissions",
+          roomId: familyGroup.id,
+          workerId: WORKER_1,
+          allowMemberMentions: true,
+        });
+      });
+
+      // Turning OFF executes immediately with no extra dialog.
+      await userEvent.click(toggle);
+      await vi.waitFor(() => {
+        expect(ownerHarness.sentCommands).toContainEqual({
+          command: "setRoomWorkerPermissions",
+          roomId: familyGroup.id,
+          workerId: WORKER_1,
+          allowMemberMentions: false,
+        });
+      });
+    }
+    ownerController.dispose();
+    resetOwnerFamilyChatStateForTests();
+
+    // 2. When workersSupported is false (older 2.12.0 server), 0-member owner group is blocked (P3-2).
+    const legacyOwnerHarness = createFakeFamilyChatHarness({
+      role: "owner",
+      workersSupported: false,
+      rooms: [familyGroup],
+    });
+    const legacyOwnerController = legacyOwnerHarness.createController();
+    legacyOwnerController.start();
+
+    using legacyEnv = makeOwnerTestRegistry({ chatSupported: true, workersSupported: false });
+    {
+      await using screen = await render(
+        <RegistryContext.Provider value={legacyEnv.registry}>
+          <PavraFamilyChatProvider
+            acquireOwnerController={() => ({
+              controller: legacyOwnerController,
+              release: () => {},
+            })}
+          >
+            <SidebarProvider>
+              <FamilyOwnerChatsPage />
+            </SidebarProvider>
+          </PavraFamilyChatProvider>
+        </RegistryContext.Provider>,
+        { router: "/family-chats" },
+      );
+
+      await userEvent.click(screen.getByRole("button", { name: "Start new family chat" }));
+      await userEvent.click(page.getByRole("menuitem", { name: "New group" }));
+      await userEvent.fill(page.getByPlaceholder("e.g. Weekend plans"), "Solo Attempt");
+      await userEvent.click(page.getByRole("button", { name: "Create group" }));
+      await expect
+        .element(page.getByText("Choose at least one other family member for the group."))
+        .toBeVisible();
+      expect(legacyOwnerHarness.sentCommands.some((cmd) => cmd.command === "createGroup")).toBe(
+        false,
+      );
+    }
+    legacyOwnerController.dispose();
+    resetOwnerFamilyChatStateForTests();
+
+    // 3. Member view renders workers with omitted machineName cleanly (P3-3).
+    const memberRoomWithWorker: PavraFamilyRoomDetail = {
+      ...familyGroup,
+      workers: [
+        {
+          workerId: WORKER_1,
+          workerName: "coder",
+          allowMemberMentions: true,
+          joinedAfterSeq: 0,
+          joinedAt: ISO_T1,
+        },
+      ],
+    };
+    const memberHarness = createFakeFamilyChatHarness({
+      role: "member",
+      workersSupported: true,
+      rooms: [memberRoomWithWorker],
+    });
+    await using memberScreen = await render(
+      <PavraFamilyClientProvider
+        client={makeFakeMemberApi()}
+        readStoredLocation={() => ({ origin: TEST_ORIGIN, deviceId: DEVICE_1_ID })}
+      >
+        <PavraFamilyChatProvider
+          createMemberController={({ onRevoked }) => memberHarness.createController(onRevoked)}
+        >
+          <FamilyStandalonePage />
+        </PavraFamilyChatProvider>
+      </PavraFamilyClientProvider>,
+      { router: "/family" },
+    );
+    await userEvent.click(memberScreen.getByRole("button", { name: /Family Home/i }));
+    await userEvent.click(memberScreen.getByRole("button", { name: "Room info" }));
+    await expect.element(page.getByText("@coder")).toBeVisible();
+    await expect.element(page.getByText("MacStudio")).not.toBeInTheDocument();
+  });
 });

@@ -200,11 +200,11 @@ function acquireBrowserOwnerFamilyChatController(input: OwnerFamilyChatControlle
           command,
           options?.signal,
         ),
-      subscribeEvents: (handlers) =>
+      subscribeEvents: (handlers, streamOptions) =>
         projectEnvironment.pavraFamilyChatSubscribe.subscribe(
           input.registry,
           input.environmentId,
-          {},
+          streamOptions?.supportsWorkers ? { supportsWorkers: true } : {},
           handlers,
         ),
     });

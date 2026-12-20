@@ -209,7 +209,10 @@ export interface OwnerFamilyChatTransportOptions {
     command: PavraFamilyChatOwnerCommand,
     options?: { readonly signal?: AbortSignal | undefined },
   ) => Promise<PavraFamilyChatOwnerResult>;
-  readonly subscribeEvents: (handlers: OwnerFamilyChatSubscribeHandlers) => () => void;
+  readonly subscribeEvents: (
+    handlers: OwnerFamilyChatSubscribeHandlers,
+    options?: { readonly supportsWorkers?: boolean | undefined },
+  ) => () => void;
   readonly cryptoLayer?: Layer.Layer<Digest.Digest | SecureRandom.SecureRandom> | undefined;
 }
 
@@ -611,6 +614,12 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
     }
   }
 
+  function emitCapabilitiesChange(): void {
+    for (const listener of Array.from(listeners)) {
+      listener.onCapabilitiesChange?.();
+    }
+  }
+
   function emitEvent(event: PavraFamilyChatEvent): void {
     for (const listener of Array.from(listeners)) {
       listener.onEvent?.(event);
@@ -686,12 +695,14 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
   }
 
   function enterUnsupported(): void {
+    const hadWorkers = workersSupported;
     chatSupported = false;
     workersSupported = false;
     connectionGeneration += 1;
     clearReconnectTimer();
     detachSocket(1000);
     rejectAllPending("unavailable");
+    if (hadWorkers) emitCapabilitiesChange();
     emitState("unsupported");
   }
 
@@ -867,6 +878,7 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
     gen: number,
     hostId: string,
     nonce: string,
+    advertiseWorkers: boolean,
   ): Promise<void> {
     if (socket !== activeSocket || gen !== connectionGeneration || authFrameSent) return;
     if (hostId !== validatedEndpoints.hostId) {
@@ -905,11 +917,14 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
       return;
     }
 
+    // Only advertise `family-workers-v1` when the server's challenge announced it; older 2.12.0
+    // servers strictly reject unknown fields in the auth frame.
     const authFrame: PavraFamilyWsAuthFrame = {
       type: "auth",
       hostId: validatedEndpoints.hostId,
       deviceId: options.deviceId,
       proof,
+      ...(advertiseWorkers ? { capabilities: [PAVRA_FAMILY_WORKERS_CAPABILITY] } : {}),
     };
     const serialized = JSON.stringify(authFrame);
     if (!sendTextFrame(socket, serialized)) {
@@ -986,8 +1001,12 @@ export function createMemberFamilyChatTransport<KeyError = unknown>(
         scheduleReconnect();
         return;
       }
-      workersSupported = frame.capabilities.includes(PAVRA_FAMILY_WORKERS_CAPABILITY);
-      void handleChallenge(socket, gen, frame.hostId, frame.nonce);
+      const nextWorkersSupported = frame.capabilities.includes(PAVRA_FAMILY_WORKERS_CAPABILITY);
+      if (workersSupported !== nextWorkersSupported) {
+        workersSupported = nextWorkersSupported;
+        emitCapabilitiesChange();
+      }
+      void handleChallenge(socket, gen, frame.hostId, frame.nonce, nextWorkersSupported);
       return;
     }
 
@@ -1396,24 +1415,27 @@ export function createOwnerFamilyChatTransport(
     const gen = streamGeneration;
     emitState("connecting");
     try {
-      unsubscribeStream = options.subscribeEvents({
-        onConnected: () => {
-          if (gen !== streamGeneration || !started || !chatSupported) return;
-          emitState("connected");
+      unsubscribeStream = options.subscribeEvents(
+        {
+          onConnected: () => {
+            if (gen !== streamGeneration || !started || !chatSupported) return;
+            emitState("connected");
+          },
+          onEvent: (event) => {
+            if (gen !== streamGeneration || !started || !chatSupported) return;
+            emitEvent(event);
+          },
+          onDisconnected: (error) => {
+            if (gen !== streamGeneration || !started || !chatSupported) return;
+            if (error !== undefined && isAuthorizationError(error)) {
+              emitState("offline");
+              return;
+            }
+            emitState("reconnecting");
+          },
         },
-        onEvent: (event) => {
-          if (gen !== streamGeneration || !started || !chatSupported) return;
-          emitEvent(event);
-        },
-        onDisconnected: (error) => {
-          if (gen !== streamGeneration || !started || !chatSupported) return;
-          if (error !== undefined && isAuthorizationError(error)) {
-            emitState("offline");
-            return;
-          }
-          emitState("reconnecting");
-        },
-      });
+        { supportsWorkers: workersSupported },
+      );
     } catch {
       if (gen === streamGeneration && started && chatSupported) {
         emitState("offline");
@@ -1443,7 +1465,17 @@ export function createOwnerFamilyChatTransport(
     externalSignal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const rawResult = await options.executeCommand(decodedCommand.value, {
+      // Only send `supportsWorkers: true` when the server advertises `pavraFamilyWorkers`,
+      // keeping requests strictly compatible with 2.12.0 coordinators that reject excess keys.
+      const outgoingCommand: PavraFamilyChatOwnerCommand =
+        workersSupported &&
+        (decodedCommand.value.command === "sync" ||
+          decodedCommand.value.command === "getMessages" ||
+          decodedCommand.value.command === "setAssistantEnabled" ||
+          decodedCommand.value.command === "updateGroupParticipants")
+          ? { ...decodedCommand.value, supportsWorkers: true }
+          : decodedCommand.value;
+      const rawResult = await options.executeCommand(outgoingCommand, {
         signal: controller.signal,
       });
       const decodedResult = decodeOwnerResultStrict(rawResult);
@@ -1485,6 +1517,9 @@ export function createOwnerFamilyChatTransport(
     setWorkersSupported: (supported: boolean) => {
       if (workersSupported === supported) return;
       workersSupported = supported;
+      if (started && chatSupported) {
+        openStream();
+      }
       emitCapabilitiesChange();
     },
     start: () => {

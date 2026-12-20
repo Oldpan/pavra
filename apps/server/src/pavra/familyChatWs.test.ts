@@ -35,6 +35,10 @@ import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraFamily from "./PavraFamily.ts";
 import * as PavraFamilyChat from "./PavraFamilyChat.ts";
 import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
+import {
+  PavraFamilyWorkerBridge,
+  type PavraFamilyWorkerBridgeService,
+} from "./familyWorkerBridge.ts";
 import { runFamilyChatSocket } from "./familyChatWs.ts";
 import type { PavraNetwork } from "./network.ts";
 
@@ -104,7 +108,9 @@ const makeMockSocket = Effect.fn("TestFamilyWs.makeMockSocket")(function* () {
   };
 });
 
-const makeHarness = Effect.fn("TestFamilyWs.makeHarness")(function* () {
+const makeHarness = Effect.fn("TestFamilyWs.makeHarness")(function* (options?: {
+  readonly workerBridge?: PavraFamilyWorkerBridgeService;
+}) {
   yield* TestClock.setTime(START_MS);
   const stateDir = yield* Effect.acquireRelease(
     Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pavra-family-ws-"))),
@@ -129,6 +135,9 @@ const makeHarness = Effect.fn("TestFamilyWs.makeHarness")(function* () {
     Layer.succeed(PavraFamilyResponder.PavraFamilyResponder, {
       generateReply: () => Effect.succeed("Isolated WS reply"),
     }),
+    ...(options?.workerBridge
+      ? [Layer.succeed(PavraFamilyWorkerBridge, options.workerBridge)]
+      : []),
     NodeCrypto.layer,
   );
   const fullLayer = PavraFamilyChat.layer.pipe(
@@ -603,6 +612,203 @@ describe("familyChatWs", () => {
         });
         expect(yield* mock.nextOut()).toMatchObject({ kind: "close", code: 1008 });
         yield* Fiber.join(fiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "negotiates family-workers-v1 in auth frame: legacy WS omits workers/invocations and downgrades worker messages, modern WS receives workers without machineName",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_ID = "d".repeat(64);
+        const h = yield* makeHarness({
+          workerBridge: {
+            listAttachableWorkers: () =>
+              Effect.succeed([
+                {
+                  workerId: WORKER_ID,
+                  workerName: "coder",
+                  machineName: "OwnerPrivateMac",
+                  status: "completed",
+                  kind: "project",
+                },
+              ]),
+            getAttachableWorker: (id) =>
+              Effect.succeed(
+                id === WORKER_ID
+                  ? {
+                      workerId: WORKER_ID,
+                      workerName: "coder",
+                      machineName: "OwnerPrivateMac",
+                      status: "completed",
+                      kind: "project",
+                    }
+                  : null,
+              ),
+            invokeRoomWorker: () => Effect.succeed("Worker finished!"),
+          },
+        });
+        const alice = yield* h.joinMember("Alice");
+        const bob = yield* h.joinMember("Bob");
+        const nowSec = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1_000);
+
+        const group = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "WS Compat Room",
+          participantIds: ["owner", alice.memberId, bob.memberId],
+        });
+        if (group.command !== "createGroup") throw new Error("expected createGroup");
+        const roomId = group.room.id;
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId,
+          workerId: WORKER_ID,
+          allowMemberMentions: true,
+        });
+
+        // Alice connects as a LEGACY 2.12.0 client (omits `capabilities` in `auth`).
+        const legacyWs = yield* h.openSocket();
+        const legacyCh = yield* legacyWs.mock.nextOut();
+        if (legacyCh.kind !== "frame" || legacyCh.frame.type !== "challenge") {
+          throw new Error("expected challenge");
+        }
+        yield* legacyWs.mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: alice.deviceId,
+          proof: alice.key.sign({
+            method: "GET",
+            url: h.expectedWsUrl.href,
+            iat: nowSec,
+            token: pavraFamilyWsProofInput(h.network.id, alice.deviceId, legacyCh.frame.nonce),
+          }),
+        });
+        expect(yield* legacyWs.mock.nextOut()).toMatchObject({
+          kind: "frame",
+          frame: { type: "authOk" },
+        });
+
+        // Bob connects as a MODERN worker-capable client (`capabilities: ["family-workers-v1"]`).
+        const modernWs = yield* h.openSocket();
+        const modernCh = yield* modernWs.mock.nextOut();
+        if (modernCh.kind !== "frame" || modernCh.frame.type !== "challenge") {
+          throw new Error("expected challenge");
+        }
+        yield* modernWs.mock.sendJson({
+          type: "auth",
+          hostId: h.network.id,
+          deviceId: bob.deviceId,
+          proof: bob.key.sign({
+            method: "GET",
+            url: h.expectedWsUrl.href,
+            iat: nowSec,
+            token: pavraFamilyWsProofInput(h.network.id, bob.deviceId, modernCh.frame.nonce),
+          }),
+          capabilities: [PAVRA_FAMILY_WORKERS_CAPABILITY],
+        });
+        expect(yield* modernWs.mock.nextOut()).toMatchObject({
+          kind: "frame",
+          frame: { type: "authOk" },
+        });
+
+        // Legacy sync omits `workers`; modern sync includes `workers` WITHOUT `machineName` (P3-3).
+        yield* legacyWs.mock.sendJson({
+          type: "req",
+          requestId: REQ_UUID_1,
+          payload: { command: "sync" },
+        });
+        const legacySync = yield* legacyWs.mock.nextOut();
+        if (
+          legacySync.kind !== "frame" ||
+          legacySync.frame.type !== "res" ||
+          !legacySync.frame.ok ||
+          legacySync.frame.result.command !== "sync"
+        ) {
+          throw new Error("expected legacy sync ok");
+        }
+        const legacyRoom = legacySync.frame.result.rooms.find((r) => r.id === roomId);
+        expect(legacyRoom?.workers).toBeUndefined();
+
+        yield* modernWs.mock.sendJson({
+          type: "req",
+          requestId: REQ_UUID_2,
+          payload: { command: "sync" },
+        });
+        const modernSync = yield* modernWs.mock.nextOut();
+        if (
+          modernSync.kind !== "frame" ||
+          modernSync.frame.type !== "res" ||
+          !modernSync.frame.ok ||
+          modernSync.frame.result.command !== "sync"
+        ) {
+          throw new Error("expected modern sync ok");
+        }
+        const modernRoom = modernSync.frame.result.rooms.find((r) => r.id === roomId);
+        expect(modernRoom?.workers).toHaveLength(1);
+        expect(modernRoom?.workers?.[0]?.workerName).toBe("coder");
+        expect(modernRoom?.workers?.[0]?.machineName).toBeUndefined();
+
+        // Owner triggers @coder -> verify live events on BOTH sockets!
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId,
+          clientMessageId: MSG_UUID_1,
+          text: "@coder run checks",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_ID }, offset: 0, length: 6 }],
+        });
+
+        // Legacy socket receives zero worker invocations and sees worker reply downgraded to pavra author.
+        let sawLegacyDowngradedReply = false;
+        for (let i = 0; i < 6; i += 1) {
+          const out = yield* legacyWs.mock.nextOut();
+          if (out.kind !== "frame" || out.frame.type !== "event") continue;
+          const ev = out.frame.event;
+          if (ev.type === "invocation.updated") {
+            expect(ev.invocation.targetKind).toBe("pavra");
+          }
+          if (ev.type === "room.upsert") {
+            expect(ev.room.workers).toBeUndefined();
+          }
+          if (ev.type === "message.created") {
+            expect(ev.invocation).toBeNull();
+            expect(ev.message.author.kind).not.toBe("worker");
+            expect(ev.message.mentions.some((m) => m.target.kind === "worker")).toBe(false);
+            if (ev.message.text === "Worker finished!") {
+              expect(ev.message.author).toEqual({
+                kind: "pavra",
+                id: "pavra",
+                name: "@coder",
+                avatar: null,
+              });
+              sawLegacyDowngradedReply = true;
+              break;
+            }
+          }
+        }
+        expect(sawLegacyDowngradedReply).toBe(true);
+
+        // Modern member socket receives native worker reply WITHOUT `machineName` (P3-3).
+        let sawModernWorkerReply = false;
+        for (let i = 0; i < 10; i += 1) {
+          const out = yield* modernWs.mock.nextOut();
+          if (out.kind !== "frame" || out.frame.type !== "event") continue;
+          const ev = out.frame.event;
+          if (ev.type === "message.created" && ev.message.author.kind === "worker") {
+            expect(ev.message.author).toEqual({
+              kind: "worker",
+              id: WORKER_ID,
+              name: "coder",
+              avatar: null,
+            });
+            sawModernWorkerReply = true;
+            break;
+          }
+        }
+        expect(sawModernWorkerReply).toBe(true);
+
+        yield* legacyWs.mock.closeInbound();
+        yield* modernWs.mock.closeInbound();
+        yield* Fiber.join(legacyWs.fiber);
+        yield* Fiber.join(modernWs.fiber);
       }).pipe(Effect.scoped),
   );
 });

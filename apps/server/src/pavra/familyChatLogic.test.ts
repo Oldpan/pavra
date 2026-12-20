@@ -14,6 +14,7 @@ import {
   hasRoomWorkerNameCollision,
   paginateRoomMessages,
   pruneStoredRoomData,
+  redactFamilyWorkerReply,
   sanitizeContentDispositionFilename,
   sanitizeFamilyMessageText,
   sniffAndVerifySharedFileMime,
@@ -22,6 +23,12 @@ import {
   validateCreateTopicParticipants,
   validateShareSideChatParticipants,
 } from "./familyChatLogic.ts";
+import {
+  PAVRA_ROOM_WORKER_LEGACY_PROMPT_MAX_CHARS,
+  PAVRA_ROOM_WORKER_PROMPT_MAX_CHARS,
+  PAVRA_ROOM_WORKER_PROMPT_MAX_UTF8_BYTES,
+  buildRoomWorkerPrompt,
+} from "./PavraFamilyResponder.ts";
 
 const ALICE_ID = "11111111-1111-4111-8111-111111111111" as PavraFamilyHumanActorId;
 const BOB_ID = "22222222-2222-4222-8222-222222222222" as PavraFamilyHumanActorId;
@@ -483,5 +490,131 @@ describe("familyChatLogic", () => {
     expect(memberCandidates.filter((c) => c.target.kind === "worker").map((c) => c.label)).toEqual([
       "Spark部署",
     ]);
+    // Member-facing mention candidates hide raw machineName (P3-3); owner sees it.
+    expect(memberCandidates.find((c) => c.target.kind === "worker")?.machineName).toBeUndefined();
+    expect(ownerCandidates.find((c) => c.target.kind === "worker")?.machineName).toBe("Mac");
+  });
+
+  it("redacts secrets and absolute filesystem paths in family worker replies while preserving ordinary chat and URLs", () => {
+    const raw = [
+      "Checked repo at /Users/oldpan/Documents/Project/pavra-t3/app.ts and C:\\Users\\oldpan\\secrets.env.",
+      "Also saw file:///home/alice/.pavra-next/secrets/pavra-network.json and ~/.ssh/id_ed25519.",
+      "Leaked key sk-proj-abcdefghijklmnopqrstuvwxyz123456 and ghp_1234567890abcdefghijklmnop and AKIAIOSFODNN7EXAMPLE.",
+      "Auth: Bearer superSecretBearerToken999999 and api_key=my_secret_value_123.",
+      "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkq\n-----END PRIVATE KEY-----",
+      "Safe relative path src/app.ts and public URL https://example.com/home/docs stay readable.",
+    ].join("\n");
+
+    const redacted = redactFamilyWorkerReply(raw);
+    expect(redacted).not.toContain("/Users/oldpan");
+    expect(redacted).not.toContain("C:\\Users\\oldpan");
+    expect(redacted).not.toContain("/home/alice");
+    expect(redacted).not.toContain("~/.ssh/id_ed25519");
+    expect(redacted).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz123456");
+    expect(redacted).not.toContain("ghp_1234567890abcdefghijklmnop");
+    expect(redacted).not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(redacted).not.toContain("superSecretBearerToken999999");
+    expect(redacted).not.toContain("my_secret_value_123");
+    expect(redacted).not.toContain("MIIBVQIBADANBgkq");
+    expect(redacted).toContain("src/app.ts");
+    expect(redacted).toContain("https://example.com/home/docs");
+  });
+
+  it("enforces post-JSON-encoding char and 48 KiB UTF-8 byte budgets for quote/backslash/newline-heavy room prompts and prefixes member provenance", () => {
+    const escapingHeavy = '"\\\n'.repeat(2_000); // 6,000 chars raw -> ~12,000 chars JSON-escaped!
+    const history = Array.from({ length: 10 }, (_, idx) => ({
+      seq: idx + 1,
+      authorKind: "member" as const,
+      authorName: "Alice",
+      text: `msg-${idx}:${escapingHeavy}`,
+      createdAt: "2026-12-20T12:00:00.000Z",
+    }));
+
+    // Default 24k budget with escaping-heavy history + trigger.
+    const prompt24k = buildRoomWorkerPrompt({
+      roomId: ROOM_ID,
+      roomKind: "group",
+      roomTitle: "Family Plan",
+      workerName: "coder",
+      participants: [
+        { kind: "owner", name: "Owner" },
+        { kind: "member", name: "Alice" },
+      ],
+      postJoinMessages: history,
+      triggerMessage: {
+        seq: 11,
+        authorKind: "member",
+        authorName: "Alice",
+        text: escapingHeavy,
+        createdAt: "2026-12-20T12:01:00.000Z",
+      },
+    });
+    expect(prompt24k.startsWith('[Family member request in "Family Plan"]\n')).toBe(true);
+    expect(prompt24k.length).toBeLessThanOrEqual(PAVRA_ROOM_WORKER_PROMPT_MAX_CHARS);
+    expect(Buffer.byteLength(prompt24k, "utf8")).toBeLessThanOrEqual(
+      PAVRA_ROOM_WORKER_PROMPT_MAX_UTF8_BYTES,
+    );
+    const jsonLine24k = prompt24k.split("\n").at(-1)!;
+    expect(() => JSON.parse(jsonLine24k)).not.toThrow();
+
+    // Legacy 2.12.0 remote peer 8,000-char budget even when single triggerMessage expands >8k on JSON escape!
+    const prompt8k = buildRoomWorkerPrompt(
+      {
+        roomId: ROOM_ID,
+        roomKind: "group",
+        roomTitle: "Family Plan",
+        workerName: "coder",
+        participants: [{ kind: "owner", name: "Owner" }],
+        postJoinMessages: history,
+        triggerMessage: {
+          seq: 11,
+          authorKind: "owner",
+          authorName: "Owner",
+          text: escapingHeavy,
+          createdAt: "2026-12-20T12:01:00.000Z",
+        },
+      },
+      { maxPromptChars: PAVRA_ROOM_WORKER_LEGACY_PROMPT_MAX_CHARS },
+    );
+    expect(prompt8k.startsWith("[Family member request")).toBe(false);
+    expect(prompt8k.length).toBeLessThanOrEqual(PAVRA_ROOM_WORKER_LEGACY_PROMPT_MAX_CHARS);
+    expect(Buffer.byteLength(prompt8k, "utf8")).toBeLessThanOrEqual(
+      PAVRA_ROOM_WORKER_PROMPT_MAX_UTF8_BYTES,
+    );
+    const jsonLine8k = prompt8k.split("\n").at(-1)!;
+    const parsed8k = JSON.parse(jsonLine8k) as {
+      readonly recentPostJoinMessages: readonly unknown[];
+      readonly triggerMessage: { readonly text: string };
+    };
+    expect(parsed8k.recentPostJoinMessages).toEqual([]);
+    expect(parsed8k.triggerMessage.text.length).toBeGreaterThan(0);
+
+    // 4-byte emoji heavy payload stays strictly below 48 KiB UTF-8 byte cap.
+    const emojiText = "🚀".repeat(4_000);
+    const promptEmoji = buildRoomWorkerPrompt({
+      roomId: ROOM_ID,
+      roomKind: "group",
+      roomTitle: "Emoji Room",
+      workerName: "coder",
+      participants: [{ kind: "owner", name: "Owner" }],
+      postJoinMessages: Array.from({ length: 6 }, (_, idx) => ({
+        seq: idx + 1,
+        authorKind: "owner" as const,
+        authorName: "Owner",
+        text: emojiText,
+        createdAt: "2026-12-20T12:00:00.000Z",
+      })),
+      triggerMessage: {
+        seq: 7,
+        authorKind: "owner",
+        authorName: "Owner",
+        text: emojiText,
+        createdAt: "2026-12-20T12:01:00.000Z",
+      },
+    });
+    expect(promptEmoji.length).toBeLessThanOrEqual(PAVRA_ROOM_WORKER_PROMPT_MAX_CHARS);
+    expect(Buffer.byteLength(promptEmoji, "utf8")).toBeLessThanOrEqual(
+      PAVRA_ROOM_WORKER_PROMPT_MAX_UTF8_BYTES,
+    );
   });
 });

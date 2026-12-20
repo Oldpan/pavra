@@ -339,7 +339,9 @@ function syncRoomMentionCandidates(
         label: worker.workerName,
         avatar: null,
         invocable: true,
-        machineName: worker.machineName,
+        ...(isOwnerViewer && worker.machineName !== undefined
+          ? { machineName: worker.machineName }
+          : {}),
       });
     }
   }

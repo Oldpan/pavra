@@ -956,6 +956,7 @@ export function FamilyRoomScreen({ route }: FamilyRoomRouteProps) {
             seedMessage: topicSeedMessage,
           }}
           role={role}
+          workersSupported={snapshot.workersSupported}
           controller={controller}
           selfActorId={snapshot.selfActorId}
           directory={snapshot.directory}

@@ -179,10 +179,11 @@ export const PavraFamilyAttachableWorker = Schema.Struct({
 export type PavraFamilyAttachableWorker = typeof PavraFamilyAttachableWorker.Type;
 
 // Safe room-visible attached worker projection: never exposes private paths, thread IDs, or pending approvals.
+// `machineName` is populated for the owner and omitted for non-owner family members.
 export const PavraFamilyRoomWorker = Schema.Struct({
   workerId: familyHex64,
   workerName: PavraWorkerName,
-  machineName: PavraFamilyWorkerMachineName,
+  machineName: Schema.optionalKey(PavraFamilyWorkerMachineName),
   allowMemberMentions: Schema.Boolean,
   joinedAfterSeq: NonNegativeInt,
   joinedAt: familyUtcTime,
@@ -654,16 +655,33 @@ export const PavraFamilyChatMemberCommand = Schema.Union([
 ]);
 export type PavraFamilyChatMemberCommand = typeof PavraFamilyChatMemberCommand.Type;
 
+const ownerSyncCommand = Schema.Struct({
+  command: Schema.Literal("sync"),
+  supportsWorkers: Schema.optionalKey(Schema.Literal(true)),
+});
+
+const ownerGetMessagesCommand = Schema.Struct({
+  command: Schema.Literal("getMessages"),
+  roomId: PavraFamilyRoomId,
+  beforeSeq: Schema.optionalKey(PositiveInt),
+  limit: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: PAVRA_FAMILY_PAGE_MAX })),
+  ),
+  supportsWorkers: Schema.optionalKey(Schema.Literal(true)),
+});
+
 const setAssistantEnabledCommand = Schema.Struct({
   command: Schema.Literal("setAssistantEnabled"),
   roomId: PavraFamilyRoomId,
   enabled: Schema.Boolean,
+  supportsWorkers: Schema.optionalKey(Schema.Literal(true)),
 });
 
 const updateGroupParticipantsCommand = Schema.Struct({
   command: Schema.Literal("updateGroupParticipants"),
   roomId: PavraFamilyRoomId,
   participantIds: uniqueParticipantIds(1),
+  supportsWorkers: Schema.optionalKey(Schema.Literal(true)),
 });
 
 const shareSideChatCommand = Schema.Struct({
@@ -716,8 +734,8 @@ const setRoomWorkerPermissionsCommand = Schema.Struct({
 });
 
 export const PavraFamilyChatOwnerCommand = Schema.Union([
-  syncCommand,
-  getMessagesCommand,
+  ownerSyncCommand,
+  ownerGetMessagesCommand,
   createDmCommand,
   createGroupCommand,
   createTopicCommand,
@@ -734,6 +752,11 @@ export const PavraFamilyChatOwnerCommand = Schema.Union([
   setRoomWorkerPermissionsCommand,
 ]);
 export type PavraFamilyChatOwnerCommand = typeof PavraFamilyChatOwnerCommand.Type;
+
+export const PavraFamilyChatOwnerSubscribeInput = Schema.Struct({
+  supportsWorkers: Schema.optionalKey(Schema.Literal(true)),
+});
+export type PavraFamilyChatOwnerSubscribeInput = typeof PavraFamilyChatOwnerSubscribeInput.Type;
 
 const uniqueDirectoryEntries = Schema.Array(PavraFamilyDirectoryEntry).check(
   Schema.isMaxLength(PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX),
@@ -996,6 +1019,12 @@ export const PavraFamilyWsAuthFrame = Schema.Struct({
   hostId: familyHex64,
   deviceId: familyUuid,
   proof: TrimmedNonEmptyString.check(Schema.isMaxLength(PAVRA_FAMILY_WS_PROOF_MAX_CHARS)),
+  capabilities: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isPattern(CAPABILITY_TOKEN_PATTERN))).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(16),
+    ),
+  ),
 });
 export type PavraFamilyWsAuthFrame = typeof PavraFamilyWsAuthFrame.Type;
 

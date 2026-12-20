@@ -934,15 +934,25 @@ describe("createOwnerFamilyChatTransport", () => {
     transport.stop();
   });
 
-  it("tracks workersSupported capability transitions on owner transport without re-subscribing", () => {
+  it("tracks workersSupported capability transitions and negotiates supportsWorkers on owner transport", async () => {
     const { cryptoLayer } = createNonWebCryptoProofSetup();
     let capChanges = 0;
+    const sentCommands: Array<Record<string, unknown>> = [];
+    const subscribeOptions: Array<{ readonly supportsWorkers?: boolean | undefined } | undefined> =
+      [];
     const transport = createOwnerFamilyChatTransport({
       chatSupported: true,
       workersSupported: false,
       cryptoLayer,
-      executeCommand: async () => ({ ...EMPTY_SYNC_RESULT, selfActorId: "owner" }),
-      subscribeEvents: () => () => {},
+      executeCommand: async (command) => {
+        sentCommands.push(command as Record<string, unknown>);
+        return { ...EMPTY_SYNC_RESULT, selfActorId: "owner" };
+      },
+      subscribeEvents: (handlers, opts) => {
+        subscribeOptions.push(opts);
+        handlers.onConnected();
+        return () => {};
+      },
     });
     transport.subscribe({
       onCapabilitiesChange: () => {
@@ -950,11 +960,76 @@ describe("createOwnerFamilyChatTransport", () => {
       },
     });
     expect(transport.isWorkersSupported?.()).toBe(false);
+    // Legacy coordinator (workersSupported=false): omits supportsWorkers so 2.12.0 server accepts it.
+    await transport.send({ command: "sync" });
+    expect(sentCommands[0]).toEqual({ command: "sync" });
+    expect("supportsWorkers" in sentCommands[0]!).toBe(false);
+
+    transport.start();
+    expect(subscribeOptions).toEqual([{ supportsWorkers: false }]);
+
+    // Upgrading workersSupported=true reopens stream with supportsWorkers: true and tags sync.
     transport.setWorkersSupported(true);
     expect(transport.isWorkersSupported?.()).toBe(true);
     expect(capChanges).toBe(1);
+    expect(subscribeOptions).toEqual([{ supportsWorkers: false }, { supportsWorkers: true }]);
+    await transport.send({ command: "sync" });
+    expect(sentCommands[1]).toEqual({ command: "sync", supportsWorkers: true });
+
     transport.setChatSupported(false);
     expect(transport.isWorkersSupported?.()).toBe(false);
     transport.stop();
+  });
+
+  it("includes capabilities:[family-workers-v1] in member auth frame ONLY when server challenge advertises it", async () => {
+    const { key, cryptoLayer } = createNonWebCryptoProofSetup();
+    const runAuth = async (serverCapabilities: readonly string[]) => {
+      const sockets: Array<FakeFamilyWebSocket> = [];
+      let capChanges = 0;
+      const transport = createMemberFamilyChatTransport({
+        origin: HOST_A.origin,
+        deviceId: DEVICE_ID,
+        loadKey: () => Effect.succeed(key),
+        cryptoLayer,
+        createWebSocket: (url) => {
+          const ws = new FakeFamilyWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+      });
+      transport.subscribe({
+        onCapabilitiesChange: () => {
+          capChanges += 1;
+        },
+      });
+      transport.start();
+      const ws = sockets[0]!;
+      ws.emitOpen();
+      ws.emitMessage(
+        JSON.stringify({
+          type: "challenge",
+          protocolVersion: 1,
+          capabilities: [...serverCapabilities],
+          hostId: HOST_A.hostId,
+          nonce: NONCE,
+        }),
+      );
+      await ws.waitForSent(1);
+      const authFrame = JSON.parse(ws.sent[0]!) as Record<string, unknown>;
+      const workersSupported = transport.isWorkersSupported?.() ?? false;
+      transport.stop();
+      return { authFrame, workersSupported, capChanges };
+    };
+
+    // Against a 2.12.0 server (challenge omits family-workers-v1): auth frame omits `capabilities`.
+    const legacy = await runAuth(["family-chat-v1"]);
+    expect(legacy.workersSupported).toBe(false);
+    expect("capabilities" in legacy.authFrame).toBe(false);
+
+    // Against a worker-capable server: auth frame advertises `family-workers-v1`.
+    const modern = await runAuth(["family-chat-v1", "family-workers-v1"]);
+    expect(modern.workersSupported).toBe(true);
+    expect(modern.capChanges).toBe(1);
+    expect(modern.authFrame.capabilities).toEqual(["family-workers-v1"]);
   });
 });

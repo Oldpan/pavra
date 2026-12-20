@@ -7669,3 +7669,449 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "enforces Phase 2 adversarial review fixes: <=8k ledger digest rollback safety, cancelRoomWorker, timeout silentReturnKey fallback, 2.12.0 peer 8k negotiation, remote backoff polling, 64 follow-up pruning + limit mapping, member provenance, and local send guard",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProjId = ProjectId.make("proj-spark-p2-fixes");
+        const macProjId = ProjectId.make("proj-mac-p2-fixes");
+        const macSecret = "91".repeat(32);
+
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          coordinatorGrantsV2: true,
+          projects: [sparkProjId],
+          members: [{ name: "Legacy212Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const macNetwork = buildNetwork({
+          role: "member",
+          name: "Legacy212Mac",
+          secretHex: macSecret,
+          coordinatorDigest: "92".repeat(32),
+          projects: [macProjId],
+        });
+
+        const member = yield* makeHarness({
+          network: macNetwork,
+          supervisorBinding: null,
+          projects: [{ id: macProjId, title: "Mac Repo", deletedAt: null, archivedAt: null }],
+        });
+
+        // Simulate a 2.12.0 remote member: omits `roomWorkerPrompts` in capabilities AND strictly
+        // rejects any `directSend` whose `text.length > 8000`! Also counts directStatus/directCancel calls.
+        let legacyDirectSendCount = 0;
+        let legacyDirectStatusCount = 0;
+        let legacyDirectCancelCount = 0;
+        let lastRemoteDirectSendText = "";
+        const directStatusDone = yield* Queue.unbounded<void>();
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [{ id: sparkProjId, title: "Spark Repo", deletedAt: null, archivedAt: null }],
+          peerSender: (_peer, body) =>
+            Effect.gen(function* () {
+              const req = decodeJson(body) as {
+                readonly action: string;
+                readonly text?: string;
+                readonly origin?: unknown;
+                readonly roomTrigger?: unknown;
+              };
+              if (req.action === "capabilities") {
+                // Exact 2.12.0 capabilities response (NO `roomWorkerPrompts` field).
+                return encodeJson({
+                  ok: true,
+                  directWorkers: true,
+                  machineNotes: true,
+                  probe: true,
+                });
+              }
+              if (req.action === "directSend") {
+                legacyDirectSendCount += 1;
+                lastRemoteDirectSendText = req.text ?? "";
+                // Exact 2.12.0 member enforcement: rejects >8000 chars and extra fields.
+                if ((req.text?.length ?? 0) > 8000) {
+                  return encodeJson({
+                    ok: false,
+                    code: "invalid_request",
+                    message: "Provide a requestId and follow-up text.",
+                  });
+                }
+                expect(req.origin).toBeUndefined();
+                expect(req.roomTrigger).toBeUndefined();
+              }
+              if (req.action === "directStatus") {
+                legacyDirectStatusCount += 1;
+                const reply = yield* member.engine.receive(body);
+                yield* Queue.offer(directStatusDone, undefined);
+                return reply;
+              }
+              if (req.action === "directCancel") {
+                legacyDirectCancelCount += 1;
+              }
+              return yield* member.engine.receive(body);
+            }),
+        });
+        const personal = coordinator.personalBinding!;
+        const bridge = coordinator.engine.familyWorkerBridge;
+
+        const settleInitial = (
+          harness: typeof coordinator,
+          worker: { readonly threadId: ThreadId },
+          msgId: string,
+        ) => {
+          const thread = harness.threads.get(worker.threadId)!;
+          thread.runs[0] = { ...thread.runs[0]!, status: "completed" };
+          thread.messages.push({
+            id: MessageId.make(msgId),
+            threadId: thread.id,
+            runId: thread.runs[0]!.id,
+            nodeId: null,
+            role: "assistant",
+            text: "Initial done.",
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+            updatedAt: DateTime.makeUnsafe("2026-12-20T01:00:00.000Z"),
+          });
+        };
+
+        const localWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "p2-local-1",
+            workerName: "local-coder",
+            projectId: sparkProjId,
+            text: "Init local",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        const personalCapWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            requestId: "p2-local-cap",
+            workerName: "personal-cap",
+            projectId: sparkProjId,
+            text: "Init cap worker",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        const remoteWorker = decodeJson(
+          (yield* coordinator.engine.run(personal.threadId, {
+            action: "dispatch",
+            machineId: mac.id,
+            requestId: "p2-remote-1",
+            workerName: "remote-coder",
+            projectId: macProjId,
+            text: "Init remote",
+          })).message,
+        ) as { readonly taskId: string; readonly threadId: ThreadId };
+
+        settleInitial(coordinator, localWorker, "init-local-1");
+        settleInitial(coordinator, personalCapWorker, "init-local-cap");
+        settleInitial(member, remoteWorker, "init-remote-1");
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+
+        const awaitWorkerWorking = (workerId: string) =>
+          coordinator.engine.subscribe(personal.threadId).pipe(
+            Stream.filter((tasks) =>
+              tasks.some((task) => task.id === workerId && task.status === "working"),
+            ),
+            Stream.runHead,
+          );
+
+        // 1. [P1-2 + P2-6 + P3-1] >8,000-char local room prompt with member provenance:
+        //    - worker thread receives `[Family member request in "Family Plan"]` prefix (P2-6)
+        //    - pavra-tasks.json persists `text.length <= 8000` + `textDigest` (P1-2 rollback-safe!)
+        //    - concurrent personal `send` while room turn is active is rejected cleanly (P3-1)
+        const bigPrompt = `${"A".repeat(12_000)}TAIL_MARKER_1`;
+        const bigReqId = "family-room-big-1";
+        const bigKey = taskKey("direct-send", localWorker.taskId, bigReqId);
+        const bigWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(Effect.forkScoped);
+        const bigFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: bigReqId,
+            prompt: bigPrompt,
+            roomTrigger: { authorKind: "member", roomTitle: "Family Plan" },
+          })
+          .pipe(Effect.forkScoped);
+        yield* Fiber.join(bigWorking);
+
+        // Provenance prefix is visible on the worker thread message before approval!
+        const deliveredLocalMsg = coordinator.sentMessages.find(
+          (m) => m.threadId === localWorker.threadId && m.text.includes("TAIL_MARKER_1"),
+        );
+        expect(deliveredLocalMsg?.text.startsWith('[Family member request in "Family Plan"]')).toBe(
+          true,
+        );
+
+        // Concurrent personal `send` on the same local worker while room turn is running rejects!
+        const concurrentPersonal = yield* Effect.result(
+          coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: localWorker.taskId,
+            requestId: "concurrent-personal-during-room",
+            text: "Trying to race",
+          }),
+        );
+        expect(Result.isFailure(concurrentPersonal)).toBe(true);
+
+        // Verify pavra-tasks.json stores truncated `<= 8000` text + full `textDigest`!
+        const rawLedgerAfterBig = JSON.parse(
+          yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(coordinator.secretsDir, "pavra-tasks.json"), "utf8"),
+          ),
+        ) as {
+          readonly directWorkers: ReadonlyArray<{
+            readonly id: string;
+            readonly followUps?: ReadonlyArray<{
+              readonly requestId: string;
+              readonly text: string;
+              readonly textDigest?: string;
+            }>;
+          }>;
+        };
+        const persistedBig = rawLedgerAfterBig.directWorkers
+          .find((w) => w.id === localWorker.taskId)
+          ?.followUps?.find((f) => f.requestId === bigReqId);
+        expect(persistedBig).toBeDefined();
+        expect(persistedBig!.text.length).toBeLessThanOrEqual(8000);
+        expect(persistedBig!.textDigest).toMatch(/^[a-f0-9]{64}$/);
+
+        coordinator.setRunStatus(localWorker.threadId, bigKey, "completed", "Big reply ok");
+        yield* coordinator.engine.tick;
+        expect(yield* Fiber.join(bigFiber)).toBe("Big reply ok");
+
+        // Idempotent retry with identical >8k prompt succeeds; different tail rejects!
+        const idempotentReply = yield* bridge.invokeRoomWorker({
+          workerId: localWorker.taskId,
+          requestId: bigReqId,
+          prompt: bigPrompt,
+        });
+        expect(idempotentReply).toBe("Big reply ok");
+        const conflictingTail = yield* Effect.result(
+          bridge.invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: bigReqId,
+            prompt: `${"A".repeat(12_000)}DIFFERENT_TAIL`,
+          }),
+        );
+        expect(Result.isFailure(conflictingTail)).toBe(true);
+
+        // 2. [P1-4] Timeout (>5 min) clears `silentReturnKey` so late completion is delivered to
+        //    the owner's personal chat instead of silently vanishing!
+        const personalNoticesBeforeTimeout = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        ).length;
+        const timeoutReqId = "family-room-timeout-1";
+        const timeoutKey = taskKey("direct-send", localWorker.taskId, timeoutReqId);
+        const timeoutWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const timeoutFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: timeoutReqId,
+            prompt: "Long coding turn exceeding 5 minutes",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(timeoutWorking);
+        yield* Effect.yieldNow;
+
+        // Advance TestClock past 5 minutes -> room invocation times out cleanly.
+        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("1 second");
+        const timeoutOutcome = yield* Fiber.join(timeoutFiber);
+        expect(Result.isFailure(timeoutOutcome)).toBe(true);
+        if (Result.isFailure(timeoutOutcome)) {
+          expect(timeoutOutcome.failure.code).toBe("unavailable");
+        }
+
+        // Worker finishes at minute 6 -> result falls back to owner's personal chat (NOT lost!).
+        coordinator.setRunStatus(
+          localWorker.threadId,
+          timeoutKey,
+          "completed",
+          "Late finished coding output",
+        );
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        const personalNoticesAfterLateFinish = coordinator.sentMessages.filter(
+          (m) => m.threadId === personal.threadId,
+        );
+        expect(personalNoticesAfterLateFinish.length).toBe(personalNoticesBeforeTimeout + 1);
+        expect(personalNoticesAfterLateFinish.at(-1)?.text).toContain(
+          "Late finished coding output",
+        );
+
+        // 3. [P1-4] `cancelRoomWorker` cancels an in-flight local turn (and ignores unrelated keys).
+        const cancelLocalReqId = "family-room-cancel-local";
+        const cancelLocalKey = taskKey("direct-send", localWorker.taskId, cancelLocalReqId);
+        const cancelLocalWorking = yield* awaitWorkerWorking(localWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const cancelLocalFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: localWorker.taskId,
+            requestId: cancelLocalReqId,
+            prompt: "Cancel me on revocation",
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(cancelLocalWorking);
+        // Mismatched requestId is a safe no-op.
+        yield* bridge.cancelRoomWorker!({
+          workerId: localWorker.taskId,
+          requestId: "family-room-wrong-id",
+        });
+        const localStatusBeforeCancel = (yield* bridge.getAttachableWorker(localWorker.taskId))
+          ?.status;
+        expect(localStatusBeforeCancel).toBe("working");
+        // Matching requestId actually cancels the running worker!
+        yield* bridge.cancelRoomWorker!({
+          workerId: localWorker.taskId,
+          requestId: cancelLocalReqId,
+        });
+        coordinator.setRunStatus(localWorker.threadId, cancelLocalKey, "cancelled", "Cancelled");
+        yield* coordinator.engine.tick;
+        const cancelLocalRes = yield* Fiber.join(cancelLocalFiber);
+        expect(Result.isFailure(cancelLocalRes)).toBe(true);
+        expect((yield* bridge.getAttachableWorker(localWorker.taskId))?.status).toBe("cancelled");
+
+        // 4. [P2-2 + P2-4 + P1-4 remote] Against 2.12.0 remote peer:
+        //    - `invokeRoomWorker` negotiates capabilities and caps prompt <= 8000 via buildPromptForBudget
+        //    - Remote polling backs off progressively (500ms -> 1s -> 2s -> 5s)
+        //    - `cancelRoomWorker` sends `directCancel` to the remote member!
+        let requestedMaxBudget: number | null = null;
+        const remoteReqId = "family-room-legacy-remote-1";
+        const remoteWorking = yield* awaitWorkerWorking(remoteWorker.taskId).pipe(
+          Effect.forkScoped,
+        );
+        const remoteInvokeFiber = yield* bridge
+          .invokeRoomWorker({
+            workerId: remoteWorker.taskId,
+            requestId: remoteReqId,
+            prompt: "X".repeat(16_000),
+            buildPromptForBudget: (maxChars) => {
+              requestedMaxBudget = maxChars;
+              return "B".repeat(Math.min(maxChars, 7_500));
+            },
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Fiber.join(remoteWorking);
+        yield* Effect.yieldNow;
+        expect(requestedMaxBudget).toBe(8_000);
+        expect(legacyDirectSendCount).toBe(1);
+        expect(lastRemoteDirectSendText.length).toBeLessThanOrEqual(8_000);
+
+        // Verify progressive remote polling backoff: 500ms (1), +1000ms (2), +2000ms (3), +4999ms (still 3), +1ms (4)!
+        const statusBeforeBackoff = legacyDirectStatusCount;
+        yield* TestClock.adjust("500 millis");
+        yield* Queue.take(directStatusDone);
+        yield* Effect.yieldNow;
+        expect(legacyDirectStatusCount).toBe(statusBeforeBackoff + 1);
+
+        yield* TestClock.adjust("999 millis");
+        yield* Effect.yieldNow;
+        expect(legacyDirectStatusCount).toBe(statusBeforeBackoff + 1);
+
+        yield* TestClock.adjust("1 millis");
+        yield* Queue.take(directStatusDone);
+        yield* Effect.yieldNow;
+        expect(legacyDirectStatusCount).toBe(statusBeforeBackoff + 2);
+
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(directStatusDone);
+        yield* Effect.yieldNow;
+        expect(legacyDirectStatusCount).toBe(statusBeforeBackoff + 3);
+
+        yield* TestClock.adjust("4999 millis");
+        yield* Effect.yieldNow;
+        expect(legacyDirectStatusCount).toBe(statusBeforeBackoff + 3);
+
+        yield* TestClock.adjust("1 millis");
+        yield* Queue.take(directStatusDone);
+        yield* Effect.yieldNow;
+        expect(legacyDirectStatusCount).toBe(statusBeforeBackoff + 4);
+
+        // Cancel remote running worker via cancelRoomWorker -> sends `directCancel`!
+        const cancelsBefore = legacyDirectCancelCount;
+        yield* bridge.cancelRoomWorker!({
+          workerId: remoteWorker.taskId,
+          requestId: remoteReqId,
+        });
+        expect(legacyDirectCancelCount).toBe(cancelsBefore + 1);
+        const remoteKey = taskKey("direct-send", remoteWorker.taskId, remoteReqId);
+        member.setRunStatus(remoteWorker.threadId, remoteKey, "cancelled", "Cancelled");
+        yield* member.engine.tick;
+        yield* coordinator.engine.tick;
+        yield* Fiber.join(remoteInvokeFiber);
+
+        // 5. [P2-5] Repeated room follow-ups (>64) prune oldest settled room follow-ups without
+        //    hitting the 64 cap; whereas 64 personal follow-ups map to `PavraFamilyFailure("limit")`.
+        for (let i = 0; i < 66; i += 1) {
+          const reqId = `family-room-prune-${i}`;
+          const key = taskKey("direct-send", localWorker.taskId, reqId);
+          const wf = yield* awaitWorkerWorking(localWorker.taskId).pipe(Effect.forkScoped);
+          const f = yield* bridge
+            .invokeRoomWorker({
+              workerId: localWorker.taskId,
+              requestId: reqId,
+              prompt: `Room turn ${i}`,
+            })
+            .pipe(Effect.forkScoped);
+          yield* Fiber.join(wf);
+          coordinator.setRunStatus(localWorker.threadId, key, "completed", `Reply ${i}`);
+          yield* coordinator.engine.tick;
+          expect(yield* Fiber.join(f)).toBe(`Reply ${i}`);
+        }
+        const ledgerAfterPrune = JSON.parse(
+          yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(coordinator.secretsDir, "pavra-tasks.json"), "utf8"),
+          ),
+        ) as {
+          readonly directWorkers: ReadonlyArray<{
+            readonly id: string;
+            readonly followUps?: ReadonlyArray<unknown>;
+          }>;
+        };
+        const prunedFollowUps = ledgerAfterPrune.directWorkers.find(
+          (w) => w.id === localWorker.taskId,
+        )?.followUps;
+        expect(prunedFollowUps?.length).toBeLessThanOrEqual(64);
+
+        // Fill all 64 slots of `personalCapWorker` with personal follow-ups -> room invocation fails with `limit`.
+        for (let i = 0; i < 64; i += 1) {
+          const reqId = `personal-fill-${i}`;
+          const key = taskKey("direct-send", personalCapWorker.taskId, reqId);
+          yield* coordinator.engine.run(personal.threadId, {
+            action: "send",
+            taskId: personalCapWorker.taskId,
+            requestId: reqId,
+            text: `Personal ${i}`,
+          });
+          coordinator.setRunStatus(personalCapWorker.threadId, key, "completed", `Done ${i}`);
+          yield* coordinator.engine.tick;
+        }
+        const capOutcome = yield* Effect.result(
+          bridge.invokeRoomWorker({
+            workerId: personalCapWorker.taskId,
+            requestId: "family-room-over-personal-cap",
+            prompt: "Should hit personal follow-up limit",
+          }),
+        );
+        expect(Result.isFailure(capOutcome)).toBe(true);
+        if (Result.isFailure(capOutcome)) {
+          expect(capOutcome.failure.code).toBe("limit");
+        }
+      }),
+    ),
+);

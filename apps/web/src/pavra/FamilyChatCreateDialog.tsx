@@ -86,6 +86,8 @@ export function FamilyChatCreateDialog({
   const m = useMessages();
   const copy = pavraFamilyChatCopy(m);
   const selfActorId = snapshot.selfActorId;
+  const canCreateWorkerOnlyGroup =
+    mode.kind === "group" && role === "owner" && snapshot.workersSupported;
 
   const selectablePeople: readonly PavraFamilyDirectoryEntry[] =
     mode.kind === "topic"
@@ -147,7 +149,7 @@ export function FamilyChatCreateDialog({
       selfActorId !== null && !selectedIds.includes(selfActorId)
         ? [selfActorId, ...selectedIds]
         : [...selectedIds];
-    if (mode.kind === "group" && role !== "owner" && participantIds.length < 2) {
+    if (mode.kind === "group" && !canCreateWorkerOnlyGroup && participantIds.length < 2) {
       setErrorText(gt`Choose at least one other family member for the group.`);
       return;
     }
@@ -219,7 +221,7 @@ export function FamilyChatCreateDialog({
             {mode.kind === "dm" ? (
               <T>Start a private 1:1 conversation with a family member.</T>
             ) : mode.kind === "group" ? (
-              role === "owner" ? (
+              canCreateWorkerOnlyGroup ? (
                 <T>
                   Create a family group or a private collaboration room for named workers. Pavra
                   stays off unless you enable it.
@@ -304,14 +306,14 @@ export function FamilyChatCreateDialog({
                   <span className="text-sm font-medium text-foreground">
                     <T>Participants</T>
                   </span>
-                  {mode.kind === "group" && role === "owner" ? (
+                  {canCreateWorkerOnlyGroup ? (
                     <p className="text-xs leading-relaxed text-muted-foreground">
                       {copy.ownerCollabGroupHint}
                     </p>
                   ) : null}
                   {selectablePeople.length === 0 ? (
                     <p className="text-xs text-muted-foreground">
-                      {mode.kind === "group" && role === "owner" ? (
+                      {canCreateWorkerOnlyGroup ? (
                         <T>
                           No family members yet. You can still create a private room and add named
                           workers inside Room info.

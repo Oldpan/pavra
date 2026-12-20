@@ -13,6 +13,7 @@ import {
   type PavraFamilyRoomId,
 } from "@t3tools/contracts";
 import {
+  pavraFamilyAllowMemberMentionsConfirm,
   pavraFamilyChatCopy,
   pavraFamilyChatErrorMessage,
   pavraFamilyChatRoomKindLabel,
@@ -95,6 +96,10 @@ export function FamilyChatRoomInfoSheet({
     readonly PavraFamilyAttachableWorker[]
   >([]);
   const [loadingWorkers, setLoadingWorkers] = useState(false);
+  const [confirmAllowMemberWorker, setConfirmAllowMemberWorker] = useState<{
+    readonly workerId: string;
+    readonly workerName: string;
+  } | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
 
   const displayTitle = resolveFamilyRoomDisplayTitle(
@@ -214,6 +219,7 @@ export function FamilyChatRoomInfoSheet({
       controller.setRoomWorkerPermissions(room.id, workerId, allowMemberMentions),
     );
     setBusyAction(null);
+    setConfirmAllowMemberWorker(null);
     if (!outcome.ok) {
       setErrorText(pavraFamilyChatErrorMessage(outcome.code, m));
     }
@@ -428,9 +434,11 @@ export function FamilyChatRoomInfoSheet({
                                 >
                                   @{worker.workerName}
                                 </span>
-                                <Badge size="sm" variant="secondary">
-                                  {worker.machineName}
-                                </Badge>
+                                {worker.machineName ? (
+                                  <Badge size="sm" variant="secondary">
+                                    {worker.machineName}
+                                  </Badge>
+                                ) : null}
                               </div>
                             </div>
                           </div>
@@ -467,9 +475,16 @@ export function FamilyChatRoomInfoSheet({
                               checked={worker.allowMemberMentions}
                               disabled={busy}
                               aria-label={gt`Allow members to mention ${{ name: worker.workerName }}`}
-                              onCheckedChange={(checked) =>
-                                void handleToggleWorkerMemberMentions(worker.workerId, checked)
-                              }
+                              onCheckedChange={(checked) => {
+                                if (checked) {
+                                  setConfirmAllowMemberWorker({
+                                    workerId: worker.workerId,
+                                    workerName: worker.workerName,
+                                  });
+                                  return;
+                                }
+                                void handleToggleWorkerMemberMentions(worker.workerId, false);
+                              }}
                             />
                           </div>
                         ) : null}
@@ -685,6 +700,31 @@ export function FamilyChatRoomInfoSheet({
           </div>
         </SheetPopup>
       </Sheet>
+
+      {confirmAllowMemberWorker !== null
+        ? (() => {
+            const confirmCopy = pavraFamilyAllowMemberMentionsConfirm(
+              confirmAllowMemberWorker.workerName,
+              m,
+            );
+            return (
+              <FamilyConfirmAlertDialog
+                open
+                title={confirmCopy.title}
+                description={confirmCopy.description}
+                confirmLabel={confirmCopy.confirmLabel}
+                destructive={false}
+                busy={busyAction === `perm-worker:${confirmAllowMemberWorker.workerId}`}
+                onConfirm={() =>
+                  void handleToggleWorkerMemberMentions(confirmAllowMemberWorker.workerId, true)
+                }
+                onOpenChange={(nextOpen) => {
+                  if (!nextOpen) setConfirmAllowMemberWorker(null);
+                }}
+              />
+            );
+          })()
+        : null}
 
       <FamilyConfirmAlertDialog
         open={confirmLeave}

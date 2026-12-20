@@ -3777,10 +3777,14 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
                 Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),
             }),
           ),
-        [WS_METHODS.pavraFamilyChatSubscribe]: () =>
+        [WS_METHODS.pavraFamilyChatSubscribe]: (input) =>
           Stream.unwrap(
             startup.awaitCommandReady.pipe(
-              Effect.as(pavraFamilyChat.subscribeOwnerEvents()),
+              Effect.as(
+                pavraFamilyChat.subscribeOwnerEvents({
+                  supportsWorkers: input.supportsWorkers === true,
+                }),
+              ),
               Effect.catchTags({
                 ServerRuntimeStartupError: () =>
                   Effect.fail(new PavraFamilyFailure({ code: "unavailable" })),

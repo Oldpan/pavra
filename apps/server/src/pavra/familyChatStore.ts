@@ -7,6 +7,7 @@ import {
   IsoDateTime,
   NonNegativeInt,
   PAVRA_FAMILY_FILES_TOTAL_MAX_BYTES,
+  PAVRA_FAMILY_MENTIONS_MAX,
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_ROOM_MESSAGES_MAX,
   PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
@@ -16,6 +17,7 @@ import {
   PavraFamilyActorId,
   PavraFamilyHumanActorId,
   PavraFamilyInvocation,
+  PavraFamilyMention,
   PavraFamilyMessage,
   PavraFamilyMessageId,
   PavraFamilyMessagePreview,
@@ -50,7 +52,7 @@ const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
 const hex64 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
 const uuid = Schema.String.check(Schema.isUUID());
 
-export const StoredFamilyChatRoomSchema = Schema.Struct({
+const StoredFamilyChatBaseRoomSchema = Schema.Struct({
   id: PavraFamilyRoomId,
   kind: PavraFamilyRoomKind,
   title: PavraFamilyRoomTitle,
@@ -66,7 +68,11 @@ export const StoredFamilyChatRoomSchema = Schema.Struct({
   assistantEnabled: Schema.Boolean,
   readOnly: Schema.Boolean,
   origin: PavraFamilyRoomOrigin,
-  // Optional on disk so existing v1 rooms load cleanly with default `workers: []`.
+});
+
+export const StoredFamilyChatRoomSchema = Schema.Struct({
+  ...StoredFamilyChatBaseRoomSchema.fields,
+  // Hydrated from sibling `workers-index.json` so `index.json` remains 100% 2.12.0 rollback-safe.
   workers: Schema.optionalKey(
     Schema.Array(PavraFamilyRoomWorker).check(Schema.isMaxLength(PAVRA_FAMILY_ROOM_WORKERS_MAX)),
   ),
@@ -80,6 +86,30 @@ export const StoredFamilyReadCursorEntrySchema = Schema.Struct({
   readAt: IsoDateTime,
 });
 export type StoredFamilyReadCursorEntry = typeof StoredFamilyReadCursorEntrySchema.Type;
+
+// Strict 2.12.0-compatible `index.json` schema (no room `workers`, only `pavra` invocations).
+const StoredFamilyChatBaseIndexSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  coordinatorId: hex64,
+  rooms: Schema.Array(StoredFamilyChatBaseRoomSchema).check(
+    Schema.isMaxLength(PAVRA_FAMILY_ROOMS_MAX),
+  ),
+  readCursors: Schema.Array(StoredFamilyReadCursorEntrySchema),
+  directPavraRoomByMember: Schema.Record(uuid, PavraFamilyRoomId),
+  dmRoomByPair: Schema.Record(Schema.String, PavraFamilyRoomId),
+  invocations: Schema.Array(PavraFamilyInvocation),
+});
+
+export const StoredFamilyChatWorkersIndexSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  coordinatorId: hex64,
+  roomWorkers: Schema.Record(
+    PavraFamilyRoomId,
+    Schema.Array(PavraFamilyRoomWorker).check(Schema.isMaxLength(PAVRA_FAMILY_ROOM_WORKERS_MAX)),
+  ),
+  workerInvocations: Schema.Array(PavraFamilyInvocation),
+});
+export type StoredFamilyChatWorkersIndex = typeof StoredFamilyChatWorkersIndexSchema.Type;
 
 export const StoredFamilyChatIndexSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -112,12 +142,33 @@ export const StoredFamilyChatRoomDataSchema = Schema.Struct({
 });
 export type StoredFamilyChatRoomData = typeof StoredFamilyChatRoomDataSchema.Type;
 
-const indexJson = Schema.fromJsonString(StoredFamilyChatIndexSchema);
-const decodeStoredIndex = Schema.decodeUnknownSync(indexJson, {
+export const StoredFamilyChatRoomWorkersDataSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  coordinatorId: hex64,
+  roomId: PavraFamilyRoomId,
+  workerMessages: Schema.Array(PavraFamilyMessage).check(
+    Schema.isMaxLength(PAVRA_FAMILY_ROOM_MESSAGES_MAX),
+  ),
+  workerMentionsByMessageId: Schema.Record(
+    PavraFamilyMessageId,
+    Schema.Array(PavraFamilyMention).check(Schema.isMaxLength(PAVRA_FAMILY_MENTIONS_MAX)),
+  ),
+});
+export type StoredFamilyChatRoomWorkersData = typeof StoredFamilyChatRoomWorkersDataSchema.Type;
+
+const baseIndexJson = Schema.fromJsonString(StoredFamilyChatBaseIndexSchema);
+const decodeStoredBaseIndex = Schema.decodeUnknownSync(baseIndexJson, {
   errors: "first",
   onExcessProperty: "error",
 });
-const encodeStoredIndex = Schema.encodeSync(indexJson);
+const encodeStoredBaseIndex = Schema.encodeSync(baseIndexJson);
+
+const workersIndexJson = Schema.fromJsonString(StoredFamilyChatWorkersIndexSchema);
+const decodeStoredWorkersIndex = Schema.decodeUnknownSync(workersIndexJson, {
+  errors: "first",
+  onExcessProperty: "error",
+});
+const encodeStoredWorkersIndex = Schema.encodeSync(workersIndexJson);
 
 const roomDataJson = Schema.fromJsonString(StoredFamilyChatRoomDataSchema);
 const decodeStoredRoomData = Schema.decodeUnknownSync(roomDataJson, {
@@ -125,6 +176,13 @@ const decodeStoredRoomData = Schema.decodeUnknownSync(roomDataJson, {
   onExcessProperty: "error",
 });
 const encodeStoredRoomData = Schema.encodeSync(roomDataJson);
+
+const roomWorkersDataJson = Schema.fromJsonString(StoredFamilyChatRoomWorkersDataSchema);
+const decodeStoredRoomWorkersData = Schema.decodeUnknownSync(roomWorkersDataJson, {
+  errors: "first",
+  onExcessProperty: "error",
+});
+const encodeStoredRoomWorkersData = Schema.encodeSync(roomWorkersDataJson);
 
 export class FamilyChatStoreError extends Schema.TaggedError<FamilyChatStoreError>()(
   "FamilyChatStoreError",
@@ -342,10 +400,81 @@ export interface FamilyFileSnapshotWriteInput {
   readonly bytes: Uint8Array;
 }
 
+function validateStoredWorkersIndex(
+  data: StoredFamilyChatWorkersIndex,
+  coordinatorId: string,
+): boolean {
+  if (data.version !== 1 || data.coordinatorId !== coordinatorId) return false;
+  for (const [roomId, workers] of Object.entries(data.roomWorkers)) {
+    if (!isUuid(roomId) || workers.length > PAVRA_FAMILY_ROOM_WORKERS_MAX) return false;
+    const workerIds = new Set<string>();
+    const workerNameKeys = new Set<string>();
+    for (const worker of workers) {
+      if (!validInstant(worker.joinedAt)) return false;
+      const nameKey = normalizeFamilyMentionKey(worker.workerName);
+      if (workerIds.has(worker.workerId) || workerNameKeys.has(nameKey)) return false;
+      workerIds.add(worker.workerId);
+      workerNameKeys.add(nameKey);
+    }
+  }
+  const invocationIds = new Set<string>();
+  for (const invocation of data.workerInvocations) {
+    if (invocation.targetKind !== "worker") return false;
+    if (invocationIds.has(invocation.id)) return false;
+    if (!validInstant(invocation.createdAt) || !validInstant(invocation.updatedAt)) return false;
+    invocationIds.add(invocation.id);
+  }
+  return true;
+}
+
+function validateStoredRoomWorkersData(
+  data: StoredFamilyChatRoomWorkersData,
+  coordinatorId: string,
+  roomId: string,
+): boolean {
+  if (data.version !== 1 || data.coordinatorId !== coordinatorId || data.roomId !== roomId) {
+    return false;
+  }
+  if (data.workerMessages.length > PAVRA_FAMILY_ROOM_MESSAGES_MAX) return false;
+  let lastSeq = 0;
+  const messageIds = new Set<string>();
+  for (const message of data.workerMessages) {
+    if (message.roomId !== roomId || message.author.kind !== "worker" || message.seq <= lastSeq) {
+      return false;
+    }
+    if (messageIds.has(message.id) || !validInstant(message.createdAt)) return false;
+    lastSeq = message.seq;
+    messageIds.add(message.id);
+  }
+  for (const [messageId, mentions] of Object.entries(data.workerMentionsByMessageId)) {
+    if (!isUuid(messageId) || mentions.length > PAVRA_FAMILY_MENTIONS_MAX) return false;
+  }
+  return true;
+}
+
+async function removePrivateFileIfExists(targetPath: string): Promise<void> {
+  try {
+    const stat = await NodeFSP.lstat(targetPath);
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      (process.getuid !== undefined && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))
+    ) {
+      throw new FamilyChatStoreError({ reason: "unavailable" });
+    }
+    await NodeFSP.rm(targetPath, { force: true });
+  } catch (cause) {
+    if (isMissingFileError(cause)) return;
+    if (isFamilyChatStoreError(cause)) throw cause;
+    throw new FamilyChatStoreError({ reason: "unavailable" });
+  }
+}
+
 export function familyChatStore(stateDir: string) {
   const pavraRoot = NodePath.join(stateDir, "pavra");
   const rootDir = familyChatRootPath(stateDir);
   const indexPath = NodePath.join(rootDir, "index.json");
+  const workersIndexPath = NodePath.join(rootDir, "workers-index.json");
   const roomsDir = NodePath.join(rootDir, "rooms");
   const filesDir = NodePath.join(rootDir, "files");
 
@@ -359,6 +488,13 @@ export function familyChatStore(stateDir: string) {
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
     return NodePath.join(roomsDir, `${roomId}.json`);
+  };
+
+  const roomWorkersFilePath = (roomId: string): string => {
+    if (!isUuid(roomId)) {
+      throw new FamilyChatStoreError({ reason: "unavailable" });
+    }
+    return NodePath.join(roomsDir, `${roomId}.workers.json`);
   };
 
   const roomFilesDirPath = (roomId: string): string => {
@@ -375,7 +511,32 @@ export function familyChatStore(stateDir: string) {
     return NodePath.join(filesDir, roomId, `${fileId}.bin`);
   };
 
+  async function readWorkersIndex(
+    coordinatorId: string,
+  ): Promise<StoredFamilyChatWorkersIndex | null> {
+    try {
+      const raw = await readPrivateFile(workersIndexPath, {
+        maxBytes: MAX_INDEX_BYTES,
+        privateMode: true,
+      });
+      if (utf8Encoder.encode(raw).byteLength > MAX_INDEX_BYTES) {
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+      const parsed = decodeStoredWorkersIndex(raw);
+      if (!validateStoredWorkersIndex(parsed, coordinatorId)) {
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) {
+        return null;
+      }
+      throw new FamilyChatStoreError({ reason: "unavailable" });
+    }
+  }
+
   async function readIndex(coordinatorId: string): Promise<StoredFamilyChatIndex> {
+    let base: StoredFamilyChatIndex;
     try {
       await ensureTree(false);
       const raw = await readPrivateFile(indexPath, {
@@ -385,17 +546,44 @@ export function familyChatStore(stateDir: string) {
       if (utf8Encoder.encode(raw).byteLength > MAX_INDEX_BYTES) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
-      const parsed = decodeStoredIndex(raw);
-      if (!validateStoredIndex(parsed, coordinatorId)) {
+      base = decodeStoredBaseIndex(raw);
+      if (!validateStoredIndex(base, coordinatorId)) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
-      return parsed;
     } catch (cause) {
       if (isMissingFileError(cause)) {
         return defaultStoredFamilyChatIndex(coordinatorId);
       }
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
+
+    const workersIndex = await readWorkersIndex(coordinatorId);
+    if (workersIndex === null) {
+      return base;
+    }
+
+    const roomIds = new Set(base.rooms.map((room) => room.id));
+    const mergedRooms: StoredFamilyChatRoom[] = base.rooms.map((room) => {
+      const attached = workersIndex.roomWorkers[room.id];
+      return attached !== undefined && attached.length > 0 ? { ...room, workers: attached } : room;
+    });
+    const seenInvocationIds = new Set(base.invocations.map((inv) => inv.id));
+    const mergedInvocations: PavraFamilyInvocation[] = [...base.invocations];
+    for (const inv of workersIndex.workerInvocations) {
+      if (!roomIds.has(inv.roomId) || seenInvocationIds.has(inv.id)) continue;
+      seenInvocationIds.add(inv.id);
+      mergedInvocations.push(inv);
+    }
+
+    const merged: StoredFamilyChatIndex = {
+      ...base,
+      rooms: mergedRooms,
+      invocations: mergedInvocations,
+    };
+    if (!validateStoredIndex(merged, coordinatorId)) {
+      throw new FamilyChatStoreError({ reason: "unavailable" });
+    }
+    return merged;
   }
 
   async function writeIndex(
@@ -409,17 +597,92 @@ export function familyChatStore(stateDir: string) {
     if (!validateStoredIndex(normalized, coordinatorId)) {
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
-    const raw = encodeStoredIndex(normalized);
-    if (utf8Encoder.encode(raw).byteLength > MAX_INDEX_BYTES) {
+
+    // Split into strict 2.12.0-compatible `index.json` + private sibling `workers-index.json`.
+    const roomWorkers: Record<string, readonly PavraFamilyRoomWorker[]> = {};
+    const baseRooms = normalized.rooms.map((room) => {
+      const { workers, ...baseRoom } = room;
+      if (workers !== undefined && workers.length > 0) {
+        roomWorkers[room.id] = workers;
+      }
+      return baseRoom;
+    });
+    const pavraInvocations: PavraFamilyInvocation[] = [];
+    const workerInvocations: PavraFamilyInvocation[] = [];
+    for (const invocation of normalized.invocations) {
+      if (invocation.targetKind === "worker") {
+        workerInvocations.push(invocation);
+      } else {
+        pavraInvocations.push(invocation);
+      }
+    }
+
+    const baseIndex = {
+      version: 1 as const,
+      coordinatorId,
+      rooms: baseRooms,
+      readCursors: normalized.readCursors,
+      directPavraRoomByMember: normalized.directPavraRoomByMember,
+      dmRoomByPair: normalized.dmRoomByPair,
+      invocations: pavraInvocations,
+    };
+    const baseRaw = encodeStoredBaseIndex(baseIndex);
+    if (utf8Encoder.encode(baseRaw).byteLength > MAX_INDEX_BYTES) {
       throw new FamilyChatStoreError({ reason: "limit" });
     }
+
+    const hasWorkersState = Object.keys(roomWorkers).length > 0 || workerInvocations.length > 0;
+    const workersRaw = hasWorkersState
+      ? encodeStoredWorkersIndex({
+          version: 1,
+          coordinatorId,
+          roomWorkers,
+          workerInvocations,
+        })
+      : null;
+    if (workersRaw !== null && utf8Encoder.encode(workersRaw).byteLength > MAX_INDEX_BYTES) {
+      throw new FamilyChatStoreError({ reason: "limit" });
+    }
+
     try {
       await ensureTree(true);
+      if (workersRaw !== null) {
+        await assertSafeExistingTarget(workersIndexPath);
+        await replacePrivateFile(workersIndexPath, workersRaw, { syncDir: true });
+      } else {
+        await removePrivateFileIfExists(workersIndexPath);
+      }
       await assertSafeExistingTarget(indexPath);
-      await replacePrivateFile(indexPath, raw, { syncDir: true });
+      await replacePrivateFile(indexPath, baseRaw, { syncDir: true });
       return normalized;
     } catch (cause) {
       if (isFamilyChatStoreError(cause)) throw cause;
+      throw new FamilyChatStoreError({ reason: "unavailable" });
+    }
+  }
+
+  async function readRoomWorkersData(
+    coordinatorId: string,
+    roomId: PavraFamilyRoomId,
+  ): Promise<StoredFamilyChatRoomWorkersData | null> {
+    const targetPath = roomWorkersFilePath(roomId);
+    try {
+      const raw = await readPrivateFile(targetPath, {
+        maxBytes: PAVRA_FAMILY_ROOM_MAX_BYTES,
+        privateMode: true,
+      });
+      if (utf8Encoder.encode(raw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES) {
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+      const parsed = decodeStoredRoomWorkersData(raw);
+      if (!validateStoredRoomWorkersData(parsed, coordinatorId, roomId)) {
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) {
+        return null;
+      }
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
   }
@@ -429,6 +692,7 @@ export function familyChatStore(stateDir: string) {
     roomId: PavraFamilyRoomId,
   ): Promise<StoredFamilyChatRoomData> {
     const targetPath = roomFilePath(roomId);
+    let base: StoredFamilyChatRoomData;
     try {
       await ensureTree(false);
       await ensurePrivateDirectory(roomsDir, false);
@@ -439,17 +703,46 @@ export function familyChatStore(stateDir: string) {
       if (utf8Encoder.encode(raw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
-      const parsed = decodeStoredRoomData(raw);
-      if (!validateStoredRoomData(parsed, coordinatorId, roomId)) {
+      base = decodeStoredRoomData(raw);
+      if (!validateStoredRoomData(base, coordinatorId, roomId)) {
         throw new FamilyChatStoreError({ reason: "unavailable" });
       }
-      return parsed;
     } catch (cause) {
       if (isMissingFileError(cause)) {
         return defaultStoredFamilyChatRoomData(coordinatorId, roomId);
       }
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
+
+    const workersData = await readRoomWorkersData(coordinatorId, roomId);
+    if (workersData === null) {
+      return base;
+    }
+
+    const restoredBaseMessages = base.messages.map((message) => {
+      const fullMentions = workersData.workerMentionsByMessageId[message.id];
+      return fullMentions !== undefined ? { ...message, mentions: fullMentions } : message;
+    });
+    const baseIds = new Set(restoredBaseMessages.map((msg) => msg.id));
+    const baseSeqs = new Set(restoredBaseMessages.map((msg) => msg.seq));
+    const compatibleWorkerMessages = workersData.workerMessages.filter(
+      (msg) => msg.seq < base.nextSeq && !baseIds.has(msg.id) && !baseSeqs.has(msg.seq),
+    );
+    let mergedMessages = [...restoredBaseMessages, ...compatibleWorkerMessages].toSorted(
+      (left, right) => left.seq - right.seq,
+    );
+    if (mergedMessages.length > PAVRA_FAMILY_ROOM_MESSAGES_MAX) {
+      mergedMessages = mergedMessages.slice(mergedMessages.length - PAVRA_FAMILY_ROOM_MESSAGES_MAX);
+    }
+
+    const merged: StoredFamilyChatRoomData = {
+      ...base,
+      messages: mergedMessages,
+    };
+    if (!validateStoredRoomData(merged, coordinatorId, roomId)) {
+      throw new FamilyChatStoreError({ reason: "unavailable" });
+    }
+    return merged;
   }
 
   async function writeRoomData(
@@ -458,19 +751,71 @@ export function familyChatStore(stateDir: string) {
     activeTriggerMessageIds: ReadonlySet<string> = new Set(),
   ): Promise<StoredFamilyChatRoomData> {
     const targetPath = roomFilePath(data.roomId);
+    const workersTargetPath = roomWorkersFilePath(data.roomId);
     const pruned = pruneStoredRoomData(data, activeTriggerMessageIds);
     if (!validateStoredRoomData(pruned, coordinatorId, data.roomId)) {
       throw new FamilyChatStoreError({ reason: "unavailable" });
     }
-    const raw = encodeStoredRoomData(pruned);
-    if (utf8Encoder.encode(raw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES) {
+
+    // Split worker-authored messages and worker mentions into sibling `rooms/<roomId>.workers.json`
+    // so `rooms/<roomId>.json` stays 100% strictly 2.12.0 rollback-compatible.
+    const baseMessages: PavraFamilyMessage[] = [];
+    const workerMessages: PavraFamilyMessage[] = [];
+    const workerMentionsByMessageId: Record<string, readonly PavraFamilyMention[]> = {};
+    for (const message of pruned.messages) {
+      if (message.author.kind === "worker") {
+        workerMessages.push(message);
+        continue;
+      }
+      if (message.mentions.some((mention) => mention.target.kind === "worker")) {
+        workerMentionsByMessageId[message.id] = message.mentions;
+        baseMessages.push({
+          ...message,
+          mentions: message.mentions.filter((mention) => mention.target.kind !== "worker"),
+        });
+      } else {
+        baseMessages.push(message);
+      }
+    }
+
+    const baseData: StoredFamilyChatRoomData = {
+      ...pruned,
+      messages: baseMessages,
+    };
+    const baseRaw = encodeStoredRoomData(baseData);
+    if (utf8Encoder.encode(baseRaw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES) {
       throw new FamilyChatStoreError({ reason: "limit" });
     }
+
+    const hasWorkersData =
+      workerMessages.length > 0 || Object.keys(workerMentionsByMessageId).length > 0;
+    const workersRaw = hasWorkersData
+      ? encodeStoredRoomWorkersData({
+          version: 1,
+          coordinatorId,
+          roomId: data.roomId,
+          workerMessages,
+          workerMentionsByMessageId,
+        })
+      : null;
+    if (
+      workersRaw !== null &&
+      utf8Encoder.encode(workersRaw).byteLength > PAVRA_FAMILY_ROOM_MAX_BYTES
+    ) {
+      throw new FamilyChatStoreError({ reason: "limit" });
+    }
+
     try {
       await ensureTree(true);
       await ensurePrivateDirectory(roomsDir, true);
+      if (workersRaw !== null) {
+        await assertSafeExistingTarget(workersTargetPath);
+        await replacePrivateFile(workersTargetPath, workersRaw, { syncDir: true });
+      } else {
+        await removePrivateFileIfExists(workersTargetPath);
+      }
       await assertSafeExistingTarget(targetPath);
-      await replacePrivateFile(targetPath, raw, { syncDir: true });
+      await replacePrivateFile(targetPath, baseRaw, { syncDir: true });
       return pruned;
     } catch (cause) {
       if (isFamilyChatStoreError(cause)) throw cause;
@@ -594,7 +939,20 @@ export function familyChatStore(stateDir: string) {
 
   async function deleteRoomStorage(roomId: PavraFamilyRoomId): Promise<void> {
     const roomPath = roomFilePath(roomId);
+    const workersRoomPath = roomWorkersFilePath(roomId);
     await deleteRoomFiles(roomId);
+    try {
+      const workersStat = await NodeFSP.lstat(workersRoomPath);
+      if (workersStat.isSymbolicLink()) {
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+      await NodeFSP.rm(workersRoomPath, { force: true });
+    } catch (cause) {
+      if (!isMissingFileError(cause)) {
+        if (isFamilyChatStoreError(cause)) throw cause;
+        throw new FamilyChatStoreError({ reason: "unavailable" });
+      }
+    }
     try {
       const stat = await NodeFSP.lstat(roomPath);
       if (stat.isSymbolicLink()) {
@@ -634,8 +992,10 @@ export function familyChatStore(stateDir: string) {
   return {
     rootDir,
     indexPath,
+    workersIndexPath,
     roomsDir,
     filesDir,
+    roomWorkersFilePath,
     readIndex,
     writeIndex,
     readRoomData,

@@ -5,9 +5,31 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  IsoDateTime,
+  NonNegativeInt,
   PAVRA_FAMILY_FILES_TOTAL_MAX_BYTES,
+  PAVRA_FAMILY_MENTIONS_MAX,
+  PAVRA_FAMILY_ROOMS_MAX,
+  PAVRA_FAMILY_ROOM_MESSAGES_MAX,
+  PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
+  PavraFamilyAvatar,
+  PavraFamilyClientMessageId,
+  PavraFamilyDisplayName,
+  PavraFamilyErrorCode,
+  PavraFamilyHumanActorId,
+  PavraFamilyInvocationId,
+  PavraFamilyInvocationStatus,
+  PavraFamilyMessageId,
+  PavraFamilyMessagePreview,
+  PavraFamilyMessageText,
+  PavraFamilyRoomId,
+  PavraFamilyRoomKind,
+  PavraFamilyRoomOrigin,
+  PavraFamilyRoomTitle,
+  PositiveInt,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 
 import {
   defaultStoredFamilyChatIndex,
@@ -217,6 +239,318 @@ describe("familyChatStore", () => {
         status: "failed",
         errorCode: "unavailable",
       });
+    });
+  });
+
+  it("keeps index.json and rooms/<roomId>.json 100% strictly 2.12.0 rollback-decodable via sibling worker stores", async () => {
+    await withTempDir(async (dir) => {
+      const store = familyChatStore(dir);
+      const WORKER_ID = "c".repeat(64);
+      const PAVRA_INV_ID = "66666666-6666-4666-8666-666666666661";
+      const WORKER_INV_ID = "66666666-6666-4666-8666-666666666662";
+      const HUMAN_MSG_ID = "77777777-7777-4777-8777-777777777771";
+      const WORKER_MSG_ID = "77777777-7777-4777-8777-777777777772";
+      const ROLLBACK_MSG_ID = "77777777-7777-4777-8777-777777777773";
+      const CLIENT_MSG_ID = "88888888-8888-4888-8888-888888888881";
+
+      // Exact 2.12.0 strict on-disk schemas (NO room `workers`, ONLY `pavra` invocations,
+      // NO `worker` actor kind, NO `worker` mention target).
+      const hex64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+      const uuid = Schema.String.check(Schema.isUUID());
+      const Legacy212ActorId = Schema.Union([
+        Schema.Literal("owner"),
+        Schema.Literal("pavra"),
+        uuid,
+      ]);
+      const Legacy212ActorRef = Schema.Union([
+        Schema.Struct({
+          kind: Schema.Literal("owner"),
+          id: Schema.Literal("owner"),
+          name: PavraFamilyDisplayName,
+          avatar: PavraFamilyAvatar,
+        }),
+        Schema.Struct({
+          kind: Schema.Literal("member"),
+          id: uuid,
+          name: PavraFamilyDisplayName,
+          avatar: PavraFamilyAvatar,
+        }),
+        Schema.Struct({
+          kind: Schema.Literal("pavra"),
+          id: Schema.Literal("pavra"),
+          name: PavraFamilyDisplayName,
+          avatar: PavraFamilyAvatar,
+        }),
+      ]);
+      const Legacy212MentionTarget = Schema.Union([
+        Schema.Struct({ kind: Schema.Literal("human"), actorId: PavraFamilyHumanActorId }),
+        Schema.Struct({ kind: Schema.Literal("pavra"), targetId: Schema.Literal("pavra") }),
+        Schema.Struct({ kind: Schema.Literal("machine"), machineId: hex64 }),
+      ]);
+      const Legacy212Mention = Schema.Struct({
+        target: Legacy212MentionTarget,
+        displayLabel: PavraFamilyDisplayName,
+        offset: Schema.optionalKey(Schema.Int),
+        length: Schema.optionalKey(Schema.Int),
+      });
+      const Legacy212Message = Schema.Struct({
+        id: PavraFamilyMessageId,
+        roomId: PavraFamilyRoomId,
+        seq: PositiveInt,
+        clientMessageId: Schema.NullOr(PavraFamilyClientMessageId),
+        author: Legacy212ActorRef,
+        text: PavraFamilyMessageText,
+        mentions: Schema.Array(Legacy212Mention).check(
+          Schema.isMaxLength(PAVRA_FAMILY_MENTIONS_MAX),
+        ),
+        replyToMessageId: Schema.NullOr(PavraFamilyMessageId),
+        invocationId: Schema.NullOr(PavraFamilyInvocationId),
+        createdAt: IsoDateTime,
+      });
+      const Legacy212Invocation = Schema.Struct({
+        id: PavraFamilyInvocationId,
+        roomId: PavraFamilyRoomId,
+        triggerMessageId: PavraFamilyMessageId,
+        targetKind: Schema.Literal("pavra"),
+        status: PavraFamilyInvocationStatus,
+        replyMessageId: Schema.NullOr(PavraFamilyMessageId),
+        errorCode: Schema.NullOr(PavraFamilyErrorCode),
+        createdAt: IsoDateTime,
+        updatedAt: IsoDateTime,
+      });
+      const Legacy212Index = Schema.Struct({
+        version: Schema.Literal(1),
+        coordinatorId: hex64,
+        rooms: Schema.Array(
+          Schema.Struct({
+            id: PavraFamilyRoomId,
+            kind: PavraFamilyRoomKind,
+            title: PavraFamilyRoomTitle,
+            participantIds: Schema.Array(PavraFamilyHumanActorId).check(
+              Schema.isMinLength(1),
+              Schema.isMaxLength(PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX),
+            ),
+            createdBy: Legacy212ActorId,
+            createdAt: IsoDateTime,
+            lastActivityAt: IsoDateTime,
+            lastSeq: NonNegativeInt,
+            lastMessagePreview: Schema.NullOr(PavraFamilyMessagePreview),
+            assistantEnabled: Schema.Boolean,
+            readOnly: Schema.Boolean,
+            origin: PavraFamilyRoomOrigin,
+          }),
+        ).check(Schema.isMaxLength(PAVRA_FAMILY_ROOMS_MAX)),
+        readCursors: Schema.Array(
+          Schema.Struct({
+            roomId: PavraFamilyRoomId,
+            actorId: PavraFamilyHumanActorId,
+            lastReadSeq: NonNegativeInt,
+            readAt: IsoDateTime,
+          }),
+        ),
+        directPavraRoomByMember: Schema.Record(uuid, PavraFamilyRoomId),
+        dmRoomByPair: Schema.Record(Schema.String, PavraFamilyRoomId),
+        invocations: Schema.Array(Legacy212Invocation),
+      });
+      const Legacy212RoomData = Schema.Struct({
+        version: Schema.Literal(1),
+        coordinatorId: hex64,
+        roomId: PavraFamilyRoomId,
+        nextSeq: PositiveInt,
+        messages: Schema.Array(Legacy212Message).check(
+          Schema.isMaxLength(PAVRA_FAMILY_ROOM_MESSAGES_MAX),
+        ),
+        idempotencyIndex: Schema.Array(
+          Schema.Struct({
+            key: Schema.String,
+            messageId: PavraFamilyMessageId,
+            invocationId: Schema.NullOr(uuid),
+            payloadHash: hex64,
+            seq: PositiveInt,
+          }),
+        ),
+      });
+      const decodeLegacyIndex = Schema.decodeUnknownSync(Schema.fromJsonString(Legacy212Index), {
+        errors: "first",
+        onExcessProperty: "error",
+      });
+      const decodeLegacyRoomData = Schema.decodeUnknownSync(
+        Schema.fromJsonString(Legacy212RoomData),
+        { errors: "first", onExcessProperty: "error" },
+      );
+
+      await store.writeIndex(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        rooms: [
+          {
+            id: ROOM_ID,
+            kind: "group",
+            title: "Family + Worker",
+            participantIds: ["owner", ALICE_ID],
+            createdBy: "owner",
+            createdAt: "2026-12-17T12:00:00.000Z",
+            lastActivityAt: "2026-12-17T12:01:00.000Z",
+            lastSeq: 2,
+            lastMessagePreview: "Worker reply",
+            assistantEnabled: true,
+            readOnly: false,
+            origin: null,
+            workers: [
+              {
+                workerId: WORKER_ID,
+                workerName: "前端",
+                machineName: "Mac",
+                allowMemberMentions: true,
+                joinedAfterSeq: 0,
+                joinedAt: "2026-12-17T12:00:00.000Z",
+              },
+            ],
+          },
+        ],
+        readCursors: [],
+        directPavraRoomByMember: {},
+        dmRoomByPair: {},
+        invocations: [
+          {
+            id: PAVRA_INV_ID,
+            roomId: ROOM_ID,
+            triggerMessageId: HUMAN_MSG_ID,
+            targetKind: "pavra",
+            status: "completed",
+            replyMessageId: null,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:00.000Z",
+            updatedAt: "2026-12-17T12:00:05.000Z",
+          },
+          {
+            id: WORKER_INV_ID,
+            roomId: ROOM_ID,
+            triggerMessageId: HUMAN_MSG_ID,
+            targetKind: "worker",
+            workerId: WORKER_ID,
+            workerName: "前端",
+            status: "completed",
+            replyMessageId: WORKER_MSG_ID,
+            errorCode: null,
+            createdAt: "2026-12-17T12:00:10.000Z",
+            updatedAt: "2026-12-17T12:00:15.000Z",
+          },
+        ],
+      });
+
+      await store.writeRoomData(HOST_ID, {
+        version: 1,
+        coordinatorId: HOST_ID,
+        roomId: ROOM_ID,
+        nextSeq: 3,
+        messages: [
+          {
+            id: HUMAN_MSG_ID,
+            roomId: ROOM_ID,
+            seq: 1,
+            clientMessageId: CLIENT_MSG_ID,
+            author: { kind: "owner", id: "owner", name: "Owner", avatar: null },
+            text: "@前端 check build",
+            mentions: [
+              {
+                target: { kind: "worker", workerId: WORKER_ID },
+                displayLabel: "前端",
+                offset: 0,
+                length: 3,
+              },
+            ],
+            replyToMessageId: null,
+            invocationId: WORKER_INV_ID,
+            createdAt: "2026-12-17T12:00:10.000Z",
+          },
+          {
+            id: WORKER_MSG_ID,
+            roomId: ROOM_ID,
+            seq: 2,
+            clientMessageId: null,
+            author: {
+              kind: "worker",
+              id: WORKER_ID,
+              name: "前端",
+              avatar: null,
+              machineName: "Mac",
+            },
+            text: "Build is green.",
+            mentions: [],
+            replyToMessageId: HUMAN_MSG_ID,
+            invocationId: WORKER_INV_ID,
+            createdAt: "2026-12-17T12:00:15.000Z",
+          },
+        ],
+        idempotencyIndex: [
+          {
+            key: `owner:${CLIENT_MSG_ID}`,
+            messageId: HUMAN_MSG_ID,
+            invocationId: WORKER_INV_ID,
+            payloadHash: "d".repeat(64),
+            seq: 1,
+          },
+        ],
+      });
+
+      // Sibling worker files exist with private 0600 permissions.
+      expect((await NodeFSP.stat(store.workersIndexPath)).mode & 0o077).toBe(0);
+      expect((await NodeFSP.stat(store.roomWorkersFilePath(ROOM_ID))).mode & 0o077).toBe(0);
+
+      // Raw `index.json` and `rooms/<roomId>.json` strictly decode under exact 2.12.0 schemas!
+      const rawIndex = await NodeFSP.readFile(store.indexPath, "utf8");
+      const decodedLegacyIndex = decodeLegacyIndex(rawIndex);
+      expect(decodedLegacyIndex.rooms).toHaveLength(1);
+      expect(decodedLegacyIndex.invocations).toHaveLength(1);
+      expect(decodedLegacyIndex.invocations[0]?.id).toBe(PAVRA_INV_ID);
+
+      const roomJsonPath = NodePath.join(store.roomsDir, `${ROOM_ID}.json`);
+      const rawRoom = await NodeFSP.readFile(roomJsonPath, "utf8");
+      const decodedLegacyRoom = decodeLegacyRoomData(rawRoom);
+      expect(decodedLegacyRoom.nextSeq).toBe(3);
+      expect(decodedLegacyRoom.messages).toHaveLength(1);
+      expect(decodedLegacyRoom.messages[0]?.mentions).toEqual([]);
+
+      // Re-reading through the new store restores workers, worker invocations, worker messages, and worker mentions!
+      const roundTrippedIndex = await store.readIndex(HOST_ID);
+      expect(roundTrippedIndex.rooms[0]?.workers?.[0]?.workerName).toBe("前端");
+      expect(roundTrippedIndex.invocations).toHaveLength(2);
+
+      // Simulate a 2.12.0 rollback appending seq=3 directly to `rooms/<roomId>.json`, then re-upgrading.
+      const mutatedLegacy = {
+        ...decodedLegacyRoom,
+        nextSeq: 4,
+        messages: [
+          ...decodedLegacyRoom.messages,
+          {
+            id: ROLLBACK_MSG_ID,
+            roomId: ROOM_ID,
+            seq: 3,
+            clientMessageId: null,
+            author: { kind: "owner" as const, id: "owner" as const, name: "Owner", avatar: null },
+            text: "Sent while rolled back on 2.12.0",
+            mentions: [],
+            replyToMessageId: null,
+            invocationId: null,
+            createdAt: "2026-12-17T12:02:00.000Z",
+          },
+        ],
+      };
+      await NodeFSP.writeFile(roomJsonPath, JSON.stringify(mutatedLegacy), { mode: 0o600 });
+
+      const mergedAfterReupgrade = await store.readRoomData(HOST_ID, ROOM_ID);
+      expect(mergedAfterReupgrade.messages.map((m) => m.seq)).toEqual([1, 2, 3]);
+      expect(mergedAfterReupgrade.messages[0]?.mentions[0]?.target).toEqual({
+        kind: "worker",
+        workerId: WORKER_ID,
+      });
+      expect(mergedAfterReupgrade.messages[1]?.author.kind).toBe("worker");
+      expect(mergedAfterReupgrade.messages[2]?.text).toBe("Sent while rolled back on 2.12.0");
+
+      // Deleting room storage removes both `.json` and `.workers.json`.
+      await store.deleteRoomStorage(ROOM_ID);
+      await expect(NodeFSP.stat(store.roomWorkersFilePath(ROOM_ID))).rejects.toThrow();
     });
   });
 });

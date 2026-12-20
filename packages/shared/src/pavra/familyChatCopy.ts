@@ -115,6 +115,21 @@ export function pavraFamilyChatErrorMessage(
   return resolve(ERROR_MESSAGES[code]);
 }
 
+export function pavraFamilyAllowMemberMentionsConfirm(
+  workerName: string,
+  resolve: M = mSource,
+): { readonly title: string; readonly description: string; readonly confirmLabel: string } {
+  return {
+    title: resolve(msg`Allow members to mention @${{ worker: workerName }}?`),
+    description: resolve(
+      msg(
+        "Family members in this room will be able to direct a tool-capable worker on the worker's machine. Even though it only receives messages sent after joining this room, it keeps its own prior thread history and context. Approvals stay on the worker's machine for the owner.",
+      ),
+    ),
+    confirmLabel: resolve(msg("Allow members to @")),
+  };
+}
+
 export function pavraFamilyChatCopy(resolve: M = mSource) {
   return {
     chatsTab: resolve(msg({ context: "bottom navigation tab for family chats" })`Chats`),
@@ -144,7 +159,7 @@ export function pavraFamilyChatCopy(resolve: M = mSource) {
     noRoomWorkers: resolve(msg("No named workers in this room yet.")),
     roomWorkersHint: resolve(
       msg(
-        "Workers only see messages sent after they join this room. Approvals stay on the host machine for the owner.",
+        "Workers receive only messages sent after joining this room while keeping their own thread context and workspace tools. Approvals stay on the worker's machine for the owner.",
       ),
     ),
     ownerCollabGroupHint: resolve(

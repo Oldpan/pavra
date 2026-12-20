@@ -87,6 +87,7 @@ import {
   PavraFamilyChatOwnerCommand,
   PavraFamilyChatOwnerEvent,
   PavraFamilyChatOwnerResult,
+  PavraFamilyChatOwnerSubscribeInput,
 } from "./pavraFamilyChat.ts";
 import {
   PavraFamilyGatewayAdminInput,
@@ -2021,7 +2022,7 @@ const WsPavraFamilyChatCommandRpc = Rpc.make(WS_METHODS.pavraFamilyChatCommand, 
   error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
 });
 const WsPavraFamilyChatSubscribeRpc = Rpc.make(WS_METHODS.pavraFamilyChatSubscribe, {
-  payload: Schema.Struct({}),
+  payload: PavraFamilyChatOwnerSubscribeInput,
   success: PavraFamilyChatOwnerEvent,
   error: Schema.Union([PavraFamilyFailure, EnvironmentAuthorizationError]),
   stream: true,

@@ -5,17 +5,42 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  IsoDateTime,
   MessageId,
+  NonNegativeInt,
   OrchestrationDispatchCommandError,
-  type PavraFamilyAttachableWorker,
-  type PavraFamilyChatEvent,
-  type PavraFamilyChatOwnerEvent,
-  type PavraFamilyErrorCode,
+  PAVRA_FAMILY_MENTIONS_MAX,
+  PAVRA_FAMILY_PAGE_MAX,
+  PAVRA_FAMILY_ROOMS_MAX,
+  PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
+  PavraFamilyAvatar,
+  PavraFamilyClientMessageId,
+  PavraFamilyDirectoryEntry,
+  PavraFamilyDisplayName,
+  PavraFamilyErrorCode,
   PavraFamilyFailure,
+  PavraFamilyHumanActorId,
+  PavraFamilyInvocationId,
+  PavraFamilyInvocationStatus,
+  PavraFamilyMessageId,
+  PavraFamilyMessagePreview,
+  PavraFamilyMessageText,
+  PavraFamilyReadCursor,
+  PavraFamilyRoomId,
+  PavraFamilyRoomKind,
+  PavraFamilyRoomOrigin,
+  PavraFamilyRoomOriginSummary,
+  PavraFamilyRoomTitle,
+  PavraFamilySelfReadCursor,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TurnItemId,
+  type PavraFamilyAttachableWorker,
+  type PavraFamilyChatEvent,
+  type PavraFamilyChatOwnerEvent,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as DateTime from "effect/DateTime";
@@ -71,6 +96,7 @@ const makeNetwork = (
 
 const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?: {
   readonly role?: "coordinator" | "member" | null;
+  readonly assistantDisplayName?: string;
   readonly responder?: (
     context: PavraFamilyResponder.PavraFamilyReplyContext,
   ) => Effect.Effect<string, PavraFamilyFailure>;
@@ -117,6 +143,9 @@ const makeHarness = Effect.fn("TestFamilyChat.makeHarness")(function* (options?:
     Layer.succeed(PavraAssistant, {
       network,
       features: () => ({}),
+      ...(options?.assistantDisplayName !== undefined
+        ? { displayName: () => Effect.succeed(options.assistantDisplayName!) }
+        : {}),
       resolvePersonalConversation: (threadId: ThreadId) =>
         threadId === SIDE_THREAD_ID
           ? Effect.succeed({
@@ -239,7 +268,7 @@ describe("PavraFamilyChat", () => {
 
         // Owner subscribes to live events; must NEVER receive non-owner DM or member direct-pavra events.
         const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
-        yield* h.chat.subscribeOwnerEvents().pipe(
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
           Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
           Effect.forkScoped,
         );
@@ -394,7 +423,7 @@ describe("PavraFamilyChat", () => {
         yield* Deferred.await(started);
         expect(h.responderCalls).toHaveLength(1);
         const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
-        yield* h.chat.subscribeOwnerEvents().pipe(
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
           Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
           Effect.forkScoped,
         );
@@ -731,7 +760,7 @@ describe("PavraFamilyChat", () => {
 
         // Subscribe to owner events so we can deterministically observe cleanupRemovedMember completion.
         const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
-        yield* h.chat.subscribeOwnerEvents().pipe(
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
           Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
           Effect.forkScoped,
         );
@@ -871,7 +900,7 @@ describe("PavraFamilyChat", () => {
         const alice = yield* h.joinMember("Alice", "thumb-alice");
 
         const ownerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
-        yield* h.chat.subscribeOwnerEvents().pipe(
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
           Stream.runForEach((event) => Queue.offer(ownerEvents, event)),
           Effect.forkScoped,
         );
@@ -1084,51 +1113,102 @@ describe("PavraFamilyChat", () => {
         });
 
         // Member does NOT see disabled worker in mentionCandidates and gets 403 denied if attempting @workerName.
-        const aliceRoomBefore = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
-          command: "getMessages",
-          roomId: familyRoomId,
-        });
+        const aliceRoomBefore = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "getMessages",
+            roomId: familyRoomId,
+          },
+          { supportsWorkers: true },
+        );
         if (aliceRoomBefore.command !== "getMessages") throw new Error("expected getMessages");
         expect(aliceRoomBefore.room.mentionCandidates.some((c) => c.target.kind === "worker")).toBe(
           false,
         );
+        // Non-owner members NEVER receive raw machineName on attached room workers (P3-3).
+        expect(aliceRoomBefore.room.workers?.[0]?.machineName).toBeUndefined();
 
         const MEMBER_MSG_1 = "55555555-5555-4555-8555-555555555551";
         yield* expectFailCode(
-          h.chat.memberCommand(alice.memberId, alice.deviceId, {
-            command: "sendMessage",
-            roomId: familyRoomId,
-            clientMessageId: MEMBER_MSG_1,
-            text: "@前端 帮忙查一下",
-            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
-          }),
+          h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            {
+              command: "sendMessage",
+              roomId: familyRoomId,
+              clientMessageId: MEMBER_MSG_1,
+              text: "@前端 帮忙查一下",
+              mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
+            },
+            { supportsWorkers: true },
+          ),
           "denied",
         );
 
-        // Owner enables allowMemberMentions: true -> Alice now sees @前端 and succeeds!
+        // Single-room guard (P1-3): WORKER_1 is still attached to collabRoomId + familyRoomId,
+        // so enabling allowMemberMentions rejects with conflict until removed from the other room.
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "setRoomWorkerPermissions",
+            roomId: familyRoomId,
+            workerId: WORKER_1,
+            allowMemberMentions: true,
+          }),
+          "conflict",
+        );
+        yield* h.chat.ownerCommand({
+          command: "removeRoomWorker",
+          roomId: collabRoomId,
+          workerId: WORKER_1,
+        });
+
+        // Now WORKER_1 is attached only to familyRoomId -> enabling allowMemberMentions succeeds!
         yield* h.chat.ownerCommand({
           command: "setRoomWorkerPermissions",
           roomId: familyRoomId,
           workerId: WORKER_1,
           allowMemberMentions: true,
         });
-        const aliceRoomAfter = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
-          command: "getMessages",
-          roomId: familyRoomId,
-        });
+        // And attempting to attach WORKER_1 back to collabRoomId while allowMemberMentions is ON rejects!
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "addRoomWorker",
+            roomId: collabRoomId,
+            workerId: WORKER_1,
+          }),
+          "conflict",
+        );
+
+        const aliceRoomAfter = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "getMessages",
+            roomId: familyRoomId,
+          },
+          { supportsWorkers: true },
+        );
         if (aliceRoomAfter.command !== "getMessages") throw new Error("expected getMessages");
-        expect(
-          aliceRoomAfter.room.mentionCandidates.filter((c) => c.target.kind === "worker"),
-        ).toHaveLength(1);
+        const aliceWorkerCandidates = aliceRoomAfter.room.mentionCandidates.filter(
+          (c) => c.target.kind === "worker",
+        );
+        expect(aliceWorkerCandidates).toHaveLength(1);
+        expect(aliceWorkerCandidates[0]?.machineName).toBeUndefined();
 
         const MEMBER_MSG_2 = "55555555-5555-4555-8555-555555555552";
-        const memberSent = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
-          command: "sendMessage",
-          roomId: familyRoomId,
-          clientMessageId: MEMBER_MSG_2,
-          text: "@前端 帮忙查一下",
-          mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
-        });
+        const memberSent = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId: familyRoomId,
+            clientMessageId: MEMBER_MSG_2,
+            text: "@前端 帮忙查一下",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
+          },
+          { supportsWorkers: true },
+        );
         if (memberSent.command !== "sendMessage") throw new Error("expected sendMessage");
         expect(memberSent.invocation?.targetKind).toBe("worker");
 
@@ -1146,6 +1226,7 @@ describe("PavraFamilyChat", () => {
         }
         expect(memberWorkerReply?.type).toBe("message.created");
         expect(invokedPrompts[1]?.prompt).toContain('"triggerAuthorKind":"member"');
+        expect(invokedPrompts[1]?.prompt).toContain('[Family member request in "家庭协作群"]');
 
         // Removing worker stops future triggers while keeping historical worker messages intact.
         const removed = yield* h.chat.ownerCommand({
@@ -1158,22 +1239,485 @@ describe("PavraFamilyChat", () => {
 
         const MEMBER_MSG_3 = "55555555-5555-4555-8555-555555555553";
         yield* expectFailCode(
-          h.chat.memberCommand(alice.memberId, alice.deviceId, {
-            command: "sendMessage",
-            roomId: familyRoomId,
-            clientMessageId: MEMBER_MSG_3,
-            text: "@前端 还在吗",
-            mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
-          }),
+          h.chat.memberCommand(
+            alice.memberId,
+            alice.deviceId,
+            {
+              command: "sendMessage",
+              roomId: familyRoomId,
+              clientMessageId: MEMBER_MSG_3,
+              text: "@前端 还在吗",
+              mentions: [{ target: { kind: "worker", workerId: WORKER_1 }, offset: 0, length: 3 }],
+            },
+            { supportsWorkers: true },
+          ),
           "denied",
         );
 
         const history = yield* h.chat.ownerCommand({
           command: "getMessages",
           roomId: familyRoomId,
+          supportsWorkers: true,
         });
         if (history.command !== "getMessages") throw new Error("expected getMessages");
         expect(history.messages.some((msg) => msg.author.kind === "worker")).toBe(true);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "enforces strict 2.12.0 wire compatibility for legacy clients, redacts family worker replies, cancels revoked turns, isolates worker semaphore from @Pavra, and respects dynamic assistant name",
+    () =>
+      Effect.gen(function* () {
+        const WORKER_A = "a1".repeat(32);
+        const WORKER_B = "b2".repeat(32);
+        const WORKER_NOVA = "c3".repeat(32);
+        const attachables: readonly PavraFamilyAttachableWorker[] = [
+          {
+            workerId: WORKER_A,
+            workerName: "coder",
+            machineName: "SecretMacHostname",
+            status: "completed",
+            kind: "project",
+          },
+          {
+            workerId: WORKER_B,
+            workerName: "reviewer",
+            machineName: "SecretLinuxHost",
+            status: "completed",
+            kind: "sandbox",
+          },
+          {
+            workerId: WORKER_NOVA,
+            workerName: "nova",
+            machineName: "SecretMacHostname",
+            status: "completed",
+            kind: "sandbox",
+          },
+        ];
+
+        // Exact strict 2.12.0 wire schemas (`onExcessProperty: "error"`).
+        const uuid = Schema.String.check(Schema.isUUID());
+        const hex64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+        const LegacyActorId = Schema.Union([
+          Schema.Literal("owner"),
+          Schema.Literal("pavra"),
+          uuid,
+        ]);
+        const LegacyActorRef = Schema.Union([
+          Schema.Struct({
+            kind: Schema.Literal("owner"),
+            id: Schema.Literal("owner"),
+            name: PavraFamilyDisplayName,
+            avatar: PavraFamilyAvatar,
+          }),
+          Schema.Struct({
+            kind: Schema.Literal("member"),
+            id: uuid,
+            name: PavraFamilyDisplayName,
+            avatar: PavraFamilyAvatar,
+          }),
+          Schema.Struct({
+            kind: Schema.Literal("pavra"),
+            id: Schema.Literal("pavra"),
+            name: PavraFamilyDisplayName,
+            avatar: PavraFamilyAvatar,
+          }),
+        ]);
+        const LegacyMentionTarget = Schema.Union([
+          Schema.Struct({ kind: Schema.Literal("human"), actorId: PavraFamilyHumanActorId }),
+          Schema.Struct({ kind: Schema.Literal("pavra"), targetId: Schema.Literal("pavra") }),
+          Schema.Struct({ kind: Schema.Literal("machine"), machineId: hex64 }),
+        ]);
+        const LegacyMention = Schema.Struct({
+          target: LegacyMentionTarget,
+          displayLabel: PavraFamilyDisplayName,
+          offset: Schema.optionalKey(Schema.Int),
+          length: Schema.optionalKey(Schema.Int),
+        });
+        const LegacyMentionCandidate = Schema.Struct({
+          target: LegacyMentionTarget,
+          label: PavraFamilyDisplayName,
+          avatar: PavraFamilyAvatar,
+          invocable: Schema.Boolean,
+        });
+        const LegacyRoomSummary = Schema.Struct({
+          id: PavraFamilyRoomId,
+          kind: PavraFamilyRoomKind,
+          title: PavraFamilyRoomTitle,
+          participantIds: Schema.Array(PavraFamilyHumanActorId).check(
+            Schema.isMinLength(1),
+            Schema.isMaxLength(PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX),
+          ),
+          createdBy: LegacyActorId,
+          createdAt: IsoDateTime,
+          lastActivityAt: IsoDateTime,
+          lastSeq: NonNegativeInt,
+          lastMessagePreview: Schema.NullOr(PavraFamilyMessagePreview),
+          assistantEnabled: Schema.Boolean,
+          readOnly: Schema.Boolean,
+          originSummary: PavraFamilyRoomOriginSummary,
+        });
+        const LegacyRoomDetail = Schema.Struct({
+          ...LegacyRoomSummary.fields,
+          origin: PavraFamilyRoomOrigin,
+          readCursors: Schema.Array(PavraFamilyReadCursor),
+          mentionCandidates: Schema.Array(LegacyMentionCandidate),
+        });
+        const LegacyInvocation = Schema.Struct({
+          id: PavraFamilyInvocationId,
+          roomId: PavraFamilyRoomId,
+          triggerMessageId: PavraFamilyMessageId,
+          targetKind: Schema.Literal("pavra"),
+          status: PavraFamilyInvocationStatus,
+          replyMessageId: Schema.NullOr(PavraFamilyMessageId),
+          errorCode: Schema.NullOr(PavraFamilyErrorCode),
+          createdAt: IsoDateTime,
+          updatedAt: IsoDateTime,
+        });
+        const LegacyMessage = Schema.Struct({
+          id: PavraFamilyMessageId,
+          roomId: PavraFamilyRoomId,
+          seq: PositiveInt,
+          clientMessageId: Schema.NullOr(PavraFamilyClientMessageId),
+          author: LegacyActorRef,
+          text: PavraFamilyMessageText,
+          mentions: Schema.Array(LegacyMention).check(
+            Schema.isMaxLength(PAVRA_FAMILY_MENTIONS_MAX),
+          ),
+          replyToMessageId: Schema.NullOr(PavraFamilyMessageId),
+          invocationId: Schema.NullOr(PavraFamilyInvocationId),
+          createdAt: IsoDateTime,
+        });
+        const LegacySyncResult = Schema.Struct({
+          command: Schema.Literal("sync"),
+          selfActorId: PavraFamilyHumanActorId,
+          directory: Schema.Array(PavraFamilyDirectoryEntry),
+          rooms: Schema.Array(LegacyRoomSummary).check(Schema.isMaxLength(PAVRA_FAMILY_ROOMS_MAX)),
+          readCursors: Schema.Array(PavraFamilySelfReadCursor),
+          activeInvocations: Schema.Array(LegacyInvocation),
+        });
+        const LegacyMessagesResult = Schema.Struct({
+          command: Schema.Literal("getMessages"),
+          room: LegacyRoomDetail,
+          messages: Schema.Array(LegacyMessage).check(Schema.isMaxLength(PAVRA_FAMILY_PAGE_MAX)),
+          invocations: Schema.Array(LegacyInvocation).check(
+            Schema.isMaxLength(PAVRA_FAMILY_PAGE_MAX),
+          ),
+          hasMore: Schema.Boolean,
+          nextBeforeSeq: Schema.NullOr(PositiveInt),
+        });
+        const LegacyEvent = Schema.Union([
+          Schema.Struct({ type: Schema.Literal("room.upsert"), room: LegacyRoomSummary }),
+          Schema.Struct({ type: Schema.Literal("room.removed"), roomId: PavraFamilyRoomId }),
+          Schema.Struct({
+            type: Schema.Literal("message.created"),
+            message: LegacyMessage,
+            invocation: Schema.NullOr(LegacyInvocation),
+          }),
+          Schema.Struct({
+            type: Schema.Literal("invocation.updated"),
+            invocation: LegacyInvocation,
+          }),
+          Schema.Struct({
+            type: Schema.Literal("read.updated"),
+            roomId: PavraFamilyRoomId,
+            actorId: PavraFamilyHumanActorId,
+            lastReadSeq: NonNegativeInt,
+            readAt: IsoDateTime,
+          }),
+          Schema.Struct({
+            type: Schema.Literal("directory.updated"),
+            directory: Schema.Array(PavraFamilyDirectoryEntry),
+          }),
+        ]);
+        const strict212Sync = Schema.decodeUnknownEffect(LegacySyncResult, {
+          errors: "first",
+          onExcessProperty: "error",
+        });
+        const strict212Messages = Schema.decodeUnknownEffect(LegacyMessagesResult, {
+          errors: "first",
+          onExcessProperty: "error",
+        });
+        const strict212Event = Schema.decodeUnknownEffect(LegacyEvent, {
+          errors: "first",
+          onExcessProperty: "error",
+        });
+
+        let blockWorkerADeferred: Deferred.Deferred<string, PavraFamilyFailure> | null = null;
+        let blockWorkerBDeferred: Deferred.Deferred<string, PavraFamilyFailure> | null = null;
+        const workerAStarted = yield* Deferred.make<void>();
+        const workerBStarted = yield* Deferred.make<void>();
+        const cancelledCalls: Array<{ readonly workerId: string; readonly requestId: string }> = [];
+
+        const workerBridge: PavraFamilyWorkerBridgeService = {
+          listAttachableWorkers: () => Effect.succeed(attachables),
+          getAttachableWorker: (id) =>
+            Effect.succeed(attachables.find((entry) => entry.workerId === id) ?? null),
+          invokeRoomWorker: (input) =>
+            Effect.gen(function* () {
+              if (input.workerId === WORKER_A && blockWorkerADeferred !== null) {
+                yield* Deferred.succeed(workerAStarted, undefined).pipe(Effect.ignore);
+                return yield* Deferred.await(blockWorkerADeferred);
+              }
+              if (input.workerId === WORKER_B && blockWorkerBDeferred !== null) {
+                yield* Deferred.succeed(workerBStarted, undefined).pipe(Effect.ignore);
+                return yield* Deferred.await(blockWorkerBDeferred);
+              }
+              return "Token sk-proj-supersecretkey1234567890abcdef and path /Users/oldpan/.pavra-next/secrets/key.json done.";
+            }),
+          cancelRoomWorker: (input) =>
+            Effect.sync(() => {
+              cancelledCalls.push(input);
+            }),
+        };
+
+        const h = yield* makeHarness({
+          assistantDisplayName: "Nova",
+          workerBridge,
+          responder: () => Effect.succeed("Fast Nova reply!"),
+        });
+        const alice = yield* h.joinMember("Alice", "thumb-alice-2");
+
+        // Legacy owner event stream (supportsWorkers omitted -> false) + legacy member WS session.
+        const legacyOwnerEvents: PavraFamilyChatOwnerEvent[] = [];
+        yield* h.chat.subscribeOwnerEvents().pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              legacyOwnerEvents.push(event);
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        const legacyMemberEvents: PavraFamilyChatEvent[] = [];
+        const legacyWsRes = h.chat.acquirePendingWs()!;
+        h.chat.promoteWsSession(legacyWsRes, {
+          deviceId: alice.deviceId,
+          memberId: alice.memberId,
+          revocationVersion: h.family.currentRevocationVersion(),
+          supportsWorkers: false,
+          sendEvent: (ev) => legacyMemberEvents.push(ev),
+          close: () => {},
+          onRevoked: () => {},
+        });
+
+        const modernOwnerEvents = yield* Queue.unbounded<PavraFamilyChatOwnerEvent>();
+        yield* h.chat.subscribeOwnerEvents({ supportsWorkers: true }).pipe(
+          Stream.runForEach((event) => Queue.offer(modernOwnerEvents, event)),
+          Effect.forkScoped,
+        );
+        yield* Effect.yieldNow;
+
+        // 1. Dynamic assistant name (P3-4): "Nova" collides with worker named "nova".
+        const familyGroup = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "Family Ops",
+          participantIds: ["owner", alice.memberId],
+        });
+        if (familyGroup.command !== "createGroup") throw new Error("expected createGroup");
+        const familyRoomId = familyGroup.room.id;
+
+        yield* expectFailCode(
+          h.chat.ownerCommand({
+            command: "addRoomWorker",
+            roomId: familyRoomId,
+            workerId: WORKER_NOVA,
+          }),
+          "conflict",
+        );
+
+        // Owner attaches WORKER_A with allowMemberMentions: true and enables @Nova.
+        yield* h.chat.ownerCommand({
+          command: "setAssistantEnabled",
+          roomId: familyRoomId,
+          enabled: true,
+          supportsWorkers: true,
+        });
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId: familyRoomId,
+          workerId: WORKER_A,
+          allowMemberMentions: true,
+        });
+
+        // 2. Server-side redaction (P1-3): family room reply redacts secrets and absolute paths.
+        const REDACT_MSG_ID = "66666666-6666-4666-8666-666666666601";
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: familyRoomId,
+          clientMessageId: REDACT_MSG_ID,
+          text: "@coder summarize status",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_A }, offset: 0, length: 6 }],
+        });
+        let redactedReplyText = "";
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(modernOwnerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === familyRoomId &&
+            ev.message.author.kind === "worker"
+          ) {
+            redactedReplyText = ev.message.text;
+            break;
+          }
+        }
+        expect(redactedReplyText).not.toContain("sk-proj-supersecretkey1234567890abcdef");
+        expect(redactedReplyText).not.toContain("/Users/oldpan/");
+        expect(redactedReplyText).toContain("[redacted secret]");
+        expect(redactedReplyText).toContain("[redacted path]");
+
+        // Owner-only collaboration room keeps local file paths intact for the owner.
+        const ownerCollab = yield* h.chat.ownerCommand({
+          command: "createGroup",
+          title: "Private Coding",
+          participantIds: ["owner"],
+        });
+        if (ownerCollab.command !== "createGroup") throw new Error("expected createGroup");
+        yield* h.chat.ownerCommand({
+          command: "addRoomWorker",
+          roomId: ownerCollab.room.id,
+          workerId: WORKER_B,
+        });
+        const PRIVATE_MSG_ID = "66666666-6666-4666-8666-666666666602";
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: ownerCollab.room.id,
+          clientMessageId: PRIVATE_MSG_ID,
+          text: "@reviewer report path",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_B }, offset: 0, length: 9 }],
+        });
+        let privateReplyText = "";
+        for (let i = 0; i < 30; i += 1) {
+          const ev = yield* Queue.take(modernOwnerEvents);
+          if (
+            ev.type === "message.created" &&
+            ev.message.roomId === ownerCollab.room.id &&
+            ev.message.author.kind === "worker"
+          ) {
+            privateReplyText = ev.message.text;
+            break;
+          }
+        }
+        expect(privateReplyText).toContain("/Users/oldpan/.pavra-next/secrets/key.json");
+
+        // 3. Strict 2.12.0 wire decode (P1-1): legacy owner AND legacy member decode sync,
+        // getMessages, AND every live event without excess properties or worker variants!
+        const legacyOwnerSync = yield* h.chat.ownerCommand({ command: "sync" });
+        const decodedLegacyOwnerSync = yield* strict212Sync(legacyOwnerSync);
+        expect(decodedLegacyOwnerSync.rooms.some((r) => r.id === familyRoomId)).toBe(true);
+
+        const legacyOwnerMsgs = yield* h.chat.ownerCommand({
+          command: "getMessages",
+          roomId: familyRoomId,
+        });
+        const decodedLegacyOwnerMsgs = yield* strict212Messages(legacyOwnerMsgs);
+        expect(decodedLegacyOwnerMsgs.messages).toHaveLength(2);
+        expect(decodedLegacyOwnerMsgs.messages[0]?.mentions).toEqual([]);
+        expect(decodedLegacyOwnerMsgs.messages[1]?.author).toEqual({
+          kind: "pavra",
+          id: "pavra",
+          name: "@coder",
+          avatar: null,
+        });
+        expect(decodedLegacyOwnerMsgs.room.mentionCandidates.some((c) => c.label === "Nova")).toBe(
+          true,
+        );
+
+        const legacyMemberSync = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "sync",
+        });
+        yield* strict212Sync(legacyMemberSync);
+
+        const legacyMemberMsgs = yield* h.chat.memberCommand(alice.memberId, alice.deviceId, {
+          command: "getMessages",
+          roomId: familyRoomId,
+        });
+        yield* strict212Messages(legacyMemberMsgs);
+
+        expect(legacyOwnerEvents.length).toBeGreaterThan(0);
+        for (const ev of legacyOwnerEvents) {
+          yield* strict212Event(ev);
+        }
+        expect(legacyMemberEvents.length).toBeGreaterThan(0);
+        for (const ev of legacyMemberEvents) {
+          if (ev.type !== "revoked") yield* strict212Event(ev);
+        }
+
+        // 4. Separate semaphore (P2-1) + revocation cancel (P1-4):
+        // Saturate both worker semaphore permits (WORKER_A + WORKER_B), verify @Nova STILL
+        // replies immediately, then revoke allowMemberMentions on WORKER_A -> cancels WORKER_A!
+        blockWorkerADeferred = yield* Deferred.make<string, PavraFamilyFailure>();
+        blockWorkerBDeferred = yield* Deferred.make<string, PavraFamilyFailure>();
+
+        const SAT_A_ID = "66666666-6666-4666-8666-666666666603";
+        const SAT_B_ID = "66666666-6666-4666-8666-666666666604";
+        const PAVRA_MSG_ID = "66666666-6666-4666-8666-666666666605";
+
+        const memberTriggerA = yield* h.chat.memberCommand(
+          alice.memberId,
+          alice.deviceId,
+          {
+            command: "sendMessage",
+            roomId: familyRoomId,
+            clientMessageId: SAT_A_ID,
+            text: "@coder long task",
+            mentions: [{ target: { kind: "worker", workerId: WORKER_A }, offset: 0, length: 6 }],
+          },
+          { supportsWorkers: true },
+        );
+        if (memberTriggerA.command !== "sendMessage" || !memberTriggerA.invocation) {
+          throw new Error("expected member worker invocation");
+        }
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: ownerCollab.room.id,
+          clientMessageId: SAT_B_ID,
+          text: "@reviewer long task",
+          mentions: [{ target: { kind: "worker", workerId: WORKER_B }, offset: 0, length: 9 }],
+        });
+        yield* Deferred.await(workerAStarted);
+        yield* Deferred.await(workerBStarted);
+
+        // Both worker semaphore slots are occupied, yet @Nova answers immediately!
+        yield* h.chat.ownerCommand({
+          command: "sendMessage",
+          roomId: familyRoomId,
+          clientMessageId: PAVRA_MSG_ID,
+          text: "@Nova quick question",
+          mentions: [{ target: { kind: "pavra", targetId: "pavra" }, offset: 0, length: 5 }],
+        });
+        let novaReply: PavraFamilyChatOwnerEvent | null = null;
+        for (let i = 0; i < 40; i += 1) {
+          const ev = yield* Queue.take(modernOwnerEvents);
+          if (ev.type === "message.created" && ev.message.author.kind === "pavra") {
+            novaReply = ev;
+            break;
+          }
+        }
+        expect(novaReply?.type).toBe("message.created");
+        if (novaReply?.type === "message.created") {
+          expect(novaReply.message.author.name).toBe("Nova");
+          expect(novaReply.message.text).toBe("Fast Nova reply!");
+        }
+
+        // Revoking allowMemberMentions cancels WORKER_A's running member-triggered turn!
+        yield* h.chat.ownerCommand({
+          command: "setRoomWorkerPermissions",
+          roomId: familyRoomId,
+          workerId: WORKER_A,
+          allowMemberMentions: false,
+        });
+        expect(cancelledCalls).toContainEqual({
+          workerId: WORKER_A,
+          requestId: `family-room-${memberTriggerA.invocation.id}`,
+        });
+
+        // Removing WORKER_B cancels WORKER_B's running owner-triggered turn too!
+        yield* h.chat.ownerCommand({
+          command: "removeRoomWorker",
+          roomId: ownerCollab.room.id,
+          workerId: WORKER_B,
+        });
+        expect(cancelledCalls.some((call) => call.workerId === WORKER_B)).toBe(true);
       }).pipe(Effect.scoped),
   );
 });

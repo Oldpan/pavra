@@ -2250,8 +2250,9 @@ describe("familyChatStore", () => {
       expect(visibleAfterIndexLoss.messages.some((m) => m.id === REPLY_INDEX_LOSS)).toBe(true);
       await NodeFSP.writeFile(store.indexPath, indexBackup, { mode: 0o600 });
 
-      // 4. [P2] Startup enriches legacy pending ack provenance from raw worker invocations before
-      //    pruning stale invocations for a genuinely deleted room.
+      // 4. [P2 & P3] Startup enriches legacy pending ack provenance (`roomId`, `replyMessageId`,
+      //    AND `replySeq` from a retained deleted-room sidecar) before pruning stale invocations
+      //    and orphaned room sidecars for a genuinely deleted room.
       const ROOM_DELETED = "aaaaaaaa-0000-4000-8000-000000000005";
       const INV_DELETED_LEGACY = "dddddddd-0000-4000-8000-000000000007";
       const TRIGGER_DELETED = "cccccccc-0000-4000-8000-000000000032";
@@ -2260,6 +2261,37 @@ describe("familyChatStore", () => {
       await NodeFSP.writeFile(
         store.indexPath,
         JSON.stringify(defaultStoredFamilyChatIndex(HOST_ID)),
+        { mode: 0o600 },
+      );
+      await NodeFSP.writeFile(
+        store.roomWorkersFilePath(ROOM_DELETED),
+        JSON.stringify({
+          version: 1,
+          coordinatorId: HOST_ID,
+          roomId: ROOM_DELETED,
+          workerMessages: [
+            {
+              id: REPLY_DELETED,
+              roomId: ROOM_DELETED,
+              seq: 4,
+              clientMessageId: null,
+              author: { kind: "worker", id: WORKER_A, name: "alpha", avatar: null },
+              text: "Retained sidecar reply for deleted room",
+              mentions: [],
+              replyToMessageId: TRIGGER_DELETED,
+              invocationId: INV_DELETED_LEGACY,
+              createdAt: "2026-12-17T12:11:00.000Z",
+            },
+          ],
+          workerMentionsByMessageId: {},
+          workerMessageMetaById: {
+            [REPLY_DELETED]: {
+              invocationId: INV_DELETED_LEGACY,
+              requestId: reqDeletedLegacy,
+              sendKey: taskKey("direct-send", WORKER_A, reqDeletedLegacy),
+            },
+          },
+        }),
         { mode: 0o600 },
       );
       await NodeFSP.writeFile(
@@ -2298,10 +2330,11 @@ describe("familyChatStore", () => {
           requestId: reqDeletedLegacy,
           roomId: ROOM_DELETED,
           replyMessageId: REPLY_DELETED,
+          replySeq: 4,
         },
       ]);
-      // Verify enriched provenance survives in `workers-index.json` even after stale invocation
-      // was pruned, AND `repairPendingAckRoomSummaries` verifies the deleted room cleanly!
+      // Verify enriched provenance (`roomId`, `replyMessageId`, `replySeq`) survives in
+      // `workers-index.json` even after stale invocation & orphan sidecar were pruned!
       const rawWorkersAfterReconcile = JSON.parse(
         await NodeFSP.readFile(store.workersIndexPath, "utf8"),
       ) as {
@@ -2315,6 +2348,7 @@ describe("familyChatStore", () => {
           requestId: reqDeletedLegacy,
           roomId: ROOM_DELETED,
           replyMessageId: REPLY_DELETED,
+          replySeq: 4,
         },
       ]);
       const verifiedAfterReconcile = await store.repairPendingAckRoomSummaries(
@@ -2326,6 +2360,23 @@ describe("familyChatStore", () => {
           pendingRecoveryEntryKey({ workerId: WORKER_A, requestId: reqDeletedLegacy }),
         ),
       ).toBe(true);
+    });
+
+    // 5. [P2 Fresh-store crash boundary] Writing the first room file on a brand-new store persists
+    //    an empty base `index.json` first, so crashing before `writeIndex` never locks the store!
+    await withTempDir(async (freshDir) => {
+      const freshStore = familyChatStore(freshDir);
+      const FIRST_ROOM = "aaaaaaaa-0000-4000-8000-000000000099";
+      await freshStore.writeRoomData(HOST_ID, defaultStoredFamilyChatRoomData(HOST_ID, FIRST_ROOM));
+      // Simulate crash BEFORE the caller runs `writeIndex` for `FIRST_ROOM`:
+      await expect(NodeFSP.stat(freshStore.indexPath)).resolves.toBeDefined();
+      const readAfterCrash = await freshStore.readIndex(HOST_ID);
+      expect(readAfterCrash.rooms).toEqual([]);
+      const reconcileAfterCrash = await freshStore.reconcileOrphanedInvocationsWithDetails(
+        HOST_ID,
+        "2026-12-17T12:20:00.000Z",
+      );
+      expect(reconcileAfterCrash.count).toBe(0);
     });
   });
 });

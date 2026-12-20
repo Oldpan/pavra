@@ -1577,6 +1577,16 @@ export function familyChatStore(stateDir: string) {
     }
 
     try {
+      // Persist an empty base `index.json` before creating the first room file on a genuinely
+      // fresh store so a crash between room creation and `writeIndex` never locks the store; fail
+      // closed if `index.json` is missing alongside existing recovery or room files.
+      const existingBaseIndex = await readBaseIndexIfExists(coordinatorId);
+      if (existingBaseIndex === null) {
+        if (await hasAnyPersistedRecoveryOrRoomState()) {
+          throw new FamilyChatStoreError({ reason: "unavailable" });
+        }
+        await writeIndex(coordinatorId, defaultStoredFamilyChatIndex(coordinatorId));
+      }
       await ensureTree(true);
       await ensurePrivateDirectory(roomsDir, true);
       if (workersRaw !== null) {
@@ -2261,11 +2271,9 @@ export function familyChatStore(stateDir: string) {
       const roomId = ack.roomId ?? rawInv?.roomId;
       let replyMessageId = ack.replyMessageId ?? rawInv?.replyMessageId ?? undefined;
       let replySeq = ack.replySeq;
-      if (
-        roomId !== undefined &&
-        liveRoomIds.has(roomId) &&
-        (replyMessageId === undefined || replySeq === undefined)
-      ) {
+      // Inspect any retained sidecar (including for deleted rooms) BEFORE `pruneOrphanedRoomWorkersFiles`
+      // deletes it so `replyMessageId` and `replySeq` are preserved alongside `roomId`.
+      if (roomId !== undefined && (replyMessageId === undefined || replySeq === undefined)) {
         try {
           const workersData = await loadRoomWorkersCached(roomId);
           const expectedSendKey = taskKey("direct-send", ack.workerId, ack.requestId);

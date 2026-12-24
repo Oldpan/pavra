@@ -3,6 +3,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
+import { goalStarterCategories } from "@t3tools/client-runtime/pavra/goalStarters";
 import {
   assistantMessages,
   ideaPreview,
@@ -16,6 +17,7 @@ import {
 } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraTaskSummary } from "@t3tools/contracts";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -190,9 +192,9 @@ function Note({ children }: { readonly children: ReactNode }) {
 }
 
 function Goals({ session, tasks, tasksSupported }: PageProps) {
-  const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
+  const pCopy = pavraProactiveCopy(m);
   const activityCopy = pavraActivityCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const theme = usePersonalChatTheme();
@@ -203,15 +205,7 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
   const linkInFlight = useRef(false);
   const mounted = useRef(false);
 
-  const goalCategoryStarters = [
-    { id: "health", label: gt`Health`, title: gt`Health` },
-    { id: "relationships", label: gt`Relationships`, title: gt`Relationships` },
-    { id: "finance", label: gt`Finance`, title: gt`Finance` },
-    { id: "career", label: gt`Career`, title: gt`Career` },
-    { id: "interests", label: gt`Interests`, title: gt`Interests` },
-    { id: "productivity", label: gt`Productivity`, title: gt`Productivity` },
-    { id: "other", label: gt`Something else`, title: "" },
-  ] as const;
+  const goalCategoryStarters = goalStarterCategories(pCopy);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Ignore async save completions after leaving the goals tab.
   useEffect(() => {
@@ -245,6 +239,9 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
       {!workspace.goals.length ? (
         <View className="mb-4 gap-3">
           <Note>{copy.emptyGoals}</Note>
+          <Text className="text-xs leading-relaxed text-foreground-secondary">
+            {pCopy.goalStartersHint}
+          </Text>
           <View className="flex-row flex-wrap gap-2">
             {goalCategoryStarters.map((starter) => (
               <Pressable
@@ -255,7 +252,10 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
                   void Haptics.selectionAsync();
                   edit(
                     starter.title
-                      ? { type: "goal", newsDraft: { title: starter.title, detail: "" } }
+                      ? {
+                          type: "goal",
+                          newsDraft: { title: starter.title, detail: starter.detail },
+                        }
                       : { type: "goal" },
                   );
                 }}
@@ -269,7 +269,20 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
               </Pressable>
             ))}
           </View>
-          <Button label={copy.newGoal} icon="plus" onPress={() => edit({ type: "goal" })} />
+          <View className="flex-row flex-wrap gap-2">
+            <Button label={copy.newGoal} icon="plus" onPress={() => edit({ type: "goal" })} />
+            {session.draft ? (
+              <Button
+                tone="secondary"
+                label={pCopy.discussWithAssistant}
+                onPress={() =>
+                  session.draft?.(
+                    `${pCopy.starterDiscussTemplate} ${pCopy.starterHealth} / ${pCopy.starterCareer} / ${pCopy.starterLearning}`,
+                  )
+                }
+              />
+            ) : null}
+          </View>
         </View>
       ) : null}
       <AssistantGoals session={session} tasksSupported={tasksSupported} tasks={tasks} />

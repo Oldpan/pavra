@@ -704,6 +704,10 @@ function canReplayChange(
       const current = read(after);
       return old?.text === current?.text && old?.updatedAt === current?.updatedAt;
     }
+    case "setWorkerHandoffMode":
+      return before.workerHandoffMode === after.workerHandoffMode;
+    case "markChatSeen":
+      return true;
   }
 }
 
@@ -801,6 +805,7 @@ export function workspaceDrawerRows(
   spaceId: string | null,
   search: string,
   showArchived: boolean,
+  unreadOnly = false,
 ) {
   const space = workspace.spaces.find((item) => item.id === spaceId);
   const query = search.trim();
@@ -808,7 +813,12 @@ export function workspaceDrawerRows(
   const inSpace = workspace.chats.filter((item) => !space || item.spaceId === space.id);
   const hasArchive = inSpace.some((chat) => chat.archived);
   const archived = hasArchive && showArchived;
-  const chats = inSpace.filter((chat) => chat.archived === archived && matches(chat.title));
+  const unreadChatCount = inSpace.filter((chat) => !chat.archived && chat.unread === true).length;
+  const filterUnread = !archived && unreadOnly && unreadChatCount > 0;
+  const chats = inSpace.filter(
+    (chat) =>
+      chat.archived === archived && (!filterUnread || chat.unread === true) && matches(chat.title),
+  );
   const spaces = space ? [] : workspace.spaces.filter((item) => matches(item.title));
   const goals = space
     ? workspace.goals.filter(
@@ -822,6 +832,8 @@ export function workspaceDrawerRows(
     chats,
     hasArchive,
     archived,
+    unreadChatCount,
+    unreadOnly: filterUnread,
     emptySearch: Boolean(query) && !chats.length && !goals.length && !spaces.length,
   };
 }

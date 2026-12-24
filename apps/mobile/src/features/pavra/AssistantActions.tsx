@@ -16,6 +16,8 @@ export interface AssistantSessionBinding {
     readonly sourceThreadId?: ThreadId;
     readonly initialMessageId?: string;
   }) => void;
+  readonly chatSearchOpen?: boolean;
+  readonly onToggleChatSearch?: () => void;
   readonly review: ReactNode;
 }
 

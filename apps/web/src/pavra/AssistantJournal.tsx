@@ -24,6 +24,7 @@ import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
@@ -36,6 +37,7 @@ import {
   MessageCircleIcon,
   MonitorIcon,
   PlusIcon,
+  RefreshCwIcon,
   SlidersHorizontalIcon,
   XIcon,
 } from "lucide-react";
@@ -100,6 +102,7 @@ function AuthorizedJournalFeedPage({
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
   const bcopy = pavraBriefingCopy(m);
+  const pcopy = pavraProactiveCopy(m);
 
   const registry = useContext(RegistryContext);
   const permissionAtom = projectEnvironment.pavraUpdateJournal.permissionAtom(
@@ -341,6 +344,29 @@ function AuthorizedJournalFeedPage({
                   {copy.saved}
                 </Button>
               )}
+              {journal?.feedBrief !== undefined && (
+                <Button
+                  size="sm-multiline"
+                  variant="outline"
+                  disabled={busy || journal.feedBrief.generating}
+                  onClick={() => {
+                    setActionFailed(false);
+                    void submitUpdate(journal.revision, { action: "regenerateFeed" }).then((ok) => {
+                      if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+                        setActionFailed(true);
+                      }
+                    });
+                  }}
+                >
+                  <RefreshCwIcon
+                    aria-hidden
+                    className={cn(journal.feedBrief.generating && "animate-spin")}
+                  />
+                  <span>
+                    {journal.feedBrief.generating ? pcopy.generatingFeed : pcopy.generateFeedNow}
+                  </span>
+                </Button>
+              )}
               {journal && (
                 <Button
                   size="sm-multiline"
@@ -356,6 +382,34 @@ function AuthorizedJournalFeedPage({
             </div>
           )}
         </div>
+
+        {tab === "feed" &&
+          journal?.feedBrief &&
+          (journal.feedBrief.lastResult || journal.feedBrief.lastGeneratedAt) && (
+            <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+              {journal.feedBrief.lastResult && (
+                <span>
+                  {journal.feedBrief.lastResult === "updated"
+                    ? pcopy.feedUpdatedStatus
+                    : journal.feedBrief.lastResult === "paused"
+                      ? pcopy.feedPausedStatus
+                      : journal.feedBrief.lastResult === "unavailable"
+                        ? pcopy.feedUnavailableStatus
+                        : pcopy.feedNoSignalStatus}
+                </span>
+              )}
+              {journal.feedBrief.lastGeneratedAt && (
+                <span className="inline-flex items-center gap-1">
+                  <span>{pcopy.lastGeneratedLabel}:</span>
+                  <TimelineRowTimestamp
+                    alwaysVisible
+                    createdAt={journal.feedBrief.lastGeneratedAt}
+                    timestampFormat={timestampFormat}
+                  />
+                </span>
+              )}
+            </div>
+          )}
 
         {progress._tag === "Failure" ? (
           <div

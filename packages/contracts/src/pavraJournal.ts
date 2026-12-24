@@ -36,6 +36,7 @@ export const PAVRA_TOPIC_REFRESH_MS = 15 * 60_000;
 export const PAVRA_TOPIC_CHARS = 80;
 export const PAVRA_TOPICS_MAX = 8;
 export const PAVRA_SUMMARY_CHARS = 280;
+export const PAVRA_FEED_BRIEF_CHARS = 2_000;
 export const PAVRA_TOPIC_PATTERN =
   /^[^\p{Cc}\u00AD\u061C\u200B\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF]+$/u;
 const id = Schema.String.check(Schema.isUUID());
@@ -141,6 +142,23 @@ export const PavraJournalNote = Schema.Struct({
   updatedAt: IsoDateTime,
 });
 export type PavraJournalNote = typeof PavraJournalNote.Type;
+export const PavraFeedBriefResult = Schema.Literals([
+  "updated",
+  "no_new_signal",
+  "paused",
+  "unavailable",
+]);
+export type PavraFeedBriefResult = typeof PavraFeedBriefResult.Type;
+
+export const PavraFeedBrief = Schema.Struct({
+  text: Schema.String.check(Schema.isMaxLength(PAVRA_FEED_BRIEF_CHARS)),
+  updatedAt: Schema.NullOr(IsoDateTime),
+  lastGeneratedAt: Schema.NullOr(IsoDateTime),
+  generating: Schema.Boolean,
+  lastResult: Schema.optionalKey(Schema.NullOr(PavraFeedBriefResult)),
+});
+export type PavraFeedBrief = typeof PavraFeedBrief.Type;
+
 export const PavraJournal = Schema.Struct({
   threadId: ThreadId,
   revision: key,
@@ -164,6 +182,7 @@ export const PavraJournal = Schema.Struct({
   // Only ids of still relevant, unacknowledged items in this conversation's feed.
   reminders: Schema.Array(key).check(Schema.isMaxLength(24)),
   briefing: Schema.optionalKey(PavraJournalBriefing),
+  feedBrief: Schema.optionalKey(PavraFeedBrief),
 });
 export type PavraJournal = typeof PavraJournal.Type;
 export const PavraJournalChange = Schema.Union([
@@ -190,6 +209,13 @@ export const PavraJournalChange = Schema.Union([
     action: Schema.Literal("briefFeedback"),
     itemId: key,
     kind: PavraBriefFeedbackActionKind,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("setFeedBrief"),
+    text: Schema.String.check(Schema.isMaxLength(PAVRA_FEED_BRIEF_CHARS)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("regenerateFeed"),
   }),
 ]);
 export type PavraJournalChange = typeof PavraJournalChange.Type;

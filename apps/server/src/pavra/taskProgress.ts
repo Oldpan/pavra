@@ -7,6 +7,7 @@ import {
   type PavraTaskDetails,
   type PavraTaskHistoryEntry,
   PavraTaskSummary,
+  type PavraWorkerHandoffMode,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -106,6 +107,7 @@ export function projectPersonalSummary(
   row: Outbox,
   machineNames: ReadonlyMap<string, string>,
   unreachable: ReadonlySet<string>,
+  handoffMode?: PavraWorkerHandoffMode,
 ): PavraTaskSummary {
   const history = projectTaskHistory(row.history);
   const deliveryCount = row.deliveries?.length;
@@ -128,6 +130,7 @@ export function projectPersonalSummary(
     ...(row.pendingAttention !== undefined && row.status === "waiting"
       ? { pendingAttention: row.pendingAttention }
       : {}),
+    ...(handoffMode !== undefined ? { handoffMode } : {}),
   };
 }
 
@@ -136,6 +139,10 @@ export function projectPersonalSummaries(
   caller: ThreadId,
   machineNames: ReadonlyMap<string, string>,
   unreachable: ReadonlySet<string>,
+  handoffOptions?: {
+    readonly defaultMode?: PavraWorkerHandoffMode;
+    readonly perTask?: ReadonlyMap<string, PavraWorkerHandoffMode>;
+  },
 ): readonly PavraTaskSummary[] {
   const selected = selectOwnedTasks(rows, caller);
   // Compare the original text within the recent window, never the truncated
@@ -143,7 +150,13 @@ export function projectPersonalSummaries(
   const seen = new Set<string>();
   const settled = selected.filter((row) => row.status === "completed" && !!row.updatedAt);
   return selected.map((row) => {
-    const summary = projectPersonalSummary(row, machineNames, unreachable);
+    const effectiveHandoff = handoffOptions?.perTask?.get(row.id) ?? handoffOptions?.defaultMode;
+    const summary = projectPersonalSummary(
+      row,
+      machineNames,
+      unreachable,
+      effectiveHandoff && effectiveHandoff !== "immediate" ? effectiveHandoff : undefined,
+    );
     if (
       !row.updatedAt ||
       row.status !== "completed" ||

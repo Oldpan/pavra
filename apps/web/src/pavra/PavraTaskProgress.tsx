@@ -25,6 +25,7 @@ import {
 import { DEFAULT_CLIENT_SETTINGS, type TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { useGT, useMessages } from "gt-react";
@@ -137,7 +138,13 @@ export function PavraTaskMetadata({
 }: {
   readonly task: Pick<
     PavraTaskSummary,
-    "machineName" | "status" | "updatedAt" | "workerName" | "workerKind" | "pendingAttention"
+    | "machineName"
+    | "status"
+    | "updatedAt"
+    | "workerName"
+    | "workerKind"
+    | "pendingAttention"
+    | "handoffMode"
   >;
   readonly timestampFormat: TimestampFormat;
   readonly className?: string;
@@ -146,7 +153,14 @@ export function PavraTaskMetadata({
 }) {
   const m = useMessages();
   const copy = pavraTaskCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const machineName = task.machineName ?? copy.unknownMachine;
+  const handoffLabel =
+    task.handoffMode === "batch"
+      ? pcopy.handoffBadgeBatch
+      : task.handoffMode === "silent"
+        ? pcopy.handoffBadgeSilent
+        : null;
   return (
     <span
       className={cn(
@@ -174,6 +188,11 @@ export function PavraTaskMetadata({
       )}
       {task.workerKind === "sandbox" && (
         <span className="shrink-0 text-2xs text-muted-foreground/80">{copy.sandbox}</span>
+      )}
+      {handoffLabel && (
+        <span className="shrink-0 rounded bg-muted/60 px-1 py-px text-2xs text-muted-foreground">
+          {handoffLabel}
+        </span>
       )}
       <PavraTaskStatusBadge status={task.status} pendingAttention={task.pendingAttention} />
       {task.updatedAt && (

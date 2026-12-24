@@ -1,4 +1,9 @@
-import { PAVRA_SUMMARY_CHARS, PAVRA_TOPIC_CHARS, PAVRA_TOPICS_MAX } from "@t3tools/contracts";
+import {
+  PAVRA_FEED_BRIEF_CHARS,
+  PAVRA_SUMMARY_CHARS,
+  PAVRA_TOPIC_CHARS,
+  PAVRA_TOPICS_MAX,
+} from "@t3tools/contracts";
 import { pavraTopicQuery } from "@t3tools/shared/pavra/news";
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
@@ -31,6 +36,7 @@ import type {
 } from "@t3tools/contracts";
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
@@ -264,6 +270,7 @@ function JournalStreamInner({
   const copy = pavraWorkspaceCopy(messages);
   const jCopy = pavraJournalCopy(messages);
   const bCopy = pavraBriefingCopy(messages);
+  const pCopy = pavraProactiveCopy(messages);
   const taskCopy = pavraTaskCopy(messages);
   const format = useMessageTimeFormatter();
   const journalAtom = projectEnvironment.pavraJournalAtom(session.threadRef);
@@ -359,6 +366,43 @@ function JournalStreamInner({
             {copy.loadError}
           </Text>
           <Button size="compact" label={copy.reload} onPress={retryLoad} />
+        </View>
+      ) : null}
+      {tab === "feed" && journal?.feedBrief !== undefined ? (
+        <View className="mb-3 flex-row flex-wrap items-center justify-between gap-2">
+          <Button
+            size="compact"
+            tone="secondary"
+            icon="arrow.triangle.2.circlepath"
+            label={journal.feedBrief.generating ? pCopy.generatingFeed : pCopy.generateFeedNow}
+            loading={journal.feedBrief.generating || mutation.busyKey === "regenerateFeed"}
+            disabled={mutation.busy || journal.feedBrief.generating}
+            onPress={() =>
+              void submitStreamAction("regenerateFeed", journal.revision, {
+                action: "regenerateFeed",
+              })
+            }
+          />
+          {journal.feedBrief.lastResult || journal.feedBrief.lastGeneratedAt ? (
+            <Text className="text-xs text-foreground-muted">
+              {[
+                journal.feedBrief.lastResult === "updated"
+                  ? pCopy.feedUpdatedStatus
+                  : journal.feedBrief.lastResult === "paused"
+                    ? pCopy.feedPausedStatus
+                    : journal.feedBrief.lastResult === "unavailable"
+                      ? pCopy.feedUnavailableStatus
+                      : journal.feedBrief.lastResult === "no_new_signal"
+                        ? pCopy.feedNoSignalStatus
+                        : null,
+                journal.feedBrief.lastGeneratedAt
+                  ? `${pCopy.lastGeneratedLabel}: ${format(journal.feedBrief.lastGeneratedAt)}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+          ) : null}
         </View>
       ) : null}
       {tab === "feed" && showPreferences && journal ? (
@@ -695,9 +739,15 @@ function JournalPreferencesPanel({
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
   const jCopy = pavraJournalCopy(messages);
+  const pCopy = pavraProactiveCopy(messages);
   const taskCopy = pavraTaskCopy(messages);
   const theme = usePersonalChatTheme();
   const [quietDraft, setQuietDraft] = useState<QuietHoursDraft | null>(null);
+  const [feedBriefDraft, setFeedBriefDraft] = useState<{
+    readonly baseRevision: string;
+    readonly text: string;
+  } | null>(null);
+  const [feedBriefFailed, setFeedBriefFailed] = useState(false);
   const [topicDraft, setTopicDraft] = useState<{
     readonly query: string;
     readonly baseRevision: string;
@@ -706,6 +756,20 @@ function JournalPreferencesPanel({
   const [quietSaveFailed, setQuietSaveFailed] = useState(false);
   const [topicAddFailed, setTopicAddFailed] = useState(false);
   const now = useNowMinuteMs(journal.topics.length > 0);
+
+  const feedBriefText = feedBriefDraft?.text ?? journal.feedBrief?.text ?? "";
+  const feedBriefConflict =
+    feedBriefDraft !== null && journal.revision !== feedBriefDraft.baseRevision;
+  const saveFeedBrief = async () => {
+    if (!feedBriefDraft || feedBriefConflict) return;
+    setFeedBriefFailed(false);
+    const status = await mutation.run("feedBrief", feedBriefDraft.baseRevision, {
+      action: "setFeedBrief",
+      text: feedBriefDraft.text.trim(),
+    });
+    if (status === "ok") setFeedBriefDraft(null);
+    else if (status === "failed") setFeedBriefFailed(true);
+  };
 
   const quietEval = evaluateQuietHoursDraft(quietDraft, journal);
   const fromText = quietDraft?.fromText ?? clockTime(journal.preferences.quietFrom);
@@ -916,6 +980,82 @@ function JournalPreferencesPanel({
           busyKey={mutation.busyKey}
           onRun={mutation.run}
         />
+      ) : null}
+
+      {journal.feedBrief !== undefined ? (
+        <View className="gap-2 border-t border-border-subtle pt-3">
+          <View className="flex-row items-baseline justify-between gap-2">
+            <Text accessibilityRole="header" className="font-t3-semibold text-sm">
+              {pCopy.feedBriefTitle}
+            </Text>
+            <Text className="text-xs text-foreground-muted tabular-nums">
+              {feedBriefText.length}/{PAVRA_FEED_BRIEF_CHARS}
+            </Text>
+          </View>
+          <Text className="text-xs leading-relaxed text-foreground-muted">
+            {pCopy.feedBriefHint}
+          </Text>
+          <AppTextInput
+            accessibilityLabel={pCopy.feedBriefTitle}
+            placeholder={pCopy.feedBriefPlaceholder}
+            value={feedBriefText}
+            multiline
+            maxLength={PAVRA_FEED_BRIEF_CHARS}
+            textAlignVertical="top"
+            editable={!mutation.busy}
+            onChangeText={(text) => {
+              setFeedBriefFailed(false);
+              setFeedBriefDraft((current) => ({
+                baseRevision: current?.baseRevision ?? journal.revision,
+                text,
+              }));
+            }}
+            className="min-h-24 px-3 py-2 text-sm"
+          />
+          {feedBriefConflict ? (
+            <View className="flex-row items-center gap-2">
+              <Button
+                size="compact"
+                label={copy.reload}
+                onPress={() => {
+                  setFeedBriefDraft(null);
+                  setFeedBriefFailed(false);
+                }}
+              />
+              <Text
+                accessibilityRole="alert"
+                className="min-w-0 flex-1 text-xs text-danger-foreground"
+              >
+                {jCopy.conflict}
+              </Text>
+            </View>
+          ) : feedBriefFailed ? (
+            <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+              {copy.saveError}
+            </Text>
+          ) : null}
+          {feedBriefDraft !== null ? (
+            <View className="flex-row flex-wrap justify-end gap-2">
+              <Button
+                size="compact"
+                label={copy.cancel}
+                disabled={mutation.busy}
+                onPress={() => {
+                  setFeedBriefDraft(null);
+                  setFeedBriefFailed(false);
+                }}
+              />
+              <Button
+                size="compact"
+                tone="contrast"
+                label={copy.save}
+                loading={mutation.busyKey === "feedBrief"}
+                disabled={mutation.busy || feedBriefConflict}
+                onPress={() => void saveFeedBrief()}
+              />
+            </View>
+          ) : null}
+        </View>
       ) : null}
 
       <View className="gap-2 border-t border-border-subtle pt-3">

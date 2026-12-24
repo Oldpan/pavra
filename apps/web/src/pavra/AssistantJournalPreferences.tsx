@@ -1,4 +1,4 @@
-import { PAVRA_TOPIC_CHARS, PAVRA_TOPICS_MAX } from "@t3tools/contracts";
+import { PAVRA_FEED_BRIEF_CHARS, PAVRA_TOPIC_CHARS, PAVRA_TOPICS_MAX } from "@t3tools/contracts";
 import { pavraTopicQuery } from "@t3tools/shared/pavra/news";
 import {
   clockTime,
@@ -8,6 +8,7 @@ import {
 import type { PavraJournal, PavraJournalChange, PavraJournalPreferences } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import { GlobeIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
@@ -17,6 +18,7 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
+import { Textarea } from "~/components/ui/textarea";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { cn } from "~/lib/utils";
 import { AssistantBriefFocus } from "./AssistantBriefFocus";
@@ -74,13 +76,34 @@ export function AssistantJournalPreferences({
   const gt = useGT();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const idPrefix = useId();
   const now = Date.parse(useNowMinute() + ":00Z");
 
   const [prefsDraft, setPrefsDraft] = useState<JournalPreferencesDraft | null>(null);
   const [prefsFailed, setPrefsFailed] = useState(false);
+  const [feedBriefDraft, setFeedBriefDraft] = useState<{
+    readonly baseRevision: string;
+    readonly text: string;
+  } | null>(null);
+  const [feedBriefFailed, setFeedBriefFailed] = useState(false);
   const [topicQuery, setTopicQuery] = useState("");
   const [topicFailed, setTopicFailed] = useState(false);
+
+  const displayedBriefText = feedBriefDraft?.text ?? journal.feedBrief?.text ?? "";
+  const feedBriefConflict =
+    feedBriefDraft !== null && feedBriefDraft.baseRevision !== journal.revision;
+
+  const saveFeedBrief = async () => {
+    if (busy || !feedBriefDraft || feedBriefConflict) return;
+    setFeedBriefFailed(false);
+    const ok = await onUpdate(feedBriefDraft.baseRevision, {
+      action: "setFeedBrief",
+      text: feedBriefDraft.text.trim(),
+    });
+    if (ok) setFeedBriefDraft(null);
+    else setFeedBriefFailed(true);
+  };
 
   const displayed = prefsDraft ?? initialPreferencesDraft(journal.preferences, journal.revision);
   const fromMinutes = parseClockTime(displayed.quietFrom);
@@ -293,6 +316,83 @@ export function AssistantJournalPreferences({
             busy={busy}
             onUpdate={onUpdate}
           />
+        )}
+
+        {journal.feedBrief !== undefined && (
+          <div className="border-t border-border/70 pt-4">
+            <div className="flex items-baseline justify-between gap-2">
+              <h4 className="text-sm font-semibold text-foreground">{pcopy.feedBriefTitle}</h4>
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {displayedBriefText.length}/{PAVRA_FEED_BRIEF_CHARS}
+              </span>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              {pcopy.feedBriefHint}
+            </p>
+            <div className="mt-2.5 flex flex-col gap-2">
+              <Textarea
+                rows={3}
+                maxLength={PAVRA_FEED_BRIEF_CHARS}
+                aria-label={pcopy.feedBriefTitle}
+                placeholder={pcopy.feedBriefPlaceholder}
+                disabled={busy}
+                value={displayedBriefText}
+                onChange={(event) => {
+                  setFeedBriefFailed(false);
+                  setFeedBriefDraft((current) => ({
+                    baseRevision: current?.baseRevision ?? journal.revision,
+                    text: event.target.value,
+                  }));
+                }}
+              />
+              {feedBriefConflict && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/30 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  <span className="min-w-0 flex-1">{jcopy.conflict}</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      setFeedBriefDraft(null);
+                      setFeedBriefFailed(false);
+                    }}
+                  >
+                    {copy.reload}
+                  </Button>
+                </div>
+              )}
+              {feedBriefFailed && !feedBriefConflict && (
+                <p role="alert" className="text-xs text-destructive-foreground">
+                  {copy.saveError}
+                </p>
+              )}
+              {feedBriefDraft !== null && (
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      setFeedBriefDraft(null);
+                      setFeedBriefFailed(false);
+                    }}
+                  >
+                    {copy.cancel}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={busy || feedBriefConflict}
+                    onClick={() => void saveFeedBrief()}
+                  >
+                    {copy.save}
+                  </Button>
+                </div>
+              )}
+            </div>
+          </div>
         )}
 
         <div className="border-t border-border/70 pt-4">

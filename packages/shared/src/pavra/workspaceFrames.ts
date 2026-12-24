@@ -108,6 +108,11 @@ export function workspaceFrame(
     revision: next.revision,
     ...(previous.displayName === next.displayName ? {} : { displayName: next.displayName }),
     ...(previous.preferences === next.preferences ? {} : { preferences: next.preferences }),
+    ...(previous.workerHandoffMode === next.workerHandoffMode
+      ? {}
+      : next.workerHandoffMode !== undefined
+        ? { workerHandoffMode: next.workerHandoffMode }
+        : {}),
     ...(next.tracking && previous.tracking
       ? { tracking: trackingFrame(previous.tracking, next.tracking) }
       : {}),
@@ -217,6 +222,11 @@ export function applyWorkspaceFrame(
     ...(results && { results }),
     displayName: frame.displayName ?? previous.displayName,
     preferences: frame.preferences ?? previous.preferences,
+    ...(frame.workerHandoffMode !== undefined
+      ? { workerHandoffMode: frame.workerHandoffMode }
+      : previous.workerHandoffMode !== undefined
+        ? { workerHandoffMode: previous.workerHandoffMode }
+        : {}),
     reactions,
     spaces,
     chats,

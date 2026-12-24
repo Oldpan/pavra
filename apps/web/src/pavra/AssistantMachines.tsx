@@ -14,10 +14,12 @@ import {
   type EnvironmentId,
   type PavraMachineNotesSnapshot,
   type PavraTaskSummary,
+  type PavraWorkerHandoffMode,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { useGT, useMessages } from "gt-react";
@@ -256,8 +258,27 @@ export function AssistantMachinesView({
   const m = useMessages();
   const gt = useGT();
   const acopy = pavraActivityCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const workerHandoffMode = session.workspace?.workerHandoffMode;
+  const currentHandoffMode: PavraWorkerHandoffMode = workerHandoffMode ?? "immediate";
+  const handoffOptions = [
+    {
+      mode: "immediate" as const,
+      label: pcopy.handoffImmediate,
+      hint: pcopy.handoffImmediateHint,
+    },
+    { mode: "batch" as const, label: pcopy.handoffBatch, hint: pcopy.handoffBatchHint },
+    { mode: "silent" as const, label: pcopy.handoffSilent, hint: pcopy.handoffSilentHint },
+  ];
+  const selectHandoffMode = async (mode: PavraWorkerHandoffMode) => {
+    if (handoffBusy || mode === currentHandoffMode) return;
+    setHandoffBusy(true);
+    await session.save({ action: "setWorkerHandoffMode", mode });
+    setHandoffBusy(false);
+  };
 
   const overviewAtom = projectEnvironment.pavraWorkOverviewAtom(session.threadRef);
   const progress = useAtomValue(overviewAtom);
@@ -343,6 +364,31 @@ export function AssistantMachinesView({
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      {workerHandoffMode !== undefined && (
+        <div className="rounded-xl border border-border/70 bg-muted/20 p-3">
+          <div className="text-xs font-medium text-foreground">{pcopy.handoffModeTitle}</div>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+            {pcopy.handoffModeHint}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {handoffOptions.map((option) => (
+              <Button
+                key={option.mode}
+                size="xs"
+                variant={currentHandoffMode === option.mode ? "secondary" : "outline"}
+                aria-pressed={currentHandoffMode === option.mode}
+                disabled={handoffBusy}
+                onClick={() => void selectHandoffMode(option.mode)}
+              >
+                {option.label}
+              </Button>
+            ))}
+          </div>
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            {handoffOptions.find((item) => item.mode === currentHandoffMode)?.hint}
+          </p>
+        </div>
+      )}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <p className="min-w-0 flex-1 text-xs leading-relaxed text-muted-foreground">
           {tcopy.machineHint}

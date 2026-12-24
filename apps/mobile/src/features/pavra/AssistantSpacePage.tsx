@@ -6,14 +6,24 @@ import {
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
-import { checklistProgress, pageRows, togglePageRow } from "@t3tools/shared/pavra/spacePage";
+import {
+  buildSpaceSectionEditPrompt,
+  checklistProgress,
+  pageRows,
+  pageSections,
+  togglePageRow,
+  type PageRow,
+  type PageSection,
+} from "@t3tools/shared/pavra/spacePage";
 import type { AssistantSession, AssistantSpace } from "@t3tools/client-runtime/pavra/workspace";
 import {
   PAVRA_PAGE_CHARS,
   type PavraSpacePage,
   type PavraSpacePageChange,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
@@ -24,11 +34,18 @@ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { Notice } from "../../components/ui/Notice";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { cn } from "../../lib/cn";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { projectEnvironment } from "../../state/projects";
+import {
+  appendComposerDraftText,
+  getComposerDraftSnapshot,
+  setComposerDraftText,
+} from "../../state/use-composer-drafts";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import {
@@ -101,15 +118,162 @@ function PageContentRows({
   interactive,
   disabled = false,
   onToggleCheck,
+  onEditSection,
 }: {
   readonly content: string;
   readonly interactive: boolean;
   readonly disabled?: boolean;
   readonly onToggleCheck?: (index: number) => void;
+  readonly onEditSection?: (section: PageSection) => void;
 }) {
   const theme = usePersonalChatTheme();
+  const pCopy = pavraProactiveCopy(useMessages());
   const rows = pageRows(content);
   const { total, done } = checklistProgress(rows);
+
+  const renderRow = (row: PageRow) => {
+    if (row.type === "heading") {
+      return (
+        <Text key={row.index} accessibilityRole="header" className="pt-1 font-t3-semibold text-lg">
+          {row.text}
+        </Text>
+      );
+    }
+    if (row.type === "choice") {
+      const readOnly = !interactive || !onToggleCheck;
+      return (
+        <Pressable
+          key={row.index}
+          accessibilityRole="radio"
+          accessibilityState={{ checked: row.checked, disabled: disabled || readOnly }}
+          accessibilityLabel={row.text}
+          disabled={disabled || readOnly}
+          onPress={() => onToggleCheck?.(row.index)}
+          className={cn(
+            "flex-row items-start gap-2.5 py-1",
+            !readOnly && "min-h-11 active:opacity-60",
+            disabled && "opacity-50",
+          )}
+        >
+          <View
+            className="mt-1 size-5 items-center justify-center rounded-full border"
+            style={{ borderColor: theme.timestampColor }}
+          >
+            {row.checked && <View className="size-2.5 rounded-full bg-foreground" />}
+          </View>
+          <Text className="min-w-0 flex-1 text-base leading-relaxed">{row.text}</Text>
+        </Pressable>
+      );
+    }
+    if (row.type === "check") {
+      const Check = row.checked ? IconCheckbox : IconSquare;
+      if (interactive && onToggleCheck) {
+        return (
+          <Pressable
+            key={row.index}
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: row.checked, disabled }}
+            accessibilityLabel={row.text}
+            disabled={disabled}
+            onPress={() => onToggleCheck(row.index)}
+            className={cn(
+              "min-h-11 flex-row items-start gap-2.5 py-1 active:opacity-60",
+              disabled && "opacity-50",
+            )}
+          >
+            <View className="pt-0.5">
+              <Check color={theme.timestampColor} size={22} />
+            </View>
+            <Text
+              className={cn(
+                "min-w-0 flex-1 text-base leading-relaxed",
+                row.checked && "text-foreground-muted line-through",
+              )}
+            >
+              {row.text}
+            </Text>
+          </Pressable>
+        );
+      }
+      return (
+        <View
+          key={row.index}
+          accessibilityRole="checkbox"
+          accessibilityState={{ checked: row.checked, disabled: true }}
+          className="flex-row items-start gap-2.5 py-0.5"
+        >
+          <View className="pt-0.5">
+            <Check color={theme.timestampColor} size={20} />
+          </View>
+          <Text
+            className={cn(
+              "min-w-0 flex-1 text-base leading-relaxed",
+              row.checked && "text-foreground-muted line-through",
+            )}
+          >
+            {row.text}
+          </Text>
+        </View>
+      );
+    }
+    if (row.type === "bullet") {
+      return (
+        <View key={row.index} className="flex-row items-start gap-2.5">
+          <Text className="text-base leading-relaxed text-foreground-muted">•</Text>
+          <Text className="min-w-0 flex-1 text-base leading-relaxed">{row.text}</Text>
+        </View>
+      );
+    }
+    return (
+      <Text key={row.index} className="text-base leading-relaxed">
+        {row.text}
+      </Text>
+    );
+  };
+
+  if (onEditSection) {
+    const sections = pageSections(content);
+    return (
+      <View className="gap-3">
+        {total > 1 && (
+          <View className="flex-row items-center gap-3 py-1">
+            <View
+              className="h-1 flex-1 overflow-hidden rounded-full"
+              style={{ backgroundColor: theme.controlBorder }}
+            >
+              <View
+                className="h-full rounded-full bg-primary"
+                style={{ width: `${(done * 100) / total}%` }}
+              />
+            </View>
+            <Text className="text-xs text-foreground-muted">
+              {done} / {total}
+            </Text>
+          </View>
+        )}
+        {sections.map((section) => (
+          <View
+            key={section.id}
+            className="gap-2 rounded-2xl border p-3"
+            style={{ borderColor: theme.controlBorder }}
+          >
+            <View className="gap-1.5">{section.rows.map(renderRow)}</View>
+            <View className="flex-row justify-end">
+              <Button
+                size="compact"
+                tone="text"
+                icon="pencil"
+                disabled={disabled}
+                label={pCopy.editSection}
+                onPress={() => onEditSection(section)}
+              />
+            </View>
+          </View>
+        ))}
+      </View>
+    );
+  }
+
   return (
     <View className="gap-2">
       {total > 1 && (
@@ -128,109 +292,7 @@ function PageContentRows({
           </Text>
         </View>
       )}
-      {rows.map((row) => {
-        if (row.type === "heading") {
-          return (
-            <Text
-              key={row.index}
-              accessibilityRole="header"
-              className="pt-1 font-t3-semibold text-lg"
-            >
-              {row.text}
-            </Text>
-          );
-        }
-        if (row.type === "choice") {
-          const readOnly = !interactive || !onToggleCheck;
-          return (
-            <Pressable
-              key={row.index}
-              accessibilityRole="radio"
-              accessibilityState={{ checked: row.checked, disabled: disabled || readOnly }}
-              accessibilityLabel={row.text}
-              disabled={disabled || readOnly}
-              onPress={() => onToggleCheck?.(row.index)}
-              className={cn(
-                "flex-row items-start gap-2.5 py-1",
-                !readOnly && "min-h-11 active:opacity-60",
-                disabled && "opacity-50",
-              )}
-            >
-              <View
-                className="mt-1 size-5 items-center justify-center rounded-full border"
-                style={{ borderColor: theme.timestampColor }}
-              >
-                {row.checked && <View className="size-2.5 rounded-full bg-foreground" />}
-              </View>
-              <Text className="min-w-0 flex-1 text-base leading-relaxed">{row.text}</Text>
-            </Pressable>
-          );
-        }
-        if (row.type === "check") {
-          const Check = row.checked ? IconCheckbox : IconSquare;
-          if (interactive && onToggleCheck) {
-            return (
-              <Pressable
-                key={row.index}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: row.checked, disabled }}
-                accessibilityLabel={row.text}
-                disabled={disabled}
-                onPress={() => onToggleCheck(row.index)}
-                className={cn(
-                  "min-h-11 flex-row items-start gap-2.5 py-1 active:opacity-60",
-                  disabled && "opacity-50",
-                )}
-              >
-                <View className="pt-0.5">
-                  <Check color={theme.timestampColor} size={22} />
-                </View>
-                <Text
-                  className={cn(
-                    "min-w-0 flex-1 text-base leading-relaxed",
-                    row.checked && "text-foreground-muted line-through",
-                  )}
-                >
-                  {row.text}
-                </Text>
-              </Pressable>
-            );
-          }
-          return (
-            <View
-              key={row.index}
-              accessibilityRole="checkbox"
-              accessibilityState={{ checked: row.checked, disabled: true }}
-              className="flex-row items-start gap-2.5 py-0.5"
-            >
-              <View className="pt-0.5">
-                <Check color={theme.timestampColor} size={20} />
-              </View>
-              <Text
-                className={cn(
-                  "min-w-0 flex-1 text-base leading-relaxed",
-                  row.checked && "text-foreground-muted line-through",
-                )}
-              >
-                {row.text}
-              </Text>
-            </View>
-          );
-        }
-        if (row.type === "bullet") {
-          return (
-            <View key={row.index} className="flex-row items-start gap-2.5">
-              <Text className="text-base leading-relaxed text-foreground-muted">•</Text>
-              <Text className="min-w-0 flex-1 text-base leading-relaxed">{row.text}</Text>
-            </View>
-          );
-        }
-        return (
-          <Text key={row.index} className="text-base leading-relaxed">
-            {row.text}
-          </Text>
-        );
-      })}
+      {rows.map(renderRow)}
     </View>
   );
 }
@@ -818,6 +880,62 @@ function SpacePageSheetInner({
                       interactive
                       disabled={mutation.busy}
                       onToggleCheck={toggleCheck}
+                      onEditSection={(section) => {
+                        if (!page || mutation.busy) return;
+                        const pCopy = pavraProactiveCopy(messages);
+                        const prompt = buildSpaceSectionEditPrompt({
+                          spaceTitle: space.title,
+                          section,
+                          promptTemplate: {
+                            withHeading: (spaceTitle, heading, snippet) =>
+                              `${pCopy.editSectionPromptPrefix} (${spaceTitle} / ${heading}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pCopy.editSectionPromptAsk} `,
+                            withoutHeading: (spaceTitle, snippet) =>
+                              `${pCopy.editSectionPromptPrefix} (${spaceTitle}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pCopy.editSectionPromptAsk} `,
+                          },
+                        });
+                        const finishToChat = (targetThreadId: ThreadId) => {
+                          const draftKey = scopedThreadKey(
+                            session.threadRef.environmentId,
+                            targetThreadId,
+                          );
+                          const existing = getComposerDraftSnapshot(draftKey).text;
+                          if (existing.trim().length > 0) {
+                            void Dialog.choose(pCopy.editSectionDraftTitle, [
+                              {
+                                text: pCopy.appendToDraft,
+                                onPress: () => {
+                                  appendComposerDraftText(draftKey, `\n\n${prompt}`);
+                                  onClose();
+                                  session.openChat(targetThreadId);
+                                },
+                              },
+                              {
+                                text: pCopy.replaceDraft,
+                                onPress: () => {
+                                  setComposerDraftText(draftKey, prompt);
+                                  onClose();
+                                  session.openChat(targetThreadId);
+                                },
+                              },
+                            ]);
+                            return;
+                          }
+                          setComposerDraftText(draftKey, prompt);
+                          onClose();
+                          session.openChat(targetThreadId);
+                        };
+                        if (page.editorThreadId && !page.editorArchived) {
+                          finishToChat(page.editorThreadId);
+                          return;
+                        }
+                        void mutation
+                          .run("openEditor", page.revision, { action: "openEditor" })
+                          .then((res) => {
+                            if (res.status !== "ok") return;
+                            const target = resolveOpenEditorThreadId(res.page, space.id);
+                            if (target) finishToChat(target);
+                          });
+                      }}
                     />
                   </View>
                 ) : (

@@ -4,6 +4,7 @@ import {
   PAVRA_MEMORY_CHARS,
   PavraRoutineSchedule,
   PavraRoutineSpec,
+  PavraWorkerHandoffMode,
   ProjectId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
@@ -134,6 +135,11 @@ const PavraTaskTool = Tool.make(PAVRA_TASK_TOOL_NAME, {
     text: Schema.optional(
       TrimmedNonEmptyString.check(Schema.isMaxLength(120_000)).annotate({
         description: "Task brief (`dispatch`/`notify`) or follow-up (`send`).",
+      }),
+    ),
+    handoffMode: Schema.optional(
+      PavraWorkerHandoffMode.annotate({
+        description: "Optional completion handoff for `dispatch`: immediate, batch, or silent.",
       }),
     ),
   }),

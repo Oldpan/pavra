@@ -288,3 +288,99 @@ export function watchTimeInstant(fields: string, timeZone: string): string {
     return "";
   return DateTime.formatIso(zoned.value);
 }
+
+export interface GoalProgressSummary {
+  readonly subgoals: {
+    readonly done: number;
+    readonly total: number;
+    readonly percent: number;
+  };
+  readonly verdict: "completed" | "onTrack" | "atRisk" | "behind" | "unchecked";
+  readonly evidence: readonly GoalCheckEvidence[];
+  readonly checkedAt: string | null;
+  readonly upcomingReminderAt: string | null;
+  readonly linkedTasks: {
+    readonly total: number;
+    readonly active: number;
+    readonly completed: number;
+    readonly waiting: number;
+    readonly failed: number;
+    readonly recent: readonly {
+      readonly id: string;
+      readonly title: string;
+      readonly workerName?: string;
+      readonly status: PavraTaskSummary["status"];
+      readonly reportPreview?: string;
+      readonly updatedAt: string | null;
+    }[];
+  };
+}
+
+// Deterministic client-side Goal Briefing synthesized from local workspace state (0 LLM calls).
+export function buildGoalProgressSummary(input: {
+  readonly goal: AssistantGoal;
+  readonly tracking: ReturnType<typeof goalTrackingFor>;
+  readonly tasks: readonly PavraTaskSummary[];
+}): GoalProgressSummary {
+  const { goal, tracking, tasks } = input;
+  const totalChildren = tracking.children.length;
+  const doneChildren = tracking.children.filter((child) => child.completed).length;
+  const percent = totalChildren > 0 ? Math.round((doneChildren * 100) / totalChildren) : 0;
+
+  const verdict: GoalProgressSummary["verdict"] = goal.completed
+    ? "completed"
+    : (tracking.latest?.progress ?? "unchecked");
+  const evidence = tracking.latest ? goalCheckEvidence(tracking.latest) : [];
+  const checkedAt = tracking.latest?.at ?? null;
+
+  const reminderCandidates: string[] = [];
+  if (!goal.completed && goal.followUp && goal.followUp.state !== "paused") {
+    reminderCandidates.push(goal.followUp.nextAt);
+  }
+  if (!goal.completed && tracking.watch && !tracking.watch.paused) {
+    reminderCandidates.push(tracking.watch.nextAt);
+  }
+  const upcomingReminderAt =
+    reminderCandidates.sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
+
+  const linkedTaskIds = new Set(tracking.links.map((link) => link.taskId));
+  const matchedTasks = tasks
+    .filter((task) => linkedTaskIds.has(task.id))
+    .sort(
+      (a, b) =>
+        (b.updatedAt ? Date.parse(b.updatedAt) : 0) - (a.updatedAt ? Date.parse(a.updatedAt) : 0),
+    );
+  let active = 0;
+  let completed = 0;
+  let waiting = 0;
+  let failed = 0;
+  for (const task of matchedTasks) {
+    if (task.status === "completed") completed += 1;
+    else if (task.status === "failed") failed += 1;
+    else if (task.status === "waiting") waiting += 1;
+    else if (task.status !== "cancelled") active += 1;
+  }
+
+  return {
+    subgoals: { done: doneChildren, total: totalChildren, percent },
+    verdict,
+    evidence,
+    checkedAt,
+    upcomingReminderAt,
+    linkedTasks: {
+      total: Math.max(tracking.links.length, matchedTasks.length),
+      active,
+      completed,
+      waiting,
+      failed,
+      recent: matchedTasks.slice(0, 3).map((task) => ({
+        id: task.id,
+        title: task.title,
+        ...(task.workerName ? { workerName: task.workerName } : {}),
+        status: task.status,
+        ...(task.reportPreview ? { reportPreview: task.reportPreview } : {}),
+        updatedAt: task.updatedAt,
+      })),
+    },
+  };
+}

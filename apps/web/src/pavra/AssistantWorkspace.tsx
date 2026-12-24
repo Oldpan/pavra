@@ -205,6 +205,37 @@ function PersonalWorkspace({
     progress._tag === "Success" && workspaceMatchesThread(progress.value, threadRef.threadId)
       ? progress.value
       : null;
+  const lastMarkedSeenRef = useRef<string | null>(null);
+  const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadRef.threadId);
+  const currentSideChatSeenMarker =
+    currentSideChat && !currentSideChat.archived && currentSideChat.unread === true
+      ? `${threadRef.threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server once per activity timestamp.
+  useEffect(() => {
+    if (!workspace || !currentSideChat || !currentSideChatSeenMarker) return;
+    if (lastMarkedSeenRef.current === currentSideChatSeenMarker) return;
+    lastMarkedSeenRef.current = currentSideChatSeenMarker;
+    void update({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        revision: workspace.revision,
+        change: {
+          action: "markChatSeen",
+          targetThreadId: threadRef.threadId,
+          ...(currentSideChat.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
+        },
+      },
+    });
+  }, [
+    currentSideChat,
+    currentSideChatSeenMarker,
+    threadRef.environmentId,
+    threadRef.threadId,
+    update,
+    workspace,
+  ]);
   const hasActivity = workspace !== null && workspace.activity?.threadId === threadRef.threadId;
   const hasTracking = workspace !== null && workspace.tracking?.threadId === threadRef.threadId;
   const activityOpen = hasActivity && activityThread === threadKey;

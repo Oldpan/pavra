@@ -33,6 +33,7 @@ import {
   sharedFile,
   type Conversation,
 } from "./journalStore.ts";
+import { feedBriefFile, projectFeedBrief } from "./feedBriefStore.ts";
 import { changeJournal } from "./journalChanges.ts";
 import { completedExchanges, reconcileSources } from "./journalDigest.ts";
 import { changePage, pageProposal, proposePage } from "./spacePage.ts";
@@ -104,9 +105,11 @@ export const make = Effect.gen(function* () {
     const caller = yield* resolve(threadId);
     const localFile = conversationFile(stateDir, caller.binding, threadId);
     const commonFile = sharedFile(stateDir, caller.binding);
+    const briefStore = feedBriefFile(stateDir, caller.binding, threadId);
     const local = yield* files(localFile.read);
     const common = yield* files(commonFile.read);
-    return { caller, localFile, commonFile, local, common };
+    const brief = yield* files(briefStore.read);
+    return { caller, localFile, commonFile, briefStore, local, common, brief };
   });
 
   const subscribe = (threadId: ThreadId) =>
@@ -114,7 +117,7 @@ export const make = Effect.gen(function* () {
       Stream.mapEffect(([, workspace, owned]) =>
         lock(
           Effect.gen(function* () {
-            const { local, common, caller } = yield* read(threadId);
+            const { local, common, brief, caller } = yield* read(threadId);
             // A valid side chat can outlive its main thread. A task update can beat the
             // workspace broadcast during rotation, so refresh the stale snapshot once.
             const current =
@@ -122,7 +125,11 @@ export const make = Effect.gen(function* () {
                 ? workspace
                 : yield* files(() => store.read(caller.binding));
             const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-            return journalView(reconcileSources(local, current, owned, nowMs), common);
+            return journalView(
+              reconcileSources(local, current, owned, nowMs),
+              common,
+              projectFeedBrief(brief, schedule.isGenerating(threadId)),
+            );
           }),
         ),
       ),
@@ -137,10 +144,31 @@ export const make = Effect.gen(function* () {
     const { threadId, revision, change } = yield* decodeJournal(input).pipe(
       Effect.mapError(invalid),
     );
-    const { caller, localFile, commonFile, local, common } = yield* read(threadId);
-    if (revision !== journalView(local, common).revision) return yield* conflict();
+    const { caller, localFile, commonFile, briefStore, local, common, brief } =
+      yield* read(threadId);
+    const projectedBrief = projectFeedBrief(brief, schedule.isGenerating(threadId));
+    if (revision !== journalView(local, common, projectedBrief).revision) return yield* conflict();
     const now = yield* DateTime.now;
+    const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
+    if (change.action === "setFeedBrief") {
+      const normalized = change.text.trim();
+      if (normalized === brief.text) return;
+      yield* Effect.uninterruptible(
+        files(() =>
+          briefStore.write({
+            ...brief,
+            text: normalized,
+            updatedAt: nowIso,
+          }),
+        ).pipe(Effect.andThen(notify)),
+      );
+      return;
+    }
+    if (change.action === "regenerateFeed") {
+      yield* schedule.requestRegenerate(threadId);
+      return;
+    }
     let visible = local;
     if (
       change.action === "acknowledge" ||
@@ -157,18 +185,11 @@ export const make = Effect.gen(function* () {
         nowMs,
       );
     }
-    const next = changeJournal(
-      local,
-      common,
-      change,
-      DateTime.formatIso(now),
-      yield* random.uuidV4(),
-      visible,
-    );
+    const next = changeJournal(local, common, change, nowIso, yield* random.uuidV4(), visible);
     if (!next) return yield* invalid();
     if (local !== next.local) {
       yield* saveLocal(next.local, localFile.write);
-      yield* invalidate(threadId, change);
+      yield* schedule.invalidate(threadId, change);
     }
     if (common !== next.common) {
       yield* Effect.uninterruptible(
@@ -281,7 +302,7 @@ export const make = Effect.gen(function* () {
     return pageView(binding, workspace, space, next);
   }, lock);
 
-  const { tick, run, invalidate } = yield* makeSchedule({
+  const schedule = yield* makeSchedule({
     assistant,
     threads,
     writer,
@@ -290,9 +311,17 @@ export const make = Effect.gen(function* () {
     lock,
     recent,
     saveLocal,
+    notify,
     checkProposal: (threadId, spaceId) => lock(checkProposal(threadId, spaceId)),
   });
-  return PavraJournalService.of({ subscribe, update, subscribePage, updatePage, tick, run });
+  return PavraJournalService.of({
+    subscribe,
+    update,
+    subscribePage,
+    updatePage,
+    tick: schedule.tick,
+    run: schedule.run,
+  });
 });
 
 export const layer = Layer.effect(PavraJournalService, make).pipe(

@@ -1,4 +1,4 @@
-import type { OrchestratorMcpFailure, ThreadId } from "@t3tools/contracts";
+import type { OrchestratorMcpFailure, PavraWorkerHandoffMode, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
@@ -27,6 +27,7 @@ export interface PavraTaskInput {
   readonly model?: string | undefined;
   readonly content?: string | undefined;
   readonly expectedRevision?: string | undefined;
+  readonly handoffMode?: PavraWorkerHandoffMode | undefined;
   /** Internal only, supplied by coordinator scheduling services. Never pass from model input. */
   readonly routine?: true | undefined;
 }

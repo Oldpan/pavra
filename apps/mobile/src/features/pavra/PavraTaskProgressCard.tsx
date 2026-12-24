@@ -21,6 +21,7 @@ import {
   type ServerConfig,
 } from "@t3tools/contracts";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -508,6 +509,15 @@ function TaskList({ threadRef, review }: TaskListProps) {
           </Text>
           {task.workerKind === "sandbox" ? (
             <Text className="text-2xs text-foreground-muted">{copy.sandbox}</Text>
+          ) : null}
+          {task.handoffMode === "batch" || task.handoffMode === "silent" ? (
+            <View className="rounded bg-subtle px-1.5 py-0.5">
+              <Text className="text-2xs text-foreground-muted">
+                {task.handoffMode === "batch"
+                  ? pavraProactiveCopy(m).handoffBadgeBatch
+                  : pavraProactiveCopy(m).handoffBadgeSilent}
+              </Text>
+            </View>
           ) : null}
           <PavraTaskStatusBadge status={task.status} label={status} />
           {deliveryCount > 0 ? (

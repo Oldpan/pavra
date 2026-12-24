@@ -96,6 +96,9 @@ export type PavraWorkerKind = typeof PavraWorkerKind.Type;
 export const PavraTaskPendingAttention = Schema.Literals(["approval", "input"]);
 export type PavraTaskPendingAttention = typeof PavraTaskPendingAttention.Type;
 
+export const PavraWorkerHandoffMode = Schema.Literals(["immediate", "silent", "batch"]);
+export type PavraWorkerHandoffMode = typeof PavraWorkerHandoffMode.Type;
+
 export const PavraMachineNotesRequest = Schema.Union([
   Schema.Struct({
     action: Schema.Literal("read"),
@@ -177,6 +180,7 @@ export const PavraTaskSummary = Schema.Struct({
   workerThreadId: Schema.optionalKey(ThreadId),
   workerKind: Schema.optionalKey(PavraWorkerKind),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+  handoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
 });
 export type PavraTaskSummary = typeof PavraTaskSummary.Type;
 
@@ -199,6 +203,7 @@ export const PavraTaskDetails = Schema.Struct({
   workerProjectId: Schema.optionalKey(ProjectId),
   workerKind: Schema.optionalKey(PavraWorkerKind),
   pendingAttention: Schema.optionalKey(PavraTaskPendingAttention),
+  handoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
 });
 export type PavraTaskDetails = typeof PavraTaskDetails.Type;
 

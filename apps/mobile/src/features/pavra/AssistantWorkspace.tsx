@@ -82,6 +82,7 @@ import { AssistantGoalDetailSheet } from "./AssistantGoalDetail";
 import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages } from "./AssistantPages";
 import { PavraTaskSheet } from "./PavraTaskProgressCard";
+import { PersonalChatSearchBar } from "./PersonalChatSearchBar";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 interface Props {
@@ -183,9 +184,34 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const [activitySheet, setActivitySheet] = useState<ActivitySheetState | null>(null);
   const [openPreferencesNonce, setOpenPreferencesNonce] = useState(0);
   const [openMemoryNonce, setOpenMemoryNonce] = useState(0);
+  const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const { ref: draft, insert } = useAssistantDraft();
   const workspace =
     state._tag === "Success" && workspaceMatchesThread(state.value, threadId) ? state.value : null;
+  const lastMarkedSeenRef = useRef<string | null>(null);
+  const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
+  const currentSideChatSeenMarker =
+    focused && currentSideChat && !currentSideChat.archived && currentSideChat.unread === true
+      ? `${threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server once per activity timestamp.
+  useEffect(() => {
+    if (!workspace || !currentSideChat || !currentSideChatSeenMarker) return;
+    if (lastMarkedSeenRef.current === currentSideChatSeenMarker) return;
+    lastMarkedSeenRef.current = currentSideChatSeenMarker;
+    void update({
+      environmentId,
+      input: {
+        threadId,
+        revision: workspace.revision,
+        change: {
+          action: "markChatSeen",
+          targetThreadId: threadId,
+          ...(currentSideChat.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
+        },
+      },
+    });
+  }, [currentSideChat, currentSideChatSeenMarker, environmentId, threadId, update, workspace]);
   const hasActivity = workspace !== null && workspace.activity?.threadId === threadId;
   const hasTracking = workspace !== null && workspace.tracking?.threadId === threadId;
   const tasksSupported =
@@ -242,7 +268,10 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   }
   const show = (next: AssistantTab) => {
     if (next !== tab) void Haptics.selectionAsync();
-    if (next !== "chat") Keyboard.dismiss();
+    if (next !== "chat") {
+      Keyboard.dismiss();
+      setChatSearchOpen(false);
+    }
     setTab(next);
     if (next !== "feed") setOpenPreferencesNonce(0);
     if (next !== "library") setOpenMemoryNonce(0);
@@ -503,6 +532,11 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         tasksSupported,
         familyChatSupported,
         openShareToFamily: familyChatSupported ? openShareToFamily : undefined,
+        chatSearchOpen: tab === "chat" && chatSearchOpen,
+        onToggleChatSearch: () => {
+          if (tab !== "chat") setTab("chat");
+          setChatSearchOpen((open) => !open);
+        },
         review,
       }
     : null;
@@ -510,6 +544,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     <AssistantActionsContext value={actions}>
       <AssistantSessionContext value={sessionBinding}>
         {header}
+        {tab === "chat" && chatSearchOpen ? (
+          <PersonalChatSearchBar threadRef={threadRef} onClose={() => setChatSearchOpen(false)} />
+        ) : null}
         <View className="flex-1" style={{ backgroundColor: surface }}>
           {session?.journalSupported && focused && !keyboard && tab === "chat" ? (
             <JournalNotice

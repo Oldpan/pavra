@@ -2,6 +2,7 @@ import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { isPavraPersonalThread, type ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react";
 import {
+  ArrowLeftIcon,
   EllipsisIcon,
   EqualIcon,
   PanelLeftCloseIcon,
@@ -11,11 +12,13 @@ import {
 } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, RefObject } from "react";
 
+import { useAssistantSession } from "./AssistantActions";
 import { useAssistantAttention } from "./useAssistantAttention";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { ASSISTANT_DESKTOP_MEDIA_QUERY, ASSISTANT_NAV_PANEL_ID } from "./assistantPanelState";
 import { useFamilyShareAction } from "./FamilyShareExcerptDialog";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { GuestShareIndicator } from "~/components/chat/GuestShareControls";
 import { Button } from "~/components/ui/button";
@@ -50,12 +53,16 @@ export function PersonalChatHeader({
 }: PersonalChatHeaderProps) {
   const gt = useGT();
   const m = useMessages();
+  const session = useAssistantSession();
   const isDesktop = useMediaQuery(ASSISTANT_DESKTOP_MEDIA_QUERY);
   const openFamilyShare = useFamilyShareAction();
   const canShareToFamily =
     openFamilyShare !== null && isPavraPersonalThread(activeThreadRef.threadId);
   const displayName = actions.displayName.trim() || PAVRA.name;
   const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
+  const isSideChat =
+    session !== null && session.threadRef.threadId !== session.workspace.mainThreadId;
   const attention = useAssistantAttention();
   const attentionLabel = attention ? gt`Needs review (${{ count: attention }})` : undefined;
   const activityCopy = pavraActivityCopy(m);
@@ -94,7 +101,7 @@ export function PersonalChatHeader({
       className="grid min-w-0 flex-1 grid-cols-[3rem_minmax(0,1fr)_3rem] items-center gap-1 sm:h-full sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] sm:gap-2"
       onContextMenu={onHeaderContextMenu}
     >
-      <div className="@container/nav-toggle flex min-w-0 items-center justify-start sm:h-[var(--pavra-titlebar-rail-height,52px)] sm:self-start">
+      <div className="@container/nav-toggle flex min-w-0 items-center justify-start gap-1 sm:h-[var(--pavra-titlebar-rail-height,52px)] sm:self-start">
         {isDesktop ? (
           <SharedTooltipTrigger
             render={
@@ -142,6 +149,28 @@ export function PersonalChatHeader({
             side="bottom"
           >
             <EqualIcon aria-hidden="true" />
+          </SharedTooltipTrigger>
+        )}
+        {isSideChat && session && (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                size={isDesktop ? "xs" : "icon-sm-pill"}
+                variant="ghost-muted"
+                aria-label={pcopy.backToMainChat}
+                onClick={() => session.openChat(session.workspace.mainThreadId)}
+              />
+            }
+            label={pcopy.backToMainChat}
+            side="bottom"
+          >
+            <ArrowLeftIcon aria-hidden="true" />
+            {isDesktop && (
+              <span className="hidden min-w-0 truncate @[13rem]/nav-toggle:inline">
+                {pcopy.backToMainChat}
+              </span>
+            )}
           </SharedTooltipTrigger>
         )}
       </div>
@@ -242,23 +271,21 @@ export function PersonalChatHeader({
           </SharedTooltipTrigger>
         ) : null}
         {onFindInThread ? (
-          <span className="hidden md:inline-flex">
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  size={isDesktop ? "icon-sm" : "icon-sm-pill"}
-                  variant="ghost-muted"
-                  aria-label={gt`Find in thread`}
-                  onClick={() => onFindInThread(activeThreadRef)}
-                />
-              }
-              label={gt`Find in thread`}
-              side="bottom"
-            >
-              <SearchIcon aria-hidden="true" />
-            </SharedTooltipTrigger>
-          </span>
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                size={isDesktop ? "icon-sm" : "icon-sm-pill"}
+                variant="ghost-muted"
+                aria-label={gt`Find in thread`}
+                onClick={() => onFindInThread(activeThreadRef)}
+              />
+            }
+            label={gt`Find in thread`}
+            side="bottom"
+          >
+            <SearchIcon aria-hidden="true" />
+          </SharedTooltipTrigger>
         ) : null}
         <SharedTooltipTrigger
           render={

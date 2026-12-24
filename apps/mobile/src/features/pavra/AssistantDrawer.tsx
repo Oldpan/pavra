@@ -1,3 +1,4 @@
+import { goalStarterCategories } from "@t3tools/client-runtime/pavra/goalStarters";
 import {
   canScheduleGoal,
   createdChatId,
@@ -14,6 +15,7 @@ import {
 } from "@t3tools/client-runtime/pavra/workspace";
 import { PAVRA_PREFERENCE_CHARS, type PavraGoalSchedule, type ThreadId } from "@t3tools/contracts";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
@@ -95,7 +97,9 @@ export function AssistantDrawer({
   readonly onShareChat?: (threadId: ThreadId) => void;
 }) {
   const gt = useGT();
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const { workspace, openChat, threadRef } = session;
   const theme = usePersonalChatTheme();
   const { width: windowWidth } = useWindowDimensions();
@@ -104,13 +108,20 @@ export function AssistantDrawer({
   const [spaceId, selectSpace] = useState(initialSpaceId);
   const [pageOpen, setPageOpen] = useState(false);
   const [showArchived, showArchive] = useState(false);
+  const [unreadOnly, setUnreadOnly] = useState(false);
   const [limit, setLimit] = useState(24);
-  const { space, spaces, chats, goals, hasArchive, archived, emptySearch } = workspaceDrawerRows(
-    workspace,
-    spaceId,
-    search,
-    showArchived,
-  );
+  const {
+    space,
+    spaces,
+    chats,
+    goals,
+    hasArchive,
+    archived,
+    unreadChatCount,
+    unreadOnly: activeUnreadOnly,
+    emptySearch,
+  } = workspaceDrawerRows(workspace, spaceId, search, showArchived, unreadOnly);
+  const inSideChat = threadRef.threadId !== workspace.mainThreadId;
   const edit = (editor: WorkspaceEditor) => {
     Keyboard.dismiss();
     session.edit(editor);
@@ -283,24 +294,21 @@ export function AssistantDrawer({
                       <Pressable
                         accessibilityRole="button"
                         accessibilityState={{
-                          selected: threadRef.threadId === workspace.mainThreadId,
+                          selected: !inSideChat,
                         }}
                         className="min-h-12 flex-row items-center gap-3 rounded-full px-3 active:opacity-60"
                         style={{
-                          backgroundColor:
-                            threadRef.threadId === workspace.mainThreadId
-                              ? theme.controlFill
-                              : "transparent",
+                          backgroundColor: !inSideChat ? theme.controlFill : "transparent",
                         }}
                         onPress={() => openChat(workspace.mainThreadId)}
                       >
                         <SymbolView
-                          name="bubble.left"
+                          name={inSideChat ? "arrow.left" : "bubble.left"}
                           size={21}
                           tintColorClassName="accent-foreground"
                         />
                         <Text numberOfLines={1} className="shrink font-t3-medium text-base">
-                          {copy.main}
+                          {inSideChat ? pcopy.backToMainChat : copy.main}
                         </Text>
                       </Pressable>
                       {space ? (
@@ -397,16 +405,42 @@ export function AssistantDrawer({
                           ) : null}
                         </>
                       )}
-                      <View className="mt-3 min-h-14 flex-row items-center justify-between border-t border-border-subtle pl-3">
-                        <Text className="shrink font-t3-medium text-sm text-foreground-muted">
-                          {archived ? copy.archived : copy.sideChats}
-                        </Text>
+                      <View className="mt-3 min-h-14 flex-row items-center justify-between gap-2 border-t border-border-subtle pl-3">
+                        <View className="min-w-0 flex-1 flex-row items-center gap-2">
+                          <Text className="shrink font-t3-medium text-sm text-foreground-muted">
+                            {archived ? copy.archived : copy.sideChats}
+                          </Text>
+                          {!archived && unreadChatCount > 0 ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityState={{ selected: activeUnreadOnly }}
+                              onPress={() => setUnreadOnly(!activeUnreadOnly)}
+                              className="flex-row items-center gap-1 rounded-full border px-2.5 py-1 active:opacity-70"
+                              style={{
+                                borderColor: activeUnreadOnly
+                                  ? theme.foreground
+                                  : theme.controlBorder,
+                                backgroundColor: activeUnreadOnly
+                                  ? theme.controlFill
+                                  : "transparent",
+                              }}
+                            >
+                              <View className="h-1.5 w-1.5 rounded-full bg-primary" />
+                              <Text className="text-xs font-t3-medium text-foreground">
+                                {pcopy.unreadFilter} {unreadChatCount}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
                         {hasArchive ? (
                           <Action
                             icon="archivebox"
                             label={archived ? copy.sideChats : copy.archived}
                             active={archived}
-                            onPress={() => showArchive(!archived)}
+                            onPress={() => {
+                              setUnreadOnly(false);
+                              showArchive(!archived);
+                            }}
                           />
                         ) : null}
                       </View>
@@ -427,11 +461,21 @@ export function AssistantDrawer({
                             onPress={() =>
                               archived ? edit({ type: "chat", chat }) : openChat(chat.threadId)
                             }
-                            className="min-h-12 min-w-0 flex-1 justify-center px-3 active:opacity-60"
+                            className="min-h-12 min-w-0 flex-1 flex-row items-center gap-2 px-3 active:opacity-60"
                           >
-                            <Text numberOfLines={1} className="text-base">
+                            {!archived && chat.unread === true ? (
+                              <View className="h-2 w-2 shrink-0 rounded-full bg-primary" />
+                            ) : null}
+                            <Text numberOfLines={1} className="min-w-0 flex-1 text-base">
                               {chat.title}
                             </Text>
+                            {!archived && chat.unread === true && chat.unreadCount ? (
+                              <View className="rounded-full bg-primary px-1.5 py-0.5">
+                                <Text className="text-2xs font-t3-semibold text-primary-foreground tabular-nums">
+                                  {chat.unreadCount}
+                                </Text>
+                              </View>
+                            ) : null}
                           </Pressable>
                           {onShareChat && !archived ? (
                             <Menu
@@ -588,6 +632,12 @@ export function AssistantEditor({
         session.openChat(workspace.mainThreadId);
     } else setBusy(false);
   };
+  const [selectedStarterId, setSelectedStarterId] = useState<string | null>(null);
+  const pcopy = pavraProactiveCopy(messages);
+  const starters = goalStarterCategories(pcopy);
+  const showGoalStarters =
+    editor.type === "goal" && !goal && !parent && !editor.activity && !removing;
+  const activeStarter = starters.find((item) => item.id === selectedStarterId) ?? null;
   return (
     <Sheet title={copy[editorHeading(editor)]} dismissDisabled={busy} onClose={onClose}>
       <SheetScrollView
@@ -607,6 +657,41 @@ export function AssistantEditor({
           </Text>
         ) : (
           <>
+            {showGoalStarters ? (
+              <View className="gap-2 rounded-2xl bg-subtle p-3">
+                <Text className="text-xs font-t3-medium text-foreground">
+                  {pcopy.goalStartersTitle}
+                </Text>
+                <View className="flex-row flex-wrap gap-1.5">
+                  {starters.map((starter) => (
+                    <Button
+                      key={starter.id}
+                      size="compact"
+                      tone={selectedStarterId === starter.id ? "contrast" : "secondary"}
+                      label={starter.label}
+                      onPress={() => {
+                        setSelectedStarterId(starter.id);
+                        setForm({ ...form, title: starter.title, detail: starter.detail });
+                      }}
+                    />
+                  ))}
+                </View>
+                {session.draft ? (
+                  <Button
+                    size="compact"
+                    tone="text"
+                    label={pcopy.discussWithAssistant}
+                    onPress={() => {
+                      const prompt = activeStarter
+                        ? activeStarter.discussPrompt
+                        : `${pcopy.starterDiscussTemplate} ${form.title.trim() || pcopy.starterCustom}`;
+                      onClose();
+                      session.draft?.(prompt);
+                    }}
+                  />
+                ) : null}
+              </View>
+            ) : null}
             {parent ? (
               <Text className="text-sm text-foreground-secondary">{parent.title}</Text>
             ) : null}

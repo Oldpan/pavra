@@ -6,7 +6,11 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
-import { PAVRA_ASSISTANT_THREAD_PREFIX, PavraTaskId } from "./pavraAssistant.ts";
+import {
+  PAVRA_ASSISTANT_THREAD_PREFIX,
+  PavraTaskId,
+  PavraWorkerHandoffMode,
+} from "./pavraAssistant.ts";
 
 // Personal side chats share the assistant's model. A prefix never grants access to its workspace.
 export const PAVRA_SIDE_CHAT_PREFIX = PAVRA_ASSISTANT_THREAD_PREFIX + "side-";
@@ -212,6 +216,7 @@ export const PavraWorkspace = Schema.Struct({
   mainThreadId: ThreadId,
   goalTracking: Schema.optionalKey(Schema.Literal(true)),
   goalReorder: Schema.optionalKey(Schema.Literal(true)),
+  workerHandoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
   tracking: Schema.optionalKey(PavraGoalTracking),
   results: Schema.optionalKey(PavraWorkResults),
   activity: Schema.optionalKey(PavraActivity),
@@ -229,6 +234,11 @@ export const PavraWorkspace = Schema.Struct({
       updatedAt: IsoDateTime,
       // Projected by the server only. There is no corresponding flag in a client edit.
       pageEditor: Schema.optionalKey(Schema.Literal(true)),
+      unread: Schema.optionalKey(Schema.Literal(true)),
+      unreadCount: Schema.optionalKey(
+        Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 99 })),
+      ),
+      lastActivityAt: Schema.optionalKey(IsoDateTime),
     }),
   ).check(Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.chats)),
   goals: Schema.Array(
@@ -278,6 +288,7 @@ export const PavraWorkspaceFrame = Schema.Union([
     ),
     displayName: Schema.optionalKey(name),
     preferences: Schema.optionalKey(preferences),
+    workerHandoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
     reactions: rangeEdit(PavraWorkspace.fields.reactions),
     spaces: rangeEdit(PavraWorkspace.fields.spaces),
     chats: rangeEdit(PavraWorkspace.fields.chats),
@@ -346,6 +357,15 @@ export const PavraWorkspaceChange = Schema.Union([
   Schema.Struct({ action: Schema.Literal("unsave"), source: PavraSource }),
   Schema.Struct({ action: Schema.Literal("newChat"), id, title, spaceId }),
   Schema.Struct({ action: Schema.Literal("chat"), ...chat }),
+  Schema.Struct({
+    action: Schema.Literal("setWorkerHandoffMode"),
+    mode: PavraWorkerHandoffMode,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("markChatSeen"),
+    targetThreadId: ThreadId,
+    seenAt: Schema.optionalKey(IsoDateTime),
+  }),
 ]);
 export type PavraWorkspaceChange = typeof PavraWorkspaceChange.Type;
 

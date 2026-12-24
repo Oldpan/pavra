@@ -111,6 +111,7 @@ const handlers = {
         ...(input.expectedRevision === undefined
           ? {}
           : { expectedRevision: input.expectedRevision }),
+        ...(input.handoffMode === undefined ? {} : { handoffMode: input.handoffMode }),
       });
     }),
   ),

@@ -1,3 +1,4 @@
+import { goalStarterCategories } from "@t3tools/client-runtime/pavra/goalStarters";
 import {
   canScheduleGoal,
   createdChatId,
@@ -14,6 +15,7 @@ import {
 } from "@t3tools/client-runtime/pavra/workspace";
 import { PAVRA_PREFERENCE_CHARS, type PavraGoalSchedule } from "@t3tools/contracts";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -76,6 +78,7 @@ function useAssistantNavigationModel(props: AssistantNavigationProps) {
   const [localPageOpen, setLocalPageOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [showArchived, setArchived] = useState(false);
+  const [unreadOnly, setUnreadOnly] = useState(false);
   const spaceId = props.spaceId !== undefined ? props.spaceId : localSpaceId;
   const pageOpen = props.pageOpen !== undefined ? props.pageOpen : localPageOpen;
   const selectSpace = (next: string | null) => {
@@ -86,7 +89,13 @@ function useAssistantNavigationModel(props: AssistantNavigationProps) {
     if (props.onPageOpenChange) props.onPageOpenChange(next);
     else setLocalPageOpen(next);
   };
-  const rows = workspaceDrawerRows(props.session.workspace, spaceId, search, showArchived);
+  const rows = workspaceDrawerRows(
+    props.session.workspace,
+    spaceId,
+    search,
+    showArchived,
+    unreadOnly,
+  );
   const viewingPage =
     props.session.journalSupported === true && rows.space !== undefined && pageOpen;
   return {
@@ -96,6 +105,8 @@ function useAssistantNavigationModel(props: AssistantNavigationProps) {
     setSearch,
     showArchived,
     setArchived,
+    unreadOnly,
+    setUnreadOnly,
     selectSpace,
     setPageOpen,
   };
@@ -119,20 +130,33 @@ function AssistantNavigationInterior({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const gt = useGT();
   const openFamilyShare = useFamilyShareAction();
   const openSidebar = useMobileSidebarOpener();
   const projects = projectChoices(session.threadRef.environmentId, useProjects());
   const { workspace, openChat, edit } = session;
   const {
-    rows: { space, spaces, chats, goals, archived, hasArchive, emptySearch },
+    rows: {
+      space,
+      spaces,
+      chats,
+      goals,
+      archived,
+      hasArchive,
+      unreadChatCount,
+      unreadOnly,
+      emptySearch,
+    },
     viewingPage,
     search,
     setSearch,
     setArchived,
+    setUnreadOnly,
     selectSpace,
     setPageOpen,
   } = model;
+  const inSideChat = session.threadRef.threadId !== workspace.mainThreadId;
   const desktop = variant === "desktop";
   const linkedProject = space?.projectId
     ? (projects.find((project) => project.id === space.projectId)?.title ?? copy.unavailable)
@@ -177,12 +201,16 @@ function AssistantNavigationInterior({
           "flex w-full cursor-pointer items-center gap-2.5 px-3 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           rowHeight,
           rowRadius,
-          session.threadRef.threadId === workspace.mainThreadId && "bg-muted font-medium",
+          !inSideChat && "bg-muted font-medium",
         )}
         onClick={() => openChat(workspace.mainThreadId)}
       >
-        <MessageCircleIcon className="size-4 shrink-0" />
-        <span className="min-w-0 truncate">{copy.main}</span>
+        {inSideChat ? (
+          <ArrowLeftIcon className="size-4 shrink-0" />
+        ) : (
+          <MessageCircleIcon className="size-4 shrink-0" />
+        )}
+        <span className="min-w-0 truncate">{inSideChat ? pcopy.backToMainChat : copy.main}</span>
       </button>
     </>
   );
@@ -225,17 +253,39 @@ function AssistantNavigationInterior({
           ))}
         </>
       )}
-      <div className="mt-4 flex items-center justify-between border-t border-border/70 pt-3.5 ps-3">
-        <h3 className="text-xs font-medium text-muted-foreground">
-          {archived ? copy.archived : copy.sideChats}
-        </h3>
+      <div className="mt-4 flex items-center justify-between gap-1.5 border-t border-border/70 pt-3.5 ps-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <h3 className="text-xs font-medium text-muted-foreground">
+            {archived ? copy.archived : copy.sideChats}
+          </h3>
+          {!archived && unreadChatCount > 0 && (
+            <button
+              type="button"
+              aria-pressed={unreadOnly}
+              onClick={() => setUnreadOnly(!unreadOnly)}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium transition-colors",
+                unreadOnly
+                  ? "border-primary/40 bg-primary/15 text-primary"
+                  : "border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <span aria-hidden className="size-1.5 rounded-full bg-primary" />
+              <span>{pcopy.unreadFilter}</span>
+              <span className="tabular-nums">{unreadChatCount}</span>
+            </button>
+          )}
+        </div>
         {hasArchive && (
           <Button
             size={actionButtonSize}
             variant={archived ? "secondary" : "ghost-muted"}
             aria-label={archived ? copy.sideChats : copy.archived}
             aria-pressed={archived}
-            onClick={() => setArchived(!archived)}
+            onClick={() => {
+              setUnreadOnly(false);
+              setArchived(!archived);
+            }}
           >
             <ArchiveIcon />
           </Button>
@@ -246,14 +296,25 @@ function AssistantNavigationInterior({
           <button
             type="button"
             className={cn(
-              "min-w-0 flex-1 cursor-pointer truncate px-3 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              "flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
               rowHeight,
               rowRadius,
               session.threadRef.threadId === chat.threadId && "bg-muted font-medium",
             )}
             onClick={() => (archived ? edit({ type: "chat", chat }) : openChat(chat.threadId))}
           >
-            {chat.title}
+            {!archived && chat.unread === true && (
+              <span
+                aria-label={pcopy.unreadBadgeLabel}
+                className="size-2 shrink-0 rounded-full bg-primary"
+              />
+            )}
+            <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+            {!archived && chat.unread === true && chat.unreadCount ? (
+              <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold text-primary tabular-nums">
+                {chat.unreadCount}
+              </span>
+            ) : null}
           </button>
           {!archived && openFamilyShare !== null ? (
             <Button
@@ -645,6 +706,12 @@ export function AssistantEditor({
   const options = editor.type === "space" ? projects : workspace.spaces;
   const selected = editor.type === "space" ? form.projectId : form.spaceId;
   const empty = editor.type === "space" ? copy.noProject : copy.noSpace;
+  const pcopy = pavraProactiveCopy(m);
+  const starters = goalStarterCategories(pcopy);
+  const showGoalStarters =
+    editor.type === "goal" && !goal && !parent && !editor.activity && !removing;
+  const [selectedStarterId, setSelectedStarterId] = useState<string | null>(null);
+  const activeStarter = starters.find((item) => item.id === selectedStarterId) ?? null;
   return (
     <Dialog
       open
@@ -669,6 +736,55 @@ export function AssistantEditor({
             </p>
           ) : (
             <div className="flex flex-col gap-4">
+              {showGoalStarters && (
+                <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 p-2.5">
+                  <div className="text-xs font-medium text-foreground">
+                    {pcopy.goalStartersTitle}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {starters.map((starter) => (
+                      <Button
+                        key={starter.id}
+                        type="button"
+                        size="xs"
+                        variant={selectedStarterId === starter.id ? "secondary" : "outline"}
+                        onClick={() => {
+                          setSelectedStarterId(starter.id);
+                          setForm({
+                            ...form,
+                            title: starter.title,
+                            detail: starter.detail,
+                          });
+                        }}
+                      >
+                        {starter.label}
+                      </Button>
+                    ))}
+                  </div>
+                  {session.draft && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-xs text-muted-foreground">
+                        {pcopy.goalStartersHint}
+                      </span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost-muted"
+                        onClick={() => {
+                          const prompt = activeStarter
+                            ? activeStarter.discussPrompt
+                            : `${pcopy.starterDiscussTemplate} ${form.title.trim() || pcopy.starterCustom}`;
+                          onClose();
+                          session.draft?.(prompt);
+                        }}
+                      >
+                        <MessageCircleIcon aria-hidden />
+                        {pcopy.discussWithAssistant}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
               {parent && (
                 <p className="text-sm text-muted-foreground wrap-anywhere">{parent.title}</p>
               )}

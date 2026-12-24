@@ -1,7 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Journal data must stay outside the agent's working directory, with private, atomic files.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { IsoDateTime, PavraJournal, PavraSpacePage, ThreadId } from "@t3tools/contracts";
+import {
+  IsoDateTime,
+  type PavraFeedBrief,
+  PavraJournal,
+  PavraSpacePage,
+  ThreadId,
+} from "@t3tools/contracts";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import * as Schema from "effect/Schema";
 import {
@@ -267,7 +273,11 @@ export function pageView(
   };
 }
 
-export function journalView(local: Conversation, common: Shared): PavraJournal {
+export function journalView(
+  local: Conversation,
+  common: Shared,
+  feedBrief?: PavraFeedBrief,
+): PavraJournal {
   return {
     threadId: local.threadId,
     revision: taskKey(
@@ -275,6 +285,7 @@ export function journalView(local: Conversation, common: Shared): PavraJournal {
       local.threadId,
       String(local.sequence),
       String(common.sequence),
+      ...(feedBrief?.updatedAt ? [feedBrief.updatedAt] : []),
     ),
     preferences: local.preferences,
     notes: local.notes,
@@ -286,5 +297,6 @@ export function journalView(local: Conversation, common: Shared): PavraJournal {
     ideas: local.ideas,
     reminders: local.reminders,
     briefing: projectBriefing(local),
+    ...(feedBrief ? { feedBrief } : {}),
   };
 }

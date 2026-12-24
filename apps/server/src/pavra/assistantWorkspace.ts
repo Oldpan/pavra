@@ -247,7 +247,9 @@ export function applyWorkspaceChange(
         | "controlGoalWatch"
         | "saveResult"
         | "linkResult"
-        | "removeResult";
+        | "removeResult"
+        | "setWorkerHandoffMode"
+        | "markChatSeen";
     }
   >,
   now: string,

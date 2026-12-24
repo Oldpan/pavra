@@ -1,6 +1,6 @@
 // The app and coordinator interpret the same inert text. A control only updates
 // its own marker. Pages cannot request resources, execute code or start tasks.
-type PageRow = {
+export type PageRow = {
   readonly index: number;
   readonly text: string;
   readonly checked: boolean;
@@ -8,6 +8,15 @@ type PageRow = {
   | { readonly type: "heading" | "text" | "check" | "bullet" }
   | { readonly type: "choice"; readonly group: number }
 );
+
+export interface PageSection {
+  readonly id: string;
+  readonly heading: string | null;
+  readonly startRow: number;
+  readonly endRow: number;
+  readonly rows: readonly PageRow[];
+  readonly snippet: string;
+}
 
 const check = /^(\s*[-*] +\[)([xX ])\] +(\S.*)$/u;
 const choice = /^(\s*[-*] +\()([xX ])\) +(\S.*)$/u;
@@ -66,4 +75,88 @@ export function togglePageRow(content: string, index: number) {
     }
   }
   return lines.join("\n");
+}
+
+function sectionSnippet(rows: readonly PageRow[]): string {
+  const parts: string[] = [];
+  for (const row of rows) {
+    if (row.type === "heading") continue;
+    parts.push(row.text);
+    if (parts.join(" · ").length >= 140) break;
+  }
+  const joined = parts.join(" · ").trim();
+  if (joined.length <= 160) return joined;
+  return `${joined.slice(0, 159).trimEnd()}…`;
+}
+
+// Group declarative rows into addressable sections for point-to-change editing.
+// Headings start named sections; leading/headless rows group by checklist, choice, or text block.
+export function pageSections(content: string): readonly PageSection[] {
+  const rows = pageRows(content);
+  if (rows.length === 0) return [];
+  const sections: PageSection[] = [];
+  let currentHeading: string | null = null;
+  let currentRows: PageRow[] = [];
+  let currentKind: "heading" | "check" | "choice" | "text" | null = null;
+
+  const flush = () => {
+    if (currentRows.length === 0) return;
+    const startRow = currentRows[0]!.index;
+    const endRow = currentRows.at(-1)!.index;
+    sections.push({
+      id: `section-${startRow}-${endRow}`,
+      heading: currentHeading,
+      startRow,
+      endRow,
+      rows: currentRows,
+      snippet: sectionSnippet(currentRows),
+    });
+    currentHeading = null;
+    currentRows = [];
+    currentKind = null;
+  };
+
+  for (const row of rows) {
+    if (row.type === "heading") {
+      flush();
+      currentHeading = row.text;
+      currentRows = [row];
+      currentKind = "heading";
+      continue;
+    }
+    if (currentKind === "heading") {
+      currentRows.push(row);
+      continue;
+    }
+    const rowGroupKind = row.type === "check" ? "check" : row.type === "choice" ? "choice" : "text";
+    if (
+      currentKind !== null &&
+      (currentKind !== rowGroupKind ||
+        (row.type === "choice" &&
+          currentRows.at(-1)?.type === "choice" &&
+          (currentRows.at(-1) as Extract<PageRow, { type: "choice" }>).group !== row.group))
+    ) {
+      flush();
+    }
+    currentKind = rowGroupKind;
+    currentRows.push(row);
+  }
+  flush();
+  return sections;
+}
+
+export function buildSpaceSectionEditPrompt(input: {
+  readonly spaceTitle: string;
+  readonly section: Pick<PageSection, "heading" | "snippet">;
+  readonly promptTemplate: {
+    readonly withHeading: (spaceTitle: string, heading: string, snippet: string) => string;
+    readonly withoutHeading: (spaceTitle: string, snippet: string) => string;
+  };
+}): string {
+  const spaceTitle = input.spaceTitle.trim() || "Space";
+  const snippet = input.section.snippet.trim();
+  if (input.section.heading?.trim()) {
+    return input.promptTemplate.withHeading(spaceTitle, input.section.heading.trim(), snippet);
+  }
+  return input.promptTemplate.withoutHeading(spaceTitle, snippet);
 }

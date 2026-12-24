@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { goalStarterCategories } from "@t3tools/client-runtime/pavra/goalStarters";
 import {
   assistantMessages,
   ideaPreview,
@@ -11,6 +12,7 @@ import {
 } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraTaskSummary } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -118,6 +120,7 @@ function Pages({
   const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const { workspace, edit, openSource } = session;
@@ -125,15 +128,7 @@ function Pages({
   const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [limit, setLimit] = useState(12);
   const [savedOnly, setSavedOnly] = useState(false);
-  const goalCategoryStarters = [
-    { id: "health", label: gt`Health`, title: gt`Health` },
-    { id: "relationships", label: gt`Relationships`, title: gt`Relationships` },
-    { id: "finance", label: gt`Finance`, title: gt`Finance` },
-    { id: "career", label: gt`Career`, title: gt`Career` },
-    { id: "interests", label: gt`Interests`, title: gt`Interests` },
-    { id: "productivity", label: gt`Productivity`, title: gt`Productivity` },
-    { id: "other", label: gt`Something else`, title: "" },
-  ] as const;
+  const goalCategoryStarters = goalStarterCategories(pcopy);
   const rows = useThreadVisibleTurnItems(tab === "goals" ? null : session.threadRef);
   const messages = assistantMessages(rows);
   const content = workspaceContent(session.threadRef.threadId, workspace, messages, tasks);
@@ -190,8 +185,13 @@ function Pages({
         {tab === "goals" ? (
           <>
             {!workspace.goals.length && (
-              <div className="my-6 flex flex-col gap-3">
-                <p className="text-muted-foreground">{copy.emptyGoals}</p>
+              <div className="my-6 flex flex-col gap-3 rounded-2xl border border-border/70 bg-muted/20 p-4">
+                <div>
+                  <p className="text-sm font-medium text-foreground">{pcopy.goalStartersTitle}</p>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    {copy.emptyGoals} {pcopy.goalStartersHint}
+                  </p>
+                </div>
                 <div className="flex flex-wrap gap-2">
                   {goalCategoryStarters.map((starter) => (
                     <Button
@@ -201,7 +201,10 @@ function Pages({
                       onClick={() =>
                         edit(
                           starter.title
-                            ? { type: "goal", newsDraft: { title: starter.title, detail: "" } }
+                            ? {
+                                type: "goal",
+                                newsDraft: { title: starter.title, detail: starter.detail },
+                              }
                             : { type: "goal" },
                         )
                       }
@@ -210,6 +213,22 @@ function Pages({
                     </Button>
                   ))}
                 </div>
+                {session.draft && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      onClick={() =>
+                        session.draft?.(
+                          `${pcopy.starterDiscussTemplate} ${pcopy.starterHealth} / ${pcopy.starterCareer} / ${pcopy.starterLearning}`,
+                        )
+                      }
+                    >
+                      <MessageCircleIcon aria-hidden />
+                      {pcopy.discussWithAssistant}
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
             <AssistantGoals session={session} />

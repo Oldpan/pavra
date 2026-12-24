@@ -4,7 +4,13 @@ import {
   type AssistantSession,
   type WorkDraft,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraRoutine, PavraRoutineProposal, PavraRoutinesSnapshot } from "@t3tools/contracts";
+import type {
+  PavraRoutine,
+  PavraRoutineProposal,
+  PavraRoutinesSnapshot,
+  PavraWorkerHandoffMode,
+} from "@t3tools/contracts";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -13,6 +19,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 import { Keyboard, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
+import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
@@ -87,7 +94,22 @@ function AssistantWorkSheetBody({
 }) {
   const m = useMessages();
   const workCopy = pavraWorkCopy(m);
+  const pCopy = pavraProactiveCopy(m);
   const wCopy = pavraWorkspaceCopy(m);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const workerHandoffMode = session.workspace?.workerHandoffMode;
+  const currentHandoffMode: PavraWorkerHandoffMode = workerHandoffMode ?? "immediate";
+  const handoffOptions = [
+    { mode: "immediate" as const, label: pCopy.handoffImmediate, hint: pCopy.handoffImmediateHint },
+    { mode: "batch" as const, label: pCopy.handoffBatch, hint: pCopy.handoffBatchHint },
+    { mode: "silent" as const, label: pCopy.handoffSilent, hint: pCopy.handoffSilentHint },
+  ];
+  const selectHandoffMode = async (mode: PavraWorkerHandoffMode) => {
+    if (handoffBusy || mode === currentHandoffMode) return;
+    setHandoffBusy(true);
+    await session.save({ action: "setWorkerHandoffMode", mode });
+    if (mounted.current) setHandoffBusy(false);
+  };
   const registry = useContext(RegistryContext);
   const { environmentId, threadId } = session.threadRef;
   const routinesSupported = session.routinesSupported === true;
@@ -523,42 +545,69 @@ function AssistantWorkSheetBody({
         }}
       >
         {view.kind === "list" ? (
-          <RoutineListView
-            routines={routines}
-            proposals={proposals}
-            machines={machines}
-            overviewLoaded={overviewLoaded}
-            routinesLoading={routinesLoading}
-            routinesFailed={routinesFailed}
-            archived={archived}
-            canCreateAny={canCreateAny}
-            canUpdateRoutine={canUpdateRoutine}
-            canReadOverview={canReadOverview}
-            overviewFailed={overviewFailed}
-            nowMs={nowMs}
-            onRetryRoutines={handleRetryRoutines}
-            onNewWork={() => {
-              Keyboard.dismiss();
-              setSubmitError(null);
-              setView({
-                kind: "compose",
-                form: createFormFromDraft(null, Date.now(), uuidv4()),
-                openedDirectly: false,
-                returnToRoutineId: null,
-              });
-            }}
-            onSelectProposal={(proposalId) => {
-              Keyboard.dismiss();
-              setSubmitError(null);
-              setView({ kind: "proposal", proposalId, openedDirectly: false });
-            }}
-            onSelectRoutine={(routineId) => {
-              Keyboard.dismiss();
-              setSubmitError(null);
-              setStopConfirmBase(null);
-              setView({ kind: "detail", routineId, openedDirectly: false });
-            }}
-          />
+          <>
+            {workerHandoffMode !== undefined ? (
+              <View className="gap-2 rounded-2xl border border-border-subtle bg-subtle p-3.5">
+                <Text className="font-t3-semibold text-sm text-foreground">
+                  {pCopy.handoffModeTitle}
+                </Text>
+                <Text className="text-xs leading-relaxed text-foreground-secondary">
+                  {pCopy.handoffModeHint}
+                </Text>
+                <View className="flex-row flex-wrap gap-1.5">
+                  {handoffOptions.map((option) => (
+                    <Button
+                      key={option.mode}
+                      size="compact"
+                      tone={currentHandoffMode === option.mode ? "contrast" : "secondary"}
+                      disabled={handoffBusy}
+                      label={option.label}
+                      onPress={() => void selectHandoffMode(option.mode)}
+                    />
+                  ))}
+                </View>
+                <Text className="text-xs text-foreground-muted">
+                  {handoffOptions.find((item) => item.mode === currentHandoffMode)?.hint}
+                </Text>
+              </View>
+            ) : null}
+            <RoutineListView
+              routines={routines}
+              proposals={proposals}
+              machines={machines}
+              overviewLoaded={overviewLoaded}
+              routinesLoading={routinesLoading}
+              routinesFailed={routinesFailed}
+              archived={archived}
+              canCreateAny={canCreateAny}
+              canUpdateRoutine={canUpdateRoutine}
+              canReadOverview={canReadOverview}
+              overviewFailed={overviewFailed}
+              nowMs={nowMs}
+              onRetryRoutines={handleRetryRoutines}
+              onNewWork={() => {
+                Keyboard.dismiss();
+                setSubmitError(null);
+                setView({
+                  kind: "compose",
+                  form: createFormFromDraft(null, Date.now(), uuidv4()),
+                  openedDirectly: false,
+                  returnToRoutineId: null,
+                });
+              }}
+              onSelectProposal={(proposalId) => {
+                Keyboard.dismiss();
+                setSubmitError(null);
+                setView({ kind: "proposal", proposalId, openedDirectly: false });
+              }}
+              onSelectRoutine={(routineId) => {
+                Keyboard.dismiss();
+                setSubmitError(null);
+                setStopConfirmBase(null);
+                setView({ kind: "detail", routineId, openedDirectly: false });
+              }}
+            />
+          </>
         ) : view.kind === "compose" && formEvaluation !== null ? (
           <WorkComposeView
             form={view.form}

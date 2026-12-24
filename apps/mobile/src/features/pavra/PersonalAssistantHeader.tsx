@@ -3,6 +3,7 @@ import * as Haptics from "expo-haptics";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useGT, useMessages } from "gt-react-native";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { use, type ReactNode } from "react";
 import { Pressable, View, useWindowDimensions } from "react-native";
@@ -60,7 +61,11 @@ export function PersonalAssistantHeader(props: {
   const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const attention = useAssistantAttention();
+  const isSideChat =
+    assistant !== null &&
+    assistant.session.threadRef.threadId !== assistant.session.workspace.mainThreadId;
   const activityCopy = pavraActivityCopy(m);
   const insets = useSafeAreaInsets();
   const keyboard = useKeyboardState((state) => state.isVisible);
@@ -127,6 +132,20 @@ export function PersonalAssistantHeader(props: {
   }
 
   const menuActions: MenuAction[] = [];
+  if (isSideChat && assistant) {
+    menuActions.push({
+      id: "pavra-header-back-main",
+      title: pcopy.backToMainChat,
+      image: "arrow.left",
+    });
+  }
+  if (assistant?.onToggleChatSearch) {
+    menuActions.push({
+      id: "pavra-header-search-chat",
+      title: pcopy.searchChat,
+      image: "magnifyingglass",
+    });
+  }
   if (props.memoryTarget) {
     menuActions.push({
       id: "pavra-header-memory",
@@ -188,6 +207,12 @@ export function PersonalAssistantHeader(props: {
 
   const handleMenuAction = (eventId: string) => {
     switch (eventId) {
+      case "pavra-header-back-main":
+        assistant?.session.openChat(assistant.session.workspace.mainThreadId);
+        return;
+      case "pavra-header-search-chat":
+        assistant?.onToggleChatSearch?.();
+        return;
       case "pavra-header-memory":
         if (!props.memoryBusy) void props.onOpenMemory();
         return;
@@ -357,13 +382,48 @@ export function PersonalAssistantHeader(props: {
           </Animated.View>
 
           <View
-            className="items-end justify-center"
+            className="flex-row items-center justify-end gap-1"
             style={{
-              width: slotSize,
+              minWidth: slotSize,
               height: slotSize,
               alignSelf: compact ? "center" : "flex-start",
             }}
           >
+            {assistant?.onToggleChatSearch ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={pcopy.searchChat}
+                hitSlop={4}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  assistant.onToggleChatSearch?.();
+                }}
+                className="items-center justify-center active:scale-95 active:opacity-70"
+                style={{ width: circleSize, height: circleSize }}
+              >
+                <View
+                  className="items-center justify-center rounded-full"
+                  style={{
+                    width: circleSize,
+                    height: circleSize,
+                    backgroundColor: assistant.chatSearchOpen
+                      ? personalTheme.foreground
+                      : personalTheme.controlFill,
+                    borderWidth: 1,
+                    borderColor: personalTheme.controlBorder,
+                  }}
+                >
+                  <SymbolView
+                    name="magnifyingglass"
+                    size={Math.max(15, iconSize - 2)}
+                    tintColorClassName={
+                      assistant.chatSearchOpen ? "accent-background" : "accent-foreground"
+                    }
+                    type="monochrome"
+                  />
+                </View>
+              </Pressable>
+            ) : null}
             <Menu
               accessibilityLabel={gt`More actions`}
               actions={menuActions}

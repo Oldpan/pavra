@@ -83,8 +83,10 @@ import { decidePlan, listPlans, proposePlan } from "./goalPlans.ts";
 import * as PavraPlanning from "./PavraPlanning.ts";
 import { markGoalsDue, projectGoals, retainGoalReminders } from "./goalTracking.ts";
 import { editorChat, editorId, pageFile, type Page, type Space } from "./journalStore.ts";
+import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
 import { memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
+import { taskHandoffStore } from "./taskHandoffStore.ts";
 
 export class PavraAssistant extends Context.Service<
   PavraAssistant,
@@ -100,6 +102,7 @@ export class PavraAssistant extends Context.Service<
       | "pavraWorkspace"
       | "pavraJournal"
       | "pavraMemory"
+      | "pavraProactive"
       | "pavraAssistantModelSettings"
     >;
     readonly resolve: (
@@ -134,6 +137,7 @@ export class PavraAssistant extends Context.Service<
       proposalEditor?: ThreadId,
     ) => Effect.Effect<boolean, OrchestrationDispatchCommandError>;
     readonly displayName?: () => Effect.Effect<string>;
+    readonly notifyChatActivity?: (threadId: ThreadId) => Effect.Effect<void>;
   }
 >()("t3/pavra/PavraAssistant") {}
 
@@ -224,6 +228,8 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const network = yield* Effect.promise(() => readNetwork(config.stateDir));
   const workspaceStore = assistantWorkspaceStore(config.stateDir);
+  const seenStore = chatSeenStore(config.stateDir);
+  const handoffStore = taskHandoffStore(config.stateDir);
   const goalHint = DueHint.make();
   const workspaceChanges = yield* PubSub.sliding<WorkspaceBroadcast>(64);
   let workspaceSeq = 0;
@@ -703,16 +709,24 @@ export const make = Effect.gen(function* () {
   });
 
   // Untraced: per-snapshot projection inside subscribeWorkspace.
-  const visibleSideChats = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
+  const visibleSideChatShells = Effect.fnUntraced(function* (
+    binding: Binding,
+    stored: StoredWorkspace,
+  ) {
     const threadIds = stored.chats.map((chat) => chat.threadId).filter(isValidSideChatId);
-    const visible = new Set<ThreadId>();
+    const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
     if (threadIds.length) {
       const snapshot = yield* threads.getShellSnapshot({ threadIds });
       for (const shell of [...snapshot.threads, ...snapshot.archivedThreads]) {
-        if (isValidSideChatShell(binding, shell)) visible.add(shell.id);
+        if (isValidSideChatShell(binding, shell)) shells.set(shell.id, shell);
       }
     }
-    return visible;
+    return shells;
+  });
+
+  const visibleSideChats = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
+    const shells = yield* visibleSideChatShells(binding, stored);
+    return new Set(shells.keys());
   });
 
   // Use the same ownership view for manual edits, agent proposals and scheduling.
@@ -742,7 +756,19 @@ export const make = Effect.gen(function* () {
   });
 
   const projectWorkspace = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
-    const visible = yield* visibleSideChats(binding, stored);
+    const shells = yield* visibleSideChatShells(binding, stored);
+    const visible = new Set(shells.keys());
+    const [seenState, handoffState] = yield* Effect.all([
+      Effect.tryPromise({
+        try: () => seenStore.read(binding.id),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null)),
+      Effect.tryPromise({
+        try: () => handoffStore.read(binding.id),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null)),
+    ]);
+    const seenMap = seenState ? buildChatSeenMap(seenState) : new Map<ThreadId, string>();
     const editors = new Map(
       stored.spaces.map((space) => [space.id, sideChatThreadId(editorId(binding, space))]),
     );
@@ -752,6 +778,7 @@ export const make = Effect.gen(function* () {
       mainThreadId: binding.threadId,
       goalTracking: true,
       goalReorder: true,
+      ...(handoffState ? { workerHandoffMode: handoffState.defaultHandoffMode } : {}),
       displayName: stored.displayName,
       preferences: stored.preferences,
       reactions: stored.reactions,
@@ -763,14 +790,40 @@ export const make = Effect.gen(function* () {
       })),
       chats: stored.chats
         .filter((chat) => visible.has(chat.threadId))
-        .map(({ threadId, spaceId, title, archived, updatedAt }) => ({
-          threadId,
-          spaceId,
-          title,
-          archived,
-          updatedAt,
-          ...(spaceId && editors.get(spaceId) === threadId ? { pageEditor: true as const } : {}),
-        })),
+        .map(({ threadId, spaceId, title, archived, updatedAt }) => {
+          const shell = shells.get(threadId);
+          const runCompletedAt = shell?.latestRunCompletedAt
+            ? DateTime.toEpochMillis(shell.latestRunCompletedAt)
+            : 0;
+          const visibleMsgAt = shell?.latestVisibleMessage?.updatedAt
+            ? DateTime.toEpochMillis(shell.latestVisibleMessage.updatedAt)
+            : 0;
+          const latestMs = Math.max(runCompletedAt, visibleMsgAt);
+          const latestActivityAt =
+            latestMs > 0 ? DateTime.formatIso(DateTime.makeUnsafe(latestMs)) : null;
+          const unreadState = computeSideChatUnread({
+            archived,
+            chatUpdatedAt: updatedAt,
+            seenAt: seenMap.get(threadId),
+            latestActivityAt,
+            latestMessageRole:
+              shell?.latestVisibleMessage?.role === "user"
+                ? "user"
+                : shell?.latestVisibleMessage?.role === "assistant"
+                  ? "assistant"
+                  : null,
+          });
+          return {
+            threadId,
+            spaceId,
+            title,
+            archived,
+            updatedAt,
+            ...(spaceId && editors.get(spaceId) === threadId ? { pageEditor: true as const } : {}),
+            ...(unreadState.unread ? { unread: true as const, unreadCount: 1 } : {}),
+            ...(unreadState.lastActivityAt ? { lastActivityAt: unreadState.lastActivityAt } : {}),
+          };
+        }),
       goals: retainGoalReminders(stored.goals, binding.threadId, visible),
       saved: stored.saved,
     };
@@ -940,10 +993,31 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      if (change.action === "markChatSeen") {
+        if (
+          change.targetThreadId !== binding.threadId &&
+          !(yield* isValidRegisteredSideChat(binding, current, change.targetThreadId))
+        ) {
+          return yield* failed("Only active assistant chats can be marked as seen.");
+        }
+        const seenAt = change.seenAt ?? DateTime.formatIso(yield* DateTime.now);
+        const changed = yield* files(() =>
+          seenStore.markSeen(binding.id, change.targetThreadId, seenAt),
+        );
+        if (changed) yield* publishWorkspace(binding, current);
+        return;
+      }
+
       if (input.revision !== current.revision) {
         return yield* failed(
           "The personal workspace changed on another device. Reload and try again.",
         );
+      }
+
+      if (change.action === "setWorkerHandoffMode") {
+        yield* files(() => handoffStore.setDefaultMode(binding.id, change.mode));
+        yield* publishWorkspace(binding, current);
+        return;
       }
 
       if (
@@ -1321,6 +1395,18 @@ export const make = Effect.gen(function* () {
     }
     return "Pavra";
   });
+  const notifyChatActivity = Effect.fnUntraced(function* (_threadId: ThreadId) {
+    if (network?.role === "member") return;
+    const binding = yield* resolve("personal").pipe(Effect.option);
+    if (Option.isNone(binding)) return;
+    const stored = yield* Effect.tryPromise({
+      try: () => workspaceStore.read(binding.value),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (!stored) return;
+    yield* publishWorkspace(binding.value, stored);
+  });
+
   return PavraAssistant.of({
     plan,
     request,
@@ -1333,6 +1419,7 @@ export const make = Effect.gen(function* () {
     updateWorkspace,
     commitPage,
     displayName,
+    notifyChatActivity,
     features: () => ({
       ...(network?.role === "member"
         ? {}
@@ -1341,6 +1428,7 @@ export const make = Effect.gen(function* () {
             pavraWorkspace: true as const,
             pavraJournal: true as const,
             pavraMemory: true as const,
+            pavraProactive: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
           }),
       ...(network?.role === "coordinator"

@@ -159,6 +159,9 @@ export function changeJournal(
       if (next === "unchanged") return unchanged;
       return { local: next, common };
     }
+    case "setFeedBrief":
+    case "regenerateFeed":
+      return unchanged;
   }
 }
 

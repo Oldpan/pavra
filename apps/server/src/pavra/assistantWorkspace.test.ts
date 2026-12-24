@@ -1120,6 +1120,7 @@ it.effect(
         mainThreadId: opened.threadId,
         goalTracking: true,
         goalReorder: true,
+        workerHandoffMode: "immediate",
         tracking: { threadId: opened.threadId, watches: [], checks: [], suggestions: [] },
         results: { threadId: opened.threadId, items: [] },
         activity: { threadId: opened.threadId, proposals: [], events: [], links: [] },

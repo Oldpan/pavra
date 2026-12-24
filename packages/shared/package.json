@@ -16,6 +16,7 @@
     "./pavra/delivery": "./src/pavra/delivery.ts",
     "./pavra/journalCopy": "./src/pavra/journalCopy.ts",
     "./pavra/memoryCopy": "./src/pavra/memoryCopy.ts",
+    "./pavra/proactiveCopy": "./src/pavra/proactiveCopy.ts",
     "./pavra/results": "./src/pavra/results.ts",
     "./pavra/news": "./src/pavra/news.ts",
     "./pavra/spacePage": "./src/pavra/spacePage.ts",

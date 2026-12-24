@@ -1,6 +1,9 @@
+import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
 import {
+  buildGoalProgressSummary,
   goalTrackingFor,
   watchSignature,
   hasWatchConflict,
@@ -20,9 +23,16 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraGoalCheck, PavraGoalEvent, PavraWorkResult } from "@t3tools/contracts";
+import type {
+  PavraGoalCheck,
+  PavraGoalEvent,
+  PavraTaskSummary,
+  PavraWorkResult,
+} from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
@@ -68,8 +78,12 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
+import { projectEnvironment } from "~/state/projects";
 import { GoalProgressBadge, GoalScheduleEditor } from "./AssistantGoals";
 import { GoalLinkedTasks } from "./AssistantGoalTasks";
+
+const NO_TASKS: readonly PavraTaskSummary[] = [];
+const IDLE_TASKS_ATOM = Atom.make(AsyncResult.success(NO_TASKS));
 
 function ResultIcon({ kind }: { readonly kind: PavraWorkResult["kind"] }) {
   if (kind === "report")
@@ -115,9 +129,15 @@ export function AssistantGoalDetailDialog({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const acopy = pavraActivityCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const locale = useFormattingLocale();
   const nowMs = Date.parse(useNowMinute() + ":00Z");
+  const tasksProgress = useAtomValue(
+    session.tasksSupported ? projectEnvironment.pavraTasksAtom(session.threadRef) : IDLE_TASKS_ATOM,
+  );
+  const tasks =
+    session.tasksSupported && tasksProgress._tag === "Success" ? tasksProgress.value : NO_TASKS;
 
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -159,6 +179,7 @@ export function AssistantGoalDetailDialog({
 
   const tracking = goalTrackingFor(session, goal.id);
   const { watch, latest, checks, results, events, children, canChange } = tracking;
+  const briefing = buildGoalProgressSummary({ goal, tracking, tasks });
   const archived = session.workspace.chats.some(
     (chat) => chat.threadId === session.threadRef.threadId && chat.archived,
   );
@@ -381,6 +402,122 @@ export function AssistantGoalDetailDialog({
                 </p>
               )}
             </div>
+            {/* Deterministic Goal Progress Summary Card (0 LLM calls) */}
+            <section
+              aria-label={pcopy.goalBriefingTitle}
+              className="rounded-xl border border-border/70 bg-muted/20 p-3 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">{pcopy.goalBriefingTitle}</span>
+                {briefing.verdict === "completed" ? (
+                  <Badge size="sm" variant="secondary">
+                    {pcopy.goalBriefingCompleted}
+                  </Badge>
+                ) : briefing.verdict === "unchecked" ? (
+                  <span className="text-muted-foreground">{pcopy.goalBriefingUnchecked}</span>
+                ) : (
+                  <GoalProgressBadge progress={briefing.verdict} />
+                )}
+              </div>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-2">
+                  <div className="text-2xs text-muted-foreground">{pcopy.goalBriefingSubgoals}</div>
+                  <div className="mt-0.5 font-medium tabular-nums text-foreground">
+                    {briefing.subgoals.total > 0
+                      ? `${briefing.subgoals.done} / ${briefing.subgoals.total} (${briefing.subgoals.percent}%)`
+                      : "0 / 0"}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border/60 bg-background/70 px-2.5 py-2">
+                  <div className="text-2xs text-muted-foreground">
+                    {pcopy.goalBriefingNextReminder}
+                  </div>
+                  <div className="mt-0.5 font-medium text-foreground">
+                    {briefing.upcomingReminderAt ? (
+                      <TimelineRowTimestamp
+                        alwaysVisible
+                        createdAt={briefing.upcomingReminderAt}
+                        timestampFormat={timestampFormat}
+                      />
+                    ) : (
+                      (reminder ?? pcopy.goalBriefingNoReminder)
+                    )}
+                  </div>
+                </div>
+              </div>
+              {briefing.evidence.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                  <span>{pcopy.goalBriefingLatestCheck}:</span>
+                  {briefing.checkedAt && (
+                    <TimelineRowTimestamp
+                      alwaysVisible
+                      createdAt={briefing.checkedAt}
+                      timestampFormat={timestampFormat}
+                    />
+                  )}
+                  {briefing.evidence.map((ev) => (
+                    <Badge
+                      key={`${ev.kind}:${ev.count ?? ev.completed ?? 0}`}
+                      size="sm"
+                      variant={
+                        ev.tone === "danger"
+                          ? "error"
+                          : ev.tone === "warning"
+                            ? "warning"
+                            : "secondary"
+                      }
+                    >
+                      {tcopy[ev.kind]}{" "}
+                      {ev.kind === "children"
+                        ? `${ev.completed}/${ev.total}`
+                        : ev.count !== undefined
+                          ? ev.count
+                          : ""}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              <div className="mt-2 border-t border-border/60 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-2xs font-medium text-muted-foreground">
+                    {pcopy.goalBriefingLinkedWorkers} ({briefing.linkedTasks.total})
+                  </span>
+                  {briefing.linkedTasks.total > 0 && (
+                    <span className="text-2xs text-muted-foreground tabular-nums">
+                      {briefing.linkedTasks.active} {pcopy.goalBriefingActiveTasks} ·{" "}
+                      {briefing.linkedTasks.completed} {pcopy.goalBriefingDoneTasks}
+                      {briefing.linkedTasks.waiting > 0
+                        ? ` · ${briefing.linkedTasks.waiting} ${pcopy.goalBriefingWaitingTasks}`
+                        : ""}
+                      {briefing.linkedTasks.failed > 0
+                        ? ` · ${briefing.linkedTasks.failed} ${pcopy.goalBriefingFailedTasks}`
+                        : ""}
+                    </span>
+                  )}
+                </div>
+                {briefing.linkedTasks.recent.length === 0 ? (
+                  <p className="mt-1 text-muted-foreground">{pcopy.goalBriefingNoTasks}</p>
+                ) : (
+                  <ul className="mt-1.5 m-0 flex list-none flex-col gap-1 p-0">
+                    {briefing.linkedTasks.recent.map((task) => (
+                      <li
+                        key={task.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-background/70 px-2 py-1"
+                      >
+                        <span className="min-w-0 flex-1 truncate text-foreground">
+                          {task.workerName ? `@${task.workerName} · ` : ""}
+                          {task.title}
+                        </span>
+                        <span className="shrink-0 text-2xs text-muted-foreground">
+                          {pavraTaskStatusLabel(task.status, m)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </section>
+
             {(goal.detail || goal.source || session.draft) && (
               <section className="flex min-w-0 flex-col gap-2.5">
                 {goal.detail && (

@@ -669,6 +669,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         "constraints",
         "content",
         "expectedRevision",
+        "handoffMode",
         "machineId",
         "model",
         "projectId",

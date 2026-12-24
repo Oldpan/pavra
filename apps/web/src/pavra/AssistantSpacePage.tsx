@@ -1,18 +1,29 @@
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   resolveActiveSpacePage,
   resolveOpenEditorThreadId,
   type PendingSpacePageReturn,
 } from "@t3tools/client-runtime/pavra/journal";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
-import { checklistProgress, pageRows, togglePageRow } from "@t3tools/shared/pavra/spacePage";
+import {
+  buildSpaceSectionEditPrompt,
+  checklistProgress,
+  pageRows,
+  pageSections,
+  togglePageRow,
+  type PageRow,
+  type PageSection,
+} from "@t3tools/shared/pavra/spacePage";
 import type { AssistantSession, AssistantSpace } from "@t3tools/client-runtime/pavra/workspace";
 import {
   PAVRA_PAGE_CHARS,
   type PavraSpacePage,
   type PavraSpacePageChange,
+  type ThreadId,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -31,7 +42,16 @@ import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { CheckboxMark } from "~/components/ui/checkbox";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
+import { useComposerDraftStore } from "~/composerDraftStore";
 import { useClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
@@ -58,17 +78,181 @@ export function SpacePagePreview({
   maxRows,
   disabled = false,
   onToggleCheck,
+  onEditSection,
 }: {
   readonly content: string;
   readonly maxRows?: number;
   readonly disabled?: boolean;
   readonly onToggleCheck?: (rowIndex: number) => void;
+  readonly onEditSection?: (section: PageSection) => void;
 }) {
   const pageId = useId();
+  const pcopy = pavraProactiveCopy(useMessages());
   const allRows = pageRows(content);
   const { total, done } = checklistProgress(allRows);
   const rows = maxRows === undefined ? allRows : allRows.slice(0, maxRows);
   if (rows.length === 0) return null;
+
+  const renderRow = (row: PageRow) => {
+    if (row.type === "heading") {
+      return (
+        <h4
+          key={row.index}
+          dir="auto"
+          className="mt-3 px-1 text-base font-semibold tracking-tight text-foreground wrap-anywhere first:mt-0"
+        >
+          {row.text}
+        </h4>
+      );
+    }
+    if (row.type === "choice") {
+      const label = (
+        <span dir="auto" className="min-w-0 flex-1 text-sm leading-relaxed wrap-anywhere">
+          {row.text}
+        </span>
+      );
+      if (!onToggleCheck) {
+        return (
+          <div key={row.index} className="flex items-start gap-2.5 px-1.5 py-1">
+            <span className="shrink-0 text-muted-foreground">{row.checked ? "◉" : "○"}</span>
+            {label}
+          </div>
+        );
+      }
+      return (
+        <label
+          key={row.index}
+          className="flex min-h-9 cursor-pointer items-start gap-2.5 rounded-lg px-1.5 py-1.5 hover:bg-accent/60 has-disabled:cursor-not-allowed has-disabled:opacity-64 pointer-coarse:min-h-11"
+        >
+          <input
+            type="radio"
+            className="mt-1 size-4 shrink-0 accent-primary"
+            name={pageId + "-" + row.group}
+            checked={row.checked}
+            disabled={disabled}
+            onChange={() => onToggleCheck(row.index)}
+          />
+          {label}
+        </label>
+      );
+    }
+    if (row.type === "check") {
+      if (onToggleCheck) {
+        return (
+          <button
+            key={row.index}
+            type="button"
+            role="checkbox"
+            aria-checked={row.checked}
+            disabled={disabled}
+            onClick={() => onToggleCheck(row.index)}
+            className="flex min-h-9 w-full cursor-pointer items-start gap-2.5 rounded-lg px-1.5 py-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-64"
+          >
+            <span className="mt-0.5 shrink-0">
+              <CheckboxMark checked={row.checked} />
+            </span>
+            <span
+              dir="auto"
+              className={cn(
+                "min-w-0 flex-1 text-sm leading-relaxed wrap-anywhere",
+                row.checked && "text-muted-foreground line-through",
+              )}
+            >
+              {row.text}
+            </span>
+          </button>
+        );
+      }
+      return (
+        <div key={row.index} className="flex items-start gap-2.5 px-1.5 py-1">
+          <span className="mt-0.5 shrink-0">
+            <CheckboxMark checked={row.checked} />
+          </span>
+          <span
+            dir="auto"
+            className={cn(
+              "min-w-0 flex-1 text-sm leading-relaxed wrap-anywhere",
+              row.checked && "text-muted-foreground line-through",
+            )}
+          >
+            {row.text}
+          </span>
+        </div>
+      );
+    }
+    if (row.type === "bullet") {
+      return (
+        <div
+          key={row.index}
+          className="flex items-start gap-2.5 px-1.5 py-0.5 text-sm leading-relaxed"
+        >
+          <span
+            aria-hidden
+            className="mt-2 size-1.5 shrink-0 rounded-full bg-muted-foreground/70"
+          />
+          <span dir="auto" className="min-w-0 flex-1 wrap-anywhere text-foreground/90">
+            {row.text}
+          </span>
+        </div>
+      );
+    }
+    return (
+      <p
+        key={row.index}
+        dir="auto"
+        className="px-1 py-0.5 text-sm leading-relaxed text-foreground/90 wrap-anywhere"
+      >
+        {row.text}
+      </p>
+    );
+  };
+
+  if (onEditSection && maxRows === undefined) {
+    const sections = pageSections(content);
+    return (
+      <div className="flex flex-col gap-2">
+        {total > 1 && (
+          <div className="flex items-center gap-3 px-1 py-1.5 text-xs text-muted-foreground tabular-nums">
+            <div className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-foreground/10">
+              <div
+                className="h-full rounded-full bg-primary"
+                style={{ width: (100 * done) / total + "%" }}
+              />
+            </div>
+            <span>
+              {done} / {total}
+            </span>
+          </div>
+        )}
+        {sections.map((section) => (
+          <div
+            key={section.id}
+            className="group rounded-xl border border-transparent p-1.5 transition-colors hover:border-border/70 hover:bg-muted/20"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1 flex flex-col gap-1">
+                {section.rows.map(renderRow)}
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost-muted"
+                disabled={disabled}
+                aria-label={
+                  section.heading ? `${pcopy.editSection}: ${section.heading}` : pcopy.editSection
+                }
+                className="shrink-0"
+                onClick={() => onEditSection(section)}
+              >
+                <PencilIcon aria-hidden className="size-3" />
+                <span className="hidden sm:inline">{pcopy.editSection}</span>
+              </Button>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-1">
@@ -85,119 +269,7 @@ export function SpacePagePreview({
           </span>
         </div>
       )}
-      {rows.map((row) => {
-        if (row.type === "heading") {
-          return (
-            <h4
-              key={row.index}
-              dir="auto"
-              className="mt-3 px-1 text-base font-semibold tracking-tight text-foreground wrap-anywhere first:mt-0"
-            >
-              {row.text}
-            </h4>
-          );
-        }
-        if (row.type === "choice") {
-          const label = (
-            <span dir="auto" className="min-w-0 flex-1 text-sm leading-relaxed wrap-anywhere">
-              {row.text}
-            </span>
-          );
-          if (!onToggleCheck) {
-            return (
-              <div key={row.index} className="flex items-start gap-2.5 px-1.5 py-1">
-                <span className="shrink-0 text-muted-foreground">{row.checked ? "◉" : "○"}</span>
-                {label}
-              </div>
-            );
-          }
-          return (
-            <label
-              key={row.index}
-              className="flex min-h-9 cursor-pointer items-start gap-2.5 rounded-lg px-1.5 py-1.5 hover:bg-accent/60 has-disabled:cursor-not-allowed has-disabled:opacity-64 pointer-coarse:min-h-11"
-            >
-              <input
-                type="radio"
-                className="mt-1 size-4 shrink-0 accent-primary"
-                name={pageId + "-" + row.group}
-                checked={row.checked}
-                disabled={disabled}
-                onChange={() => onToggleCheck(row.index)}
-              />
-              {label}
-            </label>
-          );
-        }
-        if (row.type === "check") {
-          if (onToggleCheck) {
-            return (
-              <button
-                key={row.index}
-                type="button"
-                role="checkbox"
-                aria-checked={row.checked}
-                disabled={disabled}
-                onClick={() => onToggleCheck(row.index)}
-                className="flex min-h-9 w-full cursor-pointer items-start gap-2.5 rounded-lg px-1.5 py-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-64"
-              >
-                <span className="mt-0.5 shrink-0">
-                  <CheckboxMark checked={row.checked} />
-                </span>
-                <span
-                  dir="auto"
-                  className={cn(
-                    "min-w-0 flex-1 text-sm leading-relaxed wrap-anywhere",
-                    row.checked && "text-muted-foreground line-through",
-                  )}
-                >
-                  {row.text}
-                </span>
-              </button>
-            );
-          }
-          return (
-            <div key={row.index} className="flex items-start gap-2.5 px-1.5 py-1">
-              <span className="mt-0.5 shrink-0">
-                <CheckboxMark checked={row.checked} />
-              </span>
-              <span
-                dir="auto"
-                className={cn(
-                  "min-w-0 flex-1 text-sm leading-relaxed wrap-anywhere",
-                  row.checked && "text-muted-foreground line-through",
-                )}
-              >
-                {row.text}
-              </span>
-            </div>
-          );
-        }
-        if (row.type === "bullet") {
-          return (
-            <div
-              key={row.index}
-              className="flex items-start gap-2.5 px-1.5 py-0.5 text-sm leading-relaxed"
-            >
-              <span
-                aria-hidden
-                className="mt-2 size-1.5 shrink-0 rounded-full bg-muted-foreground/70"
-              />
-              <span dir="auto" className="min-w-0 flex-1 wrap-anywhere text-foreground/90">
-                {row.text}
-              </span>
-            </div>
-          );
-        }
-        return (
-          <p
-            key={row.index}
-            dir="auto"
-            className="px-1 py-0.5 text-sm leading-relaxed text-foreground/90 wrap-anywhere"
-          >
-            {row.text}
-          </p>
-        );
-      })}
+      {rows.map(renderRow)}
     </div>
   );
 }
@@ -513,11 +585,66 @@ function SpacePageFullView({
   const gt = useGT();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const pcopy = pavraProactiveCopy(m);
 
   const [editorState, setEditorState] = useState<EditorState | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState<RestoreConfirmState | null>(null);
+  const [pendingSectionDraft, setPendingSectionDraft] = useState<{
+    readonly targetThreadId: ThreadId;
+    readonly existingPrompt: string;
+    readonly nextPrompt: string;
+  } | null>(null);
+
+  const applySectionDraft = (
+    targetThreadId: ThreadId,
+    prompt: string,
+    mode: "replace" | "append",
+    existingPrompt = "",
+  ) => {
+    const targetRef = scopeThreadRef(session.threadRef.environmentId, targetThreadId);
+    const finalPrompt =
+      mode === "append" && existingPrompt.trim()
+        ? `${existingPrompt.trimEnd()}\n\n${prompt}`
+        : prompt;
+    useComposerDraftStore.getState().setPrompt(targetRef, finalPrompt);
+    setPendingSectionDraft(null);
+    session.openChat(targetThreadId);
+  };
+
+  const handleEditSection = async (section: PageSection) => {
+    if (!page || busy) return;
+    const prompt = buildSpaceSectionEditPrompt({
+      spaceTitle: space.title,
+      section,
+      promptTemplate: {
+        withHeading: (spaceTitle, heading, snippet) =>
+          `${pcopy.editSectionPromptPrefix} (${spaceTitle} / ${heading}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pcopy.editSectionPromptAsk} `,
+        withoutHeading: (spaceTitle, snippet) =>
+          `${pcopy.editSectionPromptPrefix} (${spaceTitle}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pcopy.editSectionPromptAsk} `,
+      },
+    });
+    let targetThreadId = page.editorThreadId && !page.editorArchived ? page.editorThreadId : null;
+    if (!targetThreadId) {
+      const opened = await onSubmitChange(page.revision, { action: "openEditor" });
+      if (!opened) return;
+      targetThreadId = resolveOpenEditorThreadId(opened, space.id);
+    }
+    if (!targetThreadId) return;
+    const targetRef = scopeThreadRef(session.threadRef.environmentId, targetThreadId);
+    const existingPrompt =
+      useComposerDraftStore.getState().draftsByThreadKey[scopedThreadKey(targetRef)]?.prompt ?? "";
+    if (existingPrompt.trim().length > 0) {
+      setPendingSectionDraft({
+        targetThreadId,
+        existingPrompt,
+        nextPrompt: prompt,
+      });
+      return;
+    }
+    applySectionDraft(targetThreadId, prompt, "replace");
+  };
 
   const currentVersion = page?.versions[0] ?? null;
   const previewedVersion =
@@ -859,7 +986,58 @@ function SpacePageFullView({
                     content={currentVersion.content}
                     disabled={busy}
                     onToggleCheck={(rowIndex) => void toggleCurrentCheck(rowIndex)}
+                    onEditSection={(section) => void handleEditSection(section)}
                   />
+                  {pendingSectionDraft && (
+                    <Dialog
+                      open
+                      onOpenChange={(open) => {
+                        if (!open) setPendingSectionDraft(null);
+                      }}
+                    >
+                      <DialogPopup className="sm:max-w-md">
+                        <DialogHeader>
+                          <DialogTitle>{pcopy.editSectionDraftTitle}</DialogTitle>
+                          <DialogDescription>{pcopy.editSectionDraftMessage}</DialogDescription>
+                        </DialogHeader>
+                        <DialogFooter>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setPendingSectionDraft(null)}
+                          >
+                            {copy.cancel}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              applySectionDraft(
+                                pendingSectionDraft.targetThreadId,
+                                pendingSectionDraft.nextPrompt,
+                                "replace",
+                              )
+                            }
+                          >
+                            {pcopy.replaceDraft}
+                          </Button>
+                          <Button
+                            size="sm"
+                            onClick={() =>
+                              applySectionDraft(
+                                pendingSectionDraft.targetThreadId,
+                                pendingSectionDraft.nextPrompt,
+                                "append",
+                                pendingSectionDraft.existingPrompt,
+                              )
+                            }
+                          >
+                            {pcopy.appendToDraft}
+                          </Button>
+                        </DialogFooter>
+                      </DialogPopup>
+                    </Dialog>
+                  )}
                 </section>
               ) : (
                 <div className="rounded-2xl border border-border/70 bg-muted/20 p-4">

@@ -31,6 +31,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.pavraAuthorizeDelivery]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraReadMemberDelivery]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraUpdateJournal]: AuthOrchestrationOperateScope,
+  [WS_METHODS.pavraMemoryCommand]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraUpdateSpacePage]: AuthOrchestrationOperateScope,
   [WS_METHODS.pavraTaskDetails]: AuthOrchestrationReadScope,
   [WS_METHODS.pavraWorkOverview]: AuthOrchestrationReadScope,
@@ -197,6 +198,8 @@ export function clientRpcRequiredScopes(
     method === WS_METHODS.pavraReadMemberDelivery ||
     method === WS_METHODS.pavraSubscribeJournal ||
     method === WS_METHODS.pavraUpdateJournal ||
+    method === WS_METHODS.pavraSubscribeMemory ||
+    method === WS_METHODS.pavraMemoryCommand ||
     method === WS_METHODS.pavraSubscribeSpacePage ||
     method === WS_METHODS.pavraUpdateSpacePage ||
     method === WS_METHODS.pavraSubscribeTasks ||

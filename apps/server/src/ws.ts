@@ -305,6 +305,7 @@ import * as PavraFamilyGateway from "./pavra/PavraFamilyGateway.ts";
 import * as PavraFamilyGatewayBridge from "./pavra/PavraFamilyGatewayBridge.ts";
 import * as PavraFleet from "./pavra/PavraFleet.ts";
 import { PavraJournalService } from "./pavra/PavraJournalService.ts";
+import { PavraMemoryService } from "./pavra/PavraMemoryService.ts";
 import { PavraRoutines } from "./pavra/PavraRoutines.ts";
 import { PavraDeliveries } from "./pavra/PavraDeliveries.ts";
 import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
@@ -1363,6 +1364,8 @@ const PAVRA_WS_RPC_TAGS = [
   WS_METHODS.pavraFetchDelivery,
   WS_METHODS.pavraSubscribeJournal,
   WS_METHODS.pavraUpdateJournal,
+  WS_METHODS.pavraSubscribeMemory,
+  WS_METHODS.pavraMemoryCommand,
   WS_METHODS.pavraSubscribeSpacePage,
   WS_METHODS.pavraUpdateSpacePage,
   WS_METHODS.pavraSubscribeTasks,
@@ -3668,6 +3671,7 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
       const pavraFamilyGatewayBridge = yield* PavraFamilyGatewayBridge.PavraFamilyGatewayBridge;
       const pavraFleet = yield* PavraFleet.PavraFleet;
       const journal = yield* PavraJournalService;
+      const pavraMemory = yield* PavraMemoryService;
       const routines = yield* PavraRoutines;
       const deliveries = yield* PavraDeliveries;
       const pavraTasks = yield* PavraTaskEngine.PavraTaskEngine;
@@ -3735,6 +3739,14 @@ export const makeLayerPavraWsRpc = (options?: { readonly isLocalSession?: boolea
           ).pipe(Stream.mapError(taskDispatchError)),
         [WS_METHODS.pavraUpdateJournal]: (input) =>
           startup.enqueueCommand(journal.update(input)).pipe(Effect.mapError(taskDispatchError)),
+        [WS_METHODS.pavraSubscribeMemory]: ({ threadId }) =>
+          Stream.unwrap(
+            startup.awaitCommandReady.pipe(Effect.as(pavraMemory.subscribe(threadId))),
+          ).pipe(Stream.mapError(taskDispatchError)),
+        [WS_METHODS.pavraMemoryCommand]: (input) =>
+          startup
+            .enqueueCommand(pavraMemory.command(input))
+            .pipe(Effect.mapError(taskDispatchError)),
         [WS_METHODS.pavraSubscribeSpacePage]: ({ threadId, spaceId }) =>
           Stream.unwrap(
             startup.awaitCommandReady.pipe(Effect.as(journal.subscribePage(threadId, spaceId))),

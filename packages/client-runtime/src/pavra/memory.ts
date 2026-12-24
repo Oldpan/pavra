@@ -1,0 +1,162 @@
+import type {
+  PavraDreamOutcome,
+  PavraMemoryActor,
+  PavraMemoryClaimKind,
+  PavraMemoryEvidenceHandle,
+  PavraMemoryForgetLocationKind,
+  PavraRetrievalConfigInput,
+  PavraRetrievalConfigPublic,
+  PavraSource,
+  ServerConfig,
+} from "@t3tools/contracts";
+import type { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
+
+type MemoryCopy = ReturnType<typeof pavraMemoryCopy>;
+
+export function isPavraMemorySupported(
+  config: Pick<ServerConfig, "pavraMemory" | "pavraNode" | "pavraMachine"> | null | undefined,
+): boolean {
+  return (
+    config?.pavraMemory === true &&
+    config.pavraNode === undefined &&
+    config.pavraMachine?.role !== "member"
+  );
+}
+
+export function memoryActorLabel(actor: PavraMemoryActor, copy: MemoryCopy): string {
+  switch (actor) {
+    case "user":
+      return copy.actorUser;
+    case "dreaming":
+      return copy.actorDreaming;
+    case "forget":
+      return copy.actorForget;
+    case "rollback":
+      return copy.actorRollback;
+    case "import":
+      return copy.actorImport;
+  }
+}
+
+export function memoryClaimKindLabel(kind: PavraMemoryClaimKind, copy: MemoryCopy): string {
+  switch (kind) {
+    case "fact":
+      return copy.kindFact;
+    case "event":
+      return copy.kindEvent;
+    case "correction":
+      return copy.kindCorrection;
+    case "preference":
+      return copy.kindPreference;
+    case "boundary":
+      return copy.kindBoundary;
+  }
+}
+
+export function memoryDreamOutcomeLabel(outcome: PavraDreamOutcome, copy: MemoryCopy): string {
+  switch (outcome) {
+    case "committed":
+      return copy.outcomeCommitted;
+    case "conflict_queued":
+      return copy.outcomeConflictQueued;
+    case "no_signal":
+      return copy.outcomeNoSignal;
+    case "paused":
+      return copy.outcomePaused;
+    case "model_unavailable":
+      return copy.outcomeModelUnavailable;
+    case "failed":
+      return copy.outcomeFailed;
+  }
+}
+
+export function memoryForgetLocationLabel(
+  location: PavraMemoryForgetLocationKind,
+  copy: MemoryCopy,
+): string {
+  switch (location) {
+    case "memory_line":
+      return copy.locationMemoryLine;
+    case "claim":
+      return copy.locationClaim;
+    case "private_note":
+      return copy.locationPrivateNote;
+    case "home_note":
+      return copy.locationHomeNote;
+    case "shared_summary":
+      return copy.locationSharedSummary;
+    case "pending_conflict":
+      return copy.locationConflict;
+  }
+}
+
+export function evidenceToPavraSource(handle: PavraMemoryEvidenceHandle): PavraSource | null {
+  if (handle.sourceKind === "message" && handle.threadId && handle.messageId) {
+    return { kind: "message", threadId: handle.threadId, messageId: handle.messageId };
+  }
+  if (handle.sourceKind === "task" && handle.taskId) {
+    return { kind: "task", taskId: handle.taskId };
+  }
+  return null;
+}
+
+export function toggleForgetTargetId(
+  selected: readonly string[],
+  targetId: string,
+): readonly string[] {
+  return selected.includes(targetId)
+    ? selected.filter((id) => id !== targetId)
+    : [...selected, targetId];
+}
+
+export interface RetrievalEndpointDraft {
+  readonly enabled: boolean;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey: string;
+  readonly hasApiKey: boolean;
+  readonly clearApiKey: boolean;
+}
+
+export interface RetrievalConfigDraft {
+  readonly embedding: RetrievalEndpointDraft;
+  readonly rerank: RetrievalEndpointDraft;
+}
+
+export function buildRetrievalDraft(config: PavraRetrievalConfigPublic): RetrievalConfigDraft {
+  return {
+    embedding: {
+      enabled: config.embedding.enabled,
+      baseUrl: config.embedding.baseUrl,
+      model: config.embedding.model,
+      apiKey: "",
+      hasApiKey: config.embedding.hasApiKey,
+      clearApiKey: false,
+    },
+    rerank: {
+      enabled: config.rerank.enabled,
+      baseUrl: config.rerank.baseUrl,
+      model: config.rerank.model,
+      apiKey: "",
+      hasApiKey: config.rerank.hasApiKey,
+      clearApiKey: false,
+    },
+  };
+}
+
+export function toRetrievalConfigInput(draft: RetrievalConfigDraft): PavraRetrievalConfigInput {
+  const mapEndpoint = (ep: RetrievalEndpointDraft) => ({
+    enabled: ep.enabled,
+    baseUrl: ep.baseUrl.trim(),
+    model: ep.model.trim(),
+    ...(ep.clearApiKey
+      ? { clearApiKey: true }
+      : ep.apiKey.trim()
+        ? { apiKey: ep.apiKey.trim() }
+        : {}),
+  });
+  return {
+    embedding: mapEndpoint(draft.embedding),
+    rerank: mapEndpoint(draft.rerank),
+  };
+}

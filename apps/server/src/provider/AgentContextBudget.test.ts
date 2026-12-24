@@ -50,6 +50,7 @@ import {
   isPavraToolDeniedForScope,
   PAVRA_AGENT_ALLOWED_TOOLS,
   PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
+  PAVRA_MEMORY_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
   PAVRA_WORKER_ALLOWED_TOOLS,
 } from "../mcp/pavraPolicy.ts";
@@ -505,6 +506,41 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
             ),
           );
           expect(pavraPersonalToolListJsonBytes).toBeLessThanOrEqual(12_000);
+
+          const pavraMemoryTool = personalVisible.find(
+            ({ tool }) => tool.name === PAVRA_MEMORY_TOOL_NAME,
+          )?.tool;
+          expect(pavraMemoryTool).toBeDefined();
+          const pavraMemorySchemaBytes = utf8Bytes(
+            JSON.stringify({
+              name: pavraMemoryTool?.name,
+              description: pavraMemoryTool?.description,
+              inputSchema: pavraMemoryTool?.inputSchema,
+            }),
+          );
+          expect(pavraMemorySchemaBytes).toBeLessThanOrEqual(1_200);
+          const pavraMemorySchema = pavraMemoryTool?.inputSchema as {
+            readonly properties?: Record<string, unknown>;
+          };
+          const memoryActionSchema = pavraMemorySchema?.properties?.action as
+            | {
+                readonly enum?: ReadonlyArray<unknown>;
+                readonly anyOf?: ReadonlyArray<{
+                  readonly const?: unknown;
+                  readonly enum?: ReadonlyArray<unknown>;
+                }>;
+              }
+            | undefined;
+          const memoryActionValues = [
+            ...(memoryActionSchema?.enum ?? []),
+            ...(memoryActionSchema?.anyOf ?? []).flatMap((branch) => [
+              ...(branch.const !== undefined ? [branch.const] : []),
+              ...(branch.enum ?? []),
+            ]),
+          ];
+          expect(memoryActionValues).toContain("search");
+          expect(memoryActionValues).toContain("get");
+          expect(memoryActionValues).toContain("explain");
 
           const pavraTaskTool = personalVisible.find(
             ({ tool }) => tool.name === PAVRA_TASK_TOOL_NAME,

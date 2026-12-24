@@ -135,6 +135,11 @@ export function createProjectEnvironmentAtoms<R, E>(
     tag: WS_METHODS.pavraSubscribeJournal,
     idleTtlMs: 0,
   });
+  const pavraMemory = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:pavra:memory",
+    tag: WS_METHODS.pavraSubscribeMemory,
+    idleTtlMs: 0,
+  });
   const pavraSpacePage = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:pavra:space-page",
     tag: WS_METHODS.pavraSubscribeSpacePage,
@@ -359,6 +364,14 @@ export function createProjectEnvironmentAtoms<R, E>(
     pavraUpdateJournal: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:pavra:update-journal",
       tag: WS_METHODS.pavraUpdateJournal,
+      scheduler: projectScheduler,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    pavraMemoryAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
+      pavraMemory({ environmentId, input: { threadId } }),
+    pavraMemoryCommand: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:pavra:memory-command",
+      tag: WS_METHODS.pavraMemoryCommand,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
     }),

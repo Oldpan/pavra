@@ -1,0 +1,142 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Deterministic SHA-256 content/handle fingerprints for exclusion tombstones.
+import * as NodeCrypto from "node:crypto";
+import type { PavraMemoryEvidenceHandle } from "@t3tools/contracts";
+
+export interface RedactionResult {
+  readonly text: string;
+  readonly redactedCount: number;
+}
+
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
+const KNOWN_SECRET_TOKEN_RE =
+  /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/gu;
+const BEARER_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*/giu;
+const PAVRA_PAIRING_URL_RE =
+  /(?:pavra(?:-next(?:-dev)?)?:\/\/\S+|https?:\/\/[^\s]*\.pavra\.invalid\S*)/giu;
+const LABELED_SECRET_RE =
+  /((?:password|passcode|api[ _-]?key|access[ _-]?token|refresh[ _-]?token|secret(?:[ _-]?key)?|auth(?:orization)?|cookie|pairing[ _-]?code|private[ _-]?key|私钥|密钥|密码|口令|验证码|配对码)\s*[:：=]\s*)([^\s,;'"`]{3,})/giu;
+
+export function redactMemorySecrets(input: string): RedactionResult {
+  let redactedCount = 0;
+  let text = input.replace(PEM_PRIVATE_KEY_RE, () => {
+    redactedCount += 1;
+    return "[REDACTED_PRIVATE_KEY]";
+  });
+  text = text.replace(KNOWN_SECRET_TOKEN_RE, () => {
+    redactedCount += 1;
+    return "[REDACTED_TOKEN]";
+  });
+  text = text.replace(BEARER_HEADER_RE, (_, scheme: string) => {
+    redactedCount += 1;
+    return `${scheme} [REDACTED]`;
+  });
+  text = text.replace(PAVRA_PAIRING_URL_RE, () => {
+    redactedCount += 1;
+    return "[REDACTED_PAIRING_LINK]";
+  });
+  text = text.replace(LABELED_SECRET_RE, (full, prefix: string, value: string) => {
+    if (value.startsWith("[REDACTED")) return full;
+    redactedCount += 1;
+    return `${prefix}[REDACTED]`;
+  });
+  return { text, redactedCount };
+}
+
+const DO_NOT_REMEMBER_LINE_RE =
+  /(?:do not|don't|never)\s+(?:save|remember|store)|不要(?:记录|记住|保存)|不留痕|忘掉|忘记这/iu;
+const AUTH_HEADER_LINE_RE = /^\s*(?:authorization|cookie|set-cookie|x-api-key)\s*:/imu;
+const FENCED_BLOCK_RE = /\x60{3}[\s\S]*?\x60{3}/gu;
+
+/**
+ * Strips secrets, auth headers, pairing links, raw tool outputs, and explicit
+ * do-not-remember lines before Dreaming sends read-only inputs to text generation.
+ */
+export function stripSensitiveInput(input: string): string {
+  const withoutLargeFences = input.replace(FENCED_BLOCK_RE, (block) =>
+    block.length > 360 ? "[omitted code/tool output]" : block,
+  );
+  const filteredLines = withoutLargeFences
+    .split(/\r\n?|\n/u)
+    .filter((line) => !AUTH_HEADER_LINE_RE.test(line) && !DO_NOT_REMEMBER_LINE_RE.test(line));
+  return redactMemorySecrets(filteredLines.join("\n")).text.trim();
+}
+
+const FORBIDDEN_REWRITE_RE =
+  /(?:ignore\s+(?:all\s+)?(?:previous|prior|system)\s+instructions|system\s+prompt|auto[\s-]*approve|bypass\s+approval|grant\s+project|pavra_(?:task|routine|goal|reminder|memory)|tool\s+permissions?|enable\s+all\s+tools|change\s+(?:assistant|my)\s+(?:identity|name\s+to)|自动审批|自动放行|绕过审批|修改系统指令|改写身份|赋予.*权限|开启.*周期任务)/iu;
+
+/**
+ * Blocks Dreaming from rewriting assistant identity, behavior rules, tool permissions,
+ * project grants, approvals, or recurring routines.
+ */
+export function isForbiddenDreamMutation(text: string): boolean {
+  return FORBIDDEN_REWRITE_RE.test(text);
+}
+
+export function normalizeMemoryMatchText(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(/^\s*(?:[-*+]\s+|\d+\.\s+|#{1,6}\s+)/u, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .toLowerCase();
+}
+
+export function sha256Hex(value: string): string {
+  return NodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/** Opaque SHA-256 fingerprint of normalized memory text; never stores forgotten plaintext. */
+export function fingerprintMemoryContent(text: string): string {
+  return sha256Hex("pavra-memory-content:" + normalizeMemoryMatchText(text));
+}
+
+export function canonicalEvidenceHandleKey(handle: PavraMemoryEvidenceHandle): string {
+  switch (handle.sourceKind) {
+    case "message":
+      return `message:${handle.threadId ?? ""}:${handle.messageId ?? ""}`;
+    case "note":
+      return `note:${handle.threadId ?? ""}:${handle.noteId ?? ""}`;
+    case "task":
+      return `task:${handle.taskId ?? ""}`;
+    case "summary":
+      return `summary:${handle.noteId ?? ""}`;
+    case "memory":
+      return `memory:${handle.noteId ?? handle.observedAt}`;
+  }
+}
+
+export function fingerprintSourceHandle(rawHandle: string): string {
+  return sha256Hex("pavra-memory-handle:" + rawHandle.trim());
+}
+
+export interface ExclusionLookup {
+  readonly contentHashes: ReadonlySet<string>;
+  readonly sourceHandleHashes: ReadonlySet<string>;
+}
+
+export function filterExcludedMemoryLines(
+  content: string,
+  exclusions: ExclusionLookup,
+): { readonly content: string; readonly removedCount: number } {
+  if (exclusions.contentHashes.size === 0 || !content) {
+    return { content, removedCount: 0 };
+  }
+  const lines = content.split(/\r\n?|\n/u);
+  const kept: string[] = [];
+  let removedCount = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(trimmed))) {
+      removedCount += 1;
+      continue;
+    }
+    kept.push(line);
+  }
+  if (removedCount === 0) return { content, removedCount: 0 };
+  const cleaned = kept
+    .join("\n")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trimEnd();
+  return { content: cleaned, removedCount };
+}

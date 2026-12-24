@@ -12,10 +12,12 @@ import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
+import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   PAVRA_GOAL_TOOL_NAME,
+  PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
@@ -282,9 +284,49 @@ const PavraRoutineTool = Tool.make(PAVRA_ROUTINE_TOOL_NAME, {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
 
+const PavraMemoryAction = Schema.Literals(["search", "get", "explain"]);
+const PavraMemorySourceKind = Schema.Literals([
+  "memory",
+  "claim",
+  "home_note",
+  "private_note",
+  "shared_summary",
+  "saved_excerpt",
+  "goal",
+  "result",
+]);
+
+const PavraMemoryTool = Tool.make(PAVRA_MEMORY_TOOL_NAME, {
+  description:
+    "Read-only scoped memory lookup. `search` (`query`, optional `limit` 1-10, `kinds`); `get` (`ref`, optional `startLine`/`endLine`, <=4k chars); `explain` (`claimId` or `query` for provenance). Side chats see only their own notes/results plus shared summaries/goals/excerpts.",
+  parameters: Schema.Struct({
+    action: PavraMemoryAction,
+    query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
+    limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))),
+    kinds: Schema.optional(Schema.Array(PavraMemorySourceKind).check(Schema.isMaxLength(8))),
+    ref: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
+    startLine: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+    endLine: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+    claimId: Schema.optional(Schema.String.check(Schema.isUUID())),
+  }),
+  success: Schema.Struct({ message: Schema.String }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    PavraMemoryService.PavraMemoryMcp,
+  ],
+})
+  .annotate(Tool.Title, "Pavra memory lookup")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.pavraPersonalThreadsOnly);
+
 export const PavraToolkit = Toolkit.make(
   PavraTaskTool,
   PavraGoalTool,
   PavraReminderTool,
   PavraRoutineTool,
+  PavraMemoryTool,
 );

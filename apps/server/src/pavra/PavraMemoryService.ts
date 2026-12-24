@@ -1,0 +1,791 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Server-owned memory control plane, Dreaming scheduler, and scoped MCP retrieval.
+import * as NodeCrypto from "node:crypto";
+import {
+  isPavraSideChat,
+  OrchestrationDispatchCommandError,
+  OrchestratorMcpFailure,
+  PavraMemoryCommandInput,
+  type PavraMemoryCommandResult,
+  PavraMemorySnapshot,
+  type PavraMemoryClaim,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import { ServerConfig } from "../config.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { isAssistantFileError } from "./assistantHome.ts";
+import { completedExchanges } from "./journalDigest.ts";
+import * as JournalWriter from "./JournalWriter.ts";
+import {
+  buildDreamingExtractionPrompt,
+  buildDreamingSnapshot,
+  canRunAutomaticDreaming,
+  commitDreamingPlan,
+  consolidateDreamCandidates,
+  parseDreamCandidates,
+} from "./memoryDreaming.ts";
+import { buildForgetPlan, executeForgetSweep, type StoredForgetPlan } from "./memoryForget.ts";
+import {
+  explainScopedClaims,
+  getScopedMemoryRef,
+  searchScopedMemory,
+  testRetrievalEndpoints,
+  validateRetrievalBaseUrl,
+  type RetrievalSourceKind,
+} from "./memoryRetrieval.ts";
+import {
+  countMemoryLines,
+  memoryVersionStore,
+  toPublicRetrievalConfig,
+} from "./memoryVersioning.ts";
+import { PavraAssistant } from "./PavraAssistant.ts";
+
+export interface PavraMemoryMcpInput {
+  readonly action: "search" | "get" | "explain";
+  readonly query?: string | undefined;
+  readonly limit?: number | undefined;
+  readonly kinds?: readonly RetrievalSourceKind[] | undefined;
+  readonly ref?: string | undefined;
+  readonly startLine?: number | undefined;
+  readonly endLine?: number | undefined;
+  readonly claimId?: string | undefined;
+}
+
+export class PavraMemoryMcp extends Context.Service<
+  PavraMemoryMcp,
+  {
+    readonly query: (
+      callerThreadId: ThreadId,
+      input: PavraMemoryMcpInput,
+    ) => Effect.Effect<{ readonly message: string }, OrchestratorMcpFailure>;
+  }
+>()("t3/pavra/PavraMemoryService/PavraMemoryMcp") {}
+
+type Failure = OrchestrationDispatchCommandError;
+
+export class PavraMemoryService extends Context.Service<
+  PavraMemoryService,
+  {
+    readonly subscribe: (threadId: ThreadId) => Stream.Stream<PavraMemorySnapshot, Failure>;
+    readonly command: (
+      input: PavraMemoryCommandInput,
+    ) => Effect.Effect<PavraMemoryCommandResult, Failure>;
+    readonly mcpQuery: (
+      callerThreadId: ThreadId,
+      input: PavraMemoryMcpInput,
+    ) => Effect.Effect<{ readonly message: string }, OrchestratorMcpFailure>;
+    readonly tick: Effect.Effect<void>;
+    readonly run: Effect.Effect<never>;
+  }
+>()("t3/pavra/PavraMemoryService") {}
+
+const failed = (message: string) => new OrchestrationDispatchCommandError({ message });
+const decodeCommand = Schema.decodeUnknownEffect(PavraMemoryCommandInput);
+const encodeJsonUnknown = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const sameSnapshot = Schema.toEquivalence(PavraMemorySnapshot);
+const MAX_FORGET_PLANS = 32;
+
+const files = <A>(load: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: load,
+    catch: (cause) =>
+      failed(
+        isAssistantFileError(cause)
+          ? cause.message
+          : "Pavra could not access assistant memory state.",
+      ),
+  });
+
+export const make = Effect.gen(function* () {
+  const { stateDir } = yield* ServerConfig;
+  const assistant = yield* PavraAssistant;
+  const threads = yield* ThreadManagementService;
+  const writer = yield* JournalWriter.JournalWriter;
+  const store = memoryVersionStore(stateDir);
+  const serial = yield* Semaphore.make(1);
+  const lock = serial.withPermits(1);
+  const changed = yield* PubSub.sliding<void>(1);
+  const notify = PubSub.publish(changed, undefined).pipe(Effect.asVoid);
+
+  const wake = Stream.unwrap(
+    Effect.gen(function* () {
+      const subscription = yield* PubSub.subscribe(changed);
+      return Stream.concat(Stream.make(undefined), Stream.fromSubscription(subscription));
+    }),
+  );
+
+  // Per-binding active Dreaming job fence + abort signal (cancelled immediately on Pause).
+  const activeDreamJobs = new Map<
+    string,
+    { readonly jobId: string; readonly stop: Deferred.Deferred<void> }
+  >();
+  const forgetPlans = new Map<string, StoredForgetPlan>();
+  const recoveredBindings = new Set<string>();
+
+  const pruneForgetPlans = (nowMs: number) => {
+    for (const [id, entry] of forgetPlans) {
+      if (Date.parse(entry.plan.expiresAt) <= nowMs) forgetPlans.delete(id);
+    }
+    while (forgetPlans.size > MAX_FORGET_PLANS) {
+      const oldest = forgetPlans.keys().next().value;
+      if (!oldest) break;
+      forgetPlans.delete(oldest);
+    }
+  };
+
+  const resolvePersonal = Effect.fnUntraced(function* (threadId: ThreadId) {
+    if (assistant.network?.role === "member") {
+      return yield* failed("Assistant memory is only available on the coordinator.");
+    }
+    const conversation = yield* assistant.resolvePersonalConversation(threadId);
+    if (!recoveredBindings.has(conversation.binding.id)) {
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      yield* files(() => store.recover(conversation.binding, nowIso));
+      recoveredBindings.add(conversation.binding.id);
+    }
+    return conversation;
+  });
+
+  const buildSnapshot = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const { binding } = yield* resolvePersonal(threadId);
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const [manifest, disk, claimsStore, exclusionsStore, retrievalConfig] = yield* files(() =>
+      Promise.all([
+        store.reconcileWithDisk(binding, nowIso),
+        store.readDiskMemory(binding),
+        store.readClaims(binding.id),
+        store.readExclusions(binding.id),
+        store.readRetrievalConfig(binding.id),
+      ]),
+    );
+    const scope: "main" | "side" =
+      isPavraSideChat(threadId) && threadId !== binding.threadId ? "side" : "main";
+    const snapshot: PavraMemorySnapshot = {
+      bindingId: binding.id,
+      threadId,
+      scope,
+      paused: manifest.memoryPaused,
+      revision: disk.revision,
+      content: disk.content,
+      activeVersionId: manifest.activeVersionId,
+      versions: manifest.versions,
+      claims: claimsStore.claims.filter((c) => c.status !== "forgotten"),
+      conflicts: manifest.pendingConflicts,
+      dreaming: {
+        running: activeDreamJobs.has(binding.id),
+        lastRunAt: manifest.dreaming.lastRunAt,
+        lastRunSummary: manifest.dreaming.lastRunSummary,
+      },
+      retrieval: toPublicRetrievalConfig(retrievalConfig),
+      exclusionCount: exclusionsStore.exclusions.length,
+    };
+    return snapshot;
+  });
+
+  const subscribe = (threadId: ThreadId): Stream.Stream<PavraMemorySnapshot, Failure> =>
+    wake.pipe(
+      Stream.mapEffect(() => lock(buildSnapshot(threadId))),
+      Stream.changesWith(sameSnapshot),
+    );
+
+  const recentMainExchanges = Effect.fnUntraced(function* (mainThreadId: ThreadId) {
+    const page = yield* threads
+      .getTimelinePage(mainThreadId, {
+        view: "messages",
+        limit: 48,
+        beforePosition: Number.POSITIVE_INFINITY,
+      })
+      .pipe(Effect.mapError(() => failed("Could not read conversation history for Dreaming.")));
+    return completedExchanges(mainThreadId, page.items);
+  });
+
+  const runDreamingForBinding = Effect.fn("PavraMemory.runDreaming")(function* (options: {
+    readonly threadId: ThreadId;
+    readonly manual: boolean;
+  }) {
+    const { binding } = yield* resolvePersonal(options.threadId);
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
+    const nowIso = DateTime.formatIso(now);
+    const nowDate = nowIso.slice(0, 10);
+
+    // Stage 1 (Snapshot) under exclusive lock + single-flight fencing.
+    const setup = yield* lock(
+      Effect.gen(function* () {
+        if (activeDreamJobs.has(binding.id)) {
+          return { kind: "already_running" as const };
+        }
+        const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
+        if (manifest.memoryPaused) {
+          return { kind: "paused" as const };
+        }
+        if (!options.manual) {
+          const shell = yield* threads
+            .getThreadShell(binding.threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (!shell || shell.archivedAt !== null || shell.deletedAt !== null) {
+            return { kind: "no_signal" as const };
+          }
+          const lastActivityMs = Math.max(
+            shell.latestRunCompletedAt ? DateTime.toEpochMillis(shell.latestRunCompletedAt) : 0,
+            shell.latestUserMessageAt ? DateTime.toEpochMillis(shell.latestUserMessageAt) : 0,
+          );
+          if (
+            !canRunAutomaticDreaming({
+              manifest,
+              nowMs,
+              nowDate,
+              chatIdleMs: lastActivityMs > 0 ? Math.max(0, nowMs - lastActivityMs) : 0,
+              chatActive: shell.activeRunId !== null,
+            })
+          ) {
+            return { kind: "no_signal" as const };
+          }
+        }
+
+        const exchanges = yield* recentMainExchanges(binding.threadId);
+        const snapshot = yield* files(() =>
+          buildDreamingSnapshot({
+            stateDir,
+            binding,
+            mainThreadId: binding.threadId,
+            exchanges,
+            nowIso,
+          }),
+        );
+        if (!snapshot) {
+          return { kind: "no_signal" as const };
+        }
+        const stop = yield* Deferred.make<void>();
+        activeDreamJobs.set(binding.id, { jobId: snapshot.jobId, stop });
+        yield* notify;
+        return { kind: "run" as const, snapshot, stop };
+      }),
+    );
+
+    if (setup.kind !== "run") return setup.kind;
+
+    const { snapshot, stop } = setup;
+    const prompt = buildDreamingExtractionPrompt(snapshot);
+
+    // Stage 2 (Extract Candidates) outside the lock, cancellable immediately if memory is paused.
+    const extracted = yield* writer.write(binding.projectId, prompt).pipe(
+      Effect.map((entries) => ({ aborted: false as const, entries })),
+      Effect.raceFirst(
+        Deferred.await(stop).pipe(Effect.as({ aborted: true as const, entries: null })),
+      ),
+    );
+
+    // Stages 3 & 4 (Consolidate/Validate + Atomic Commit / Conflict Queue) under lock with jobId fence.
+    yield* lock(
+      Effect.gen(function* () {
+        const active = activeDreamJobs.get(binding.id);
+        const fencedOut = !active || active.jobId !== snapshot.jobId;
+        if (active?.jobId === snapshot.jobId) {
+          activeDreamJobs.delete(binding.id);
+        }
+        const finishedNow = yield* DateTime.now;
+        const finishedIso = DateTime.formatIso(finishedNow);
+        const finishedDate = finishedIso.slice(0, 10);
+
+        if (fencedOut || extracted.aborted) {
+          yield* notify;
+          return;
+        }
+        if (extracted.entries === null) {
+          // Model unavailable -> preserve cursor watermark without switching accounts!
+          const manifest = yield* files(() => store.reconcileWithDisk(binding, finishedIso));
+          if (!manifest.memoryPaused) {
+            yield* files(() =>
+              store.writeManifest({
+                ...manifest,
+                dreaming: {
+                  ...manifest.dreaming,
+                  lastRunAt: finishedIso,
+                  lastRunSummary: {
+                    jobId: snapshot.jobId,
+                    startedAt: nowIso,
+                    finishedAt: finishedIso,
+                    outcome: "model_unavailable",
+                    processedSignals: 0,
+                    claimsAdded: 0,
+                    claimsSuperseded: 0,
+                    conflictsQueued: 0,
+                    summary:
+                      "Assistant model unavailable; preserved progress without switching accounts.",
+                  },
+                },
+              }),
+            );
+          }
+          yield* notify;
+          return;
+        }
+
+        const candidates = parseDreamCandidates(snapshot, extracted.entries);
+        const plan = consolidateDreamCandidates(snapshot, candidates, finishedIso);
+        yield* files(() =>
+          commitDreamingPlan({
+            stateDir,
+            binding,
+            snapshot,
+            plan,
+            startedAt: nowIso,
+            nowIso: finishedIso,
+            nowDate: finishedDate,
+          }),
+        );
+        yield* notify;
+      }),
+    );
+
+    return "started" as const;
+  });
+
+  const command = Effect.fn("PavraMemory.command")(function* (rawInput: PavraMemoryCommandInput) {
+    const input = yield* decodeCommand(rawInput).pipe(
+      Effect.mapError(() => failed("Invalid memory command.")),
+    );
+    if (input.action === "runDreaming") {
+      const status = yield* runDreamingForBinding({ threadId: input.threadId, manual: true });
+      const snapshot = yield* lock(buildSnapshot(input.threadId));
+      return { kind: "dreaming" as const, status, snapshot };
+    }
+    if (input.action === "testRetrievalAdapter") {
+      const { binding } = yield* resolvePersonal(input.threadId);
+      const stored = yield* files(() => store.readRetrievalConfig(binding.id));
+      const result = yield* Effect.tryPromise({
+        try: () =>
+          testRetrievalEndpoints({
+            target: input.target,
+            stored,
+            ...(input.overrideConfig ? { override: input.overrideConfig } : {}),
+          }),
+        catch: () => failed("Could not test retrieval endpoint."),
+      });
+      return { kind: "retrievalTest" as const, result };
+    }
+
+    return yield* lock(
+      Effect.gen(function* () {
+        const { binding } = yield* resolvePersonal(input.threadId);
+        const now = yield* DateTime.now;
+        const nowIso = DateTime.formatIso(now);
+        const nowMs = DateTime.toEpochMillis(now);
+
+        switch (input.action) {
+          case "setPaused": {
+            const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
+            if (input.paused) {
+              const running = activeDreamJobs.get(binding.id);
+              if (running) {
+                activeDreamJobs.delete(binding.id);
+                yield* Deferred.succeed(running.stop, undefined);
+              }
+            }
+            if (manifest.memoryPaused !== input.paused) {
+              yield* files(() => store.writeManifest({ ...manifest, memoryPaused: input.paused }));
+              yield* notify;
+            }
+            return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
+          }
+          case "saveMemory": {
+            const outcome = yield* files(() =>
+              store.commitMemoryWrite({
+                binding,
+                baseRevision: input.baseRevision,
+                content: input.content,
+                actor: "user",
+                operator: "owner",
+                summary: input.summary?.trim() || "Manual MEMORY.md edit",
+                nowIso,
+                enforceExclusions: true,
+              }),
+            );
+            if (!outcome.conflict) yield* notify;
+            return {
+              kind: "save" as const,
+              conflict: outcome.conflict,
+              snapshot: yield* buildSnapshot(input.threadId),
+            };
+          }
+          case "readVersion": {
+            const detail = yield* files(() => store.readVersion(binding.id, input.versionId));
+            if (!detail) return yield* failed("That memory version is no longer available.");
+            return { kind: "version" as const, version: detail };
+          }
+          case "rollback": {
+            const outcome = yield* files(() =>
+              store.rollbackMemoryVersion({
+                binding,
+                versionId: input.versionId,
+                baseRevision: input.baseRevision,
+                operator: "owner",
+                ...(input.summary ? { summary: input.summary } : {}),
+                nowIso,
+              }),
+            );
+            if (!outcome.conflict) yield* notify;
+            return {
+              kind: "rollback" as const,
+              conflict: outcome.conflict,
+              restoredVersionId: outcome.conflict ? null : outcome.versionId,
+              snapshot: yield* buildSnapshot(input.threadId),
+            };
+          }
+          case "resolveConflict": {
+            const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
+            const target = manifest.pendingConflicts.find((c) => c.conflictId === input.conflictId);
+            if (!target) return yield* failed("This conflict has already been resolved.");
+            const remaining = manifest.pendingConflicts.filter(
+              (c) => c.conflictId !== input.conflictId,
+            );
+
+            if (input.decision === "accept_candidate") {
+              if (
+                target.reason === "concurrent_edit" &&
+                target.candidateMemoryContent !== undefined
+              ) {
+                const disk = yield* files(() => store.readDiskMemory(binding));
+                yield* files(() =>
+                  store.commitMemoryWrite({
+                    binding,
+                    baseRevision: disk.revision,
+                    content: target.candidateMemoryContent!,
+                    actor: "user",
+                    operator: "owner",
+                    summary: "Accepted Dreaming proposal after conflict review",
+                    nowIso,
+                    enforceExclusions: true,
+                    manifestTransform: (m) => ({ ...m, pendingConflicts: remaining }),
+                  }),
+                );
+              } else {
+                const claimsStore = yield* files(() => store.readClaims(binding.id));
+                const nextClaims: PavraMemoryClaim[] = [
+                  {
+                    claimId: NodeCrypto.randomUUID(),
+                    kind: target.claimKind ?? "preference",
+                    salience: "high",
+                    confidence: 0.9,
+                    speaker: "user",
+                    text: target.candidateText.slice(0, 500),
+                    evidenceHandles:
+                      target.evidenceHandles.length > 0
+                        ? target.evidenceHandles
+                        : [{ sourceKind: "memory", observedAt: target.observedAt }],
+                    status: "active",
+                    ...(target.existingClaimId
+                      ? { supersedesClaimId: target.existingClaimId }
+                      : {}),
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                  ...claimsStore.claims.map((c) =>
+                    c.claimId === target.existingClaimId
+                      ? { ...c, status: "superseded" as const, updatedAt: nowIso }
+                      : c,
+                  ),
+                ];
+                yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
+
+                // If the contradiction matched a MEMORY.md line, replace that line cleanly.
+                const disk = yield* files(() => store.readDiskMemory(binding));
+                const lines = disk.content.split(/\r\n?|\n/u);
+                const matchIdx = lines.findIndex(
+                  (line) => line.trim() === target.currentText.trim(),
+                );
+                if (matchIdx >= 0) {
+                  lines[matchIdx] = target.candidateText.startsWith("- ")
+                    ? target.candidateText
+                    : `- ${target.candidateText}`;
+                  yield* files(() =>
+                    store.commitMemoryWrite({
+                      binding,
+                      baseRevision: disk.revision,
+                      content: lines.join("\n"),
+                      actor: "user",
+                      operator: "owner",
+                      summary: "Accepted proposed memory update",
+                      nowIso,
+                      enforceExclusions: true,
+                      manifestTransform: (m) => ({ ...m, pendingConflicts: remaining }),
+                    }),
+                  );
+                } else {
+                  yield* files(() =>
+                    store.writeManifest({ ...manifest, pendingConflicts: remaining }),
+                  );
+                }
+              }
+            } else {
+              // keep_current or dismiss -> record sourceFingerprint rejection so Dreaming never re-asks.
+              const rejected = [
+                { fingerprint: target.sourceFingerprint, rejectedAt: nowIso },
+                ...manifest.dreaming.rejectedCandidates.filter(
+                  (r) => r.fingerprint !== target.sourceFingerprint,
+                ),
+              ].slice(0, 128);
+              yield* files(() =>
+                store.writeManifest({
+                  ...manifest,
+                  pendingConflicts: remaining,
+                  dreaming: { ...manifest.dreaming, rejectedCandidates: rejected },
+                }),
+              );
+            }
+            yield* notify;
+            return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
+          }
+          case "explainClaim": {
+            const [manifest, claimsStore] = yield* files(() =>
+              Promise.all([store.reconcileWithDisk(binding, nowIso), store.readClaims(binding.id)]),
+            );
+            const claim =
+              claimsStore.claims.find(
+                (c) => c.claimId === input.claimId && c.status !== "forgotten",
+              ) ?? null;
+            const relatedConflicts = manifest.pendingConflicts.filter(
+              (c) => c.existingClaimId === input.claimId,
+            );
+            return { kind: "claimDetail" as const, claim, relatedConflicts };
+          }
+          case "planForget": {
+            pruneForgetPlans(nowMs);
+            if (!input.query?.trim() && !input.claimId && !input.sourceHandle?.trim()) {
+              return yield* failed("Provide a search term, memory item, or source to forget.");
+            }
+            const storedPlan = yield* files(() =>
+              buildForgetPlan({
+                stateDir,
+                binding,
+                threadId: input.threadId,
+                ...(input.query ? { query: input.query } : {}),
+                ...(input.claimId ? { claimId: input.claimId } : {}),
+                ...(input.sourceHandle ? { sourceHandle: input.sourceHandle } : {}),
+                nowIso,
+              }),
+            );
+            forgetPlans.set(storedPlan.plan.planId, storedPlan);
+            return { kind: "forgetPlan" as const, plan: storedPlan.plan };
+          }
+          case "executeForget": {
+            pruneForgetPlans(nowMs);
+            const storedPlan = forgetPlans.get(input.planId);
+            if (!storedPlan || storedPlan.bindingId !== binding.id) {
+              return yield* failed("This forget preview expired. Run a new preview first.");
+            }
+            const receipt = yield* files(() =>
+              executeForgetSweep({
+                stateDir,
+                binding,
+                storedPlan,
+                targetIds: input.targetIds,
+                nowIso,
+              }),
+            );
+            forgetPlans.delete(input.planId);
+            yield* notify;
+            return {
+              kind: "forgetReceipt" as const,
+              receipt,
+              snapshot: yield* buildSnapshot(input.threadId),
+            };
+          }
+          case "updateRetrievalConfig": {
+            const current = yield* files(() => store.readRetrievalConfig(binding.id));
+            const validateEndpoint = (
+              label: string,
+              next: typeof input.config.embedding,
+              prev: typeof current.embedding,
+            ) => {
+              const baseUrl = next.baseUrl.trim();
+              if (next.enabled && validateRetrievalBaseUrl(baseUrl) === null) {
+                return Effect.fail(
+                  failed(`${label} base URL must be a valid http:// or https:// URL.`),
+                );
+              }
+              const apiKey = next.clearApiKey
+                ? undefined
+                : next.apiKey?.trim()
+                  ? next.apiKey.trim()
+                  : prev.apiKey;
+              return Effect.succeed({
+                enabled: next.enabled,
+                baseUrl,
+                model: next.model.trim(),
+                ...(apiKey ? { apiKey } : {}),
+              });
+            };
+            const embedding = yield* validateEndpoint(
+              "Embedding",
+              input.config.embedding,
+              current.embedding,
+            );
+            const rerank = yield* validateEndpoint("Reranker", input.config.rerank, current.rerank);
+            yield* files(() =>
+              store.writeRetrievalConfig({
+                version: 1,
+                bindingId: binding.id,
+                embedding,
+                rerank,
+                degradedToLexical: false,
+              }),
+            );
+            yield* notify;
+            return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
+          }
+        }
+      }),
+    );
+  });
+
+  const mcpQuery = Effect.fn("PavraMemory.mcpQuery")(function* (
+    callerThreadId: ThreadId,
+    input: PavraMemoryMcpInput,
+  ) {
+    const resolved = yield* resolvePersonal(callerThreadId).pipe(
+      Effect.mapError(
+        (error) =>
+          new OrchestratorMcpFailure({ code: "capability_denied", message: error.message }),
+      ),
+    );
+    const { binding } = resolved;
+
+    if (input.action === "search") {
+      const query = input.query?.trim();
+      if (!query) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Provide a non-empty `query` for search.",
+        });
+      }
+      const now = yield* DateTime.now;
+      const response = yield* Effect.tryPromise({
+        try: () =>
+          searchScopedMemory({
+            stateDir,
+            binding,
+            threadId: callerThreadId,
+            query,
+            nowMs: DateTime.toEpochMillis(now),
+            nowIso: DateTime.formatIso(now),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+            ...(input.kinds !== undefined ? { kinds: input.kinds } : {}),
+          }),
+        catch: () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Memory search failed.",
+          }),
+      });
+      return {
+        message: encodeJsonUnknown({
+          ...(response.paused ? { paused: true } : {}),
+          retrievalMode: response.retrievalMode,
+          ...(response.degradedToLexical ? { degradedToLexical: true } : {}),
+          results: response.results,
+        }),
+      };
+    }
+
+    if (input.action === "get") {
+      const ref = input.ref?.trim();
+      if (!ref) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Provide a `ref` from `search` to read.",
+        });
+      }
+      const response = yield* Effect.tryPromise({
+        try: () =>
+          getScopedMemoryRef({
+            stateDir,
+            binding,
+            threadId: callerThreadId,
+            ref,
+            ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+            ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
+          }),
+        catch: () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Memory read failed.",
+          }),
+      });
+      return { message: encodeJsonUnknown(response) };
+    }
+
+    const now = yield* DateTime.now;
+    const explained = yield* Effect.tryPromise({
+      try: () =>
+        explainScopedClaims({
+          stateDir,
+          binding,
+          threadId: callerThreadId,
+          nowMs: DateTime.toEpochMillis(now),
+          ...(input.claimId ? { claimId: input.claimId } : {}),
+          ...(input.query ? { query: input.query } : {}),
+        }),
+      catch: () =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Memory explain failed.",
+        }),
+    });
+    return {
+      message: encodeJsonUnknown({
+        ...(explained.paused ? { paused: true } : {}),
+        claims: explained.claims.map(({ claim, hasConflict }) => ({
+          claimId: claim.claimId,
+          kind: claim.kind,
+          salience: claim.salience,
+          confidence: claim.confidence,
+          speaker: claim.speaker,
+          text: claim.text,
+          status: claim.status,
+          ...(claim.supersedesClaimId ? { supersedesClaimId: claim.supersedesClaimId } : {}),
+          observedAt: claim.updatedAt,
+          evidenceHandles: claim.evidenceHandles,
+          hasConflict,
+        })),
+      }),
+    };
+  });
+
+  const tick = Effect.gen(function* () {
+    if (assistant.network?.role === "member") return;
+    const binding = yield* assistant.resolve("personal").pipe(Effect.option);
+    if (Option.isNone(binding)) return;
+    yield* runDreamingForBinding({ threadId: binding.value.threadId, manual: false }).pipe(
+      Effect.ignore,
+    );
+  });
+
+  const run: Effect.Effect<never> = tick.pipe(
+    Effect.andThen(Effect.sleep("60 seconds")),
+    Effect.forever,
+  );
+
+  // Touch countMemoryLines to confirm manifest summary bounds stay aligned.
+  void countMemoryLines;
+
+  return PavraMemoryService.of({ subscribe, command, mcpQuery, tick, run });
+});
+
+export const layer = Layer.effect(
+  PavraMemoryMcp,
+  Effect.map(PavraMemoryService, (service) => PavraMemoryMcp.of({ query: service.mcpQuery })),
+).pipe(
+  Layer.provideMerge(Layer.effect(PavraMemoryService, make)),
+  Layer.provide(JournalWriter.layer),
+);

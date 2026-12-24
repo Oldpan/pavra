@@ -224,6 +224,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.pavraReadMemberDelivery]: "orchestration",
   [WS_METHODS.pavraSubscribeJournal]: "orchestration",
   [WS_METHODS.pavraUpdateJournal]: "orchestration",
+  [WS_METHODS.pavraSubscribeMemory]: "orchestration",
+  [WS_METHODS.pavraMemoryCommand]: "orchestration",
   [WS_METHODS.pavraSubscribeSpacePage]: "orchestration",
   [WS_METHODS.pavraUpdateSpacePage]: "orchestration",
   [WS_METHODS.pavraSubscribeTasks]: "orchestration",

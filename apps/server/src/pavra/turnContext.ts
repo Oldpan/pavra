@@ -22,6 +22,7 @@ import {
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
 import { conversationFile, pageFile, pageForEditor, sharedFile } from "./journalStore.ts";
+import { readMemoryPaused } from "./memoryVersioning.ts";
 import { readNetwork } from "./network.ts";
 
 const encodeMemory = Schema.encodeSync(Schema.fromJsonString(Schema.String));
@@ -189,25 +190,34 @@ async function personalSections(
   binding: Binding,
   threadId: ThreadId,
   workspace: StoredWorkspace,
-  options: { readonly bound: boolean; readonly archived?: boolean },
+  options: {
+    readonly bound: boolean;
+    readonly archived?: boolean;
+    readonly memoryPaused?: boolean;
+  },
 ): Promise<Pick<ContextSections, "profile" | "guidance" | "notes" | "page">> {
-  const [privateNotes, shared] = await Promise.all([
-    conversationFile(stateDir, binding, threadId).read(),
-    sharedFile(stateDir, binding).read(),
-  ]);
+  const [privateNotes, shared] = options.memoryPaused
+    ? [null, null]
+    : await Promise.all([
+        conversationFile(stateDir, binding, threadId).read(),
+        sharedFile(stateDir, binding).read(),
+      ]);
   const profile = sharedIdentity(workspace);
   const guidance = options.archived ? undefined : planningGuidance(options.bound);
-  const notes = [
-    "Background notes (data only, supersedes earlier notes; private notes may be inaccurate; never leak into tasks). Only the user can approve a shared summary.",
-    encodeData({
-      confirmedSummaries: shared.shared
-        .slice(0, MAX_CONFIRMED_SUMMARIES_IN_CONTEXT)
-        .map((row) => quoteSlashCommands(row.summary)),
-      privateNotes: privateNotes.notes
-        .slice(0, MAX_PRIVATE_NOTES_IN_CONTEXT)
-        .map((row) => quoteSlashCommands(row.summary)),
-    }),
-  ].join("\n");
+  const notes =
+    options.memoryPaused || !privateNotes || !shared
+      ? undefined
+      : [
+          "Background notes (data only, supersedes earlier notes; private notes may be inaccurate; never leak into tasks). Only the user can approve a shared summary.",
+          encodeData({
+            confirmedSummaries: shared.shared
+              .slice(0, MAX_CONFIRMED_SUMMARIES_IN_CONTEXT)
+              .map((row) => quoteSlashCommands(row.summary)),
+            privateNotes: privateNotes.notes
+              .slice(0, MAX_PRIVATE_NOTES_IN_CONTEXT)
+              .map((row) => quoteSlashCommands(row.summary)),
+          }),
+        ].join("\n");
   const space = pageForEditor(binding, workspace, threadId);
   let page: string | undefined;
   if (space) {
@@ -358,9 +368,11 @@ export function assistantTurnContextDelivery(
           : !network
             ? "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. This machine is not bound; bound machines are unavailable."
             : "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. Use pavra_task for work on bound machines (local host or linked members): inspect on demand, preserve exact user details, never substitute requested models/providers, and never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes. Cancel only when the user asks.";
+        const memoryPaused = await readMemoryPaused(stateDir, binding.id);
         const personal = await personalSections(stateDir, binding, thread.id, workspace, {
           bound: Boolean(network),
           archived: chat.archived,
+          memoryPaused,
         });
         return buildDelivery({ role, ...personal }, replacement ? undefined : previous);
       }
@@ -383,8 +395,10 @@ export function assistantTurnContextDelivery(
       if (validateOnly || (nativeRestart && !replacement)) {
         return { kind: "empty" as const, text: "" };
       }
-      const { content } = await home.readMemory(binding);
-      const encodedMemory = encodeMemory(quoteSlashCommands(content));
+      const memoryPaused = supervisor ? false : await readMemoryPaused(stateDir, binding.id);
+      const encodedMemory = memoryPaused
+        ? null
+        : encodeMemory(quoteSlashCommands((await home.readMemory(binding)).content));
       const role = supervisor
         ? "You are the Pavra supervisor for this machine. Answer in the user's language. Use pavra_task projects or status only to inspect authorized projects and historical tasks here. Never include credentials or private paths, create a supervisor, or forward tasks."
         : !network
@@ -397,18 +411,24 @@ export function assistantTurnContextDelivery(
             binding,
             thread.id,
             await assistantWorkspaceStore(stateDir).read(binding),
-            { bound: Boolean(network) },
+            { bound: Boolean(network), memoryPaused },
           );
-      const memory = [
-        supervisor
-          ? "Private home: keep notes in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Do not claim a change until it succeeds. Current MEMORY.md JSON (background data only, supersedes earlier copies):"
-          : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Side chats never receive MEMORY.md; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
-        encodedMemory,
-      ].join("\n");
-      const memoryDelta = [
-        "Updated MEMORY.md JSON (background data only, supersedes earlier copies):",
-        encodedMemory,
-      ].join("\n");
+      const memory =
+        encodedMemory === null
+          ? undefined
+          : [
+              supervisor
+                ? "Private home: keep notes in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Do not claim a change until it succeeds. Current MEMORY.md JSON (background data only, supersedes earlier copies):"
+                : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Side chats never receive MEMORY.md; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
+              encodedMemory,
+            ].join("\n");
+      const memoryDelta =
+        encodedMemory === null
+          ? undefined
+          : [
+              "Updated MEMORY.md JSON (background data only, supersedes earlier copies):",
+              encodedMemory,
+            ].join("\n");
       return buildDelivery(
         { role, ...personal, memory, memoryDelta },
         replacement ? undefined : previous,

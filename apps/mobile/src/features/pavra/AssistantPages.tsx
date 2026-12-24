@@ -39,6 +39,7 @@ import {
 import { AssistantAvatar } from "./AssistantAvatar";
 import { AssistantGoals } from "./AssistantGoals";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
+import { AssistantMemorySection } from "./AssistantMemorySection";
 import { AssistantResults } from "./AssistantResults";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
@@ -531,6 +532,9 @@ function Library({
         <AssistantResults session={session} messages={messages} tasksSupported={tasksSupported} />
       ) : (
         <>
+          {activeSegment === "files" ? (
+            <AssistantMemorySection session={session} expandNonce={openMemoryNonce} />
+          ) : null}
           {activeSegment === "files" && session.journalSupported === true ? (
             <AssistantJournalLibrarySections
               session={session}

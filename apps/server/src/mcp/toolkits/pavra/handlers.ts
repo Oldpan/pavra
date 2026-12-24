@@ -7,12 +7,14 @@ import {
 import * as Effect from "effect/Effect";
 
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
+import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
 import { normalizeWorkerName } from "../../../pavra/taskLedger.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   PAVRA_GOAL_TOOL_NAME,
+  PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
@@ -175,6 +177,27 @@ const handlers = {
           : input.action === "set"
             ? "setReminder"
             : input.action,
+    }),
+  ),
+  pavra_memory: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const caller = yield* requirePavraCaller({
+        toolName: PAVRA_MEMORY_TOOL_NAME,
+        allowed: isPavraPersonalThread,
+        roleLabel: "Pavra personal assistant chat",
+        threadDeniedMessage: "pavra_memory is only available to Pavra personal assistant chats.",
+      });
+      const memory = yield* PavraMemoryService.PavraMemoryMcp;
+      return yield* memory.query(caller.id, {
+        action: input.action,
+        ...(input.query === undefined ? {} : { query: input.query }),
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+        ...(input.kinds === undefined ? {} : { kinds: input.kinds }),
+        ...(input.ref === undefined ? {} : { ref: input.ref }),
+        ...(input.startLine === undefined ? {} : { startLine: input.startLine }),
+        ...(input.endLine === undefined ? {} : { endLine: input.endLine }),
+        ...(input.claimId === undefined ? {} : { claimId: input.claimId }),
+      });
     }),
   ),
 } satisfies McpToolAccess.Handlers<typeof PavraToolkit.tools>;

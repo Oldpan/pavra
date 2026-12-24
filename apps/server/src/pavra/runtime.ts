@@ -8,6 +8,7 @@ import { PavraFamilyChat } from "./PavraFamilyChat.ts";
 import { isMemberPeerPairingRequest, makeMemberPeerPairingHandler } from "./PavraFleet.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
+import { PavraMemoryService } from "./PavraMemoryService.ts";
 import { startPavraRelayHost } from "./relayHost.ts";
 
 // Do not block HTTP readiness on network availability. The local supervisor and the durable
@@ -18,7 +19,9 @@ export const layer = Layer.effectDiscard(
     const startup = yield* ServerRuntimeStartup;
     if (network?.role !== "member") {
       const journal = yield* PavraJournalService;
+      const memory = yield* PavraMemoryService;
       yield* startup.awaitCommandReady.pipe(Effect.andThen(journal.run), Effect.forkScoped);
+      yield* startup.awaitCommandReady.pipe(Effect.andThen(memory.run), Effect.forkScoped);
     }
     if (!network) return;
     const { address } = yield* HttpServer.HttpServer;

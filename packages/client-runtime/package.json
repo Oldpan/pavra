@@ -13,6 +13,7 @@
     "./pavra/tracking": "./src/pavra/tracking.ts",
     "./pavra/workspace": "./src/pavra/workspace.ts",
     "./pavra/journal": "./src/pavra/journal.ts",
+    "./pavra/memory": "./src/pavra/memory.ts",
     "./pavra/deliveryAccess": "./src/pavra/deliveryAccess.ts",
     "./pavra/deliveryRoute": "./src/pavra/deliveryRoute.ts",
     "./pavra/family": "./src/pavra/family.ts",

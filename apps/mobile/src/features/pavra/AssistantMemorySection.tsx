@@ -1,0 +1,891 @@
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import {
+  buildRetrievalDraft,
+  evidenceToPavraSource,
+  isPavraMemorySupported,
+  memoryActorLabel,
+  memoryClaimKindLabel,
+  memoryDreamOutcomeLabel,
+  memoryForgetLocationLabel,
+  toggleForgetTargetId,
+  toRetrievalConfigInput,
+  type RetrievalConfigDraft,
+} from "@t3tools/client-runtime/pavra/memory";
+import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  PAVRA_MEMORY_CHARS,
+  PAVRA_MEMORY_LINES,
+  type PavraMemoryClaim,
+  type PavraMemoryCommandInput,
+  type PavraMemoryConflict,
+  type PavraMemoryForgetPlan,
+  type PavraMemoryForgetReceipt,
+  type PavraMemorySnapshot,
+  type PavraMemoryVersionDetail,
+  type PavraRetrievalTestResult,
+} from "@t3tools/contracts";
+import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useGT, useMessages } from "gt-react-native";
+import { useRef, useState } from "react";
+import { Pressable, View } from "react-native";
+
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
+import { scopedThreadKey } from "../../lib/scopedEntities";
+import { useEnvironmentServerConfig } from "../../state/entities";
+import { projectEnvironment } from "../../state/projects";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { setFreshSessionPending } from "../../state/use-composer-drafts";
+import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
+import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+export function AssistantMemorySection({
+  session,
+  expandNonce = 0,
+}: {
+  readonly session: AssistantSession;
+  readonly expandNonce?: number;
+}) {
+  const serverConfig = useEnvironmentServerConfig(session.threadRef.environmentId);
+  const allowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  if (!allowed || !isPavraMemorySupported(serverConfig)) return null;
+  return (
+    <AuthorizedMobileMemorySection
+      key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
+      session={session}
+      expandNonce={expandNonce}
+    />
+  );
+}
+
+function AuthorizedMobileMemorySection({
+  session,
+  expandNonce,
+}: {
+  readonly session: AssistantSession;
+  readonly expandNonce: number;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const copy = pavraMemoryCopy(m);
+  const wcopy = pavraWorkspaceCopy(m);
+  const theme = usePersonalChatTheme();
+  const format = useMessageTimeFormatter();
+  const threadKey = scopedThreadKey(session.threadRef.environmentId, session.threadRef.threadId);
+
+  const memoryAtom = projectEnvironment.pavraMemoryAtom(session.threadRef);
+  const progress = useAtomValue(memoryAtom);
+  const retry = useAtomRefresh(memoryAtom);
+  const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
+
+  const [expanded, setExpanded] = useState(expandNonce > 0);
+  const [prevNonce, setPrevNonce] = useState(expandNonce);
+  if (prevNonce !== expandNonce) {
+    setPrevNonce(expandNonce);
+    if (expandNonce > 0) setExpanded(true);
+  }
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [retrievalOpen, setRetrievalOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
+  const [cleanArmed, setCleanArmed] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const [forgetQuery, setForgetQuery] = useState("");
+  const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
+  const [selectedForgetIds, setSelectedForgetIds] = useState<readonly string[]>([]);
+  const [forgetReceipt, setForgetReceipt] = useState<PavraMemoryForgetReceipt | null>(null);
+
+  const [explainedClaim, setExplainedClaim] = useState<PavraMemoryClaim | null>(null);
+  const [versionPreview, setVersionPreview] = useState<PavraMemoryVersionDetail | null>(null);
+  const [editingIndex, setEditingIndex] = useState<{
+    readonly baseRevision: string;
+    readonly draft: string;
+  } | null>(null);
+  const [retrievalDraft, setRetrievalDraft] = useState<RetrievalConfigDraft | null>(null);
+  const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
+
+  const snapshot: PavraMemorySnapshot | null =
+    progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
+      ? progress.value
+      : null;
+
+  const send = async (input: PavraMemoryCommandInput) => {
+    if (inFlight.current || busy) return null;
+    inFlight.current = true;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input,
+    });
+    inFlight.current = false;
+    setBusy(false);
+    if (outcome._tag !== "Success") {
+      Dialog.alert(wcopy.saveError);
+      return null;
+    }
+    return outcome.value;
+  };
+
+  const handleStartCleanSession = () => {
+    setFreshSessionPending(threadKey, true);
+    setCleanArmed(true);
+    setStatusBanner(copy.cleanSessionArmed);
+  };
+
+  const handleRunDreaming = async () => {
+    const res = await send({ action: "runDreaming", threadId: session.threadRef.threadId });
+    if (res?.kind !== "dreaming") return;
+    setStatusBanner(
+      res.status === "started"
+        ? copy.dreamingStarted
+        : res.status === "no_signal"
+          ? copy.dreamingNoSignal
+          : res.status === "paused"
+            ? copy.dreamingPaused
+            : copy.dreamingAlreadyRunning,
+    );
+  };
+
+  const handleResolveConflict = async (
+    conflict: PavraMemoryConflict,
+    decision: "keep_current" | "accept_candidate" | "dismiss",
+  ) => {
+    await send({
+      action: "resolveConflict",
+      threadId: session.threadRef.threadId,
+      conflictId: conflict.conflictId,
+      decision,
+    });
+  };
+
+  const openForgetPreview = async (opts: { query?: string; claimId?: string }) => {
+    const res = await send({
+      action: "planForget",
+      threadId: session.threadRef.threadId,
+      ...(opts.query ? { query: opts.query } : {}),
+      ...(opts.claimId ? { claimId: opts.claimId } : {}),
+    });
+    if (res?.kind === "forgetPlan") {
+      setForgetReceipt(null);
+      setForgetPlan(res.plan);
+      setSelectedForgetIds(res.plan.targets.map((t) => t.targetId));
+    }
+  };
+
+  const executeForget = async () => {
+    if (!forgetPlan || selectedForgetIds.length === 0) return;
+    const res = await send({
+      action: "executeForget",
+      threadId: session.threadRef.threadId,
+      planId: forgetPlan.planId,
+      targetIds: [...selectedForgetIds],
+    });
+    if (res?.kind === "forgetReceipt") {
+      setForgetPlan(null);
+      setForgetReceipt(res.receipt);
+      setForgetQuery("");
+    }
+  };
+
+  const confirmRollback = (versionId: string) => {
+    if (!snapshot) return;
+    void Dialog.confirm({
+      title: copy.rollbackConfirmTitle,
+      message: copy.rollbackConfirmHint,
+      confirmText: copy.rollbackAction,
+      cancelText: wcopy.cancel,
+      onConfirm: () => {
+        void send({
+          action: "rollback",
+          threadId: session.threadRef.threadId,
+          versionId,
+          baseRevision: snapshot.revision,
+        }).then((res) => {
+          if (res?.kind === "rollback" && !res.conflict) {
+            setVersionPreview(null);
+            setStatusBanner(copy.actorRollback);
+          }
+        });
+      },
+    });
+  };
+
+  const activeRetrievalDraft =
+    retrievalDraft ?? (snapshot ? buildRetrievalDraft(snapshot.retrieval) : null);
+
+  return (
+    <View
+      className="mb-4 overflow-hidden rounded-2xl border"
+      style={{
+        backgroundColor: theme.assistantBubble,
+        borderColor: theme.assistantBubbleBorder,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded(!expanded)}
+        className="min-h-14 flex-row items-center gap-3 px-4 py-3 active:opacity-70"
+      >
+        <SymbolView name="brain" size={20} tintColorClassName="accent-foreground-secondary" />
+        <Text numberOfLines={1} className="min-w-0 flex-1 font-t3-medium text-base">
+          {copy.title}
+        </Text>
+        {snapshot?.paused ? (
+          <Text className="text-xs font-t3-medium text-warning-foreground">{copy.pauseMemory}</Text>
+        ) : null}
+        {snapshot && snapshot.conflicts.length > 0 ? (
+          <Text className="text-xs font-t3-semibold text-primary">{snapshot.conflicts.length}</Text>
+        ) : null}
+        <SymbolView
+          name={expanded ? "chevron.down" : "chevron.right"}
+          size={14}
+          tintColorClassName="accent-foreground-muted"
+        />
+      </Pressable>
+
+      {expanded ? (
+        <View
+          className="gap-3 border-t px-4 py-3.5"
+          style={{ borderTopColor: theme.controlBorder }}
+        >
+          {progress._tag === "Failure" ? (
+            <View className="flex-row items-center justify-between gap-2">
+              <Text className="flex-1 text-sm text-destructive-foreground">{wcopy.loadError}</Text>
+              <Button tone="secondary" size="compact" label={wcopy.reload} onPress={retry} />
+            </View>
+          ) : !snapshot ? (
+            <Text className="text-sm text-foreground-muted">{gt`Loading…`}</Text>
+          ) : (
+            <>
+              <Text className="text-xs leading-relaxed text-foreground-secondary">
+                {copy.subtitle}
+              </Text>
+
+              {statusBanner ? (
+                <Text className="text-xs font-t3-medium text-foreground">{statusBanner}</Text>
+              ) : null}
+
+              {/* Pause Memory */}
+              <View
+                className="gap-2 rounded-xl border p-3"
+                style={{ borderColor: theme.controlBorder }}
+              >
+                <View className="flex-row items-center justify-between gap-3">
+                  <View className="min-w-0 flex-1">
+                    <Text className="font-t3-medium text-sm">{copy.pauseMemory}</Text>
+                    <Text className="mt-0.5 text-xs leading-relaxed text-foreground-secondary">
+                      {copy.pauseHint}
+                    </Text>
+                  </View>
+                  <ThemedSwitch
+                    value={snapshot.paused}
+                    disabled={busy}
+                    onValueChange={(paused) =>
+                      void send({
+                        action: "setPaused",
+                        threadId: session.threadRef.threadId,
+                        paused,
+                      })
+                    }
+                  />
+                </View>
+                {snapshot.paused ? (
+                  <View className="gap-2 pt-1">
+                    <Text className="text-xs text-warning-foreground">{copy.pausedBanner}</Text>
+                    <Button
+                      tone="secondary"
+                      size="compact"
+                      disabled={cleanArmed}
+                      label={cleanArmed ? copy.cleanSessionArmed : copy.startCleanSession}
+                      onPress={handleStartCleanSession}
+                    />
+                  </View>
+                ) : null}
+                {snapshot.scope === "side" ? (
+                  <Text className="text-xs text-foreground-muted">{copy.sideChatMemoryNote}</Text>
+                ) : null}
+              </View>
+
+              {/* Dreaming */}
+              <View
+                className="gap-2 rounded-xl border p-3"
+                style={{ borderColor: theme.controlBorder }}
+              >
+                <View className="flex-row items-center justify-between gap-2">
+                  <Text className="flex-1 font-t3-medium text-sm">{copy.dreamingTitle}</Text>
+                  <Button
+                    tone="secondary"
+                    size="compact"
+                    disabled={busy || snapshot.paused || snapshot.dreaming.running}
+                    label={snapshot.dreaming.running ? copy.dreamingRunning : copy.runDreamingNow}
+                    onPress={() => void handleRunDreaming()}
+                  />
+                </View>
+                <Text className="text-xs leading-relaxed text-foreground-secondary">
+                  {copy.dreamingHint}
+                </Text>
+                <Text className="text-xs text-foreground-muted">
+                  {copy.lastDreamRun}:{" "}
+                  {snapshot.dreaming.lastRunSummary
+                    ? `${memoryDreamOutcomeLabel(snapshot.dreaming.lastRunSummary.outcome, copy)} · ${format(snapshot.dreaming.lastRunSummary.finishedAt)}`
+                    : copy.neverRun}
+                </Text>
+
+                {snapshot.conflicts.length > 0 ? (
+                  <View
+                    className="mt-1 gap-2 border-t pt-2"
+                    style={{ borderTopColor: theme.controlBorder }}
+                  >
+                    <Text className="font-t3-semibold text-xs text-warning-foreground">
+                      {copy.conflictsTitle} ({snapshot.conflicts.length})
+                    </Text>
+                    {snapshot.conflicts.map((conflict) => (
+                      <View
+                        key={conflict.conflictId}
+                        className="gap-2 rounded-lg border p-2.5"
+                        style={{ borderColor: theme.controlBorder }}
+                      >
+                        <Text className="text-xs font-t3-medium text-warning-foreground">
+                          {conflict.reason === "concurrent_edit"
+                            ? copy.conflictConcurrentEdit
+                            : copy.conflictContradiction}{" "}
+                          · {format(conflict.observedAt)}
+                        </Text>
+                        <Text className="text-xs text-foreground-secondary">
+                          {copy.currentVersionLabel}: {conflict.currentText || copy.emptyValue}
+                        </Text>
+                        <Text className="text-xs text-foreground">
+                          {copy.candidateVersionLabel}: {conflict.candidateText}
+                        </Text>
+                        <View className="flex-row flex-wrap gap-1.5">
+                          <Button
+                            tone="secondary"
+                            size="compact"
+                            disabled={busy}
+                            label={copy.keepCurrent}
+                            onPress={() => void handleResolveConflict(conflict, "keep_current")}
+                          />
+                          <Button
+                            tone="primary"
+                            size="compact"
+                            disabled={busy}
+                            label={copy.acceptCandidate}
+                            onPress={() => void handleResolveConflict(conflict, "accept_candidate")}
+                          />
+                          <Button
+                            tone="text"
+                            size="compact"
+                            disabled={busy}
+                            label={copy.dismissConflict}
+                            onPress={() => void handleResolveConflict(conflict, "dismiss")}
+                          />
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+
+              {/* Learned memories & Forget */}
+              <View
+                className="gap-2 rounded-xl border p-3"
+                style={{ borderColor: theme.controlBorder }}
+              >
+                <View className="flex-row items-center justify-between gap-2">
+                  <Text className="font-t3-medium text-sm">
+                    {copy.claimsTitle} (
+                    {snapshot.claims.filter((c) => c.status === "active").length})
+                  </Text>
+                  <Button
+                    tone="secondary"
+                    size="compact"
+                    disabled={busy}
+                    label={copy.editIndexAction}
+                    onPress={() =>
+                      setEditingIndex({ baseRevision: snapshot.revision, draft: snapshot.content })
+                    }
+                  />
+                </View>
+
+                <View className="flex-row items-center gap-2">
+                  <AppTextInput
+                    className="min-h-10 flex-1 rounded-lg border px-3 text-sm text-foreground"
+                    style={{ borderColor: theme.controlBorder }}
+                    placeholder={copy.forgetSearchPlaceholder}
+                    value={forgetQuery}
+                    onChangeText={setForgetQuery}
+                  />
+                  <Button
+                    tone="secondary"
+                    size="compact"
+                    disabled={busy || !forgetQuery.trim()}
+                    label={copy.forgetSearchButton}
+                    onPress={() => void openForgetPreview({ query: forgetQuery.trim() })}
+                  />
+                </View>
+
+                {forgetReceipt ? (
+                  <View
+                    className="gap-1.5 rounded-lg p-2"
+                    style={{ backgroundColor: theme.controlFill }}
+                  >
+                    <Text className="text-xs text-foreground-secondary">
+                      {copy.forgetProviderNotice}
+                    </Text>
+                    <Button
+                      tone="secondary"
+                      size="compact"
+                      label={copy.startCleanSession}
+                      onPress={handleStartCleanSession}
+                    />
+                  </View>
+                ) : null}
+
+                {snapshot.claims.filter((c) => c.status === "active").length === 0 ? (
+                  <Text className="text-xs text-foreground-muted">{copy.noClaims}</Text>
+                ) : (
+                  snapshot.claims
+                    .filter((c) => c.status === "active")
+                    .slice(0, 16)
+                    .map((claim) => (
+                      <View
+                        key={claim.claimId}
+                        className="gap-1.5 border-t pt-2"
+                        style={{ borderTopColor: theme.controlBorder }}
+                      >
+                        <Text className="text-xs text-foreground-muted">
+                          {memoryClaimKindLabel(claim.kind, copy)} ·{" "}
+                          {claim.speaker === "user" ? copy.speakerUser : copy.speakerObserved} ·{" "}
+                          {format(claim.updatedAt)}
+                        </Text>
+                        <Text className="text-sm leading-relaxed">{claim.text}</Text>
+                        <View className="flex-row flex-wrap gap-1.5">
+                          <Button
+                            tone="text"
+                            size="compact"
+                            label={copy.whyRemembered}
+                            onPress={() => setExplainedClaim(claim)}
+                          />
+                          <Button
+                            tone="text"
+                            size="compact"
+                            disabled={busy}
+                            label={copy.forgetAction}
+                            onPress={() => void openForgetPreview({ claimId: claim.claimId })}
+                          />
+                        </View>
+                      </View>
+                    ))
+                )}
+              </View>
+
+              {/* Version History */}
+              <View
+                className="overflow-hidden rounded-xl border"
+                style={{ borderColor: theme.controlBorder }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: versionsOpen }}
+                  onPress={() => setVersionsOpen(!versionsOpen)}
+                  className="min-h-11 flex-row items-center justify-between px-3 py-2 active:opacity-70"
+                >
+                  <Text className="font-t3-medium text-sm">
+                    {copy.versionsTitle} ({snapshot.versions.length})
+                  </Text>
+                  <SymbolView
+                    name={versionsOpen ? "chevron.down" : "chevron.right"}
+                    size={13}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                </Pressable>
+                {versionsOpen ? (
+                  <View
+                    className="gap-2 border-t px-3 py-2.5"
+                    style={{ borderTopColor: theme.controlBorder }}
+                  >
+                    {snapshot.versions.length === 0 ? (
+                      <Text className="text-xs text-foreground-muted">{copy.noVersions}</Text>
+                    ) : (
+                      snapshot.versions.map((ver, idx) => (
+                        <View key={ver.versionId} className="gap-1">
+                          <Text className="text-xs text-foreground-muted">
+                            {memoryActorLabel(ver.actor, copy)} · {format(ver.createdAt)} ·{" "}
+                            {ver.lineCount}L
+                          </Text>
+                          <Text className="text-xs">{ver.summary}</Text>
+                          <View className="flex-row flex-wrap gap-1.5">
+                            <Button
+                              tone="text"
+                              size="compact"
+                              disabled={busy}
+                              label={copy.previewVersion}
+                              onPress={() =>
+                                void send({
+                                  action: "readVersion",
+                                  threadId: session.threadRef.threadId,
+                                  versionId: ver.versionId,
+                                }).then((res) => {
+                                  if (res?.kind === "version") setVersionPreview(res.version);
+                                })
+                              }
+                            />
+                            {idx > 0 ? (
+                              <Button
+                                tone="secondary"
+                                size="compact"
+                                disabled={busy}
+                                label={copy.rollbackAction}
+                                onPress={() => confirmRollback(ver.versionId)}
+                              />
+                            ) : null}
+                          </View>
+                        </View>
+                      ))
+                    )}
+                  </View>
+                ) : null}
+              </View>
+
+              {/* Optional Retrieval Settings */}
+              <View
+                className="overflow-hidden rounded-xl border"
+                style={{ borderColor: theme.controlBorder }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: retrievalOpen }}
+                  onPress={() => setRetrievalOpen(!retrievalOpen)}
+                  className="min-h-11 flex-row items-center justify-between gap-2 px-3 py-2 active:opacity-70"
+                >
+                  <View className="min-w-0 flex-1">
+                    <Text className="font-t3-medium text-sm">{copy.retrievalTitle}</Text>
+                    <Text className="text-xs text-foreground-muted">
+                      {snapshot.retrieval.activeMode === "hybrid"
+                        ? copy.retrievalHybridActive
+                        : copy.retrievalLexicalActive}
+                    </Text>
+                  </View>
+                  <SymbolView
+                    name={retrievalOpen ? "chevron.down" : "chevron.right"}
+                    size={13}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                </Pressable>
+                {retrievalOpen && activeRetrievalDraft ? (
+                  <View
+                    className="gap-2.5 border-t px-3 py-3"
+                    style={{ borderTopColor: theme.controlBorder }}
+                  >
+                    <Text className="text-xs leading-relaxed text-foreground-secondary">
+                      {copy.retrievalHint}
+                    </Text>
+                    {snapshot.retrieval.degradedToLexical ? (
+                      <Text className="text-xs text-warning-foreground">
+                        {copy.retrievalDegraded}
+                      </Text>
+                    ) : null}
+                    {(["embedding", "rerank"] as const).map((kind) => {
+                      const ep = activeRetrievalDraft[kind];
+                      const patch = (next: Partial<typeof ep>) =>
+                        setRetrievalDraft({
+                          ...activeRetrievalDraft,
+                          [kind]: { ...ep, ...next },
+                        });
+                      return (
+                        <View key={kind} className="gap-1.5">
+                          <View className="flex-row items-center justify-between">
+                            <Text className="font-t3-medium text-xs">
+                              {kind === "embedding" ? copy.embeddingSection : copy.rerankSection}
+                            </Text>
+                            <ThemedSwitch
+                              value={ep.enabled}
+                              disabled={busy}
+                              onValueChange={(enabled) => patch({ enabled })}
+                            />
+                          </View>
+                          <AppTextInput
+                            className="min-h-10 rounded-lg border px-3 text-xs text-foreground"
+                            style={{ borderColor: theme.controlBorder }}
+                            placeholder="http://127.0.0.1:8080/v1"
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            value={ep.baseUrl}
+                            onChangeText={(baseUrl) => patch({ baseUrl })}
+                          />
+                          <AppTextInput
+                            className="min-h-10 rounded-lg border px-3 text-xs text-foreground"
+                            style={{ borderColor: theme.controlBorder }}
+                            placeholder={copy.modelLabel}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            value={ep.model}
+                            onChangeText={(model) => patch({ model })}
+                          />
+                          <AppTextInput
+                            className="min-h-10 rounded-lg border px-3 text-xs text-foreground"
+                            style={{ borderColor: theme.controlBorder }}
+                            secureTextEntry
+                            placeholder={
+                              ep.hasApiKey && !ep.clearApiKey
+                                ? copy.apiKeySavedPlaceholder
+                                : copy.apiKeyLabel
+                            }
+                            value={ep.apiKey}
+                            onChangeText={(apiKey) => patch({ apiKey, clearApiKey: false })}
+                          />
+                        </View>
+                      );
+                    })}
+                    {retrievalTest ? (
+                      <View className="gap-1">
+                        {retrievalTest.embedding ? (
+                          <Text className="text-xs text-foreground-secondary">
+                            {copy.embeddingSection}:{" "}
+                            {retrievalTest.embedding.ok
+                              ? copy.retrievalTestOk
+                              : copy.retrievalTestError}{" "}
+                            ({gt`${retrievalTest.embedding.latencyMs} ms`}):{" "}
+                            {retrievalTest.embedding.message}
+                          </Text>
+                        ) : null}
+                        {retrievalTest.rerank ? (
+                          <Text className="text-xs text-foreground-secondary">
+                            {copy.rerankSection}:{" "}
+                            {retrievalTest.rerank.ok
+                              ? copy.retrievalTestOk
+                              : copy.retrievalTestError}{" "}
+                            ({gt`${retrievalTest.rerank.latencyMs} ms`}):{" "}
+                            {retrievalTest.rerank.message}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
+                    <View className="flex-row flex-wrap gap-2">
+                      <Button
+                        tone="secondary"
+                        size="compact"
+                        disabled={busy}
+                        label={busy ? copy.testingConnection : copy.testConnection}
+                        onPress={() =>
+                          void send({
+                            action: "testRetrievalAdapter",
+                            threadId: session.threadRef.threadId,
+                            target: "both",
+                            overrideConfig: toRetrievalConfigInput(activeRetrievalDraft),
+                          }).then((res) => {
+                            if (res?.kind === "retrievalTest") setRetrievalTest(res.result);
+                          })
+                        }
+                      />
+                      <Button
+                        tone="primary"
+                        size="compact"
+                        disabled={busy || retrievalDraft === null}
+                        label={copy.saveRetrieval}
+                        onPress={() =>
+                          void send({
+                            action: "updateRetrievalConfig",
+                            threadId: session.threadRef.threadId,
+                            config: toRetrievalConfigInput(activeRetrievalDraft),
+                          }).then((res) => {
+                            if (res?.kind === "state") setRetrievalDraft(null);
+                          })
+                        }
+                      />
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            </>
+          )}
+        </View>
+      ) : null}
+
+      {/* Provenance Sheet */}
+      {explainedClaim ? (
+        <Sheet title={copy.provenanceTitle} onClose={() => setExplainedClaim(null)}>
+          <SheetScrollView className="px-4 pb-6">
+            <View className="gap-3">
+              <Text className="text-xs text-foreground-muted">
+                {memoryClaimKindLabel(explainedClaim.kind, copy)} ·{" "}
+                {explainedClaim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
+              </Text>
+              <Text className="text-base leading-relaxed">{explainedClaim.text}</Text>
+              {explainedClaim.quote ? (
+                <Text className="text-xs text-foreground-secondary">{explainedClaim.quote}</Text>
+              ) : null}
+              {explainedClaim.evidenceHandles.map((handle) => {
+                const source = evidenceToPavraSource(handle);
+                const handleKey = `${handle.sourceKind}:${handle.threadId ?? ""}:${handle.messageId ?? handle.noteId ?? handle.taskId ?? ""}:${handle.observedAt}`;
+                return (
+                  <View
+                    key={handleKey}
+                    className="flex-row items-center justify-between gap-2 rounded-lg border p-2.5"
+                    style={{ borderColor: theme.controlBorder }}
+                  >
+                    <Text className="flex-1 text-xs text-foreground-secondary">
+                      {handle.sourceKind} · {format(handle.observedAt)}
+                    </Text>
+                    {source ? (
+                      <Button
+                        tone="secondary"
+                        size="compact"
+                        label={wcopy.source}
+                        onPress={() => {
+                          setExplainedClaim(null);
+                          session.openSource(source, explainedClaim.text);
+                        }}
+                      />
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+
+      {/* Forget Plan Sheet */}
+      {forgetPlan ? (
+        <Sheet
+          title={copy.forgetPlanTitle}
+          dismissDisabled={busy}
+          onClose={() => setForgetPlan(null)}
+        >
+          <SheetScrollView className="px-4 pb-6">
+            <View className="gap-3">
+              <Text className="text-xs leading-relaxed text-foreground-secondary">
+                {copy.forgetPlanHint}
+              </Text>
+              {forgetPlan.targets.length === 0 ? (
+                <Text className="text-sm text-foreground-muted">{copy.forgetNoMatches}</Text>
+              ) : (
+                forgetPlan.targets.map((target) => {
+                  const selected = selectedForgetIds.includes(target.targetId);
+                  return (
+                    <Pressable
+                      key={target.targetId}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: selected }}
+                      onPress={() =>
+                        setSelectedForgetIds((prev) => toggleForgetTargetId(prev, target.targetId))
+                      }
+                      className="flex-row items-start gap-2.5 rounded-xl border p-3"
+                      style={{
+                        borderColor: selected ? theme.foreground : theme.controlBorder,
+                      }}
+                    >
+                      <SymbolView
+                        name={selected ? "checkmark.circle.fill" : "circle"}
+                        size={18}
+                        tintColorClassName="accent-foreground"
+                      />
+                      <View className="min-w-0 flex-1 gap-0.5">
+                        <Text className="text-xs font-t3-medium text-foreground-secondary">
+                          {memoryForgetLocationLabel(target.locationKind, copy)} · {target.label}
+                        </Text>
+                        <Text numberOfLines={3} className="text-sm">
+                          {target.excerpt}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  );
+                })
+              )}
+              {forgetPlan.targets.length > 0 ? (
+                <Button
+                  tone="danger"
+                  disabled={busy || selectedForgetIds.length === 0}
+                  label={`${copy.forgetConfirm} (${selectedForgetIds.length})`}
+                  onPress={() => void executeForget()}
+                />
+              ) : null}
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+
+      {/* Version Preview Sheet */}
+      {versionPreview ? (
+        <Sheet
+          title={memoryActorLabel(versionPreview.actor, copy)}
+          onClose={() => setVersionPreview(null)}
+        >
+          <SheetScrollView className="px-4 pb-6">
+            <View className="gap-3">
+              <Text className="text-xs text-foreground-muted">{versionPreview.summary}</Text>
+              <Text className="text-sm leading-relaxed">
+                {versionPreview.content || gt`Empty memory`}
+              </Text>
+              {snapshot && versionPreview.versionId !== snapshot.activeVersionId ? (
+                <Button
+                  tone="primary"
+                  disabled={busy}
+                  label={copy.rollbackAction}
+                  onPress={() => confirmRollback(versionPreview.versionId)}
+                />
+              ) : null}
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+
+      {/* MEMORY.md Edit Sheet */}
+      {editingIndex ? (
+        <Sheet
+          title={copy.editIndexTitle}
+          dismissDisabled={busy}
+          onClose={() => setEditingIndex(null)}
+        >
+          <SheetScrollView className="px-4 pb-6">
+            <View className="gap-3">
+              <AppTextInput
+                multiline
+                maxLength={PAVRA_MEMORY_CHARS}
+                className="min-h-48 rounded-xl border p-3 text-sm text-foreground"
+                style={{ borderColor: theme.controlBorder, textAlignVertical: "top" }}
+                value={editingIndex.draft}
+                onChangeText={(draft) => setEditingIndex({ ...editingIndex, draft })}
+              />
+              <Text className="text-xs text-foreground-muted">
+                {editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length}/{PAVRA_MEMORY_LINES} ·{" "}
+                {editingIndex.draft.length}/{PAVRA_MEMORY_CHARS}
+              </Text>
+              <Button
+                tone="primary"
+                disabled={
+                  busy ||
+                  editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
+                }
+                label={wcopy.save}
+                onPress={() =>
+                  void send({
+                    action: "saveMemory",
+                    threadId: session.threadRef.threadId,
+                    baseRevision: editingIndex.baseRevision,
+                    content: editingIndex.draft,
+                  }).then((res) => {
+                    if (res?.kind === "save" && !res.conflict) setEditingIndex(null);
+                  })
+                }
+              />
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </View>
+  );
+}

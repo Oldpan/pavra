@@ -83,6 +83,7 @@ import { decidePlan, listPlans, proposePlan } from "./goalPlans.ts";
 import * as PavraPlanning from "./PavraPlanning.ts";
 import { markGoalsDue, projectGoals, retainGoalReminders } from "./goalTracking.ts";
 import { editorChat, editorId, pageFile, type Page, type Space } from "./journalStore.ts";
+import { memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
 
 export class PavraAssistant extends Context.Service<
@@ -98,6 +99,7 @@ export class PavraAssistant extends Context.Service<
       | "pavraAssistant"
       | "pavraWorkspace"
       | "pavraJournal"
+      | "pavraMemory"
       | "pavraAssistantModelSettings"
     >;
     readonly resolve: (
@@ -1268,9 +1270,23 @@ export const make = Effect.gen(function* () {
       if (input.action === "save" && input.id !== binding.id) {
         return yield* failed("Reopen your Pavra assistant before editing its memory.");
       }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
       const memory = yield* files(() =>
         input.action === "save"
-          ? home.saveMemory(binding, input.revision, input.content)
+          ? role === "personal"
+            ? memoryVersionStore(config.stateDir)
+                .commitMemoryWrite({
+                  binding,
+                  baseRevision: input.revision,
+                  content: input.content,
+                  actor: "user",
+                  operator: "owner",
+                  summary: "Manual MEMORY.md edit",
+                  nowIso,
+                  enforceExclusions: true,
+                })
+                .then(({ content, revision, conflict }) => ({ content, revision, conflict }))
+            : home.saveMemory(binding, input.revision, input.content)
           : home.readMemory(binding),
       );
       return {
@@ -1324,6 +1340,7 @@ export const make = Effect.gen(function* () {
             pavraAssistant: true as const,
             pavraWorkspace: true as const,
             pavraJournal: true as const,
+            pavraMemory: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
           }),
       ...(network?.role === "coordinator"

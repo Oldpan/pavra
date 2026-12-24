@@ -183,6 +183,8 @@ it.effect(
         WS_METHODS.pavraReadMemberDelivery,
         WS_METHODS.pavraSubscribeJournal,
         WS_METHODS.pavraUpdateJournal,
+        WS_METHODS.pavraSubscribeMemory,
+        WS_METHODS.pavraMemoryCommand,
         WS_METHODS.pavraSubscribeSpacePage,
         WS_METHODS.pavraUpdateSpacePage,
         WS_METHODS.pavraSubscribeTasks,
@@ -215,6 +217,8 @@ it.effect(
         [WS_METHODS.pavraReadMemberDelivery]: () => Effect.die("Unexpected file request"),
         [WS_METHODS.pavraSubscribeJournal]: () => Stream.die("Unexpected journal read"),
         [WS_METHODS.pavraUpdateJournal]: () => Effect.die("Unexpected journal change"),
+        [WS_METHODS.pavraSubscribeMemory]: () => Stream.die("Unexpected memory read"),
+        [WS_METHODS.pavraMemoryCommand]: () => Effect.die("Unexpected memory command"),
         [WS_METHODS.pavraSubscribeSpacePage]: () => Stream.die("Unexpected page read"),
         [WS_METHODS.pavraUpdateSpacePage]: () => Effect.die("Unexpected page change"),
         [WS_METHODS.pavraSubscribeTasks]: () => Stream.die("Unexpected subscription"),
@@ -294,6 +298,19 @@ it.effect(
             threadId,
             revision,
             change: { action: "addTopic", query: "news" },
+          }).pipe(Effect.flip),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraSubscribeMemory]({ threadId }).pipe(
+            Stream.runCollect,
+            Effect.flip,
+          ),
+        ).toMatchObject(denied);
+        expect(
+          yield* client[WS_METHODS.pavraMemoryCommand]({
+            action: "setPaused",
+            threadId,
+            paused: true,
           }).pipe(Effect.flip),
         ).toMatchObject(denied);
         expect(

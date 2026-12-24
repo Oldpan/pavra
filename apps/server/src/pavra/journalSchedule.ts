@@ -22,6 +22,7 @@ import {
   type Exchange,
 } from "./journalDigest.ts";
 import { conversationFile, pageForEditor, type Conversation } from "./journalStore.ts";
+import { readMemoryPaused } from "./memoryVersioning.ts";
 import { fetchTopicNews } from "./topicNews.ts";
 import type { JournalWriter } from "./JournalWriter.ts";
 import type { PavraAssistant } from "./PavraAssistant.ts";
@@ -142,10 +143,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
       const owner = yield* assistant.resolvePersonalConversation(id);
       if (owner.binding.id !== binding.id || owner.archived) return;
       const before = yield* file(localFile.read);
+      const memoryPaused = yield* file(() => readMemoryPaused(stateDir, binding.id));
       const due = dueTopics(before, now);
       const topic = fetchBudget > 0 ? due[0] : undefined;
       const eligibleAt = idleSince(shell) + idleMs;
       const readMessages =
+        !memoryPaused &&
         (before.preferences.autoNotes || before.preferences.autoBriefs) &&
         !shell.activeRunId &&
         now >= eligibleAt &&
@@ -198,6 +201,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               return false;
             const latest = yield* file(localFile.read);
             if (digest) {
+              if (yield* file(() => readMemoryPaused(stateDir, binding.id))) return false;
               const live = yield* threads.getThreadShell(id);
               if (!live || stamp(live) !== key || latest.processedAt !== before.processedAt)
                 return false;

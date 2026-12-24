@@ -48,6 +48,7 @@ import * as PavraFamilyResponder from "./PavraFamilyResponder.ts";
 import * as PavraFleet from "./PavraFleet.ts";
 import * as FamilyHttp from "./familyHttp.ts";
 import * as PavraJournalService from "./PavraJournalService.ts";
+import * as PavraMemoryService from "./PavraMemoryService.ts";
 import { parseNetwork, type PavraNetwork } from "./network.ts";
 import * as PavraRoutines from "./PavraRoutines.ts";
 import * as PavraTaskEngine from "./PavraTaskEngine.ts";
@@ -188,6 +189,7 @@ const makeFamilyHarness = Effect.fn("TestFamilyHttp.makeFamilyHarness")(function
     PavraFamilyGatewayBridge.layer,
     PavraFleet.layer,
     PavraJournalService.layer,
+    PavraMemoryService.layer,
     PavraRoutines.layer,
     PavraDeliveries.layer,
     HttpPlatform.layer.pipe(Layer.provideMerge(Etag.layerWeak)),

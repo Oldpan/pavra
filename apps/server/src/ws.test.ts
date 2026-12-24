@@ -132,6 +132,7 @@ import * as PavraFamilyResponder from "./pavra/PavraFamilyResponder.ts";
 import * as PavraFleet from "./pavra/PavraFleet.ts";
 import { parseNetwork } from "./pavra/network.ts";
 import * as PavraJournalService from "./pavra/PavraJournalService.ts";
+import * as PavraMemoryService from "./pavra/PavraMemoryService.ts";
 import * as PavraRoutines from "./pavra/PavraRoutines.ts";
 import * as PavraDeliveries from "./pavra/PavraDeliveries.ts";
 import * as PavraTaskEngine from "./pavra/PavraTaskEngine.ts";
@@ -5564,6 +5565,7 @@ it.effect(
       );
       const services = Layer.mergeAll(
         PavraJournalService.layer,
+        PavraMemoryService.layer,
         PavraRoutines.layer,
         PavraDeliveries.layer,
         PavraFamilyChat.layer,

@@ -29,6 +29,7 @@ import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementSer
 import { assistantHome, sideChatHome, sideChatProjectId } from "../../../pavra/assistantHome.ts";
 import { assistantWorkspaceStore } from "../../../pavra/assistantWorkspace.ts";
 import * as PavraDispatch from "../../../pavra/PavraDispatch.ts";
+import * as PavraMemoryService from "../../../pavra/PavraMemoryService.ts";
 import * as PavraPlanning from "../../../pavra/PavraPlanning.ts";
 import { assistantTurnContext } from "../../../pavra/turnContext.ts";
 import { makeMcpTestBaseLayer } from "../../../../testkit/McpToolkitSupport.ts";
@@ -43,6 +44,7 @@ import {
   PAVRA_AGENT_ALLOWED_TOOLS,
   PAVRA_BLOCKED_ORCHESTRATION_TOOLS,
   PAVRA_GOAL_TOOL_NAME,
+  PAVRA_MEMORY_TOOL_NAME,
   PAVRA_REMINDER_TOOL_NAME,
   PAVRA_ROUTINE_TOOL_NAME,
   PAVRA_TASK_TOOL_NAME,
@@ -425,6 +427,15 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
         ),
         Layer.provide(
           Layer.succeed(
+            PavraMemoryService.PavraMemoryMcp,
+            PavraMemoryService.PavraMemoryMcp.of({
+              query: (callerThreadId, input) =>
+                Effect.succeed({ message: `memory:${callerThreadId}:${input.action}` }),
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(
             McpHttpServer.McpClientAuthenticator,
             McpHttpServer.McpClientAuthenticator.of({
               authenticate: (request) => {
@@ -704,6 +715,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       };
       expect(personalPavraSearch.tools.map((t) => t.name).sort()).toEqual([
         PAVRA_GOAL_TOOL_NAME,
+        PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
         PAVRA_ROUTINE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
@@ -1168,6 +1180,10 @@ it.effect(
           PavraPlanning.PavraPlanning,
           PavraPlanning.PavraPlanning.of({ run: () => Effect.die("unused") }),
         ),
+        Layer.succeed(
+          PavraMemoryService.PavraMemoryMcp,
+          PavraMemoryService.PavraMemoryMcp.of({ query: () => Effect.die("unused") }),
+        ),
         threadsLayerFor(baseShells),
       );
 
@@ -1292,6 +1308,12 @@ it.effect("rejects invalid callers and ambiguous plans before invoking planning 
         PavraPlanning.PavraPlanning,
         PavraPlanning.PavraPlanning.of({
           run: () => Effect.die("rejected calls must not reach the workspace"),
+        }),
+      ),
+      Layer.succeed(
+        PavraMemoryService.PavraMemoryMcp,
+        PavraMemoryService.PavraMemoryMcp.of({
+          query: () => Effect.die("rejected calls must not reach memory"),
         }),
       ),
       threadsLayerFor(baseShells),

@@ -68,6 +68,7 @@ import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as PavraAssistant from "../pavra/PavraAssistant.ts";
 import * as PavraJournalService from "../pavra/PavraJournalService.ts";
+import * as PavraMemoryService from "../pavra/PavraMemoryService.ts";
 import * as PavraRoutines from "../pavra/PavraRoutines.ts";
 import { PavraRoutineProposals } from "../pavra/PavraPlanning.ts";
 import * as PavraDeliveries from "../pavra/PavraDeliveries.ts";
@@ -439,6 +440,7 @@ export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(
 export const layerProduction = Layer.mergeAll(
   Layer.mergeAll(
     PavraJournalService.layer,
+    PavraMemoryService.layer,
     Layer.effect(
       PavraRoutineProposals,
       Effect.map(PavraRoutines.PavraRoutines, ({ propose }) =>

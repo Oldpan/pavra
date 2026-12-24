@@ -41,6 +41,7 @@ import { AssistantGoals } from "./AssistantGoals";
 import { GoalTaskLinkMenu } from "./AssistantGoalTasks";
 import { AssistantLibraryResults } from "./AssistantLibraryResults";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
+import { AssistantMemoryPanel } from "./AssistantMemoryPanel";
 import { AssistantJournalFeedPage, AssistantJournalLibrarySections } from "./AssistantJournal";
 
 export interface AssistantPageFocus {
@@ -301,6 +302,13 @@ function Pages({
               />
             ) : (
               <>
+                {activeSection === "files" && (
+                  <AssistantMemoryPanel
+                    session={session}
+                    timestampFormat={timestampFormat}
+                    initialExpanded={openMemory}
+                  />
+                )}
                 {activeSection === "files" && session.journalSupported === true && (
                   <AssistantJournalLibrarySections
                     session={session}

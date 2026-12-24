@@ -79,6 +79,11 @@ import {
   PavraSpacePageUpdate,
 } from "./pavraJournal.ts";
 import {
+  PavraMemoryCommandInput,
+  PavraMemoryCommandResult,
+  PavraMemorySnapshot,
+} from "./pavraMemory.ts";
+import {
   PavraFamilyAdminInput,
   PavraFamilyAdminResult,
   PavraFamilyFailure,
@@ -601,6 +606,8 @@ export const WS_METHODS = {
   pavraReadMemberDelivery: "pavra.readMemberDelivery",
   pavraSubscribeJournal: "pavra.subscribeJournal",
   pavraUpdateJournal: "pavra.updateJournal",
+  pavraSubscribeMemory: "pavra.subscribeMemory",
+  pavraMemoryCommand: "pavra.memoryCommand",
   pavraSubscribeSpacePage: "pavra.subscribeSpacePage",
   pavraUpdateSpacePage: "pavra.updateSpacePage",
   pavraSubscribeTasks: "pavra.subscribeTasks",
@@ -1974,6 +1981,17 @@ const WsPavraUpdateJournalRpc = Rpc.make(WS_METHODS.pavraUpdateJournal, {
   success: Schema.Void,
   error: PavraError,
 });
+const WsPavraSubscribeMemoryRpc = Rpc.make(WS_METHODS.pavraSubscribeMemory, {
+  payload: Schema.Struct({ threadId: ThreadId }),
+  success: PavraMemorySnapshot,
+  error: PavraError,
+  stream: true,
+});
+const WsPavraMemoryCommandRpc = Rpc.make(WS_METHODS.pavraMemoryCommand, {
+  payload: PavraMemoryCommandInput,
+  success: PavraMemoryCommandResult,
+  error: PavraError,
+});
 const WsPavraSubscribeSpacePageRpc = Rpc.make(WS_METHODS.pavraSubscribeSpacePage, {
   payload: Schema.Struct({ threadId: ThreadId, spaceId: PavraSpacePage.fields.spaceId }),
   success: PavraSpacePage,
@@ -3138,6 +3156,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsPavraReadMemberDeliveryRpc,
   WsPavraSubscribeJournalRpc,
   WsPavraUpdateJournalRpc,
+  WsPavraSubscribeMemoryRpc,
+  WsPavraMemoryCommandRpc,
   WsPavraSubscribeSpacePageRpc,
   WsPavraUpdateSpacePageRpc,
   WsPavraSubscribeTasksRpc,

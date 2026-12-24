@@ -1,0 +1,1119 @@
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  buildRetrievalDraft,
+  evidenceToPavraSource,
+  isPavraMemorySupported,
+  memoryActorLabel,
+  memoryClaimKindLabel,
+  memoryDreamOutcomeLabel,
+  memoryForgetLocationLabel,
+  toggleForgetTargetId,
+  toRetrievalConfigInput,
+  type RetrievalConfigDraft,
+} from "@t3tools/client-runtime/pavra/memory";
+import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  PAVRA_MEMORY_CHARS,
+  PAVRA_MEMORY_LINES,
+  type PavraMemoryClaim,
+  type PavraMemoryCommandInput,
+  type PavraMemoryConflict,
+  type PavraMemoryForgetPlan,
+  type PavraMemoryForgetReceipt,
+  type PavraMemorySnapshot,
+  type PavraMemoryVersionDetail,
+  type PavraRetrievalTestResult,
+} from "@t3tools/contracts";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useGT, useMessages } from "gt-react";
+import {
+  AlertTriangleIcon,
+  BrainIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  EyeIcon,
+  FileTextIcon,
+  HistoryIcon,
+  InfoIcon,
+  PauseCircleIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  SearchIcon,
+  Settings2Icon,
+  Trash2Icon,
+} from "lucide-react";
+import { useId, useRef, useState } from "react";
+import { armFreshSession, useFreshSessionArmed } from "~/components/chat/freshSessionArms";
+import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Input } from "~/components/ui/input";
+import { Switch } from "~/components/ui/switch";
+import { Textarea } from "~/components/ui/textarea";
+import { toastManager } from "~/components/ui/toast";
+import { cn } from "~/lib/utils";
+import { useEnvironments } from "~/state/environments";
+import { projectEnvironment } from "~/state/projects";
+import { useAtomCommand } from "~/state/use-atom-command";
+
+export function AssistantMemoryPanel({
+  session,
+  timestampFormat,
+  initialExpanded = false,
+}: {
+  readonly session: AssistantSession;
+  readonly timestampFormat: TimestampFormat;
+  readonly initialExpanded?: boolean;
+}) {
+  const { environments } = useEnvironments();
+  const serverConfig = environments.find(
+    (entry) => entry.environmentId === session.threadRef.environmentId,
+  )?.serverConfig;
+  const allowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  if (!allowed || !isPavraMemorySupported(serverConfig)) return null;
+  return (
+    <AuthorizedMemoryPanel
+      key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
+      session={session}
+      timestampFormat={timestampFormat}
+      initialExpanded={initialExpanded}
+    />
+  );
+}
+
+function AuthorizedMemoryPanel({
+  session,
+  timestampFormat,
+  initialExpanded,
+}: {
+  readonly session: AssistantSession;
+  readonly timestampFormat: TimestampFormat;
+  readonly initialExpanded: boolean;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const copy = pavraMemoryCopy(m);
+  const wcopy = pavraWorkspaceCopy(m);
+  const idPrefix = useId();
+  const threadKey = scopedThreadKey(session.threadRef);
+  const freshSessionArmed = useFreshSessionArmed(threadKey);
+
+  const memoryAtom = projectEnvironment.pavraMemoryAtom(session.threadRef);
+  const progress = useAtomValue(memoryAtom);
+  const retry = useAtomRefresh(memoryAtom);
+  const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
+
+  const [expanded, setExpanded] = useState(initialExpanded);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [retrievalOpen, setRetrievalOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const inFlightRef = useRef(false);
+
+  const [forgetQuery, setForgetQuery] = useState("");
+  const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
+  const [selectedForgetIds, setSelectedForgetIds] = useState<readonly string[]>([]);
+  const [forgetReceipt, setForgetReceipt] = useState<PavraMemoryForgetReceipt | null>(null);
+
+  const [explainedClaim, setExplainedClaim] = useState<PavraMemoryClaim | null>(null);
+  const [versionPreview, setVersionPreview] = useState<PavraMemoryVersionDetail | null>(null);
+  const [rollbackTarget, setRollbackTarget] = useState<string | null>(null);
+  const [editingIndex, setEditingIndex] = useState<{
+    readonly baseRevision: string;
+    readonly draft: string;
+  } | null>(null);
+  const [retrievalDraft, setRetrievalDraft] = useState<RetrievalConfigDraft | null>(null);
+  const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
+
+  const snapshot: PavraMemorySnapshot | null =
+    progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
+      ? progress.value
+      : null;
+
+  const send = async (input: PavraMemoryCommandInput) => {
+    if (inFlightRef.current || busy) return null;
+    inFlightRef.current = true;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input,
+    });
+    inFlightRef.current = false;
+    setBusy(false);
+    if (outcome._tag !== "Success") {
+      toastManager.add({ type: "error", title: wcopy.saveError });
+      return null;
+    }
+    return outcome.value;
+  };
+
+  const handleTogglePaused = async (paused: boolean) => {
+    await send({ action: "setPaused", threadId: session.threadRef.threadId, paused });
+  };
+
+  const handleStartCleanSession = () => {
+    armFreshSession(threadKey);
+    toastManager.add({ type: "success", title: copy.cleanSessionArmed });
+  };
+
+  const handleRunDreaming = async () => {
+    const res = await send({ action: "runDreaming", threadId: session.threadRef.threadId });
+    if (res?.kind !== "dreaming") return;
+    const message =
+      res.status === "started"
+        ? copy.dreamingStarted
+        : res.status === "no_signal"
+          ? copy.dreamingNoSignal
+          : res.status === "paused"
+            ? copy.dreamingPaused
+            : copy.dreamingAlreadyRunning;
+    toastManager.add({ type: "info", title: message });
+  };
+
+  const handleResolveConflict = async (
+    conflict: PavraMemoryConflict,
+    decision: "keep_current" | "accept_candidate" | "dismiss",
+  ) => {
+    await send({
+      action: "resolveConflict",
+      threadId: session.threadRef.threadId,
+      conflictId: conflict.conflictId,
+      decision,
+    });
+  };
+
+  const openForgetPreview = async (opts: { query?: string; claimId?: string }) => {
+    const res = await send({
+      action: "planForget",
+      threadId: session.threadRef.threadId,
+      ...(opts.query ? { query: opts.query } : {}),
+      ...(opts.claimId ? { claimId: opts.claimId } : {}),
+    });
+    if (res?.kind === "forgetPlan") {
+      setForgetReceipt(null);
+      setForgetPlan(res.plan);
+      setSelectedForgetIds(res.plan.targets.map((t) => t.targetId));
+    }
+  };
+
+  const executeForget = async () => {
+    if (!forgetPlan || selectedForgetIds.length === 0) return;
+    const res = await send({
+      action: "executeForget",
+      threadId: session.threadRef.threadId,
+      planId: forgetPlan.planId,
+      targetIds: [...selectedForgetIds],
+    });
+    if (res?.kind === "forgetReceipt") {
+      setForgetPlan(null);
+      setForgetReceipt(res.receipt);
+      setForgetQuery("");
+      toastManager.add({ type: "success", title: copy.forgetReceiptTitle });
+    }
+  };
+
+  const handlePreviewVersion = async (versionId: string) => {
+    const res = await send({
+      action: "readVersion",
+      threadId: session.threadRef.threadId,
+      versionId,
+    });
+    if (res?.kind === "version") setVersionPreview(res.version);
+  };
+
+  const handleConfirmRollback = async () => {
+    if (!snapshot || !rollbackTarget) return;
+    const res = await send({
+      action: "rollback",
+      threadId: session.threadRef.threadId,
+      versionId: rollbackTarget,
+      baseRevision: snapshot.revision,
+    });
+    if (res?.kind === "rollback") {
+      if (res.conflict) {
+        toastManager.add({ type: "error", title: wcopy.saveError });
+      } else {
+        setRollbackTarget(null);
+        setVersionPreview(null);
+        toastManager.add({ type: "success", title: copy.actorRollback });
+      }
+    }
+  };
+
+  const handleSaveIndex = async () => {
+    if (!editingIndex) return;
+    const res = await send({
+      action: "saveMemory",
+      threadId: session.threadRef.threadId,
+      baseRevision: editingIndex.baseRevision,
+      content: editingIndex.draft,
+    });
+    if (res?.kind === "save") {
+      if (res.conflict) {
+        toastManager.add({ type: "error", title: wcopy.saveError });
+      } else {
+        setEditingIndex(null);
+        toastManager.add({ type: "success", title: gt`Memory saved` });
+      }
+    }
+  };
+
+  const activeRetrievalDraft =
+    retrievalDraft ?? (snapshot ? buildRetrievalDraft(snapshot.retrieval) : null);
+
+  const handleSaveRetrieval = async () => {
+    if (!activeRetrievalDraft) return;
+    const res = await send({
+      action: "updateRetrievalConfig",
+      threadId: session.threadRef.threadId,
+      config: toRetrievalConfigInput(activeRetrievalDraft),
+    });
+    if (res?.kind === "state") {
+      setRetrievalDraft(null);
+      toastManager.add({ type: "success", title: copy.saveRetrieval });
+    }
+  };
+
+  const handleTestRetrieval = async () => {
+    if (!activeRetrievalDraft) return;
+    const res = await send({
+      action: "testRetrievalAdapter",
+      threadId: session.threadRef.threadId,
+      target: "both",
+      overrideConfig: toRetrievalConfigInput(activeRetrievalDraft),
+    });
+    if (res?.kind === "retrievalTest") {
+      setRetrievalTest(res.result);
+    }
+  };
+
+  const panelId = `${idPrefix}-memory-panel`;
+  const pauseSwitchId = `${idPrefix}-memory-pause`;
+  const pendingConflictsCount = snapshot?.conflicts.length ?? 0;
+
+  return (
+    <div className="mb-4 rounded-2xl border border-border/75 bg-muted/20">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        className="flex min-h-12 w-full cursor-pointer items-center gap-3 rounded-2xl px-3.5 py-2.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        onClick={() => setExpanded(!expanded)}
+      >
+        <BrainIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate text-sm font-medium">{copy.title}</span>
+        {snapshot?.paused && (
+          <Badge size="sm" variant="warning">
+            {copy.pauseMemory}
+          </Badge>
+        )}
+        {pendingConflictsCount > 0 && (
+          <Badge size="sm" variant="info">
+            {pendingConflictsCount}
+          </Badge>
+        )}
+        <ChevronDownIcon
+          aria-hidden
+          className={cn(
+            "size-4 shrink-0 text-muted-foreground transition-transform",
+            !expanded && "-rotate-90",
+          )}
+        />
+      </button>
+
+      {expanded && (
+        <div id={panelId} className="flex flex-col gap-4 border-t border-border/60 px-3.5 py-3.5">
+          {progress._tag === "Failure" ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="min-w-0 flex-1 text-destructive-foreground">{wcopy.loadError}</span>
+              <Button size="xs" variant="outline" onClick={retry}>
+                {wcopy.reload}
+              </Button>
+            </div>
+          ) : !snapshot ? (
+            <p role="status" className="text-xs text-muted-foreground">
+              {gt`Loading…`}
+            </p>
+          ) : (
+            <>
+              <p className="text-xs leading-relaxed text-muted-foreground">{copy.subtitle}</p>
+
+              {/* Pause Memory Control */}
+              <div className="rounded-xl border border-border/70 bg-background/70 p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <label
+                      htmlFor={pauseSwitchId}
+                      className="flex cursor-pointer items-center gap-1.5 text-sm font-medium text-foreground"
+                    >
+                      <PauseCircleIcon aria-hidden className="size-4 text-muted-foreground" />
+                      {copy.pauseMemory}
+                    </label>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      {copy.pauseHint}
+                    </p>
+                  </div>
+                  <Switch
+                    id={pauseSwitchId}
+                    checked={snapshot.paused}
+                    disabled={busy}
+                    onCheckedChange={(checked) => void handleTogglePaused(checked)}
+                  />
+                </div>
+                {snapshot.paused && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning/8 px-3 py-2 text-xs text-warning-foreground">
+                    <span className="min-w-0 flex-1">{copy.pausedBanner}</span>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={freshSessionArmed}
+                      onClick={handleStartCleanSession}
+                    >
+                      {freshSessionArmed ? copy.cleanSessionArmed : copy.startCleanSession}
+                    </Button>
+                  </div>
+                )}
+                {snapshot.scope === "side" && (
+                  <p className="mt-2 text-xs text-muted-foreground">{copy.sideChatMemoryNote}</p>
+                )}
+              </div>
+
+              {/* Dreaming Consolidation Panel */}
+              <div className="rounded-xl border border-border/70 bg-background/70 p-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                      <RefreshCwIcon aria-hidden className="size-4 text-muted-foreground" />
+                      {copy.dreamingTitle}
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      {copy.dreamingHint}
+                    </p>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy || snapshot.paused || snapshot.dreaming.running}
+                    onClick={() => void handleRunDreaming()}
+                  >
+                    {snapshot.dreaming.running ? copy.dreamingRunning : copy.runDreamingNow}
+                  </Button>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <span>{copy.lastDreamRun}:</span>
+                  {snapshot.dreaming.lastRunSummary ? (
+                    <>
+                      <Badge size="sm" variant="secondary">
+                        {memoryDreamOutcomeLabel(snapshot.dreaming.lastRunSummary.outcome, copy)}
+                      </Badge>
+                      <TimelineRowTimestamp
+                        alwaysVisible
+                        createdAt={snapshot.dreaming.lastRunSummary.finishedAt}
+                        timestampFormat={timestampFormat}
+                      />
+                      <span className="wrap-anywhere">
+                        {snapshot.dreaming.lastRunSummary.summary}
+                      </span>
+                    </>
+                  ) : (
+                    <span>{copy.neverRun}</span>
+                  )}
+                </div>
+
+                {/* Pending Conflicts */}
+                {snapshot.conflicts.length > 0 && (
+                  <div className="mt-3 border-t border-border/60 pt-3">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <AlertTriangleIcon aria-hidden className="size-3.5 text-warning-foreground" />
+                      {copy.conflictsTitle} ({snapshot.conflicts.length})
+                    </div>
+                    <p className="mt-0.5 text-xs text-muted-foreground">{copy.conflictsHint}</p>
+                    <ul className="mt-2 m-0 flex list-none flex-col gap-2 p-0">
+                      {snapshot.conflicts.map((conflict) => (
+                        <li
+                          key={conflict.conflictId}
+                          className="rounded-lg border border-warning/35 bg-warning/6 p-2.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <Badge size="sm" variant="warning">
+                              {conflict.reason === "concurrent_edit"
+                                ? copy.conflictConcurrentEdit
+                                : copy.conflictContradiction}
+                            </Badge>
+                            <TimelineRowTimestamp
+                              alwaysVisible
+                              createdAt={conflict.observedAt}
+                              timestampFormat={timestampFormat}
+                            />
+                          </div>
+                          <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                            <div className="rounded-md border border-border/60 bg-background/80 p-2">
+                              <div className="mb-0.5 text-2xs font-medium text-muted-foreground">
+                                {copy.currentVersionLabel}
+                              </div>
+                              <p
+                                dir="auto"
+                                className="line-clamp-4 whitespace-pre-wrap wrap-anywhere"
+                              >
+                                {conflict.currentText || copy.emptyValue}
+                              </p>
+                            </div>
+                            <div className="rounded-md border border-info/35 bg-info/6 p-2">
+                              <div className="mb-0.5 text-2xs font-medium text-info-foreground">
+                                {copy.candidateVersionLabel}
+                              </div>
+                              <p
+                                dir="auto"
+                                className="line-clamp-4 whitespace-pre-wrap wrap-anywhere"
+                              >
+                                {conflict.candidateText}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => void handleResolveConflict(conflict, "keep_current")}
+                            >
+                              {copy.keepCurrent}
+                            </Button>
+                            <Button
+                              size="xs"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleResolveConflict(conflict, "accept_candidate")
+                              }
+                            >
+                              <CheckIcon aria-hidden />
+                              {copy.acceptCandidate}
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost-muted"
+                              disabled={busy}
+                              onClick={() => void handleResolveConflict(conflict, "dismiss")}
+                            >
+                              {copy.dismissConflict}
+                            </Button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+
+              {/* Forget Search + Structured Learned Claims */}
+              <div className="rounded-xl border border-border/70 bg-background/70 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-medium text-foreground">
+                    {copy.claimsTitle} (
+                    {snapshot.claims.filter((c) => c.status === "active").length})
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      setEditingIndex({ baseRevision: snapshot.revision, draft: snapshot.content })
+                    }
+                  >
+                    <FileTextIcon aria-hidden />
+                    {copy.editIndexAction}
+                  </Button>
+                </div>
+
+                <form
+                  className="mt-2.5 flex items-center gap-1.5"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (forgetQuery.trim()) void openForgetPreview({ query: forgetQuery.trim() });
+                  }}
+                >
+                  <Input
+                    size="sm"
+                    value={forgetQuery}
+                    placeholder={copy.forgetSearchPlaceholder}
+                    aria-label={copy.forgetSearchPlaceholder}
+                    disabled={busy}
+                    onChange={(event) => setForgetQuery(event.target.value)}
+                  />
+                  <Button
+                    type="submit"
+                    size="xs"
+                    variant="outline"
+                    disabled={busy || !forgetQuery.trim()}
+                  >
+                    <SearchIcon aria-hidden />
+                    {copy.forgetSearchButton}
+                  </Button>
+                </form>
+
+                {forgetReceipt && (
+                  <div
+                    role="status"
+                    className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs"
+                  >
+                    <span className="min-w-0 flex-1 text-muted-foreground">
+                      {copy.forgetProviderNotice}
+                    </span>
+                    <Button size="xs" variant="outline" onClick={handleStartCleanSession}>
+                      {copy.startCleanSession}
+                    </Button>
+                  </div>
+                )}
+
+                {snapshot.claims.filter((c) => c.status === "active").length === 0 ? (
+                  <p className="mt-3 text-xs text-muted-foreground">{copy.noClaims}</p>
+                ) : (
+                  <ul className="mt-2.5 m-0 list-none divide-y divide-border/60 p-0">
+                    {snapshot.claims
+                      .filter((claim) => claim.status === "active")
+                      .slice(0, 20)
+                      .map((claim) => (
+                        <li key={claim.claimId} className="py-2.5 first:pt-1 last:pb-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <Badge size="sm" variant="secondary">
+                              {memoryClaimKindLabel(claim.kind, copy)}
+                            </Badge>
+                            <Badge size="sm" variant="outline">
+                              {claim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
+                            </Badge>
+                            <span className="text-muted-foreground">
+                              <TimelineRowTimestamp
+                                alwaysVisible
+                                createdAt={claim.updatedAt}
+                                timestampFormat={timestampFormat}
+                              />
+                            </span>
+                          </div>
+                          <p dir="auto" className="mt-1 text-sm leading-relaxed wrap-anywhere">
+                            {claim.text}
+                          </p>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="ghost-muted"
+                              onClick={() => setExplainedClaim(claim)}
+                            >
+                              <InfoIcon aria-hidden />
+                              {copy.whyRemembered}
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost-destructive"
+                              disabled={busy}
+                              onClick={() => void openForgetPreview({ claimId: claim.claimId })}
+                            >
+                              <Trash2Icon aria-hidden />
+                              {copy.forgetAction}
+                            </Button>
+                          </div>
+                        </li>
+                      ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* Version History & Rollback */}
+              <div className="rounded-xl border border-border/70 bg-background/70">
+                <button
+                  type="button"
+                  aria-expanded={versionsOpen}
+                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-start text-xs font-medium hover:bg-accent/50"
+                  onClick={() => setVersionsOpen(!versionsOpen)}
+                >
+                  <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
+                  <span className="flex-1">{copy.versionsTitle}</span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {snapshot.versions.length}
+                  </span>
+                  <ChevronDownIcon
+                    aria-hidden
+                    className={cn(
+                      "size-3.5 text-muted-foreground transition-transform",
+                      !versionsOpen && "-rotate-90",
+                    )}
+                  />
+                </button>
+                {versionsOpen && (
+                  <div className="border-t border-border/60 px-3 py-2.5">
+                    {snapshot.versions.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">{copy.noVersions}</p>
+                    ) : (
+                      <ul className="m-0 list-none divide-y divide-border/60 p-0">
+                        {snapshot.versions.map((ver, idx) => (
+                          <li key={ver.versionId} className="py-2 first:pt-0 last:pb-0 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge size="sm" variant={idx === 0 ? "info" : "secondary"}>
+                                  {memoryActorLabel(ver.actor, copy)}
+                                </Badge>
+                                <TimelineRowTimestamp
+                                  alwaysVisible
+                                  createdAt={ver.createdAt}
+                                  timestampFormat={timestampFormat}
+                                />
+                              </div>
+                              <span className="tabular-nums text-muted-foreground">
+                                {ver.lineCount}L · {ver.charCount}c
+                              </span>
+                            </div>
+                            <p className="mt-1 text-foreground/90 wrap-anywhere">{ver.summary}</p>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                disabled={busy}
+                                onClick={() => void handlePreviewVersion(ver.versionId)}
+                              >
+                                <EyeIcon aria-hidden />
+                                {copy.previewVersion}
+                              </Button>
+                              {idx > 0 && (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onClick={() => setRollbackTarget(ver.versionId)}
+                                >
+                                  <RotateCcwIcon aria-hidden />
+                                  {copy.rollbackAction}
+                                </Button>
+                              )}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Optional Retrieval Settings (collapsed by default) */}
+              <div className="rounded-xl border border-border/70 bg-background/70">
+                <button
+                  type="button"
+                  aria-expanded={retrievalOpen}
+                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-start text-xs font-medium hover:bg-accent/50"
+                  onClick={() => setRetrievalOpen(!retrievalOpen)}
+                >
+                  <Settings2Icon aria-hidden className="size-4 text-muted-foreground" />
+                  <span className="flex-1 truncate">{copy.retrievalTitle}</span>
+                  <Badge
+                    size="sm"
+                    variant={
+                      snapshot.retrieval.degradedToLexical
+                        ? "warning"
+                        : snapshot.retrieval.activeMode === "hybrid"
+                          ? "info"
+                          : "secondary"
+                    }
+                  >
+                    {snapshot.retrieval.activeMode === "hybrid"
+                      ? copy.retrievalHybridActive
+                      : copy.retrievalLexicalActive}
+                  </Badge>
+                  <ChevronDownIcon
+                    aria-hidden
+                    className={cn(
+                      "size-3.5 text-muted-foreground transition-transform",
+                      !retrievalOpen && "-rotate-90",
+                    )}
+                  />
+                </button>
+                {retrievalOpen && activeRetrievalDraft && (
+                  <div className="flex flex-col gap-3 border-t border-border/60 px-3 py-3 text-xs">
+                    <p className="leading-relaxed text-muted-foreground">{copy.retrievalHint}</p>
+                    {snapshot.retrieval.degradedToLexical && (
+                      <p role="status" className="text-warning-foreground">
+                        {copy.retrievalDegraded}
+                        {snapshot.retrieval.lastError ? `: ${snapshot.retrieval.lastError}` : ""}
+                      </p>
+                    )}
+
+                    {(["embedding", "rerank"] as const).map((kind) => {
+                      const ep = activeRetrievalDraft[kind];
+                      const patch = (next: Partial<typeof ep>) =>
+                        setRetrievalDraft({
+                          ...activeRetrievalDraft,
+                          [kind]: { ...ep, ...next },
+                        });
+                      return (
+                        <div
+                          key={kind}
+                          className="flex flex-col gap-2 rounded-lg border border-border/60 p-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-foreground">
+                              {kind === "embedding" ? copy.embeddingSection : copy.rerankSection}
+                            </span>
+                            <Switch
+                              checked={ep.enabled}
+                              disabled={busy}
+                              aria-label={
+                                (kind === "embedding"
+                                  ? copy.embeddingSection
+                                  : copy.rerankSection) +
+                                " · " +
+                                copy.enableEndpoint
+                              }
+                              onCheckedChange={(checked) => patch({ enabled: checked })}
+                            />
+                          </div>
+                          <Input
+                            size="sm"
+                            placeholder="http://127.0.0.1:8080/v1"
+                            aria-label={copy.baseUrlLabel}
+                            disabled={busy}
+                            value={ep.baseUrl}
+                            onChange={(e) => patch({ baseUrl: e.target.value })}
+                          />
+                          <Input
+                            size="sm"
+                            placeholder={copy.modelLabel}
+                            aria-label={copy.modelLabel}
+                            disabled={busy}
+                            value={ep.model}
+                            onChange={(e) => patch({ model: e.target.value })}
+                          />
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              size="sm"
+                              type="password"
+                              placeholder={
+                                ep.hasApiKey && !ep.clearApiKey
+                                  ? copy.apiKeySavedPlaceholder
+                                  : copy.apiKeyLabel
+                              }
+                              aria-label={copy.apiKeyLabel}
+                              disabled={busy}
+                              value={ep.apiKey}
+                              onChange={(e) =>
+                                patch({ apiKey: e.target.value, clearApiKey: false })
+                              }
+                            />
+                            {ep.hasApiKey && !ep.clearApiKey && (
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                disabled={busy}
+                                onClick={() => patch({ apiKey: "", clearApiKey: true })}
+                              >
+                                {copy.clearApiKey}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {retrievalTest && (
+                      <div className="rounded-lg border border-border/60 bg-muted/30 p-2 text-xs">
+                        {retrievalTest.embedding && (
+                          <div>
+                            {copy.embeddingSection}:{" "}
+                            {retrievalTest.embedding.ok
+                              ? copy.retrievalTestOk
+                              : copy.retrievalTestError}{" "}
+                            ({gt`${retrievalTest.embedding.latencyMs} ms`}):{" "}
+                            {retrievalTest.embedding.message}
+                          </div>
+                        )}
+                        {retrievalTest.rerank && (
+                          <div>
+                            {copy.rerankSection}:{" "}
+                            {retrievalTest.rerank.ok
+                              ? copy.retrievalTestOk
+                              : copy.retrievalTestError}{" "}
+                            ({gt`${retrievalTest.rerank.latencyMs} ms`}):{" "}
+                            {retrievalTest.rerank.message}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => void handleTestRetrieval()}
+                      >
+                        {busy ? copy.testingConnection : copy.testConnection}
+                      </Button>
+                      <Button
+                        size="xs"
+                        disabled={busy || retrievalDraft === null}
+                        onClick={() => void handleSaveRetrieval()}
+                      >
+                        {copy.saveRetrieval}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Claim Provenance Dialog */}
+      {explainedClaim && (
+        <Dialog open onOpenChange={(open) => !open && setExplainedClaim(null)}>
+          <DialogPopup className="sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>{copy.provenanceTitle}</DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <div className="flex flex-col gap-3 text-sm">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge size="sm" variant="secondary">
+                    {memoryClaimKindLabel(explainedClaim.kind, copy)}
+                  </Badge>
+                  <Badge size="sm" variant="outline">
+                    {explainedClaim.speaker === "user" ? copy.speakerUser : copy.speakerObserved}
+                  </Badge>
+                  {explainedClaim.supersedesClaimId && (
+                    <Badge size="sm" variant="info">
+                      {copy.supersedes}
+                    </Badge>
+                  )}
+                </div>
+                <p dir="auto" className="leading-relaxed wrap-anywhere">
+                  {explainedClaim.text}
+                </p>
+                {explainedClaim.quote && (
+                  <blockquote
+                    dir="auto"
+                    className="border-s-2 border-border ps-3 text-xs text-muted-foreground"
+                  >
+                    {explainedClaim.quote}
+                  </blockquote>
+                )}
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {copy.evidenceCount} ({explainedClaim.evidenceHandles.length})
+                  </div>
+                  {explainedClaim.evidenceHandles.map((handle) => {
+                    const source = evidenceToPavraSource(handle);
+                    const handleKey = `${handle.sourceKind}:${handle.threadId ?? ""}:${handle.messageId ?? handle.noteId ?? handle.taskId ?? ""}:${handle.observedAt}`;
+                    return (
+                      <div
+                        key={handleKey}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="text-muted-foreground">
+                          {handle.sourceKind} ·{" "}
+                          <TimelineRowTimestamp
+                            alwaysVisible
+                            createdAt={handle.observedAt}
+                            timestampFormat={timestampFormat}
+                          />
+                        </span>
+                        {source && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              setExplainedClaim(null);
+                              session.openSource(source, explainedClaim.text);
+                            }}
+                          >
+                            {wcopy.source}
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setExplainedClaim(null)}>
+                {wcopy.close}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+
+      {/* Forget Plan Preview Dialog */}
+      {forgetPlan && (
+        <Dialog open onOpenChange={(open) => !busy && !open && setForgetPlan(null)}>
+          <DialogPopup className="sm:max-w-xl">
+            <DialogHeader>
+              <DialogTitle>{copy.forgetPlanTitle}</DialogTitle>
+              <DialogDescription>{copy.forgetPlanHint}</DialogDescription>
+            </DialogHeader>
+            <DialogPanel>
+              {forgetPlan.targets.length === 0 ? (
+                <p className="text-sm text-muted-foreground">{copy.forgetNoMatches}</p>
+              ) : (
+                <ul className="m-0 flex max-h-72 list-none flex-col gap-1.5 overflow-y-auto p-0">
+                  {forgetPlan.targets.map((target) => {
+                    const checked = selectedForgetIds.includes(target.targetId);
+                    return (
+                      <li key={target.targetId}>
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/70 p-2.5 text-xs hover:bg-accent/40">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5 size-4 shrink-0 accent-primary"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedForgetIds((prev) =>
+                                toggleForgetTargetId(prev, target.targetId),
+                              )
+                            }
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-1.5">
+                              <Badge size="sm" variant="secondary">
+                                {memoryForgetLocationLabel(target.locationKind, copy)}
+                              </Badge>
+                              <span className="text-muted-foreground">{target.label}</span>
+                            </span>
+                            <span
+                              dir="auto"
+                              className="mt-1 block line-clamp-3 text-foreground wrap-anywhere"
+                            >
+                              {target.excerpt}
+                            </span>
+                          </span>
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setForgetPlan(null)}>
+                {wcopy.cancel}
+              </Button>
+              {forgetPlan.targets.length > 0 && (
+                <Button
+                  variant="destructive"
+                  disabled={busy || selectedForgetIds.length === 0}
+                  onClick={() => void executeForget()}
+                >
+                  {copy.forgetConfirm} ({selectedForgetIds.length})
+                </Button>
+              )}
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+
+      {/* Version Preview Dialog */}
+      {versionPreview && (
+        <Dialog open onOpenChange={(open) => !open && setVersionPreview(null)}>
+          <DialogPopup className="sm:max-w-xl">
+            <DialogHeader>
+              <DialogTitle>
+                {memoryActorLabel(versionPreview.actor, copy)} · {versionPreview.summary}
+              </DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <pre className="max-h-72 overflow-auto rounded-lg bg-muted p-3 text-xs whitespace-pre-wrap wrap-anywhere">
+                {versionPreview.content || gt`Empty memory`}
+              </pre>
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setVersionPreview(null)}>
+                {wcopy.close}
+              </Button>
+              {snapshot && versionPreview.versionId !== snapshot.activeVersionId && (
+                <Button disabled={busy} onClick={() => setRollbackTarget(versionPreview.versionId)}>
+                  {copy.rollbackAction}
+                </Button>
+              )}
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+
+      {/* Rollback Confirmation Dialog */}
+      {rollbackTarget && (
+        <Dialog open onOpenChange={(open) => !busy && !open && setRollbackTarget(null)}>
+          <DialogPopup>
+            <DialogHeader>
+              <DialogTitle>{copy.rollbackConfirmTitle}</DialogTitle>
+              <DialogDescription>{copy.rollbackConfirmHint}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setRollbackTarget(null)}>
+                {wcopy.cancel}
+              </Button>
+              <Button disabled={busy} onClick={() => void handleConfirmRollback()}>
+                {copy.rollbackAction}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+
+      {/* MEMORY.md Edit Dialog */}
+      {editingIndex && (
+        <Dialog open onOpenChange={(open) => !busy && !open && setEditingIndex(null)}>
+          <DialogPopup className="sm:max-w-xl">
+            <DialogHeader>
+              <DialogTitle>{copy.editIndexTitle}</DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <Textarea
+                rows={10}
+                maxLength={PAVRA_MEMORY_CHARS}
+                value={editingIndex.draft}
+                disabled={busy}
+                aria-label={copy.editIndexTitle}
+                onChange={(event) =>
+                  setEditingIndex({ ...editingIndex, draft: event.target.value })
+                }
+              />
+              <div className="mt-1.5 flex justify-between text-xs text-muted-foreground tabular-nums">
+                <span>
+                  {editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length} / {PAVRA_MEMORY_LINES}
+                </span>
+                <span>
+                  {editingIndex.draft.length} / {PAVRA_MEMORY_CHARS}
+                </span>
+              </div>
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setEditingIndex(null)}>
+                {wcopy.cancel}
+              </Button>
+              <Button
+                disabled={
+                  busy ||
+                  editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
+                }
+                onClick={() => void handleSaveIndex()}
+              >
+                {wcopy.save}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+    </div>
+  );
+}

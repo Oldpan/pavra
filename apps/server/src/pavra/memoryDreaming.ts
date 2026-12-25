@@ -38,6 +38,7 @@ import {
   buildExclusionLookup,
   countMemoryLines,
   isClaimExcluded,
+  isConflictExcluded,
   isTimestampInPausedRange,
   memoryVersionStore,
   type MemoryManifest,
@@ -704,23 +705,6 @@ export function consolidateDreamCandidates(
     memoryChanged: nextMemoryContent !== snapshot.currentMemory,
     conflicts: conflicts.slice(0, PAVRA_MEMORY_CONFLICTS_MAX),
   };
-}
-
-function isConflictExcluded(conflict: PavraMemoryConflict, lookup: ExclusionLookup): boolean {
-  if (
-    conflict.candidateText.trim() &&
-    lookup.contentHashes.has(fingerprintMemoryContent(conflict.candidateText))
-  ) {
-    return true;
-  }
-  for (const handle of conflict.evidenceHandles) {
-    if (
-      lookup.sourceHandleHashes.has(fingerprintSourceHandle(canonicalEvidenceHandleKey(handle)))
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**

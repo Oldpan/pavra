@@ -320,6 +320,31 @@ export function taskHandoffStore(stateDir: string) {
       return next;
     });
 
+  const pruneRetiredAssistants = (
+    bindingId: string,
+    retired: ReadonlySet<ThreadId>,
+  ): Promise<StoredTaskHandoffState> =>
+    withBindingHandoffLock(stateDir, bindingId, async () => {
+      if (retired.size === 0) return readUnlocked(bindingId);
+      const current = await readUnlocked(bindingId);
+      const nextPending = current.pendingBatch.filter((item) => !retired.has(item.assistant));
+      const existingInFlight = current.inFlightBatches ?? [];
+      const nextInFlight = existingInFlight.filter((batch) => !retired.has(batch.assistant));
+      if (
+        nextPending.length === current.pendingBatch.length &&
+        nextInFlight.length === existingInFlight.length
+      ) {
+        return current;
+      }
+      const next: StoredTaskHandoffState = {
+        ...current,
+        pendingBatch: nextPending,
+        inFlightBatches: nextInFlight,
+      };
+      await writeUnlocked(next);
+      return next;
+    });
+
   return {
     read,
     write,
@@ -329,6 +354,7 @@ export function taskHandoffStore(stateDir: string) {
     sealBatchForDelivery,
     completeInFlightBatch,
     removeBatchCompletions,
+    pruneRetiredAssistants,
   };
 }
 

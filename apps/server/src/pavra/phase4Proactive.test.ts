@@ -1001,6 +1001,61 @@ describe("Pavra Phase 4 Proactive & UX Polish", () => {
             ),
           );
           expect(symErr).toContain("not a link");
+
+          // Round 2 P1-1: pruneRetiredAssistants removes archived/deleted side chats from both
+          // pendingBatch and inFlightBatches while preserving active chats intact.
+          const handoffStore = taskHandoffStore(stateDir);
+          const retiredChat = ThreadId.make("pavra-side-11111111-1111-4111-8111-111111111111");
+          const activeChat = ThreadId.make("pavra-side-22222222-2222-4222-8222-222222222222");
+          const testMachineId = "a".repeat(64);
+          yield* Effect.promise(() =>
+            handoffStore.enqueueBatchCompletion(launchedBinding.id, {
+              resultKey: "ret-1",
+              taskId: "1".repeat(64),
+              assistant: retiredChat,
+              machineId: testMachineId,
+              machineName: "Mac",
+              title: "Retired chat task 1",
+              status: "completed",
+              bufferedAt: "2026-12-25T03:00:00.000Z",
+            }),
+          );
+          yield* Effect.promise(() =>
+            handoffStore.sealBatchForDelivery(
+              launchedBinding.id,
+              retiredChat,
+              "2026-12-25T03:00:05.000Z",
+            ),
+          );
+          yield* Effect.promise(() =>
+            handoffStore.enqueueBatchCompletion(launchedBinding.id, {
+              resultKey: "ret-2",
+              taskId: "2".repeat(64),
+              assistant: retiredChat,
+              machineId: testMachineId,
+              machineName: "Mac",
+              title: "Retired chat task 2",
+              status: "completed",
+              bufferedAt: "2026-12-25T03:00:10.000Z",
+            }),
+          );
+          yield* Effect.promise(() =>
+            handoffStore.enqueueBatchCompletion(launchedBinding.id, {
+              resultKey: "act-1",
+              taskId: "3".repeat(64),
+              assistant: activeChat,
+              machineId: testMachineId,
+              machineName: "Mac",
+              title: "Active chat task",
+              status: "completed",
+              bufferedAt: "2026-12-25T03:00:12.000Z",
+            }),
+          );
+          const prunedState = yield* Effect.promise(() =>
+            handoffStore.pruneRetiredAssistants(launchedBinding.id, new Set([retiredChat])),
+          );
+          expect(prunedState.inFlightBatches ?? []).toEqual([]);
+          expect(prunedState.pendingBatch.map((e) => e.resultKey)).toEqual(["act-1"]);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

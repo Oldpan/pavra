@@ -383,6 +383,38 @@ export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup
   return false;
 }
 
+export function isConflictExcluded(
+  conflict: PavraMemoryConflict,
+  lookup: ExclusionLookup,
+): boolean {
+  if (
+    conflict.candidateText.trim() &&
+    lookup.contentHashes.has(fingerprintMemoryContent(conflict.candidateText))
+  ) {
+    return true;
+  }
+  if (
+    conflict.currentText.trim() &&
+    lookup.contentHashes.has(fingerprintMemoryContent(conflict.currentText))
+  ) {
+    return true;
+  }
+  if (
+    conflict.existingClaimId &&
+    lookup.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${conflict.existingClaimId}`))
+  ) {
+    return true;
+  }
+  for (const handle of conflict.evidenceHandles) {
+    if (
+      lookup.sourceHandleHashes.has(fingerprintSourceHandle(canonicalEvidenceHandleKey(handle)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isTimestampInPausedRange(
   timestampMs: number,
   pausedRanges: readonly PausedRange[] | undefined,
@@ -746,8 +778,14 @@ export function memoryVersionStore(stateDir: string) {
       );
       await pruneOldConflicts(binding.id, keptConflicts);
     } else if (tx.versionId) {
-      // External edit happened concurrently after crash -> roll back uncommitted staged version cleanly.
-      await NodeFSP.rm(paths.versionFile(tx.versionId), { force: true }).catch(() => {});
+      // External edit happened concurrently after crash -> only delete staged version if it was
+      // NOT already committed into manifest.json's version history.
+      const currentManifest = await readManifestRaw(binding.id).catch(() => null);
+      const isReferenced =
+        currentManifest?.versions.some((v) => v.versionId === tx.versionId) ?? false;
+      if (!isReferenced) {
+        await NodeFSP.rm(paths.versionFile(tx.versionId), { force: true }).catch(() => {});
+      }
     }
     await NodeFSP.rm(paths.pendingTxFile, { force: true });
   }
@@ -762,7 +800,6 @@ export function memoryVersionStore(stateDir: string) {
       } catch (cause) {
         if (!isMissingFileError(cause)) throw cause;
       }
-      await recoverPendingTxUnlocked(binding);
       return reconcileWithDiskUnlocked(binding, nowIso);
     });
   }
@@ -771,6 +808,9 @@ export function memoryVersionStore(stateDir: string) {
     binding: Binding,
     nowIso: string,
   ): Promise<MemoryManifest> {
+    // Always complete any staged Dreaming transaction before reconciling or mutating MEMORY.md
+    // so legacy saves and direct reads cannot race ahead of recovery.
+    await recoverPendingTxUnlocked(binding);
     const disk = await readDiskMemory(binding);
     const existing = await readManifestRaw(binding.id);
     if (!existing) {
@@ -884,6 +924,79 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
+  async function prepareExclusionsPayloadUnlocked(
+    store: MemoryExclusionsStore,
+  ): Promise<{ readonly payload: MemoryExclusionsStore; readonly encoded: string }> {
+    const seenContent = new Set<string>();
+    const seenHandles = new Set<string>();
+    const deduped: MemoryExclusionEntry[] = [];
+    for (const entry of store.exclusions) {
+      const keyC = entry.contentHash;
+      const keyH = entry.sourceHandleHash;
+      if (keyC && seenContent.has(keyC) && (!keyH || seenHandles.has(keyH))) continue;
+      if (keyH && seenHandles.has(keyH) && (!keyC || seenContent.has(keyC))) continue;
+      if (keyC) seenContent.add(keyC);
+      if (keyH) seenHandles.add(keyH);
+      deduped.push(entry);
+    }
+
+    let finalList = deduped;
+    if (finalList.length > MAX_EXCLUSIONS) {
+      // Compute hashes present in retained versions so we NEVER drop a tombstone that protects rollback.
+      const protectedContentHashes = new Set<string>();
+      const manifest = await readManifestRaw(store.bindingId);
+      if (manifest) {
+        for (const versionSummary of manifest.versions) {
+          const detail = await readVersion(store.bindingId, versionSummary.versionId);
+          if (!detail) continue;
+          for (const line of detail.content.split(/\r\n?|\n/u)) {
+            const trimmed = line.trim();
+            if (trimmed) protectedContentHashes.add(fingerprintMemoryContent(trimmed));
+          }
+        }
+      }
+      const protectedEntries: MemoryExclusionEntry[] = [];
+      const optionalEntries: MemoryExclusionEntry[] = [];
+      for (const entry of finalList) {
+        if (
+          entry.sourceHandleHash !== undefined ||
+          (entry.contentHash !== undefined && protectedContentHashes.has(entry.contentHash))
+        ) {
+          protectedEntries.push(entry);
+        } else {
+          optionalEntries.push(entry);
+        }
+      }
+      if (protectedEntries.length > MAX_EXCLUSIONS) {
+        throw new AssistantFileError({
+          message: "Exclusion tombstone storage limit reached while retaining rollback protection.",
+        });
+      }
+      finalList = [
+        ...protectedEntries,
+        ...optionalEntries.slice(0, MAX_EXCLUSIONS - protectedEntries.length),
+      ];
+    }
+
+    const payload: MemoryExclusionsStore = { ...store, exclusions: finalList };
+    const encoded = encodeExclusions(payload) + "\n";
+    if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
+      throw new AssistantFileError({
+        message: "Exclusion tombstone file exceeds maximum safe size.",
+      });
+    }
+    return { payload, encoded };
+  }
+
+  /**
+   * Pre-validates exclusion capacity under the binding lock before multi-store forget mutations.
+   */
+  async function validateExclusionsCapacity(store: MemoryExclusionsStore): Promise<void> {
+    await withBindingMemoryLock(stateDir, store.bindingId, async () => {
+      await prepareExclusionsPayloadUnlocked(store);
+    });
+  }
+
   /**
    * Deduplicates tombstones and NEVER silently drops an exclusion that could still protect a
    * retained version snapshot or active claim. Only compacts unreachable content hashes when
@@ -892,65 +1005,7 @@ export function memoryVersionStore(stateDir: string) {
   async function writeExclusions(store: MemoryExclusionsStore): Promise<void> {
     return withBindingMemoryLock(stateDir, store.bindingId, async () => {
       const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
-      const seenContent = new Set<string>();
-      const seenHandles = new Set<string>();
-      const deduped: MemoryExclusionEntry[] = [];
-      for (const entry of store.exclusions) {
-        const keyC = entry.contentHash;
-        const keyH = entry.sourceHandleHash;
-        if (keyC && seenContent.has(keyC) && (!keyH || seenHandles.has(keyH))) continue;
-        if (keyH && seenHandles.has(keyH) && (!keyC || seenContent.has(keyC))) continue;
-        if (keyC) seenContent.add(keyC);
-        if (keyH) seenHandles.add(keyH);
-        deduped.push(entry);
-      }
-
-      let finalList = deduped;
-      if (finalList.length > MAX_EXCLUSIONS) {
-        // Compute hashes present in retained versions so we NEVER drop a tombstone that protects rollback.
-        const protectedContentHashes = new Set<string>();
-        const manifest = await readManifestRaw(store.bindingId);
-        if (manifest) {
-          for (const versionSummary of manifest.versions) {
-            const detail = await readVersion(store.bindingId, versionSummary.versionId);
-            if (!detail) continue;
-            for (const line of detail.content.split(/\r\n?|\n/u)) {
-              const trimmed = line.trim();
-              if (trimmed) protectedContentHashes.add(fingerprintMemoryContent(trimmed));
-            }
-          }
-        }
-        const protectedEntries: MemoryExclusionEntry[] = [];
-        const optionalEntries: MemoryExclusionEntry[] = [];
-        for (const entry of finalList) {
-          if (
-            entry.sourceHandleHash !== undefined ||
-            (entry.contentHash !== undefined && protectedContentHashes.has(entry.contentHash))
-          ) {
-            protectedEntries.push(entry);
-          } else {
-            optionalEntries.push(entry);
-          }
-        }
-        if (protectedEntries.length > MAX_EXCLUSIONS) {
-          throw new AssistantFileError({
-            message:
-              "Exclusion tombstone storage limit reached while retaining rollback protection.",
-          });
-        }
-        finalList = [
-          ...protectedEntries,
-          ...optionalEntries.slice(0, MAX_EXCLUSIONS - protectedEntries.length),
-        ];
-      }
-
-      const payload: MemoryExclusionsStore = { ...store, exclusions: finalList };
-      const encoded = encodeExclusions(payload) + "\n";
-      if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
-        throw new AssistantFileError({
-          message: "Exclusion tombstone file exceeds maximum safe size.",
-        });
-      }
+      const { encoded } = await prepareExclusionsPayloadUnlocked(store);
       await replacePrivateFile(paths.exclusionsFile, encoded, { syncDir: true });
     });
   }
@@ -1326,6 +1381,7 @@ export function memoryVersionStore(stateDir: string) {
     readClaims,
     writeClaims,
     readExclusions,
+    validateExclusionsCapacity,
     writeExclusions,
     readRetrievalConfig,
     readRetrievalHealth,

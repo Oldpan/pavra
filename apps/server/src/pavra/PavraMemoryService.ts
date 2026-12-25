@@ -52,7 +52,10 @@ import {
 } from "./memoryRetrieval.ts";
 import {
   applyPauseTransition,
+  buildExclusionLookup,
   countMemoryLines,
+  isClaimExcluded,
+  isConflictExcluded,
   memoryVersionStore,
   toPublicRetrievalConfig,
 } from "./memoryVersioning.ts";
@@ -193,6 +196,7 @@ export const make = Effect.gen(function* () {
       );
     const scope: "main" | "side" =
       isPavraSideChat(threadId) && threadId !== binding.threadId ? "side" : "main";
+    const exclusions = buildExclusionLookup(exclusionsStore);
     const snapshot: PavraMemorySnapshot = {
       bindingId: binding.id,
       threadId,
@@ -202,8 +206,10 @@ export const make = Effect.gen(function* () {
       content: disk.content,
       activeVersionId: manifest.activeVersionId,
       versions: manifest.versions,
-      claims: claimsStore.claims.filter((c) => c.status !== "forgotten"),
-      conflicts: manifest.pendingConflicts,
+      claims: claimsStore.claims.filter(
+        (c) => c.status !== "forgotten" && !isClaimExcluded(c, exclusions),
+      ),
+      conflicts: manifest.pendingConflicts.filter((c) => !isConflictExcluded(c, exclusions)),
       dreaming: {
         running: activeDreamJobs.has(binding.id),
         lastRunAt: manifest.dreaming.lastRunAt,
@@ -461,25 +467,58 @@ export const make = Effect.gen(function* () {
           }),
         catch: () => failed("Could not test retrieval endpoint."),
       });
-      // If testing the currently saved config succeeded, clear stale degradation errors cleanly.
+      // If testing the currently saved config, merge tested endpoint results into retrieval health
+      // while preserving any untested enabled endpoint's degraded state.
       if (!input.overrideConfig) {
-        const embOk = !result.embedding || result.embedding.ok;
-        const rerankOk = !result.rerank || result.rerank.ok;
-        if (embOk && rerankOk) {
-          const nowIso = DateTime.formatIso(yield* DateTime.now);
-          yield* files(() =>
-            store.writeRetrievalHealth({
-              version: 1,
-              bindingId: binding.id,
-              configRevision: stored.configRevision ?? 0,
-              degradedToLexical: false,
-              embeddingStatus: result.embedding ? "ok" : "idle",
-              rerankStatus: result.rerank ? "ok" : "idle",
-              updatedAt: nowIso,
-            }),
-          ).pipe(Effect.ignore);
-          yield* notify;
-        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const configRevision = stored.configRevision ?? 0;
+        const prevHealth = yield* files(() => store.readRetrievalHealth(binding.id)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        const prevMatches = prevHealth !== null && prevHealth.configRevision === configRevision;
+        const prevEmb = prevMatches ? prevHealth.embeddingStatus : "idle";
+        const prevRerank = prevMatches ? prevHealth.rerankStatus : "idle";
+        const nextEmb: "idle" | "ok" | "degraded" = result.embedding
+          ? result.embedding.ok
+            ? "ok"
+            : "degraded"
+          : stored.embedding.enabled
+            ? prevEmb
+            : "idle";
+        const nextRerank: "idle" | "ok" | "degraded" = result.rerank
+          ? result.rerank.ok
+            ? "ok"
+            : "degraded"
+          : stored.rerank.enabled
+            ? prevRerank
+            : "idle";
+        const stillDegraded =
+          (stored.embedding.enabled && nextEmb === "degraded") ||
+          (stored.rerank.enabled && nextRerank === "degraded");
+        const failedProbe =
+          result.embedding && !result.embedding.ok
+            ? result.embedding
+            : result.rerank && !result.rerank.ok
+              ? result.rerank
+              : undefined;
+        const nextErrorCode =
+          failedProbe?.errorCode ?? (stillDegraded ? prevHealth?.lastErrorCode : undefined);
+        const nextError =
+          failedProbe?.message ?? (stillDegraded ? prevHealth?.lastError : undefined);
+        yield* files(() =>
+          store.writeRetrievalHealth({
+            version: 1,
+            bindingId: binding.id,
+            configRevision,
+            degradedToLexical: stillDegraded,
+            embeddingStatus: nextEmb,
+            rerankStatus: nextRerank,
+            ...(stillDegraded && nextErrorCode ? { lastErrorCode: nextErrorCode } : {}),
+            ...(stillDegraded && nextError ? { lastError: nextError } : {}),
+            updatedAt: nowIso,
+          }),
+        ).pipe(Effect.ignore);
+        yield* notify;
       }
       return { kind: "retrievalTest" as const, result };
     }
@@ -651,16 +690,26 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "explainClaim": {
-            const [manifest, claimsStore] = yield* files(() =>
-              Promise.all([store.reconcileWithDisk(binding, nowIso), store.readClaims(binding.id)]),
+            const [manifest, claimsStore, exclusionsStore] = yield* files(() =>
+              Promise.all([
+                store.reconcileWithDisk(binding, nowIso),
+                store.readClaims(binding.id),
+                store.readExclusions(binding.id),
+              ]),
             );
+            const exclusions = buildExclusionLookup(exclusionsStore);
             const claim =
               claimsStore.claims.find(
-                (c) => c.claimId === input.claimId && c.status !== "forgotten",
+                (c) =>
+                  c.claimId === input.claimId &&
+                  c.status !== "forgotten" &&
+                  !isClaimExcluded(c, exclusions),
               ) ?? null;
-            const relatedConflicts = manifest.pendingConflicts.filter(
-              (c) => c.existingClaimId === input.claimId,
-            );
+            const relatedConflicts = claim
+              ? manifest.pendingConflicts.filter(
+                  (c) => c.existingClaimId === input.claimId && !isConflictExcluded(c, exclusions),
+                )
+              : [];
             return { kind: "claimDetail" as const, claim, relatedConflicts };
           }
           case "planForget": {

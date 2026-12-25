@@ -625,12 +625,21 @@ export async function testRetrievalEndpoints(input: {
     }
   };
 
-  const embedding =
-    input.target === "embedding" || input.target === "both"
-      ? await runTest("embedding")
-      : undefined;
-  const rerank =
-    input.target === "rerank" || input.target === "both" ? await runTest("rerank") : undefined;
+  let testEmbedding = input.target === "embedding";
+  let testRerank = input.target === "rerank";
+  if (input.target === "both") {
+    const embEp = resolveEndpoint("embedding");
+    const rerankEp = resolveEndpoint("rerank");
+    testEmbedding = embEp.enabled || embEp.baseUrl.length > 0;
+    testRerank = rerankEp.enabled || rerankEp.baseUrl.length > 0;
+    if (!testEmbedding && !testRerank) {
+      // Neither endpoint is configured yet: surface a single clear validation message.
+      testEmbedding = true;
+    }
+  }
+
+  const embedding = testEmbedding ? await runTest("embedding") : undefined;
+  const rerank = testRerank ? await runTest("rerank") : undefined;
   return {
     ...(embedding ? { embedding } : {}),
     ...(rerank ? { rerank } : {}),

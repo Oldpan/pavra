@@ -1298,12 +1298,35 @@ export const make = Effect.gen(function* () {
       }
     }
 
+    // 1b. Drop pending/in-flight batches whose origin chat has been archived or deleted so a
+    // retired conversation can never wedge batch delivery for active chats.
+    const candidateAssistants = new Set<ThreadId>();
+    for (const batch of state.inFlightBatches ?? []) candidateAssistants.add(batch.assistant);
+    for (const entry of state.pendingBatch) candidateAssistants.add(entry.assistant);
+    if (candidateAssistants.size > 0) {
+      const retired = yield* assistant.retiredTaskOrigins(candidateAssistants);
+      if (retired.size > 0) {
+        const pruned = yield* Effect.tryPromise({
+          try: () => handoffStorage.pruneRetiredAssistants(bindingId, retired),
+          catch: () => state,
+        }).pipe(Effect.orElseSucceed(() => state));
+        state = pruned;
+        cachedHandoffState = pruned;
+      }
+    }
+
     // 2. Retry any previously sealed immutable in-flight batches FIRST with their EXACT original
     // deliveryReceiptKey so a crash after native.tell deduplicates idempotently even if newer
-    // completions arrived in pendingBatch afterward.
+    // completions arrived in pendingBatch afterward. Isolate per-batch failures so one chat's
+    // transient error never starves other chats.
     for (const batch of state.inFlightBatches ?? []) {
       const message = formatBatchedHandoffMessage(batch.entries);
-      yield* native.tell("personal", batch.assistant, batch.deliveryReceiptKey, message);
+      const tellResult = yield* Effect.result(
+        native.tell("personal", batch.assistant, batch.deliveryReceiptKey, message),
+      );
+      if (Result.isFailure(tellResult)) {
+        continue;
+      }
       const updated = yield* Effect.tryPromise({
         try: () => handoffStorage.completeInFlightBatch(bindingId, batch.batchId),
         catch: () => state,
@@ -1348,12 +1371,12 @@ export const make = Effect.gen(function* () {
       state = sealed.state;
       cachedHandoffState = sealed.state;
       const message = formatBatchedHandoffMessage(sealed.batch.entries);
-      yield* native.tell(
-        "personal",
-        sealed.batch.assistant,
-        sealed.batch.deliveryReceiptKey,
-        message,
+      const tellResult = yield* Effect.result(
+        native.tell("personal", sealed.batch.assistant, sealed.batch.deliveryReceiptKey, message),
       );
+      if (Result.isFailure(tellResult)) {
+        continue;
+      }
       const completed = yield* Effect.tryPromise({
         try: () => handoffStorage.completeInFlightBatch(bindingId, sealed.batch!.batchId),
         catch: () => state,

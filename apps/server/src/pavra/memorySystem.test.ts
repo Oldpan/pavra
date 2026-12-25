@@ -1778,4 +1778,424 @@ describe("Pavra Phase 3 Memory System", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
+
+  it.effect(
+    "Round 2 P1-2/P2-1/P2-2/P2-3/P3-1: preserves committed versions on recovery, scopes home_note forgets per line, avoids false rerank test errors, filters UI claims/conflicts by live exclusions, and checks tombstone capacity before journal mutation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-round2-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(() => home.initialize());
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+          const store = memoryVersionStore(stateDir);
+          const nowIso = "2026-12-25T04:00:00.000Z";
+
+          // P1-2: Simulate crash AFTER manifest.json committed tx.versionId, BEFORE pending-tx.json
+          // was deleted, followed by an external MEMORY.md edit revC -> recovery MUST NOT delete tx.versionId!
+          const disk0 = yield* Effect.promise(() => store.readDiskMemory(launchedBinding));
+          const initWrite = yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding: launchedBinding,
+              baseRevision: disk0.revision,
+              content: "- Initial line",
+              actor: "user",
+              summary: "init",
+              nowIso,
+            }),
+          );
+          expect(initWrite.conflict).toBe(false);
+          const revA = initWrite.manifest.currentRevision;
+          const committedTx = yield* Effect.promise(() =>
+            store.commitDreamingTransaction({
+              binding: launchedBinding,
+              expectedBaseRevision: revA,
+              memoryUpdate: {
+                content: "- Initial line\n- Dreamed committed line",
+                summary: "dream commit",
+                nowIso: "2026-12-25T04:01:00.000Z",
+              },
+              buildNextManifest: (m) => m,
+            }),
+          );
+          expect(committedTx.conflict).toBe(false);
+          const committedVersionId = committedTx.manifest.activeVersionId!;
+          const paths = memoryStatePaths(stateDir, launchedBinding.id);
+          // Re-create leftover pending-tx.json pointing to the already-committed versionId & revA
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              paths.pendingTxFile,
+              JSON.stringify({
+                version: 1,
+                txId: NodeCrypto.randomUUID(),
+                bindingId: launchedBinding.id,
+                expectedBaseRevision: revA,
+                memoryContent: "- Initial line\n- Dreamed committed line",
+                versionId: committedVersionId,
+                manifest: committedTx.manifest,
+              }) + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          // External edit moves MEMORY.md to revC before reconcile/recover runs
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home.directory(launchedBinding), "MEMORY.md"),
+              "- External revC edit\n",
+              { mode: 0o600 },
+            ),
+          );
+          const afterReconcile = yield* Effect.promise(() =>
+            store.reconcileWithDisk(launchedBinding, "2026-12-25T04:02:00.000Z"),
+          );
+          expect(afterReconcile.versions.some((v) => v.versionId === committedVersionId)).toBe(
+            true,
+          );
+          const retainedSnapshot = yield* Effect.promise(() =>
+            store.readVersion(launchedBinding.id, committedVersionId),
+          );
+          expect(retainedSnapshot?.content).toContain("Dreamed committed line");
+
+          // P2-1: Forgetting one line in notes/work.md MUST leave sibling lines searchable and readable!
+          const notesDir = NodePath.join(home.directory(launchedBinding), "notes");
+          yield* Effect.promise(() => NodeFSP.mkdir(notesDir, { recursive: true, mode: 0o700 }));
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(notesDir, "work.md"),
+              "SecretAlphaOne line to forget\nKeepBetaTwo important project detail\n",
+              { mode: 0o600 },
+            ),
+          );
+          const notePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "SecretAlphaOne",
+              nowIso: "2026-12-25T04:03:00.000Z",
+            }),
+          );
+          expect(notePlan.plan.targets.length).toBe(1);
+          expect(notePlan.plan.targets[0]?.sourceHandle).toBe("home_note:work.md:L1");
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: notePlan,
+              targetIds: [notePlan.plan.targets[0]!.targetId],
+              nowIso: "2026-12-25T04:03:05.000Z",
+            }),
+          );
+          const searchAfterNoteForget = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "KeepBetaTwo",
+            }),
+          );
+          expect(searchAfterNoteForget.results.some((h) => h.ref === "home_note:work.md")).toBe(
+            true,
+          );
+          const getAfterNoteForget = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              ref: "home_note:work.md",
+            }),
+          );
+          expect(getAfterNoteForget.found).toBe(true);
+          expect(getAfterNoteForget.content).toContain("KeepBetaTwo");
+          expect(getAfterNoteForget.content).not.toContain("SecretAlphaOne");
+
+          // P2-2: Embedding-only test with target:"both" MUST NOT falsely test/fail disabled empty reranker!
+          const embOnlyConfig = yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: launchedBinding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8080/v1",
+                model: "bge-m3",
+              },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          const probeRes = yield* Effect.promise(() =>
+            testRetrievalEndpoints({
+              target: "both",
+              stored: embOnlyConfig,
+              fetchImpl: async () =>
+                new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }), {
+                  status: 200,
+                }),
+            }),
+          );
+          expect(probeRes.embedding?.ok).toBe(true);
+          expect(probeRes.rerank).toBeUndefined();
+
+          // P2-3 & P2-2 (health merge): PavraMemoryService snapshot & explainClaim filter excluded
+          // claims/conflicts live, and single-target test preserves other endpoint's degraded state!
+          const hiddenClaimId = NodeCrypto.randomUUID();
+          const keptClaimId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: launchedBinding.id,
+              claims: [
+                {
+                  claimId: hiddenClaimId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "SecretAlphaOne line to forget",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: launchedBinding.threadId,
+                      messageId: "m-hidden",
+                      observedAt: nowIso,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                {
+                  claimId: keptClaimId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Retained non-excluded claim",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: launchedBinding.threadId,
+                      messageId: "m-kept",
+                      observedAt: nowIso,
+                    },
+                  ],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const curManifest = yield* Effect.promise(() =>
+            store.reconcileWithDisk(launchedBinding, "2026-12-25T04:04:00.000Z"),
+          );
+          yield* Effect.promise(() =>
+            store.writeManifest({
+              ...curManifest,
+              pendingConflicts: [
+                {
+                  conflictId: NodeCrypto.randomUUID(),
+                  reason: "contradiction",
+                  createdAt: nowIso,
+                  baseRevision: curManifest.currentRevision,
+                  summary: "Excluded conflict",
+                  currentText: "Old text",
+                  candidateText: "SecretAlphaOne line to forget",
+                  observedAt: nowIso,
+                  existingClaimId: hiddenClaimId,
+                  evidenceHandles: [],
+                  sourceFingerprint: "a".repeat(64),
+                },
+              ],
+            }),
+          );
+          const bothCfg = yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: launchedBinding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8080/v1",
+                model: "bge-m3",
+              },
+              rerank: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8081/v1",
+                model: "bge-reranker",
+              },
+              degradedToLexical: false,
+            }),
+          );
+          yield* Effect.promise(() =>
+            store.writeRetrievalHealth({
+              version: 1,
+              bindingId: launchedBinding.id,
+              configRevision: bothCfg.configRevision ?? 0,
+              degradedToLexical: true,
+              embeddingStatus: "ok",
+              rerankStatus: "degraded",
+              lastErrorCode: "timeout",
+              lastError: "Retrieval endpoint timed out.",
+              updatedAt: nowIso,
+            }),
+          );
+
+          const svcLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launchedBinding),
+                resolvePersonalConversation: () =>
+                  Effect.succeed({
+                    binding: launchedBinding,
+                    projectId: launchedBinding.projectId,
+                    archived: false,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launchedBinding.threadId,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed([]),
+              }),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* PavraMemoryService.PavraMemoryService;
+            const snap = yield* Stream.runHead(service.subscribe(launchedBinding.threadId));
+            expect(snap._tag).toBe("Some");
+            if (snap._tag === "Some") {
+              expect(snap.value.claims.map((c) => c.claimId)).toEqual([keptClaimId]);
+              expect(snap.value.conflicts).toEqual([]);
+            }
+            const explainedHidden = yield* service.command({
+              action: "explainClaim",
+              threadId: launchedBinding.threadId,
+              claimId: hiddenClaimId,
+            });
+            expect(explainedHidden.kind).toBe("claimDetail");
+            if (explainedHidden.kind === "claimDetail") {
+              expect(explainedHidden.claim).toBeNull();
+              expect(explainedHidden.relatedConflicts).toEqual([]);
+            }
+          }).pipe(Effect.provide(svcLayer));
+
+          // P3-1: When exclusion storage is at the rollback-protected ceiling, executeForgetSweep
+          // MUST fail closed BEFORE invoking removeJournalTargets!
+          const convCap = yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).read(),
+          );
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).write({
+              ...convCap,
+              sequence: 1,
+              notes: [
+                {
+                  id: "c".repeat(64),
+                  summary: "cap-test note",
+                  source: {
+                    kind: "message",
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-cap-1",
+                  },
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const maxProtectedExclusions = Array.from({ length: 16_384 }, (_, idx) => ({
+            id: NodeCrypto.randomUUID(),
+            scopeKey: `binding:${launchedBinding.id}`,
+            sourceHandleHash: idx.toString(16).padStart(64, "0"),
+            createdAt: nowIso,
+          }));
+          yield* Effect.promise(() =>
+            store.writeExclusions({
+              version: 1,
+              bindingId: launchedBinding.id,
+              exclusions: maxProtectedExclusions,
+            }),
+          );
+          const fakeJournalTargetId = "private_note:cap-test";
+          let journalMutated = false;
+          const capErr = yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: {
+                bindingId: launchedBinding.id,
+                threadId: launchedBinding.threadId,
+                memoryBaseRevision: afterReconcile.currentRevision,
+                homeNoteRevisions: {},
+                journalSequences: { [launchedBinding.threadId]: 1 },
+                sharedSequence: 0,
+                plan: {
+                  planId: NodeCrypto.randomUUID(),
+                  createdAt: nowIso,
+                  expiresAt: "2026-12-25T04:20:00.000Z",
+                  query: "cap-test",
+                  targets: [
+                    {
+                      targetId: fakeJournalTargetId,
+                      locationKind: "private_note",
+                      label: "note",
+                      excerpt: "cap-test",
+                      sourceHandle: "note:cap-test-new-handle",
+                      contentHash: "f".repeat(64),
+                    },
+                  ],
+                },
+                targets: [
+                  {
+                    targetId: fakeJournalTargetId,
+                    locationKind: "private_note",
+                    label: "note",
+                    excerpt: "cap-test",
+                    sourceHandle: "note:cap-test-new-handle",
+                    contentHash: "f".repeat(64),
+                    privateNoteId: "c".repeat(64),
+                    privateNoteThreadId: launchedBinding.threadId,
+                  },
+                ],
+              },
+              targetIds: [fakeJournalTargetId],
+              nowIso: "2026-12-25T04:05:00.000Z",
+              removeJournalTargets: async () => {
+                journalMutated = true;
+                return { removedPrivateNotes: 1, removedSharedSummaries: 0 };
+              },
+            }).then(
+              () => null,
+              (cause) => String(cause),
+            ),
+          );
+          expect(capErr).toContain("storage limit");
+          expect(journalMutated).toBe(false);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
 });

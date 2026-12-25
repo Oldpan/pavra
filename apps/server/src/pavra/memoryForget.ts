@@ -215,7 +215,7 @@ export async function buildForgetPlan(input: {
               locationKind: "home_note",
               label: `notes/${entry.name}:${i + 1}`,
               excerpt: line.slice(0, 400),
-              sourceHandle: `home_note:${entry.name}`,
+              sourceHandle: `home_note:${entry.name}:L${i + 1}`,
               contentHash: fingerprintMemoryContent(line),
               homeNoteFile: entry.name,
               homeNoteLineIndex: i,
@@ -506,6 +506,51 @@ export async function executeForgetSweep(input: {
       }
     }
 
+    // 0b. Pre-compute opaque exclusion tombstones and validate storage capacity BEFORE mutating
+    // journal/shared summaries so hitting MAX_EXCLUSIONS fails closed with zero partial removals.
+    const exclusionsStore = await store.readExclusions(binding.id);
+    const newExclusions: MemoryExclusionEntry[] = [];
+    const seenContent = new Set(
+      exclusionsStore.exclusions.map((e) => e.contentHash).filter(Boolean),
+    );
+    const seenHandles = new Set(
+      exclusionsStore.exclusions.map((e) => e.sourceHandleHash).filter(Boolean),
+    );
+
+    for (const target of selected) {
+      const handles = new Set<string>();
+      if (target.sourceHandle) handles.add(target.sourceHandle);
+      for (const h of target.extraSourceHandles ?? []) handles.add(h);
+
+      if (!seenContent.has(target.contentHash)) {
+        seenContent.add(target.contentHash);
+        newExclusions.push({
+          id: NodeCrypto.randomUUID(),
+          scopeKey: `binding:${binding.id}`,
+          contentHash: target.contentHash,
+          createdAt: nowIso,
+        });
+      }
+      for (const rawHandle of handles) {
+        const hash = fingerprintSourceHandle(rawHandle);
+        if (seenHandles.has(hash)) continue;
+        seenHandles.add(hash);
+        newExclusions.push({
+          id: NodeCrypto.randomUUID(),
+          scopeKey: `binding:${binding.id}`,
+          sourceHandleHash: hash,
+          createdAt: nowIso,
+        });
+      }
+    }
+
+    if (newExclusions.length > 0) {
+      await store.validateExclusionsCapacity({
+        ...exclusionsStore,
+        exclusions: [...newExclusions, ...exclusionsStore.exclusions],
+      });
+    }
+
     // 1. Execute journal/shared-summary mutation via PavraJournalService (when supplied) before
     // recording exclusions if it can still fail on sequence conflict under the journal lock.
     let removedPrivateNotes = 0;
@@ -556,43 +601,7 @@ export async function executeForgetSweep(input: {
       }
     }
 
-    // 2. Record opaque exclusion tombstones (never storing forgotten plaintext!).
-    const exclusionsStore = await store.readExclusions(binding.id);
-    const newExclusions: MemoryExclusionEntry[] = [];
-    const seenContent = new Set(
-      exclusionsStore.exclusions.map((e) => e.contentHash).filter(Boolean),
-    );
-    const seenHandles = new Set(
-      exclusionsStore.exclusions.map((e) => e.sourceHandleHash).filter(Boolean),
-    );
-
-    for (const target of selected) {
-      const handles = new Set<string>();
-      if (target.sourceHandle) handles.add(target.sourceHandle);
-      for (const h of target.extraSourceHandles ?? []) handles.add(h);
-
-      if (!seenContent.has(target.contentHash)) {
-        seenContent.add(target.contentHash);
-        newExclusions.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: `binding:${binding.id}`,
-          contentHash: target.contentHash,
-          createdAt: nowIso,
-        });
-      }
-      for (const rawHandle of handles) {
-        const hash = fingerprintSourceHandle(rawHandle);
-        if (seenHandles.has(hash)) continue;
-        seenHandles.add(hash);
-        newExclusions.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: `binding:${binding.id}`,
-          sourceHandleHash: hash,
-          createdAt: nowIso,
-        });
-      }
-    }
-
+    // 2. Persist opaque exclusion tombstones (never storing forgotten plaintext!).
     if (newExclusions.length > 0) {
       await store.writeExclusions({
         ...exclusionsStore,

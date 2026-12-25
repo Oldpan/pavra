@@ -328,12 +328,19 @@ function AuthorizedMemoryPanel({
     if (!activeRetrievalDraft || testInFlightRef.current || testingRetrieval) return;
     testInFlightRef.current = true;
     setTestingRetrieval(true);
+    const embActive =
+      activeRetrievalDraft.embedding.enabled ||
+      activeRetrievalDraft.embedding.baseUrl.trim().length > 0;
+    const rerankActive =
+      activeRetrievalDraft.rerank.enabled || activeRetrievalDraft.rerank.baseUrl.trim().length > 0;
+    const target: "embedding" | "rerank" | "both" =
+      embActive && rerankActive ? "both" : rerankActive ? "rerank" : "embedding";
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
       input: {
         action: "testRetrievalAdapter",
         threadId: session.threadRef.threadId,
-        target: "both",
+        target,
         overrideConfig: toRetrievalConfigInput(activeRetrievalDraft),
       },
     });

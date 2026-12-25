@@ -456,8 +456,8 @@ export function PersonalAssistantHeader(props: {
                   <SymbolView
                     name="magnifyingglass"
                     size={Math.max(15, iconSize - 2)}
-                    tintColorClassName={
-                      assistant.chatSearchOpen ? "accent-background" : "accent-foreground"
+                    tintColor={
+                      assistant.chatSearchOpen ? personalTheme.surface : personalTheme.foreground
                     }
                     type="monochrome"
                   />

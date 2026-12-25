@@ -24,6 +24,8 @@ import { taskKey } from "./taskLedger.ts";
 const uuid = Schema.String.check(Schema.isUUID());
 const MAX_BYTES = 32 * 1024;
 
+export const FEED_REGENERATE_COOLDOWN_MS = 60_000;
+
 const StoredFeedBriefSchema = Schema.Struct({
   version: Schema.Literal(1),
   bindingId: uuid,
@@ -31,6 +33,8 @@ const StoredFeedBriefSchema = Schema.Struct({
   text: Schema.String.check(Schema.isMaxLength(PAVRA_FEED_BRIEF_CHARS)),
   updatedAt: Schema.NullOr(IsoDateTime),
   lastGeneratedAt: Schema.NullOr(IsoDateTime),
+  lastAttemptAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  cooldownUntil: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   lastResult: Schema.NullOr(PavraFeedBriefResult),
 });
 export type StoredFeedBrief = typeof StoredFeedBriefSchema.Type;
@@ -48,6 +52,8 @@ function defaultFeedBrief(bindingId: string, threadId: ThreadId): StoredFeedBrie
     text: "",
     updatedAt: null,
     lastGeneratedAt: null,
+    lastAttemptAt: null,
+    cooldownUntil: null,
     lastResult: null,
   };
 }
@@ -95,11 +101,12 @@ export function projectFeedBrief(stored: StoredFeedBrief, generating: boolean): 
     lastGeneratedAt: stored.lastGeneratedAt,
     generating,
     ...(stored.lastResult !== null ? { lastResult: stored.lastResult } : {}),
+    ...(stored.cooldownUntil !== undefined ? { cooldownUntil: stored.cooldownUntil } : {}),
   };
 }
 
-// Build a compact, credential-stripped editorial guidance block for feed synthesis ONLY.
-// Never injected into live chat turnContext.ts.
+// Build a compact, credential-stripped editorial guidance block for private conversation feed
+// synthesis ONLY. Never injected into live chat turnContext.ts or public topicNews prompts.
 export function buildFeedGuidanceBlock(input: {
   readonly feedBriefText?: string | undefined;
   readonly briefing?: PavraJournalBriefing | undefined;
@@ -110,7 +117,7 @@ export function buildFeedGuidanceBlock(input: {
     ? stripSensitiveInput(input.feedBriefText).replace(/\s+/gu, " ").trim().slice(0, 600)
     : "";
   if (cleanBrief) {
-    parts.push(`User feed brief: ${cleanBrief}`);
+    parts.push(`User feed instructions: ${cleanBrief}`);
   }
   const focus = input.briefing?.focus?.trim();
   if (focus) {

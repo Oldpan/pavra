@@ -183,8 +183,6 @@ it.effect(
         WS_METHODS.pavraReadMemberDelivery,
         WS_METHODS.pavraSubscribeJournal,
         WS_METHODS.pavraUpdateJournal,
-        WS_METHODS.pavraSubscribeMemory,
-        WS_METHODS.pavraMemoryCommand,
         WS_METHODS.pavraSubscribeSpacePage,
         WS_METHODS.pavraUpdateSpacePage,
         WS_METHODS.pavraSubscribeTasks,
@@ -217,8 +215,6 @@ it.effect(
         [WS_METHODS.pavraReadMemberDelivery]: () => Effect.die("Unexpected file request"),
         [WS_METHODS.pavraSubscribeJournal]: () => Stream.die("Unexpected journal read"),
         [WS_METHODS.pavraUpdateJournal]: () => Effect.die("Unexpected journal change"),
-        [WS_METHODS.pavraSubscribeMemory]: () => Stream.die("Unexpected memory read"),
-        [WS_METHODS.pavraMemoryCommand]: () => Effect.die("Unexpected memory command"),
         [WS_METHODS.pavraSubscribeSpacePage]: () => Stream.die("Unexpected page read"),
         [WS_METHODS.pavraUpdateSpacePage]: () => Effect.die("Unexpected page change"),
         [WS_METHODS.pavraSubscribeTasks]: () => Stream.die("Unexpected subscription"),
@@ -301,19 +297,6 @@ it.effect(
           }).pipe(Effect.flip),
         ).toMatchObject(denied);
         expect(
-          yield* client[WS_METHODS.pavraSubscribeMemory]({ threadId }).pipe(
-            Stream.runCollect,
-            Effect.flip,
-          ),
-        ).toMatchObject(denied);
-        expect(
-          yield* client[WS_METHODS.pavraMemoryCommand]({
-            action: "setPaused",
-            threadId,
-            paused: true,
-          }).pipe(Effect.flip),
-        ).toMatchObject(denied);
-        expect(
           yield* client[WS_METHODS.pavraSubscribeSpacePage](page).pipe(
             Stream.runCollect,
             Effect.flip,
@@ -357,6 +340,135 @@ it.effect(
           denied,
         );
       }
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "enforces owner-only providers:manage + access:write boundary on pavraSubscribeMemory and pavraMemoryCommand (Astra P1-12)",
+  () =>
+    Effect.gen(function* () {
+      const methods = [WS_METHODS.pavraSubscribeMemory, WS_METHODS.pavraMemoryCommand] as const;
+      expect(requiredScopeForRpcMethod(WS_METHODS.pavraSubscribeMemory)).toBe(
+        AuthProvidersManageScope,
+      );
+      expect(requiredScopeForRpcMethod(WS_METHODS.pavraMemoryCommand)).toBe(
+        AuthProvidersManageScope,
+      );
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+            !(methods as readonly string[]).includes(tag),
+        ),
+      );
+      const threadId = ThreadId.make("pavra-assistant-owner");
+      let subscribeCalled = 0;
+      let commandCalled = 0;
+      const handlers = group.toLayer({
+        [WS_METHODS.pavraSubscribeMemory]: () =>
+          Stream.sync(() => {
+            subscribeCalled += 1;
+            return {
+              bindingId: "11111111-1111-4111-8111-111111111111",
+              threadId,
+              scope: "main" as const,
+              paused: false,
+              revision: "0".repeat(64),
+              content: "",
+              activeVersionId: null,
+              versions: [],
+              claims: [],
+              conflicts: [],
+              dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+              retrieval: {
+                embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+                rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+                activeMode: "lexical" as const,
+                degradedToLexical: false,
+              },
+              exclusionCount: 0,
+            };
+          }),
+        [WS_METHODS.pavraMemoryCommand]: () =>
+          Effect.sync(() => {
+            commandCalled += 1;
+            return { kind: "retrievalTest" as const, result: {} };
+          }),
+      });
+
+      // A session with ONLY the 4 basic assistant scopes CANNOT subscribe, mutate retrieval config, or probe endpoints!
+      const basicAssistantClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer([
+              AuthOrchestrationReadScope,
+              AuthOrchestrationOperateScope,
+              AuthFilesystemReadScope,
+              AuthFilesystemWriteScope,
+            ]),
+          ),
+        ),
+      );
+      const needProviderManage = {
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthProvidersManageScope,
+      };
+      expect(
+        yield* basicAssistantClient[WS_METHODS.pavraSubscribeMemory]({ threadId }).pipe(
+          Stream.runCollect,
+          Effect.flip,
+        ),
+      ).toMatchObject(needProviderManage);
+      expect(
+        yield* basicAssistantClient[WS_METHODS.pavraMemoryCommand]({
+          action: "updateRetrievalConfig",
+          threadId,
+          config: {
+            embedding: { enabled: true, baseUrl: "http://127.0.0.1:8080/v1", model: "bge" },
+            rerank: { enabled: false, baseUrl: "", model: "" },
+          },
+        }).pipe(Effect.flip),
+      ).toMatchObject(needProviderManage);
+      expect(
+        yield* basicAssistantClient[WS_METHODS.pavraMemoryCommand]({
+          action: "testRetrievalAdapter",
+          threadId,
+          target: "embedding",
+        }).pipe(Effect.flip),
+      ).toMatchObject(needProviderManage);
+
+      // MCP full-access session is also denied!
+      const mcpClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(handlers, RpcAuthorization.layer(mcpClientScopes("full-access"))),
+        ),
+      );
+      expect(
+        yield* mcpClient[WS_METHODS.pavraMemoryCommand]({
+          action: "testRetrievalAdapter",
+          threadId,
+          target: "embedding",
+        }).pipe(Effect.flip),
+      ).toMatchObject(needProviderManage);
+      expect(subscribeCalled).toBe(0);
+      expect(commandCalled).toBe(0);
+
+      // Paired-owner session (AuthStandardClientScopes) succeeds cleanly!
+      const ownerClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(AuthStandardClientScopes))),
+      );
+      const snaps = yield* ownerClient[WS_METHODS.pavraSubscribeMemory]({ threadId }).pipe(
+        Stream.runCollect,
+      );
+      expect(snaps.length).toBe(1);
+      const testRes = yield* ownerClient[WS_METHODS.pavraMemoryCommand]({
+        action: "testRetrievalAdapter",
+        threadId,
+        target: "embedding",
+      });
+      expect(testRes.kind).toBe("retrievalTest");
+      expect(subscribeCalled).toBe(1);
+      expect(commandCalled).toBe(1);
     }).pipe(Effect.scoped),
 );
 

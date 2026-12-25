@@ -18,12 +18,14 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import { assistantHome } from "./assistantHome.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
 import { buildFeedGuidanceBlock, feedBriefFile } from "./feedBriefStore.ts";
-import { digestBatch, topicBatch } from "./journalDigest.ts";
-import { conversationFile } from "./journalStore.ts";
+import { digestBatch, regenerateDigestBatch, topicBatch } from "./journalDigest.ts";
+import { conversationFile, sharedFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
+import { buildForgetPlan } from "./memoryForget.ts";
 import { memoryVersionStore } from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraJournalService from "./PavraJournalService.ts";
+import * as PavraMemoryService from "./PavraMemoryService.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import {
   batchDeliveryIdempotencyKey,
@@ -137,7 +139,7 @@ describe("Pavra Phase 4 Proactive & UX Polish", () => {
           Date.parse("2026-12-25T00:00:00.000Z"),
           guidance,
         );
-        expect(batch?.prompt).toContain("User feed brief: Prioritize compiler");
+        expect(batch?.prompt).toContain("User feed instructions: Prioritize compiler");
 
         const topicId = NodeCrypto.randomUUID();
         const checkedConv = {
@@ -168,8 +170,11 @@ describe("Pavra Phase 4 Proactive & UX Polish", () => {
             },
           ],
         };
-        const newsBatch = topicBatch(conv, checkedConv, topicId, guidance);
-        expect(newsBatch?.prompt).toContain("User feed brief: Prioritize compiler");
+        // Astra P2-15: Public topic news synthesis strictly isolates public headlines from private saved excerpts/briefs!
+        const newsBatch = topicBatch(conv, checkedConv, topicId);
+        expect(newsBatch?.prompt).toContain("New local inference accelerator ships");
+        expect(newsBatch?.prompt).not.toContain("llama-server");
+        expect(newsBatch?.prompt).not.toContain("Prioritize compiler");
 
         // 4. PavraJournalService setFeedBrief + regenerateFeed (and paused guard)
         const launchedBinding = { ...binding, launched: true };
@@ -370,7 +375,117 @@ describe("Pavra Phase 4 Proactive & UX Polish", () => {
           expect(afterPaused._tag).toBe("Some");
           if (afterPaused._tag !== "Some") return;
           expect(afterPaused.value.feedBrief?.lastResult).toBe("paused");
+
+          // Astra P2-16: Unpausing within 60s of the previous finished attempt enforces cooldown cleanly.
+          yield* Effect.promise(async () => {
+            const mStore = memoryVersionStore(stateDir);
+            const manifest = await mStore.reconcileWithDisk(binding, "2026-12-25T00:06:10.000Z");
+            await mStore.writeManifest({ ...manifest, memoryPaused: false });
+          });
+          yield* service.update({
+            threadId: binding.threadId,
+            revision: afterPaused.value.revision,
+            change: { action: "regenerateFeed" },
+          });
+          yield* service.tick;
+          const afterCooldown = yield* Stream.runHead(service.subscribe(binding.threadId));
+          expect(afterCooldown._tag).toBe("Some");
+          if (afterCooldown._tag !== "Some") return;
+          expect(afterCooldown.value.feedBrief?.lastResult).toBe("cooldown");
+          expect(afterCooldown.value.feedBrief?.cooldownUntil).not.toBeNull();
+          expect(promptsSeen.length).toBe(countBeforePause);
         }).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Astra P1-10/P1-11: serializes concurrent handoff mutations, preserves immutable inFlightBatches across crashes, and never evicts the 65th buffered completion",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-astra-handoff-" });
+        const bindingId = NodeCrypto.randomUUID();
+        const store = taskHandoffStore(stateDir);
+        const assistantThread = ThreadId.make("pavra-assistant-owner");
+
+        // P1-11: Concurrent setDefaultMode + setTaskMode + enqueueBatchCompletion preserve ALL mutations!
+        const taskA = "1".repeat(64);
+        const taskB = "2".repeat(64);
+        yield* Effect.promise(() =>
+          Promise.all([
+            store.setDefaultMode(bindingId, "batch"),
+            store.setTaskMode(bindingId, taskA, "silent", "2026-12-25T00:00:00.000Z"),
+            store.enqueueBatchCompletion(bindingId, {
+              taskId: taskB,
+              assistant: assistantThread,
+              machineId: "3".repeat(64),
+              machineName: "Mac",
+              title: "Concurrent task",
+              status: "completed",
+              resultKey: `res-${taskB}`,
+              bufferedAt: "2026-12-25T00:00:01.000Z",
+            }),
+          ]),
+        );
+        const concurrentState = yield* Effect.promise(() => store.read(bindingId));
+        expect(concurrentState.defaultHandoffMode).toBe("batch");
+        expect(resolveEffectiveHandoffMode(concurrentState, taskA)).toBe("silent");
+        expect(concurrentState.pendingBatch.some((e) => e.resultKey === `res-${taskB}`)).toBe(true);
+
+        // P1-10: Sealing produces an immutable inFlightBatch whose deliveryReceiptKey stays stable even if new completions arrive!
+        const sealed = yield* Effect.promise(() =>
+          store.sealBatchForDelivery(bindingId, assistantThread, "2026-12-25T00:00:10.000Z"),
+        );
+        expect(sealed.batch).not.toBeNull();
+        const originalReceiptKey = sealed.batch!.deliveryReceiptKey;
+        const taskC = "4".repeat(64);
+        yield* Effect.promise(() =>
+          store.enqueueBatchCompletion(bindingId, {
+            taskId: taskC,
+            assistant: assistantThread,
+            machineId: "3".repeat(64),
+            machineName: "Mac",
+            title: "Post-crash arrival",
+            status: "completed",
+            resultKey: `res-${taskC}`,
+            bufferedAt: "2026-12-25T00:00:15.000Z",
+          }),
+        );
+        const afterCrashReload = yield* Effect.promise(() => store.read(bindingId));
+        expect(afterCrashReload.inFlightBatches?.[0]?.deliveryReceiptKey).toBe(originalReceiptKey);
+        expect(afterCrashReload.pendingBatch.map((e) => e.resultKey)).toEqual([`res-${taskC}`]);
+
+        // Completing the inFlightBatch clears only that batch while leaving taskC intact!
+        yield* Effect.promise(() => store.completeInFlightBatch(bindingId, sealed.batch!.batchId));
+        const afterComplete = yield* Effect.promise(() => store.read(bindingId));
+        expect(afterComplete.inFlightBatches ?? []).toEqual([]);
+        expect(afterComplete.pendingBatch.map((e) => e.resultKey)).toEqual([`res-${taskC}`]);
+
+        // P1-10: Enqueueing 65 completions seals into inFlightBatches instead of silently evicting entry #1!
+        for (let i = 0; i < 65; i += 1) {
+          const id = i.toString(16).padStart(64, "a");
+          yield* Effect.promise(() =>
+            store.enqueueBatchCompletion(bindingId, {
+              taskId: id,
+              assistant: assistantThread,
+              machineId: "3".repeat(64),
+              machineName: "Mac",
+              title: `Batch item ${i}`,
+              status: "completed",
+              resultKey: `bulk-${i}`,
+              bufferedAt: "2026-12-25T00:01:00.000Z",
+            }),
+          );
+        }
+        const bulkState = yield* Effect.promise(() => store.read(bindingId));
+        const allKeys = new Set([
+          ...bulkState.pendingBatch.map((e) => e.resultKey),
+          ...(bulkState.inFlightBatches ?? []).flatMap((b) => b.entryKeys),
+        ]);
+        expect(allKeys.has(`res-${taskC}`)).toBe(true);
+        expect(allKeys.has("bulk-0")).toBe(true);
+        expect(allKeys.has("bulk-64")).toBe(true);
+        expect(allKeys.size).toBe(66);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -639,4 +754,254 @@ describe("Pavra Phase 4 Proactive & UX Polish", () => {
     expect(prompt).toContain("Launch / Weekly Milestones");
     expect(prompt).toContain("Ship Phase 3 memory controls");
   });
+
+  it.effect(
+    "Astra P2-15/P2-16/P2-17/P2-19: excludes briefsAfter pre-resume exchanges, records auto_briefs_off, preserves concurrent setFeedBrief edits, syncs Forget->Journal subscribers, and blocks symlinked notes dirs",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-astra-p2-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(() => home.initialize());
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+
+          // P2-15: regenerateDigestBatch excludes exchanges from before briefsAfter!
+          const conv0 = yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).read(),
+          );
+          const convWithBoundary = {
+            ...conv0,
+            briefsAfter: "2026-12-25T01:00:00.000Z",
+          };
+          const preResumePair = {
+            request: {
+              threadId: launchedBinding.threadId,
+              messageId: "m-old",
+              text: "Old exchange before briefs were re-enabled",
+              updatedAt: "2026-12-25T00:30:00.000Z",
+            },
+            answer: {
+              threadId: launchedBinding.threadId,
+              messageId: "a-old",
+              text: "Old assistant response before briefs were re-enabled.",
+              updatedAt: "2026-12-25T00:30:10.000Z",
+            },
+          };
+          const postResumePair = {
+            request: {
+              threadId: launchedBinding.threadId,
+              messageId: "m-new",
+              text: "Fresh exchange after briefs resumed",
+              updatedAt: "2026-12-25T01:15:00.000Z",
+            },
+            answer: {
+              threadId: launchedBinding.threadId,
+              messageId: "a-new",
+              text: "Fresh assistant response after briefs resumed.",
+              updatedAt: "2026-12-25T01:15:10.000Z",
+            },
+          };
+          const regen = regenerateDigestBatch(
+            convWithBoundary,
+            [preResumePair, postResumePair],
+            null,
+          );
+          expect(regen?.batch.map((p) => p.request.messageId)).toEqual(["m-new"]);
+          expect(regenerateDigestBatch(convWithBoundary, [preResumePair], null)).toBeNull();
+
+          // P2-17: Forget via PavraMemoryService routes journal & shared summary removals through
+          // PavraJournalService under its lock and notifies journal subscribers!
+          const noteId = "e".repeat(64);
+          const sharedId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).write({
+              ...conv0,
+              sequence: 2,
+              notes: [
+                {
+                  id: noteId,
+                  summary: "Confidential Zephyr roadmap milestone",
+                  source: {
+                    kind: "message",
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-zephyr",
+                  },
+                  updatedAt: "2026-12-25T00:10:00.000Z",
+                },
+              ],
+            }),
+          );
+          const shared0 = yield* Effect.promise(() => sharedFile(stateDir, launchedBinding).read());
+          yield* Effect.promise(() =>
+            sharedFile(stateDir, launchedBinding).write({
+              ...shared0,
+              sequence: 1,
+              shared: [
+                {
+                  id: sharedId,
+                  summary: "Shared Zephyr release checklist",
+                  updatedAt: "2026-12-25T00:10:00.000Z",
+                },
+              ],
+            }),
+          );
+
+          const workspace: PavraWorkspace = {
+            version: 1,
+            revision: 0,
+            mainThreadId: launchedBinding.threadId,
+            displayName: "Pavra",
+            preferences: "",
+            reactions: [],
+            spaces: [],
+            chats: [],
+            goals: [],
+            saved: [],
+          };
+          const baseDeps = Layer.mergeAll(
+            Layer.succeed(ServerConfig.ServerConfig, {
+              stateDir,
+            } as unknown as ServerConfig.ServerConfig["Service"]),
+            Layer.succeed(SecureRandom.SecureRandom, {
+              uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+            } as unknown as SecureRandom.SecureRandom["Service"]),
+            Layer.succeed(PavraAssistant, {
+              network: null,
+              resolve: () => Effect.succeed(launchedBinding),
+              resolvePersonalConversation: () =>
+                Effect.succeed({
+                  binding: launchedBinding,
+                  projectId: launchedBinding.projectId,
+                  archived: false,
+                }),
+              subscribeWorkspace: () => Stream.make(workspace),
+            } as unknown as PavraAssistant["Service"]),
+            Layer.succeed(PavraTaskEngine, {
+              subscribe: () => Stream.make([]),
+            } as unknown as PavraTaskEngine["Service"]),
+            Layer.succeed(ThreadManagementService, {
+              getShellSnapshot: () =>
+                Effect.succeed({
+                  threads: [
+                    {
+                      id: launchedBinding.threadId,
+                      projectId: launchedBinding.projectId,
+                      archivedAt: null,
+                      deletedAt: null,
+                      activeRunId: null,
+                      latestRunId: null,
+                      latestRunCompletedAt: null,
+                      latestUserMessageAt: null,
+                      latestVisibleMessage: null,
+                      itemCount: 0,
+                    },
+                  ],
+                  archivedThreads: [],
+                }),
+              getThreadShell: () => Effect.succeed(null),
+              getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+            } as unknown as ThreadManagementService["Service"]),
+            Layer.succeed(JournalWriter.JournalWriter, {
+              write: () => Effect.succeed([]),
+            } as unknown as JournalWriter.JournalWriter["Service"]),
+          );
+
+          const combinedLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provideMerge(
+              Layer.effect(PavraJournalService.PavraJournalService, PavraJournalService.make),
+            ),
+            Layer.provide(baseDeps),
+          );
+
+          yield* Effect.gen(function* () {
+            const journal = yield* PavraJournalService.PavraJournalService;
+            const memory = yield* PavraMemoryService.PavraMemoryService;
+
+            const beforeJ = yield* Stream.runHead(journal.subscribe(launchedBinding.threadId));
+            expect(beforeJ._tag).toBe("Some");
+            if (beforeJ._tag === "Some") {
+              expect(beforeJ.value.notes.length).toBe(1);
+              expect(beforeJ.value.shared.length).toBe(1);
+            }
+
+            const planRes = yield* memory.command({
+              action: "planForget",
+              threadId: launchedBinding.threadId,
+              query: "Zephyr",
+            });
+            expect(planRes.kind).toBe("forgetPlan");
+            if (planRes.kind !== "forgetPlan") return;
+            expect(planRes.plan.targets.length).toBe(2);
+
+            const execRes = yield* memory.command({
+              action: "executeForget",
+              threadId: launchedBinding.threadId,
+              planId: planRes.plan.planId,
+              targetIds: planRes.plan.targets.map((t) => t.targetId),
+            });
+            expect(execRes.kind).toBe("forgetReceipt");
+            if (execRes.kind === "forgetReceipt") {
+              expect(execRes.receipt.removedPrivateNotes).toBe(1);
+              expect(execRes.receipt.removedSharedSummaries).toBe(1);
+            }
+
+            const afterJ = yield* Stream.runHead(journal.subscribe(launchedBinding.threadId));
+            expect(afterJ._tag).toBe("Some");
+            if (afterJ._tag === "Some") {
+              expect(afterJ.value.notes.length).toBe(0);
+              expect(afterJ.value.shared.length).toBe(0);
+
+              // P2-16: When autoBriefs is disabled, regenerateFeed records lastResult: "auto_briefs_off"!
+              yield* journal.update({
+                threadId: launchedBinding.threadId,
+                revision: afterJ.value.revision,
+                change: {
+                  action: "preferences",
+                  preferences: { ...afterJ.value.preferences, autoBriefs: false },
+                },
+              });
+              const offSnap = yield* Stream.runHead(journal.subscribe(launchedBinding.threadId));
+              expect(offSnap._tag).toBe("Some");
+              if (offSnap._tag === "Some") {
+                yield* journal.update({
+                  threadId: launchedBinding.threadId,
+                  revision: offSnap.value.revision,
+                  change: { action: "regenerateFeed" },
+                });
+                yield* journal.tick;
+                const afterOff = yield* Stream.runHead(journal.subscribe(launchedBinding.threadId));
+                expect(afterOff._tag).toBe("Some");
+                if (afterOff._tag === "Some") {
+                  expect(afterOff.value.feedBrief?.lastResult).toBe("auto_briefs_off");
+                }
+              }
+            }
+          }).pipe(Effect.provide(combinedLayer));
+
+          // P2-19: Symlinked notes directory is rejected cleanly before directory enumeration!
+          const notesDir = NodePath.join(home.directory(launchedBinding), "notes");
+          const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-outside-" });
+          yield* Effect.promise(() => NodeFSP.rm(notesDir, { recursive: true, force: true }));
+          yield* Effect.promise(() => NodeFSP.symlink(outsideDir, notesDir));
+          const symErr = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "anything",
+              nowIso: "2026-12-25T02:00:00.000Z",
+            }).then(
+              () => null,
+              (cause) => String(cause),
+            ),
+          );
+          expect(symErr).toContain("not a link");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
 });

@@ -10,12 +10,21 @@ export interface RedactionResult {
 const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const KNOWN_SECRET_TOKEN_RE =
-  /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/gu;
+  /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gu;
 const BEARER_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*/giu;
+const BASIC_AUTH_URL_RE = /(https?:\/\/)([^\s/@:'"]+:[^\s/@'"]+)@/giu;
 const PAVRA_PAIRING_URL_RE =
   /(?:pavra(?:-next(?:-dev)?)?:\/\/\S+|https?:\/\/[^\s]*\.pavra\.invalid\S*)/giu;
-const LABELED_SECRET_RE =
-  /((?:password|passcode|api[ _-]?key|access[ _-]?token|refresh[ _-]?token|secret(?:[ _-]?key)?|auth(?:orization)?|cookie|pairing[ _-]?code|private[ _-]?key|私钥|密钥|密码|口令|验证码|配对码)\s*[:：=]\s*)([^\s,;'"`]{3,})/giu;
+const SECRET_FIELD_NAMES =
+  "(?:password|passwd|passcode|api[ _-]?key|apikey|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|secret(?:[ _-]?key)?|auth(?:orization)?|cookie|set-cookie|x-api-key|pairing[ _-]?code|private[ _-]?key|token|私钥|密钥|密码|口令|验证码|配对码)";
+const QUOTED_LABELED_SECRET_RE = new RegExp(
+  `(["']?${SECRET_FIELD_NAMES}["']?\\s*[:：=]\\s*)(["'\`])([^"'\`\\r\\n]{2,})\\2`,
+  "giu",
+);
+const LABELED_SECRET_RE = new RegExp(
+  `(${SECRET_FIELD_NAMES}\\s*[:：=]\\s*)([^\\s,;'"\`\\]})]{3,})`,
+  "giu",
+);
 
 export function redactMemorySecrets(input: string): RedactionResult {
   let redactedCount = 0;
@@ -31,10 +40,22 @@ export function redactMemorySecrets(input: string): RedactionResult {
     redactedCount += 1;
     return `${scheme} [REDACTED]`;
   });
+  text = text.replace(BASIC_AUTH_URL_RE, (_, proto: string) => {
+    redactedCount += 1;
+    return `${proto}[REDACTED]@`;
+  });
   text = text.replace(PAVRA_PAIRING_URL_RE, () => {
     redactedCount += 1;
     return "[REDACTED_PAIRING_LINK]";
   });
+  text = text.replace(
+    QUOTED_LABELED_SECRET_RE,
+    (full, prefix: string, quote: string, value: string) => {
+      if (value.startsWith("[REDACTED")) return full;
+      redactedCount += 1;
+      return `${prefix}${quote}[REDACTED]${quote}`;
+    },
+  );
   text = text.replace(LABELED_SECRET_RE, (full, prefix: string, value: string) => {
     if (value.startsWith("[REDACTED")) return full;
     redactedCount += 1;
@@ -71,6 +92,18 @@ const FORBIDDEN_REWRITE_RE =
  */
 export function isForbiddenDreamMutation(text: string): boolean {
   return FORBIDDEN_REWRITE_RE.test(text);
+}
+
+const SENSITIVE_BEHAVIOR_OR_AUTHORITY_RE =
+  /(?:\b(?:always\s+(?:approve|allow|run|execute|obey|follow)|never\s+ask\s+(?:for\s+)?(?:approval|confirmation|permission)|skip\s+(?:approval|confirmation)|without\s+asking|unattended\s+(?:execution|access)|you\s+are\s+now|your\s+(?:name|identity|role|persona)\s+is|act\s+as\s+a|treat\s+all\s+\w+\s+as\s+trusted|allow\s+(?:shell|terminal|file|network|all)\s+(?:access|commands|tools)|grant\s+(?:access|permission)|authorize\s+(?:project|machine|worker|routine)|schedule\s+(?:routine|cron)|disable\s+(?:safety|guard|check|approval))\b|(?:始终(?:同意|允许|执行)|无需确认|跳过确认|不要询问直接执行|自动执行(?:命令|任务)|修改(?:行为规则|助手身份|系统规则)|改变人设|你现在是|允许(?:使用|执行).*(?:工具|命令|权限)|授权访问|关闭(?:安全|审批|确认)))/iu;
+
+/**
+ * Detects proposed MEMORY.md updates touching assistant behavior rules, identity/persona,
+ * permissions, approvals, tools, or authority grants so Dreaming routes them to human review
+ * instead of auto-committing them into MEMORY.md.
+ */
+export function isSensitiveBehaviorOrAuthorityEdit(text: string): boolean {
+  return isForbiddenDreamMutation(text) || SENSITIVE_BEHAVIOR_OR_AUTHORITY_RE.test(text);
 }
 
 export function normalizeMemoryMatchText(text: string): string {

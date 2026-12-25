@@ -1,4 +1,5 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar for worker handoff policy and crash-safe batch completion buffer.
+// oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar for worker handoff policy and crash-safe immutable batch completion queue.
+import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import {
   IsoDateTime,
@@ -17,11 +18,13 @@ import {
   replacePrivateFile,
 } from "./assistantHome.ts";
 import { sha256Hex } from "./memoryRedaction.ts";
+import { withBindingHandoffLock } from "./memoryWriteCoordinator.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
-const MAX_BYTES = 512 * 1024;
+const MAX_BYTES = 1024 * 1024;
 const MAX_TASK_MODES = 256;
-const MAX_PENDING_BATCH = 64;
+export const MAX_PENDING_BATCH = 64;
+const MAX_IN_FLIGHT_BATCHES = 32;
 
 const BATCH_HANDOFF_DEBOUNCE_MS = 8_000;
 const BATCH_HANDOFF_MAX_WAIT_MS = 30_000;
@@ -43,6 +46,21 @@ export const PendingBatchCompletionSchema = Schema.Struct({
 });
 export type PendingBatchCompletion = typeof PendingBatchCompletionSchema.Type;
 
+export const InFlightBatchRecordSchema = Schema.Struct({
+  batchId: uuid,
+  assistant: ThreadId,
+  deliveryReceiptKey: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  entryKeys: Schema.Array(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(240)),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PENDING_BATCH)),
+  entries: Schema.Array(PendingBatchCompletionSchema).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(MAX_PENDING_BATCH),
+  ),
+  createdAt: IsoDateTime,
+});
+export type InFlightBatchRecord = typeof InFlightBatchRecordSchema.Type;
+
 const TaskHandoffEntrySchema = Schema.Struct({
   taskId: PavraTaskId,
   mode: PavraWorkerHandoffMode,
@@ -56,6 +74,9 @@ const StoredTaskHandoffStateSchema = Schema.Struct({
   taskHandoffModes: Schema.Array(TaskHandoffEntrySchema).check(Schema.isMaxLength(MAX_TASK_MODES)),
   pendingBatch: Schema.Array(PendingBatchCompletionSchema).check(
     Schema.isMaxLength(MAX_PENDING_BATCH),
+  ),
+  inFlightBatches: Schema.optionalKey(
+    Schema.Array(InFlightBatchRecordSchema).check(Schema.isMaxLength(MAX_IN_FLIGHT_BATCHES)),
   ),
 });
 export type StoredTaskHandoffState = typeof StoredTaskHandoffStateSchema.Type;
@@ -73,7 +94,29 @@ export function defaultTaskHandoffState(bindingId: string): StoredTaskHandoffSta
     defaultHandoffMode: "immediate",
     taskHandoffModes: [],
     pendingBatch: [],
+    inFlightBatches: [],
   };
+}
+
+export function isResultKeyBufferedOrInFlight(
+  state: StoredTaskHandoffState,
+  resultKey: string,
+): boolean {
+  if (state.pendingBatch.some((item) => item.resultKey === resultKey)) return true;
+  for (const batch of state.inFlightBatches ?? []) {
+    if (batch.entryKeys.includes(resultKey)) return true;
+  }
+  return false;
+}
+
+export function batchDeliveryIdempotencyKey(
+  entries: readonly Pick<PendingBatchCompletion, "resultKey">[],
+): string {
+  const sorted = [...entries]
+    .map((entry) => entry.resultKey)
+    .sort()
+    .join("|");
+  return `batch-${sha256Hex(sorted).slice(0, 40)}`;
 }
 
 export function taskHandoffStore(stateDir: string) {
@@ -87,11 +130,11 @@ export function taskHandoffStore(stateDir: string) {
 
   const ensureDirs = async (create: boolean) => {
     for (const dir of [pavraRoot, prefsRoot]) {
-      await ensureLocalDirectory(dir, create);
+      await ensureLocalDirectory(dir, create, { privateMode: true });
     }
   };
 
-  const read = async (bindingId: string): Promise<StoredTaskHandoffState> => {
+  const readUnlocked = async (bindingId: string): Promise<StoredTaskHandoffState> => {
     const filePath = fileFor(bindingId);
     try {
       await ensureDirs(false);
@@ -105,74 +148,177 @@ export function taskHandoffStore(stateDir: string) {
     }
   };
 
-  const write = async (state: StoredTaskHandoffState): Promise<void> => {
+  const writeUnlocked = async (state: StoredTaskHandoffState): Promise<void> => {
     const filePath = fileFor(state.bindingId);
-    const trimmed: StoredTaskHandoffState = {
+    const inFlight = state.inFlightBatches ?? [];
+    if (state.pendingBatch.length > MAX_PENDING_BATCH) {
+      throw new AssistantFileError({
+        message: "Worker handoff batch buffer is full; flush pending completions first.",
+      });
+    }
+    if (inFlight.length > MAX_IN_FLIGHT_BATCHES) {
+      throw new AssistantFileError({
+        message: "Too many in-flight worker handoff batches.",
+      });
+    }
+    const normalized: StoredTaskHandoffState = {
       ...state,
       taskHandoffModes: state.taskHandoffModes.slice(-MAX_TASK_MODES),
-      pendingBatch: state.pendingBatch.slice(-MAX_PENDING_BATCH),
+      pendingBatch: [...state.pendingBatch],
+      ...(inFlight.length > 0 ? { inFlightBatches: [...inFlight] } : {}),
     };
-    const raw = encode(trimmed);
+    const raw = encode(normalized);
     if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
     await ensureDirs(true);
     await replacePrivateFile(filePath, raw, { syncDir: true });
   };
 
-  const setDefaultMode = async (
+  const read = (bindingId: string): Promise<StoredTaskHandoffState> =>
+    withBindingHandoffLock(stateDir, bindingId, () => readUnlocked(bindingId));
+
+  const write = (state: StoredTaskHandoffState): Promise<void> =>
+    withBindingHandoffLock(stateDir, state.bindingId, () => writeUnlocked(state));
+
+  const setDefaultMode = (
     bindingId: string,
     mode: PavraWorkerHandoffMode,
-  ): Promise<StoredTaskHandoffState> => {
-    const current = await read(bindingId);
-    if (current.defaultHandoffMode === mode) return current;
-    const next: StoredTaskHandoffState = { ...current, defaultHandoffMode: mode };
-    await write(next);
-    return next;
-  };
+  ): Promise<StoredTaskHandoffState> =>
+    withBindingHandoffLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      if (current.defaultHandoffMode === mode) return current;
+      const next: StoredTaskHandoffState = { ...current, defaultHandoffMode: mode };
+      await writeUnlocked(next);
+      return next;
+    });
 
-  const setTaskMode = async (
+  const setTaskMode = (
     bindingId: string,
     taskId: string,
     mode: PavraWorkerHandoffMode,
     nowIso: string,
-  ): Promise<StoredTaskHandoffState> => {
-    const current = await read(bindingId);
-    const filtered = current.taskHandoffModes.filter((entry) => entry.taskId !== taskId);
-    const next: StoredTaskHandoffState = {
-      ...current,
-      taskHandoffModes: [...filtered, { taskId, mode, updatedAt: nowIso }].slice(-MAX_TASK_MODES),
-    };
-    await write(next);
-    return next;
-  };
+  ): Promise<StoredTaskHandoffState> =>
+    withBindingHandoffLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      const filtered = current.taskHandoffModes.filter((entry) => entry.taskId !== taskId);
+      const next: StoredTaskHandoffState = {
+        ...current,
+        taskHandoffModes: [...filtered, { taskId, mode, updatedAt: nowIso }].slice(-MAX_TASK_MODES),
+      };
+      await writeUnlocked(next);
+      return next;
+    });
 
-  const enqueueBatchCompletion = async (
+  /**
+   * Enqueues a completion idempotently. When pendingBatch reaches capacity (64 items),
+   * seals the oldest assistant chat's pending items into an immutable inFlightBatch record
+   * instead of ever silently evicting an undelivered completion!
+   */
+  const enqueueBatchCompletion = (
     bindingId: string,
     entry: PendingBatchCompletion,
-  ): Promise<StoredTaskHandoffState> => {
-    const current = await read(bindingId);
-    if (current.pendingBatch.some((item) => item.resultKey === entry.resultKey)) {
-      return current;
-    }
-    const next: StoredTaskHandoffState = {
-      ...current,
-      pendingBatch: [...current.pendingBatch, entry].slice(-MAX_PENDING_BATCH),
-    };
-    await write(next);
-    return next;
-  };
+  ): Promise<StoredTaskHandoffState> =>
+    withBindingHandoffLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      if (isResultKeyBufferedOrInFlight(current, entry.resultKey)) {
+        return current;
+      }
+      let pendingBatch = [...current.pendingBatch];
+      let inFlightBatches = [...(current.inFlightBatches ?? [])];
 
-  const removeBatchCompletions = async (
+      if (pendingBatch.length >= MAX_PENDING_BATCH) {
+        // Capacity backpressure: seal the oldest assistant chat's buffered entries into an
+        // immutable in-flight batch so zero undelivered completions are ever evicted.
+        const oldestAssistant = pendingBatch[0]!.assistant;
+        const toSeal = pendingBatch.filter((item) => item.assistant === oldestAssistant);
+        pendingBatch = pendingBatch.filter((item) => item.assistant !== oldestAssistant);
+        const batchId = NodeCrypto.randomUUID();
+        inFlightBatches.push({
+          batchId,
+          assistant: oldestAssistant,
+          deliveryReceiptKey: batchDeliveryIdempotencyKey(toSeal),
+          entryKeys: toSeal.map((item) => item.resultKey),
+          entries: toSeal,
+          createdAt: entry.bufferedAt,
+        });
+      }
+
+      pendingBatch.push(entry);
+      const next: StoredTaskHandoffState = {
+        ...current,
+        pendingBatch,
+        inFlightBatches,
+      };
+      await writeUnlocked(next);
+      return next;
+    });
+
+  /**
+   * Atomically seals pending entries for an assistant chat into an immutable in-flight batch
+   * BEFORE calling native.tell so retries after a crash reuse the exact same deliveryReceiptKey
+   * even if newer completions arrive afterward.
+   */
+  const sealBatchForDelivery = (
+    bindingId: string,
+    assistant: ThreadId,
+    nowIso: string,
+  ): Promise<{
+    readonly state: StoredTaskHandoffState;
+    readonly batch: InFlightBatchRecord | null;
+  }> =>
+    withBindingHandoffLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      const entries = current.pendingBatch.filter((item) => item.assistant === assistant);
+      if (entries.length === 0) {
+        return { state: current, batch: null };
+      }
+      const batch: InFlightBatchRecord = {
+        batchId: NodeCrypto.randomUUID(),
+        assistant,
+        deliveryReceiptKey: batchDeliveryIdempotencyKey(entries),
+        entryKeys: entries.map((item) => item.resultKey),
+        entries,
+        createdAt: nowIso,
+      };
+      const remaining = current.pendingBatch.filter((item) => item.assistant !== assistant);
+      const next: StoredTaskHandoffState = {
+        ...current,
+        pendingBatch: remaining,
+        inFlightBatches: [...(current.inFlightBatches ?? []), batch],
+      };
+      await writeUnlocked(next);
+      return { state: next, batch };
+    });
+
+  const completeInFlightBatch = (
+    bindingId: string,
+    batchId: string,
+  ): Promise<StoredTaskHandoffState> =>
+    withBindingHandoffLock(stateDir, bindingId, async () => {
+      const current = await readUnlocked(bindingId);
+      const existing = current.inFlightBatches ?? [];
+      const remaining = existing.filter((batch) => batch.batchId !== batchId);
+      if (remaining.length === existing.length) return current;
+      const next: StoredTaskHandoffState = {
+        ...current,
+        inFlightBatches: remaining,
+      };
+      await writeUnlocked(next);
+      return next;
+    });
+
+  const removeBatchCompletions = (
     bindingId: string,
     resultKeys: ReadonlySet<string>,
-  ): Promise<StoredTaskHandoffState> => {
-    if (resultKeys.size === 0) return read(bindingId);
-    const current = await read(bindingId);
-    const remaining = current.pendingBatch.filter((item) => !resultKeys.has(item.resultKey));
-    if (remaining.length === current.pendingBatch.length) return current;
-    const next: StoredTaskHandoffState = { ...current, pendingBatch: remaining };
-    await write(next);
-    return next;
-  };
+  ): Promise<StoredTaskHandoffState> =>
+    withBindingHandoffLock(stateDir, bindingId, async () => {
+      if (resultKeys.size === 0) return readUnlocked(bindingId);
+      const current = await readUnlocked(bindingId);
+      const remaining = current.pendingBatch.filter((item) => !resultKeys.has(item.resultKey));
+      if (remaining.length === current.pendingBatch.length) return current;
+      const next: StoredTaskHandoffState = { ...current, pendingBatch: remaining };
+      await writeUnlocked(next);
+      return next;
+    });
 
   return {
     read,
@@ -180,6 +326,8 @@ export function taskHandoffStore(stateDir: string) {
     setDefaultMode,
     setTaskMode,
     enqueueBatchCompletion,
+    sealBatchForDelivery,
+    completeInFlightBatch,
     removeBatchCompletions,
   };
 }
@@ -211,6 +359,7 @@ export function shouldFlushBatchBuffer(input: {
 }): boolean {
   if (input.entries.length === 0) return false;
   if (!input.hasOtherActiveTasksInChat) return true;
+  if (input.entries.length >= MAX_PENDING_BATCH) return true;
   const debounceMs = input.debounceMs ?? BATCH_HANDOFF_DEBOUNCE_MS;
   const maxWaitMs = input.maxWaitMs ?? BATCH_HANDOFF_MAX_WAIT_MS;
   let firstMs = Number.POSITIVE_INFINITY;
@@ -224,16 +373,6 @@ export function shouldFlushBatchBuffer(input: {
   if (!Number.isFinite(firstMs) || !Number.isFinite(lastMs)) return true;
   if (input.nowMs - firstMs >= maxWaitMs) return true;
   return input.nowMs - lastMs >= debounceMs;
-}
-
-export function batchDeliveryIdempotencyKey(
-  entries: readonly Pick<PendingBatchCompletion, "resultKey">[],
-): string {
-  const sorted = entries
-    .map((entry) => entry.resultKey)
-    .toSorted()
-    .join("|");
-  return `batch-${sha256Hex(sorted).slice(0, 40)}`;
 }
 
 const encodeBatchPayload = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));

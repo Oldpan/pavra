@@ -5564,8 +5564,7 @@ it.effect(
         [...WsRpcGroup.requests.keys()].filter((tag) => tag.startsWith("pavra.")).sort(),
       );
       const services = Layer.mergeAll(
-        PavraJournalService.layer,
-        PavraMemoryService.layer,
+        PavraMemoryService.layer.pipe(Layer.provideMerge(PavraJournalService.layer)),
         PavraRoutines.layer,
         PavraDeliveries.layer,
         PavraFamilyChat.layer,

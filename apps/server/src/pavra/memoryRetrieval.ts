@@ -13,18 +13,26 @@ import {
 } from "@t3tools/contracts";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import {
   assistantHome,
   type Binding,
+  ensureLocalDirectory,
   isMissingFileError,
   readPrivateFile,
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
 import {
+  filterExcludedMemoryLines,
+  fingerprintMemoryContent,
+  fingerprintSourceHandle,
+} from "./memoryRedaction.ts";
+import {
   buildExclusionLookup,
   isClaimExcluded,
   memoryVersionStore,
+  readMemoryPaused,
   type StoredRetrievalConfig,
 } from "./memoryVersioning.ts";
 
@@ -75,12 +83,43 @@ export interface RetrievalGetResponse {
   readonly totalLines: number;
 }
 
+export type RetrievalErrorCode =
+  | "invalid_url"
+  | "redirect_blocked"
+  | "timeout"
+  | "http_status"
+  | "response_too_large"
+  | "invalid_payload"
+  | "network_error";
+
+class RetrievalHttpError extends Schema.TaggedError<RetrievalHttpError>()("RetrievalHttpError", {
+  code: Schema.Literals([
+    "invalid_url",
+    "redirect_blocked",
+    "timeout",
+    "http_status",
+    "response_too_large",
+    "invalid_payload",
+    "network_error",
+  ]),
+  safeMessage: Schema.String,
+}) {}
+
+const isRetrievalHttpError = Schema.is(RetrievalHttpError);
+
+function retrievalHttpError(code: RetrievalErrorCode, safeMessage: string): RetrievalHttpError {
+  return new RetrievalHttpError({ code, safeMessage });
+}
+
 const RETRIEVAL_HTTP_TIMEOUT_MS = 5_000;
 const MAX_HYBRID_CANDIDATES = 24;
 const MAX_HYBRID_DOC_CHARS = 1_000;
 const MAX_GET_CHARS = 4_000;
 const MAX_HOME_NOTE_FILES = 48;
 const MAX_HOME_NOTE_BYTES = 64 * 1024;
+const MAX_EMBEDDING_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_RERANK_RESPONSE_BYTES = 512 * 1024;
+const MAX_EMBEDDING_DIMENSIONS = 8_192;
 const SAFE_NOTE_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:md|txt)$/u;
 
 function tokenizeBilingual(input: string): string[] {
@@ -227,12 +266,139 @@ export function validateRetrievalBaseUrl(rawUrl: string): URL | null {
   return parsed;
 }
 
+function retrievalEndpointOrigin(rawUrl: string): string | null {
+  return validateRetrievalBaseUrl(rawUrl)?.origin ?? null;
+}
+
+/**
+ * Resolves the effective API key bound strictly to endpoint origin (scheme + host + port).
+ * Changing baseUrl to a different origin NEVER reuses a saved key from the previous origin.
+ */
+export function resolveOriginBoundApiKey(input: {
+  readonly nextBaseUrl: string;
+  readonly nextApiKey?: string | undefined;
+  readonly clearApiKey?: boolean | undefined;
+  readonly savedBaseUrl: string;
+  readonly savedApiKey?: string | undefined;
+  readonly savedApiKeyOrigin?: string | undefined;
+}): { readonly apiKey?: string; readonly apiKeyOrigin?: string } {
+  const nextOrigin = retrievalEndpointOrigin(input.nextBaseUrl);
+  if (input.clearApiKey) return {};
+  const explicitKey = input.nextApiKey?.trim();
+  if (explicitKey) {
+    return {
+      apiKey: explicitKey,
+      ...(nextOrigin ? { apiKeyOrigin: nextOrigin } : {}),
+    };
+  }
+  const existingKey = input.savedApiKey?.trim();
+  if (!existingKey) return {};
+  const boundOrigin = input.savedApiKeyOrigin ?? retrievalEndpointOrigin(input.savedBaseUrl);
+  if (nextOrigin !== null && boundOrigin !== null && nextOrigin === boundOrigin) {
+    return { apiKey: existingKey, apiKeyOrigin: boundOrigin };
+  }
+  return {};
+}
+
 function endpointUrl(baseUrl: string, suffix: string): string {
   const parsed = validateRetrievalBaseUrl(baseUrl);
-  if (!parsed) throw new Error("Invalid retrieval endpoint URL.");
+  if (!parsed) {
+    throw retrievalHttpError("invalid_url", "Provide a valid http:// or https:// base URL.");
+  }
   const normalizedPath = parsed.pathname.replace(/\/+$/u, "");
   parsed.pathname = normalizedPath + suffix;
   return parsed.toString();
+}
+
+function sanitizeRetrievalError(cause: unknown): {
+  readonly code: RetrievalErrorCode;
+  readonly message: string;
+} {
+  if (isRetrievalHttpError(cause)) {
+    return { code: cause.code, message: cause.safeMessage };
+  }
+  if (cause instanceof Error) {
+    if (cause.name === "AbortError" || cause.name === "TimeoutError") {
+      return { code: "timeout", message: "Retrieval endpoint timed out." };
+    }
+    if (/redirect/iu.test(cause.message)) {
+      return {
+        code: "redirect_blocked",
+        message: "Redirects are blocked on retrieval endpoints.",
+      };
+    }
+  }
+  return { code: "network_error", message: "Could not reach retrieval endpoint." };
+}
+
+async function readBoundedJsonResponse(response: Response, maxBytes: number): Promise<unknown> {
+  if (response.status >= 300 && response.status < 400) {
+    throw retrievalHttpError("redirect_blocked", "Redirects are blocked on retrieval endpoints.");
+  }
+  if (!response.ok) {
+    throw retrievalHttpError("http_status", `Retrieval endpoint returned HTTP ${response.status}.`);
+  }
+  const declaredLen = response.headers.get("content-length");
+  if (declaredLen !== null) {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw retrievalHttpError(
+        "response_too_large",
+        "Retrieval endpoint response exceeded size limit.",
+      );
+    }
+  }
+
+  let rawText: string;
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw retrievalHttpError(
+            "response_too_large",
+            "Retrieval endpoint response exceeded size limit.",
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    rawText = new TextDecoder("utf-8").decode(merged);
+  } else {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maxBytes) {
+      throw retrievalHttpError(
+        "response_too_large",
+        "Retrieval endpoint response exceeded size limit.",
+      );
+    }
+    rawText = new TextDecoder("utf-8").decode(buffer);
+  }
+
+  try {
+    return JSON.parse(rawText) as unknown;
+  } catch {
+    // Never include raw JSON parse errors or response body excerpts in error messages.
+    throw retrievalHttpError(
+      "invalid_payload",
+      "Retrieval endpoint returned an invalid JSON payload.",
+    );
+  }
 }
 
 function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
@@ -264,32 +430,50 @@ async function fetchEmbeddings(
   const response = await fetchImpl(url, {
     method: "POST",
     headers,
+    redirect: "error",
     body: JSON.stringify({ model: endpoint.model.trim() || "default", input: inputs }),
     signal: AbortSignal.timeout(RETRIEVAL_HTTP_TIMEOUT_MS),
   });
-  if (!response.ok) {
-    throw new Error(`Embedding HTTP ${response.status}`);
-  }
-  const json = (await response.json()) as {
-    data?: Array<{ index?: number; embedding?: unknown }>;
+  const json = (await readBoundedJsonResponse(response, MAX_EMBEDDING_RESPONSE_BYTES)) as {
+    data?: unknown;
   };
-  if (!Array.isArray(json.data) || json.data.length !== inputs.length) {
-    throw new Error("Embedding response payload mismatch.");
+  if (!json || typeof json !== "object" || !Array.isArray(json.data)) {
+    throw retrievalHttpError("invalid_payload", "Embedding response payload is invalid.");
   }
-  const ordered: number[][] = new Array(inputs.length);
+  if (json.data.length !== inputs.length) {
+    throw retrievalHttpError("invalid_payload", "Embedding response count mismatch.");
+  }
+
+  const ordered: Array<number[] | undefined> = new Array(inputs.length);
+  const seenIndices = new Set<number>();
+  let expectedDim: number | null = null;
+
   for (let i = 0; i < json.data.length; i += 1) {
-    const row: { index?: number; embedding?: unknown } | undefined = json.data[i];
+    const row = json.data[i] as { index?: unknown; embedding?: unknown } | undefined;
     const idx = typeof row?.index === "number" ? row.index : i;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= inputs.length || seenIndices.has(idx)) {
+      throw retrievalHttpError("invalid_payload", "Embedding response indices are invalid.");
+    }
+    seenIndices.add(idx);
     if (
       !Array.isArray(row?.embedding) ||
-      !row.embedding.every((n: unknown): n is number => typeof n === "number")
+      row.embedding.length === 0 ||
+      row.embedding.length > MAX_EMBEDDING_DIMENSIONS ||
+      !row.embedding.every((n: unknown): n is number => typeof n === "number" && Number.isFinite(n))
     ) {
-      throw new Error("Invalid embedding vector.");
+      throw retrievalHttpError("invalid_payload", "Embedding response vector is invalid.");
+    }
+    if (expectedDim === null) expectedDim = row.embedding.length;
+    else if (row.embedding.length !== expectedDim) {
+      throw retrievalHttpError("invalid_payload", "Embedding dimensions are inconsistent.");
     }
     ordered[idx] = row.embedding;
   }
-  if (ordered.some((vec) => !vec)) throw new Error("Missing embedding index.");
-  return ordered;
+
+  if (ordered.some((vec) => !vec)) {
+    throw retrievalHttpError("invalid_payload", "Embedding response is missing vectors.");
+  }
+  return ordered as number[][];
 }
 
 async function fetchRerank(
@@ -305,6 +489,7 @@ async function fetchRerank(
   const response = await fetchImpl(url, {
     method: "POST",
     headers,
+    redirect: "error",
     body: JSON.stringify({
       model: endpoint.model.trim() || "default",
       query,
@@ -313,27 +498,36 @@ async function fetchRerank(
     }),
     signal: AbortSignal.timeout(RETRIEVAL_HTTP_TIMEOUT_MS),
   });
-  if (!response.ok) {
-    throw new Error(`Rerank HTTP ${response.status}`);
-  }
-  const json = (await response.json()) as {
-    results?: Array<{ index?: number; relevance_score?: number; score?: number }>;
+  const json = (await readBoundedJsonResponse(response, MAX_RERANK_RESPONSE_BYTES)) as {
+    results?: unknown;
   };
-  if (!Array.isArray(json.results)) {
-    throw new Error("Invalid rerank response.");
+  if (!json || typeof json !== "object" || !Array.isArray(json.results)) {
+    throw retrievalHttpError("invalid_payload", "Rerank response payload is invalid.");
   }
   const scores = new Map<number, number>();
-  for (const row of json.results) {
-    if (typeof row?.index !== "number") continue;
+  for (const rawRow of json.results) {
+    const row = rawRow as
+      | { index?: unknown; relevance_score?: unknown; score?: unknown }
+      | undefined;
+    if (
+      typeof row?.index !== "number" ||
+      !Number.isInteger(row.index) ||
+      row.index < 0 ||
+      row.index >= documents.length ||
+      scores.has(row.index)
+    ) {
+      throw retrievalHttpError("invalid_payload", "Rerank response indices are invalid.");
+    }
     const score =
       typeof row.relevance_score === "number"
         ? row.relevance_score
         : typeof row.score === "number"
           ? row.score
           : null;
-    if (score !== null && Number.isFinite(score)) {
-      scores.set(row.index, score);
+    if (score === null || !Number.isFinite(score)) {
+      throw retrievalHttpError("invalid_payload", "Rerank response score is invalid.");
     }
+    scores.set(row.index, score);
   }
   return scores;
 }
@@ -348,17 +542,33 @@ export async function testRetrievalEndpoints(input: {
   const resolveEndpoint = (kind: "embedding" | "rerank") => {
     const base = input.stored[kind];
     const next = input.override?.[kind];
-    if (!next) return base;
-    const apiKey = next.clearApiKey
-      ? undefined
-      : next.apiKey?.trim()
-        ? next.apiKey.trim()
-        : base.apiKey;
+    if (!next) {
+      const bound = resolveOriginBoundApiKey({
+        nextBaseUrl: base.baseUrl,
+        savedBaseUrl: base.baseUrl,
+        savedApiKey: base.apiKey,
+        savedApiKeyOrigin: base.apiKeyOrigin,
+      });
+      return {
+        enabled: base.enabled,
+        baseUrl: base.baseUrl.trim(),
+        model: base.model.trim(),
+        ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+      };
+    }
+    const bound = resolveOriginBoundApiKey({
+      nextBaseUrl: next.baseUrl.trim(),
+      nextApiKey: next.apiKey,
+      clearApiKey: next.clearApiKey,
+      savedBaseUrl: base.baseUrl,
+      savedApiKey: base.apiKey,
+      savedApiKeyOrigin: base.apiKeyOrigin,
+    });
     return {
       enabled: next.enabled,
       baseUrl: next.baseUrl.trim(),
       model: next.model.trim(),
-      ...(apiKey ? { apiKey } : {}),
+      ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
     };
   };
 
@@ -371,6 +581,7 @@ export async function testRetrievalEndpoints(input: {
       return {
         ok: false,
         latencyMs: 0,
+        errorCode: "invalid_url",
         message: "Provide a valid http:// or https:// base URL.",
       };
     }
@@ -390,16 +601,26 @@ export async function testRetrievalEndpoints(input: {
         2,
         fetchImpl,
       );
+      if (scores.size === 0) {
+        return {
+          ok: false,
+          latencyMs: Math.max(0, Math.round(performance.now() - start)),
+          errorCode: "invalid_payload",
+          message: "Endpoint returned no scores.",
+        };
+      }
       return {
-        ok: scores.size > 0,
+        ok: true,
         latencyMs: Math.max(0, Math.round(performance.now() - start)),
-        message: scores.size > 0 ? `OK (${scores.size} scored)` : "Endpoint returned no scores.",
+        message: `OK (${scores.size} scored)`,
       };
     } catch (cause) {
+      const sanitized = sanitizeRetrievalError(cause);
       return {
         ok: false,
         latencyMs: Math.max(0, Math.round(performance.now() - start)),
-        message: (cause instanceof Error ? cause.message : "Connection failed").slice(0, 240),
+        errorCode: sanitized.code,
+        message: sanitized.message,
       };
     }
   };
@@ -416,8 +637,19 @@ export async function testRetrievalEndpoints(input: {
   };
 }
 
+async function ensureHomeNotesDirChain(stateDir: string, binding: Binding): Promise<string> {
+  const pavraRoot = NodePath.join(stateDir, "pavra");
+  const assistantsDir = NodePath.join(pavraRoot, "assistants");
+  const homeDir = assistantHome(stateDir, "personal").directory(binding);
+  const notesDir = NodePath.join(homeDir, "notes");
+  for (const dir of [pavraRoot, assistantsDir, homeDir, notesDir]) {
+    await ensureLocalDirectory(dir, false, { privateMode: true });
+  }
+  return notesDir;
+}
+
 // Strictly server-side scoped document loader: side chats never read MEMORY.md,
-// claims, notes/, main chat private notes, or other side chats.
+// claims, notes/, main chat private notes, or other side chats. Exclusions apply uniformly.
 async function loadScopedMemoryDocuments(input: {
   readonly stateDir: string;
   readonly binding: Binding;
@@ -450,6 +682,7 @@ async function loadScopedMemoryDocuments(input: {
         for (let i = 0; i < lines.length; i += 1) {
           const line = lines[i]!.trim();
           if (!line) continue;
+          if (exclusions.contentHashes.has(fingerprintMemoryContent(line))) continue;
           docs.push({
             ref: `memory:L${i + 1}`,
             sourceKind: "memory",
@@ -481,16 +714,22 @@ async function loadScopedMemoryDocuments(input: {
     }
 
     if (wants("home_note")) {
-      const notesDir = NodePath.join(home.directory(binding), "notes");
       try {
+        const notesDir = await ensureHomeNotesDirChain(stateDir, binding);
         const entries = await NodeFSP.readdir(notesDir, { withFileTypes: true });
         let loaded = 0;
         for (const entry of entries) {
           if (loaded >= MAX_HOME_NOTE_FILES) break;
           if (!entry.isFile() || !SAFE_NOTE_FILENAME_RE.test(entry.name)) continue;
+          if (
+            exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${entry.name}`))
+          ) {
+            continue;
+          }
           const filePath = NodePath.join(notesDir, entry.name);
           try {
-            const text = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
+            const rawText = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
+            const text = filterExcludedMemoryLines(rawText, exclusions).content;
             if (!text.trim()) continue;
             const stat = await NodeFSP.lstat(filePath);
             docs.push({
@@ -514,6 +753,13 @@ async function loadScopedMemoryDocuments(input: {
 
   if (wants("private_note")) {
     for (const note of privateConv.notes) {
+      const noteHandle = `note:${threadId}:${note.id}`;
+      if (
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(noteHandle)) ||
+        exclusions.contentHashes.has(fingerprintMemoryContent(note.summary))
+      ) {
+        continue;
+      }
       docs.push({
         ref: `private_note:${note.id}`,
         sourceKind: "private_note",
@@ -527,6 +773,12 @@ async function loadScopedMemoryDocuments(input: {
 
   if (wants("shared_summary")) {
     for (const row of shared.shared) {
+      if (
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`summary:${row.id}`)) ||
+        exclusions.contentHashes.has(fingerprintMemoryContent(row.summary))
+      ) {
+        continue;
+      }
       docs.push({
         ref: `shared_summary:${row.id}`,
         sourceKind: "shared_summary",
@@ -541,6 +793,7 @@ async function loadScopedMemoryDocuments(input: {
   if (wants("saved_excerpt")) {
     for (let i = 0; i < workspace.saved.length; i += 1) {
       const item = workspace.saved[i]!;
+      if (exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) continue;
       docs.push({
         ref: `saved_excerpt:${i}`,
         sourceKind: "saved_excerpt",
@@ -592,14 +845,15 @@ export async function searchScopedMemory(input: {
   readonly nowMs?: number;
   readonly nowIso?: string;
   readonly fetchImpl?: RetrievalFetch;
-}): Promise<RetrievalSearchResponse & { readonly lastError?: string }> {
+}): Promise<
+  RetrievalSearchResponse & { readonly lastError?: string; readonly lastErrorCode?: string }
+> {
   const now = DateTime.nowUnsafe();
   const nowMs = input.nowMs ?? DateTime.toEpochMillis(now);
   const nowIso = input.nowIso ?? DateTime.formatIso(now);
   const limit = Math.max(1, Math.min(10, input.limit ?? 6));
   const store = memoryVersionStore(input.stateDir);
-  const manifest = await store.readManifestRaw(input.binding.id);
-  if (manifest?.memoryPaused === true) {
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
 
@@ -612,6 +866,7 @@ export async function searchScopedMemory(input: {
   });
   const lexical = scoreLexicalDocuments(input.query, docs, nowMs);
   const retrievalConfig = await store.readRetrievalConfig(input.binding.id);
+  const configRevision = retrievalConfig.configRevision ?? 0;
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
 
   const useEmbedding =
@@ -638,8 +893,6 @@ export async function searchScopedMemory(input: {
     };
   }
 
-  // Hybrid candidate pool: lexical hits first, padded with most recent docs up to MAX_HYBRID_CANDIDATES
-  // so semantic embeddings can still discover synonyms with zero lexical overlap.
   const candidateMap = new Map<string, { doc: RetrievalDocument; lexicalScore: number }>();
   for (const hit of lexical.slice(0, MAX_HYBRID_CANDIDATES)) {
     candidateMap.set(hit.doc.ref, { doc: hit.doc, lexicalScore: hit.score });
@@ -664,31 +917,62 @@ export async function searchScopedMemory(input: {
   const scores = candidates.map((c) => c.lexicalScore / maxLexical);
   let degradedToLexical = false;
   let lastError: string | undefined;
+  let lastErrorCode: RetrievalErrorCode | undefined;
   let hybridSucceeded = false;
+  let embeddingStatus: "idle" | "ok" | "degraded" = "idle";
+  let rerankStatus: "idle" | "ok" | "degraded" = "idle";
 
   if (useEmbedding) {
+    const bound = resolveOriginBoundApiKey({
+      nextBaseUrl: retrievalConfig.embedding.baseUrl,
+      savedBaseUrl: retrievalConfig.embedding.baseUrl,
+      savedApiKey: retrievalConfig.embedding.apiKey,
+      savedApiKeyOrigin: retrievalConfig.embedding.apiKeyOrigin,
+    });
     try {
       const payload = [
         input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS),
         ...candidates.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
       ];
-      const vectors = await fetchEmbeddings(retrievalConfig.embedding, payload, fetchImpl);
+      const vectors = await fetchEmbeddings(
+        {
+          baseUrl: retrievalConfig.embedding.baseUrl,
+          model: retrievalConfig.embedding.model,
+          ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+        },
+        payload,
+        fetchImpl,
+      );
       const queryVec = vectors[0]!;
       for (let i = 0; i < candidates.length; i += 1) {
         const sim = cosineSimilarity(queryVec, vectors[i + 1]!);
         scores[i] = 0.55 * sim + 0.45 * scores[i]!;
       }
       hybridSucceeded = true;
+      embeddingStatus = "ok";
     } catch (cause) {
+      const sanitized = sanitizeRetrievalError(cause);
       degradedToLexical = true;
-      lastError = cause instanceof Error ? cause.message.slice(0, 240) : "Embedding request failed";
+      embeddingStatus = "degraded";
+      lastErrorCode = sanitized.code;
+      lastError = sanitized.message;
     }
   }
 
   if (useRerank) {
+    const bound = resolveOriginBoundApiKey({
+      nextBaseUrl: retrievalConfig.rerank.baseUrl,
+      savedBaseUrl: retrievalConfig.rerank.baseUrl,
+      savedApiKey: retrievalConfig.rerank.apiKey,
+      savedApiKeyOrigin: retrievalConfig.rerank.apiKeyOrigin,
+    });
     try {
       const reranked = await fetchRerank(
-        retrievalConfig.rerank,
+        {
+          baseUrl: retrievalConfig.rerank.baseUrl,
+          model: retrievalConfig.rerank.model,
+          ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+        },
         input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS),
         candidates.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
         Math.min(limit, candidates.length),
@@ -702,23 +986,40 @@ export async function searchScopedMemory(input: {
           }
         }
         hybridSucceeded = true;
+        rerankStatus = "ok";
+      } else {
+        degradedToLexical = true;
+        rerankStatus = "degraded";
+        lastErrorCode = "invalid_payload";
+        lastError = "Rerank endpoint returned no scores.";
       }
     } catch (cause) {
+      const sanitized = sanitizeRetrievalError(cause);
       degradedToLexical = true;
-      lastError = cause instanceof Error ? cause.message.slice(0, 240) : "Rerank request failed";
+      rerankStatus = "degraded";
+      lastErrorCode = sanitized.code;
+      lastError = sanitized.message;
     }
   }
 
-  if (
-    retrievalConfig.degradedToLexical !== degradedToLexical ||
-    retrievalConfig.lastError !== lastError
-  ) {
-    await store.writeRetrievalConfig({
-      ...retrievalConfig,
-      degradedToLexical,
-      ...(lastError ? { lastError } : {}),
-    });
+  // Re-check memoryPaused after network I/O before recording health or returning results.
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
+
+  // Persist mutable health ONLY to retrieval-health.json fenced by configRevision (NEVER writes
+  // retrieval-config.json so disabled settings or cleared API keys can never be undone!).
+  await store.writeRetrievalHealth({
+    version: 1,
+    bindingId: input.binding.id,
+    configRevision,
+    degradedToLexical,
+    embeddingStatus,
+    rerankStatus,
+    ...(degradedToLexical && lastErrorCode ? { lastErrorCode } : {}),
+    ...(degradedToLexical && lastError ? { lastError } : {}),
+    updatedAt: nowIso,
+  });
 
   const mode: "lexical" | "hybrid" = hybridSucceeded ? "hybrid" : "lexical";
   const ranked = candidates
@@ -735,7 +1036,8 @@ export async function searchScopedMemory(input: {
     paused: false,
     retrievalMode: mode,
     degradedToLexical,
-    ...(lastError ? { lastError } : {}),
+    ...(degradedToLexical && lastErrorCode ? { lastErrorCode } : {}),
+    ...(degradedToLexical && lastError ? { lastError } : {}),
     results: ranked.map(({ doc, score }) => ({
       ref: doc.ref,
       sourceKind: doc.sourceKind,
@@ -780,8 +1082,7 @@ export async function getScopedMemoryRef(input: {
   readonly endLine?: number;
 }): Promise<RetrievalGetResponse> {
   const store = memoryVersionStore(input.stateDir);
-  const manifest = await store.readManifestRaw(input.binding.id);
-  if (manifest?.memoryPaused === true) {
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return {
       paused: true,
       found: false,
@@ -792,6 +1093,7 @@ export async function getScopedMemoryRef(input: {
     };
   }
 
+  const exclusions = buildExclusionLookup(await store.readExclusions(input.binding.id));
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
   const ref = input.ref.trim();
 
@@ -800,7 +1102,8 @@ export async function getScopedMemoryRef(input: {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
     const home = assistantHome(input.stateDir, "personal");
-    const { content } = await home.readMemory(input.binding);
+    const { content: rawContent } = await home.readMemory(input.binding);
+    const content = filterExcludedMemoryLines(rawContent, exclusions).content;
     const lineMatch = /^memory:L(\d+)$/u.exec(ref);
     const defaultStart = lineMatch ? Number(lineMatch[1]) : input.startLine;
     const defaultEnd = lineMatch
@@ -820,7 +1123,9 @@ export async function getScopedMemoryRef(input: {
     }
     const claimId = ref.slice("claim:".length);
     const claims = await store.readClaims(input.binding.id);
-    const claim = claims.claims.find((c) => c.claimId === claimId && c.status === "active");
+    const claim = claims.claims.find(
+      (c) => c.claimId === claimId && c.status === "active" && !isClaimExcluded(c, exclusions),
+    );
     if (!claim) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
@@ -849,13 +1154,20 @@ export async function getScopedMemoryRef(input: {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
     const fileName = ref.slice("home_note:".length);
-    if (!SAFE_NOTE_FILENAME_RE.test(fileName)) {
+    if (
+      !SAFE_NOTE_FILENAME_RE.test(fileName) ||
+      exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${fileName}`))
+    ) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    const home = assistantHome(input.stateDir, "personal");
-    const filePath = NodePath.join(home.directory(input.binding), "notes", fileName);
     try {
-      const content = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
+      const notesDir = await ensureHomeNotesDirChain(input.stateDir, input.binding);
+      const filePath = NodePath.join(notesDir, fileName);
+      const rawContent = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
+      const content = filterExcludedMemoryLines(rawContent, exclusions).content;
+      if (!content.trim()) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
       return {
         paused: false,
         found: true,
@@ -901,15 +1213,15 @@ export async function explainScopedClaims(input: {
   }[];
 }> {
   const store = memoryVersionStore(input.stateDir);
-  const manifest = await store.readManifestRaw(input.binding.id);
-  if (manifest?.memoryPaused === true) {
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return { paused: true, claims: [] };
   }
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
   if (isSide) {
     return { paused: false, claims: [] };
   }
-  const [claimsStore, exclusionsStore] = await Promise.all([
+  const [manifest, claimsStore, exclusionsStore] = await Promise.all([
+    store.readManifestRaw(input.binding.id),
     store.readClaims(input.binding.id),
     store.readExclusions(input.binding.id),
   ]);

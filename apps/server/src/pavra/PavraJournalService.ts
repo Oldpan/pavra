@@ -19,7 +19,9 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { AssistantFileError, type Binding } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
+import type { JournalForgetRequest, JournalForgetResult } from "./memoryForget.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import * as JournalWriter from "./JournalWriter.ts";
@@ -50,6 +52,10 @@ export class PavraJournalService extends Context.Service<
       spaceId: string,
     ) => Stream.Stream<PavraSpacePage, Failure>;
     readonly updatePage: (input: PavraSpacePageUpdate) => Effect.Effect<PavraSpacePage, Failure>;
+    readonly removeForgottenItems: (
+      binding: Binding,
+      request: JournalForgetRequest,
+    ) => Effect.Effect<JournalForgetResult, Failure>;
     readonly tick: Effect.Effect<void>;
     readonly run: Effect.Effect<never>;
   }
@@ -302,6 +308,95 @@ export const make = Effect.gen(function* () {
     return pageView(binding, workspace, space, next);
   }, lock);
 
+  const removeForgottenItems = Effect.fn("PavraJournal.removeForgottenItems")(function* (
+    binding: Binding,
+    request: JournalForgetRequest,
+  ) {
+    // Revalidate all expected journal & shared sequences under the shared journal lock BEFORE mutating.
+    const verifiedConvs: Array<{
+      readonly file: ReturnType<typeof conversationFile>;
+      readonly conv: Conversation;
+      readonly noteIds: ReadonlySet<string>;
+    }> = [];
+    for (const [convThreadId, noteIds] of request.privateNotesByThread) {
+      if (noteIds.size === 0) continue;
+      const convFile = conversationFile(stateDir, binding, convThreadId);
+      const conv = yield* files(convFile.read);
+      const expectedSeq = request.expectedJournalSequences[convThreadId];
+      if (expectedSeq === undefined || conv.sequence !== expectedSeq) {
+        return yield* new OrchestrationDispatchCommandError({
+          message: "Private notes changed since preview. Refresh the forget preview and try again.",
+        });
+      }
+      verifiedConvs.push({ file: convFile, conv, noteIds });
+    }
+
+    let commonToWrite: {
+      readonly file: ReturnType<typeof sharedFile>;
+      readonly common: Awaited<ReturnType<ReturnType<typeof sharedFile>["read"]>>;
+    } | null = null;
+    if (request.sharedSummaryIds.size > 0) {
+      const commonFile = sharedFile(stateDir, binding);
+      const common = yield* files(commonFile.read);
+      if (common.sequence !== request.expectedSharedSequence) {
+        return yield* new OrchestrationDispatchCommandError({
+          message:
+            "Shared summaries changed since preview. Refresh the forget preview and try again.",
+        });
+      }
+      commonToWrite = { file: commonFile, common };
+    }
+
+    let removedPrivateNotes = 0;
+    for (const { file: convFile, conv, noteIds } of verifiedConvs) {
+      const kept = conv.notes.filter((n) => !noteIds.has(n.id));
+      const dropped = conv.notes.length - kept.length;
+      if (dropped > 0) {
+        removedPrivateNotes += dropped;
+        const ignored = [
+          ...Array.from(noteIds),
+          ...conv.ignored.filter((id) => !noteIds.has(id)),
+        ].slice(0, 256);
+        yield* Effect.uninterruptible(
+          files(() =>
+            convFile.write({
+              ...conv,
+              sequence: conv.sequence + 1,
+              notes: kept,
+              ignored,
+            }),
+          ),
+        );
+      }
+    }
+
+    let removedSharedSummaries = 0;
+    if (commonToWrite) {
+      const kept = commonToWrite.common.shared.filter(
+        (row) => !request.sharedSummaryIds.has(row.id),
+      );
+      removedSharedSummaries = commonToWrite.common.shared.length - kept.length;
+      if (removedSharedSummaries > 0) {
+        yield* Effect.uninterruptible(
+          files(() =>
+            commonToWrite.file.write({
+              ...commonToWrite.common,
+              sequence: commonToWrite.common.sequence + 1,
+              shared: kept,
+            }),
+          ),
+        );
+      }
+    }
+
+    if (removedPrivateNotes > 0 || removedSharedSummaries > 0) {
+      yield* notify;
+    }
+
+    void AssistantFileError;
+    return { removedPrivateNotes, removedSharedSummaries };
+  }, lock);
+
   const schedule = yield* makeSchedule({
     assistant,
     threads,
@@ -319,6 +414,7 @@ export const make = Effect.gen(function* () {
     update,
     subscribePage,
     updatePage,
+    removeForgottenItems,
     tick: schedule.tick,
     run: schedule.run,
   });

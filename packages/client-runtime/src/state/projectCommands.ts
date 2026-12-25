@@ -373,7 +373,15 @@ export function createProjectEnvironmentAtoms<R, E>(
       label: "environment-data:pavra:memory-command",
       tag: WS_METHODS.pavraMemoryCommand,
       scheduler: projectScheduler,
-      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          input.action === "setPaused"
+            ? `${environmentId}:pause`
+            : input.action === "testRetrievalAdapter"
+              ? `${environmentId}:retrieval-test`
+              : environmentId,
+      },
     }),
     pavraSpacePageAtom: ({ environmentId, threadId }: ScopedThreadRef, spaceId: string) =>
       pavraSpacePage({ environmentId, input: { threadId, spaceId } }),

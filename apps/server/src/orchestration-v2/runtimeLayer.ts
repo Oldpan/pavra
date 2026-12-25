@@ -439,8 +439,7 @@ export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(
 
 export const layerProduction = Layer.mergeAll(
   Layer.mergeAll(
-    PavraJournalService.layer,
-    PavraMemoryService.layer,
+    PavraMemoryService.layer.pipe(Layer.provideMerge(PavraJournalService.layer)),
     Layer.effect(
       PavraRoutineProposals,
       Effect.map(PavraRoutines.PavraRoutines, ({ propose }) =>

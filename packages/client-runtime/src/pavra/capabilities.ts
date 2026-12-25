@@ -1,0 +1,40 @@
+import type { ServerConfig } from "@t3tools/contracts";
+
+export type PavraHostConfigSlice =
+  | Pick<
+      ServerConfig,
+      | "pavraAssistant"
+      | "pavraWorkspace"
+      | "pavraJournal"
+      | "pavraMemory"
+      | "pavraProactive"
+      | "pavraNode"
+      | "pavraMachine"
+    >
+  | null
+  | undefined;
+
+function isPavraCoordinatorHost(
+  config: Pick<ServerConfig, "pavraNode" | "pavraMachine"> | null | undefined,
+): boolean {
+  return config != null && config.pavraNode === undefined && config.pavraMachine?.role !== "member";
+}
+
+export function isPavraMemorySupported(config: PavraHostConfigSlice): boolean {
+  return isPavraCoordinatorHost(config) && config?.pavraMemory === true;
+}
+
+export function isPavraProactiveSupported(config: PavraHostConfigSlice): boolean {
+  return isPavraCoordinatorHost(config) && config?.pavraProactive === true;
+}
+
+export function pavraHostCapabilities(config: PavraHostConfigSlice) {
+  const coordinator = isPavraCoordinatorHost(config);
+  return {
+    assistant: coordinator && config?.pavraAssistant === true,
+    workspace: coordinator && config?.pavraWorkspace === true,
+    journal: coordinator && config?.pavraJournal === true,
+    memory: coordinator && config?.pavraMemory === true,
+    proactive: coordinator && config?.pavraProactive === true,
+  } as const;
+}

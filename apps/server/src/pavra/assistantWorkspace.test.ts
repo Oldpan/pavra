@@ -110,6 +110,7 @@ interface FakeThreadRecord {
   archivedAt: DateTime.Utc | null;
   deletedAt: DateTime.Utc | null;
   timeline?: readonly OrchestrationV2ProjectedTurnItem[];
+  latestVisibleMessage?: OrchestrationV2ThreadShell["latestVisibleMessage"];
 }
 
 function toProject(record: FakeProjectRecord): Project {
@@ -151,7 +152,7 @@ function toThreadShell(record: FakeThreadRecord): OrchestrationV2ThreadShell {
     activeRunId: null,
     status: "idle",
     pendingRuntimeRequest: null,
-    latestVisibleMessage: null,
+    latestVisibleMessage: record.latestVisibleMessage ?? null,
     latestUserMessageAt: null,
     hasActionableProposedPlan: false,
     pendingBackgroundTasks: [],
@@ -225,6 +226,10 @@ function makeHarness(options: HarnessOptions) {
   const receipts = new Set<CommandId>();
   const launchedInputs: ThreadLaunchInput[] = [];
   const dispatchedCommands: unknown[] = [];
+  const domainEventListeners = new Set<(event: unknown) => void>();
+  const emitDomainEvent = (event: unknown) => {
+    for (const listener of domainEventListeners) listener(event);
+  };
   let shellSnapshotCalls = 0;
   let settings: ServerSettings = {
     ...DEFAULT_SERVER_SETTINGS,
@@ -312,6 +317,21 @@ function makeHarness(options: HarnessOptions) {
         return {} as never;
       }),
     sendToThread: () => Effect.die("workspace must never send messages"),
+    streamDomainEvents: Stream.callback<unknown>((queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const listener = (event: unknown) => {
+            Queue.offerUnsafe(queue, event);
+          };
+          domainEventListeners.add(listener);
+          return listener;
+        }),
+        (listener) =>
+          Effect.sync(() => {
+            domainEventListeners.delete(listener);
+          }),
+      ),
+    ),
   } as unknown as ThreadManagementService["Service"];
 
   const launchService = {
@@ -386,6 +406,7 @@ function makeHarness(options: HarnessOptions) {
     },
     dependencies,
     buildAssistant,
+    emitDomainEvent,
     setPersonalModel(model: ModelSelection | null) {
       settings = { ...settings, pavraAssistantModel: model };
     },
@@ -4124,4 +4145,93 @@ it.effect(
       yield* assistant.request({ action: "open" });
       expect(yield* assistant.displayName!()).toBe("Pavra");
     }),
+);
+
+it.effect(
+  "Astra P2-20: live-updates side-chat unread badges on ordinary assistant replies and clamps future seenAt timestamps",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const harness = makeHarness({ stateDir });
+        yield* TestClock.setTime(Date.parse("2026-12-25T00:00:00.000Z"));
+        const assistant = yield* harness.buildAssistant();
+        const opened = yield* assistant.request({ action: "open" });
+
+        // Create a side chat.
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 0,
+          change: { action: "newChat", id: UUID_1, title: "Side check", spaceId: null },
+        });
+        const sideId = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+
+        // Subscribe to workspace from the main chat.
+        const stream = yield* collectWorkspaceStream(assistant, opened.threadId);
+        const initial = yield* stream.take;
+        expect(Result.isSuccess(initial)).toBe(true);
+        if (Result.isSuccess(initial)) {
+          expect(initial.success.chats[0]?.unread).toBeUndefined();
+        }
+
+        // Ordinary assistant reply completes in the side chat (no worker task or reconnect!) ->
+        // subscribeWorkspace MUST immediately emit unread: true!
+        yield* TestClock.adjust("2 minutes");
+        const replyAt = yield* DateTime.now;
+        harness.threadMap.get(sideId)!.latestVisibleMessage = {
+          id: MessageId.make("m-side-reply-1"),
+          role: "assistant",
+          text: "Finished reviewing your notes.",
+          updatedAt: replyAt,
+        };
+        harness.emitDomainEvent({
+          type: "message.updated",
+          threadId: sideId,
+          payload: { streaming: false, role: "assistant", status: "completed" },
+        });
+
+        const unreadUpdate = yield* stream.take;
+        expect(Result.isSuccess(unreadUpdate)).toBe(true);
+        if (Result.isSuccess(unreadUpdate)) {
+          expect(unreadUpdate.success.chats[0]?.unread).toBe(true);
+        }
+
+        // Client with a clock set in year 2099 calls markChatSeen -> server MUST clamp seenAt to now/activity!
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 1,
+          change: {
+            action: "markChatSeen",
+            targetThreadId: sideId,
+            seenAt: "2099-01-01T00:00:00.000Z",
+          },
+        });
+        const cleared = yield* stream.take;
+        expect(Result.isSuccess(cleared)).toBe(true);
+        if (Result.isSuccess(cleared)) {
+          expect(cleared.success.chats[0]?.unread).toBeUndefined();
+        }
+
+        // A newer reply 1 minute later MUST still turn unread back ON (was NOT suppressed by future 2099 seenAt!).
+        yield* TestClock.adjust("1 minute");
+        const replyAt2 = yield* DateTime.now;
+        harness.threadMap.get(sideId)!.latestVisibleMessage = {
+          id: MessageId.make("m-side-reply-2"),
+          role: "assistant",
+          text: "Follow-up reply after seen.",
+          updatedAt: replyAt2,
+        };
+        harness.emitDomainEvent({
+          type: "message.updated",
+          threadId: sideId,
+          payload: { streaming: false, role: "assistant", status: "completed" },
+        });
+        const unreadAgain = yield* stream.take;
+        expect(Result.isSuccess(unreadAgain)).toBe(true);
+        if (Result.isSuccess(unreadAgain)) {
+          expect(unreadAgain.success.chats[0]?.unread).toBe(true);
+        }
+        yield* stream.stop;
+      }),
+    ),
 );

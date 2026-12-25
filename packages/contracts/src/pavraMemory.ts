@@ -169,11 +169,21 @@ export const PavraRetrievalEndpointInput = Schema.Struct({
 });
 export type PavraRetrievalEndpointInput = typeof PavraRetrievalEndpointInput.Type;
 
+export const PavraRetrievalHealthStatus = Schema.Literals([
+  "lexical",
+  "hybrid",
+  "partial_degraded",
+  "lexical_fallback",
+]);
+export type PavraRetrievalHealthStatus = typeof PavraRetrievalHealthStatus.Type;
+
 export const PavraRetrievalConfigPublic = Schema.Struct({
   embedding: PavraRetrievalEndpointPublic,
   rerank: PavraRetrievalEndpointPublic,
   activeMode: Schema.Literals(["lexical", "hybrid"]),
   degradedToLexical: Schema.Boolean,
+  healthStatus: Schema.optionalKey(PavraRetrievalHealthStatus),
+  lastErrorCode: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   lastError: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
 });
 export type PavraRetrievalConfigPublic = typeof PavraRetrievalConfigPublic.Type;
@@ -188,6 +198,7 @@ export const PavraRetrievalEndpointTestResult = Schema.Struct({
   ok: Schema.Boolean,
   latencyMs: NonNegativeInt,
   message: Schema.String.check(Schema.isMaxLength(240)),
+  errorCode: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
 });
 export type PavraRetrievalEndpointTestResult = typeof PavraRetrievalEndpointTestResult.Type;
 

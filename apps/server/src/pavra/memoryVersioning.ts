@@ -17,6 +17,7 @@ import {
   PavraMemoryVersionDetail,
   PavraMemoryVersionSummary,
   type PavraRetrievalConfigPublic,
+  type PavraRetrievalHealthStatus,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import {
@@ -37,23 +38,37 @@ import {
   sha256Hex,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
+import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
 const hex64 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const uuid = Schema.String.check(Schema.isUUID());
 
-const MAX_STATE_BYTES = 2 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 512 * 1024;
+const MAX_CLAIMS_BYTES = 2 * 1024 * 1024;
+const MAX_EXCLUSIONS_BYTES = 4 * 1024 * 1024;
+const MAX_CONFLICT_PAYLOAD_BYTES = PAVRA_MEMORY_CHARS * 12 + 8192;
+const MAX_PENDING_TX_BYTES = 3 * 1024 * 1024;
 const MAX_REJECTED_CANDIDATES = 128;
-const MAX_EXCLUSIONS = 512;
+const MAX_EXCLUSIONS = 16_384;
+const MAX_PAUSED_RANGES = 128;
+const INLINE_CONFLICT_PREVIEW_CHARS = 400;
 
 const RejectedCandidate = Schema.Struct({
   fingerprint: hex64,
   rejectedAt: IsoDateTime,
 });
 
+export const PausedRangeSchema = Schema.Struct({
+  from: IsoDateTime,
+  until: Schema.NullOr(IsoDateTime),
+});
+export type PausedRange = typeof PausedRangeSchema.Type;
+
 const DreamingCursorState = Schema.Struct({
   cursorAt: Schema.NullOr(IsoDateTime),
   cursorSeq: NonNegativeInt,
+  cursorLastId: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(320)))),
   lastRunAt: Schema.NullOr(IsoDateTime),
   lastRunSummary: Schema.NullOr(PavraDreamRunSummary),
   dailyRunDate: Schema.NullOr(Schema.String.check(Schema.isMaxLength(16))),
@@ -63,21 +78,44 @@ const DreamingCursorState = Schema.Struct({
   ),
 });
 
+const StoredConflictSchema = Schema.Struct({
+  ...PavraMemoryConflict.fields,
+  payloadExternal: Schema.optionalKey(Schema.Literal(true)),
+});
+type StoredConflict = typeof StoredConflictSchema.Type;
+
+const ExternalConflictPayloadSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  conflictId: uuid,
+  currentText: Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)),
+  candidateText: Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)),
+  candidateMemoryContent: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS)),
+  ),
+});
+type ExternalConflictPayload = typeof ExternalConflictPayloadSchema.Type;
+
 export const MemoryManifestSchema = Schema.Struct({
   version: Schema.Literal(1),
   bindingId: uuid,
   memoryPaused: Schema.Boolean,
+  exclusionEpoch: Schema.optionalKey(NonNegativeInt),
+  pausedRanges: Schema.optionalKey(
+    Schema.Array(PausedRangeSchema).check(Schema.isMaxLength(MAX_PAUSED_RANGES)),
+  ),
   activeVersionId: Schema.NullOr(uuid),
   currentRevision: hex64,
   versions: Schema.Array(PavraMemoryVersionSummary).check(
     Schema.isMaxLength(PAVRA_MEMORY_VERSIONS_MAX),
   ),
   dreaming: DreamingCursorState,
-  pendingConflicts: Schema.Array(PavraMemoryConflict).check(
+  pendingConflicts: Schema.Array(StoredConflictSchema).check(
     Schema.isMaxLength(PAVRA_MEMORY_CONFLICTS_MAX),
   ),
 });
-export type MemoryManifest = typeof MemoryManifestSchema.Type;
+export type MemoryManifest = Omit<typeof MemoryManifestSchema.Type, "pendingConflicts"> & {
+  readonly pendingConflicts: readonly PavraMemoryConflict[];
+};
 
 export const MemoryClaimsStoreSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -107,11 +145,13 @@ const StoredRetrievalEndpointSchema = Schema.Struct({
   baseUrl: Schema.String.check(Schema.isMaxLength(512)),
   model: Schema.String.check(Schema.isMaxLength(160)),
   apiKey: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(512))),
+  apiKeyOrigin: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
 });
 
 export const StoredRetrievalConfigSchema = Schema.Struct({
   version: Schema.Literal(1),
   bindingId: uuid,
+  configRevision: Schema.optionalKey(NonNegativeInt),
   embedding: StoredRetrievalEndpointSchema,
   rerank: StoredRetrievalEndpointSchema,
   degradedToLexical: Schema.Boolean,
@@ -119,8 +159,41 @@ export const StoredRetrievalConfigSchema = Schema.Struct({
 });
 export type StoredRetrievalConfig = typeof StoredRetrievalConfigSchema.Type;
 
+export const StoredRetrievalHealthSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  configRevision: NonNegativeInt,
+  degradedToLexical: Schema.Boolean,
+  embeddingStatus: Schema.Literals(["idle", "ok", "degraded"]),
+  rerankStatus: Schema.Literals(["idle", "ok", "degraded"]),
+  lastErrorCode: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+  lastError: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  updatedAt: IsoDateTime,
+});
+export type StoredRetrievalHealth = typeof StoredRetrievalHealthSchema.Type;
+
+const PendingDreamingTxSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  txId: uuid,
+  bindingId: uuid,
+  expectedBaseRevision: hex64,
+  memoryContent: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS))),
+  versionId: Schema.optionalKey(uuid),
+  claimsStore: Schema.optionalKey(MemoryClaimsStoreSchema),
+  manifest: MemoryManifestSchema,
+});
+type PendingDreamingTx = typeof PendingDreamingTxSchema.Type;
+
 const decodeManifest = Schema.decodeUnknownSync(Schema.fromJsonString(MemoryManifestSchema));
 const encodeManifest = Schema.encodeSync(Schema.fromJsonString(MemoryManifestSchema));
+const decodeConflictPayload = Schema.decodeUnknownSync(
+  Schema.fromJsonString(ExternalConflictPayloadSchema),
+);
+const encodeConflictPayload = Schema.encodeSync(
+  Schema.fromJsonString(ExternalConflictPayloadSchema),
+);
+const decodePendingTx = Schema.decodeUnknownSync(Schema.fromJsonString(PendingDreamingTxSchema));
+const encodePendingTx = Schema.encodeSync(Schema.fromJsonString(PendingDreamingTxSchema));
 const decodeVersion = Schema.decodeUnknownSync(Schema.fromJsonString(PavraMemoryVersionDetail));
 const encodeVersion = Schema.encodeSync(Schema.fromJsonString(PavraMemoryVersionDetail));
 const decodeClaims = Schema.decodeUnknownSync(Schema.fromJsonString(MemoryClaimsStoreSchema));
@@ -133,6 +206,10 @@ const decodeRetrieval = Schema.decodeUnknownSync(
   Schema.fromJsonString(StoredRetrievalConfigSchema),
 );
 const encodeRetrieval = Schema.encodeSync(Schema.fromJsonString(StoredRetrievalConfigSchema));
+const decodeRetrievalHealth = Schema.decodeUnknownSync(
+  Schema.fromJsonString(StoredRetrievalHealthSchema),
+);
+const encodeRetrievalHealth = Schema.encodeSync(Schema.fromJsonString(StoredRetrievalHealthSchema));
 
 const EMPTY_REVISION = sha256Hex("");
 
@@ -144,20 +221,30 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
   const memoryStateRoot = NodePath.join(pavraRoot, "memory-state");
   const dir = NodePath.join(memoryStateRoot, bindingId);
   const versionsDir = NodePath.join(dir, "versions");
+  const conflictsDir = NodePath.join(dir, "conflicts");
   return {
     pavraRoot,
     memoryStateRoot,
     dir,
     versionsDir,
+    conflictsDir,
     manifestFile: NodePath.join(dir, "manifest.json"),
+    pendingTxFile: NodePath.join(dir, "pending-tx.json"),
     claimsFile: NodePath.join(dir, "claims.json"),
     exclusionsFile: NodePath.join(dir, "exclusions.json"),
     retrievalConfigFile: NodePath.join(dir, "retrieval-config.json"),
+    retrievalHealthFile: NodePath.join(dir, "retrieval-health.json"),
     versionFile: (versionId: string) => {
       if (!isUuid(versionId)) {
         throw new AssistantFileError({ message: "Invalid memory version identifier." });
       }
       return NodePath.join(versionsDir, `${versionId}.json`);
+    },
+    conflictFile: (conflictId: string) => {
+      if (!isUuid(conflictId)) {
+        throw new AssistantFileError({ message: "Invalid memory conflict identifier." });
+      }
+      return NodePath.join(conflictsDir, `${conflictId}.json`);
     },
   };
 }
@@ -167,12 +254,15 @@ function defaultManifest(bindingId: string, revision = EMPTY_REVISION): MemoryMa
     version: 1,
     bindingId,
     memoryPaused: false,
+    exclusionEpoch: 0,
+    pausedRanges: [],
     activeVersionId: null,
     currentRevision: revision,
     versions: [],
     dreaming: {
       cursorAt: null,
       cursorSeq: 0,
+      cursorLastId: null,
       lastRunAt: null,
       lastRunSummary: null,
       dailyRunDate: null,
@@ -187,16 +277,52 @@ function defaultRetrievalConfig(bindingId: string): StoredRetrievalConfig {
   return {
     version: 1,
     bindingId,
+    configRevision: 0,
     embedding: { enabled: false, baseUrl: "", model: "" },
     rerank: { enabled: false, baseUrl: "", model: "" },
     degradedToLexical: false,
   };
 }
 
-export function toPublicRetrievalConfig(stored: StoredRetrievalConfig): PavraRetrievalConfigPublic {
-  const hybridConfigured =
-    (stored.embedding.enabled && Boolean(stored.embedding.baseUrl.trim())) ||
-    (stored.rerank.enabled && Boolean(stored.rerank.baseUrl.trim()));
+export function toPublicRetrievalConfig(
+  stored: StoredRetrievalConfig,
+  health?: StoredRetrievalHealth | null,
+): PavraRetrievalConfigPublic {
+  const embeddingEnabled = stored.embedding.enabled && Boolean(stored.embedding.baseUrl.trim());
+  const rerankEnabled = stored.rerank.enabled && Boolean(stored.rerank.baseUrl.trim());
+  const hybridConfigured = embeddingEnabled || rerankEnabled;
+  const currentRev = stored.configRevision ?? 0;
+  const matchingHealth = health && health.configRevision === currentRev ? health : null;
+
+  const degradedToLexical = matchingHealth
+    ? matchingHealth.degradedToLexical
+    : stored.degradedToLexical;
+  const lastError = matchingHealth ? matchingHealth.lastError : stored.lastError;
+  const lastErrorCode = matchingHealth?.lastErrorCode;
+
+  let healthStatus: PavraRetrievalHealthStatus;
+  let activeMode: "lexical" | "hybrid";
+  if (!hybridConfigured) {
+    healthStatus = "lexical";
+    activeMode = "lexical";
+  } else if (!degradedToLexical) {
+    healthStatus = "hybrid";
+    activeMode = "hybrid";
+  } else if (matchingHealth) {
+    const embOk = embeddingEnabled && matchingHealth.embeddingStatus === "ok";
+    const rerankOk = rerankEnabled && matchingHealth.rerankStatus === "ok";
+    if (embOk || rerankOk) {
+      healthStatus = "partial_degraded";
+      activeMode = "hybrid";
+    } else {
+      healthStatus = "lexical_fallback";
+      activeMode = "lexical";
+    }
+  } else {
+    healthStatus = "lexical_fallback";
+    activeMode = "lexical";
+  }
+
   return {
     embedding: {
       enabled: stored.embedding.enabled,
@@ -210,9 +336,11 @@ export function toPublicRetrievalConfig(stored: StoredRetrievalConfig): PavraRet
       model: stored.rerank.model,
       hasApiKey: Boolean(stored.rerank.apiKey?.trim()),
     },
-    activeMode: hybridConfigured && !stored.degradedToLexical ? "hybrid" : "lexical",
-    degradedToLexical: stored.degradedToLexical,
-    ...(stored.lastError ? { lastError: stored.lastError } : {}),
+    activeMode,
+    degradedToLexical,
+    healthStatus,
+    ...(lastErrorCode ? { lastErrorCode } : {}),
+    ...(lastError ? { lastError } : {}),
   };
 }
 
@@ -255,33 +383,91 @@ export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup
   return false;
 }
 
-async function ensureMemoryDirs(stateDir: string, bindingId: string, create: boolean) {
+export function isTimestampInPausedRange(
+  timestampMs: number,
+  pausedRanges: readonly PausedRange[] | undefined,
+): boolean {
+  if (!Number.isFinite(timestampMs) || !pausedRanges || pausedRanges.length === 0) return false;
+  for (const range of pausedRanges) {
+    const startMs = Date.parse(range.from);
+    if (!Number.isFinite(startMs)) continue;
+    const endMs = range.until ? Date.parse(range.until) : Number.POSITIVE_INFINITY;
+    if (timestampMs >= startMs && timestampMs <= endMs) return true;
+  }
+  return false;
+}
+
+export function applyPauseTransition(
+  manifest: MemoryManifest,
+  paused: boolean,
+  nowIso: string,
+): MemoryManifest {
+  const ranges = [...(manifest.pausedRanges ?? [])];
+  if (paused) {
+    const last = ranges[ranges.length - 1];
+    if (!last || last.until !== null) {
+      ranges.push({ from: nowIso, until: null });
+    }
+  } else {
+    for (let i = ranges.length - 1; i >= 0; i -= 1) {
+      if (ranges[i]!.until === null) {
+        ranges[i] = { ...ranges[i]!, until: nowIso };
+      }
+    }
+  }
+  return {
+    ...manifest,
+    memoryPaused: paused,
+    pausedRanges: ranges.slice(-MAX_PAUSED_RANGES),
+  };
+}
+
+/**
+ * Validates every parent directory component under stateDir/pavra/... for link/mode safety
+ * before reading, enumerating, cleaning temp files, or writing.
+ */
+async function ensureMemoryDirectoryChain(
+  stateDir: string,
+  bindingId: string,
+  create: boolean,
+  subdirs: readonly ("versions" | "conflicts")[] = [],
+) {
   const paths = memoryStatePaths(stateDir, bindingId);
-  for (const dir of [paths.pavraRoot, paths.memoryStateRoot, paths.dir, paths.versionsDir]) {
+  const dirs: string[] = [paths.pavraRoot, paths.memoryStateRoot, paths.dir];
+  for (const sub of subdirs) {
+    dirs.push(sub === "versions" ? paths.versionsDir : paths.conflictsDir);
+  }
+  for (const dir of dirs) {
     await ensureLocalDirectory(dir, create, { privateMode: true });
   }
   return paths;
 }
 
-/** Fast check used by turnContext, journalSchedule, and Dreaming without mutating disk. */
+/**
+ * Fast fail-closed check used by turnContext, journalSchedule, memoryRetrieval, and Dreaming.
+ * Missing state (ENOENT) returns false; ANY corruption, decode failure, symlink, or mode error
+ * fails CLOSED (returns true) so memory is suppressed rather than leaked.
+ */
 export async function readMemoryPaused(stateDir: string, bindingId: string): Promise<boolean> {
-  if (!isUuid(bindingId)) return false;
-  const paths = memoryStatePaths(stateDir, bindingId);
+  if (!isUuid(bindingId)) return true;
   try {
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
     const raw = await readPrivateFile(paths.manifestFile, {
-      maxBytes: MAX_STATE_BYTES,
+      maxBytes: MAX_MANIFEST_BYTES,
       privateMode: true,
     });
     const manifest = decodeManifest(raw);
-    return manifest.bindingId === bindingId ? manifest.memoryPaused : false;
+    if (manifest.bindingId !== bindingId) return true;
+    return manifest.memoryPaused;
   } catch (cause) {
     if (isMissingFileError(cause)) return false;
-    return false;
+    return true;
   }
 }
 
 async function cleanupTmpInDir(dir: string): Promise<void> {
   try {
+    await ensureLocalDirectory(dir, false, { privateMode: true });
     const entries = await NodeFSP.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (entry.isFile() && entry.name.endsWith(".tmp")) {
@@ -293,6 +479,36 @@ async function cleanupTmpInDir(dir: string): Promise<void> {
   }
 }
 
+function compactConflictForManifest(conflict: PavraMemoryConflict): {
+  readonly summary: StoredConflict;
+  readonly external: ExternalConflictPayload | null;
+} {
+  const needsExternal =
+    conflict.currentText.length > INLINE_CONFLICT_PREVIEW_CHARS ||
+    conflict.candidateText.length > INLINE_CONFLICT_PREVIEW_CHARS ||
+    conflict.candidateMemoryContent !== undefined;
+  if (!needsExternal) {
+    const { candidateMemoryContent: _unused, ...rest } = conflict;
+    return { summary: rest, external: null };
+  }
+  const { candidateMemoryContent, ...rest } = conflict;
+  return {
+    summary: {
+      ...rest,
+      currentText: conflict.currentText.slice(0, INLINE_CONFLICT_PREVIEW_CHARS),
+      candidateText: conflict.candidateText.slice(0, INLINE_CONFLICT_PREVIEW_CHARS),
+      payloadExternal: true as const,
+    },
+    external: {
+      version: 1,
+      conflictId: conflict.conflictId,
+      currentText: conflict.currentText,
+      candidateText: conflict.candidateText,
+      ...(candidateMemoryContent !== undefined ? { candidateMemoryContent } : {}),
+    },
+  };
+}
+
 export function memoryVersionStore(stateDir: string) {
   const home = assistantHome(stateDir, "personal");
 
@@ -301,38 +517,149 @@ export function memoryVersionStore(stateDir: string) {
     return { content, revision };
   }
 
-  async function readManifestRaw(bindingId: string): Promise<MemoryManifest | null> {
+  async function hydrateConflicts(
+    bindingId: string,
+    storedConflicts: readonly StoredConflict[],
+  ): Promise<readonly PavraMemoryConflict[]> {
     const paths = memoryStatePaths(stateDir, bindingId);
+    const hasExternal = storedConflicts.some((c) => c.payloadExternal === true);
+    if (hasExternal) {
+      try {
+        await ensureMemoryDirectoryChain(stateDir, bindingId, false, ["conflicts"]);
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
+    }
+    const hydrated: PavraMemoryConflict[] = [];
+    for (const item of storedConflicts) {
+      const { payloadExternal, ...base } = item;
+      if (!payloadExternal) {
+        hydrated.push(base);
+        continue;
+      }
+      try {
+        const raw = await readPrivateFile(paths.conflictFile(item.conflictId), {
+          maxBytes: MAX_CONFLICT_PAYLOAD_BYTES,
+          privateMode: true,
+        });
+        const payload = decodeConflictPayload(raw);
+        if (payload.conflictId !== item.conflictId) {
+          throw new AssistantFileError({ message: "Memory conflict payload mismatch." });
+        }
+        hydrated.push({
+          ...base,
+          currentText: payload.currentText,
+          candidateText: payload.candidateText,
+          ...(payload.candidateMemoryContent !== undefined
+            ? { candidateMemoryContent: payload.candidateMemoryContent }
+            : {}),
+        });
+      } catch (cause) {
+        if (isMissingFileError(cause)) {
+          hydrated.push(base);
+        } else {
+          throw cause;
+        }
+      }
+    }
+    return hydrated;
+  }
+
+  async function pruneOldConflicts(bindingId: string, keptIds: ReadonlySet<string>): Promise<void> {
     try {
-      await ensureLocalDirectory(paths.dir, false, { privateMode: true });
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false, ["conflicts"]);
+      const entries = await NodeFSP.readdir(paths.conflictsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+        const id = entry.name.slice(0, -".json".length);
+        if (!keptIds.has(id)) {
+          await NodeFSP.rm(NodePath.join(paths.conflictsDir, entry.name), { force: true });
+        }
+      }
+    } catch (cause) {
+      if (!isMissingFileError(cause)) throw cause;
+    }
+  }
+
+  async function prepareCompactManifest(manifest: MemoryManifest): Promise<{
+    readonly compact: typeof MemoryManifestSchema.Type;
+    readonly encoded: string;
+    readonly externalPayloads: readonly ExternalConflictPayload[];
+    readonly keptConflictIds: ReadonlySet<string>;
+  }> {
+    const compactConflicts: StoredConflict[] = [];
+    const externalPayloads: ExternalConflictPayload[] = [];
+    const keptConflictIds = new Set<string>();
+    for (const conflict of manifest.pendingConflicts.slice(0, PAVRA_MEMORY_CONFLICTS_MAX)) {
+      const { summary, external } = compactConflictForManifest(conflict);
+      compactConflicts.push(summary);
+      if (external) {
+        externalPayloads.push(external);
+        keptConflictIds.add(conflict.conflictId);
+      }
+    }
+    const compact: typeof MemoryManifestSchema.Type = {
+      ...manifest,
+      pendingConflicts: compactConflicts,
+    };
+    const encoded = encodeManifest(compact) + "\n";
+    if (Buffer.byteLength(encoded, "utf8") > MAX_MANIFEST_BYTES) {
+      throw new AssistantFileError({
+        message: "Memory manifest exceeds its maximum safe size.",
+      });
+    }
+    return { compact, encoded, externalPayloads, keptConflictIds };
+  }
+
+  async function readManifestRaw(bindingId: string): Promise<MemoryManifest | null> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
       const raw = await readPrivateFile(paths.manifestFile, {
-        maxBytes: MAX_STATE_BYTES,
+        maxBytes: MAX_MANIFEST_BYTES,
         privateMode: true,
       });
       const parsed = decodeManifest(raw);
       if (parsed.bindingId !== bindingId) {
         throw new AssistantFileError({ message: "Memory manifest belongs to another binding." });
       }
-      return parsed;
+      const pendingConflicts = await hydrateConflicts(bindingId, parsed.pendingConflicts);
+      return { ...parsed, pendingConflicts };
     } catch (cause) {
       if (isMissingFileError(cause)) return null;
       throw cause;
     }
   }
 
+  async function writeManifestUnlocked(manifest: MemoryManifest): Promise<void> {
+    const { encoded, externalPayloads, keptConflictIds } = await prepareCompactManifest(manifest);
+    const subdirs: ("versions" | "conflicts")[] =
+      externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
+    const paths = await ensureMemoryDirectoryChain(stateDir, manifest.bindingId, true, subdirs);
+    for (const payload of externalPayloads) {
+      const payloadRaw = encodeConflictPayload(payload) + "\n";
+      if (Buffer.byteLength(payloadRaw, "utf8") > MAX_CONFLICT_PAYLOAD_BYTES) {
+        throw new AssistantFileError({ message: "Memory conflict payload exceeds size limit." });
+      }
+      await replacePrivateFile(paths.conflictFile(payload.conflictId), payloadRaw, {
+        syncDir: true,
+      });
+    }
+    await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
+    await pruneOldConflicts(manifest.bindingId, keptConflictIds);
+  }
+
   async function writeManifest(manifest: MemoryManifest): Promise<void> {
-    const paths = await ensureMemoryDirs(stateDir, manifest.bindingId, true);
-    await replacePrivateFile(paths.manifestFile, encodeManifest(manifest) + "\n", {
-      syncDir: true,
-    });
+    return withBindingMemoryLock(stateDir, manifest.bindingId, () =>
+      writeManifestUnlocked(manifest),
+    );
   }
 
   async function readVersion(
     bindingId: string,
     versionId: string,
   ): Promise<PavraMemoryVersionDetail | null> {
-    const paths = memoryStatePaths(stateDir, bindingId);
     try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false, ["versions"]);
       const raw = await readPrivateFile(paths.versionFile(versionId), {
         maxBytes: PAVRA_MEMORY_CHARS * 4 + 4096,
         privateMode: true,
@@ -344,19 +671,19 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function writeVersionSnapshot(
+  async function writeVersionSnapshotUnlocked(
     bindingId: string,
     detail: PavraMemoryVersionDetail,
   ): Promise<void> {
-    const paths = await ensureMemoryDirs(stateDir, bindingId, true);
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
     await replacePrivateFile(paths.versionFile(detail.versionId), encodeVersion(detail) + "\n", {
       syncDir: true,
     });
   }
 
   async function pruneOldVersions(bindingId: string, keptIds: ReadonlySet<string>): Promise<void> {
-    const paths = memoryStatePaths(stateDir, bindingId);
     try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false, ["versions"]);
       const entries = await NodeFSP.readdir(paths.versionsDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
@@ -370,14 +697,80 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function recover(binding: Binding, nowIso: string): Promise<MemoryManifest> {
-    const paths = memoryStatePaths(stateDir, binding.id);
-    await cleanupTmpInDir(paths.dir);
-    await cleanupTmpInDir(paths.versionsDir);
-    return reconcileWithDisk(binding, nowIso);
+  async function recoverPendingTxUnlocked(binding: Binding): Promise<void> {
+    let paths: ReturnType<typeof memoryStatePaths>;
+    try {
+      paths = await ensureMemoryDirectoryChain(stateDir, binding.id, false);
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      throw cause;
+    }
+    let tx: PendingDreamingTx;
+    try {
+      const raw = await readPrivateFile(paths.pendingTxFile, {
+        maxBytes: MAX_PENDING_TX_BYTES,
+        privateMode: true,
+      });
+      tx = decodePendingTx(raw);
+      if (tx.bindingId !== binding.id) {
+        await NodeFSP.rm(paths.pendingTxFile, { force: true });
+        return;
+      }
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      // Corrupted pending transaction record -> discard it cleanly without touching committed files.
+      await NodeFSP.rm(paths.pendingTxFile, { force: true });
+      return;
+    }
+
+    const disk = await readDiskMemory(binding);
+    const canRollForward =
+      disk.revision === tx.expectedBaseRevision || disk.revision === tx.manifest.currentRevision;
+
+    if (canRollForward) {
+      if (tx.memoryContent !== undefined && disk.revision !== tx.manifest.currentRevision) {
+        const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
+        await replacePrivateFile(memoryPath, tx.memoryContent, { syncDir: true });
+      }
+      if (tx.claimsStore !== undefined) {
+        await writeClaimsUnlocked(tx.claimsStore);
+      }
+      const encoded = encodeManifest(tx.manifest) + "\n";
+      await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
+      const keptVersions = new Set(tx.manifest.versions.map((v) => v.versionId));
+      await pruneOldVersions(binding.id, keptVersions);
+      const keptConflicts = new Set(
+        tx.manifest.pendingConflicts
+          .filter((c) => c.payloadExternal === true)
+          .map((c) => c.conflictId),
+      );
+      await pruneOldConflicts(binding.id, keptConflicts);
+    } else if (tx.versionId) {
+      // External edit happened concurrently after crash -> roll back uncommitted staged version cleanly.
+      await NodeFSP.rm(paths.versionFile(tx.versionId), { force: true }).catch(() => {});
+    }
+    await NodeFSP.rm(paths.pendingTxFile, { force: true });
   }
 
-  async function reconcileWithDisk(binding: Binding, nowIso: string): Promise<MemoryManifest> {
+  async function recover(binding: Binding, nowIso: string): Promise<MemoryManifest> {
+    return withBindingMemoryLock(stateDir, binding.id, async () => {
+      try {
+        const paths = await ensureMemoryDirectoryChain(stateDir, binding.id, false);
+        await cleanupTmpInDir(paths.dir);
+        await cleanupTmpInDir(paths.versionsDir);
+        await cleanupTmpInDir(paths.conflictsDir);
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
+      await recoverPendingTxUnlocked(binding);
+      return reconcileWithDiskUnlocked(binding, nowIso);
+    });
+  }
+
+  async function reconcileWithDiskUnlocked(
+    binding: Binding,
+    nowIso: string,
+  ): Promise<MemoryManifest> {
     const disk = await readDiskMemory(binding);
     const existing = await readManifestRaw(binding.id);
     if (!existing) {
@@ -395,13 +788,13 @@ export function memoryVersionStore(stateDir: string) {
         charCount: disk.content.length,
       };
       const detail: PavraMemoryVersionDetail = { ...summary, content: disk.content };
-      await writeVersionSnapshot(binding.id, detail);
+      await writeVersionSnapshotUnlocked(binding.id, detail);
       const manifest: MemoryManifest = {
         ...defaultManifest(binding.id, disk.revision),
         activeVersionId: versionId,
         versions: [summary],
       };
-      await writeManifest(manifest);
+      await writeManifestUnlocked(manifest);
       return manifest;
     }
     if (existing.currentRevision === disk.revision) {
@@ -419,7 +812,7 @@ export function memoryVersionStore(stateDir: string) {
       lineCount: countMemoryLines(disk.content),
       charCount: disk.content.length,
     };
-    await writeVersionSnapshot(binding.id, { ...summary, content: disk.content });
+    await writeVersionSnapshotUnlocked(binding.id, { ...summary, content: disk.content });
     const versions = [summary, ...existing.versions].slice(0, PAVRA_MEMORY_VERSIONS_MAX);
     const updated: MemoryManifest = {
       ...existing,
@@ -427,16 +820,22 @@ export function memoryVersionStore(stateDir: string) {
       currentRevision: disk.revision,
       versions,
     };
-    await writeManifest(updated);
+    await writeManifestUnlocked(updated);
     await pruneOldVersions(binding.id, new Set(versions.map((v) => v.versionId)));
     return updated;
   }
 
+  async function reconcileWithDisk(binding: Binding, nowIso: string): Promise<MemoryManifest> {
+    return withBindingMemoryLock(stateDir, binding.id, () =>
+      reconcileWithDiskUnlocked(binding, nowIso),
+    );
+  }
+
   async function readClaims(bindingId: string): Promise<MemoryClaimsStore> {
-    const paths = memoryStatePaths(stateDir, bindingId);
     try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
       const raw = await readPrivateFile(paths.claimsFile, {
-        maxBytes: MAX_STATE_BYTES,
+        maxBytes: MAX_CLAIMS_BYTES,
         privateMode: true,
       });
       const parsed = decodeClaims(raw);
@@ -450,20 +849,28 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function writeClaims(store: MemoryClaimsStore): Promise<void> {
-    const paths = await ensureMemoryDirs(stateDir, store.bindingId, true);
+  async function writeClaimsUnlocked(store: MemoryClaimsStore): Promise<void> {
+    const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
     const bounded: MemoryClaimsStore = {
       ...store,
       claims: store.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX),
     };
-    await replacePrivateFile(paths.claimsFile, encodeClaims(bounded) + "\n", { syncDir: true });
+    const encoded = encodeClaims(bounded) + "\n";
+    if (Buffer.byteLength(encoded, "utf8") > MAX_CLAIMS_BYTES) {
+      throw new AssistantFileError({ message: "Memory claims store exceeds size limit." });
+    }
+    await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
+  }
+
+  async function writeClaims(store: MemoryClaimsStore): Promise<void> {
+    return withBindingMemoryLock(stateDir, store.bindingId, () => writeClaimsUnlocked(store));
   }
 
   async function readExclusions(bindingId: string): Promise<MemoryExclusionsStore> {
-    const paths = memoryStatePaths(stateDir, bindingId);
     try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
       const raw = await readPrivateFile(paths.exclusionsFile, {
-        maxBytes: MAX_STATE_BYTES,
+        maxBytes: MAX_EXCLUSIONS_BYTES,
         privateMode: true,
       });
       const parsed = decodeExclusions(raw);
@@ -477,20 +884,80 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
+  /**
+   * Deduplicates tombstones and NEVER silently drops an exclusion that could still protect a
+   * retained version snapshot or active claim. Only compacts unreachable content hashes when
+   * over capacity, and fails closed if the hard storage ceiling would still be exceeded.
+   */
   async function writeExclusions(store: MemoryExclusionsStore): Promise<void> {
-    const paths = await ensureMemoryDirs(stateDir, store.bindingId, true);
-    const bounded: MemoryExclusionsStore = {
-      ...store,
-      exclusions: store.exclusions.slice(0, MAX_EXCLUSIONS),
-    };
-    await replacePrivateFile(paths.exclusionsFile, encodeExclusions(bounded) + "\n", {
-      syncDir: true,
+    return withBindingMemoryLock(stateDir, store.bindingId, async () => {
+      const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
+      const seenContent = new Set<string>();
+      const seenHandles = new Set<string>();
+      const deduped: MemoryExclusionEntry[] = [];
+      for (const entry of store.exclusions) {
+        const keyC = entry.contentHash;
+        const keyH = entry.sourceHandleHash;
+        if (keyC && seenContent.has(keyC) && (!keyH || seenHandles.has(keyH))) continue;
+        if (keyH && seenHandles.has(keyH) && (!keyC || seenContent.has(keyC))) continue;
+        if (keyC) seenContent.add(keyC);
+        if (keyH) seenHandles.add(keyH);
+        deduped.push(entry);
+      }
+
+      let finalList = deduped;
+      if (finalList.length > MAX_EXCLUSIONS) {
+        // Compute hashes present in retained versions so we NEVER drop a tombstone that protects rollback.
+        const protectedContentHashes = new Set<string>();
+        const manifest = await readManifestRaw(store.bindingId);
+        if (manifest) {
+          for (const versionSummary of manifest.versions) {
+            const detail = await readVersion(store.bindingId, versionSummary.versionId);
+            if (!detail) continue;
+            for (const line of detail.content.split(/\r\n?|\n/u)) {
+              const trimmed = line.trim();
+              if (trimmed) protectedContentHashes.add(fingerprintMemoryContent(trimmed));
+            }
+          }
+        }
+        const protectedEntries: MemoryExclusionEntry[] = [];
+        const optionalEntries: MemoryExclusionEntry[] = [];
+        for (const entry of finalList) {
+          if (
+            entry.sourceHandleHash !== undefined ||
+            (entry.contentHash !== undefined && protectedContentHashes.has(entry.contentHash))
+          ) {
+            protectedEntries.push(entry);
+          } else {
+            optionalEntries.push(entry);
+          }
+        }
+        if (protectedEntries.length > MAX_EXCLUSIONS) {
+          throw new AssistantFileError({
+            message:
+              "Exclusion tombstone storage limit reached while retaining rollback protection.",
+          });
+        }
+        finalList = [
+          ...protectedEntries,
+          ...optionalEntries.slice(0, MAX_EXCLUSIONS - protectedEntries.length),
+        ];
+      }
+
+      const payload: MemoryExclusionsStore = { ...store, exclusions: finalList };
+      const encoded = encodeExclusions(payload) + "\n";
+      if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
+        throw new AssistantFileError({
+          message: "Exclusion tombstone file exceeds maximum safe size.",
+        });
+      }
+      await replacePrivateFile(paths.exclusionsFile, encoded, { syncDir: true });
     });
   }
 
   async function readRetrievalConfig(bindingId: string): Promise<StoredRetrievalConfig> {
-    const paths = memoryStatePaths(stateDir, bindingId);
     try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
       const raw = await readPrivateFile(paths.retrievalConfigFile, {
         maxBytes: 64 * 1024,
         privateMode: true,
@@ -506,10 +973,58 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function writeRetrievalConfig(config: StoredRetrievalConfig): Promise<void> {
-    const paths = await ensureMemoryDirs(stateDir, config.bindingId, true);
-    await replacePrivateFile(paths.retrievalConfigFile, encodeRetrieval(config) + "\n", {
-      syncDir: true,
+  async function readRetrievalHealth(bindingId: string): Promise<StoredRetrievalHealth | null> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+      const raw = await readPrivateFile(paths.retrievalHealthFile, {
+        maxBytes: 16 * 1024,
+        privateMode: true,
+      });
+      const parsed = decodeRetrievalHealth(raw);
+      if (parsed.bindingId !== bindingId) return null;
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return null;
+      return null;
+    }
+  }
+
+  async function writeRetrievalConfig(
+    config: StoredRetrievalConfig,
+  ): Promise<StoredRetrievalConfig> {
+    return withBindingMemoryLock(stateDir, config.bindingId, async () => {
+      const paths = await ensureMemoryDirectoryChain(stateDir, config.bindingId, true, [
+        "versions",
+      ]);
+      const current = await readRetrievalConfig(config.bindingId);
+      const nextRev = (current.configRevision ?? 0) + 1;
+      const nextConfig: StoredRetrievalConfig = {
+        ...config,
+        configRevision: nextRev,
+        degradedToLexical: false,
+      };
+      await replacePrivateFile(paths.retrievalConfigFile, encodeRetrieval(nextConfig) + "\n", {
+        syncDir: true,
+      });
+      // Remove stale health sidecar from previous config revision so fresh config starts clean.
+      await NodeFSP.rm(paths.retrievalHealthFile, { force: true }).catch(() => {});
+      return nextConfig;
+    });
+  }
+
+  async function writeRetrievalHealth(health: StoredRetrievalHealth): Promise<boolean> {
+    return withBindingMemoryLock(stateDir, health.bindingId, async () => {
+      const currentConfig = await readRetrievalConfig(health.bindingId);
+      if ((currentConfig.configRevision ?? 0) !== health.configRevision) {
+        return false;
+      }
+      const paths = await ensureMemoryDirectoryChain(stateDir, health.bindingId, true, [
+        "versions",
+      ]);
+      await replacePrivateFile(paths.retrievalHealthFile, encodeRetrievalHealth(health) + "\n", {
+        syncDir: true,
+      });
+      return true;
     });
   }
 
@@ -537,96 +1052,233 @@ export function memoryVersionStore(stateDir: string) {
     readonly redactedCount: number;
     readonly excludedLinesRemoved: number;
   }> {
-    const manifest = await reconcileWithDisk(input.binding, input.nowIso);
-    const current = await readDiskMemory(input.binding);
-    if (input.baseRevision !== current.revision) {
-      return {
-        conflict: true,
-        content: current.content,
-        revision: current.revision,
-        versionId: manifest.activeVersionId,
-        manifest,
-        redactedCount: 0,
-        excludedLinesRemoved: 0,
+    return withBindingMemoryLock(stateDir, input.binding.id, async () => {
+      const manifest = await reconcileWithDiskUnlocked(input.binding, input.nowIso);
+      const current = await readDiskMemory(input.binding);
+      if (input.baseRevision !== current.revision) {
+        return {
+          conflict: true,
+          content: current.content,
+          revision: current.revision,
+          versionId: manifest.activeVersionId,
+          manifest,
+          redactedCount: 0,
+          excludedLinesRemoved: 0,
+        };
+      }
+
+      const redacted = redactMemorySecrets(input.content);
+      let finalContent = redacted.text;
+      let excludedLinesRemoved = 0;
+      if (input.enforceExclusions !== false) {
+        const exclusions = await readExclusions(input.binding.id);
+        const filtered = filterExcludedMemoryLines(finalContent, buildExclusionLookup(exclusions));
+        finalContent = filtered.content;
+        excludedLinesRemoved = filtered.removedCount;
+      }
+
+      validateMemoryLimits(finalContent);
+      const nextRevision = sha256Hex(finalContent);
+
+      if (
+        finalContent === current.content &&
+        !input.manifestTransform &&
+        input.actor !== "rollback"
+      ) {
+        return {
+          conflict: false,
+          content: current.content,
+          revision: current.revision,
+          versionId: manifest.activeVersionId,
+          manifest,
+          redactedCount: redacted.redactedCount,
+          excludedLinesRemoved,
+        };
+      }
+
+      const versionId = NodeCrypto.randomUUID();
+      const summaryEntry: PavraMemoryVersionSummary = {
+        versionId,
+        revision: nextRevision,
+        createdAt: input.nowIso,
+        actor: input.actor,
+        ...(input.operator ? { operator: input.operator } : {}),
+        ...(input.restoredFromVersionId
+          ? { restoredFromVersionId: input.restoredFromVersionId }
+          : {}),
+        summary: input.summary.trim().slice(0, 240) || "Updated MEMORY.md",
+        lineCount: countMemoryLines(finalContent),
+        charCount: finalContent.length,
       };
-    }
 
-    const redacted = redactMemorySecrets(input.content);
-    let finalContent = redacted.text;
-    let excludedLinesRemoved = 0;
-    if (input.enforceExclusions !== false) {
-      const exclusions = await readExclusions(input.binding.id);
-      const filtered = filterExcludedMemoryLines(finalContent, buildExclusionLookup(exclusions));
-      finalContent = filtered.content;
-      excludedLinesRemoved = filtered.removedCount;
-    }
+      // 1. Write immutable version snapshot first with dir sync.
+      await writeVersionSnapshotUnlocked(input.binding.id, {
+        ...summaryEntry,
+        content: finalContent,
+      });
 
-    validateMemoryLimits(finalContent);
-    const nextRevision = sha256Hex(finalContent);
+      // 2. Atomically replace MEMORY.md with dir sync.
+      const memoryPath = NodePath.join(home.directory(input.binding), "MEMORY.md");
+      await replacePrivateFile(memoryPath, finalContent, { syncDir: true });
 
-    if (
-      finalContent === current.content &&
-      !input.manifestTransform &&
-      input.actor !== "rollback"
-    ) {
+      // 3. Atomically swap manifest.json retaining up to 24 versions.
+      const versions = [summaryEntry, ...manifest.versions].slice(0, PAVRA_MEMORY_VERSIONS_MAX);
+      const baseNextManifest: MemoryManifest = {
+        ...manifest,
+        activeVersionId: versionId,
+        currentRevision: nextRevision,
+        versions,
+      };
+      const nextManifest = input.manifestTransform
+        ? input.manifestTransform(baseNextManifest)
+        : baseNextManifest;
+      await writeManifestUnlocked(nextManifest);
+
+      // 4. Prune oldest immutable version files safely AFTER manifest commit.
+      await pruneOldVersions(input.binding.id, new Set(versions.map((v) => v.versionId)));
+
       return {
         conflict: false,
-        content: current.content,
-        revision: current.revision,
-        versionId: manifest.activeVersionId,
-        manifest,
+        content: finalContent,
+        revision: nextRevision,
+        versionId,
+        manifest: nextManifest,
         redactedCount: redacted.redactedCount,
         excludedLinesRemoved,
       };
-    }
+    });
+  }
 
-    const versionId = NodeCrypto.randomUUID();
-    const summaryEntry: PavraMemoryVersionSummary = {
-      versionId,
-      revision: nextRevision,
-      createdAt: input.nowIso,
-      actor: input.actor,
-      ...(input.operator ? { operator: input.operator } : {}),
-      ...(input.restoredFromVersionId
-        ? { restoredFromVersionId: input.restoredFromVersionId }
-        : {}),
-      summary: input.summary.trim().slice(0, 240) || "Updated MEMORY.md",
-      lineCount: countMemoryLines(finalContent),
-      charCount: finalContent.length,
+  /**
+   * Crash-safe multi-file Dreaming commit transaction:
+   * stages pending-tx.json (with immutable version + external conflicts already written),
+   * applies MEMORY.md -> claims.json -> manifest.json in order, then removes pending-tx.json.
+   * On crash recovery, recover() finishes a staged transaction deterministically or rolls back.
+   */
+  async function commitDreamingTransaction(input: {
+    readonly binding: Binding;
+    readonly expectedBaseRevision: string;
+    readonly memoryUpdate?: {
+      readonly content: string;
+      readonly summary: string;
+      readonly nowIso: string;
     };
+    readonly claimsStore?: MemoryClaimsStore;
+    readonly buildNextManifest: (base: MemoryManifest) => MemoryManifest;
+    readonly simulateCrashAfterStage?: () => Promise<void>;
+  }): Promise<{
+    readonly conflict: boolean;
+    readonly manifest: MemoryManifest;
+  }> {
+    return withBindingMemoryLock(stateDir, input.binding.id, async () => {
+      const nowIso = input.memoryUpdate?.nowIso ?? "";
+      const manifest = nowIso
+        ? await reconcileWithDiskUnlocked(input.binding, nowIso)
+        : ((await readManifestRaw(input.binding.id)) ??
+          defaultManifest(input.binding.id, (await readDiskMemory(input.binding)).revision));
+      const disk = await readDiskMemory(input.binding);
 
-    // 1. Write immutable version snapshot first with dir sync.
-    await writeVersionSnapshot(input.binding.id, { ...summaryEntry, content: finalContent });
+      let finalMemoryContent: string | undefined;
+      let versionSummary: PavraMemoryVersionSummary | undefined;
+      let baseForManifest = manifest;
 
-    // 2. Atomically replace MEMORY.md with dir sync.
-    const memoryPath = NodePath.join(home.directory(input.binding), "MEMORY.md");
-    await replacePrivateFile(memoryPath, finalContent, { syncDir: true });
+      if (input.memoryUpdate) {
+        if (disk.revision !== input.expectedBaseRevision) {
+          return { conflict: true, manifest };
+        }
+        const redacted = redactMemorySecrets(input.memoryUpdate.content);
+        const exclusions = await readExclusions(input.binding.id);
+        const filtered = filterExcludedMemoryLines(redacted.text, buildExclusionLookup(exclusions));
+        validateMemoryLimits(filtered.content);
+        if (filtered.content !== disk.content) {
+          finalMemoryContent = filtered.content;
+          const nextRevision = sha256Hex(finalMemoryContent);
+          const versionId = NodeCrypto.randomUUID();
+          versionSummary = {
+            versionId,
+            revision: nextRevision,
+            createdAt: input.memoryUpdate.nowIso,
+            actor: "dreaming",
+            operator: "dreaming",
+            summary: input.memoryUpdate.summary.trim().slice(0, 240) || "Dreaming consolidation",
+            lineCount: countMemoryLines(finalMemoryContent),
+            charCount: finalMemoryContent.length,
+          };
+          baseForManifest = {
+            ...manifest,
+            activeVersionId: versionId,
+            currentRevision: nextRevision,
+            versions: [versionSummary, ...manifest.versions].slice(0, PAVRA_MEMORY_VERSIONS_MAX),
+          };
+        }
+      }
 
-    // 3. Atomically swap manifest.json retaining up to 24 versions.
-    const versions = [summaryEntry, ...manifest.versions].slice(0, PAVRA_MEMORY_VERSIONS_MAX);
-    const baseNextManifest: MemoryManifest = {
-      ...manifest,
-      activeVersionId: versionId,
-      currentRevision: nextRevision,
-      versions,
-    };
-    const nextManifest = input.manifestTransform
-      ? input.manifestTransform(baseNextManifest)
-      : baseNextManifest;
-    await writeManifest(nextManifest);
+      const nextManifest = input.buildNextManifest(baseForManifest);
+      const { compact, encoded, externalPayloads, keptConflictIds } =
+        await prepareCompactManifest(nextManifest);
 
-    // 4. Prune oldest immutable version files safely AFTER manifest commit.
-    await pruneOldVersions(input.binding.id, new Set(versions.map((v) => v.versionId)));
+      const subdirs: ("versions" | "conflicts")[] =
+        externalPayloads.length > 0 ? ["versions", "conflicts"] : ["versions"];
+      const paths = await ensureMemoryDirectoryChain(stateDir, input.binding.id, true, subdirs);
 
-    return {
-      conflict: false,
-      content: finalContent,
-      revision: nextRevision,
-      versionId,
-      manifest: nextManifest,
-      redactedCount: redacted.redactedCount,
-      excludedLinesRemoved,
-    };
+      // 1. Write immutable snapshot artifacts first.
+      if (versionSummary && finalMemoryContent !== undefined) {
+        await writeVersionSnapshotUnlocked(input.binding.id, {
+          ...versionSummary,
+          content: finalMemoryContent,
+        });
+      }
+      for (const payload of externalPayloads) {
+        const payloadRaw = encodeConflictPayload(payload) + "\n";
+        if (Buffer.byteLength(payloadRaw, "utf8") > MAX_CONFLICT_PAYLOAD_BYTES) {
+          throw new AssistantFileError({ message: "Memory conflict payload exceeds size limit." });
+        }
+        await replacePrivateFile(paths.conflictFile(payload.conflictId), payloadRaw, {
+          syncDir: true,
+        });
+      }
+
+      // 2. Stage durable pending transaction manifest.
+      const pendingTx: PendingDreamingTx = {
+        version: 1,
+        txId: NodeCrypto.randomUUID(),
+        bindingId: input.binding.id,
+        expectedBaseRevision: disk.revision,
+        ...(finalMemoryContent !== undefined ? { memoryContent: finalMemoryContent } : {}),
+        ...(versionSummary ? { versionId: versionSummary.versionId } : {}),
+        ...(input.claimsStore ? { claimsStore: input.claimsStore } : {}),
+        manifest: compact,
+      };
+      const pendingRaw = encodePendingTx(pendingTx) + "\n";
+      if (Buffer.byteLength(pendingRaw, "utf8") > MAX_PENDING_TX_BYTES) {
+        throw new AssistantFileError({ message: "Pending memory transaction exceeds size limit." });
+      }
+      await replacePrivateFile(paths.pendingTxFile, pendingRaw, { syncDir: true });
+
+      if (input.simulateCrashAfterStage) {
+        await input.simulateCrashAfterStage();
+      }
+
+      // 3. Apply committed targets in deterministic order.
+      if (finalMemoryContent !== undefined) {
+        const memoryPath = NodePath.join(home.directory(input.binding), "MEMORY.md");
+        await replacePrivateFile(memoryPath, finalMemoryContent, { syncDir: true });
+      }
+      if (input.claimsStore) {
+        await writeClaimsUnlocked(input.claimsStore);
+      }
+      await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
+
+      // 4. Clear pending transaction marker & prune obsolete snapshots.
+      await NodeFSP.rm(paths.pendingTxFile, { force: true });
+      await pruneOldVersions(
+        input.binding.id,
+        new Set(nextManifest.versions.map((v) => v.versionId)),
+      );
+      await pruneOldConflicts(input.binding.id, keptConflictIds);
+
+      return { conflict: false, manifest: nextManifest };
+    });
   }
 
   /**
@@ -641,22 +1293,26 @@ export function memoryVersionStore(stateDir: string) {
     readonly summary?: string;
     readonly nowIso: string;
   }) {
-    const target = await readVersion(input.binding.id, input.versionId);
-    if (!target) {
-      throw new AssistantFileError({ message: "Selected memory version is no longer available." });
-    }
-    return commitMemoryWrite({
-      binding: input.binding,
-      baseRevision: input.baseRevision,
-      content: target.content,
-      actor: "rollback",
-      operator: input.operator ?? "owner",
-      restoredFromVersionId: target.versionId,
-      summary:
-        input.summary?.trim() ||
-        `Restored version from ${target.createdAt.slice(0, 16).replace("T", " ")}`,
-      nowIso: input.nowIso,
-      enforceExclusions: true,
+    return withBindingMemoryLock(stateDir, input.binding.id, async () => {
+      const target = await readVersion(input.binding.id, input.versionId);
+      if (!target) {
+        throw new AssistantFileError({
+          message: "Selected memory version is no longer available.",
+        });
+      }
+      return commitMemoryWrite({
+        binding: input.binding,
+        baseRevision: input.baseRevision,
+        content: target.content,
+        actor: "rollback",
+        operator: input.operator ?? "owner",
+        restoredFromVersionId: target.versionId,
+        summary:
+          input.summary?.trim() ||
+          `Restored version from ${target.createdAt.slice(0, 16).replace("T", " ")}`,
+        nowIso: input.nowIso,
+        enforceExclusions: true,
+      });
     });
   }
 
@@ -672,8 +1328,11 @@ export function memoryVersionStore(stateDir: string) {
     readExclusions,
     writeExclusions,
     readRetrievalConfig,
+    readRetrievalHealth,
     writeRetrievalConfig,
+    writeRetrievalHealth,
     commitMemoryWrite,
+    commitDreamingTransaction,
     rollbackMemoryVersion,
   };
 }

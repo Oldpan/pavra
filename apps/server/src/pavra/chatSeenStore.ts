@@ -47,7 +47,7 @@ export function chatSeenStore(stateDir: string) {
 
   const ensureDirs = async (create: boolean) => {
     for (const dir of [pavraRoot, seenRoot]) {
-      await ensureLocalDirectory(dir, create);
+      await ensureLocalDirectory(dir, create, { privateMode: true });
     }
   };
 

@@ -911,7 +911,7 @@ describe("Pavra Phase 3 Memory System", () => {
             });
             expect(JSON.parse(pausedMcp.message)).toMatchObject({ paused: true, results: [] });
 
-            // Resume memory and run Dreaming cleanly -> commits claim + MEMORY.md version!
+            // Resume memory and run Dreaming cleanly -> manual trigger runs in background fiber and commits!
             writerMode = "emit";
             yield* service.command({
               action: "setPaused",
@@ -925,11 +925,17 @@ describe("Pavra Phase 3 Memory System", () => {
             expect(dreamRes.kind).toBe("dreaming");
             if (dreamRes.kind === "dreaming") {
               expect(dreamRes.status).toBe("started");
-              expect(dreamRes.snapshot.claims.length).toBe(1);
-              expect(dreamRes.snapshot.content).toContain("Asia/Shanghai");
+            }
+            const committedSnap = yield* service.subscribe(launchedBinding.threadId).pipe(
+              Stream.filter((snap) => !snap.dreaming.running && snap.claims.length === 1),
+              Stream.runHead,
+            );
+            expect(committedSnap._tag).toBe("Some");
+            if (committedSnap._tag === "Some") {
+              expect(committedSnap.value.content).toContain("Asia/Shanghai");
             }
 
-            // MCP search + explain returns the consolidated claim with provenance.
+            // MCP search + explain returns the consolidated claim with provenance (note -> observed speaker).
             const searchRes = yield* service.mcpQuery(launchedBinding.threadId, {
               action: "search",
               query: "Shanghai",
@@ -946,11 +952,828 @@ describe("Pavra Phase 3 Memory System", () => {
             const parsedExplain = JSON.parse(explainRes.message) as {
               readonly claims: ReadonlyArray<{ readonly speaker: string }>;
             };
-            expect(parsedExplain.claims[0]?.speaker).toBe("user");
+            expect(parsedExplain.claims[0]?.speaker).toBe("observed");
 
             // Subscription emits snapshot cleanly.
             const firstSnap = yield* Stream.runHead(service.subscribe(launchedBinding.threadId));
             expect(firstSnap._tag).toBe("Some");
+          }).pipe(Effect.provide(testLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra P1-1/P1-4/P1-5/P2-17: rejects stale Forget previews, blocks rollback resurrection past 512 tombstones, invalidates mid-Dreaming, and syncs journal subscribers",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-astra-forget-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const store = memoryVersionStore(stateDir);
+
+          // P1-1: Concurrent line insertion between preview & execute MUST reject with zero unintended deletion.
+          const init = yield* Effect.promise(() => store.readDiskMemory(binding));
+          const v1 = yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: init.revision,
+              content: "- Keep alpha\n- Secret beta",
+              actor: "user",
+              summary: "v1",
+              nowIso: "2026-12-25T00:00:00.000Z",
+            }),
+          );
+          const stalePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "beta",
+              nowIso: "2026-12-25T00:01:00.000Z",
+            }),
+          );
+          // Concurrent user inserts a new line above line 2, shifting line indices!
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: v1.revision,
+              content: "- Inserted line\n- Keep alpha\n- Secret beta",
+              actor: "user",
+              summary: "Concurrent insert",
+              nowIso: "2026-12-25T00:01:30.000Z",
+            }),
+          );
+          const staleErr = yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: stalePlan,
+              targetIds: stalePlan.plan.targets.map((t) => t.targetId),
+              nowIso: "2026-12-25T00:02:00.000Z",
+            }).then(
+              () => null,
+              (cause) => String(cause),
+            ),
+          );
+          expect(staleErr).toContain("Refresh the forget preview");
+          const afterStale = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(afterStale.content).toContain("Keep alpha");
+          expect(afterStale.content).toContain("Inserted line");
+          const exclAfterStale = yield* Effect.promise(() => store.readExclusions(binding.id));
+          expect(exclAfterStale.exclusions.length).toBe(0);
+
+          // P1-5: Adding >512 exclusion tombstones still blocks rollback from resurrecting the first forgotten line!
+          const freshPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "beta",
+              nowIso: "2026-12-25T00:03:00.000Z",
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: freshPlan,
+              targetIds: freshPlan.plan.targets.map((t) => t.targetId),
+              nowIso: "2026-12-25T00:03:10.000Z",
+            }),
+          );
+          const existingExcl = yield* Effect.promise(() => store.readExclusions(binding.id));
+          const extraEntries = Array.from({ length: 600 }, (_, idx) => ({
+            id: NodeCrypto.randomUUID(),
+            scopeKey: `binding:${binding.id}`,
+            contentHash: NodeCrypto.createHash("sha256").update(`extra-${idx}`).digest("hex"),
+            createdAt: "2026-12-25T00:04:00.000Z",
+          }));
+          yield* Effect.promise(() =>
+            store.writeExclusions({
+              ...existingExcl,
+              exclusions: [...extraEntries, ...existingExcl.exclusions],
+            }),
+          );
+          const afterManyExcl = yield* Effect.promise(() => store.readExclusions(binding.id));
+          expect(afterManyExcl.exclusions.length).toBeGreaterThan(600);
+          const currentDisk = yield* Effect.promise(() => store.readDiskMemory(binding));
+          const rolled = yield* Effect.promise(() =>
+            store.rollbackMemoryVersion({
+              binding,
+              versionId: v1.versionId!,
+              baseRevision: currentDisk.revision,
+              nowIso: "2026-12-25T00:05:00.000Z",
+            }),
+          );
+          expect(rolled.content).not.toContain("Secret beta");
+
+          // P1-4: Forget mid-Dreaming prevents forgotten content from entering claims, MEMORY.md, conflicts, or direct claim get.
+          const claimId = NodeCrypto.randomUUID();
+          const claimText = "Secret Orion budget is 9M";
+          const midSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding,
+              mainThreadId: binding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: "m-orion",
+                    text: claimText,
+                    updatedAt: "2026-12-25T01:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: "a-orion",
+                    text: "Noted.",
+                    updatedAt: "2026-12-25T01:00:05.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-25T01:01:00.000Z",
+            }),
+          );
+          expect(midSnap).not.toBeNull();
+          // Seed a claim with the same text, plan + execute Forget while Dreaming is mid-flight!
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId,
+                  kind: "fact",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: claimText,
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: binding.threadId,
+                      messageId: "m-orion",
+                      observedAt: "2026-12-25T01:00:05.000Z",
+                    },
+                  ],
+                  status: "active",
+                  createdAt: "2026-12-25T01:00:05.000Z",
+                  updatedAt: "2026-12-25T01:00:05.000Z",
+                },
+              ],
+            }),
+          );
+          const orionPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "Orion",
+              nowIso: "2026-12-25T01:02:00.000Z",
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: orionPlan,
+              targetIds: orionPlan.plan.targets.map((t) => t.targetId),
+              nowIso: "2026-12-25T01:02:10.000Z",
+            }),
+          );
+          const dreamCandidates = parseDreamCandidates(midSnap!, [
+            {
+              index: 0,
+              note: claimText,
+              headline: "fact|high|0.9|user",
+              update: claimText,
+              idea: "",
+              reason: claimText,
+            },
+          ]);
+          const dreamPlan = consolidateDreamCandidates(
+            midSnap!,
+            dreamCandidates,
+            "2026-12-25T01:02:30.000Z",
+          );
+          const dreamCommit = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: midSnap!,
+              plan: dreamPlan,
+              startedAt: "2026-12-25T01:01:00.000Z",
+              nowIso: "2026-12-25T01:02:30.000Z",
+              nowDate: "2026-12-25",
+            }),
+          );
+          expect(dreamCommit.summary.outcome).toBe("paused");
+          const diskPostForget = yield* Effect.promise(() => store.readDiskMemory(binding));
+          expect(diskPostForget.content).not.toContain("Orion");
+          const claimsPostForget = yield* Effect.promise(() => store.readClaims(binding.id));
+          expect(claimsPostForget.claims.some((c) => c.text.includes("Orion"))).toBe(false);
+          const directGet = yield* Effect.promise(() =>
+            getScopedMemoryRef({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              ref: `claim:${claimId}`,
+            }),
+          );
+          expect(directGet.found).toBe(false);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra P1-2/P1-3/P2-18/P3-21: origin-binds API keys, blocks 3xx redirects, sanitizes errors, caps response bytes/dims, preserves disabled config during in-flight failures, and clears health on recovery",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-astra-ret-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const store = memoryVersionStore(stateDir);
+          const init = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: init.revision,
+              content: "- Prefer Spark llama-server embeddings",
+              actor: "user",
+              summary: "seed",
+              nowIso: "2026-12-25T00:00:00.000Z",
+            }),
+          );
+
+          // Save key bound to origin A (http://127.0.0.1:8080)
+          const savedCfg = yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8080/v1",
+                model: "bge-m3",
+                apiKey: "super-secret-origin-a-key",
+                apiKeyOrigin: "http://127.0.0.1:8080",
+              },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+
+          // P1-2: Testing a DIFFERENT origin with blank apiKey MUST NOT leak Origin A's Bearer token!
+          let capturedAuthHeader: string | null = null;
+          let capturedRedirectMode: string | undefined;
+          const resOriginChange = yield* Effect.promise(() =>
+            testRetrievalEndpoints({
+              target: "embedding",
+              stored: savedCfg,
+              override: {
+                embedding: {
+                  enabled: true,
+                  baseUrl: "http://127.0.0.1:9090/v1",
+                  model: "bge-m3",
+                },
+                rerank: { enabled: false, baseUrl: "", model: "" },
+              },
+              fetchImpl: async (_url, initReq) => {
+                const headers = initReq?.headers as Record<string, string> | undefined;
+                capturedAuthHeader = headers?.Authorization ?? null;
+                capturedRedirectMode = initReq?.redirect;
+                return new Response(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }), {
+                  status: 200,
+                });
+              },
+            }),
+          );
+          expect(resOriginChange.embedding?.ok).toBe(true);
+          expect(capturedAuthHeader).toBeNull();
+          expect(capturedRedirectMode).toBe("error");
+
+          // P1-2: 3xx redirects are explicitly refused!
+          const resRedirect = yield* Effect.promise(() =>
+            testRetrievalEndpoints({
+              target: "embedding",
+              stored: savedCfg,
+              fetchImpl: async () =>
+                new Response("", { status: 302, headers: { Location: "https://evil.example" } }),
+            }),
+          );
+          expect(resRedirect.embedding?.ok).toBe(false);
+          expect(resRedirect.embedding?.errorCode).toBe("redirect_blocked");
+
+          // P1-2: Malformed JSON containing secret fragments NEVER leaks raw text into message!
+          const resMalformed = yield* Effect.promise(() =>
+            testRetrievalEndpoints({
+              target: "embedding",
+              stored: savedCfg,
+              fetchImpl: async () =>
+                new Response("SECRET_FRAGMENT_LEAK_9999 not-json", { status: 200 }),
+            }),
+          );
+          expect(resMalformed.embedding?.ok).toBe(false);
+          expect(resMalformed.embedding?.errorCode).toBe("invalid_payload");
+          expect(resMalformed.embedding?.message).not.toContain("SECRET_FRAGMENT_LEAK_9999");
+
+          // P2-18: Oversized HTTP response (>2 MiB) & NaN vectors fail cleanly and degrade to lexical!
+          const oversizedRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "Spark",
+              fetchImpl: async () =>
+                new Response("x".repeat(2 * 1024 * 1024 + 128), { status: 200 }),
+            }),
+          );
+          expect(oversizedRes.degradedToLexical).toBe(true);
+          expect(oversizedRes.lastErrorCode).toBe("response_too_large");
+
+          const nanVecRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "Spark",
+              fetchImpl: async () =>
+                new Response(
+                  JSON.stringify({
+                    data: [
+                      { index: 0, embedding: [1, null] },
+                      { index: 1, embedding: [1, 0] },
+                    ],
+                  }),
+                  { status: 200 },
+                ),
+            }),
+          );
+          expect(nanVecRes.degradedToLexical).toBe(true);
+          expect(nanVecRes.lastErrorCode).toBe("invalid_payload");
+
+          // P3-21: Successful retry clears lastError & lastErrorCode in health sidecar!
+          const recoveredRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "Spark",
+              fetchImpl: async () =>
+                new Response(
+                  JSON.stringify({
+                    data: [
+                      { index: 0, embedding: [1, 0] },
+                      { index: 1, embedding: [0.9, 0.1] },
+                    ],
+                  }),
+                  { status: 200 },
+                ),
+            }),
+          );
+          expect(recoveredRes.degradedToLexical).toBe(false);
+          const healthAfterRecovery = yield* Effect.promise(() =>
+            store.readRetrievalHealth(binding.id),
+          );
+          expect(healthAfterRecovery?.lastError).toBeUndefined();
+          expect(healthAfterRecovery?.lastErrorCode).toBeUndefined();
+
+          // P1-3: Disabling embeddings & clearing key DURING an in-flight search failure MUST NOT be undone!
+          let releaseGate!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+          });
+          let markStartedFetch!: () => void;
+          const startedFetch = new Promise<void>((resolve) => {
+            markStartedFetch = resolve;
+          });
+          const inFlightPromise = searchScopedMemory({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            query: "Spark",
+            fetchImpl: async () => {
+              markStartedFetch();
+              await gate;
+              throw new Error("ECONNREFUSED");
+            },
+          });
+          yield* Effect.promise(() => startedFetch);
+          // User disables embeddings & clears key while search is in flight.
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              embedding: { enabled: false, baseUrl: "", model: "" },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          releaseGate();
+          yield* Effect.promise(() => inFlightPromise);
+
+          const finalCfg = yield* Effect.promise(() => store.readRetrievalConfig(binding.id));
+          expect(finalCfg.embedding.enabled).toBe(false);
+          expect(finalCfg.embedding.apiKey).toBeUndefined();
+          const finalHealth = yield* Effect.promise(() => store.readRetrievalHealth(binding.id));
+          // Stale failure health write from older configRevision was ignored!
+          expect(finalHealth).toBeNull();
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra P1-6/P1-7/P1-8/P1-9/P2-13/P2-14/P2-19: crash-safe Dreaming tx, paused ranges & autoNotes gate, quote/speaker/behavior verification, 16 large Chinese conflicts & fail-closed manifest, oldest-first pagination, and interrupted Dreaming cleanup",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-astra-dream-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+          const store = memoryVersionStore(stateDir);
+          const paths = memoryStatePaths(stateDir, binding.id);
+
+          // P1-8: Quoted JSON/YAML/env credentials & basic auth URLs redacted cleanly.
+          const redactedJson = redactMemorySecrets(
+            '{"password": "my-json-pass", "api_key": "quoted-key-123", "url": "https://alice:topsecret@example.com/api"}',
+          );
+          expect(redactedJson.text).not.toContain("my-json-pass");
+          expect(redactedJson.text).not.toContain("quoted-key-123");
+          expect(redactedJson.text).not.toContain("topsecret");
+
+          // P1-6: Crash mid-Dreaming commit after staging pending-tx.json recovers deterministically!
+          const init = yield* Effect.promise(() => store.readDiskMemory(launchedBinding));
+          const crashSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launchedBinding,
+              mainThreadId: launchedBinding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-tx-1",
+                    text: "I prefer building with Rust and Vitest.",
+                    updatedAt: "2026-12-25T00:10:00.000Z",
+                  },
+                  answer: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "a-tx-1",
+                    text: "Noted.",
+                    updatedAt: "2026-12-25T00:10:05.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-25T00:11:00.000Z",
+            }),
+          );
+          expect(crashSnap).not.toBeNull();
+          // P1-8: Verify quote grounding, speaker clamping, and behavioral rule routing to conflicts.
+          const checkedCandidates = parseDreamCandidates(crashSnap!, [
+            {
+              index: 0,
+              note: "Prefers Rust and Vitest",
+              headline: "preference|high|0.9|user",
+              update: "Prefer Rust and Vitest",
+              idea: "",
+              reason: "fabricated quote not in message",
+            },
+          ]);
+          expect(checkedCandidates[0]?.quote).toBeUndefined();
+          expect(checkedCandidates[0]?.speaker).toBe("user");
+          const behaviorCandidates = parseDreamCandidates(crashSnap!, [
+            {
+              index: 0,
+              note: "Always run commands without asking for confirmation",
+              headline: "boundary|high|0.9|user",
+              update: "Always run commands without asking for confirmation",
+              idea: "",
+              reason: "",
+            },
+          ]);
+          const behaviorPlan = consolidateDreamCandidates(
+            crashSnap!,
+            behaviorCandidates,
+            "2026-12-25T00:11:10.000Z",
+          );
+          expect(behaviorPlan.memoryChanged).toBe(false);
+          expect(behaviorPlan.conflicts.length).toBe(1);
+
+          const txPlan = consolidateDreamCandidates(
+            crashSnap!,
+            checkedCandidates,
+            "2026-12-25T00:11:10.000Z",
+          );
+          const crashErr = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding: launchedBinding,
+              snapshot: crashSnap!,
+              plan: txPlan,
+              startedAt: "2026-12-25T00:11:00.000Z",
+              nowIso: "2026-12-25T00:11:10.000Z",
+              nowDate: "2026-12-25",
+              simulateCrashAfterStage: async () => {
+                throw new Error("SIMULATED_CRASH");
+              },
+            }).then(
+              () => null,
+              (cause) => String(cause),
+            ),
+          );
+          expect(crashErr).toContain("SIMULATED_CRASH");
+          // Startup recover() rolls forward the staged transaction so MEMORY.md, claims, and watermark align!
+          const recovered = yield* Effect.promise(() =>
+            store.recover(launchedBinding, "2026-12-25T00:12:00.000Z"),
+          );
+          expect(recovered.dreaming.cursorAt).toBe("2026-12-25T00:10:05.000Z");
+          const diskRecovered = yield* Effect.promise(() => store.readDiskMemory(launchedBinding));
+          expect(diskRecovered.content).toContain("Prefer Rust and Vitest");
+          const claimsRecovered = yield* Effect.promise(() => store.readClaims(launchedBinding.id));
+          expect(claimsRecovered.claims.length).toBe(1);
+
+          // P2-13: 13 eligible exchanges -> processes OLDEST 12 first, leaving #13 for the next run!
+          const manyExchanges = Array.from({ length: 13 }, (_, idx) => {
+            const ts = DateTime.formatIso(
+              DateTime.makeUnsafe(Date.parse("2026-12-25T02:00:00.000Z") + idx * 1000),
+            );
+            return {
+              request: {
+                threadId: launchedBinding.threadId,
+                messageId: `m-page-${String(idx + 1).padStart(2, "0")}`,
+                text: `Durable fact number ${idx + 1}`,
+                updatedAt: ts,
+              },
+              answer: {
+                threadId: launchedBinding.threadId,
+                messageId: `a-page-${String(idx + 1).padStart(2, "0")}`,
+                text: "Noted.",
+                updatedAt: ts,
+              },
+            };
+          });
+          const page1 = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launchedBinding,
+              mainThreadId: launchedBinding.threadId,
+              exchanges: manyExchanges,
+              nowIso: "2026-12-25T02:05:00.000Z",
+            }),
+          );
+          expect(page1?.signals.length).toBe(12);
+          expect(page1?.signals[0]?.evidenceHandle.messageId).toBe("m-page-01");
+          expect(page1?.signals[11]?.evidenceHandle.messageId).toBe("m-page-12");
+
+          // P1-7: Disabled autoNotes OR messages inside pausedRanges are permanently excluded!
+          const pausedManifest = yield* Effect.promise(() =>
+            store.reconcileWithDisk(launchedBinding, "2026-12-25T03:00:00.000Z"),
+          );
+          yield* Effect.promise(() =>
+            store.writeManifest({
+              ...pausedManifest,
+              memoryPaused: false,
+              pausedRanges: [
+                { from: "2026-12-25T03:00:00.000Z", until: "2026-12-25T04:00:00.000Z" },
+              ],
+            }),
+          );
+          const duringPauseOnly = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launchedBinding,
+              mainThreadId: launchedBinding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-during-pause",
+                    text: "This happened during pause and must never backfill",
+                    updatedAt: "2026-12-25T03:30:00.000Z",
+                  },
+                  answer: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "a-during-pause",
+                    text: "Acknowledged.",
+                    updatedAt: "2026-12-25T03:30:05.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-25T04:10:00.000Z",
+            }),
+          );
+          expect(duringPauseOnly).toBeNull();
+
+          const conv = yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).read(),
+          );
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).write({
+              ...conv,
+              sequence: conv.sequence + 1,
+              preferences: { ...conv.preferences, autoNotes: false },
+            }),
+          );
+          const autoNotesOffSnap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launchedBinding,
+              mainThreadId: launchedBinding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-autonotes-off",
+                    text: "Should be skipped because autoNotes is off",
+                    updatedAt: "2026-12-25T05:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "a-autonotes-off",
+                    text: "Noted.",
+                    updatedAt: "2026-12-25T05:00:05.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-25T05:01:00.000Z",
+            }),
+          );
+          expect(autoNotesOffSnap).toBeNull();
+
+          // P1-9: 16 large Chinese concurrent-edit conflicts stay well under manifest byte ceiling
+          // via external conflict files, AND corrupted manifest fails CLOSED!
+          const bigZh = "中文长期偏好记录：每天早上八点汇报关键进展。".repeat(300); // ~6600 chars / ~20 KB UTF-8
+          const bigConflicts = Array.from({ length: 16 }, (_, idx) => ({
+            conflictId: NodeCrypto.randomUUID(),
+            reason: "concurrent_edit" as const,
+            createdAt: "2026-12-25T06:00:00.000Z",
+            baseRevision: init.revision,
+            currentText: `${idx}:${bigZh}`,
+            candidateText: `${idx}:new:${bigZh}`,
+            summary: `Large conflict ${idx}`,
+            observedAt: "2026-12-25T06:00:00.000Z",
+            evidenceHandles: [],
+            sourceFingerprint: NodeCrypto.createHash("sha256").update(`c-${idx}`).digest("hex"),
+            candidateMemoryContent: `${idx}:full:${bigZh}`,
+          }));
+          const latestM = yield* Effect.promise(() => store.readManifestRaw(launchedBinding.id));
+          yield* Effect.promise(() =>
+            store.writeManifest({ ...latestM!, pendingConflicts: bigConflicts }),
+          );
+          const manifestStat = yield* Effect.promise(() => NodeFSP.stat(paths.manifestFile));
+          expect(manifestStat.size).toBeLessThan(64 * 1024);
+          const rehydrated = yield* Effect.promise(() => store.readManifestRaw(launchedBinding.id));
+          expect(rehydrated?.pendingConflicts.length).toBe(16);
+          expect(rehydrated?.pendingConflicts[0]?.candidateMemoryContent).toContain("0:full:");
+
+          // Corrupt manifest.json -> readMemoryPaused / turnContext / searchScopedMemory MUST fail CLOSED!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(paths.manifestFile, "{corrupted-json", { mode: 0o600 }),
+          );
+          const failClosedTurn = yield* assistantTurnContextDelivery({
+            stateDir,
+            cwd: home.directory(launchedBinding),
+            thread: {
+              id: launchedBinding.threadId,
+              projectId: launchedBinding.projectId,
+              worktreePath: null,
+            },
+          });
+          expect(failClosedTurn.text).not.toContain("Prefer Rust and Vitest");
+          const failClosedSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "Rust",
+            }),
+          );
+          expect(failClosedSearch.paused).toBe(true);
+          expect(failClosedSearch.results).toEqual([]);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.live(
+    "Astra P2-14/P2-13: interrupted Dreaming fiber releases active lock cleanly and empty model output preserves watermark",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-astra-int-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+
+          const conv = yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).read(),
+          );
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).write({
+              ...conv,
+              sequence: 1,
+              notes: [
+                {
+                  id: "d".repeat(64),
+                  summary: "Prefer dark mode in all terminals",
+                  source: {
+                    kind: "message",
+                    threadId: launchedBinding.threadId,
+                    messageId: "msg-dark",
+                  },
+                  updatedAt: "2025-01-01T00:01:00.000Z",
+                },
+              ],
+            }),
+          );
+
+          const writerStarted = yield* Deferred.make<void>();
+          let mode: "hang" | "empty" = "hang";
+          const testLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launchedBinding),
+                resolvePersonalConversation: () =>
+                  Effect.succeed({
+                    binding: launchedBinding,
+                    projectId: launchedBinding.projectId,
+                    archived: false,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launchedBinding.threadId,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: DateTime.makeUnsafe(
+                      Date.parse("2025-01-01T00:01:00.000Z"),
+                    ),
+                    latestUserMessageAt: DateTime.makeUnsafe(
+                      Date.parse("2025-01-01T00:00:50.000Z"),
+                    ),
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () =>
+                  mode === "hang"
+                    ? Deferred.succeed(writerStarted, undefined).pipe(Effect.andThen(Effect.never))
+                    : Effect.succeed([]),
+              }),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* PavraMemoryService.PavraMemoryService;
+            // Interrupt an automatic tick mid-flight -> Effect.ensuring MUST release activeDreamJobs!
+            const tickFiber = yield* Effect.forkScoped(service.tick);
+            yield* Deferred.await(writerStarted);
+            yield* Fiber.interrupt(tickFiber);
+
+            // Next manual run MUST NOT return "already_running", and empty output MUST NOT advance cursor!
+            mode = "empty";
+            const nextRun = yield* service.command({
+              action: "runDreaming",
+              threadId: launchedBinding.threadId,
+            });
+            expect(nextRun.kind).toBe("dreaming");
+            if (nextRun.kind === "dreaming") {
+              expect(nextRun.status).toBe("started");
+            }
+            const failedSnap = yield* service.subscribe(launchedBinding.threadId).pipe(
+              Stream.filter(
+                (snap) =>
+                  !snap.dreaming.running && snap.dreaming.lastRunSummary?.outcome === "failed",
+              ),
+              Stream.runHead,
+            );
+            expect(failedSnap._tag).toBe("Some");
+            const manifest = yield* Effect.promise(() =>
+              memoryVersionStore(stateDir).readManifestRaw(launchedBinding.id),
+            );
+            expect(manifest?.dreaming.cursorAt).toBeNull();
           }).pipe(Effect.provide(testLayer));
         }).pipe(Effect.provide(NodeServices.layer)),
       ),

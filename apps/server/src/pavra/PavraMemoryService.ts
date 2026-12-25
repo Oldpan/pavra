@@ -22,7 +22,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { isAssistantFileError } from "./assistantHome.ts";
+import { isAssistantFileError, type Binding } from "./assistantHome.ts";
 import { completedExchanges } from "./journalDigest.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import {
@@ -32,22 +32,32 @@ import {
   commitDreamingPlan,
   consolidateDreamCandidates,
   parseDreamCandidates,
+  validateDreamExtractionEntries,
+  type DreamingSnapshot,
 } from "./memoryDreaming.ts";
-import { buildForgetPlan, executeForgetSweep, type StoredForgetPlan } from "./memoryForget.ts";
+import {
+  buildForgetPlan,
+  executeForgetSweep,
+  type JournalForgetRequest,
+  type StoredForgetPlan,
+} from "./memoryForget.ts";
 import {
   explainScopedClaims,
   getScopedMemoryRef,
+  resolveOriginBoundApiKey,
   searchScopedMemory,
   testRetrievalEndpoints,
   validateRetrievalBaseUrl,
   type RetrievalSourceKind,
 } from "./memoryRetrieval.ts";
 import {
+  applyPauseTransition,
   countMemoryLines,
   memoryVersionStore,
   toPublicRetrievalConfig,
 } from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
+import { PavraJournalService } from "./PavraJournalService.ts";
 
 export interface PavraMemoryMcpInput {
   readonly action: "search" | "get" | "explain";
@@ -110,6 +120,8 @@ export const make = Effect.gen(function* () {
   const assistant = yield* PavraAssistant;
   const threads = yield* ThreadManagementService;
   const writer = yield* JournalWriter.JournalWriter;
+  const journalService = yield* Effect.serviceOption(PavraJournalService);
+  const serviceScope = yield* Effect.scope;
   const store = memoryVersionStore(stateDir);
   const serial = yield* Semaphore.make(1);
   const lock = serial.withPermits(1);
@@ -123,13 +135,23 @@ export const make = Effect.gen(function* () {
     }),
   );
 
-  // Per-binding active Dreaming job fence + abort signal (cancelled immediately on Pause).
+  // Per-binding active Dreaming job fence + abort signal (cancelled immediately on Pause or Forget).
   const activeDreamJobs = new Map<
     string,
     { readonly jobId: string; readonly stop: Deferred.Deferred<void> }
   >();
   const forgetPlans = new Map<string, StoredForgetPlan>();
   const recoveredBindings = new Set<string>();
+
+  const cancelActiveDreamJob = Effect.fn("PavraMemoryService.cancelActiveDreamJob")(function* (
+    bindingId: string,
+  ) {
+    const running = activeDreamJobs.get(bindingId);
+    if (running) {
+      activeDreamJobs.delete(bindingId);
+      yield* Deferred.succeed(running.stop, undefined);
+    }
+  });
 
   const pruneForgetPlans = (nowMs: number) => {
     for (const [id, entry] of forgetPlans) {
@@ -158,15 +180,17 @@ export const make = Effect.gen(function* () {
   const buildSnapshot = Effect.fnUntraced(function* (threadId: ThreadId) {
     const { binding } = yield* resolvePersonal(threadId);
     const nowIso = DateTime.formatIso(yield* DateTime.now);
-    const [manifest, disk, claimsStore, exclusionsStore, retrievalConfig] = yield* files(() =>
-      Promise.all([
-        store.reconcileWithDisk(binding, nowIso),
-        store.readDiskMemory(binding),
-        store.readClaims(binding.id),
-        store.readExclusions(binding.id),
-        store.readRetrievalConfig(binding.id),
-      ]),
-    );
+    const [manifest, disk, claimsStore, exclusionsStore, retrievalConfig, retrievalHealth] =
+      yield* files(() =>
+        Promise.all([
+          store.reconcileWithDisk(binding, nowIso),
+          store.readDiskMemory(binding),
+          store.readClaims(binding.id),
+          store.readExclusions(binding.id),
+          store.readRetrievalConfig(binding.id),
+          store.readRetrievalHealth(binding.id),
+        ]),
+      );
     const scope: "main" | "side" =
       isPavraSideChat(threadId) && threadId !== binding.threadId ? "side" : "main";
     const snapshot: PavraMemorySnapshot = {
@@ -185,7 +209,7 @@ export const make = Effect.gen(function* () {
         lastRunAt: manifest.dreaming.lastRunAt,
         lastRunSummary: manifest.dreaming.lastRunSummary,
       },
-      retrieval: toPublicRetrievalConfig(retrievalConfig),
+      retrieval: toPublicRetrievalConfig(retrievalConfig, retrievalHealth),
       exclusionCount: exclusionsStore.exclusions.length,
     };
     return snapshot;
@@ -201,14 +225,14 @@ export const make = Effect.gen(function* () {
     const page = yield* threads
       .getTimelinePage(mainThreadId, {
         view: "messages",
-        limit: 48,
+        limit: 200,
         beforePosition: Number.POSITIVE_INFINITY,
       })
       .pipe(Effect.mapError(() => failed("Could not read conversation history for Dreaming.")));
     return completedExchanges(mainThreadId, page.items);
   });
 
-  const runDreamingForBinding = Effect.fn("PavraMemory.runDreaming")(function* (options: {
+  const prepareDreamingJob = Effect.fn("PavraMemory.prepareDreaming")(function* (options: {
     readonly threadId: ThreadId;
     readonly manual: boolean;
   }) {
@@ -218,22 +242,21 @@ export const make = Effect.gen(function* () {
     const nowIso = DateTime.formatIso(now);
     const nowDate = nowIso.slice(0, 10);
 
-    // Stage 1 (Snapshot) under exclusive lock + single-flight fencing.
-    const setup = yield* lock(
+    return yield* lock(
       Effect.gen(function* () {
         if (activeDreamJobs.has(binding.id)) {
-          return { kind: "already_running" as const };
+          return { kind: "already_running" as const, binding };
         }
         const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
         if (manifest.memoryPaused) {
-          return { kind: "paused" as const };
+          return { kind: "paused" as const, binding };
         }
         if (!options.manual) {
           const shell = yield* threads
             .getThreadShell(binding.threadId)
             .pipe(Effect.orElseSucceed(() => null));
           if (!shell || shell.archivedAt !== null || shell.deletedAt !== null) {
-            return { kind: "no_signal" as const };
+            return { kind: "no_signal" as const, binding };
           }
           const lastActivityMs = Math.max(
             shell.latestRunCompletedAt ? DateTime.toEpochMillis(shell.latestRunCompletedAt) : 0,
@@ -248,7 +271,7 @@ export const make = Effect.gen(function* () {
               chatActive: shell.activeRunId !== null,
             })
           ) {
-            return { kind: "no_signal" as const };
+            return { kind: "no_signal" as const, binding };
           }
         }
 
@@ -263,91 +286,157 @@ export const make = Effect.gen(function* () {
           }),
         );
         if (!snapshot) {
-          return { kind: "no_signal" as const };
+          return { kind: "no_signal" as const, binding };
         }
         const stop = yield* Deferred.make<void>();
         activeDreamJobs.set(binding.id, { jobId: snapshot.jobId, stop });
         yield* notify;
-        return { kind: "run" as const, snapshot, stop };
+        return { kind: "run" as const, binding, snapshot, stop, startedAt: nowIso };
       }),
     );
+  });
 
-    if (setup.kind !== "run") return setup.kind;
-
-    const { snapshot, stop } = setup;
+  /**
+   * Executes Stages 2–4 with an unconditional Effect.ensuring finalizer keyed on jobId so
+   * success, failure, OR fiber interruption can NEVER leave activeDreamJobs stuck.
+   */
+  const executeDreamingJob = (job: {
+    readonly binding: Binding;
+    readonly snapshot: DreamingSnapshot;
+    readonly stop: Deferred.Deferred<void>;
+    readonly startedAt: string;
+  }) => {
+    const { binding, snapshot, stop, startedAt } = job;
     const prompt = buildDreamingExtractionPrompt(snapshot);
 
-    // Stage 2 (Extract Candidates) outside the lock, cancellable immediately if memory is paused.
-    const extracted = yield* writer.write(binding.projectId, prompt).pipe(
-      Effect.map((entries) => ({ aborted: false as const, entries })),
-      Effect.raceFirst(
-        Deferred.await(stop).pipe(Effect.as({ aborted: true as const, entries: null })),
+    const body = Effect.gen(function* () {
+      const extracted = yield* writer.write(binding.projectId, prompt).pipe(
+        Effect.map((entries) => ({ aborted: false as const, entries })),
+        Effect.raceFirst(
+          Deferred.await(stop).pipe(Effect.as({ aborted: true as const, entries: null })),
+        ),
+      );
+
+      yield* lock(
+        Effect.gen(function* () {
+          const active = activeDreamJobs.get(binding.id);
+          const fencedOut = !active || active.jobId !== snapshot.jobId;
+          if (active?.jobId === snapshot.jobId) {
+            activeDreamJobs.delete(binding.id);
+          }
+          const finishedNow = yield* DateTime.now;
+          const finishedIso = DateTime.formatIso(finishedNow);
+          const finishedDate = finishedIso.slice(0, 10);
+
+          if (fencedOut || extracted.aborted) {
+            yield* notify;
+            return;
+          }
+          if (extracted.entries === null) {
+            // Model unavailable -> preserve cursor watermark without switching accounts.
+            const manifest = yield* files(() => store.reconcileWithDisk(binding, finishedIso));
+            if (!manifest.memoryPaused) {
+              yield* files(() =>
+                store.writeManifest({
+                  ...manifest,
+                  dreaming: {
+                    ...manifest.dreaming,
+                    lastRunAt: finishedIso,
+                    lastRunSummary: {
+                      jobId: snapshot.jobId,
+                      startedAt,
+                      finishedAt: finishedIso,
+                      outcome: "model_unavailable",
+                      processedSignals: 0,
+                      claimsAdded: 0,
+                      claimsSuperseded: 0,
+                      conflictsQueued: 0,
+                      summary:
+                        "Assistant model unavailable; preserved progress without switching accounts.",
+                    },
+                  },
+                }),
+              );
+            }
+            yield* notify;
+            return;
+          }
+
+          if (!validateDreamExtractionEntries(snapshot, extracted.entries)) {
+            // Malformed or incomplete model output -> preserve watermark cleanly without skipping.
+            const manifest = yield* files(() => store.reconcileWithDisk(binding, finishedIso));
+            if (!manifest.memoryPaused) {
+              yield* files(() =>
+                store.writeManifest({
+                  ...manifest,
+                  dreaming: {
+                    ...manifest.dreaming,
+                    lastRunAt: finishedIso,
+                    lastRunSummary: {
+                      jobId: snapshot.jobId,
+                      startedAt,
+                      finishedAt: finishedIso,
+                      outcome: "failed",
+                      processedSignals: 0,
+                      claimsAdded: 0,
+                      claimsSuperseded: 0,
+                      conflictsQueued: 0,
+                      summary:
+                        "Extraction returned incomplete output; preserved progress for retry.",
+                    },
+                  },
+                }),
+              );
+            }
+            yield* notify;
+            return;
+          }
+
+          const candidates = parseDreamCandidates(snapshot, extracted.entries);
+          const plan = consolidateDreamCandidates(snapshot, candidates, finishedIso);
+          yield* files(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot,
+              plan,
+              startedAt,
+              nowIso: finishedIso,
+              nowDate: finishedDate,
+            }),
+          );
+          yield* notify;
+        }),
+      );
+    });
+
+    return body.pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          const active = activeDreamJobs.get(binding.id);
+          if (active?.jobId === snapshot.jobId) {
+            activeDreamJobs.delete(binding.id);
+            yield* Deferred.succeed(active.stop, undefined).pipe(Effect.ignore);
+            yield* notify;
+          }
+        }),
       ),
     );
+  };
 
-    // Stages 3 & 4 (Consolidate/Validate + Atomic Commit / Conflict Queue) under lock with jobId fence.
-    yield* lock(
-      Effect.gen(function* () {
-        const active = activeDreamJobs.get(binding.id);
-        const fencedOut = !active || active.jobId !== snapshot.jobId;
-        if (active?.jobId === snapshot.jobId) {
-          activeDreamJobs.delete(binding.id);
-        }
-        const finishedNow = yield* DateTime.now;
-        const finishedIso = DateTime.formatIso(finishedNow);
-        const finishedDate = finishedIso.slice(0, 10);
-
-        if (fencedOut || extracted.aborted) {
-          yield* notify;
-          return;
-        }
-        if (extracted.entries === null) {
-          // Model unavailable -> preserve cursor watermark without switching accounts!
-          const manifest = yield* files(() => store.reconcileWithDisk(binding, finishedIso));
-          if (!manifest.memoryPaused) {
-            yield* files(() =>
-              store.writeManifest({
-                ...manifest,
-                dreaming: {
-                  ...manifest.dreaming,
-                  lastRunAt: finishedIso,
-                  lastRunSummary: {
-                    jobId: snapshot.jobId,
-                    startedAt: nowIso,
-                    finishedAt: finishedIso,
-                    outcome: "model_unavailable",
-                    processedSignals: 0,
-                    claimsAdded: 0,
-                    claimsSuperseded: 0,
-                    conflictsQueued: 0,
-                    summary:
-                      "Assistant model unavailable; preserved progress without switching accounts.",
-                  },
-                },
-              }),
-            );
-          }
-          yield* notify;
-          return;
-        }
-
-        const candidates = parseDreamCandidates(snapshot, extracted.entries);
-        const plan = consolidateDreamCandidates(snapshot, candidates, finishedIso);
-        yield* files(() =>
-          commitDreamingPlan({
-            stateDir,
-            binding,
-            snapshot,
-            plan,
-            startedAt: nowIso,
-            nowIso: finishedIso,
-            nowDate: finishedDate,
-          }),
-        );
-        yield* notify;
-      }),
-    );
-
+  const runDreamingForBinding = Effect.fn("PavraMemory.runDreaming")(function* (options: {
+    readonly threadId: ThreadId;
+    readonly manual: boolean;
+  }) {
+    const setup = yield* prepareDreamingJob(options);
+    if (setup.kind !== "run") return setup.kind;
+    if (options.manual) {
+      // Launch manual Dreaming in a service-owned background fiber so the RPC returns immediately
+      // and the user can immediately click Pause to abort an active run from the same device.
+      yield* Effect.forkIn(executeDreamingJob(setup).pipe(Effect.ignore), serviceScope);
+      return "started" as const;
+    }
+    yield* executeDreamingJob(setup);
     return "started" as const;
   });
 
@@ -372,6 +461,26 @@ export const make = Effect.gen(function* () {
           }),
         catch: () => failed("Could not test retrieval endpoint."),
       });
+      // If testing the currently saved config succeeded, clear stale degradation errors cleanly.
+      if (!input.overrideConfig) {
+        const embOk = !result.embedding || result.embedding.ok;
+        const rerankOk = !result.rerank || result.rerank.ok;
+        if (embOk && rerankOk) {
+          const nowIso = DateTime.formatIso(yield* DateTime.now);
+          yield* files(() =>
+            store.writeRetrievalHealth({
+              version: 1,
+              bindingId: binding.id,
+              configRevision: stored.configRevision ?? 0,
+              degradedToLexical: false,
+              embeddingStatus: result.embedding ? "ok" : "idle",
+              rerankStatus: result.rerank ? "ok" : "idle",
+              updatedAt: nowIso,
+            }),
+          ).pipe(Effect.ignore);
+          yield* notify;
+        }
+      }
       return { kind: "retrievalTest" as const, result };
     }
 
@@ -386,14 +495,11 @@ export const make = Effect.gen(function* () {
           case "setPaused": {
             const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
             if (input.paused) {
-              const running = activeDreamJobs.get(binding.id);
-              if (running) {
-                activeDreamJobs.delete(binding.id);
-                yield* Deferred.succeed(running.stop, undefined);
-              }
+              yield* cancelActiveDreamJob(binding.id);
             }
             if (manifest.memoryPaused !== input.paused) {
-              yield* files(() => store.writeManifest({ ...manifest, memoryPaused: input.paused }));
+              const transitioned = applyPauseTransition(manifest, input.paused, nowIso);
+              yield* files(() => store.writeManifest(transitioned));
               yield* notify;
             }
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
@@ -498,12 +604,11 @@ export const make = Effect.gen(function* () {
                 ];
                 yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
 
-                // If the contradiction matched a MEMORY.md line, replace that line cleanly.
                 const disk = yield* files(() => store.readDiskMemory(binding));
                 const lines = disk.content.split(/\r\n?|\n/u);
-                const matchIdx = lines.findIndex(
-                  (line) => line.trim() === target.currentText.trim(),
-                );
+                const matchIdx = target.currentText.trim()
+                  ? lines.findIndex((line) => line.trim() === target.currentText.trim())
+                  : -1;
                 if (matchIdx >= 0) {
                   lines[matchIdx] = target.candidateText.startsWith("- ")
                     ? target.candidateText
@@ -528,7 +633,6 @@ export const make = Effect.gen(function* () {
                 }
               }
             } else {
-              // keep_current or dismiss -> record sourceFingerprint rejection so Dreaming never re-asks.
               const rejected = [
                 { fingerprint: target.sourceFingerprint, rejectedAt: nowIso },
                 ...manifest.dreaming.rejectedCandidates.filter(
@@ -584,6 +688,17 @@ export const make = Effect.gen(function* () {
             if (!storedPlan || storedPlan.bindingId !== binding.id) {
               return yield* failed("This forget preview expired. Run a new preview first.");
             }
+            // Invalidate any in-flight Dreaming job immediately so forgotten content can never be
+            // restored from an earlier Dreaming snapshot.
+            yield* cancelActiveDreamJob(binding.id);
+
+            const services = yield* Effect.context<never>();
+            const runWithServices = Effect.runPromiseWith(services);
+            const removeJournalTargets = Option.isSome(journalService)
+              ? (request: JournalForgetRequest) =>
+                  runWithServices(journalService.value.removeForgottenItems(binding, request))
+              : undefined;
+
             const receipt = yield* files(() =>
               executeForgetSweep({
                 stateDir,
@@ -591,6 +706,7 @@ export const make = Effect.gen(function* () {
                 storedPlan,
                 targetIds: input.targetIds,
                 nowIso,
+                ...(removeJournalTargets ? { removeJournalTargets } : {}),
               }),
             );
             forgetPlans.delete(input.planId);
@@ -614,16 +730,20 @@ export const make = Effect.gen(function* () {
                   failed(`${label} base URL must be a valid http:// or https:// URL.`),
                 );
               }
-              const apiKey = next.clearApiKey
-                ? undefined
-                : next.apiKey?.trim()
-                  ? next.apiKey.trim()
-                  : prev.apiKey;
+              const bound = resolveOriginBoundApiKey({
+                nextBaseUrl: baseUrl,
+                nextApiKey: next.apiKey,
+                clearApiKey: next.clearApiKey,
+                savedBaseUrl: prev.baseUrl,
+                savedApiKey: prev.apiKey,
+                savedApiKeyOrigin: prev.apiKeyOrigin,
+              });
               return Effect.succeed({
                 enabled: next.enabled,
                 baseUrl,
                 model: next.model.trim(),
-                ...(apiKey ? { apiKey } : {}),
+                ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+                ...(bound.apiKeyOrigin ? { apiKeyOrigin: bound.apiKeyOrigin } : {}),
               });
             };
             const embedding = yield* validateEndpoint(
@@ -776,7 +896,6 @@ export const make = Effect.gen(function* () {
     Effect.forever,
   );
 
-  // Touch countMemoryLines to confirm manifest summary bounds stay aligned.
   void countMemoryLines;
 
   return PavraMemoryService.of({ subscribe, command, mcpQuery, tick, run });

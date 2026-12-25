@@ -146,7 +146,10 @@ export const PavraFeedBriefResult = Schema.Literals([
   "updated",
   "no_new_signal",
   "paused",
+  "auto_briefs_off",
+  "cooldown",
   "unavailable",
+  "error",
 ]);
 export type PavraFeedBriefResult = typeof PavraFeedBriefResult.Type;
 
@@ -156,6 +159,7 @@ export const PavraFeedBrief = Schema.Struct({
   lastGeneratedAt: Schema.NullOr(IsoDateTime),
   generating: Schema.Boolean,
   lastResult: Schema.optionalKey(Schema.NullOr(PavraFeedBriefResult)),
+  cooldownUntil: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
 });
 export type PavraFeedBrief = typeof PavraFeedBrief.Type;
 

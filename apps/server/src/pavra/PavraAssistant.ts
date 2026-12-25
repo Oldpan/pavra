@@ -16,6 +16,7 @@ import {
   ProviderInstanceId,
   type ThreadId,
   isPavraAssistantProject,
+  isPavraSideChat,
   isProviderAvailable,
   resolveProjectProviderInstanceEnabled,
   type ServerProvider,
@@ -31,6 +32,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -855,6 +857,21 @@ export const make = Effect.gen(function* () {
     Stream.unwrap(
       Effect.gen(function* () {
         const subscription = yield* PubSub.subscribe(workspaceChanges);
+        const activityQueue = yield* Queue.sliding<void>(1);
+        const domainEvents = threads.streamDomainEvents;
+        if (domainEvents) {
+          yield* domainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                isPavraSideChat(event.threadId) &&
+                ((event.type === "message.updated" && !event.payload.streaming) ||
+                  (event.type === "run.updated" && event.payload.status === "completed")),
+            ),
+            Stream.runForEach(() => Queue.offer(activityQueue, undefined).pipe(Effect.asVoid)),
+            Effect.ignore,
+            Effect.forkScoped,
+          );
+        }
         const initial = yield* serial.withPermits(1)(
           Effect.gen(function* () {
             const { binding } = yield* resolveRole("personal");
@@ -868,27 +885,42 @@ export const make = Effect.gen(function* () {
         );
         let lastSeq = initial.seq;
         let lastSnapshot = initial.snapshot;
-        const live = Stream.fromSubscription(subscription).pipe(
+        const workspaceTriggers = Stream.fromSubscription(subscription).pipe(
           Stream.filter((event) => event.seq > lastSeq),
+          Stream.map((event) => ({ kind: "workspace" as const, event })),
+        );
+        const sideChatActivityTriggers = Stream.fromQueue(activityQueue).pipe(
+          Stream.map(() => ({ kind: "activity" as const })),
+        );
+        const live = Stream.merge(workspaceTriggers, sideChatActivityTriggers).pipe(
           Stream.mapEffect(
-            Effect.fnUntraced(function* (event) {
+            Effect.fnUntraced(function* (trigger) {
               // Per-broadcast projection; avoid creating a span for every subscriber notification.
               const next = yield* serial.withPermits(1)(
                 Effect.gen(function* () {
                   const { binding } = yield* resolveRole("personal");
-                  const stored =
-                    event.stored !== undefined && event.bindingId === binding.id
-                      ? event.stored
-                      : yield* files(() => workspaceStore.read(binding));
+                  if (trigger.kind === "workspace") {
+                    const event = trigger.event;
+                    const stored =
+                      event.stored !== undefined && event.bindingId === binding.id
+                        ? event.stored
+                        : yield* files(() => workspaceStore.read(binding));
+                    yield* authorizeWorkspaceCaller(binding, stored, threadId);
+                    const view =
+                      event.snapshot && event.bindingId === binding.id
+                        ? yield* event.snapshot
+                        : yield* projectWorkspace(binding, stored);
+                    return forCaller({ ...view, mainThreadId: binding.threadId }, stored, threadId);
+                  }
+                  const stored = yield* files(() => workspaceStore.read(binding));
                   yield* authorizeWorkspaceCaller(binding, stored, threadId);
-                  const view =
-                    event.snapshot && event.bindingId === binding.id
-                      ? yield* event.snapshot
-                      : yield* projectWorkspace(binding, stored);
+                  const view = yield* projectWorkspace(binding, stored);
                   return forCaller({ ...view, mainThreadId: binding.threadId }, stored, threadId);
                 }),
               );
-              lastSeq = event.seq;
+              if (trigger.kind === "workspace") {
+                lastSeq = trigger.event.seq;
+              }
               if (sameWorkspace(lastSnapshot, next)) return null;
               lastSnapshot = next;
               return next;
@@ -1000,7 +1032,24 @@ export const make = Effect.gen(function* () {
         ) {
           return yield* failed("Only active assistant chats can be marked as seen.");
         }
-        const seenAt = change.seenAt ?? DateTime.formatIso(yield* DateTime.now);
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const targetShell = yield* threads
+          .getThreadShell(change.targetThreadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        const latestActivityMs = Math.max(
+          targetShell?.latestRunCompletedAt
+            ? DateTime.toEpochMillis(targetShell.latestRunCompletedAt)
+            : 0,
+          targetShell?.latestVisibleMessage?.updatedAt
+            ? DateTime.toEpochMillis(targetShell.latestVisibleMessage.updatedAt)
+            : 0,
+        );
+        const ceilingMs = Math.max(nowMs, latestActivityMs);
+        const requestedMs = change.seenAt ? Date.parse(change.seenAt) : ceilingMs;
+        const clampedMs = Number.isFinite(requestedMs)
+          ? Math.min(requestedMs, ceilingMs)
+          : ceilingMs;
+        const seenAt = DateTime.formatIso(DateTime.makeUnsafe(clampedMs));
         const changed = yield* files(() =>
           seenStore.markSeen(binding.id, change.targetThreadId, seenAt),
         );

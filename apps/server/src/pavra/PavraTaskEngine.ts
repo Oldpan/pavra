@@ -121,10 +121,11 @@ import {
   withoutRoomWorkerDeliveryReceipt,
 } from "./taskFencingStore.ts";
 import {
-  batchDeliveryIdempotencyKey,
   buildTaskHandoffModeMap,
   defaultTaskHandoffState,
   formatBatchedHandoffMessage,
+  isResultKeyBufferedOrInFlight,
+  MAX_PENDING_BATCH,
   resolveEffectiveHandoffMode,
   shouldFlushBatchBuffer,
   taskHandoffStore,
@@ -1280,7 +1281,41 @@ export const make = Effect.gen(function* () {
     ledger: Ledger,
     nowMs: number,
   ) {
-    const state = yield* readHandoffState(bindingId);
+    let state = yield* readHandoffState(bindingId);
+    const nowIsoStr = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+
+    // 1. Reconcile any un-returned outbox rows that were already durably buffered/in-flight
+    // prior to a crash so restart never double-delivers them individually!
+    const unreturnedBuffered = ledger.outbox.filter((row) => {
+      if (row.returned || !terminal(row.status) || row.routine === true) return false;
+      const key = personalTurnDeliveryKey(row.id, row.activeRequestKey, row.turnSeq);
+      return isResultKeyBufferedOrInFlight(state, key);
+    });
+    for (const row of unreturnedBuffered) {
+      yield* putOutbox({ ...row, returned: true }, false);
+      if (row.activeRequestKey !== undefined) {
+        yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
+      }
+    }
+
+    // 2. Retry any previously sealed immutable in-flight batches FIRST with their EXACT original
+    // deliveryReceiptKey so a crash after native.tell deduplicates idempotently even if newer
+    // completions arrived in pendingBatch afterward.
+    for (const batch of state.inFlightBatches ?? []) {
+      const message = formatBatchedHandoffMessage(batch.entries);
+      yield* native.tell("personal", batch.assistant, batch.deliveryReceiptKey, message);
+      const updated = yield* Effect.tryPromise({
+        try: () => handoffStorage.completeInFlightBatch(bindingId, batch.batchId),
+        catch: () => state,
+      }).pipe(Effect.orElseSucceed(() => state));
+      state = updated;
+      cachedHandoffState = updated;
+      if (assistant.notifyChatActivity) {
+        yield* assistant.notifyChatActivity(batch.assistant).pipe(Effect.ignore);
+      }
+    }
+
+    // 3. Seal and deliver eligible pendingBatch buckets via immutable in-flight records.
     if (state.pendingBatch.length === 0) return;
     const byAssistant = new Map<ThreadId, (typeof state.pendingBatch)[number][]>();
     for (const entry of state.pendingBatch) {
@@ -1305,15 +1340,26 @@ export const make = Effect.gen(function* () {
       ) {
         continue;
       }
-      const batchKey = batchDeliveryIdempotencyKey(entries);
-      const message = formatBatchedHandoffMessage(entries);
-      yield* native.tell("personal", assistantThread, batchKey, message);
-      const flushedKeys = new Set(entries.map((entry) => entry.resultKey));
-      const updated = yield* Effect.tryPromise({
-        try: () => handoffStorage.removeBatchCompletions(bindingId, flushedKeys),
+      const sealed = yield* Effect.tryPromise({
+        try: () => handoffStorage.sealBatchForDelivery(bindingId, assistantThread, nowIsoStr),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (!sealed?.batch) continue;
+      state = sealed.state;
+      cachedHandoffState = sealed.state;
+      const message = formatBatchedHandoffMessage(sealed.batch.entries);
+      yield* native.tell(
+        "personal",
+        sealed.batch.assistant,
+        sealed.batch.deliveryReceiptKey,
+        message,
+      );
+      const completed = yield* Effect.tryPromise({
+        try: () => handoffStorage.completeInFlightBatch(bindingId, sealed.batch!.batchId),
         catch: () => state,
       }).pipe(Effect.orElseSucceed(() => state));
-      cachedHandoffState = updated;
+      state = completed;
+      cachedHandoffState = completed;
       if (assistant.notifyChatActivity) {
         yield* assistant.notifyChatActivity(assistantThread).pipe(Effect.ignore);
       }
@@ -1324,6 +1370,17 @@ export const make = Effect.gen(function* () {
     const resultKey = personalTurnDeliveryKey(row.id, row.activeRequestKey, row.turnSeq);
     const binding = yield* assistant.resolve("personal").pipe(Effect.option);
     const handoffState = Option.isSome(binding) ? yield* readHandoffState(binding.value.id) : null;
+
+    // Crash recovery guard: if this exact completion was already durably buffered or sealed
+    // before a crash prior to marking ledger.returned, reconcile without re-delivering individually.
+    if (handoffState && isResultKeyBufferedOrInFlight(handoffState, resultKey)) {
+      yield* putOutbox({ ...row, returned: true }, false);
+      if (row.activeRequestKey !== undefined) {
+        yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
+      }
+      return;
+    }
+
     const mode = handoffState ? resolveEffectiveHandoffMode(handoffState, row.id) : "immediate";
 
     if (mode === "silent") {
@@ -1384,7 +1441,11 @@ export const make = Effect.gen(function* () {
             ...ledger,
             outbox: ledger.outbox.map((item) => (item.id === updatedRow.id ? updatedRow : item)),
           };
-          if (!hasOtherActiveTasksInChat) {
+          if (
+            !hasOtherActiveTasksInChat ||
+            nextState.pendingBatch.length >= MAX_PENDING_BATCH ||
+            (nextState.inFlightBatches?.length ?? 0) > 0
+          ) {
             yield* flushPendingBatchesForBinding(binding.value.id, updatedLedger, nowMs).pipe(
               Effect.ignore,
             );
@@ -3226,6 +3287,22 @@ export const make = Effect.gen(function* () {
           ...(requestedRoutine ? { routine: true as const } : {}),
         };
 
+        // Persist per-task handoffMode override BEFORE launching the worker or committing the
+        // outbox row so the task can never complete before its handoff policy is durable.
+        if (input.handoffMode !== undefined) {
+          const modeAt = yield* nowIso;
+          const nextState = yield* Effect.tryPromise({
+            try: () =>
+              handoffStorage.setTaskMode(binding.id, preCheck.id, input.handoffMode!, modeAt),
+            catch: () =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Could not save task handoff preference.",
+              }),
+          });
+          cachedHandoffState = nextState;
+        }
+
         let reply: Extract<DirectWorkerReply, { readonly ok: true }>;
         if (machine.isLocal) {
           reply = yield* localDirectDispatch(dispatchPayload);
@@ -3285,18 +3362,6 @@ export const make = Effect.gen(function* () {
             });
           }),
         );
-        if (input.handoffMode !== undefined) {
-          const modeAt = yield* nowIso;
-          const nextState = yield* Effect.tryPromise({
-            try: () =>
-              handoffStorage.setTaskMode(binding.id, committed.id, input.handoffMode!, modeAt),
-            catch: () => null,
-          }).pipe(Effect.orElseSucceed(() => null));
-          if (nextState) {
-            cachedHandoffState = nextState;
-            yield* locked(Effect.flatMap(load, (ledger) => publish(ledger))).pipe(Effect.ignore);
-          }
-        }
         return asMessage(view(committed, machineNames));
       }
 

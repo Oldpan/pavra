@@ -546,8 +546,8 @@ function AssistantWorkSheetBody({
       >
         {view.kind === "list" ? (
           <>
-            {workerHandoffMode !== undefined ? (
-              <View className="gap-2 rounded-2xl border border-border-subtle bg-subtle p-3.5">
+            {session.proactiveSupported !== false && workerHandoffMode !== undefined ? (
+              <View className="gap-2 border-b border-border-subtle pb-4">
                 <Text className="font-t3-semibold text-sm text-foreground">
                   {pCopy.handoffModeTitle}
                 </Text>
@@ -560,6 +560,7 @@ function AssistantWorkSheetBody({
                       key={option.mode}
                       size="compact"
                       tone={currentHandoffMode === option.mode ? "contrast" : "secondary"}
+                      selected={currentHandoffMode === option.mode}
                       disabled={handoffBusy}
                       label={option.label}
                       onPress={() => void selectHandoffMode(option.mode)}

@@ -2,30 +2,31 @@ import { msg, type M } from "gt-i18n";
 
 export function pavraProactiveCopy(resolve: M) {
   return {
-    // Feed Brief & Generate Now
-    feedBriefTitle: resolve(msg("Feed brief")),
+    // Feed Instructions & Generate Now
+    feedBriefTitle: resolve(msg("Feed instructions")),
     feedBriefHint: resolve(
       msg(
         "Describe the topics, tone, useful signals, or things to leave out in every feed edition. This shapes feed briefs only and never enters chat context.",
       ),
     ),
     feedBriefPlaceholder: resolve(
-      msg(
-        "Example: Prioritize engineering updates, open deadlines, and China/AI hardware news. Keep items concise and skip repetitive hype.",
-      ),
+      msg("Topics to watch, preferred tone, and anything to leave out."),
     ),
     generateFeedNow: resolve(msg("Generate fresh brief")),
     generatingFeed: resolve(msg("Generating…")),
     feedUpdatedStatus: resolve(msg("Brief updated")),
     feedNoSignalStatus: resolve(msg("No new signal yet")),
-    feedPausedStatus: resolve(msg("Memory is paused")),
+    feedPausedStatus: resolve(msg("Skipped because memory is paused")),
+    feedAutoBriefsOffStatus: resolve(msg("Automatic briefs are turned off")),
+    feedCooldownStatus: resolve(msg("Please wait a moment before generating again")),
+    feedErrorStatus: resolve(msg("Could not generate brief right now")),
     feedUnavailableStatus: resolve(msg("Model unavailable, tried local summary")),
     lastGeneratedLabel: resolve(msg("Last generated")),
 
     // Worker Handoff Mode
     handoffModeTitle: resolve(msg("Worker completion handoff")),
     handoffModeHint: resolve(
-      msg("Choose how finished background worker results return to your assistant chat."),
+      msg("Choose how finished background task results report back to your assistant chat."),
     ),
     handoffImmediate: resolve(msg("Notify immediately")),
     handoffImmediateHint: resolve(
@@ -33,7 +34,7 @@ export function pavraProactiveCopy(resolve: M) {
     ),
     handoffBatch: resolve(msg("Batch parallel reports")),
     handoffBatchHint: resolve(
-      msg("Combine multiple parallel workers into one concise update instead of separate turns."),
+      msg("Combine multiple parallel tasks into one concise update instead of separate turns."),
     ),
     handoffSilent: resolve(msg("Silent to task card")),
     handoffSilentHint: resolve(
@@ -71,6 +72,7 @@ export function pavraProactiveCopy(resolve: M) {
       msg("Pick a template to prefill a structured goal, or ask your assistant to help shape it."),
     ),
     discussWithAssistant: resolve(msg("Discuss with assistant")),
+    starterDiscussNeutral: resolve(msg("Help me pick a goal to track")),
     starterHealth: resolve(msg("Health")),
     starterHealthTitle: resolve(msg("Build a steady health routine")),
     starterHealthDetail: resolve(
@@ -110,6 +112,7 @@ export function pavraProactiveCopy(resolve: M) {
 
     // Deterministic Goal Progress Summary Card
     goalBriefingTitle: resolve(msg("Progress summary")),
+    goalBriefingEmptyQuiet: resolve(msg("No progress updates yet")),
     goalBriefingSubgoals: resolve(msg("Subgoals")),
     goalBriefingLatestCheck: resolve(msg("Latest check")),
     goalBriefingUnchecked: resolve(msg("Not checked yet")),

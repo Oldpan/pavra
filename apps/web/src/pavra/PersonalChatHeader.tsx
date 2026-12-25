@@ -152,26 +152,28 @@ export function PersonalChatHeader({
           </SharedTooltipTrigger>
         )}
         {isSideChat && session && (
-          <SharedTooltipTrigger
-            render={
-              <Button
-                type="button"
-                size={isDesktop ? "xs" : "icon-sm-pill"}
-                variant="ghost-muted"
-                aria-label={pcopy.backToMainChat}
-                onClick={() => session.openChat(session.workspace.mainThreadId)}
-              />
-            }
-            label={pcopy.backToMainChat}
-            side="bottom"
-          >
-            <ArrowLeftIcon aria-hidden="true" />
-            {isDesktop && (
-              <span className="hidden min-w-0 truncate @[13rem]/nav-toggle:inline">
-                {pcopy.backToMainChat}
-              </span>
-            )}
-          </SharedTooltipTrigger>
+          <span className="hidden sm:inline-flex">
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size={isDesktop ? "xs" : "icon-sm-pill"}
+                  variant="ghost-muted"
+                  aria-label={pcopy.backToMainChat}
+                  onClick={() => session.openChat(session.workspace.mainThreadId)}
+                />
+              }
+              label={pcopy.backToMainChat}
+              side="bottom"
+            >
+              <ArrowLeftIcon aria-hidden="true" />
+              {isDesktop && (
+                <span className="hidden min-w-0 truncate @[13rem]/nav-toggle:inline">
+                  {pcopy.backToMainChat}
+                </span>
+              )}
+            </SharedTooltipTrigger>
+          </span>
         )}
       </div>
 
@@ -249,43 +251,47 @@ export function PersonalChatHeader({
       >
         <GuestShareIndicator threadRef={activeThreadRef} />
         {canShareToFamily ? (
-          <SharedTooltipTrigger
-            render={
-              <Button
-                type="button"
-                size={isDesktop ? "icon-sm" : "icon-sm-pill"}
-                variant="ghost-muted"
-                aria-label={gt`Share to family topic`}
-                onClick={() =>
-                  openFamilyShare({
-                    threadId: activeThreadRef.threadId,
-                    initialTitle: trimmedTitle || activeThreadTitle,
-                  })
-                }
-              />
-            }
-            label={gt`Share to family topic`}
-            side="bottom"
-          >
-            <Share2Icon aria-hidden="true" />
-          </SharedTooltipTrigger>
+          <span className="hidden sm:inline-flex">
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size={isDesktop ? "icon-sm" : "icon-sm-pill"}
+                  variant="ghost-muted"
+                  aria-label={gt`Share to family topic`}
+                  onClick={() =>
+                    openFamilyShare({
+                      threadId: activeThreadRef.threadId,
+                      initialTitle: trimmedTitle || activeThreadTitle,
+                    })
+                  }
+                />
+              }
+              label={gt`Share to family topic`}
+              side="bottom"
+            >
+              <Share2Icon aria-hidden="true" />
+            </SharedTooltipTrigger>
+          </span>
         ) : null}
         {onFindInThread ? (
-          <SharedTooltipTrigger
-            render={
-              <Button
-                type="button"
-                size={isDesktop ? "icon-sm" : "icon-sm-pill"}
-                variant="ghost-muted"
-                aria-label={gt`Find in thread`}
-                onClick={() => onFindInThread(activeThreadRef)}
-              />
-            }
-            label={gt`Find in thread`}
-            side="bottom"
-          >
-            <SearchIcon aria-hidden="true" />
-          </SharedTooltipTrigger>
+          <span className="hidden sm:inline-flex">
+            <SharedTooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size={isDesktop ? "icon-sm" : "icon-sm-pill"}
+                  variant="ghost-muted"
+                  aria-label={gt`Find in thread`}
+                  onClick={() => onFindInThread(activeThreadRef)}
+                />
+              }
+              label={gt`Find in thread`}
+              side="bottom"
+            >
+              <SearchIcon aria-hidden="true" />
+            </SharedTooltipTrigger>
+          </span>
         ) : null}
         <SharedTooltipTrigger
           render={

@@ -40,3 +40,64 @@ export function subscribeThreadMessageJump(listener: () => void): () => void {
     listeners.delete(listener);
   };
 }
+
+// Temporary visual highlight pulse for jumped / searched messages so users
+// can immediately spot the active match in the thread feed.
+const DEFAULT_HIGHLIGHT_MS = 2_400;
+let activeHighlight: {
+  readonly threadKey: string;
+  readonly messageId: MessageId;
+  readonly expiresAt: number;
+} | null = null;
+let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+const highlightListeners = new Set<() => void>();
+
+function notifyHighlight() {
+  for (const listener of highlightListeners) listener();
+}
+
+export function highlightThreadMessage(
+  threadKey: string,
+  messageId: MessageId,
+  durationMs = DEFAULT_HIGHLIGHT_MS,
+): void {
+  if (highlightTimer !== null) {
+    clearTimeout(highlightTimer);
+    highlightTimer = null;
+  }
+  activeHighlight = { threadKey, messageId, expiresAt: Date.now() + durationMs };
+  notifyHighlight();
+  if (durationMs > 0) {
+    highlightTimer = setTimeout(() => {
+      if (activeHighlight?.threadKey === threadKey && activeHighlight.messageId === messageId) {
+        activeHighlight = null;
+        highlightTimer = null;
+        notifyHighlight();
+      }
+    }, durationMs);
+  }
+}
+
+export function clearThreadMessageHighlight(threadKey?: string): void {
+  if (!activeHighlight) return;
+  if (threadKey !== undefined && activeHighlight.threadKey !== threadKey) return;
+  if (highlightTimer !== null) {
+    clearTimeout(highlightTimer);
+    highlightTimer = null;
+  }
+  activeHighlight = null;
+  notifyHighlight();
+}
+
+export function highlightedThreadMessage(threadKey: string): MessageId | null {
+  if (!activeHighlight || activeHighlight.threadKey !== threadKey) return null;
+  if (Date.now() >= activeHighlight.expiresAt) return null;
+  return activeHighlight.messageId;
+}
+
+export function subscribeThreadMessageHighlight(listener: () => void): () => void {
+  highlightListeners.add(listener);
+  return () => {
+    highlightListeners.delete(listener);
+  };
+}

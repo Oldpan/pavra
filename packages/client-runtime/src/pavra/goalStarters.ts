@@ -75,3 +75,45 @@ export function goalStarterCategories(copy: PavraProactiveCopy): readonly GoalSt
     },
   ];
 }
+
+/**
+ * Applies a goal starter category without EVER clobbering user-typed text:
+ * only prefills fields that are currently empty or match the previously applied starter template.
+ */
+export function applyGoalStarterToDraft<
+  T extends { readonly title: string; readonly detail: string },
+>(
+  form: T,
+  starter: GoalStarterCategory,
+  previousTemplate: { readonly title: string; readonly detail: string } | null,
+): {
+  readonly nextForm: T;
+  readonly nextTemplate: { readonly title: string; readonly detail: string } | null;
+} {
+  const titleUntouched =
+    form.title.trim() === "" ||
+    (previousTemplate !== null && form.title === previousTemplate.title);
+  const detailUntouched =
+    form.detail.trim() === "" ||
+    (previousTemplate !== null && form.detail === previousTemplate.detail);
+
+  if (starter.id === "custom") {
+    return {
+      nextForm: {
+        ...form,
+        title: titleUntouched ? "" : form.title,
+        detail: detailUntouched ? "" : form.detail,
+      },
+      nextTemplate: null,
+    };
+  }
+
+  return {
+    nextForm: {
+      ...form,
+      title: titleUntouched ? starter.title : form.title,
+      detail: detailUntouched ? starter.detail : form.detail,
+    },
+    nextTemplate: { title: starter.title, detail: starter.detail },
+  };
+}

@@ -1,4 +1,7 @@
-import { goalStarterCategories } from "@t3tools/client-runtime/pavra/goalStarters";
+import {
+  applyGoalStarterToDraft,
+  goalStarterCategories,
+} from "@t3tools/client-runtime/pavra/goalStarters";
 import {
   canScheduleGoal,
   createdChatId,
@@ -96,6 +99,9 @@ function useAssistantNavigationModel(props: AssistantNavigationProps) {
     showArchived,
     unreadOnly,
   );
+  if (unreadOnly && rows.unreadChatCount === 0) {
+    setUnreadOnly(false);
+  }
   const viewingPage =
     props.session.journalSupported === true && rows.space !== undefined && pageOpen;
   return {
@@ -262,9 +268,10 @@ function AssistantNavigationInterior({
             <button
               type="button"
               aria-pressed={unreadOnly}
+              aria-label={`${pcopy.unreadFilter} (${unreadChatCount})`}
               onClick={() => setUnreadOnly(!unreadOnly)}
               className={cn(
-                "inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium transition-colors",
+                "inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-2xs font-medium transition-colors",
                 unreadOnly
                   ? "border-primary/40 bg-primary/15 text-primary"
                   : "border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground",
@@ -305,13 +312,18 @@ function AssistantNavigationInterior({
           >
             {!archived && chat.unread === true && (
               <span
+                role="status"
                 aria-label={pcopy.unreadBadgeLabel}
                 className="size-2 shrink-0 rounded-full bg-primary"
               />
             )}
             <span className="min-w-0 flex-1 truncate">{chat.title}</span>
             {!archived && chat.unread === true && chat.unreadCount ? (
-              <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold text-primary tabular-nums">
+              <span
+                role="status"
+                aria-label={`${pcopy.unreadBadgeLabel} (${chat.unreadCount})`}
+                className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold text-primary tabular-nums"
+              >
                 {chat.unreadCount}
               </span>
             ) : null}
@@ -711,6 +723,10 @@ export function AssistantEditor({
   const showGoalStarters =
     editor.type === "goal" && !goal && !parent && !editor.activity && !removing;
   const [selectedStarterId, setSelectedStarterId] = useState<string | null>(null);
+  const [appliedTemplate, setAppliedTemplate] = useState<{
+    readonly title: string;
+    readonly detail: string;
+  } | null>(null);
   const activeStarter = starters.find((item) => item.id === selectedStarterId) ?? null;
   return (
     <Dialog
@@ -748,13 +764,16 @@ export function AssistantEditor({
                         type="button"
                         size="xs"
                         variant={selectedStarterId === starter.id ? "secondary" : "outline"}
+                        aria-pressed={selectedStarterId === starter.id}
                         onClick={() => {
                           setSelectedStarterId(starter.id);
-                          setForm({
-                            ...form,
-                            title: starter.title,
-                            detail: starter.detail,
-                          });
+                          const { nextForm, nextTemplate } = applyGoalStarterToDraft(
+                            form,
+                            starter,
+                            appliedTemplate,
+                          );
+                          setForm(nextForm);
+                          setAppliedTemplate(nextTemplate);
                         }}
                       >
                         {starter.label}

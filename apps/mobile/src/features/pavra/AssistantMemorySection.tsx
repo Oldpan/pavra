@@ -1,12 +1,14 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { isPavraMemorySupported } from "@t3tools/client-runtime/pavra/capabilities";
 import {
   buildRetrievalDraft,
   evidenceToPavraSource,
-  isPavraMemorySupported,
   memoryActorLabel,
   memoryClaimKindLabel,
   memoryDreamOutcomeLabel,
+  memoryEvidenceSourceLabel,
   memoryForgetLocationLabel,
+  memoryVersionStatsLabel,
   toggleForgetTargetId,
   toRetrievalConfigInput,
   type RetrievalConfigDraft,
@@ -27,7 +29,7 @@ import {
 import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react-native";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -56,7 +58,11 @@ export function AssistantMemorySection({
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
-  if (!allowed || !isPavraMemorySupported(serverConfig)) return null;
+  const supported =
+    session.memorySupported !== undefined
+      ? session.memorySupported
+      : isPavraMemorySupported(serverConfig);
+  if (!allowed || !supported) return null;
   return (
     <AuthorizedMobileMemorySection
       key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
@@ -95,11 +101,24 @@ function AuthorizedMobileMemorySection({
     if (expandNonce > 0) setExpanded(true);
   }
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [retrievalOpen, setRetrievalOpen] = useState(false);
+  const [claimsLimit, setClaimsLimit] = useState(16);
   const [busy, setBusy] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [testingRetrieval, setTestingRetrieval] = useState(false);
   const inFlight = useRef(false);
+  const pauseInFlight = useRef(false);
+  const testInFlight = useRef(false);
   const [cleanArmed, setCleanArmed] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Auto-dismiss transient memory status banners so they never linger permanently.
+  useEffect(() => {
+    if (!statusBanner) return;
+    const timer = setTimeout(() => setStatusBanner(null), 6000);
+    return () => clearTimeout(timer);
+  }, [statusBanner]);
 
   const [forgetQuery, setForgetQuery] = useState("");
   const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
@@ -135,6 +154,45 @@ function AuthorizedMobileMemorySection({
       return null;
     }
     return outcome.value;
+  };
+
+  const handleTogglePaused = async (paused: boolean) => {
+    if (pauseInFlight.current || pauseBusy) return;
+    pauseInFlight.current = true;
+    setPauseBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: { action: "setPaused", threadId: session.threadRef.threadId, paused },
+    });
+    pauseInFlight.current = false;
+    setPauseBusy(false);
+    if (outcome._tag !== "Success") {
+      Dialog.alert(wcopy.saveError);
+    }
+  };
+
+  const handleTestRetrieval = async () => {
+    if (!activeRetrievalDraft || testInFlight.current || testingRetrieval) return;
+    testInFlight.current = true;
+    setTestingRetrieval(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "testRetrievalAdapter",
+        threadId: session.threadRef.threadId,
+        target: "both",
+        overrideConfig: toRetrievalConfigInput(activeRetrievalDraft),
+      },
+    });
+    testInFlight.current = false;
+    setTestingRetrieval(false);
+    if (outcome._tag !== "Success") {
+      Dialog.alert(wcopy.saveError);
+      return;
+    }
+    if (outcome.value.kind === "retrievalTest") {
+      setRetrievalTest(outcome.value.result);
+    }
   };
 
   const handleStartCleanSession = () => {
@@ -214,7 +272,7 @@ function AuthorizedMobileMemorySection({
         }).then((res) => {
           if (res?.kind === "rollback" && !res.conflict) {
             setVersionPreview(null);
-            setStatusBanner(copy.actorRollback);
+            setStatusBanner(copy.memoryRestoredToast);
           }
         });
       },
@@ -223,6 +281,7 @@ function AuthorizedMobileMemorySection({
 
   const activeRetrievalDraft =
     retrievalDraft ?? (snapshot ? buildRetrievalDraft(snapshot.retrieval) : null);
+  const activeClaims = snapshot ? snapshot.claims.filter((c) => c.status === "active") : [];
 
   return (
     <View
@@ -243,7 +302,7 @@ function AuthorizedMobileMemorySection({
           {copy.title}
         </Text>
         {snapshot?.paused ? (
-          <Text className="text-xs font-t3-medium text-warning-foreground">{copy.pauseMemory}</Text>
+          <Text className="text-xs font-t3-medium text-warning-foreground">{copy.pausedState}</Text>
         ) : null}
         {snapshot && snapshot.conflicts.length > 0 ? (
           <Text className="text-xs font-t3-semibold text-primary">{snapshot.conflicts.length}</Text>
@@ -256,32 +315,46 @@ function AuthorizedMobileMemorySection({
       </Pressable>
 
       {expanded ? (
-        <View
-          className="gap-3 border-t px-4 py-3.5"
-          style={{ borderTopColor: theme.controlBorder }}
-        >
+        <View className="border-t px-4 py-2" style={{ borderTopColor: theme.controlBorder }}>
           {progress._tag === "Failure" ? (
-            <View className="flex-row items-center justify-between gap-2">
+            <View className="flex-row items-center justify-between gap-2 py-2">
               <Text className="flex-1 text-sm text-destructive-foreground">{wcopy.loadError}</Text>
               <Button tone="secondary" size="compact" label={wcopy.reload} onPress={retry} />
             </View>
           ) : !snapshot ? (
-            <Text className="text-sm text-foreground-muted">{gt`Loading…`}</Text>
+            <Text className="py-2 text-sm text-foreground-muted">{gt`Loading…`}</Text>
           ) : (
             <>
-              <Text className="text-xs leading-relaxed text-foreground-secondary">
-                {copy.subtitle}
-              </Text>
+              <View className="gap-2.5 py-2.5">
+                <Text className="text-xs leading-relaxed text-foreground-secondary">
+                  {copy.subtitle}
+                </Text>
 
-              {statusBanner ? (
-                <Text className="text-xs font-t3-medium text-foreground">{statusBanner}</Text>
-              ) : null}
+                {statusBanner ? (
+                  <View
+                    className="flex-row items-center justify-between gap-2 rounded-xl px-3 py-2"
+                    style={{ backgroundColor: theme.controlFill }}
+                  >
+                    <Text className="min-w-0 flex-1 text-xs font-t3-medium text-foreground">
+                      {statusBanner}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={wcopy.close}
+                      hitSlop={8}
+                      onPress={() => setStatusBanner(null)}
+                      className="h-7 w-7 items-center justify-center rounded-full active:opacity-60"
+                    >
+                      <SymbolView
+                        name="xmark"
+                        size={12}
+                        tintColorClassName="accent-foreground-secondary"
+                      />
+                    </Pressable>
+                  </View>
+                ) : null}
 
-              {/* Pause Memory */}
-              <View
-                className="gap-2 rounded-xl border p-3"
-                style={{ borderColor: theme.controlBorder }}
-              >
+                {/* Pause Memory */}
                 <View className="flex-row items-center justify-between gap-3">
                   <View className="min-w-0 flex-1">
                     <Text className="font-t3-medium text-sm">{copy.pauseMemory}</Text>
@@ -290,15 +363,10 @@ function AuthorizedMobileMemorySection({
                     </Text>
                   </View>
                   <ThemedSwitch
+                    accessibilityLabel={copy.pauseMemory}
                     value={snapshot.paused}
-                    disabled={busy}
-                    onValueChange={(paused) =>
-                      void send({
-                        action: "setPaused",
-                        threadId: session.threadRef.threadId,
-                        paused,
-                      })
-                    }
+                    disabled={pauseBusy}
+                    onValueChange={(paused) => void handleTogglePaused(paused)}
                   />
                 </View>
                 {snapshot.paused ? (
@@ -319,10 +387,7 @@ function AuthorizedMobileMemorySection({
               </View>
 
               {/* Dreaming */}
-              <View
-                className="gap-2 rounded-xl border p-3"
-                style={{ borderColor: theme.controlBorder }}
-              >
+              <View className="gap-2 border-t py-3" style={{ borderTopColor: theme.controlBorder }}>
                 <View className="flex-row items-center justify-between gap-2">
                   <Text className="flex-1 font-t3-medium text-sm">{copy.dreamingTitle}</Text>
                   <Button
@@ -345,7 +410,7 @@ function AuthorizedMobileMemorySection({
 
                 {snapshot.conflicts.length > 0 ? (
                   <View
-                    className="mt-1 gap-2 border-t pt-2"
+                    className="mt-1 gap-2 border-t pt-2.5"
                     style={{ borderTopColor: theme.controlBorder }}
                   >
                     <Text className="font-t3-semibold text-xs text-warning-foreground">
@@ -354,8 +419,8 @@ function AuthorizedMobileMemorySection({
                     {snapshot.conflicts.map((conflict) => (
                       <View
                         key={conflict.conflictId}
-                        className="gap-2 rounded-lg border p-2.5"
-                        style={{ borderColor: theme.controlBorder }}
+                        className="gap-2 rounded-xl p-2.5"
+                        style={{ backgroundColor: theme.controlFill }}
                       >
                         <Text className="text-xs font-t3-medium text-warning-foreground">
                           {conflict.reason === "concurrent_edit"
@@ -399,29 +464,15 @@ function AuthorizedMobileMemorySection({
               </View>
 
               {/* Learned memories & Forget */}
-              <View
-                className="gap-2 rounded-xl border p-3"
-                style={{ borderColor: theme.controlBorder }}
-              >
-                <View className="flex-row items-center justify-between gap-2">
-                  <Text className="font-t3-medium text-sm">
-                    {copy.claimsTitle} (
-                    {snapshot.claims.filter((c) => c.status === "active").length})
-                  </Text>
-                  <Button
-                    tone="secondary"
-                    size="compact"
-                    disabled={busy}
-                    label={copy.editIndexAction}
-                    onPress={() =>
-                      setEditingIndex({ baseRevision: snapshot.revision, draft: snapshot.content })
-                    }
-                  />
-                </View>
+              <View className="gap-2 border-t py-3" style={{ borderTopColor: theme.controlBorder }}>
+                <Text className="font-t3-medium text-sm">
+                  {copy.claimsTitle} ({activeClaims.length})
+                </Text>
 
                 <View className="flex-row items-center gap-2">
                   <AppTextInput
-                    className="min-h-10 flex-1 rounded-lg border px-3 text-sm text-foreground"
+                    accessibilityLabel={copy.forgetSearchPlaceholder}
+                    className="min-h-11 flex-1 rounded-lg border px-3 text-sm text-foreground"
                     style={{ borderColor: theme.controlBorder }}
                     placeholder={copy.forgetSearchPlaceholder}
                     value={forgetQuery}
@@ -438,7 +489,7 @@ function AuthorizedMobileMemorySection({
 
                 {forgetReceipt ? (
                   <View
-                    className="gap-1.5 rounded-lg p-2"
+                    className="gap-1.5 rounded-lg p-2.5"
                     style={{ backgroundColor: theme.controlFill }}
                   >
                     <Text className="text-xs text-foreground-secondary">
@@ -453,16 +504,14 @@ function AuthorizedMobileMemorySection({
                   </View>
                 ) : null}
 
-                {snapshot.claims.filter((c) => c.status === "active").length === 0 ? (
+                {activeClaims.length === 0 ? (
                   <Text className="text-xs text-foreground-muted">{copy.noClaims}</Text>
                 ) : (
-                  snapshot.claims
-                    .filter((c) => c.status === "active")
-                    .slice(0, 16)
-                    .map((claim) => (
+                  <>
+                    {activeClaims.slice(0, claimsLimit).map((claim) => (
                       <View
                         key={claim.claimId}
-                        className="gap-1.5 border-t pt-2"
+                        className="gap-1.5 border-t pt-2.5"
                         style={{ borderTopColor: theme.controlBorder }}
                       >
                         <Text className="text-xs text-foreground-muted">
@@ -487,20 +536,26 @@ function AuthorizedMobileMemorySection({
                           />
                         </View>
                       </View>
-                    ))
+                    ))}
+                    {activeClaims.length > claimsLimit ? (
+                      <Button
+                        tone="text"
+                        size="compact"
+                        label={copy.showMoreMemories}
+                        onPress={() => setClaimsLimit((current) => current + 16)}
+                      />
+                    ) : null}
+                  </>
                 )}
               </View>
 
               {/* Version History */}
-              <View
-                className="overflow-hidden rounded-xl border"
-                style={{ borderColor: theme.controlBorder }}
-              >
+              <View className="border-t py-1" style={{ borderTopColor: theme.controlBorder }}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ expanded: versionsOpen }}
                   onPress={() => setVersionsOpen(!versionsOpen)}
-                  className="min-h-11 flex-row items-center justify-between px-3 py-2 active:opacity-70"
+                  className="min-h-11 flex-row items-center justify-between py-2 active:opacity-70"
                 >
                   <Text className="font-t3-medium text-sm">
                     {copy.versionsTitle} ({snapshot.versions.length})
@@ -512,18 +567,19 @@ function AuthorizedMobileMemorySection({
                   />
                 </Pressable>
                 {versionsOpen ? (
-                  <View
-                    className="gap-2 border-t px-3 py-2.5"
-                    style={{ borderTopColor: theme.controlBorder }}
-                  >
+                  <View className="gap-2.5 pb-2">
                     {snapshot.versions.length === 0 ? (
                       <Text className="text-xs text-foreground-muted">{copy.noVersions}</Text>
                     ) : (
                       snapshot.versions.map((ver, idx) => (
-                        <View key={ver.versionId} className="gap-1">
+                        <View
+                          key={ver.versionId}
+                          className="gap-1 border-t pt-2 first:border-t-0 first:pt-0"
+                          style={{ borderTopColor: theme.controlBorder }}
+                        >
                           <Text className="text-xs text-foreground-muted">
                             {memoryActorLabel(ver.actor, copy)} · {format(ver.createdAt)} ·{" "}
-                            {ver.lineCount}L
+                            {memoryVersionStatsLabel(ver.lineCount, ver.charCount, copy)}
                           </Text>
                           <Text className="text-xs">{ver.summary}</Text>
                           <View className="flex-row flex-wrap gap-1.5">
@@ -559,16 +615,49 @@ function AuthorizedMobileMemorySection({
                 ) : null}
               </View>
 
+              {/* Advanced: Raw memory notes editor (collapsed by default) */}
+              <View className="border-t py-1" style={{ borderTopColor: theme.controlBorder }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: advancedOpen }}
+                  onPress={() => setAdvancedOpen(!advancedOpen)}
+                  className="min-h-11 flex-row items-center justify-between py-2 active:opacity-70"
+                >
+                  <Text className="font-t3-medium text-sm">{copy.advancedTitle}</Text>
+                  <SymbolView
+                    name={advancedOpen ? "chevron.down" : "chevron.right"}
+                    size={13}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                </Pressable>
+                {advancedOpen ? (
+                  <View className="flex-row items-center justify-between gap-2 pb-2">
+                    <Text className="min-w-0 flex-1 text-xs text-foreground-secondary">
+                      {copy.editIndexTitle}
+                    </Text>
+                    <Button
+                      tone="secondary"
+                      size="compact"
+                      disabled={busy}
+                      label={copy.editIndexAction}
+                      onPress={() =>
+                        setEditingIndex({
+                          baseRevision: snapshot.revision,
+                          draft: snapshot.content,
+                        })
+                      }
+                    />
+                  </View>
+                ) : null}
+              </View>
+
               {/* Optional Retrieval Settings */}
-              <View
-                className="overflow-hidden rounded-xl border"
-                style={{ borderColor: theme.controlBorder }}
-              >
+              <View className="border-t py-1" style={{ borderTopColor: theme.controlBorder }}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ expanded: retrievalOpen }}
                   onPress={() => setRetrievalOpen(!retrievalOpen)}
-                  className="min-h-11 flex-row items-center justify-between gap-2 px-3 py-2 active:opacity-70"
+                  className="min-h-11 flex-row items-center justify-between gap-2 py-2 active:opacity-70"
                 >
                   <View className="min-w-0 flex-1">
                     <Text className="font-t3-medium text-sm">{copy.retrievalTitle}</Text>
@@ -585,20 +674,23 @@ function AuthorizedMobileMemorySection({
                   />
                 </Pressable>
                 {retrievalOpen && activeRetrievalDraft ? (
-                  <View
-                    className="gap-2.5 border-t px-3 py-3"
-                    style={{ borderTopColor: theme.controlBorder }}
-                  >
+                  <View className="gap-2.5 pb-2.5">
                     <Text className="text-xs leading-relaxed text-foreground-secondary">
                       {copy.retrievalHint}
                     </Text>
-                    {snapshot.retrieval.degradedToLexical ? (
+                    {snapshot.retrieval.healthStatus === "partial_degraded" ? (
+                      <Text className="text-xs text-warning-foreground">
+                        {copy.retrievalPartialDegraded}
+                      </Text>
+                    ) : snapshot.retrieval.degradedToLexical ? (
                       <Text className="text-xs text-warning-foreground">
                         {copy.retrievalDegraded}
                       </Text>
                     ) : null}
                     {(["embedding", "rerank"] as const).map((kind) => {
                       const ep = activeRetrievalDraft[kind];
+                      const sectionLabel =
+                        kind === "embedding" ? copy.embeddingSection : copy.rerankSection;
                       const patch = (next: Partial<typeof ep>) =>
                         setRetrievalDraft({
                           ...activeRetrievalDraft,
@@ -607,17 +699,17 @@ function AuthorizedMobileMemorySection({
                       return (
                         <View key={kind} className="gap-1.5">
                           <View className="flex-row items-center justify-between">
-                            <Text className="font-t3-medium text-xs">
-                              {kind === "embedding" ? copy.embeddingSection : copy.rerankSection}
-                            </Text>
+                            <Text className="font-t3-medium text-xs">{sectionLabel}</Text>
                             <ThemedSwitch
+                              accessibilityLabel={`${sectionLabel} · ${copy.enableEndpoint}`}
                               value={ep.enabled}
                               disabled={busy}
                               onValueChange={(enabled) => patch({ enabled })}
                             />
                           </View>
                           <AppTextInput
-                            className="min-h-10 rounded-lg border px-3 text-xs text-foreground"
+                            accessibilityLabel={`${sectionLabel} · ${copy.baseUrlLabel}`}
+                            className="min-h-11 rounded-lg border px-3 text-xs text-foreground"
                             style={{ borderColor: theme.controlBorder }}
                             placeholder="http://127.0.0.1:8080/v1"
                             autoCapitalize="none"
@@ -626,7 +718,8 @@ function AuthorizedMobileMemorySection({
                             onChangeText={(baseUrl) => patch({ baseUrl })}
                           />
                           <AppTextInput
-                            className="min-h-10 rounded-lg border px-3 text-xs text-foreground"
+                            accessibilityLabel={`${sectionLabel} · ${copy.modelLabel}`}
+                            className="min-h-11 rounded-lg border px-3 text-xs text-foreground"
                             style={{ borderColor: theme.controlBorder }}
                             placeholder={copy.modelLabel}
                             autoCapitalize="none"
@@ -634,18 +727,32 @@ function AuthorizedMobileMemorySection({
                             value={ep.model}
                             onChangeText={(model) => patch({ model })}
                           />
-                          <AppTextInput
-                            className="min-h-10 rounded-lg border px-3 text-xs text-foreground"
-                            style={{ borderColor: theme.controlBorder }}
-                            secureTextEntry
-                            placeholder={
-                              ep.hasApiKey && !ep.clearApiKey
-                                ? copy.apiKeySavedPlaceholder
-                                : copy.apiKeyLabel
-                            }
-                            value={ep.apiKey}
-                            onChangeText={(apiKey) => patch({ apiKey, clearApiKey: false })}
-                          />
+                          <View className="flex-row items-center gap-2">
+                            <AppTextInput
+                              accessibilityLabel={`${sectionLabel} · ${copy.apiKeyLabel}`}
+                              className="min-h-11 flex-1 rounded-lg border px-3 text-xs text-foreground"
+                              style={{ borderColor: theme.controlBorder }}
+                              secureTextEntry
+                              autoComplete="off"
+                              textContentType="none"
+                              placeholder={
+                                ep.hasApiKey && !ep.clearApiKey
+                                  ? copy.apiKeySavedPlaceholder
+                                  : copy.apiKeyLabel
+                              }
+                              value={ep.apiKey}
+                              onChangeText={(apiKey) => patch({ apiKey, clearApiKey: false })}
+                            />
+                            {ep.hasApiKey && !ep.clearApiKey ? (
+                              <Button
+                                tone="text"
+                                size="compact"
+                                disabled={busy}
+                                label={copy.clearApiKey}
+                                onPress={() => patch({ apiKey: "", clearApiKey: true })}
+                              />
+                            ) : null}
+                          </View>
                         </View>
                       );
                     })}
@@ -677,18 +784,9 @@ function AuthorizedMobileMemorySection({
                       <Button
                         tone="secondary"
                         size="compact"
-                        disabled={busy}
-                        label={busy ? copy.testingConnection : copy.testConnection}
-                        onPress={() =>
-                          void send({
-                            action: "testRetrievalAdapter",
-                            threadId: session.threadRef.threadId,
-                            target: "both",
-                            overrideConfig: toRetrievalConfigInput(activeRetrievalDraft),
-                          }).then((res) => {
-                            if (res?.kind === "retrievalTest") setRetrievalTest(res.result);
-                          })
-                        }
+                        disabled={busy || testingRetrieval}
+                        label={testingRetrieval ? copy.testingConnection : copy.testConnection}
+                        onPress={() => void handleTestRetrieval()}
                       />
                       <Button
                         tone="primary"
@@ -701,7 +799,10 @@ function AuthorizedMobileMemorySection({
                             threadId: session.threadRef.threadId,
                             config: toRetrievalConfigInput(activeRetrievalDraft),
                           }).then((res) => {
-                            if (res?.kind === "state") setRetrievalDraft(null);
+                            if (res?.kind === "state") {
+                              setRetrievalDraft(null);
+                              setStatusBanner(copy.retrievalSavedToast);
+                            }
                           })
                         }
                       />
@@ -737,7 +838,8 @@ function AuthorizedMobileMemorySection({
                     style={{ borderColor: theme.controlBorder }}
                   >
                     <Text className="flex-1 text-xs text-foreground-secondary">
-                      {handle.sourceKind} · {format(handle.observedAt)}
+                      {memoryEvidenceSourceLabel(handle.sourceKind, copy)} ·{" "}
+                      {format(handle.observedAt)}
                     </Text>
                     {source ? (
                       <Button

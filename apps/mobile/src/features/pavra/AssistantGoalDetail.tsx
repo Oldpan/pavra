@@ -341,100 +341,113 @@ export function AssistantGoalDetailSheet({
         ) : null}
 
         {/* Deterministic Goal Progress Summary Card (0 LLM calls) */}
-        <View
-          className="gap-2.5 rounded-2xl border p-3.5"
-          style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
-        >
-          <View className="flex-row items-center justify-between gap-2">
-            <Text className="font-t3-semibold text-sm text-foreground">
+        {briefing.verdict === "unchecked" &&
+        briefing.subgoals.total === 0 &&
+        !briefing.upcomingReminderAt &&
+        !reminder &&
+        briefing.linkedTasks.total === 0 ? (
+          <View
+            className="flex-row items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5"
+            style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+          >
+            <Text className="text-xs font-t3-medium text-foreground-secondary">
               {pCopy.goalBriefingTitle}
             </Text>
-            {briefing.verdict === "completed" ? (
-              <Text className="text-xs font-t3-medium text-foreground-secondary">
-                {pCopy.goalBriefingCompleted}
-              </Text>
-            ) : briefing.verdict === "unchecked" ? (
-              <Text className="text-xs text-foreground-muted">{pCopy.goalBriefingUnchecked}</Text>
-            ) : (
-              <GoalProgressBadge progress={briefing.verdict} />
-            )}
+            <Text className="text-xs text-foreground-muted">{pCopy.goalBriefingEmptyQuiet}</Text>
           </View>
-          <View className="flex-row gap-2">
-            <View
-              className="min-w-0 flex-1 rounded-xl border px-2.5 py-2"
-              style={{ borderColor: theme.controlBorder }}
-            >
-              <Text className="text-2xs text-foreground-muted">{pCopy.goalBriefingSubgoals}</Text>
-              <Text className="mt-0.5 font-t3-semibold text-xs tabular-nums text-foreground">
-                {briefing.subgoals.total > 0
-                  ? `${briefing.subgoals.done} / ${briefing.subgoals.total} (${briefing.subgoals.percent}%)`
-                  : "0 / 0"}
+        ) : (
+          <View
+            className="gap-2.5 rounded-2xl border p-3.5"
+            style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+          >
+            <View className="flex-row items-center justify-between gap-2">
+              <Text className="font-t3-semibold text-sm text-foreground">
+                {pCopy.goalBriefingTitle}
               </Text>
-            </View>
-            <View
-              className="min-w-0 flex-1 rounded-xl border px-2.5 py-2"
-              style={{ borderColor: theme.controlBorder }}
-            >
-              <Text className="text-2xs text-foreground-muted">
-                {pCopy.goalBriefingNextReminder}
-              </Text>
-              <Text numberOfLines={1} className="mt-0.5 font-t3-medium text-xs text-foreground">
-                {briefing.upcomingReminderAt
-                  ? format(briefing.upcomingReminderAt)
-                  : (reminder ?? pCopy.goalBriefingNoReminder)}
-              </Text>
-            </View>
-          </View>
-          {briefing.evidence.length > 0 ? (
-            <Text className="text-xs text-foreground-secondary">
-              {pCopy.goalBriefingLatestCheck}
-              {briefing.checkedAt ? ` (${format(briefing.checkedAt)})` : ""}:{" "}
-              {briefing.evidence
-                .map((ev) =>
-                  ev.kind === "children"
-                    ? `${tCopy.children} ${ev.completed}/${ev.total}`
-                    : ev.count !== undefined
-                      ? `${tCopy[ev.kind]} ${ev.count}`
-                      : tCopy[ev.kind],
-                )
-                .join(" · ")}
-            </Text>
-          ) : null}
-          <View className="gap-1 border-t border-border-subtle pt-2">
-            <View className="flex-row flex-wrap items-center justify-between gap-2">
-              <Text className="text-2xs font-t3-medium text-foreground-muted">
-                {pCopy.goalBriefingLinkedWorkers} ({briefing.linkedTasks.total})
-              </Text>
-              {briefing.linkedTasks.total > 0 ? (
-                <Text className="text-2xs text-foreground-muted tabular-nums">
-                  {briefing.linkedTasks.active} {pCopy.goalBriefingActiveTasks} ·{" "}
-                  {briefing.linkedTasks.completed} {pCopy.goalBriefingDoneTasks}
-                  {briefing.linkedTasks.waiting > 0
-                    ? ` · ${briefing.linkedTasks.waiting} ${pCopy.goalBriefingWaitingTasks}`
-                    : ""}
-                  {briefing.linkedTasks.failed > 0
-                    ? ` · ${briefing.linkedTasks.failed} ${pCopy.goalBriefingFailedTasks}`
-                    : ""}
+              {briefing.verdict === "completed" ? (
+                <Text className="text-xs font-t3-medium text-foreground-secondary">
+                  {pCopy.goalBriefingCompleted}
                 </Text>
-              ) : null}
+              ) : briefing.verdict === "unchecked" ? (
+                <Text className="text-xs text-foreground-muted">{pCopy.goalBriefingUnchecked}</Text>
+              ) : (
+                <GoalProgressBadge progress={briefing.verdict} />
+              )}
             </View>
-            {briefing.linkedTasks.recent.length === 0 ? (
-              <Text className="text-xs text-foreground-muted">{pCopy.goalBriefingNoTasks}</Text>
-            ) : (
-              briefing.linkedTasks.recent.map((task) => (
-                <View key={task.id} className="flex-row items-center justify-between gap-2 py-0.5">
-                  <Text numberOfLines={1} className="min-w-0 flex-1 text-xs text-foreground">
-                    {task.workerName ? `@${task.workerName} · ` : ""}
-                    {task.title}
+            <View className="flex-row gap-2">
+              <View className="min-w-0 flex-1 rounded-xl bg-subtle px-2.5 py-2">
+                <Text className="text-2xs text-foreground-muted">{pCopy.goalBriefingSubgoals}</Text>
+                <Text className="mt-0.5 font-t3-semibold text-xs tabular-nums text-foreground">
+                  {briefing.subgoals.total > 0
+                    ? `${briefing.subgoals.done} / ${briefing.subgoals.total} (${briefing.subgoals.percent}%)`
+                    : "0 / 0"}
+                </Text>
+              </View>
+              <View className="min-w-0 flex-1 rounded-xl bg-subtle px-2.5 py-2">
+                <Text className="text-2xs text-foreground-muted">
+                  {pCopy.goalBriefingNextReminder}
+                </Text>
+                <Text numberOfLines={1} className="mt-0.5 font-t3-medium text-xs text-foreground">
+                  {briefing.upcomingReminderAt
+                    ? format(briefing.upcomingReminderAt)
+                    : (reminder ?? pCopy.goalBriefingNoReminder)}
+                </Text>
+              </View>
+            </View>
+            {briefing.evidence.length > 0 ? (
+              <Text className="text-xs text-foreground-secondary">
+                {pCopy.goalBriefingLatestCheck}
+                {briefing.checkedAt ? ` (${format(briefing.checkedAt)})` : ""}:{" "}
+                {briefing.evidence
+                  .map((ev) =>
+                    ev.kind === "children"
+                      ? `${tCopy.children} ${ev.completed}/${ev.total}`
+                      : ev.count !== undefined
+                        ? `${tCopy[ev.kind]} ${ev.count}`
+                        : tCopy[ev.kind],
+                  )
+                  .join(" · ")}
+              </Text>
+            ) : null}
+            <View className="gap-1 border-t border-border-subtle pt-2">
+              <View className="flex-row flex-wrap items-center justify-between gap-2">
+                <Text className="text-2xs font-t3-medium text-foreground-muted">
+                  {pCopy.goalBriefingLinkedWorkers} ({briefing.linkedTasks.total})
+                </Text>
+                {briefing.linkedTasks.total > 0 ? (
+                  <Text className="text-2xs text-foreground-muted tabular-nums">
+                    {briefing.linkedTasks.active} {pCopy.goalBriefingActiveTasks} ·{" "}
+                    {briefing.linkedTasks.completed} {pCopy.goalBriefingDoneTasks}
+                    {briefing.linkedTasks.waiting > 0
+                      ? ` · ${briefing.linkedTasks.waiting} ${pCopy.goalBriefingWaitingTasks}`
+                      : ""}
+                    {briefing.linkedTasks.failed > 0
+                      ? ` · ${briefing.linkedTasks.failed} ${pCopy.goalBriefingFailedTasks}`
+                      : ""}
                   </Text>
-                  <Text className="shrink-0 text-2xs text-foreground-muted">
-                    {pavraTaskStatusLabel(task.status, m)}
-                  </Text>
-                </View>
-              ))
-            )}
+                ) : null}
+              </View>
+              {briefing.linkedTasks.recent.length === 0 ? (
+                <Text className="text-xs text-foreground-muted">{pCopy.goalBriefingNoTasks}</Text>
+              ) : (
+                briefing.linkedTasks.recent.map((task) => (
+                  <View
+                    key={task.id}
+                    className="flex-row items-center justify-between gap-2 py-0.5"
+                  >
+                    <Text numberOfLines={1} className="min-w-0 flex-1 text-xs text-foreground">
+                      {task.workerName ? `${task.workerName} · ` : ""}
+                      {task.title}
+                    </Text>
+                    <Text className="shrink-0 text-2xs text-foreground-muted">
+                      {pavraTaskStatusLabel(task.status, m)}
+                    </Text>
+                  </View>
+                ))
+              )}
+            </View>
           </View>
-        </View>
+        )}
 
         <View
           className="gap-3 rounded-2xl border p-4"

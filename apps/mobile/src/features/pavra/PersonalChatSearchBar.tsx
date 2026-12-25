@@ -1,33 +1,28 @@
 import { useAtomValue } from "@effect/atom-react";
 import { assistantMessages } from "@t3tools/client-runtime/pavra/workspace";
-import { MessageId, type ScopedThreadRef } from "@t3tools/contracts";
+import { NonNegativeInt, type ScopedThreadRef } from "@t3tools/contracts";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
-import { useMessages } from "gt-react-native";
-import { useState } from "react";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { useGT, useMessages } from "gt-react-native";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { useEnvironmentServerConfig } from "../../state/entities";
+import { orchestrationEnvironment } from "../../state/orchestration";
 import { environmentThreadDetails } from "../../state/threads";
-import { requestThreadMessageJump } from "../threads/threadMessageJump";
+import {
+  clearThreadMessageHighlight,
+  highlightThreadMessage,
+  requestThreadMessageJump,
+} from "../threads/threadMessageJump";
+import { resolveMobileChatSearchState, stepMobileSearchIndex } from "./personalChatSearch.logic";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
-interface SearchMatch {
-  readonly messageId: MessageId;
-  readonly snippet: string;
-}
-
-function buildSnippet(text: string, query: string): string {
-  const clean = text.replace(/\s+/gu, " ").trim();
-  const idx = clean.toLowerCase().indexOf(query.toLowerCase());
-  if (idx < 0 || clean.length <= 120) return clean.slice(0, 120);
-  const start = Math.max(0, idx - 32);
-  const end = Math.min(clean.length, start + 120);
-  return `${start > 0 ? "…" : ""}${clean.slice(start, end)}${end < clean.length ? "…" : ""}`;
-}
+const idleSearchAtom = Atom.make(AsyncResult.initial<never, never>());
 
 export function PersonalChatSearchBar({
   threadRef,
@@ -36,39 +31,94 @@ export function PersonalChatSearchBar({
   readonly threadRef: ScopedThreadRef;
   readonly onClose: () => void;
 }) {
+  const gt = useGT();
   const m = useMessages();
   const pcopy = pavraProactiveCopy(m);
   const copy = pavraWorkspaceCopy(m);
   const theme = usePersonalChatTheme();
+  const serverConfig = useEnvironmentServerConfig(threadRef.environmentId);
+  const serverSupportsFind = serverConfig?.threadFind === true;
   const rows = useAtomValue(environmentThreadDetails.visibleTurnItemsAtom(threadRef));
   const messages = assistantMessages(rows);
   const threadKey = scopedThreadKey(threadRef.environmentId, threadRef.threadId);
 
   const [query, setQuery] = useState("");
-  const [matchIndex, setMatchIndex] = useState(0);
+  const [requestedIndex, setRequestedIndex] = useState(0);
+  const lastJumpedKeyRef = useRef<string | null>(null);
 
   const trimmed = query.trim();
-  const matches: SearchMatch[] = trimmed
-    ? messages
-        .filter((msg) => countThreadSearchOccurrences(msg.text, trimmed) > 0)
-        .map((msg) => ({
-          messageId: MessageId.make(msg.id),
-          snippet: buildSnippet(msg.text, trimmed),
-        }))
-    : [];
+  const serverFindAtom =
+    serverSupportsFind && trimmed.length > 0
+      ? orchestrationEnvironment.threadFind({
+          environmentId: threadRef.environmentId,
+          input: {
+            threadId: threadRef.threadId,
+            query: trimmed.slice(0, 200),
+            index: NonNegativeInt.make(Math.max(0, requestedIndex)),
+          },
+        })
+      : idleSearchAtom;
+  const serverFindResult = useAtomValue(serverFindAtom);
 
-  const boundedIndex = matches.length > 0 ? Math.min(matchIndex, matches.length - 1) : 0;
-  const activeMatch = matches[boundedIndex] ?? null;
+  const searchState = resolveMobileChatSearchState({
+    query,
+    requestedIndex,
+    serverSupported: serverSupportsFind,
+    serverState:
+      serverFindResult._tag === "Success"
+        ? {
+            _tag: "Success",
+            waiting: serverFindResult.waiting,
+            value: serverFindResult.value,
+          }
+        : serverFindResult._tag === "Failure"
+          ? { _tag: "Failure" }
+          : { _tag: "Initial" },
+    localMessages: messages,
+  });
 
-  const jumpTo = (nextIndex: number) => {
-    if (matches.length === 0) return;
-    const wrapped = (nextIndex + matches.length) % matches.length;
-    setMatchIndex(wrapped);
-    const target = matches[wrapped];
-    if (target) {
-      requestThreadMessageJump(threadKey, target.messageId);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Jump and highlight when the resolved active match changes, and clear highlight on close/unmount.
+  useEffect(() => {
+    const targetId = searchState.activeMessageId;
+    if (!trimmed || !targetId) {
+      lastJumpedKeyRef.current = null;
+      return;
+    }
+    const jumpKey = `${trimmed}:${searchState.activeIndex}:${targetId}`;
+    if (lastJumpedKeyRef.current === jumpKey) return;
+    lastJumpedKeyRef.current = jumpKey;
+    requestThreadMessageJump(threadKey, targetId);
+    highlightThreadMessage(threadKey, targetId);
+  }, [searchState.activeIndex, searchState.activeMessageId, threadKey, trimmed]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear active search highlight when closing search or switching threads.
+  useEffect(() => {
+    return () => {
+      clearThreadMessageHighlight(threadKey);
+    };
+  }, [threadKey]);
+
+  const jumpDelta = (delta: number) => {
+    if (searchState.totalMatches === 0) return;
+    const nextIndex = stepMobileSearchIndex(
+      searchState.activeIndex,
+      delta,
+      searchState.totalMatches,
+    );
+    setRequestedIndex(nextIndex);
+    // Even with a single match (nextIndex === activeIndex), re-jump and pulse highlight.
+    if (nextIndex === searchState.activeIndex && searchState.activeMessageId) {
+      requestThreadMessageJump(threadKey, searchState.activeMessageId);
+      highlightThreadMessage(threadKey, searchState.activeMessageId);
     }
   };
+
+  const handleClose = () => {
+    clearThreadMessageHighlight(threadKey);
+    onClose();
+  };
+
+  const hasMatches = searchState.totalMatches > 0;
 
   return (
     <View
@@ -78,9 +128,9 @@ export function PersonalChatSearchBar({
         borderBottomColor: theme.controlBorder,
       }}
     >
-      <View className="flex-row items-center gap-2">
+      <View className="flex-row items-center gap-1">
         <View
-          className="min-h-10 flex-1 flex-row items-center gap-2 rounded-full border px-3"
+          className="min-h-11 flex-1 flex-row items-center gap-2 rounded-full border px-3"
           style={{
             backgroundColor: theme.controlFill,
             borderColor: theme.controlBorder,
@@ -99,60 +149,69 @@ export function PersonalChatSearchBar({
             value={query}
             onChangeText={(next) => {
               setQuery(next);
-              setMatchIndex(0);
-              const q = next.trim();
-              if (!q) return;
-              const first = messages.find((msg) => countThreadSearchOccurrences(msg.text, q) > 0);
-              if (first) requestThreadMessageJump(threadKey, MessageId.make(first.id));
+              setRequestedIndex(0);
+              lastJumpedKeyRef.current = null;
+              if (!next.trim()) clearThreadMessageHighlight(threadKey);
             }}
-            onSubmitEditing={() => jumpTo(boundedIndex + 1)}
-            className="min-h-9 flex-1 text-sm text-foreground"
+            onSubmitEditing={() => jumpDelta(1)}
+            className="min-h-10 flex-1 text-sm text-foreground"
           />
           {trimmed.length > 0 ? (
             <Text className="text-xs text-foreground-muted tabular-nums">
-              {matches.length > 0
-                ? `${boundedIndex + 1} / ${matches.length}`
-                : pcopy.searchNoMatches}
+              {hasMatches
+                ? `${searchState.activeIndex + 1} / ${searchState.totalMatches}`
+                : searchState.searching
+                  ? gt`Searching…`
+                  : pcopy.searchNoMatches}
             </Text>
           ) : null}
         </View>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={pcopy.previousMatch}
-          disabled={matches.length < 2}
-          onPress={() => jumpTo(boundedIndex - 1)}
-          className="h-9 w-9 items-center justify-center rounded-full active:opacity-60"
-          style={{ opacity: matches.length < 2 ? 0.35 : 1 }}
+          accessibilityState={{ disabled: !hasMatches }}
+          disabled={!hasMatches}
+          hitSlop={4}
+          onPress={() => jumpDelta(-1)}
+          className="h-11 w-11 items-center justify-center rounded-full active:opacity-60"
+          style={{ opacity: hasMatches ? 1 : 0.35 }}
         >
-          <SymbolView name="chevron.up" size={15} tintColorClassName="accent-foreground" />
+          <SymbolView name="chevron.up" size={16} tintColorClassName="accent-foreground" />
         </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={pcopy.nextMatch}
-          disabled={matches.length < 2}
-          onPress={() => jumpTo(boundedIndex + 1)}
-          className="h-9 w-9 items-center justify-center rounded-full active:opacity-60"
-          style={{ opacity: matches.length < 2 ? 0.35 : 1 }}
+          accessibilityState={{ disabled: !hasMatches }}
+          disabled={!hasMatches}
+          hitSlop={4}
+          onPress={() => jumpDelta(1)}
+          className="h-11 w-11 items-center justify-center rounded-full active:opacity-60"
+          style={{ opacity: hasMatches ? 1 : 0.35 }}
         >
-          <SymbolView name="chevron.down" size={15} tintColorClassName="accent-foreground" />
+          <SymbolView name="chevron.down" size={16} tintColorClassName="accent-foreground" />
         </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={copy.close}
-          onPress={onClose}
-          className="h-9 w-9 items-center justify-center rounded-full active:opacity-60"
+          hitSlop={4}
+          onPress={handleClose}
+          className="h-11 w-11 items-center justify-center rounded-full active:opacity-60"
         >
-          <SymbolView name="xmark" size={15} tintColorClassName="accent-foreground-secondary" />
+          <SymbolView name="xmark" size={16} tintColorClassName="accent-foreground-secondary" />
         </Pressable>
       </View>
-      {activeMatch ? (
+      {searchState.activeSnippet && searchState.activeMessageId ? (
         <Pressable
           accessibilityRole="button"
-          onPress={() => requestThreadMessageJump(threadKey, activeMatch.messageId)}
+          onPress={() => {
+            if (!searchState.activeMessageId) return;
+            requestThreadMessageJump(threadKey, searchState.activeMessageId);
+            highlightThreadMessage(threadKey, searchState.activeMessageId);
+          }}
           className="px-2 py-0.5 active:opacity-70"
         >
           <Text numberOfLines={1} className="text-xs text-foreground-secondary">
-            {activeMatch.snippet}
+            {searchState.activeSnippet}
           </Text>
         </Pressable>
       ) : null}

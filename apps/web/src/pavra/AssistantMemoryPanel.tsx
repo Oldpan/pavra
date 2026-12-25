@@ -1,13 +1,15 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { isPavraMemorySupported } from "@t3tools/client-runtime/pavra/capabilities";
 import {
   buildRetrievalDraft,
   evidenceToPavraSource,
-  isPavraMemorySupported,
   memoryActorLabel,
   memoryClaimKindLabel,
   memoryDreamOutcomeLabel,
+  memoryEvidenceSourceLabel,
   memoryForgetLocationLabel,
+  memoryVersionStatsLabel,
   toggleForgetTargetId,
   toRetrievalConfigInput,
   type RetrievalConfigDraft,
@@ -72,10 +74,12 @@ export function AssistantMemoryPanel({
   session,
   timestampFormat,
   initialExpanded = false,
+  focusToken,
 }: {
   readonly session: AssistantSession;
   readonly timestampFormat: TimestampFormat;
   readonly initialExpanded?: boolean;
+  readonly focusToken?: number;
 }) {
   const { environments } = useEnvironments();
   const serverConfig = environments.find(
@@ -84,13 +88,18 @@ export function AssistantMemoryPanel({
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
-  if (!allowed || !isPavraMemorySupported(serverConfig)) return null;
+  const supported =
+    session.memorySupported !== undefined
+      ? session.memorySupported
+      : isPavraMemorySupported(serverConfig);
+  if (!allowed || !supported) return null;
   return (
     <AuthorizedMemoryPanel
       key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
       session={session}
       timestampFormat={timestampFormat}
       initialExpanded={initialExpanded}
+      {...(focusToken !== undefined ? { focusToken } : {})}
     />
   );
 }
@@ -99,10 +108,12 @@ function AuthorizedMemoryPanel({
   session,
   timestampFormat,
   initialExpanded,
+  focusToken,
 }: {
   readonly session: AssistantSession;
   readonly timestampFormat: TimestampFormat;
   readonly initialExpanded: boolean;
+  readonly focusToken?: number;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -119,11 +130,24 @@ function AuthorizedMemoryPanel({
     reportFailure: false,
   });
 
-  const [expanded, setExpanded] = useState(initialExpanded);
+  const [lastFocusToken, setLastFocusToken] = useState(focusToken ?? 0);
+  const [expanded, setExpanded] = useState(
+    initialExpanded || (focusToken !== undefined && focusToken > 0),
+  );
+  if (focusToken !== undefined && focusToken > 0 && focusToken !== lastFocusToken) {
+    setLastFocusToken(focusToken);
+    setExpanded(true);
+  }
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [retrievalOpen, setRetrievalOpen] = useState(false);
+  const [claimsLimit, setClaimsLimit] = useState(16);
   const [busy, setBusy] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [testingRetrieval, setTestingRetrieval] = useState(false);
   const inFlightRef = useRef(false);
+  const pauseInFlightRef = useRef(false);
+  const testInFlightRef = useRef(false);
 
   const [forgetQuery, setForgetQuery] = useState("");
   const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
@@ -163,7 +187,18 @@ function AuthorizedMemoryPanel({
   };
 
   const handleTogglePaused = async (paused: boolean) => {
-    await send({ action: "setPaused", threadId: session.threadRef.threadId, paused });
+    if (pauseInFlightRef.current || pauseBusy) return;
+    pauseInFlightRef.current = true;
+    setPauseBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: { action: "setPaused", threadId: session.threadRef.threadId, paused },
+    });
+    pauseInFlightRef.current = false;
+    setPauseBusy(false);
+    if (outcome._tag !== "Success") {
+      toastManager.add({ type: "error", title: wcopy.saveError });
+    }
   };
 
   const handleStartCleanSession = () => {
@@ -250,7 +285,7 @@ function AuthorizedMemoryPanel({
       } else {
         setRollbackTarget(null);
         setVersionPreview(null);
-        toastManager.add({ type: "success", title: copy.actorRollback });
+        toastManager.add({ type: "success", title: copy.memoryRestoredToast });
       }
     }
   };
@@ -285,26 +320,38 @@ function AuthorizedMemoryPanel({
     });
     if (res?.kind === "state") {
       setRetrievalDraft(null);
-      toastManager.add({ type: "success", title: copy.saveRetrieval });
+      toastManager.add({ type: "success", title: copy.retrievalSavedToast });
     }
   };
 
   const handleTestRetrieval = async () => {
-    if (!activeRetrievalDraft) return;
-    const res = await send({
-      action: "testRetrievalAdapter",
-      threadId: session.threadRef.threadId,
-      target: "both",
-      overrideConfig: toRetrievalConfigInput(activeRetrievalDraft),
+    if (!activeRetrievalDraft || testInFlightRef.current || testingRetrieval) return;
+    testInFlightRef.current = true;
+    setTestingRetrieval(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "testRetrievalAdapter",
+        threadId: session.threadRef.threadId,
+        target: "both",
+        overrideConfig: toRetrievalConfigInput(activeRetrievalDraft),
+      },
     });
-    if (res?.kind === "retrievalTest") {
-      setRetrievalTest(res.result);
+    testInFlightRef.current = false;
+    setTestingRetrieval(false);
+    if (outcome._tag !== "Success") {
+      toastManager.add({ type: "error", title: wcopy.saveError });
+      return;
+    }
+    if (outcome.value.kind === "retrievalTest") {
+      setRetrievalTest(outcome.value.result);
     }
   };
 
   const panelId = `${idPrefix}-memory-panel`;
   const pauseSwitchId = `${idPrefix}-memory-pause`;
   const pendingConflictsCount = snapshot?.conflicts.length ?? 0;
+  const activeClaims = snapshot ? snapshot.claims.filter((c) => c.status === "active") : [];
 
   return (
     <div className="mb-4 rounded-2xl border border-border/75 bg-muted/20">
@@ -319,7 +366,7 @@ function AuthorizedMemoryPanel({
         <span className="min-w-0 flex-1 truncate text-sm font-medium">{copy.title}</span>
         {snapshot?.paused && (
           <Badge size="sm" variant="warning">
-            {copy.pauseMemory}
+            {copy.pausedState}
           </Badge>
         )}
         {pendingConflictsCount > 0 && (
@@ -337,25 +384,28 @@ function AuthorizedMemoryPanel({
       </button>
 
       {expanded && (
-        <div id={panelId} className="flex flex-col gap-4 border-t border-border/60 px-3.5 py-3.5">
+        <div
+          id={panelId}
+          className="flex flex-col divide-y divide-border/60 border-t border-border/60 px-3.5 py-1"
+        >
           {progress._tag === "Failure" ? (
-            <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+            <div role="alert" className="flex flex-wrap items-center gap-2 py-3 text-xs">
               <span className="min-w-0 flex-1 text-destructive-foreground">{wcopy.loadError}</span>
               <Button size="xs" variant="outline" onClick={retry}>
                 {wcopy.reload}
               </Button>
             </div>
           ) : !snapshot ? (
-            <p role="status" className="text-xs text-muted-foreground">
+            <p role="status" className="py-3 text-xs text-muted-foreground">
               {gt`Loading…`}
             </p>
           ) : (
             <>
-              <p className="text-xs leading-relaxed text-muted-foreground">{copy.subtitle}</p>
+              <div className="py-3">
+                <p className="text-xs leading-relaxed text-muted-foreground">{copy.subtitle}</p>
 
-              {/* Pause Memory Control */}
-              <div className="rounded-xl border border-border/70 bg-background/70 p-3">
-                <div className="flex items-center justify-between gap-3">
+                {/* Pause Memory Control */}
+                <div className="mt-3 flex items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <label
                       htmlFor={pauseSwitchId}
@@ -371,7 +421,7 @@ function AuthorizedMemoryPanel({
                   <Switch
                     id={pauseSwitchId}
                     checked={snapshot.paused}
-                    disabled={busy}
+                    disabled={pauseBusy}
                     onCheckedChange={(checked) => void handleTogglePaused(checked)}
                   />
                 </div>
@@ -394,7 +444,7 @@ function AuthorizedMemoryPanel({
               </div>
 
               {/* Dreaming Consolidation Panel */}
-              <div className="rounded-xl border border-border/70 bg-background/70 p-3">
+              <div className="py-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
@@ -462,7 +512,7 @@ function AuthorizedMemoryPanel({
                             />
                           </div>
                           <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
-                            <div className="rounded-md border border-border/60 bg-background/80 p-2">
+                            <div className="rounded-md bg-background/80 p-2">
                               <div className="mb-0.5 text-2xs font-medium text-muted-foreground">
                                 {copy.currentVersionLabel}
                               </div>
@@ -473,7 +523,7 @@ function AuthorizedMemoryPanel({
                                 {conflict.currentText || copy.emptyValue}
                               </p>
                             </div>
-                            <div className="rounded-md border border-info/35 bg-info/6 p-2">
+                            <div className="rounded-md bg-info/8 p-2">
                               <div className="mb-0.5 text-2xs font-medium text-info-foreground">
                                 {copy.candidateVersionLabel}
                               </div>
@@ -521,23 +571,9 @@ function AuthorizedMemoryPanel({
               </div>
 
               {/* Forget Search + Structured Learned Claims */}
-              <div className="rounded-xl border border-border/70 bg-background/70 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-sm font-medium text-foreground">
-                    {copy.claimsTitle} (
-                    {snapshot.claims.filter((c) => c.status === "active").length})
-                  </div>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() =>
-                      setEditingIndex({ baseRevision: snapshot.revision, draft: snapshot.content })
-                    }
-                  >
-                    <FileTextIcon aria-hidden />
-                    {copy.editIndexAction}
-                  </Button>
+              <div className="py-3">
+                <div className="text-sm font-medium text-foreground">
+                  {copy.claimsTitle} ({activeClaims.length})
                 </div>
 
                 <form
@@ -569,7 +605,7 @@ function AuthorizedMemoryPanel({
                 {forgetReceipt && (
                   <div
                     role="status"
-                    className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs"
+                    className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2 text-xs"
                   >
                     <span className="min-w-0 flex-1 text-muted-foreground">
                       {copy.forgetProviderNotice}
@@ -580,14 +616,12 @@ function AuthorizedMemoryPanel({
                   </div>
                 )}
 
-                {snapshot.claims.filter((c) => c.status === "active").length === 0 ? (
+                {activeClaims.length === 0 ? (
                   <p className="mt-3 text-xs text-muted-foreground">{copy.noClaims}</p>
                 ) : (
-                  <ul className="mt-2.5 m-0 list-none divide-y divide-border/60 p-0">
-                    {snapshot.claims
-                      .filter((claim) => claim.status === "active")
-                      .slice(0, 20)
-                      .map((claim) => (
+                  <>
+                    <ul className="mt-2.5 m-0 list-none divide-y divide-border/60 p-0">
+                      {activeClaims.slice(0, claimsLimit).map((claim) => (
                         <li key={claim.claimId} className="py-2.5 first:pt-1 last:pb-0">
                           <div className="flex flex-wrap items-center gap-1.5 text-xs">
                             <Badge size="sm" variant="secondary">
@@ -628,16 +662,28 @@ function AuthorizedMemoryPanel({
                           </div>
                         </li>
                       ))}
-                  </ul>
+                    </ul>
+                    {activeClaims.length > claimsLimit && (
+                      <div className="mt-2">
+                        <Button
+                          size="xs"
+                          variant="ghost-muted"
+                          onClick={() => setClaimsLimit((current) => current + 16)}
+                        >
+                          {copy.showMoreMemories}
+                        </Button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
               {/* Version History & Rollback */}
-              <div className="rounded-xl border border-border/70 bg-background/70">
+              <div className="py-1.5">
                 <button
                   type="button"
                   aria-expanded={versionsOpen}
-                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-start text-xs font-medium hover:bg-accent/50"
+                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
                   onClick={() => setVersionsOpen(!versionsOpen)}
                 >
                   <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
@@ -654,7 +700,7 @@ function AuthorizedMemoryPanel({
                   />
                 </button>
                 {versionsOpen && (
-                  <div className="border-t border-border/60 px-3 py-2.5">
+                  <div className="px-1.5 pt-1 pb-2">
                     {snapshot.versions.length === 0 ? (
                       <p className="text-xs text-muted-foreground">{copy.noVersions}</p>
                     ) : (
@@ -673,7 +719,7 @@ function AuthorizedMemoryPanel({
                                 />
                               </div>
                               <span className="tabular-nums text-muted-foreground">
-                                {ver.lineCount}L · {ver.charCount}c
+                                {memoryVersionStatsLabel(ver.lineCount, ver.charCount, copy)}
                               </span>
                             </div>
                             <p className="mt-1 text-foreground/90 wrap-anywhere">{ver.summary}</p>
@@ -707,12 +753,53 @@ function AuthorizedMemoryPanel({
                 )}
               </div>
 
+              {/* Advanced: Raw memory notes editor (collapsed by default) */}
+              <div className="py-1.5">
+                <button
+                  type="button"
+                  aria-expanded={advancedOpen}
+                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
+                  onClick={() => setAdvancedOpen(!advancedOpen)}
+                >
+                  <FileTextIcon aria-hidden className="size-4 text-muted-foreground" />
+                  <span className="flex-1">{copy.advancedTitle}</span>
+                  <ChevronDownIcon
+                    aria-hidden
+                    className={cn(
+                      "size-3.5 text-muted-foreground transition-transform",
+                      !advancedOpen && "-rotate-90",
+                    )}
+                  />
+                </button>
+                {advancedOpen && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-1 pb-2 text-xs">
+                    <span className="min-w-0 flex-1 text-muted-foreground">
+                      {copy.editIndexTitle}
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() =>
+                        setEditingIndex({
+                          baseRevision: snapshot.revision,
+                          draft: snapshot.content,
+                        })
+                      }
+                    >
+                      <FileTextIcon aria-hidden />
+                      {copy.editIndexAction}
+                    </Button>
+                  </div>
+                )}
+              </div>
+
               {/* Optional Retrieval Settings (collapsed by default) */}
-              <div className="rounded-xl border border-border/70 bg-background/70">
+              <div className="py-1.5">
                 <button
                   type="button"
                   aria-expanded={retrievalOpen}
-                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-start text-xs font-medium hover:bg-accent/50"
+                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
                   onClick={() => setRetrievalOpen(!retrievalOpen)}
                 >
                   <Settings2Icon aria-hidden className="size-4 text-muted-foreground" />
@@ -720,6 +807,7 @@ function AuthorizedMemoryPanel({
                   <Badge
                     size="sm"
                     variant={
+                      snapshot.retrieval.healthStatus === "partial_degraded" ||
                       snapshot.retrieval.degradedToLexical
                         ? "warning"
                         : snapshot.retrieval.activeMode === "hybrid"
@@ -740,14 +828,19 @@ function AuthorizedMemoryPanel({
                   />
                 </button>
                 {retrievalOpen && activeRetrievalDraft && (
-                  <div className="flex flex-col gap-3 border-t border-border/60 px-3 py-3 text-xs">
+                  <div className="flex flex-col gap-3 px-1.5 pt-1.5 pb-2 text-xs">
                     <p className="leading-relaxed text-muted-foreground">{copy.retrievalHint}</p>
-                    {snapshot.retrieval.degradedToLexical && (
+                    {snapshot.retrieval.healthStatus === "partial_degraded" ? (
+                      <p role="status" className="text-warning-foreground">
+                        {copy.retrievalPartialDegraded}
+                        {snapshot.retrieval.lastError ? `: ${snapshot.retrieval.lastError}` : ""}
+                      </p>
+                    ) : snapshot.retrieval.degradedToLexical ? (
                       <p role="status" className="text-warning-foreground">
                         {copy.retrievalDegraded}
                         {snapshot.retrieval.lastError ? `: ${snapshot.retrieval.lastError}` : ""}
                       </p>
-                    )}
+                    ) : null}
 
                     {(["embedding", "rerank"] as const).map((kind) => {
                       const ep = activeRetrievalDraft[kind];
@@ -759,7 +852,7 @@ function AuthorizedMemoryPanel({
                       return (
                         <div
                           key={kind}
-                          className="flex flex-col gap-2 rounded-lg border border-border/60 p-2.5"
+                          className="flex flex-col gap-2 border-t border-border/50 pt-2.5 first:border-t-0 first:pt-0"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-medium text-foreground">
@@ -798,6 +891,9 @@ function AuthorizedMemoryPanel({
                             <Input
                               size="sm"
                               type="password"
+                              autoComplete="new-password"
+                              data-1p-ignore="true"
+                              spellCheck={false}
                               placeholder={
                                 ep.hasApiKey && !ep.clearApiKey
                                   ? copy.apiKeySavedPlaceholder
@@ -826,7 +922,7 @@ function AuthorizedMemoryPanel({
                     })}
 
                     {retrievalTest && (
-                      <div className="rounded-lg border border-border/60 bg-muted/30 p-2 text-xs">
+                      <div className="rounded-lg bg-muted/40 p-2 text-xs">
                         {retrievalTest.embedding && (
                           <div>
                             {copy.embeddingSection}:{" "}
@@ -854,10 +950,10 @@ function AuthorizedMemoryPanel({
                       <Button
                         size="xs"
                         variant="outline"
-                        disabled={busy}
+                        disabled={busy || testingRetrieval}
                         onClick={() => void handleTestRetrieval()}
                       >
-                        {busy ? copy.testingConnection : copy.testConnection}
+                        {testingRetrieval ? copy.testingConnection : copy.testConnection}
                       </Button>
                       <Button
                         size="xs"
@@ -921,7 +1017,7 @@ function AuthorizedMemoryPanel({
                         className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs"
                       >
                         <span className="text-muted-foreground">
-                          {handle.sourceKind} ·{" "}
+                          {memoryEvidenceSourceLabel(handle.sourceKind, copy)} ·{" "}
                           <TimelineRowTimestamp
                             alwaysVisible
                             createdAt={handle.observedAt}

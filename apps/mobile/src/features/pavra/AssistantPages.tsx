@@ -248,6 +248,7 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
                 key={starter.id}
                 accessibilityRole="button"
                 accessibilityLabel={starter.label}
+                accessibilityState={{ selected: false }}
                 onPress={() => {
                   void Haptics.selectionAsync();
                   edit(
@@ -259,7 +260,7 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
                       : { type: "goal" },
                   );
                 }}
-                className="min-h-10 items-center justify-center rounded-full border px-3.5 py-2 active:opacity-70"
+                className="min-h-11 items-center justify-center rounded-full border px-3.5 py-2 active:opacity-70"
                 style={{
                   backgroundColor: theme.controlFill,
                   borderColor: theme.controlBorder,
@@ -275,11 +276,7 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
               <Button
                 tone="secondary"
                 label={pCopy.discussWithAssistant}
-                onPress={() =>
-                  session.draft?.(
-                    `${pCopy.starterDiscussTemplate} ${pCopy.starterHealth} / ${pCopy.starterCareer} / ${pCopy.starterLearning}`,
-                  )
-                }
+                onPress={() => session.draft?.(pCopy.starterDiscussNeutral)}
               />
             ) : null}
           </View>

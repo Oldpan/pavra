@@ -368,7 +368,9 @@ function JournalStreamInner({
           <Button size="compact" label={copy.reload} onPress={retryLoad} />
         </View>
       ) : null}
-      {tab === "feed" && journal?.feedBrief !== undefined ? (
+      {tab === "feed" &&
+      session.proactiveSupported !== false &&
+      journal?.feedBrief !== undefined ? (
         <View className="mb-3 flex-row flex-wrap items-center justify-between gap-2">
           <Button
             size="compact"
@@ -390,11 +392,17 @@ function JournalStreamInner({
                   ? pCopy.feedUpdatedStatus
                   : journal.feedBrief.lastResult === "paused"
                     ? pCopy.feedPausedStatus
-                    : journal.feedBrief.lastResult === "unavailable"
-                      ? pCopy.feedUnavailableStatus
-                      : journal.feedBrief.lastResult === "no_new_signal"
-                        ? pCopy.feedNoSignalStatus
-                        : null,
+                    : journal.feedBrief.lastResult === "auto_briefs_off"
+                      ? pCopy.feedAutoBriefsOffStatus
+                      : journal.feedBrief.lastResult === "cooldown"
+                        ? pCopy.feedCooldownStatus
+                        : journal.feedBrief.lastResult === "unavailable"
+                          ? pCopy.feedUnavailableStatus
+                          : journal.feedBrief.lastResult === "error"
+                            ? pCopy.feedErrorStatus
+                            : journal.feedBrief.lastResult === "no_new_signal"
+                              ? pCopy.feedNoSignalStatus
+                              : null,
                 journal.feedBrief.lastGeneratedAt
                   ? `${pCopy.lastGeneratedLabel}: ${format(journal.feedBrief.lastGeneratedAt)}`
                   : null,
@@ -409,6 +417,7 @@ function JournalStreamInner({
         <JournalPreferencesPanel
           key={`${session.threadRef.environmentId}:${session.threadRef.threadId}`}
           journal={journal}
+          proactiveSupported={session.proactiveSupported !== false}
           mutation={mutation}
           format={format}
         />
@@ -729,10 +738,12 @@ type FailedJournalAction = {
 
 function JournalPreferencesPanel({
   journal,
+  proactiveSupported = true,
   mutation,
   format,
 }: {
   readonly journal: PavraJournal;
+  readonly proactiveSupported?: boolean;
   readonly mutation: ReturnType<typeof useJournalMutation>;
   readonly format: (iso: string) => string;
 }) {
@@ -982,7 +993,7 @@ function JournalPreferencesPanel({
         />
       ) : null}
 
-      {journal.feedBrief !== undefined ? (
+      {proactiveSupported && journal.feedBrief !== undefined ? (
         <View className="gap-2 border-t border-border-subtle pt-3">
           <View className="flex-row items-baseline justify-between gap-2">
             <Text accessibilityRole="header" className="font-t3-semibold text-sm">

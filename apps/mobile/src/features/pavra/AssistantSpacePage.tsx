@@ -234,7 +234,7 @@ function PageContentRows({
   if (onEditSection) {
     const sections = pageSections(content);
     return (
-      <View className="gap-3">
+      <View className="gap-1">
         {total > 1 && (
           <View className="flex-row items-center gap-3 py-1">
             <View
@@ -251,23 +251,31 @@ function PageContentRows({
             </Text>
           </View>
         )}
-        {sections.map((section) => (
+        {sections.map((section, idx) => (
           <View
             key={section.id}
-            className="gap-2 rounded-2xl border p-3"
-            style={{ borderColor: theme.controlBorder }}
+            className={cn(
+              "flex-row items-start gap-2 py-2",
+              idx > 0 && "border-t border-border-subtle",
+            )}
           >
-            <View className="gap-1.5">{section.rows.map(renderRow)}</View>
-            <View className="flex-row justify-end">
-              <Button
-                size="compact"
-                tone="text"
-                icon="pencil"
-                disabled={disabled}
-                label={pCopy.editSection}
-                onPress={() => onEditSection(section)}
-              />
-            </View>
+            <View className="min-w-0 flex-1 gap-1.5">{section.rows.map(renderRow)}</View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                section.heading ? `${pCopy.editSection}: ${section.heading}` : pCopy.editSection
+              }
+              accessibilityState={{ disabled }}
+              disabled={disabled}
+              hitSlop={6}
+              onPress={() => onEditSection(section)}
+              className={cn(
+                "h-11 w-11 shrink-0 items-center justify-center rounded-full active:opacity-60",
+                disabled && "opacity-40",
+              )}
+            >
+              <SymbolView name="pencil" size={15} tintColorClassName="accent-foreground-muted" />
+            </Pressable>
           </View>
         ))}
       </View>
@@ -900,24 +908,33 @@ function SpacePageSheetInner({
                           );
                           const existing = getComposerDraftSnapshot(draftKey).text;
                           if (existing.trim().length > 0) {
-                            void Dialog.choose(pCopy.editSectionDraftTitle, [
-                              {
-                                text: pCopy.appendToDraft,
-                                onPress: () => {
-                                  appendComposerDraftText(draftKey, `\n\n${prompt}`);
-                                  onClose();
-                                  session.openChat(targetThreadId);
+                            Dialog.alert(
+                              pCopy.editSectionDraftTitle,
+                              pCopy.editSectionDraftMessage,
+                              [
+                                {
+                                  text: pCopy.appendToDraft,
+                                  onPress: () => {
+                                    appendComposerDraftText(draftKey, `\n\n${prompt}`);
+                                    onClose();
+                                    session.openChat(targetThreadId);
+                                  },
                                 },
-                              },
-                              {
-                                text: pCopy.replaceDraft,
-                                onPress: () => {
-                                  setComposerDraftText(draftKey, prompt);
-                                  onClose();
-                                  session.openChat(targetThreadId);
+                                {
+                                  text: pCopy.replaceDraft,
+                                  style: "destructive",
+                                  onPress: () => {
+                                    setComposerDraftText(draftKey, prompt);
+                                    onClose();
+                                    session.openChat(targetThreadId);
+                                  },
                                 },
-                              },
-                            ]);
+                                {
+                                  text: copy.cancel,
+                                  style: "cancel",
+                                },
+                              ],
+                            );
                             return;
                           }
                           setComposerDraftText(draftKey, prompt);

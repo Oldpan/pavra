@@ -233,20 +233,21 @@ export function SpacePagePreview({
               <div className="min-w-0 flex-1 flex flex-col gap-1">
                 {section.rows.map(renderRow)}
               </div>
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost-muted"
-                disabled={disabled}
-                aria-label={
-                  section.heading ? `${pcopy.editSection}: ${section.heading}` : pcopy.editSection
-                }
-                className="shrink-0"
-                onClick={() => onEditSection(section)}
-              >
-                <PencilIcon aria-hidden className="size-3" />
-                <span className="hidden sm:inline">{pcopy.editSection}</span>
-              </Button>
+              <span className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost-muted"
+                  disabled={disabled}
+                  aria-label={
+                    section.heading ? `${pcopy.editSection}: ${section.heading}` : pcopy.editSection
+                  }
+                  onClick={() => onEditSection(section)}
+                >
+                  <PencilIcon aria-hidden className="size-3" />
+                  <span className="hidden sm:inline">{pcopy.editSection}</span>
+                </Button>
+              </span>
             </div>
           </div>
         ))}
@@ -1010,7 +1011,7 @@ function SpacePageFullView({
                           </Button>
                           <Button
                             size="sm"
-                            variant="outline"
+                            variant="destructive-outline"
                             onClick={() =>
                               applySectionDraft(
                                 pendingSectionDraft.targetThreadId,

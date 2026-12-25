@@ -218,11 +218,7 @@ function Pages({
                     <Button
                       size="xs"
                       variant="ghost-muted"
-                      onClick={() =>
-                        session.draft?.(
-                          `${pcopy.starterDiscussTemplate} ${pcopy.starterHealth} / ${pcopy.starterCareer} / ${pcopy.starterLearning}`,
-                        )
-                      }
+                      onClick={() => session.draft?.(pcopy.starterDiscussNeutral)}
                     >
                       <MessageCircleIcon aria-hidden />
                       {pcopy.discussWithAssistant}
@@ -326,6 +322,7 @@ function Pages({
                     session={session}
                     timestampFormat={timestampFormat}
                     initialExpanded={openMemory}
+                    {...(openMemory && pageFocus ? { focusToken: pageFocus.token } : {})}
                   />
                 )}
                 {activeSection === "files" && session.journalSupported === true && (

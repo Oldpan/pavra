@@ -64,11 +64,13 @@ export function buildPreferencesChange(
 export function AssistantJournalPreferences({
   journal,
   busy,
+  proactiveSupported = true,
   timestampFormat,
   onUpdate,
 }: {
   readonly journal: PavraJournal;
   readonly busy: boolean;
+  readonly proactiveSupported?: boolean;
   readonly timestampFormat: TimestampFormat;
   readonly onUpdate: (revision: string, change: PavraJournalChange) => Promise<boolean>;
 }) {
@@ -318,7 +320,7 @@ export function AssistantJournalPreferences({
           />
         )}
 
-        {journal.feedBrief !== undefined && (
+        {proactiveSupported && journal.feedBrief !== undefined && (
           <div className="border-t border-border/70 pt-4">
             <div className="flex items-baseline justify-between gap-2">
               <h4 className="text-sm font-semibold text-foreground">{pcopy.feedBriefTitle}</h4>

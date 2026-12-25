@@ -344,7 +344,7 @@ function AuthorizedJournalFeedPage({
                   {copy.saved}
                 </Button>
               )}
-              {journal?.feedBrief !== undefined && (
+              {session.proactiveSupported !== false && journal?.feedBrief !== undefined && (
                 <Button
                   size="sm-multiline"
                   variant="outline"
@@ -384,6 +384,7 @@ function AuthorizedJournalFeedPage({
         </div>
 
         {tab === "feed" &&
+          session.proactiveSupported !== false &&
           journal?.feedBrief &&
           (journal.feedBrief.lastResult || journal.feedBrief.lastGeneratedAt) && (
             <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
@@ -393,9 +394,15 @@ function AuthorizedJournalFeedPage({
                     ? pcopy.feedUpdatedStatus
                     : journal.feedBrief.lastResult === "paused"
                       ? pcopy.feedPausedStatus
-                      : journal.feedBrief.lastResult === "unavailable"
-                        ? pcopy.feedUnavailableStatus
-                        : pcopy.feedNoSignalStatus}
+                      : journal.feedBrief.lastResult === "auto_briefs_off"
+                        ? pcopy.feedAutoBriefsOffStatus
+                        : journal.feedBrief.lastResult === "cooldown"
+                          ? pcopy.feedCooldownStatus
+                          : journal.feedBrief.lastResult === "unavailable"
+                            ? pcopy.feedUnavailableStatus
+                            : journal.feedBrief.lastResult === "error"
+                              ? pcopy.feedErrorStatus
+                              : pcopy.feedNoSignalStatus}
                 </span>
               )}
               {journal.feedBrief.lastGeneratedAt && (
@@ -432,6 +439,7 @@ function AuthorizedJournalFeedPage({
                 key={journal.threadId}
                 journal={journal}
                 busy={busy}
+                proactiveSupported={session.proactiveSupported !== false}
                 timestampFormat={timestampFormat}
                 onUpdate={submitUpdate}
               />

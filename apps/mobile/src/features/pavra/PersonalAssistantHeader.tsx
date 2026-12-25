@@ -30,6 +30,7 @@ import { useAssistantActions, useAssistantSession } from "./AssistantActions";
 import { useAssistantAttention } from "./useAssistantAttention";
 import { AssistantAvatar } from "./AssistantAvatar";
 import type { MobilePavraThreadMemoryTarget } from "./assistantTargets.logic";
+import { resolveMobileHeaderLayout } from "./personalChatSearch.logic";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
 export interface PersonalHeaderDevinAction {
@@ -131,6 +132,14 @@ export function PersonalAssistantHeader(props: {
     });
   }
 
+  const showSearchButton =
+    assistant?.showChatSearchButton === true && assistant.onToggleChatSearch !== undefined;
+  const headerLayout = resolveMobileHeaderLayout({
+    showSearchButton,
+    slotSize,
+    circleSize,
+  });
+
   const menuActions: MenuAction[] = [];
   if (isSideChat && assistant) {
     menuActions.push({
@@ -139,7 +148,7 @@ export function PersonalAssistantHeader(props: {
       image: "arrow.left",
     });
   }
-  if (assistant?.onToggleChatSearch) {
+  if (headerLayout.showSearchInMenu && assistant?.onToggleChatSearch) {
     menuActions.push({
       id: "pavra-header-search-chat",
       title: pcopy.searchChat,
@@ -273,9 +282,9 @@ export function PersonalAssistantHeader(props: {
           style={{ minHeight: toolbar.height }}
         >
           <View
-            className="items-start justify-center"
+            className="flex-row items-center justify-start gap-1"
             style={{
-              width: slotSize,
+              width: headerLayout.leftWidth,
               height: slotSize,
               alignSelf: compact ? "center" : "flex-start",
             }}
@@ -309,6 +318,37 @@ export function PersonalAssistantHeader(props: {
                 />
               </View>
             </Pressable>
+            {showSearchButton && isSideChat && assistant ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={pcopy.backToMainChat}
+                hitSlop={4}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  assistant.session.openChat(assistant.session.workspace.mainThreadId);
+                }}
+                className="items-center justify-center active:scale-95 active:opacity-70"
+                style={{ width: circleSize, height: circleSize }}
+              >
+                <View
+                  className="items-center justify-center rounded-full"
+                  style={{
+                    width: circleSize,
+                    height: circleSize,
+                    backgroundColor: personalTheme.controlFill,
+                    borderWidth: 1,
+                    borderColor: personalTheme.controlBorder,
+                  }}
+                >
+                  <SymbolView
+                    name="arrow.left"
+                    size={Math.max(15, iconSize - 2)}
+                    tintColorClassName="accent-foreground"
+                    type="monochrome"
+                  />
+                </View>
+              </Pressable>
+            ) : null}
           </View>
 
           <Animated.View
@@ -384,12 +424,12 @@ export function PersonalAssistantHeader(props: {
           <View
             className="flex-row items-center justify-end gap-1"
             style={{
-              minWidth: slotSize,
+              width: headerLayout.rightWidth,
               height: slotSize,
               alignSelf: compact ? "center" : "flex-start",
             }}
           >
-            {assistant?.onToggleChatSearch ? (
+            {showSearchButton && assistant?.onToggleChatSearch ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={pcopy.searchChat}

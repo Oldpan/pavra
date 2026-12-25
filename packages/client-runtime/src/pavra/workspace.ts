@@ -63,6 +63,8 @@ export interface AssistantSession {
   readonly tasksSupported?: boolean;
   readonly routinesSupported?: boolean;
   readonly deliveriesSupported?: boolean;
+  readonly proactiveSupported?: boolean;
+  readonly memorySupported?: boolean;
   /** Open the separate work review. No work is sent from a draft. */
   readonly openWork?: (draft?: WorkDraft) => void;
   readonly openGoal?: (id: string) => void;

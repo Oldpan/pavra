@@ -218,6 +218,7 @@ import { NativeScrollViewMarker } from "../../native/NativeScrollViewMarker";
 import Animated, { FadeIn, FadeInDown, type SharedValue } from "react-native-reanimated";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { highlightedThreadMessage, subscribeThreadMessageHighlight } from "./threadMessageJump";
 import {
   notifyClipboardWriteStart,
   subscribeClipboardWriteStart,
@@ -5007,12 +5008,18 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
               `${id}:${layout.radii.topLeft},${layout.radii.topRight},${layout.radii.bottomLeft},${layout.radii.bottomRight}:${layout.marginBottomPx}`,
           )
           .join(";")}`;
+  const highlightedMessageId = useSyncExternalStore(
+    subscribeThreadMessageHighlight,
+    () => highlightedThreadMessage(feedThreadKey),
+    () => null,
+  );
   const listExtraData = {
     appearance: listAppearanceData,
     personalTimestampKey,
     personalLayoutKey,
     gapRowsKey,
     gapLoading: gapSeamsByRow.size > 0 && historyLoading,
+    highlightedMessageId,
   };
   const onLoadGap = props.historyControls?.onLoadGap;
   const gapControls = (rowId: string | null) =>
@@ -5794,17 +5801,30 @@ const ThreadFeedContent = memo(function ThreadFeedContent(
               workspaceRoot: props.workspaceRoot,
               workflowOpening,
             });
+            const isSearchHighlighted =
+              highlightedMessageId !== null &&
+              threadFeedEntryMatchesSource(info.item, highlightedMessageId);
+            const wrappedEntry = isSearchHighlighted ? (
+              <View
+                testID="thread-search-highlight"
+                className="rounded-2xl border-2 border-primary/70 bg-primary/10 px-1 py-0.5"
+              >
+                {renderedEntry}
+              </View>
+            ) : (
+              renderedEntry
+            );
             if (personalUi && personalLayout !== null && info.item.type === "message") {
               return (
                 <PersonalSwipeTimestampRow
                   timestampLabel={formatSwipeClockTime(info.item.createdAt, locale, is24Hour)}
                   timestampColor={personalTheme.timestampColor}
                 >
-                  {renderedEntry}
+                  {wrappedEntry}
                 </PersonalSwipeTimestampRow>
               );
             }
-            return renderedEntry;
+            return wrappedEntry;
           })()}
           {props.worktreeSetup && info.index === setupAnchorIndex ? (
             <WorktreeSetupCard

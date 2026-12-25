@@ -13,6 +13,7 @@ export interface ButtonProps {
   readonly leading?: ReactNode;
   readonly onPress: () => void;
   readonly disabled?: boolean;
+  readonly selected?: boolean;
   readonly accessibilityHint?: string;
   readonly loading?: boolean;
   readonly tone?: "primary" | "secondary" | "danger" | "text" | "contrast";
@@ -36,7 +37,11 @@ export function Button(props: ButtonProps) {
       accessibilityRole="button"
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityHint={props.accessibilityHint}
-      accessibilityState={{ disabled, busy: Boolean(props.loading) }}
+      accessibilityState={{
+        disabled,
+        busy: Boolean(props.loading),
+        ...(props.selected !== undefined ? { selected: props.selected } : {}),
+      }}
       disabled={disabled}
       onPress={props.onPress}
       className={cn(

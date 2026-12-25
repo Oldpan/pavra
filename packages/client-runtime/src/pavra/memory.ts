@@ -3,24 +3,41 @@ import type {
   PavraMemoryActor,
   PavraMemoryClaimKind,
   PavraMemoryEvidenceHandle,
+  PavraMemoryEvidenceSourceKind,
   PavraMemoryForgetLocationKind,
   PavraRetrievalConfigInput,
   PavraRetrievalConfigPublic,
   PavraSource,
-  ServerConfig,
 } from "@t3tools/contracts";
 import type { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
+export { isPavraMemorySupported } from "./capabilities.ts";
 
 type MemoryCopy = ReturnType<typeof pavraMemoryCopy>;
 
-export function isPavraMemorySupported(
-  config: Pick<ServerConfig, "pavraMemory" | "pavraNode" | "pavraMachine"> | null | undefined,
-): boolean {
-  return (
-    config?.pavraMemory === true &&
-    config.pavraNode === undefined &&
-    config.pavraMachine?.role !== "member"
-  );
+export function memoryEvidenceSourceLabel(
+  sourceKind: PavraMemoryEvidenceSourceKind,
+  copy: MemoryCopy,
+): string {
+  switch (sourceKind) {
+    case "message":
+      return copy.evidenceSourceMessage;
+    case "note":
+      return copy.evidenceSourceNote;
+    case "task":
+      return copy.evidenceSourceTask;
+    case "memory":
+      return copy.evidenceSourceMemory;
+    case "summary":
+      return copy.evidenceSourceSummary;
+  }
+}
+
+export function memoryVersionStatsLabel(
+  lineCount: number,
+  charCount: number,
+  copy: MemoryCopy,
+): string {
+  return `${lineCount} ${copy.linesUnit} · ${charCount} ${copy.charsUnit}`;
 }
 
 export function memoryActorLabel(actor: PavraMemoryActor, copy: MemoryCopy): string {

@@ -1,4 +1,7 @@
-import { goalStarterCategories } from "@t3tools/client-runtime/pavra/goalStarters";
+import {
+  applyGoalStarterToDraft,
+  goalStarterCategories,
+} from "@t3tools/client-runtime/pavra/goalStarters";
 import {
   canScheduleGoal,
   createdChatId,
@@ -121,6 +124,9 @@ export function AssistantDrawer({
     unreadOnly: activeUnreadOnly,
     emptySearch,
   } = workspaceDrawerRows(workspace, spaceId, search, showArchived, unreadOnly);
+  if (unreadOnly && unreadChatCount === 0) {
+    setUnreadOnly(false);
+  }
   const inSideChat = threadRef.threadId !== workspace.mainThreadId;
   const edit = (editor: WorkspaceEditor) => {
     Keyboard.dismiss();
@@ -414,8 +420,9 @@ export function AssistantDrawer({
                             <Pressable
                               accessibilityRole="button"
                               accessibilityState={{ selected: activeUnreadOnly }}
+                              hitSlop={10}
                               onPress={() => setUnreadOnly(!activeUnreadOnly)}
-                              className="flex-row items-center gap-1 rounded-full border px-2.5 py-1 active:opacity-70"
+                              className="min-h-8 flex-row items-center gap-1 rounded-full border px-2.5 py-1 active:opacity-70"
                               style={{
                                 borderColor: activeUnreadOnly
                                   ? theme.foreground
@@ -633,6 +640,10 @@ export function AssistantEditor({
     } else setBusy(false);
   };
   const [selectedStarterId, setSelectedStarterId] = useState<string | null>(null);
+  const [appliedTemplate, setAppliedTemplate] = useState<{
+    readonly title: string;
+    readonly detail: string;
+  } | null>(null);
   const pcopy = pavraProactiveCopy(messages);
   const starters = goalStarterCategories(pcopy);
   const showGoalStarters =
@@ -668,10 +679,17 @@ export function AssistantEditor({
                       key={starter.id}
                       size="compact"
                       tone={selectedStarterId === starter.id ? "contrast" : "secondary"}
+                      selected={selectedStarterId === starter.id}
                       label={starter.label}
                       onPress={() => {
                         setSelectedStarterId(starter.id);
-                        setForm({ ...form, title: starter.title, detail: starter.detail });
+                        const { nextForm, nextTemplate } = applyGoalStarterToDraft(
+                          form,
+                          starter,
+                          appliedTemplate,
+                        );
+                        setForm(nextForm);
+                        setAppliedTemplate(nextTemplate);
                       }}
                     />
                   ))}

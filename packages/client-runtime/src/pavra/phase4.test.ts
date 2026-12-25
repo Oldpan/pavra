@@ -4,9 +4,16 @@ import {
   type PavraTaskSummary,
   type PavraWorkspace,
 } from "@t3tools/contracts";
+import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { describe, expect, it } from "vite-plus/test";
-import { goalStarterCategories } from "./goalStarters.ts";
+import {
+  isPavraMemorySupported,
+  isPavraProactiveSupported,
+  pavraHostCapabilities,
+} from "./capabilities.ts";
+import { applyGoalStarterToDraft, goalStarterCategories } from "./goalStarters.ts";
+import { memoryEvidenceSourceLabel, memoryVersionStatsLabel } from "./memory.ts";
 import { buildGoalProgressSummary, goalTrackingFor } from "./tracking.ts";
 import { workspaceDrawerRows, type AssistantSession } from "./workspace.ts";
 
@@ -233,5 +240,89 @@ describe("Pavra Phase 4 client helpers", () => {
     expect(onlyUnread.unreadChatCount).toBe(1);
     expect(onlyUnread.unreadOnly).toBe(true);
     expect(onlyUnread.chats.map((c) => c.threadId)).toEqual([sideUnread]);
+  });
+
+  it("centralizes pavraMemory and pavraProactive capability negotiation with legacy host fallback (Astra P3-22)", () => {
+    // Modern coordinator host with Phase 3 & Phase 4
+    expect(
+      pavraHostCapabilities({
+        pavraAssistant: true,
+        pavraWorkspace: true,
+        pavraJournal: true,
+        pavraMemory: true,
+        pavraProactive: true,
+      }),
+    ).toEqual({
+      assistant: true,
+      workspace: true,
+      journal: true,
+      memory: true,
+      proactive: true,
+    });
+
+    // Older 2.12/2.13 host lacking pavraMemory & pavraProactive
+    const legacy213 = {
+      pavraAssistant: true as const,
+      pavraWorkspace: true as const,
+      pavraJournal: true as const,
+    };
+    expect(isPavraMemorySupported(legacy213)).toBe(false);
+    expect(isPavraProactiveSupported(legacy213)).toBe(false);
+
+    // Member machine never advertises personal assistant memory/proactive
+    expect(
+      isPavraProactiveSupported({
+        pavraProactive: true,
+        pavraMachine: { role: "member" } as never,
+      }),
+    ).toBe(false);
+    expect(isPavraMemorySupported(null)).toBe(false);
+    expect(isPavraProactiveSupported(undefined)).toBe(false);
+  });
+
+  it("never overwrites user-typed goal fields when applying starter templates (Opus UI #7)", () => {
+    const copy = pavraProactiveCopy(identityResolve);
+    const starters = goalStarterCategories(copy);
+    const health = starters.find((s) => s.id === "health")!;
+    const career = starters.find((s) => s.id === "career")!;
+    const custom = starters.find((s) => s.id === "custom")!;
+
+    // Empty fields get prefilled.
+    const step1 = applyGoalStarterToDraft({ title: "", detail: "" }, health, null);
+    expect(step1.nextForm.title).toBe(health.title);
+    expect(step1.nextForm.detail).toBe(health.detail);
+
+    // Untouched template swaps cleanly to next category.
+    const step2 = applyGoalStarterToDraft(step1.nextForm, career, step1.nextTemplate);
+    expect(step2.nextForm.title).toBe(career.title);
+    expect(step2.nextForm.detail).toBe(career.detail);
+
+    // User-edited title is preserved while untouched detail still updates.
+    const step3 = applyGoalStarterToDraft(
+      { title: "My custom plan", detail: step2.nextForm.detail },
+      health,
+      step2.nextTemplate,
+    );
+    expect(step3.nextForm.title).toBe("My custom plan");
+    expect(step3.nextForm.detail).toBe(health.detail);
+
+    // Picking Custom clears only untouched template fields and preserves user edits.
+    const step4 = applyGoalStarterToDraft(
+      { title: "My custom plan", detail: step3.nextForm.detail },
+      custom,
+      step3.nextTemplate,
+    );
+    expect(step4.nextForm.title).toBe("My custom plan");
+    expect(step4.nextForm.detail).toBe("");
+  });
+
+  it("localizes memory evidence source kinds and version line/char stats (Opus UI #4)", () => {
+    const mcopy = pavraMemoryCopy(identityResolve);
+    expect(memoryEvidenceSourceLabel("message", mcopy)).toBe("Chat message");
+    expect(memoryEvidenceSourceLabel("note", mcopy)).toBe("Private note");
+    expect(memoryEvidenceSourceLabel("task", mcopy)).toBe("Task");
+    expect(memoryEvidenceSourceLabel("memory", mcopy)).toBe("Memory notes");
+    expect(memoryEvidenceSourceLabel("summary", mcopy)).toBe("Shared summary");
+    expect(memoryVersionStatsLabel(12, 420, mcopy)).toBe("12 lines · 420 chars");
   });
 });

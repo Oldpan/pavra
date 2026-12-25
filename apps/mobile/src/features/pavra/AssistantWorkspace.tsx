@@ -15,6 +15,7 @@ import IconBulb from "@tabler/icons-react-native/IconBulb";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconApps from "@tabler/icons-react-native/IconApps";
 import { isPavraTaskProgressSupported } from "@t3tools/client-runtime/pavra/taskProgress";
+import { pavraHostCapabilities } from "@t3tools/client-runtime/pavra/capabilities";
 import { visibleReminder, visibleGoalReminder } from "@t3tools/client-runtime/pavra/journal";
 import { visibleWatchAlert } from "@t3tools/client-runtime/pavra/tracking";
 import {
@@ -66,7 +67,10 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ThreadDetailScreenProps } from "../threads/ThreadDetailScreen";
-import { requestThreadMessageJump } from "../threads/threadMessageJump";
+import {
+  clearThreadMessageHighlight,
+  requestThreadMessageJump,
+} from "../threads/threadMessageJump";
 import { linkedThreadStep } from "../../lib/android-workspace-navigation";
 import {
   AssistantActionsContext,
@@ -186,19 +190,31 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const [openMemoryNonce, setOpenMemoryNonce] = useState(0);
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const { ref: draft, insert } = useAssistantDraft();
+  const hostCaps = pavraHostCapabilities(screen.serverConfig);
   const workspace =
     state._tag === "Success" && workspaceMatchesThread(state.value, threadId) ? state.value : null;
   const lastMarkedSeenRef = useRef<string | null>(null);
+  const markSeenInFlightRef = useRef<string | null>(null);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
   const currentSideChatSeenMarker =
-    focused && currentSideChat && !currentSideChat.archived && currentSideChat.unread === true
+    hostCaps.proactive &&
+    focused &&
+    currentSideChat &&
+    !currentSideChat.archived &&
+    currentSideChat.unread === true
       ? `${threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
       : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server once per activity timestamp.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server once per activity timestamp, retrying cleanly if an RPC fails.
   useEffect(() => {
     if (!workspace || !currentSideChat || !currentSideChatSeenMarker) return;
-    if (lastMarkedSeenRef.current === currentSideChatSeenMarker) return;
-    lastMarkedSeenRef.current = currentSideChatSeenMarker;
+    if (
+      lastMarkedSeenRef.current === currentSideChatSeenMarker ||
+      markSeenInFlightRef.current === currentSideChatSeenMarker
+    ) {
+      return;
+    }
+    let cancelled = false;
+    markSeenInFlightRef.current = currentSideChatSeenMarker;
     void update({
       environmentId,
       input: {
@@ -210,8 +226,27 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           ...(currentSideChat.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
         },
       },
+    }).then((outcome) => {
+      if (markSeenInFlightRef.current === currentSideChatSeenMarker) {
+        markSeenInFlightRef.current = null;
+      }
+      if (!cancelled && outcome._tag === "Success") {
+        lastMarkedSeenRef.current = currentSideChatSeenMarker;
+      }
     });
+    return () => {
+      cancelled = true;
+    };
   }, [currentSideChat, currentSideChatSeenMarker, environmentId, threadId, update, workspace]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear search highlight when switching threads or unmounting (PersonalWorkspace remounts per thread key).
+  useEffect(() => {
+    const key = scopedThreadKey(environmentId, threadId);
+    clearThreadMessageHighlight(key);
+    return () => {
+      clearThreadMessageHighlight(key);
+    };
+  }, [environmentId, threadId]);
   const hasActivity = workspace !== null && workspace.activity?.threadId === threadId;
   const hasTracking = workspace !== null && workspace.tracking?.threadId === threadId;
   const tasksSupported =
@@ -271,6 +306,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     if (next !== "chat") {
       Keyboard.dismiss();
       setChatSearchOpen(false);
+      clearThreadMessageHighlight(scopedThreadKey(environmentId, threadId));
     }
     setTab(next);
     if (next !== "feed") setOpenPreferencesNonce(0);
@@ -321,6 +357,8 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setSelectedTask(null);
     setSelectedGoalId(null);
     setActivitySheet(null);
+    setChatSearchOpen(false);
+    clearThreadMessageHighlight(scopedThreadKey(environmentId, threadId));
     show("chat");
     if (id === threadId) return;
     const target = { environmentId, threadId: id };
@@ -370,6 +408,8 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           canRetrieve,
         ...(canWork ? { routinesSupported: true, openWork } : {}),
         journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
+        proactiveSupported: hostCaps.proactive,
+        memorySupported: hostCaps.memory,
         tasksSupported,
         ...(hasTracking
           ? {
@@ -533,6 +573,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         familyChatSupported,
         openShareToFamily: familyChatSupported ? openShareToFamily : undefined,
         chatSearchOpen: tab === "chat" && chatSearchOpen,
+        showChatSearchButton: tab === "chat",
         onToggleChatSearch: () => {
           if (tab !== "chat") setTab("chat");
           setChatSearchOpen((open) => !open);

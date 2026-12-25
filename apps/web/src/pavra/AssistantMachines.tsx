@@ -364,8 +364,8 @@ export function AssistantMachinesView({
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      {workerHandoffMode !== undefined && (
-        <div className="rounded-xl border border-border/70 bg-muted/20 p-3">
+      {session.proactiveSupported !== false && workerHandoffMode !== undefined && (
+        <div className="border-b border-border/70 pb-3.5">
           <div className="text-xs font-medium text-foreground">{pcopy.handoffModeTitle}</div>
           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
             {pcopy.handoffModeHint}

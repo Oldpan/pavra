@@ -1,4 +1,5 @@
 import { computeAssistantTabBadges } from "@t3tools/client-runtime/pavra/assistantTabBadges";
+import { pavraHostCapabilities } from "@t3tools/client-runtime/pavra/capabilities";
 import { routineFailures, pendingReviewsForChat } from "@t3tools/client-runtime/pavra/workspace";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { isQuiet } from "@t3tools/client-runtime/pavra/journal";
@@ -55,6 +56,7 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { toastManager } from "~/components/ui/toast";
 import { cn } from "~/lib/utils";
+import { useEnvironments } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useNavigate } from "@tanstack/react-router";
@@ -144,6 +146,10 @@ function PersonalWorkspace({
   onSettings,
 }: Props) {
   const copy = pavraWorkspaceCopy(useMessages());
+  const { environments } = useEnvironments();
+  const hostCaps = pavraHostCapabilities(
+    environments.find((entry) => entry.environmentId === threadRef.environmentId)?.serverConfig,
+  );
   const registry = useContext(RegistryContext);
   const atom = projectEnvironment.pavraWorkspaceAtom(threadRef);
   const progress = useAtomValue(atom);
@@ -206,28 +212,51 @@ function PersonalWorkspace({
       ? progress.value
       : null;
   const lastMarkedSeenRef = useRef<string | null>(null);
+  const markSeenInFlightRef = useRef<string | null>(null);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadRef.threadId);
   const currentSideChatSeenMarker =
-    currentSideChat && !currentSideChat.archived && currentSideChat.unread === true
+    hostCaps.proactive &&
+    currentSideChat &&
+    !currentSideChat.archived &&
+    currentSideChat.unread === true
       ? `${threadRef.threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
       : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server once per activity timestamp.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server only when tab is visible and commit marker only after RPC succeeds.
   useEffect(() => {
     if (!workspace || !currentSideChat || !currentSideChatSeenMarker) return;
-    if (lastMarkedSeenRef.current === currentSideChatSeenMarker) return;
-    lastMarkedSeenRef.current = currentSideChatSeenMarker;
-    void update({
-      environmentId: threadRef.environmentId,
-      input: {
-        threadId: threadRef.threadId,
-        revision: workspace.revision,
-        change: {
-          action: "markChatSeen",
-          targetThreadId: threadRef.threadId,
-          ...(currentSideChat.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
+    const attemptMarkSeen = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (
+        lastMarkedSeenRef.current === currentSideChatSeenMarker ||
+        markSeenInFlightRef.current === currentSideChatSeenMarker
+      ) {
+        return;
+      }
+      markSeenInFlightRef.current = currentSideChatSeenMarker;
+      void update({
+        environmentId: threadRef.environmentId,
+        input: {
+          threadId: threadRef.threadId,
+          revision: workspace.revision,
+          change: {
+            action: "markChatSeen",
+            targetThreadId: threadRef.threadId,
+            ...(currentSideChat.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
+          },
         },
-      },
-    });
+      }).then((outcome) => {
+        if (markSeenInFlightRef.current === currentSideChatSeenMarker) {
+          markSeenInFlightRef.current = null;
+        }
+        if (outcome._tag === "Success") {
+          lastMarkedSeenRef.current = currentSideChatSeenMarker;
+        }
+      });
+    };
+    attemptMarkSeen();
+    if (typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", attemptMarkSeen);
+    return () => document.removeEventListener("visibilitychange", attemptMarkSeen);
   }, [
     currentSideChat,
     currentSideChatSeenMarker,
@@ -367,6 +396,8 @@ function PersonalWorkspace({
         ...(canWork ? { routinesSupported: true, openWork } : {}),
         journalSupported: journalSupported === true && canUseJournal,
         tasksSupported: tasksSupported && canReadTasks,
+        proactiveSupported: hostCaps.proactive,
+        memorySupported: hostCaps.memory,
         ...(hasTracking ? { openGoal } : {}),
         save,
         edit,

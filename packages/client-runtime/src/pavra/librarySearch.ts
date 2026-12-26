@@ -1,9 +1,11 @@
 import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+import type { PavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
 import type { PavraSource } from "@t3tools/contracts/pavraWorkspace";
+import { isSyntheticJournalMessageSource, resolveJournalItemPresentation } from "./briefing.ts";
 import {
   clipped,
   sourceKey,
@@ -55,6 +57,8 @@ export interface LibrarySearchInput {
   readonly messages: readonly AssistantMessage[];
   /** Only the task subscription for session.threadRef. */
   readonly tasks: readonly PavraTaskSummary[];
+  /** Optional localized proactive copy for starter/onboarding items. */
+  readonly pcopy?: PavraProactiveCopy;
 }
 
 function matchText(text: string, query: string, full: boolean) {
@@ -182,18 +186,32 @@ export function searchLibrary(
       for (const item of journal[kind]) {
         const source = item.source;
         if (source.kind === "message" && source.threadId !== threadId) continue;
+        const presentation = input.pcopy
+          ? resolveJournalItemPresentation(item, { pcopy: input.pcopy, fallbackWhy: "" })
+          : null;
+        const title = presentation ? presentation.title : item.title;
+        const detail = presentation ? presentation.detail : item.detail;
+        const syntheticSource =
+          presentation?.syntheticSource ?? isSyntheticJournalMessageSource(source);
         if (source.kind === "news") {
           const url = pavraNewsUrl(source.url);
           add(
             kind,
             item.id,
-            item.title,
-            item.detail + " · " + source.publisher,
+            title,
+            detail + " · " + source.publisher,
             item.updatedAt,
             url ? { kind: "news", url } : null,
           );
         } else {
-          add(kind, item.id, item.title, item.detail, item.updatedAt, { kind: "source", source });
+          add(
+            kind,
+            item.id,
+            title,
+            detail,
+            item.updatedAt,
+            syntheticSource ? null : { kind: "source", source },
+          );
         }
       }
     }

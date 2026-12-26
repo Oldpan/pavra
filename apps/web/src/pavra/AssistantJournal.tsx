@@ -153,9 +153,11 @@ function AuthorizedJournalFeedPage({
   const briefingEnabled = journal !== null && briefing !== undefined;
   const museSupported = session.museSupported === true;
   const museSupportedRef = useRef(museSupported);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest Muse capability visible to asynchronous toast callbacks so downgrades cannot open Muse-only dialogs.
+  const museCapabilityGenRef = useRef(0);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest Muse capability and generation visible to async callbacks so downgrades invalidate in-flight Muse actions and toasts.
   useEffect(() => {
     museSupportedRef.current = museSupported;
+    museCapabilityGenRef.current += 1;
   }, [museSupported]);
   const [prevMuseSupported, setPrevMuseSupported] = useState(museSupported);
   if (prevMuseSupported !== museSupported) {
@@ -163,6 +165,7 @@ function AuthorizedJournalFeedPage({
     if (!museSupported) {
       setIdeaFeedbackTarget(null);
       setIdeaFeedbackNote("");
+      setActionFailed(false);
     }
   }
 
@@ -175,7 +178,9 @@ function AuthorizedJournalFeedPage({
     action === "resetIdeas";
 
   const submitUpdate = async (revision: string, change: PavraJournalChange) => {
-    if (isMuseOnlyChange(change.action) && !museSupported) return false;
+    const museOnly = isMuseOnlyChange(change.action);
+    if (museOnly && !museSupportedRef.current) return false;
+    const startMuseGen = museCapabilityGenRef.current;
     const latestProgress = registry.get(journalAtom);
     const latestJournal =
       latestProgress._tag === "Success" &&
@@ -202,6 +207,9 @@ function AuthorizedJournalFeedPage({
     if (!sectionRef.current?.isConnected || !registry.get(permissionAtom)) return false;
     inFlightRef.current = false;
     setBusy(false);
+    if (museOnly && (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen)) {
+      return false;
+    }
     return outcome._tag === "Success";
   };
 
@@ -256,32 +264,37 @@ function AuthorizedJournalFeedPage({
   };
 
   const toggleLove = async (itemId: string, love: boolean) => {
-    if (!journal || busy || !museSupported) return;
+    if (!journal || busy || !museSupportedRef.current) return;
+    const startMuseGen = museCapabilityGenRef.current;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
       action: "feedReaction",
       itemId,
       reaction: love ? "love" : "none",
     });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) return;
     if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
       setActionFailed(true);
     }
   };
 
   const deleteFeedItem = async (itemId: string) => {
-    if (!journal || busy || !museSupported) return;
+    if (!journal || busy || !museSupportedRef.current) return;
+    const startMuseGen = museCapabilityGenRef.current;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
       action: "deleteFeedItem",
       itemId,
     });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) return;
     if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
       setActionFailed(true);
     }
   };
 
   const moveFeedItem = async (itemId: string, direction: "up" | "down") => {
-    if (!journal || busy || !museSupported) return;
+    if (!journal || busy || !museSupportedRef.current) return;
+    const startMuseGen = museCapabilityGenRef.current;
     const visibleIds = briefItems.map((row) => row.id);
     const idx = visibleIds.indexOf(itemId);
     const targetIdx = direction === "up" ? idx - 1 : idx + 1;
@@ -297,6 +310,7 @@ function AuthorizedJournalFeedPage({
       action: "reorderFeed",
       itemIds: nextIds.slice(0, 24),
     });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) return;
     if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
       setActionFailed(true);
     }
@@ -304,12 +318,14 @@ function AuthorizedJournalFeedPage({
 
   const dismissIdeaImmediate = async (item: PavraJournalItem) => {
     if (!journal || busy || !museSupported) return;
+    const startMuseGen = museCapabilityGenRef.current;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
       action: "ideaFeedback",
       itemId: item.id,
       reason: "just_hide",
     });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) return;
     if (ok) {
       toastManager.add({
         type: "info",
@@ -331,6 +347,7 @@ function AuthorizedJournalFeedPage({
 
   const submitDetailedIdeaFeedback = async () => {
     if (!journal || !ideaFeedbackTarget || busy || !museSupported) return;
+    const startMuseGen = museCapabilityGenRef.current;
     const note = ideaFeedbackNote.trim();
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
@@ -339,6 +356,7 @@ function AuthorizedJournalFeedPage({
       reason: ideaFeedbackReason,
       ...(note ? { note: note.slice(0, 500) } : {}),
     });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) return;
     if (ok) {
       setIdeaFeedbackTarget(null);
       setIdeaFeedbackNote("");
@@ -348,12 +366,13 @@ function AuthorizedJournalFeedPage({
   };
 
   const activateIdea = async (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
-    if (!journal || !museSupported) return;
+    if (!journal || !museSupportedRef.current) return;
     if (session.activateIdea) {
       await session.activateIdea(item.id, target, journal.revision);
       return;
     }
     if (busy) return;
+    const startMuseGen = museCapabilityGenRef.current;
     setActionFailed(false);
     const outcome = await updateJournal({
       environmentId: session.threadRef.environmentId,
@@ -363,6 +382,7 @@ function AuthorizedJournalFeedPage({
         change: { action: "activateIdea", itemId: item.id, target },
       },
     });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) return;
     if (outcome._tag !== "Success" && registry.get(permissionAtom)) {
       if (sectionRef.current?.isConnected) setActionFailed(true);
       else toastManager.add({ type: "error", title: copy.saveError });
@@ -370,9 +390,11 @@ function AuthorizedJournalFeedPage({
   };
 
   const resetIdeas = async () => {
-    if (!journal || busy || !museSupported) return;
+    if (!journal || busy || !museSupportedRef.current) return;
+    const startMuseGen = museCapabilityGenRef.current;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, { action: "resetIdeas" });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) return;
     if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
       setActionFailed(true);
     }
@@ -1031,7 +1053,7 @@ export function JournalItemCard({
         )}
 
         <div className="mt-3 flex flex-wrap items-center gap-0.5 sm:gap-1.5">
-          {!isNews && (
+          {!isNews && !presentation.syntheticSource && (
             <Button
               size="icon"
               variant="ghost"
@@ -1071,20 +1093,20 @@ export function JournalItemCard({
                 <ExternalLinkIcon aria-hidden />
               </Button>
             ) : null
-          ) : (
+          ) : !presentation.syntheticSource ? (
             <Button
               size="icon"
               variant="ghost-muted"
               aria-label={copy.source}
               onClick={() => {
                 if (item.source.kind !== "news") {
-                  session.openSource(item.source, item.detail || item.title);
+                  session.openSource(item.source, displayItem.detail || displayItem.title);
                 }
               }}
             >
               <InfoIcon aria-hidden />
             </Button>
-          )}
+          ) : null}
         </div>
       </div>
     </article>

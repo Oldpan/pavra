@@ -35,6 +35,21 @@ function parentLibraryDir(dir: string): string {
   return idx === -1 ? "" : dir.slice(0, idx);
 }
 
+const STANDING_RESERVED_LIBRARY_LOWER = new Set<string>([
+  "memory.md",
+  "soul.md",
+  "user.md",
+  "identity.md",
+  "agents.md",
+  "proactive_preferences.md",
+  "heartbeat.md",
+]);
+
+function isReservedStandingLibraryPath(path: string): boolean {
+  const first = path.trim().replace(/^\/+/u, "").split("/")[0]?.toLowerCase() ?? "";
+  return STANDING_RESERVED_LIBRARY_LOWER.has(first);
+}
+
 interface OpenedLibraryFile {
   readonly path: string;
   readonly content: string;
@@ -49,15 +64,18 @@ interface OpenedLibraryFile {
 export interface LibraryRevealTarget {
   readonly path: string;
   readonly kind?: "file" | "directory";
+  readonly readOnly?: boolean;
   readonly token: number;
 }
 
 export function AssistantLibraryBrowser({
   session,
   revealTarget = null,
+  onRevealConsumed,
 }: {
   readonly session: AssistantSession;
   readonly revealTarget?: LibraryRevealTarget | null | undefined;
+  readonly onRevealConsumed?: ((token: number) => void) | undefined;
 }) {
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
@@ -66,15 +84,23 @@ export function AssistantLibraryBrowser({
   if (!allowed || !isMainChat || !session.museSupported || !session.memorySupported) {
     return null;
   }
-  return <AuthorizedMobileLibraryBrowser session={session} revealTarget={revealTarget} />;
+  return (
+    <AuthorizedMobileLibraryBrowser
+      session={session}
+      revealTarget={revealTarget}
+      onRevealConsumed={onRevealConsumed}
+    />
+  );
 }
 
 function AuthorizedMobileLibraryBrowser({
   session,
   revealTarget = null,
+  onRevealConsumed,
 }: {
   readonly session: AssistantSession;
   readonly revealTarget?: LibraryRevealTarget | null | undefined;
+  readonly onRevealConsumed?: ((token: number) => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -187,7 +213,10 @@ function AuthorizedMobileLibraryBrowser({
           content: outcome.value.content,
           draft: outcome.value.content,
           revision: outcome.value.revision,
-          readOnly: outcome.value.truncated,
+          readOnly:
+            target.readOnly === true ||
+            isReservedStandingLibraryPath(outcome.value.path) ||
+            outcome.value.truncated,
           truncated: outcome.value.truncated,
           editing: false,
           conflict: false,
@@ -205,7 +234,8 @@ function AuthorizedMobileLibraryBrowser({
     if (!revealTarget || revealTarget.token === handledRevealTokenRef.current) return;
     handledRevealTokenRef.current = revealTarget.token;
     revealFilePath(revealTarget);
-  }, [revealTarget]);
+    onRevealConsumed?.(revealTarget.token);
+  }, [onRevealConsumed, revealTarget]);
 
   const refresh = () => setReloadTick((n) => n + 1);
 

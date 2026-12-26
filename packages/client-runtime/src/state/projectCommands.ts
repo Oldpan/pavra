@@ -347,7 +347,11 @@ export function createProjectEnvironmentAtoms<R, E>(
       label: "environment-data:pavra:update-workspace",
       tag: WS_METHODS.pavraUpdateWorkspace,
       scheduler: projectScheduler,
-      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          input.change.action === "markChatSeen" ? `${environmentId}:pavra-seen` : environmentId,
+      },
     }),
     pavraRoutinesAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
       pavraRoutines({ environmentId, input: { threadId } }),

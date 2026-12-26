@@ -5,6 +5,7 @@ import {
   PrimaryConnectionTarget,
   type EnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
+import { EnvironmentServers } from "@t3tools/client-runtime/state/server";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import {
@@ -31,8 +32,8 @@ import type {
 } from "@t3tools/contracts/pavraMemory";
 import type { PavraWorkspace, PavraWorkspaceChange } from "@t3tools/contracts/pavraWorkspace";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
-import type { ServerConfig } from "@t3tools/contracts/server";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import type { ServerConfig, ServerConfigStreamEvent } from "@t3tools/contracts/server";
+import { DEFAULT_CLIENT_SETTINGS, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -146,6 +147,8 @@ function createHarness(options: {
   readonly initialJournal?: PavraJournal;
   readonly initialWorkspace?: PavraWorkspace;
   readonly initialSpacePage?: PavraSpacePage;
+  readonly allowMemoryCommand?: boolean;
+  readonly liveServerConfig?: boolean;
 }) {
   const target = new PrimaryConnectionTarget({
     environmentId: ENV_ID,
@@ -154,6 +157,13 @@ function createHarness(options: {
     wsBaseUrl: "wss://example.test",
   });
   const serverConfig = {
+    cwd: "/tmp/pavra-test",
+    keybindingsConfigPath: "/tmp/pavra-test/keybindings.json",
+    keybindings: [],
+    issues: [],
+    providers: [],
+    availableEditors: [],
+    settings: DEFAULT_SERVER_SETTINGS,
     pavraAssistant: true,
     pavraWorkspace: true,
     pavraJournal: true,
@@ -175,11 +185,34 @@ function createHarness(options: {
   const workspaceAtom = projectEnvironment.pavraWorkspaceAtom(threadRef);
   const journalListeners = new Set<(next: PavraJournal) => void>();
   const workspaceListeners = new Set<(next: PavraWorkspace) => void>();
+  const configListeners = new Set<(next: ServerConfigStreamEvent) => void>();
   let latestJournal = options.initialJournal;
   let latestWorkspace = options.initialWorkspace;
+  let latestServerConfig = serverConfig;
 
   const rpcSession = {
     client: {
+      [WS_METHODS.subscribeServerConfig]: () =>
+        Stream.callback<ServerConfigStreamEvent>((queue) =>
+          Effect.acquireRelease(
+            Effect.sync(() => {
+              Queue.offerUnsafe(queue, {
+                version: 1,
+                type: "snapshot",
+                config: latestServerConfig,
+              });
+              const listener = (next: ServerConfigStreamEvent) => {
+                Queue.offerUnsafe(queue, next);
+              };
+              configListeners.add(listener);
+              return listener;
+            }),
+            (listener) =>
+              Effect.sync(() => {
+                configListeners.delete(listener);
+              }),
+          ),
+        ),
       [WS_METHODS.pavraMemoryCommand]: (cmd: PavraMemoryCommandInput) =>
         Effect.promise(async () => {
           return options.memoryHandler
@@ -274,6 +307,37 @@ function createHarness(options: {
     followStream: runStream,
   } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
 
+  const envServers = EnvironmentServers.EnvironmentServers.of({
+    subscription: {},
+    projection: () =>
+      Stream.callback((queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            const emit = (cfg: ServerConfig) => {
+              Queue.offerUnsafe(
+                queue,
+                Option.some({
+                  config: cfg,
+                  latestEvent: { version: 1, type: "snapshot", config: cfg },
+                  source: "live" as const,
+                }),
+              );
+            };
+            emit(latestServerConfig);
+            const listener = (next: ServerConfigStreamEvent) => {
+              if (next.type === "snapshot") emit(next.config);
+            };
+            configListeners.add(listener);
+            return listener;
+          }),
+          (listener) =>
+            Effect.sync(() => {
+              configListeners.delete(listener);
+            }),
+        ),
+      ),
+  } as unknown as EnvironmentServers.EnvironmentServers["Service"]);
+
   const sessionState = {
     authenticated: true,
     auth: { policy: "desktop-managed-local" },
@@ -284,6 +348,7 @@ function createHarness(options: {
     Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(sessionState))),
   );
   const runtimeContext = Context.make(EnvironmentRegistry.EnvironmentRegistry, envRegistry).pipe(
+    Context.add(EnvironmentServers.EnvironmentServers, envServers),
     Context.add(HttpClient.HttpClient, httpClient),
   );
   const preparedConnection = {
@@ -318,7 +383,12 @@ function createHarness(options: {
       seed(connectionAtomRuntime, AsyncResult.success(runtimeContext as never), true),
       seed(
         environmentCatalog.catalogAtom,
-        AsyncResult.success({ isReady: true, entries: new Map() }),
+        AsyncResult.success({
+          isReady: true,
+          entries: options.liveServerConfig
+            ? new Map([[ENV_ID, { target, profile: Option.none(), enabled: true }]])
+            : new Map(),
+        }),
         true,
       ),
       seed(
@@ -332,8 +402,26 @@ function createHarness(options: {
         true,
       ),
       seed(environmentSession.sessionStateAtom(ENV_ID), AsyncResult.success(sessionState), true),
-      seed(environmentPresentations.presentationsAtom, presentations),
-      seed(projectEnvironment.pavraMemoryCommand.permissionAtom(ENV_ID), true),
+      ...(options.liveServerConfig
+        ? [
+            seed(
+              environmentCatalog.stateAtom(ENV_ID),
+              AsyncResult.success({
+                phase: "connected",
+                error: null,
+                traceId: null,
+                routeId: null,
+                reconnecting: false,
+                refusedRouteIds: [],
+              } as never),
+              true,
+            ),
+          ]
+        : [seed(environmentPresentations.presentationsAtom, presentations)]),
+      seed(
+        projectEnvironment.pavraMemoryCommand.permissionAtom(ENV_ID),
+        options.allowMemoryCommand ?? true,
+      ),
       seed(projectEnvironment.pavraUpdateWorkspace.permissionAtom(ENV_ID), true),
       seed(projectEnvironment.pavraUpdateJournal.permissionAtom(ENV_ID), true),
       seed(projectEnvironment.pavraUpdateSpacePage.permissionAtom(ENV_ID), true),
@@ -361,7 +449,20 @@ function createHarness(options: {
   });
 
   for (const atom of atoms) registry.mount(atom);
-  return { registry };
+  const pushWorkspace = (next: PavraWorkspace) => {
+    latestWorkspace = next;
+    for (const listener of workspaceListeners) listener(next);
+  };
+  const setMuseSupported = (enabled: boolean) => {
+    latestServerConfig = { ...latestServerConfig, pavraMuse: enabled } as unknown as ServerConfig;
+    const event: ServerConfigStreamEvent = {
+      version: 1,
+      type: "snapshot",
+      config: latestServerConfig,
+    };
+    for (const listener of configListeners) listener(event);
+  };
+  return { registry, pushWorkspace, setMuseSupported };
 }
 
 describe("Muse 16.1 strict alignment (Web browser)", () => {
@@ -1505,6 +1606,350 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect.element(page.getByText("Raw English first goal seed")).not.toBeInTheDocument();
       await expect.element(page.getByText("Raw English daily brief seed")).not.toBeInTheDocument();
       expect(openSource).not.toHaveBeenCalled();
+    }
+  });
+
+  it("closes Round 3 UI findings: explicit seenAt & non-duplicate receipts across workspace updates, deferred goal downgrade guard, legacy synthetic card cleanup, read-only Quick Search reveal, closed file no-reopen, and All files permission gate", async () => {
+    await page.viewport(960, 900);
+
+    // P1 #2: markChatSeen always includes explicit seenAt, and does NOT duplicate after workspace update + resolve + refocus
+    {
+      const seenChanges: Array<Extract<PavraWorkspaceChange, { readonly action: "markChatSeen" }>> =
+        [];
+      const firstSeenGate = Promise.withResolvers<void>();
+      const ws1 = makeWorkspace({ revision: 1, mainUnreadCount: 2 });
+      const { registry, pushWorkspace } = createHarness({
+        initialWorkspace: ws1,
+        workspaceHandler: async (change) => {
+          if (change.action === "markChatSeen") {
+            seenChanges.push(change);
+            if (seenChanges.length === 1) {
+              await firstSeenGate.promise;
+            }
+          }
+          return makeWorkspace({ revision: 3, mainUnreadCount: 0 });
+        },
+      });
+      const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        await using _screen = await render(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantWorkspace
+                threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
+                tasksSupported={false}
+                journalSupported={false}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onOpenThread={() => {}}
+                onDraft={() => true}
+                onRevealMessage={() => false}
+                onSettings={() => {}}
+              >
+                <AssistantChatBody>
+                  <div>Chat Receipt Test</div>
+                </AssistantChatBody>
+              </AssistantWorkspace>
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await vi.waitFor(() => {
+          expect(seenChanges).toHaveLength(1);
+        });
+        expect(typeof seenChanges[0]?.seenAt).toBe("string");
+        // Publish unrelated workspace update while markChatSeen is still in flight
+        pushWorkspace(makeWorkspace({ revision: 2, mainUnreadCount: 2 }));
+        await Promise.resolve();
+        // Resolve the in-flight markChatSeen, then blur & refocus
+        firstSeenGate.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        focusSpy.mockReturnValue(false);
+        window.dispatchEvent(new Event("blur"));
+        focusSpy.mockReturnValue(true);
+        window.dispatchEvent(new Event("focus"));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(seenChanges).toHaveLength(1);
+      } finally {
+        focusSpy.mockRestore();
+      }
+    }
+
+    // P2 #3b: Deferred goal editor from Ideas respects live capability downgrade to pavraMuse:false
+    {
+      const journalChanges: PavraJournalChange[] = [];
+      const workspaceChanges: PavraWorkspaceChange[] = [];
+      const ideaId = "e".repeat(64);
+      const ws = makeWorkspace({ revision: 1 });
+      const ideasJournal: PavraJournal = {
+        threadId: MAIN_THREAD,
+        revision: "j-deg-1",
+        preferences: {
+          autoNotes: true,
+          autoBriefs: true,
+          importantReminders: true,
+          quietFrom: 1320,
+          quietUntil: 480,
+        },
+        notes: [],
+        shared: [],
+        feed: [],
+        ideas: [
+          {
+            id: ideaId,
+            title: "Plan marathon training",
+            detail: "Build a 12-week schedule",
+            reason: "conversation",
+            source: { kind: "message", threadId: MAIN_THREAD, messageId: "m-run" },
+            updatedAt: ISO,
+          },
+        ],
+        reminders: [],
+        topics: [],
+        briefing: { read: [], feedback: [], focus: "" },
+      };
+      const { registry, setMuseSupported } = createHarness({
+        liveServerConfig: true,
+        initialWorkspace: ws,
+        initialJournal: ideasJournal,
+        workspaceHandler: (change) => {
+          workspaceChanges.push(change);
+          return makeWorkspace({ revision: 2 });
+        },
+        journalHandler: (change) => {
+          journalChanges.push(change);
+          return ideasJournal;
+        },
+      });
+      const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        await using _screen = await render(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantWorkspace
+                threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
+                tasksSupported={false}
+                journalSupported
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onOpenThread={() => {}}
+                onDraft={() => true}
+                onRevealMessage={() => false}
+                onSettings={() => {}}
+              >
+                <AssistantChatBody>
+                  <div>Downgrade Chat Body</div>
+                </AssistantChatBody>
+              </AssistantWorkspace>
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: "Ideas" }).click();
+        await expect.element(page.getByText("Plan marathon training")).toBeVisible();
+        await page.getByRole("button", { name: "Track as goal" }).click();
+        await expect.element(page.getByRole("dialog", { name: "Create a goal" })).toBeVisible();
+        // Downgrade host Muse capability while goal editor is open
+        setMuseSupported(false);
+        await page.getByRole("button", { name: "Save" }).click();
+        await vi.waitFor(() => {
+          expect(workspaceChanges.some((c) => c.action === "goal")).toBe(true);
+        });
+        await Promise.resolve();
+        expect(journalChanges.filter((c) => c.action === "activateIdea")).toHaveLength(0);
+      } finally {
+        focusSpy.mockRestore();
+      }
+    }
+
+    // P2 #22: Legacy journal card (no briefing) hides Save & View source for synthetic onboarding items
+    {
+      const openSource = vi.fn();
+      const legacyJournal: PavraJournal = {
+        threadId: MAIN_THREAD,
+        revision: "j-leg-1",
+        preferences: {
+          autoNotes: true,
+          autoBriefs: true,
+          importantReminders: true,
+          quietFrom: 1320,
+          quietUntil: 480,
+        },
+        notes: [],
+        shared: [],
+        feed: [
+          {
+            id: "a".repeat(64),
+            title: "Raw English daily brief",
+            detail: "Raw English detail",
+            reason: "conversation",
+            origin: "onboarding",
+            source: {
+              kind: "message",
+              threadId: MAIN_THREAD,
+              messageId: "pavra-starter:daily-brief",
+            },
+            updatedAt: ISO,
+          },
+        ],
+        ideas: [],
+        reminders: [],
+        topics: [],
+      };
+      const { registry } = createHarness({ initialJournal: legacyJournal });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantJournalFeedPage
+              session={makeSession({ openSource })}
+              tab="feed"
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              tasks={[]}
+              renderSaved={() => null}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await expect
+        .element(page.getByRole("button", { name: "View source" }))
+        .not.toBeInTheDocument();
+      await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
+      expect(openSource).not.toHaveBeenCalled();
+    }
+
+    // P2 Quick Search read-only file + P3-3 closed file does not reopen across tab switches + P3-4 All files permission gate
+    {
+      let deepReadCount = 0;
+      const { registry } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        memoryHandler: (input) => {
+          if (input.action === "listLibraryFiles") {
+            return {
+              kind: "libraryFiles",
+              dir: input.subpath ?? "",
+              entries: [
+                {
+                  path: "MEMORY.md",
+                  name: "MEMORY.md",
+                  kind: "file",
+                  sizeBytes: 42,
+                  updatedAt: ISO,
+                  readOnly: true,
+                },
+                {
+                  path: "notes/deep.md",
+                  name: "deep.md",
+                  kind: "file",
+                  sizeBytes: 24,
+                  updatedAt: ISO,
+                },
+              ],
+              total: 2,
+              truncated: false,
+            };
+          }
+          if (input.action === "readLibraryFile") {
+            if (input.path === "notes/deep.md") deepReadCount += 1;
+            return {
+              kind: "libraryFileContent",
+              path: input.path,
+              content: input.path === "MEMORY.md" ? "# Read Only Memory" : "Deep note body",
+              revision: "3".repeat(64),
+              sizeBytes: 24,
+              updatedAt: ISO,
+              truncated: false,
+            };
+          }
+          return { kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false };
+        },
+      });
+      // Read-only MEMORY.md reveal hides Edit button
+      {
+        await using _roScreen = await render(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantLibraryBrowser
+                session={makeSession()}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                revealTarget={{ path: "MEMORY.md", kind: "file", readOnly: true, token: 1 }}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await expect.element(page.getByText("# Read Only Memory")).toBeVisible();
+        await expect.element(page.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+      }
+      // Full workspace: Quick Search -> notes/deep.md -> Close -> Media -> All files does NOT re-read/reopen
+      const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        await using _wsScreen = await render(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantWorkspace
+                threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
+                tasksSupported={false}
+                journalSupported={false}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onOpenThread={() => {}}
+                onDraft={() => true}
+                onRevealMessage={() => false}
+                onSettings={() => {}}
+              >
+                <AssistantChatBody>
+                  <div>Library Reveal Chat</div>
+                </AssistantChatBody>
+              </AssistantWorkspace>
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: "More" }).click();
+        await page.getByRole("menuitem", { name: "Search Pavra" }).click();
+        await page.getByRole("searchbox", { name: "Search Pavra" }).fill("deep");
+        await page.getByRole("button", { name: "notes/deep.md" }).click();
+        await expect.element(page.getByText("Deep note body")).toBeVisible();
+        expect(deepReadCount).toBe(1);
+        await page.getByRole("button", { name: "Close" }).first().click();
+        await page.getByRole("button", { name: "Media" }).click();
+        await page.getByRole("button", { name: "All files" }).click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(deepReadCount).toBe(1);
+      } finally {
+        focusSpy.mockRestore();
+      }
+
+      // P3-4: All files tab hidden when pavraMemoryCommand permission is false
+      const { registry: noPermRegistry } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        allowMemoryCommand: false,
+      });
+      const noPermFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        await using _noPermScreen = await render(
+          <RegistryContext value={noPermRegistry}>
+            <ToastProvider>
+              <AssistantWorkspace
+                threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
+                tasksSupported={false}
+                journalSupported={false}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onOpenThread={() => {}}
+                onDraft={() => true}
+                onRevealMessage={() => false}
+                onSettings={() => {}}
+              >
+                <AssistantChatBody>
+                  <div>No Perm Chat</div>
+                </AssistantChatBody>
+              </AssistantWorkspace>
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: "Library" }).click();
+        await expect
+          .element(page.getByRole("button", { name: "All files" }))
+          .not.toBeInTheDocument();
+      } finally {
+        noPermFocusSpy.mockRestore();
+      }
     }
   });
 });

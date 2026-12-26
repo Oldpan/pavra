@@ -43,6 +43,7 @@ import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
+import * as Dialog from "../../components/ui/Dialog";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -122,6 +123,7 @@ function useJournalMutation(session: AssistantSession) {
     key: string,
     revision: string,
     change: PavraJournalChange,
+    options?: { readonly alertOnUnmountFailure?: string },
   ): Promise<"ok" | "failed" | "aborted"> => {
     const { environmentId, threadId } = session.threadRef;
     const permitted =
@@ -151,6 +153,7 @@ function useJournalMutation(session: AssistantSession) {
         activeTarget.current.environmentId !== environmentId ||
         activeTarget.current.threadId !== threadId
       ) {
+        if (options?.alertOnUnmountFailure) Dialog.alert(options.alertOnUnmountFailure);
         return "aborted";
       }
       setBusyKey(null);
@@ -162,6 +165,9 @@ function useJournalMutation(session: AssistantSession) {
       activeTarget.current.environmentId !== environmentId ||
       activeTarget.current.threadId !== threadId
     ) {
+      if (outcome._tag !== "Success" && options?.alertOnUnmountFailure) {
+        Dialog.alert(options.alertOnUnmountFailure);
+      }
       return "aborted";
     }
     setBusyKey(null);
@@ -301,6 +307,13 @@ function JournalStreamInner({
   const [ideaFeedbackNote, setIdeaFeedbackNote] = useState("");
   const theme = usePersonalChatTheme();
   const museSupported = session.museSupported === true;
+  const museSupportedRef = useRef(museSupported);
+  const museCapabilityGenRef = useRef(0);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest Muse capability and generation visible to async completions so downgrades invalidate in-flight Muse actions.
+  useEffect(() => {
+    museSupportedRef.current = museSupported;
+    museCapabilityGenRef.current += 1;
+  }, [museSupported]);
   const [prevMuseSupported, setPrevMuseSupported] = useState(museSupported);
   if (prevMuseSupported !== museSupported) {
     setPrevMuseSupported(museSupported);
@@ -326,12 +339,27 @@ function JournalStreamInner({
     key: string,
     revision: string,
     change: PavraJournalChange,
-    options?: { readonly dismissedIdea?: PavraJournalItem },
+    options?: {
+      readonly dismissedIdea?: PavraJournalItem;
+      readonly alertOnUnmountFailure?: string;
+    },
   ): Promise<"ok" | "failed" | "aborted"> => {
-    if (isMuseOnlyJournalAction(change.action) && !museSupported) return "aborted";
+    const museOnly = isMuseOnlyJournalAction(change.action);
+    if (museOnly && !museSupportedRef.current) return "aborted";
+    const startMuseGen = museCapabilityGenRef.current;
     setFailedAction(null);
-    const status = await mutation.run(key, revision, change);
-    if (status === "ok" && options?.dismissedIdea && museSupported) {
+    const status = await mutation.run(
+      key,
+      revision,
+      change,
+      options?.alertOnUnmountFailure
+        ? { alertOnUnmountFailure: options.alertOnUnmountFailure }
+        : undefined,
+    );
+    if (museOnly && (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen)) {
+      return "aborted";
+    }
+    if (status === "ok" && options?.dismissedIdea && museSupportedRef.current) {
       setDismissedIdeaBanner(options.dismissedIdea);
     } else if (status === "failed") {
       setFailedAction({
@@ -427,16 +455,22 @@ function JournalStreamInner({
   };
 
   const submitIdeaFeedback = async () => {
-    if (!journal || !ideaFeedbackTarget || !museSupported) return;
+    if (!journal || !ideaFeedbackTarget || !museSupportedRef.current) return;
+    const startMuseGen = museCapabilityGenRef.current;
     const target = ideaFeedbackTarget;
     const note = ideaFeedbackNote.trim();
+    setFailedAction(null);
     const status = await mutation.run(`ideaFeedback:${target.id}`, journal.revision, {
       action: "ideaFeedback",
       itemId: target.id,
       reason: ideaFeedbackReason,
       ...(note ? { note } : {}),
     });
+    if (!museSupportedRef.current || museCapabilityGenRef.current !== startMuseGen) {
+      return;
+    }
     if (status === "ok") {
+      setFailedAction(null);
       setIdeaFeedbackTarget(null);
       setIdeaFeedbackNote("");
     } else if (status === "failed") {
@@ -461,16 +495,21 @@ function JournalStreamInner({
   };
 
   const activateIdea = (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
-    if (!journal || !museSupported) return;
+    if (!journal || !museSupportedRef.current) return;
     if (session.activateIdea) {
       void session.activateIdea(item.id, target, journal.revision);
       return;
     }
-    void submitStreamAction(`activateIdea:${item.id}:${target}`, journal.revision, {
-      action: "activateIdea",
-      itemId: item.id,
-      target,
-    });
+    void submitStreamAction(
+      `activateIdea:${item.id}:${target}`,
+      journal.revision,
+      {
+        action: "activateIdea",
+        itemId: item.id,
+        target,
+      },
+      { alertOnUnmountFailure: copy.saveError },
+    );
   };
 
   const toggleWhy = (itemId: string) => {
@@ -1046,12 +1085,14 @@ function JournalItemCard({
             </Text>
           </Pressable>
           <IconAction icon="plus" label={copy.newGoal} onPress={createGoal} />
-          <IconAction
-            icon={isNews ? "safari" : "info.circle"}
-            label={copy.source}
-            disabled={isNews && !trustedNews}
-            onPress={openSource}
-          />
+          {!presentation.syntheticSource ? (
+            <IconAction
+              icon={isNews ? "safari" : "info.circle"}
+              label={copy.source}
+              disabled={isNews && !trustedNews}
+              onPress={openSource}
+            />
+          ) : null}
           <IconAction icon="xmark" label={jCopy.dismiss} disabled={busy} onPress={onDismiss} />
         </View>
       </View>

@@ -9,6 +9,7 @@ import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
@@ -118,7 +119,7 @@ function Results(props: Props & { readonly query: string; readonly journal: Pavr
   const format = useMessageTimeFormatter();
   const [filter, setFilter] = useState<LibraryHit["kind"] | "all">("all");
   const [limit, setLimit] = useState(12);
-  const hits = searchLibrary(props, journal, query);
+  const hits = searchLibrary({ ...props, pcopy: pavraProactiveCopy(m) }, journal, query);
   const kinds = new Set(hits.map((item) => item.kind));
   const active = filter !== "all" && kinds.has(filter) ? filter : "all";
   const list = active === "all" ? hits : hits.filter((hit) => hit.kind === active);

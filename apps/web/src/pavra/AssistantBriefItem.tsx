@@ -412,7 +412,7 @@ export function AssistantBriefItem({
       openSource();
       return;
     }
-    const text = buildIdeaWorkDraftText(item);
+    const text = buildIdeaWorkDraftText(displayItem);
     if (text) session.openWork({ text });
   };
 

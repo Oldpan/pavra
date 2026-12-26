@@ -675,5 +675,54 @@ describe("client-runtime briefingForChat and journal compatibility", () => {
     );
     expect(replayed).toBe(false);
     expect(writeAttempts).toEqual([2]);
+
+    // Round 3 P2 #22: searchLibrary localizes onboarding starters and omits synthetic openSource targets
+    const zhCopy = {
+      ...pcopy,
+      starterIdeaFirstGoalTitle: "先设一个想稳步推进的小目标",
+      starterIdeaFirstGoalDetail: "告诉我你这周最在意的一件事。",
+    };
+    const starterJournal: PavraJournal = {
+      threadId: MAIN,
+      revision: "j-starter-1",
+      preferences: {
+        autoNotes: true,
+        autoBriefs: true,
+        importantReminders: true,
+        quietFrom: 1320,
+        quietUntil: 480,
+      },
+      notes: [],
+      shared: [],
+      feed: [],
+      ideas: [
+        {
+          id: hexId("9"),
+          title: "Pick one thing to move steadily this week",
+          detail: "Raw English starter body",
+          updatedAt: T0,
+          reason: "followUp",
+          origin: "onboarding",
+          source: { kind: "message", threadId: MAIN, messageId: "pavra-starter:first-goal" },
+        },
+      ],
+      reminders: [],
+      topics: [],
+    };
+    const searchInput = {
+      session: {
+        threadRef: { environmentId: EnvironmentId.make("env-1"), threadId: MAIN },
+        workspace: ws,
+        journalSupported: true,
+        tasksSupported: false,
+      },
+      messages: [],
+      tasks: [],
+      pcopy: zhCopy,
+    };
+    expect(searchLibrary(searchInput, starterJournal, "steadily")).toEqual([]);
+    const zhHits = searchLibrary(searchInput, starterJournal, "稳步推进");
+    expect(zhHits).toHaveLength(1);
+    expect(zhHits[0]?.target).toBeNull();
   });
 });

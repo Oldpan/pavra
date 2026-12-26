@@ -937,6 +937,7 @@ export function AssistantEditor({
       if (
         !removing &&
         !archive &&
+        session.museSupported === true &&
         ((editor.type === "goal" && !goal) || (editor.type === "space" && !space))
       ) {
         void editor.onSaved?.();

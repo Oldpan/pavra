@@ -349,33 +349,6 @@ export function AssistantDrawer({
                           {inSideChat ? pcopy.backToMainChat : copy.main}
                         </Text>
                       </Pressable>
-                      {session.openQuickSearch ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={pcopy.searchPavra}
-                          className="mb-1 min-h-11 flex-row items-center gap-3 rounded-full border px-3.5 active:opacity-60"
-                          style={{
-                            backgroundColor: theme.controlFill,
-                            borderColor: theme.controlBorder,
-                          }}
-                          onPress={() => {
-                            Keyboard.dismiss();
-                            session.openQuickSearch?.();
-                          }}
-                        >
-                          <SymbolView
-                            name="magnifyingglass"
-                            size={17}
-                            tintColorClassName="accent-foreground-secondary"
-                          />
-                          <Text
-                            numberOfLines={1}
-                            className="shrink text-sm text-foreground-secondary"
-                          >
-                            {pcopy.searchPavra}
-                          </Text>
-                        </Pressable>
-                      ) : null}
                       {space ? (
                         <>
                           {session.journalSupported === true && !search ? (
@@ -865,6 +838,7 @@ export function AssistantEditor({
     if (await session.save(change)) {
       if (
         action === "save" &&
+        session.museSupported === true &&
         ((editor.type === "goal" && !goal) || (editor.type === "space" && !editor.space))
       ) {
         void editor.onSaved?.();

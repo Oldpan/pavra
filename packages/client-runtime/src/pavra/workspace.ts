@@ -82,7 +82,7 @@ export interface AssistantSession {
     journalRevision: string,
   ) => Promise<boolean>;
   readonly openQuickSearch?: () => void;
-  readonly openLibrary?: (path?: string, kind?: "file" | "directory") => void;
+  readonly openLibrary?: (path?: string, kind?: "file" | "directory", readOnly?: boolean) => void;
   readonly workspace: PavraWorkspace;
   readonly save: (change: PavraWorkspaceChange) => Promise<boolean>;
   readonly edit: (editor: WorkspaceEditor) => void;

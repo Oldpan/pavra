@@ -58,6 +58,58 @@ import {
 } from "./AssistantSpacePage.logic";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 
+async function exportSpaceHtmlDocument(input: {
+  readonly runMemoryCommand: (arg: {
+    readonly environmentId: AssistantSession["threadRef"]["environmentId"];
+    readonly input: {
+      readonly action: "exportSpaceHtml";
+      readonly threadId: AssistantSession["threadRef"]["threadId"];
+      readonly spaceId: string;
+    };
+  }) => Promise<
+    | {
+        readonly _tag: "Success";
+        readonly value: {
+          readonly kind: string;
+          readonly filename?: string;
+          readonly html?: string;
+        };
+      }
+    | { readonly _tag: string }
+  >;
+  readonly environmentId: AssistantSession["threadRef"]["environmentId"];
+  readonly threadId: AssistantSession["threadRef"]["threadId"];
+  readonly spaceId: string;
+}): Promise<boolean> {
+  try {
+    const outcome = await input.runMemoryCommand({
+      environmentId: input.environmentId,
+      input: {
+        action: "exportSpaceHtml",
+        threadId: input.threadId,
+        spaceId: input.spaceId,
+      },
+    });
+    if (
+      outcome._tag !== "Success" ||
+      !("value" in outcome) ||
+      outcome.value.kind !== "spaceHtml" ||
+      typeof outcome.value.html !== "string"
+    ) {
+      return false;
+    }
+    const rawName = (outcome.value.filename ?? "").trim() || `${input.spaceId}.html`;
+    const name = /\.html?$/i.test(rawName) ? rawName : `${rawName}.html`;
+    return await shareGeneratedAttachment({
+      bytes: new TextEncoder().encode(outcome.value.html),
+      attachment: { name, mimeType: "text/html" },
+      signal: new AbortController().signal,
+    });
+  } catch {
+    return false;
+  }
+}
+
 type SpacePageMutationResult =
   | { readonly status: "ok"; readonly page: PavraSpacePage }
   | { readonly status: "failed" }
@@ -560,34 +612,14 @@ function SpacePageSheetInner({
   const exportHtml = async () => {
     if (!canExportHtml || !current || exportingHtml) return;
     setExportingHtml(true);
-    try {
-      const outcome = await runMemoryCommand({
-        environmentId: session.threadRef.environmentId,
-        input: {
-          action: "exportSpaceHtml",
-          threadId: session.threadRef.threadId,
-          spaceId: space.id,
-        },
-      });
-      if (outcome._tag !== "Success" || outcome.value.kind !== "spaceHtml") {
-        Dialog.alert(copy.loadError);
-        return;
-      }
-      const rawName = outcome.value.filename.trim() || `${space.id}.html`;
-      const name = /\.html?$/i.test(rawName) ? rawName : `${rawName}.html`;
-      const shared = await shareGeneratedAttachment({
-        bytes: new TextEncoder().encode(outcome.value.html),
-        attachment: { name, mimeType: "text/html" },
-        signal: new AbortController().signal,
-      });
-      if (!shared) {
-        Dialog.alert(copy.loadError);
-      }
-    } catch {
-      Dialog.alert(copy.loadError);
-    } finally {
-      setExportingHtml(false);
-    }
+    const ok = await exportSpaceHtmlDocument({
+      runMemoryCommand,
+      environmentId: session.threadRef.environmentId,
+      threadId: session.threadRef.threadId,
+      spaceId: space.id,
+    });
+    if (!ok) Dialog.alert(copy.loadError);
+    setExportingHtml(false);
   };
 
   const deliverSectionEditPrompt = (targetThreadId: ThreadId, prompt: string) => {

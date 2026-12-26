@@ -63,6 +63,7 @@ import { ScreenContent } from "../../components/ui/ScreenContent";
 import { useHardwareBack } from "../../lib/backHandler";
 import { useNowMinuteMs } from "../../lib/clock";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { environmentPresentations } from "../../state/presentation";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ThreadDetailScreenProps } from "../threads/ThreadDetailScreen";
@@ -196,6 +197,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const [libraryReveal, setLibraryReveal] = useState<{
     readonly path: string;
     readonly kind?: "file" | "directory";
+    readonly readOnly?: boolean;
     readonly token: number;
   } | null>(null);
   const libraryRevealTokenRef = useRef(0);
@@ -214,11 +216,29 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const museSupported = screen.serverConfig?.pavraMuse === true;
   const workspace =
     state._tag === "Success" && workspaceMatchesThread(state.value, threadId) ? state.value : null;
-  const lastMarkedSeenRef = useRef<string | null>(null);
-  const markSeenInFlightRef = useRef<string | null>(null);
+  const acknowledgedSeenMarkersRef = useRef<Set<string>>(new Set());
+  const inFlightSeenMarkersRef = useRef<Set<string>>(new Set());
   const isMainChat = workspace !== null && threadId === workspace.mainThreadId;
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
   const mainActivityToken = `${selectedThread.latestRun?.runId ?? "none"}:${selectedThread.visibleItemCount}:${selectedThread.itemCount}:${selectedThread.updatedAt}`;
+  const observedMainSeenAt = (() => {
+    const candidates = [
+      selectedThread.latestRun?.completedAt,
+      selectedThread.latestUserMessageAt,
+      selectedThread.updatedAt,
+    ];
+    let bestMs = Number.NEGATIVE_INFINITY;
+    let bestIso: string | null = null;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const ms = Date.parse(candidate);
+      if (Number.isFinite(ms) && ms > bestMs) {
+        bestMs = ms;
+        bestIso = candidate;
+      }
+    }
+    return bestIso;
+  })();
   const currentChatSeenMarker =
     hostCaps.proactive && appActive && focused && tab === "chat" && workspace
       ? isMainChat
@@ -227,49 +247,52 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           ? `${threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
           : null
       : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread main or side chat seen on server only while focused on the chat tab, retrying cleanly if an RPC fails.
+  const currentObservedSeenAt =
+    !isMainChat && currentSideChat
+      ? (currentSideChat.lastActivityAt ?? currentSideChat.updatedAt)
+      : observedMainSeenAt;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread main or side chat seen on server only while focused on the chat tab, tying each receipt to an observed timestamp and preserving successful acknowledgements across backgrounding or unrelated workspace updates.
   useEffect(() => {
-    if (!workspace || !currentChatSeenMarker) return;
+    if (!currentChatSeenMarker) return;
+    const markerKey = `${environmentId}:${currentChatSeenMarker}`;
     if (
-      lastMarkedSeenRef.current === currentChatSeenMarker ||
-      markSeenInFlightRef.current === currentChatSeenMarker
+      acknowledgedSeenMarkersRef.current.has(markerKey) ||
+      inFlightSeenMarkersRef.current.has(markerKey)
     ) {
       return;
     }
-    let cancelled = false;
-    markSeenInFlightRef.current = currentChatSeenMarker;
+    const latestWs = registry.get(atom);
+    const revision =
+      latestWs._tag === "Success" && workspaceMatchesThread(latestWs.value, threadId)
+        ? latestWs.value.revision
+        : 0;
+    const seenAt = currentObservedSeenAt ?? new Date().toISOString();
+    inFlightSeenMarkersRef.current.add(markerKey);
     void update({
       environmentId,
       input: {
         threadId,
-        revision: workspace.revision,
+        revision,
         change: {
           action: "markChatSeen",
           targetThreadId: threadId,
-          ...(!isMainChat && currentSideChat?.lastActivityAt
-            ? { seenAt: currentSideChat.lastActivityAt }
-            : {}),
+          seenAt,
         },
       },
     }).then((outcome) => {
-      if (markSeenInFlightRef.current === currentChatSeenMarker) {
-        markSeenInFlightRef.current = null;
-      }
-      if (!cancelled && outcome._tag === "Success") {
-        lastMarkedSeenRef.current = currentChatSeenMarker;
+      inFlightSeenMarkersRef.current.delete(markerKey);
+      if (outcome._tag === "Success") {
+        acknowledgedSeenMarkersRef.current.add(markerKey);
       }
     });
-    return () => {
-      cancelled = true;
-    };
   }, [
+    atom,
     currentChatSeenMarker,
-    currentSideChat,
+    currentObservedSeenAt,
     environmentId,
-    isMainChat,
+    registry,
     threadId,
     update,
-    workspace,
   ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear search highlight when switching threads or unmounting (PersonalWorkspace remounts per thread key).
@@ -456,9 +479,12 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     target: "chat" | "goal" | "space",
     journalRevision: string,
   ): Promise<boolean> => {
+    const liveServerConfig =
+      registry.get(environmentPresentations.presentationsAtom).get(environmentId)?.serverConfig ??
+      screen.serverConfig;
     if (
-      !museSupported ||
-      screen.serverConfig?.pavraJournal !== true ||
+      liveServerConfig?.pavraMuse !== true ||
+      liveServerConfig?.pavraJournal !== true ||
       !registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId))
     ) {
       return false;
@@ -483,12 +509,13 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     }
     return true;
   };
-  const openLibrary = (path?: string, kind?: "file" | "directory") => {
+  const openLibrary = (path?: string, kind?: "file" | "directory", readOnly?: boolean) => {
     if (path) {
       libraryRevealTokenRef.current += 1;
       setLibraryReveal({
         path,
         ...(kind ? { kind } : {}),
+        ...(readOnly !== undefined ? { readOnly } : {}),
         token: libraryRevealTokenRef.current,
       });
       setOpenMemoryNonce(0);
@@ -497,6 +524,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     }
     setLibraryReveal(null);
     show("library");
+  };
+  const consumeLibraryReveal = (token: number) => {
+    setLibraryReveal((current) => (current && current.token === token ? null : current));
   };
   const session: AssistantSession | null = workspace
     ? {
@@ -750,6 +780,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
                   openPreferencesNonce={openPreferencesNonce}
                   openMemoryNonce={openMemoryNonce}
                   libraryReveal={libraryReveal}
+                  onConsumeLibraryReveal={consumeLibraryReveal}
                 />
               </Animated.View>
             ) : null}

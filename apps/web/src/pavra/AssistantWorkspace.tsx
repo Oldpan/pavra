@@ -61,6 +61,7 @@ import { toastManager } from "~/components/ui/toast";
 import { cn } from "~/lib/utils";
 import { useEnvironments } from "~/state/environments";
 import { useQuietThreadShell } from "~/state/entities";
+import { environmentPresentations } from "~/state/presentation";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useNavigate } from "@tanstack/react-router";
@@ -117,6 +118,7 @@ const WorkspaceContext = createContext<{
   readonly tab: AssistantTab;
   readonly show: (tab: AssistantTab) => void;
   readonly pageFocus: AssistantPageFocus | null;
+  readonly onConsumePageFocus: (token: number) => void;
   readonly tasksSupported: boolean;
   readonly timestampFormat: TimestampFormat;
   readonly isDesktop: boolean;
@@ -222,14 +224,33 @@ function PersonalWorkspace({
       ? progress.value
       : null;
   const threadShell = useQuietThreadShell(threadRef);
-  const lastMarkedSeenRef = useRef<string | null>(null);
-  const markSeenInFlightRef = useRef<string | null>(null);
+  const acknowledgedSeenMarkersRef = useRef<Set<string>>(new Set());
+  const inFlightSeenMarkersRef = useRef<Set<string>>(new Set());
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadRef.threadId);
   const isViewingMainChat =
     tab === "chat" && workspace !== null && threadRef.threadId === workspace.mainThreadId;
   const mainActivityToken = threadShell
     ? `${threadShell.latestRun?.runId ?? "none"}:${threadShell.visibleItemCount}:${threadShell.itemCount}:${threadShell.updatedAt}`
     : "init";
+  const observedMainSeenAt = (() => {
+    if (!threadShell) return null;
+    const candidates = [
+      threadShell.latestRun?.completedAt,
+      threadShell.latestUserMessageAt,
+      threadShell.updatedAt,
+    ];
+    let bestMs = Number.NEGATIVE_INFINITY;
+    let bestIso: string | null = null;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const ms = Date.parse(candidate);
+      if (Number.isFinite(ms) && ms > bestMs) {
+        bestMs = ms;
+        bestIso = candidate;
+      }
+    }
+    return bestIso;
+  })();
   const currentSideChatSeenMarker =
     tab === "chat" &&
     hostCaps.proactive &&
@@ -240,11 +261,17 @@ function PersonalWorkspace({
       : isViewingMainChat && hostCaps.proactive
         ? `${workspace.mainThreadId}:main:${mainActivityToken}`
         : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread chat seen on server ONLY when tab === "chat", document is visible, and window is focused, committing marker after RPC succeeds.
+  const currentObservedSeenAt =
+    currentSideChat && !isViewingMainChat
+      ? (currentSideChat.lastActivityAt ?? currentSideChat.updatedAt)
+      : observedMainSeenAt;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread chat seen on server ONLY when tab === "chat", document is visible, and window is focused, tying each receipt to an observed timestamp and preserving successful acknowledgements across unrelated workspace updates.
   useEffect(() => {
-    if (!workspace || !currentSideChatSeenMarker) return;
-    let cancelled = false;
+    if (!currentSideChatSeenMarker) return;
+    let active = true;
+    const markerKey = `${threadRef.environmentId}:${currentSideChatSeenMarker}`;
     const attemptMarkSeen = () => {
+      if (!active) return;
       if (
         typeof document !== "undefined" &&
         (document.visibilityState !== "visible" ||
@@ -253,29 +280,33 @@ function PersonalWorkspace({
         return;
       }
       if (
-        lastMarkedSeenRef.current === currentSideChatSeenMarker ||
-        markSeenInFlightRef.current === currentSideChatSeenMarker
+        acknowledgedSeenMarkersRef.current.has(markerKey) ||
+        inFlightSeenMarkersRef.current.has(markerKey)
       ) {
         return;
       }
-      markSeenInFlightRef.current = currentSideChatSeenMarker;
+      const latestWs = registry.get(atom);
+      const revision =
+        latestWs._tag === "Success" && workspaceMatchesThread(latestWs.value, threadRef.threadId)
+          ? latestWs.value.revision
+          : 0;
+      const seenAt = currentObservedSeenAt ?? new Date().toISOString();
+      inFlightSeenMarkersRef.current.add(markerKey);
       void update({
         environmentId: threadRef.environmentId,
         input: {
           threadId: threadRef.threadId,
-          revision: workspace.revision,
+          revision,
           change: {
             action: "markChatSeen",
             targetThreadId: threadRef.threadId,
-            ...(currentSideChat?.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
+            seenAt,
           },
         },
       }).then((outcome) => {
-        if (markSeenInFlightRef.current === currentSideChatSeenMarker) {
-          markSeenInFlightRef.current = null;
-        }
-        if (!cancelled && outcome._tag === "Success") {
-          lastMarkedSeenRef.current = currentSideChatSeenMarker;
+        inFlightSeenMarkersRef.current.delete(markerKey);
+        if (outcome._tag === "Success") {
+          acknowledgedSeenMarkersRef.current.add(markerKey);
         }
       });
     };
@@ -284,17 +315,18 @@ function PersonalWorkspace({
     document.addEventListener("visibilitychange", attemptMarkSeen);
     window.addEventListener("focus", attemptMarkSeen);
     return () => {
-      cancelled = true;
+      active = false;
       document.removeEventListener("visibilitychange", attemptMarkSeen);
       window.removeEventListener("focus", attemptMarkSeen);
     };
   }, [
-    currentSideChat,
+    atom,
+    currentObservedSeenAt,
     currentSideChatSeenMarker,
+    registry,
     threadRef.environmentId,
     threadRef.threadId,
     update,
-    workspace,
   ]);
   const hasActivity = workspace !== null && workspace.activity?.threadId === threadRef.threadId;
   const hasTracking = workspace !== null && workspace.tracking?.threadId === threadRef.threadId;
@@ -361,7 +393,7 @@ function PersonalWorkspace({
     setPageFocus({ target: "library-memory", token: focusTokenRef.current, threadKey });
     show("library");
   };
-  const openLibrary = (path?: string, kind?: "file" | "directory") => {
+  const openLibrary = (path?: string, kind?: "file" | "directory", readOnly?: boolean) => {
     if (path) {
       focusTokenRef.current += 1;
       closeDrawer();
@@ -371,6 +403,7 @@ function PersonalWorkspace({
         target: "library-file",
         path,
         ...(kind ? { kind } : {}),
+        ...(readOnly !== undefined ? { readOnly } : {}),
         token: focusTokenRef.current,
         threadKey,
       });
@@ -379,14 +412,21 @@ function PersonalWorkspace({
     }
     showTab("library");
   };
+  const consumePageFocus = (token: number) => {
+    setPageFocus((current) => (current && current.token === token ? null : current));
+  };
   const activateIdea = async (
     itemId: string,
     target: "chat" | "goal" | "space",
     journalRevision: string,
   ): Promise<boolean> => {
+    const liveServerConfig = registry
+      .get(environmentPresentations.presentationsAtom)
+      .get(threadRef.environmentId)?.serverConfig;
+    const liveCaps = pavraHostCapabilities(liveServerConfig);
     if (
-      !hostCaps.muse ||
-      journalSupported !== true ||
+      !liveCaps.muse ||
+      liveServerConfig?.pavraJournal !== true ||
       !registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId))
     ) {
       return false;
@@ -577,6 +617,7 @@ function PersonalWorkspace({
                       tab,
                       show: showTab,
                       pageFocus: activePageFocus,
+                      onConsumePageFocus: consumePageFocus,
                       tasksSupported: tasksSupported && canReadTasks,
                       timestampFormat,
                       isDesktop,
@@ -983,6 +1024,7 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
               tab={model.tab}
               session={model.session}
               pageFocus={model.pageFocus}
+              onConsumePageFocus={model.onConsumePageFocus}
               tasksSupported={model.tasksSupported}
               timestampFormat={model.timestampFormat}
             />

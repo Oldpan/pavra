@@ -53,6 +53,7 @@ export type AssistantPageFocus =
       readonly target: "library-file";
       readonly path: string;
       readonly kind?: "file" | "directory";
+      readonly readOnly?: boolean;
       readonly token: number;
     };
 
@@ -63,13 +64,17 @@ interface Props {
   readonly tab: Exclude<AssistantTab, "chat">;
   readonly timestampFormat: TimestampFormat;
   readonly pageFocus?: AssistantPageFocus | null;
+  readonly onConsumePageFocus?: (token: number) => void;
 }
 const noTasks: readonly PavraTaskSummary[] = [];
 export function AssistantPages({
   tasksSupported,
   ...props
 }: Props & { readonly tasksSupported: boolean }) {
-  const focusKey = props.pageFocus ? `${props.pageFocus.target}:${props.pageFocus.token}` : "none";
+  const focusKey =
+    props.pageFocus && props.pageFocus.target !== "library-file"
+      ? `${props.pageFocus.target}:${props.pageFocus.token}`
+      : "none";
   return tasksSupported ? (
     <WithTasks {...props} />
   ) : (
@@ -79,7 +84,10 @@ export function AssistantPages({
 
 function WithTasks(props: Props) {
   const progress = useAtomValue(projectEnvironment.pavraTasksAtom(props.session.threadRef));
-  const focusKey = props.pageFocus ? `${props.pageFocus.target}:${props.pageFocus.token}` : "none";
+  const focusKey =
+    props.pageFocus && props.pageFocus.target !== "library-file"
+      ? `${props.pageFocus.target}:${props.pageFocus.token}`
+      : "none";
   return (
     <TabContent
       key={`${props.tab}:${focusKey}`}
@@ -120,6 +128,7 @@ function Pages({
   tab,
   timestampFormat,
   pageFocus,
+  onConsumePageFocus,
   tasks,
 }: Props & { readonly tasks: readonly PavraTaskSummary[] }) {
   const gt = useGT();
@@ -129,13 +138,23 @@ function Pages({
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const { workspace, edit, openSource } = session;
+  const canRunMemoryCommand = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
   const openMemory = tab === "library" && pageFocus?.target === "library-memory";
   const memoryFocusToken = openMemory ? (pageFocus?.token ?? 0) : 0;
   const revealLibraryFile =
     tab === "library" && pageFocus?.target === "library-file" ? pageFocus : null;
   const revealFileToken = revealLibraryFile?.token ?? 0;
+  const isMainChat = session.threadRef.threadId === workspace.mainThreadId;
+  const hasResults = workspace.results?.threadId === session.threadRef.threadId;
+  const hasAllFiles =
+    isMainChat &&
+    session.museSupported === true &&
+    session.memorySupported === true &&
+    canRunMemoryCommand;
   const [section, setSection] = useState<LibrarySection>(() =>
-    revealLibraryFile ? "allFiles" : "files",
+    revealLibraryFile && hasAllFiles ? "allFiles" : "files",
   );
   const [prevMemoryFocusToken, setPrevMemoryFocusToken] = useState(memoryFocusToken);
   if (prevMemoryFocusToken !== memoryFocusToken) {
@@ -145,7 +164,7 @@ function Pages({
   const [prevRevealFileToken, setPrevRevealFileToken] = useState(revealFileToken);
   if (prevRevealFileToken !== revealFileToken) {
     setPrevRevealFileToken(revealFileToken);
-    if (revealFileToken > 0) setSection("allFiles");
+    if (revealFileToken > 0 && hasAllFiles) setSection("allFiles");
   }
   const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [limit, setLimit] = useState(12);
@@ -154,10 +173,6 @@ function Pages({
   const rows = useThreadVisibleTurnItems(tab === "goals" ? null : session.threadRef);
   const messages = assistantMessages(rows);
   const content = workspaceContent(session.threadRef.threadId, workspace, messages, tasks);
-  const isMainChat = session.threadRef.threadId === workspace.mainThreadId;
-  const hasResults = workspace.results?.threadId === session.threadRef.threadId;
-  const hasAllFiles =
-    isMainChat && session.museSupported === true && session.memorySupported === true;
   const activeSection: LibrarySection =
     section === "results" && !hasResults
       ? "files"
@@ -372,6 +387,7 @@ function Pages({
                 session={session}
                 timestampFormat={timestampFormat}
                 revealTarget={revealLibraryFile}
+                onRevealConsumed={onConsumePageFocus}
               />
             ) : activeSection === "spaces" ? (
               workspace.spaces.length === 0 ? (

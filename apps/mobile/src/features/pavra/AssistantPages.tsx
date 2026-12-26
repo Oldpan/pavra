@@ -54,6 +54,7 @@ interface Props {
   readonly openPreferencesNonce?: number;
   readonly openMemoryNonce?: number;
   readonly libraryReveal?: LibraryRevealTarget | null;
+  readonly onConsumeLibraryReveal?: (token: number) => void;
 }
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
@@ -74,6 +75,7 @@ interface PageProps {
   readonly openPreferencesNonce?: number;
   readonly openMemoryNonce?: number;
   readonly libraryReveal?: LibraryRevealTarget | null;
+  readonly onConsumeLibraryReveal?: (token: number) => void;
 }
 function Pages({
   tab,
@@ -83,6 +85,7 @@ function Pages({
   openPreferencesNonce = 0,
   openMemoryNonce = 0,
   libraryReveal = null,
+  onConsumeLibraryReveal,
 }: PageProps & Pick<Props, "tab">) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [saved, setSaved] = useState(false);
@@ -165,6 +168,7 @@ function Pages({
             saved={saved}
             openMemoryNonce={openMemoryNonce}
             libraryReveal={libraryReveal}
+            onConsumeLibraryReveal={onConsumeLibraryReveal}
           />
         )}
       </View>
@@ -416,6 +420,7 @@ function Content({
   saved,
   openMemoryNonce = 0,
   libraryReveal = null,
+  onConsumeLibraryReveal,
 }: PageProps & {
   readonly tab: "feed" | "ideas" | "library";
   readonly saved: boolean;
@@ -447,6 +452,7 @@ function Content({
           tasksSupported={tasksSupported}
           openMemoryNonce={openMemoryNonce}
           libraryReveal={libraryReveal}
+          onConsumeLibraryReveal={onConsumeLibraryReveal}
         />
       </AssistantLibrarySearch>
     );
@@ -482,6 +488,7 @@ function Library({
   tasksSupported,
   openMemoryNonce,
   libraryReveal,
+  onConsumeLibraryReveal,
 }: {
   readonly files: readonly AssistantFile[];
   readonly messages: ReturnType<typeof assistantMessages>;
@@ -490,6 +497,7 @@ function Library({
   readonly tasksSupported: boolean;
   readonly openMemoryNonce: number;
   readonly libraryReveal: LibraryRevealTarget | null;
+  readonly onConsumeLibraryReveal?: ((token: number) => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -497,10 +505,14 @@ function Library({
   const pCopy = pavraProactiveCopy(m);
   const tCopy = pavraTrackingCopy(m);
   const theme = usePersonalChatTheme();
+  const canRunMemoryCommand = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
   const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
   const hasAllFiles =
     session.museSupported === true &&
     session.memorySupported === true &&
+    canRunMemoryCommand &&
     session.threadRef.threadId === session.workspace.mainThreadId;
   const revealToken = libraryReveal?.token ?? 0;
   const [segment, setSegment] = useState<LibrarySegment>(() =>
@@ -596,7 +608,11 @@ function Library({
       {activeSegment === "results" ? (
         <AssistantResults session={session} messages={messages} tasksSupported={tasksSupported} />
       ) : activeSegment === "allFiles" ? (
-        <AssistantLibraryBrowser session={session} revealTarget={libraryReveal} />
+        <AssistantLibraryBrowser
+          session={session}
+          revealTarget={libraryReveal}
+          onRevealConsumed={onConsumeLibraryReveal}
+        />
       ) : (
         <>
           {activeSegment === "files" ? (

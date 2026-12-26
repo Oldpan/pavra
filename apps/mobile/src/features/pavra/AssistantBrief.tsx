@@ -9,6 +9,7 @@ import {
   type BriefingView,
 } from "@t3tools/client-runtime/pavra/journal";
 import { saveChange, type AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_BRIEF_FOCUS_CHARS,
   type PavraBriefFeedbackActionKind,
@@ -16,8 +17,7 @@ import {
   type PavraJournal,
   type PavraJournalChange,
   type PavraJournalItem,
-  type PavraTaskSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";

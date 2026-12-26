@@ -1,12 +1,11 @@
 // oxlint-disable effecttsgo/global-timers -- Imperative fetch timeout timers must arm and clear synchronously.
+import { PavraFamilyErrorResponse, PavraFamilyInvitation } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
-  PavraFamilyErrorResponse,
   PavraFamilyGatewayCatalogRequest,
   PavraFamilyGatewayCatalogResponse,
-  PavraFamilyInvitation,
   pavraFamilyGatewayProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { pavraHostId } from "@t3tools/shared/pavra/relay";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";

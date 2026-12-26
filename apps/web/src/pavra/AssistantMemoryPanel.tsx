@@ -15,18 +15,17 @@ import {
   type RetrievalConfigDraft,
 } from "@t3tools/client-runtime/pavra/memory";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import {
-  PAVRA_MEMORY_CHARS,
-  PAVRA_MEMORY_LINES,
-  type PavraMemoryClaim,
-  type PavraMemoryCommandInput,
-  type PavraMemoryConflict,
-  type PavraMemoryForgetPlan,
-  type PavraMemoryForgetReceipt,
-  type PavraMemorySnapshot,
-  type PavraMemoryVersionDetail,
-  type PavraRetrievalTestResult,
-} from "@t3tools/contracts";
+import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraMemoryClaim,
+  PavraMemoryCommandInput,
+  PavraMemoryConflict,
+  PavraMemoryForgetPlan,
+  PavraMemoryForgetReceipt,
+  PavraMemorySnapshot,
+  PavraMemoryVersionDetail,
+  PavraRetrievalTestResult,
+} from "@t3tools/contracts/pavraMemory";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";

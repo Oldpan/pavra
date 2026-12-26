@@ -1,13 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Family credentials live in private atomic files inside secretsDir without following links.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import { IsoDateTime } from "@t3tools/contracts/baseSchemas";
 import {
-  IsoDateTime,
   PAVRA_FAMILY_DEVICE_LABEL_MAX,
   PAVRA_FAMILY_NAME_MAX,
   PavraFamilyDevice,
   PavraFamilyMember,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import * as Schema from "effect/Schema";
 import {
   ensureLocalDirectory,

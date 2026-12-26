@@ -1,4 +1,6 @@
 // oxlint-disable effecttsgo/global-timers -- Imperative read-receipt debounce and outbox retry timers must arm and cancel synchronously on room exit, backgrounding, or revocation.
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_MESSAGE_PREVIEW_MAX_CHARS,
   type PavraFamilyChatAddRoomWorkerResult,
@@ -18,7 +20,6 @@ import {
   type PavraFamilyChatUpdateGroupParticipantsResult,
   type PavraFamilyClientMessageId,
   type PavraFamilyDirectoryEntry,
-  type PavraFamilyErrorCode,
   type PavraFamilyHumanActorId,
   type PavraFamilyInvocation,
   type PavraFamilyMentionCandidate,
@@ -33,8 +34,7 @@ import {
   type PavraFamilySharedExcerptInput,
   type PavraFamilySharedFileId,
   type PavraFamilyShareFileRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import type { PavraFamilyOutboxStatus } from "@t3tools/shared/pavra/familyChatCopy";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as DateTime from "effect/DateTime";

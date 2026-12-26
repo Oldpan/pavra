@@ -1,9 +1,3 @@
-import {
-  PAVRA_FEED_BRIEF_CHARS,
-  PAVRA_SUMMARY_CHARS,
-  PAVRA_TOPIC_CHARS,
-  PAVRA_TOPICS_MAX,
-} from "@t3tools/contracts";
 import { pavraTopicQuery } from "@t3tools/shared/pavra/news";
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
@@ -23,17 +17,21 @@ import {
   type AssistantActivity,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type {
-  PavraBriefFeedbackActionKind,
-  PavraJournal,
-  PavraJournalChange,
-  PavraJournalItem,
-  PavraJournalNote,
-  PavraJournalPreferences,
-  PavraSource,
-  PavraTaskSummary,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import {
+  PAVRA_FEED_BRIEF_CHARS,
+  PAVRA_SUMMARY_CHARS,
+  PAVRA_TOPIC_CHARS,
+  PAVRA_TOPICS_MAX,
+  type PavraBriefFeedbackActionKind,
+  type PavraJournal,
+  type PavraJournalChange,
+  type PavraJournalItem,
+  type PavraJournalNote,
+  type PavraJournalPreferences,
+} from "@t3tools/contracts/pavraJournal";
+import type { PavraSource } from "@t3tools/contracts/pavraWorkspace";
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";

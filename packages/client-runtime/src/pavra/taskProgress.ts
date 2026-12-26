@@ -1,21 +1,21 @@
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isPavraAgentThread,
   isPavraPersonalThread,
-  isPavraSideChat,
   isPavraTaskSettled,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
-  type EnvironmentId,
   type PavraTaskDetails,
   type PavraTaskStatus,
   type PavraTaskSummary,
-  type ScopedThreadRef,
-  type ServerConfig,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import type * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom, type AsyncResult } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import { EnvironmentRpcUnavailableError, isRpcClientError } from "../rpc/client.ts";
 import { sameData } from "../state/sameData.ts";
 import {

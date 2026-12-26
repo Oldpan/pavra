@@ -1,21 +1,15 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import {
-  type CommandId,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-  threadMoveMessageId,
-} from "@t3tools/contracts";
+import { type CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { threadMoveMessageId } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { CodexProviderCapabilities } from "./Adapters/CodexAdapter.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import { OrchestratorDispatchError } from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -191,10 +185,11 @@ it.effect("refuses importing into a Pavra assistant project or from a Pavra role
   Effect.gen(function* () {
     const dispatched = yield* Ref.make<ReadonlyArray<CommandId>>([]);
     let preparedWorkspace = false;
-    const workspace = Effect.sync(() => {
-      preparedWorkspace = true;
-      return { worktreePath: "/tmp/unused", branch: null, undo: Effect.void };
-    });
+    const workspace = () =>
+      Effect.sync(() => {
+        preparedWorkspace = true;
+        return { worktreePath: "/tmp/unused", branch: null, undo: Effect.void };
+      });
     yield* Effect.gen(function* () {
       const imports = yield* ThreadImportService.ThreadImportService;
       const intoPavra = yield* imports

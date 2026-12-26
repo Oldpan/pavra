@@ -1,11 +1,10 @@
 import type { AssistantGoal } from "@t3tools/client-runtime/pavra/workspace";
 import {
   isPavraTaskSettled,
-  type PavraGoalTaskLink,
-  type PavraPlanReview,
   type PavraTaskSummary,
   type PavraWorkOverview,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import type { PavraGoalTaskLink, PavraPlanReview } from "@t3tools/contracts/pavraWorkspace";
 
 export type ActivitySheetTab = "activity" | "upcoming" | "machines" | "profile";
 

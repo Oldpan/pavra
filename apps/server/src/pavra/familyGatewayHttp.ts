@@ -1,19 +1,20 @@
+import { type PavraFamilyErrorCode, PavraFamilyFailure } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES,
   PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
-  type PavraFamilyErrorCode,
-  PavraFamilyFailure,
   PavraFamilyGatewayCatalogRequest,
   PavraFamilyGatewayCatalogResponse,
   pavraFamilyGatewayProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 
 import { checkRequestDpopProof } from "../auth/dpop.ts";

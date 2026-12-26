@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar tracking per-conversation lastSeenAt timestamps for unread side-chat badges.
 import * as NodePath from "node:path";
-import { IsoDateTime, ThreadId } from "@t3tools/contracts";
+import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,

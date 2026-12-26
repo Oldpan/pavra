@@ -1,13 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Journal data must stay outside the agent's working directory, with private, atomic files.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import {
-  IsoDateTime,
-  type PavraFeedBrief,
-  PavraJournal,
-  PavraSpacePage,
-  ThreadId,
-} from "@t3tools/contracts";
+import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type PavraFeedBrief, PavraJournal, PavraSpacePage } from "@t3tools/contracts/pavraJournal";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import * as Schema from "effect/Schema";
 import {

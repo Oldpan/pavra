@@ -2,17 +2,14 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
+import { MessageId, ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import {
-  MessageId,
-  OrchestrationDispatchCommandError,
   PAVRA_FAMILY_FILE_PATH,
   PAVRA_FAMILY_FILE_REQ_MAX_BYTES,
   type PavraFamilyFileRequest,
-  ProjectId,
-  ThreadId,
-  TurnItemId,
   pavraFamilyFileProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
-import { DEFAULT_SERVER_SETTINGS, type ModelSelection } from "@t3tools/contracts";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { assistantModelDescription } from "@t3tools/shared/pavra/assistantModelCopy";
 import {

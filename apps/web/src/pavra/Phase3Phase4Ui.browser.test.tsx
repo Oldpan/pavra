@@ -15,29 +15,35 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
-  EnvironmentId,
-  ThreadId,
-  WS_METHODS,
   type AuthEnvironmentScope,
   type AuthSessionState,
-  type PavraJournal,
-  type PavraJournalChange,
-  type PavraMemoryClaim,
-  type PavraMemoryCommandInput,
-  type PavraMemoryCommandResult,
-  type PavraMemorySnapshot,
-  type PavraSpacePage,
-  type PavraTaskSummary,
-  type PavraWorkspace,
-  type ServerConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraJournal,
+  PavraJournalChange,
+  PavraSpacePage,
+} from "@t3tools/contracts/pavraJournal";
+import type {
+  PavraMemoryClaim,
+  PavraMemoryCommandInput,
+  PavraMemoryCommandResult,
+  PavraMemorySnapshot,
+} from "@t3tools/contracts/pavraMemory";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useRef } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";

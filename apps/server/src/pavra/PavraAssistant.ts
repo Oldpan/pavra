@@ -1,28 +1,31 @@
+import { CommandId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_MODEL, DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
-  CommandId,
-  DEFAULT_MODEL,
-  DEFAULT_MODEL_BY_PROVIDER,
-  type ModelSelection,
-  OrchestrationDispatchCommandError,
-  OrchestratorMcpFailure,
-  type OrchestrationV2ThreadShell,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
+  isPavraAssistantProject,
+} from "@t3tools/contracts/pavraAssistant";
+import {
   type PavraSource,
   type PavraWorkspace,
   PavraWorkspaceUpdate,
-  type Project,
-  type ProjectId,
-  ProviderInstanceId,
-  type ThreadId,
-  isPavraAssistantProject,
   isPavraSideChat,
+} from "@t3tools/contracts/pavraWorkspace";
+import type { Project } from "@t3tools/contracts/project";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
   isProviderAvailable,
-  resolveProjectProviderInstanceEnabled,
   type ServerProvider,
-  type ServerSettings,
   type ServerConfig as ClientServerConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
+import {
+  resolveProjectProviderInstanceEnabled,
+  type ServerSettings,
+} from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";

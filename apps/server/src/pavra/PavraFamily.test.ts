@@ -11,7 +11,7 @@ import {
   type PavraFamilyAvatar,
   type PavraFamilyErrorCode,
   type PavraFamilyRequest,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Effect from "effect/Effect";

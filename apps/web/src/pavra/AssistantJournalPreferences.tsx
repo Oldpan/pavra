@@ -1,11 +1,19 @@
-import { PAVRA_FEED_BRIEF_CHARS, PAVRA_TOPIC_CHARS, PAVRA_TOPICS_MAX } from "@t3tools/contracts";
+import {
+  PAVRA_FEED_BRIEF_CHARS,
+  PAVRA_TOPIC_CHARS,
+  PAVRA_TOPICS_MAX,
+} from "@t3tools/contracts/pavraJournal";
 import { pavraTopicQuery } from "@t3tools/shared/pavra/news";
 import {
   clockTime,
   parseClockTime,
   topicRefreshState,
 } from "@t3tools/client-runtime/pavra/journal";
-import type { PavraJournal, PavraJournalChange, PavraJournalPreferences } from "@t3tools/contracts";
+import type {
+  PavraJournal,
+  PavraJournalChange,
+  PavraJournalPreferences,
+} from "@t3tools/contracts/pavraJournal";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";

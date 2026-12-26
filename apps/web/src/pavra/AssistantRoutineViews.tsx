@@ -9,7 +9,7 @@ import {
   type PavraRoutineRun,
   type PavraRoutineSchedule,
   type PavraRoutinesSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";

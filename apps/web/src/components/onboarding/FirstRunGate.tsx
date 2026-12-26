@@ -3,7 +3,7 @@ import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT } from "gt-react";
 import { useEffect, useState } from "react";
 

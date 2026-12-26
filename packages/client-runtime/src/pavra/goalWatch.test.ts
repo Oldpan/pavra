@@ -1,4 +1,4 @@
-import type { PavraGoalCheck, PavraGoalWatch } from "@t3tools/contracts";
+import type { PavraGoalCheck, PavraGoalWatch } from "@t3tools/contracts/pavraWorkspace";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

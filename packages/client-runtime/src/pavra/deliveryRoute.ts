@@ -1,23 +1,20 @@
-import {
-  clientRpcRequiredScopes,
-  sessionGrantsScope,
-  WS_METHODS,
-  type AuthSessionState,
-  type EnvironmentId,
-  type PavraAuthorizeDelivery,
-  type PavraDeliveryChunk,
-  type PavraDeliveryTicket,
-  type PavraFetchDelivery,
-  type PavraMemberDeliveryChunk,
-  type PavraReadMemberDelivery,
-  type PavraTaskDelivery,
-  type PavraTaskDetails,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { sessionGrantsScope, type AuthSessionState } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { clientRpcRequiredScopes } from "@t3tools/contracts/clientRpcPermissions";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { PavraTaskDelivery, PavraTaskDetails } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraAuthorizeDelivery,
+  PavraDeliveryChunk,
+  PavraDeliveryTicket,
+  PavraFetchDelivery,
+  PavraMemberDeliveryChunk,
+  PavraReadMemberDelivery,
+} from "@t3tools/contracts/pavraWork";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { parsePavraRelayUrl, pavraHostId } from "@t3tools/shared/pavra/relay";
 import * as DateTime from "effect/DateTime";
-import type { AsyncResult } from "effect/reactivity";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import type {

@@ -1,5 +1,5 @@
 import type { PavraFamilyLocation } from "@t3tools/client-runtime/pavra/family";
-import { PavraFamilyDevice, PavraFamilyInvitation } from "@t3tools/contracts";
+import { PavraFamilyDevice, PavraFamilyInvitation } from "@t3tools/contracts/pavraFamily";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

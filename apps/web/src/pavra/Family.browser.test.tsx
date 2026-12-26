@@ -25,18 +25,19 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  EnvironmentId,
-  ThreadId,
-  WS_METHODS,
   type AuthEnvironmentScope,
   type AuthSessionState,
-  type PavraFamilyAdminInput,
-  type PavraFamilyAdminResult,
-  type PavraFamilyInvitation,
-  type PavraFamilyMember,
-  type PavraFamilySession,
-  type ServerConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  PavraFamilyAdminInput,
+  PavraFamilyAdminResult,
+  PavraFamilyInvitation,
+  PavraFamilyMember,
+  PavraFamilySession,
+} from "@t3tools/contracts/pavraFamily";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -45,8 +46,11 @@ import * as Schema from "effect/Schema";
 import { GTProvider, setLocale } from "gt-react";
 import { StrictMode } from "react";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 

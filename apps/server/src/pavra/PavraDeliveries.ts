@@ -3,14 +3,10 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import {
-  isPavraPersonalThread,
-  type ThreadId,
-  OrchestrationDispatchCommandError,
-  type PavraDeliveryChunk,
-  type PavraFetchDelivery,
-  PavraTaskDelivery,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import { isPavraPersonalThread, PavraTaskDelivery } from "@t3tools/contracts/pavraAssistant";
+import type { PavraDeliveryChunk, PavraFetchDelivery } from "@t3tools/contracts/pavraWork";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

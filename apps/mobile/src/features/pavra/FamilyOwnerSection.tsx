@@ -14,14 +14,14 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  type EnvironmentId,
-  type PavraFamilyAdminInput,
-  type PavraFamilyDevice,
-  type PavraFamilyInvitation,
-  type PavraFamilyInviteInfo,
-  type PavraFamilyMember,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  PavraFamilyAdminInput,
+  PavraFamilyDevice,
+  PavraFamilyInvitation,
+  PavraFamilyInviteInfo,
+  PavraFamilyMember,
+} from "@t3tools/contracts/pavraFamily";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useContext, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Keyboard, View } from "react-native";

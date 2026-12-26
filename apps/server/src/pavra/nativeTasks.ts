@@ -3,22 +3,26 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
   CommandId,
-  DEFAULT_MODEL_BY_PROVIDER,
   MessageId,
-  OrchestratorMcpFailure,
-  PAVRA_TASK_DELIVERIES_MAX,
-  isPavraInternalProject,
-  isProviderAvailable,
-  resolveProjectProviderInstanceEnabled,
-  type ModelSelection,
-  type OrchestrationV2PendingRuntimeRequestSummary,
-  type OrchestrationV2Run,
-  type PavraTaskDelivery,
-  type PavraTaskPendingAttention,
-  type Project,
   type ProjectId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2PendingRuntimeRequestSummary,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  PAVRA_TASK_DELIVERIES_MAX,
+  isPavraInternalProject,
+  type PavraTaskDelivery,
+  type PavraTaskPendingAttention,
+} from "@t3tools/contracts/pavraAssistant";
+import type { Project } from "@t3tools/contracts/project";
+import { isProviderAvailable } from "@t3tools/contracts/server";
+import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";

@@ -1,13 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_WORKER_THREAD_PREFIX,
-  ProviderInstanceId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   t3AcpPromptWithInstructions,
@@ -25,8 +24,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
-import { McpSchema, McpServer } from "effect/ai";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -70,6 +71,7 @@ import {
 import * as PendingSettleScripts from "../orchestration-v2/PendingSettleScripts.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
+import * as PullRequestSyncReactor from "../orchestration-v2/PullRequestSyncReactor.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
@@ -181,6 +183,7 @@ const layerCloudManagedEndpointRuntime = Layer.succeed(
     requestRecovery: () => Effect.void,
     restartConnector: () => Effect.succeed(false),
     tunnelConnected: Stream.empty,
+    tunnelWanted: Stream.empty,
     withLinkStateLock: (effect) => effect,
   }),
 );
@@ -332,6 +335,7 @@ const layerPeersAndHandoff = Layer.mergeAll(
 
 const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  Layer.provide(PullRequestSyncReactor.layer),
   Layer.provide(layerPeersAndHandoff),
 );
 

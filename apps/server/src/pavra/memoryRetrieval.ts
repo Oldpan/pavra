@@ -1,16 +1,16 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Scoped read-only retrieval across MEMORY.md, claims, notes, and optional OpenAI-compatible HTTP endpoints.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import {
-  isPavraSideChat,
-  type PavraMemoryClaim,
-  type PavraMemoryClaimKind,
-  type PavraMemoryClaimSpeaker,
-  type PavraRetrievalConfigInput,
-  type PavraRetrievalEndpointTestResult,
-  type PavraRetrievalTestResult,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  PavraMemoryClaim,
+  PavraMemoryClaimKind,
+  PavraMemoryClaimSpeaker,
+  PavraRetrievalConfigInput,
+  PavraRetrievalEndpointTestResult,
+  PavraRetrievalTestResult,
+} from "@t3tools/contracts/pavraMemory";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";

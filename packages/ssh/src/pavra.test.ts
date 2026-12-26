@@ -4,8 +4,8 @@ import { assert, it } from "@effect/vitest";
 import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { HttpClient } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+import * as HttpClient from "effect/http/HttpClient";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SshAuth from "./auth.ts";
 import * as SshTunnel from "./tunnel.ts";
 

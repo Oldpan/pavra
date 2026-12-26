@@ -1,7 +1,6 @@
+import { type PavraFamilyErrorCode, PavraFamilyFailure } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_GATEWAY_MAX_CHANNELS,
-  type PavraFamilyErrorCode,
-  PavraFamilyFailure,
   PavraFamilyGatewayAdminInput,
   type PavraFamilyGatewayAdminResult,
   type PavraFamilyGatewayCatalogResponse,
@@ -9,7 +8,7 @@ import {
   type PavraFamilyGatewayModel,
   type PavraFamilyGatewayPath,
   isAllowedPavraFamilyGatewayMethodPath,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

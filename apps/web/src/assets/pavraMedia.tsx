@@ -3,7 +3,8 @@ import { isPavraVirtualUrl, resolvePavraRelayUrl } from "@t3tools/client-runtime
 import { PAVRA_MAX_BODY } from "@t3tools/shared/pavra/relay";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import type { ComponentProps } from "react";
 import { localFileUrl } from "../components/files/archiveImageUrl";
 

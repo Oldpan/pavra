@@ -4,13 +4,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import {
-  ProjectId,
-  ThreadId,
-  PAVRA_MEMORY_CHARS,
-  PAVRA_MEMORY_LINES,
-  PAVRA_SIDE_CHAT_PREFIX,
-} from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
+import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
 import {
   assistantHome,
   ensureLocalDirectory,

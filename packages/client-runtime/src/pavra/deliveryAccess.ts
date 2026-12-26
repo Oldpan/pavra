@@ -1,21 +1,22 @@
-import {
-  EnvironmentAuthorizationError,
-  OrchestrationDispatchCommandError,
-  type AuthSessionState,
-  type EnvironmentId,
-  type PavraAuthorizeDelivery,
-  type PavraDeliveryTicket,
-  type PavraReadMemberDelivery,
-  type PavraMemberDeliveryChunk,
-  type PavraFetchDelivery,
-  type PavraDeliveryChunk,
-  type PavraTaskDelivery,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { EnvironmentAuthorizationError, type AuthSessionState } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { PavraTaskDelivery } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraAuthorizeDelivery,
+  PavraDeliveryTicket,
+  PavraReadMemberDelivery,
+  PavraMemberDeliveryChunk,
+  PavraFetchDelivery,
+  PavraDeliveryChunk,
+} from "@t3tools/contracts/pavraWork";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom, type AsyncResult, type AtomRegistry } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type { EnvironmentPresentation } from "../connection/presentation.ts";
 import type { AtomCommandResult } from "../state/runtime.ts";
 import {

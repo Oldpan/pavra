@@ -1,4 +1,4 @@
-import type { PavraGoalSchedule, PavraWorkspace } from "@t3tools/contracts";
+import type { PavraGoalSchedule, PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import * as DateTime from "effect/DateTime";
 import type { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { nextLocalHour } from "../scheduledTaskTimeZone.ts";

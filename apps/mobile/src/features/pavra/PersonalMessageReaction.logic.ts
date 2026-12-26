@@ -1,4 +1,4 @@
-import { PavraReaction } from "@t3tools/contracts";
+import { PavraReaction } from "@t3tools/contracts/pavraWorkspace";
 
 export const PERSONAL_MESSAGE_REACTIONS = PavraReaction.literals;
 

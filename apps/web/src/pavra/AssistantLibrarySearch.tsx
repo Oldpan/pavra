@@ -6,7 +6,7 @@ import {
   type LibrarySearchInput,
 } from "@t3tools/client-runtime/pavra/journal";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraJournal } from "@t3tools/contracts";
+import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";

@@ -3,7 +3,8 @@ import type {
   FamilyChatResolvedRoom,
   FamilyChatSnapshot,
 } from "@t3tools/client-runtime/pavra/familyChatStore";
-import type { EnvironmentId, PavraFamilyRoomId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PavraFamilyRoomId } from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatCopy,

@@ -1,9 +1,9 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_PAGE_CHARS,
   PAVRA_PAGE_HISTORY,
   type PavraSpacePageChange,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import { togglePageRow } from "@t3tools/shared/pavra/spacePage";
 import type { Page } from "./journalStore.ts";
 import { taskKey } from "./taskLedger.ts";

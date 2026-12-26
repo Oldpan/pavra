@@ -1,14 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar for worker handoff policy and crash-safe immutable batch completion queue.
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
+import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  IsoDateTime,
   PavraTaskId,
   PavraTaskStatus,
   PavraWorkerHandoffMode,
   PavraWorkerName,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,

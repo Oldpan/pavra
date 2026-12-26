@@ -1,15 +1,14 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   PAVRA_ROUTINE_LIMITS,
   PAVRA_ROUTINE_TEXT_MAX,
-  ThreadId,
   type PavraRoutine,
   type PavraRoutineProposal,
   type PavraRoutinesSnapshot,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { GTProvider } from "gt-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";

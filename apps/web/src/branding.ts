@@ -1,4 +1,4 @@
-import type { DesktopAppBranding } from "@t3tools/contracts";
+import type { DesktopAppBranding } from "@t3tools/contracts/ipc";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import {
   formatAppDisplayName,

@@ -1,13 +1,12 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar for Feed natural-language brief, rollback-safe for 2.13.0 servers.
 import * as NodePath from "node:path";
+import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  IsoDateTime,
   PAVRA_FEED_BRIEF_CHARS,
   type PavraFeedBrief,
   PavraFeedBriefResult,
   type PavraJournalBriefing,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,

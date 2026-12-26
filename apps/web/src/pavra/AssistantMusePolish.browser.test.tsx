@@ -3,13 +3,8 @@ import {
   type AssistantSession,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
-import {
-  EnvironmentId,
-  MessageId,
-  ThreadId,
-  type PavraWorkspace,
-  type PavraWorkspaceChange,
-} from "@t3tools/contracts";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraWorkspace, PavraWorkspaceChange } from "@t3tools/contracts/pavraWorkspace";
 import { useRef, useState, type CSSProperties } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

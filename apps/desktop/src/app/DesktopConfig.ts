@@ -52,6 +52,8 @@ export const DesktopConfig = Config.all({
   xdgDataHome: trimmedString("XDG_DATA_HOME"),
   t3Home: trimmedString("PAVRA_HOME"),
   devServerUrl: Config.URL("PAVRA_RENDERER_URL").pipe(Config.option),
+  /** Development only: its own profile, so side-by-side dev windows don't share one or its lock. */
+  userDataDirectoryOverride: trimmedString("PAVRA_DESKTOP_USER_DATA_DIR"),
   appUserModelIdOverride: trimmedString("PAVRA_DESKTOP_APP_USER_MODEL_ID"),
   devRemoteT3ServerEntryPath: trimmedString("PAVRA_DEV_REMOTE_SERVER_ENTRY_PATH"),
   configuredBackendPort: Config.Port("PAVRA_PORT").pipe(Config.option),

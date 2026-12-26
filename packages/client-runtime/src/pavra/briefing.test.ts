@@ -1,12 +1,11 @@
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import {
-  EnvironmentId,
   PAVRA_BRIEF_LATER_MS,
-  ThreadId,
   type PavraJournal,
   type PavraJournalItem,
-  type PavraTaskSummary,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import { briefingForChat, journalEntries, searchLibrary, visibleReminder } from "./journal.ts";

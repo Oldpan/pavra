@@ -13,7 +13,7 @@ import {
   useNavigation,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { useAtomValue } from "@effect/atom-react";
 import { useEffect, useRef, useState } from "react";

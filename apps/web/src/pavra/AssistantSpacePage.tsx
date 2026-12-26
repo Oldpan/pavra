@@ -15,12 +15,12 @@ import {
   type PageSection,
 } from "@t3tools/shared/pavra/spacePage";
 import type { AssistantSession, AssistantSpace } from "@t3tools/client-runtime/pavra/workspace";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_PAGE_CHARS,
   type PavraSpacePage,
   type PavraSpacePageChange,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { ThreadId, type PavraWorkspace } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import {
   markGoalsDue,
   nextGoalReminder,

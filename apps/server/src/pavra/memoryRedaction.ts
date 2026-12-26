@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Deterministic SHA-256 content/handle fingerprints for exclusion tombstones.
 import * as NodeCrypto from "node:crypto";
-import type { PavraMemoryEvidenceHandle } from "@t3tools/contracts";
+import type { PavraMemoryEvidenceHandle } from "@t3tools/contracts/pavraMemory";
 
 export interface RedactionResult {
   readonly text: string;

@@ -14,15 +14,14 @@ import {
   resolveFamilyCoordinatorSelection,
   selectFamilyCoordinator,
 } from "@t3tools/client-runtime/pavra/familyHosts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   PAVRA_FAMILY_AVATARS,
   PAVRA_FAMILY_DEVICE_PATH,
   pavraFamilyProofInput,
-  ThreadId,
   type PavraFamilyInvitation,
   type PavraFamilyMember,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";

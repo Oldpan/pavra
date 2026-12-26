@@ -5,14 +5,12 @@ import {
   isPavraFamilyGatewayUnsupportedError,
 } from "@t3tools/client-runtime/pavra/familyGateway";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  PavraFamilyErrorCode,
-  PavraFamilyGatewayLocalResult,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
+import type { PavraFamilyGatewayLocalResult } from "@t3tools/contracts/pavraFamilyGateway";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Effect from "effect/Effect";
-import type { AtomRegistry } from "effect/reactivity";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useContext, useEffect, useSyncExternalStore } from "react";
 
 import { layer as dpopLayer, loadOrCreateProofKey } from "../cloud/dpop";

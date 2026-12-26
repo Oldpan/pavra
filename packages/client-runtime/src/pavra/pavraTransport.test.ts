@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "@effect/vitest";
 import { acceptHostHandshake, noisePublicKey, type PavraCipher } from "@t3tools/shared/pavra/noise";
 import { createPavraCodec, pavraRelayOrigin, type PavraPacket } from "@t3tools/shared/pavra/relay";
 import * as Effect from "effect/Effect";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Socket from "effect/socket/Socket";
 import { vi } from "vite-plus/test";
 

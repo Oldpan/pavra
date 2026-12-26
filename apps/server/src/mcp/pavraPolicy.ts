@@ -1,11 +1,11 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   isPavraAgentThread,
   isPavraPersonalThread,
-  isPavraSideChat,
   isPavraWorkerThread,
-  OrchestratorMcpFailure,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 

@@ -1,5 +1,6 @@
 import type { BriefingView } from "@t3tools/client-runtime/pavra/journal";
 import { clipped, sourceKey } from "@t3tools/client-runtime/pavra/workspace";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_BRIEF_FOCUS_CHARS,
   PAVRA_BRIEF_READ_BATCH_MAX,
@@ -14,8 +15,7 @@ import {
   type PavraJournalBriefing,
   type PavraJournalChange,
   type PavraJournalItem,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 
 export const BRIEF_FILTERS = ["all", "unread", "later", "hidden"] as const;

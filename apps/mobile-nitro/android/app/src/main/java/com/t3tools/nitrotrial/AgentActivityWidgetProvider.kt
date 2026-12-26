@@ -112,6 +112,7 @@ class AgentActivityWidgetProvider : AppWidgetProvider() {
     views.setTextViewText(R.id.activity_widget_summary, summary)
     views.setTextColor(R.id.activity_widget_summary, summaryColor)
 
+    val scheme = widgetScheme(context)
     views.removeAllViews(R.id.activity_widget_rows)
     if (rows.isNotEmpty()) {
       views.setViewVisibility(R.id.activity_widget_empty, View.GONE)
@@ -123,6 +124,10 @@ class AgentActivityWidgetProvider : AppWidgetProvider() {
         rowView.setTextColor(R.id.activity_row_project, secondaryColor)
         rowView.setTextViewText(R.id.activity_row_status, row.status)
         rowView.setTextColor(R.id.activity_row_status, phaseColor(row.phase, isDark))
+        // The root intent covers the whole widget, so each row opens its own thread.
+        threadUrl(scheme, row.deepLink)?.let {
+          rowView.setOnClickPendingIntent(R.id.activity_row_root, openIntent(context, widgetId, it))
+        }
         views.addView(R.id.activity_widget_rows, rowView)
       }
     } else {
@@ -138,28 +143,37 @@ class AgentActivityWidgetProvider : AppWidgetProvider() {
       views.setViewVisibility(R.id.activity_widget_empty, View.VISIBLE)
     }
 
-    val scheme = if (context.packageName.endsWith(".dev")) "pavra-next-nitro-dev" else "pavra-next-nitro"
-    val rawLink = rows.firstOrNull()?.deepLink
-    val targetUrl = if (rawLink != null && rawLink.startsWith("/") && !rawLink.startsWith("//")) {
-      "$scheme://${rawLink.removePrefix("/")}"
-    } else {
-      "$scheme://"
-    }
-    val openIntent = Intent(context, MainActivity::class.java).apply {
-      action = Intent.ACTION_VIEW
-      data = Uri.parse(targetUrl)
-      flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-    }
-    val pendingIntent = PendingIntent.getActivity(
-      context,
-      widgetId + 10_000,
-      openIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    val targetUrl = rows.firstOrNull()?.let { threadUrl(scheme, it.deepLink) } ?: "$scheme://"
+    views.setOnClickPendingIntent(
+      R.id.activity_widget_root,
+      openIntent(context, widgetId, targetUrl),
     )
-    views.setOnClickPendingIntent(R.id.activity_widget_root, pendingIntent)
 
     manager.updateAppWidget(widgetId, views)
   }
+
+  private fun widgetScheme(context: Context): String =
+    if (context.packageName.endsWith(".dev")) "pavra-next-nitro-dev" else "pavra-next-nitro"
+
+  private fun threadUrl(scheme: String, deepLink: String): String? =
+    if (deepLink.startsWith("/") && !deepLink.startsWith("//")) {
+      "$scheme://${deepLink.removePrefix("/")}"
+    } else {
+      null
+    }
+
+  /** Intents to different threads stay distinct under one request code because their data differs. */
+  private fun openIntent(context: Context, widgetId: Int, url: String): PendingIntent =
+    PendingIntent.getActivity(
+      context,
+      widgetId + 10_000,
+      Intent(context, MainActivity::class.java).apply {
+        action = Intent.ACTION_VIEW
+        data = Uri.parse(url)
+        flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+      },
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
 
   private data class Row(
     val threadTitle: String,

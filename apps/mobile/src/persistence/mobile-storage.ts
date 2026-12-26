@@ -2,7 +2,7 @@ import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { pipe } from "effect/Function";
+import * as Function from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -176,7 +176,7 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     readonly threads?: ReadonlyArray<RecentThreadShortcut>;
   }>(RECENT_THREAD_SHORTCUTS_KEY).pipe(
     Effect.map((parsed) =>
-      pipe(
+      Function.pipe(
         parsed?.threads ?? [],
         Arr.filter(
           (thread) =>

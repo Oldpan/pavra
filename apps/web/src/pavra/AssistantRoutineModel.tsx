@@ -6,19 +6,19 @@ import {
   type WorkDraft,
 } from "@t3tools/client-runtime/pavra/workspace";
 import { nextLocalHour } from "@t3tools/client-runtime/scheduled-task-time-zone";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraWorkOverview } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_ROUTINE_LIMITS,
   PAVRA_ROUTINE_TEXT_MAX,
-  type PavraDispatchTask,
   type PavraRoutine,
   type PavraRoutineChange,
   type PavraRoutineProposal,
   type PavraRoutineRun,
   type PavraRoutineSchedule,
   type PavraRoutinesSnapshot,
-  type PavraWorkOverview,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
+import type { PavraDispatchTask } from "@t3tools/contracts/pavraWork";
 
 export type PavraWorkMachine = PavraWorkOverview["machines"][number];
 export type RoutineRepeatChoice = "once" | "daily" | "weekly";

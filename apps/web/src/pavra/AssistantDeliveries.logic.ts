@@ -8,15 +8,14 @@ import {
   type AssistantSession,
   type WorkDraft,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isPavraTaskSettled,
-  type PavraDeliveryChunk,
-  type PavraFetchDelivery,
   type PavraTaskDelivery,
   type PavraTaskStatus,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import type { PavraDeliveryChunk, PavraFetchDelivery } from "@t3tools/contracts/pavraWork";
 import { retrieveDelivery } from "@t3tools/shared/pavra/delivery";
 
 const SAFE_WEB_INLINE_IMAGE_MIMES = new Set([

@@ -16,7 +16,7 @@ import {
   type PavraFamilyMentionInput,
   type PavraFamilyMessage,
   type PavraFamilyMessageId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { AtSignIcon, BotIcon, CpuIcon, SendHorizontalIcon, XIcon } from "lucide-react";

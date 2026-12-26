@@ -24,12 +24,12 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type {
   PavraGoalCheck,
   PavraGoalSchedule,
   PavraGoalTaskLink,
-  PavraTaskSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";

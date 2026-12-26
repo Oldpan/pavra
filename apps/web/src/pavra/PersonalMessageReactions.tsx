@@ -1,10 +1,8 @@
 import { isLocalWorkspaceMessage } from "@t3tools/client-runtime/pavra/workspace";
-import {
-  isPavraPersonalThread,
-  PavraReaction,
-  type OrchestrationV2ProjectedTurnItem,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
+import { PavraReaction } from "@t3tools/contracts/pavraWorkspace";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { T, useGT, useMessages } from "gt-react";
 import { BookmarkIcon, Share2Icon, SmilePlusIcon } from "lucide-react";

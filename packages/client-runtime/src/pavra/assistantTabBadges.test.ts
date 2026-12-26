@@ -1,9 +1,6 @@
-import {
-  ThreadId,
-  type PavraJournal,
-  type PavraJournalItem,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraJournal, PavraJournalItem } from "@t3tools/contracts/pavraJournal";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { describe, expect, it } from "vite-plus/test";
 
 import { computeAssistantTabBadges } from "./assistantTabBadges.ts";

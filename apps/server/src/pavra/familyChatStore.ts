@@ -3,9 +3,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import { IsoDateTime, NonNegativeInt, PositiveInt } from "@t3tools/contracts/baseSchemas";
 import {
-  IsoDateTime,
-  NonNegativeInt,
   PAVRA_FAMILY_FILES_TOTAL_MAX_BYTES,
   PAVRA_FAMILY_MENTIONS_MAX,
   PAVRA_FAMILY_ROOMS_MAX,
@@ -29,8 +28,7 @@ import {
   PavraFamilyRoomTitle,
   PavraFamilyRoomWorker,
   PavraFamilySharedFileId,
-  PositiveInt,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import * as Schema from "effect/Schema";
 import {
   ensureLocalDirectory,

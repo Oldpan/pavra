@@ -1,10 +1,10 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   PavraGoalSchedule,
   PavraGoalWatch,
   PavraPlanReview,
   PavraWorkspace,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import { validGoalTime, formatReminderTime } from "./goalTracking.ts";
 import type { AssistantGoal, AssistantSpace } from "./workspace.ts";
 

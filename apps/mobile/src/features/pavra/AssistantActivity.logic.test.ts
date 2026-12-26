@@ -1,9 +1,9 @@
-import {
-  ThreadId,
-  type PavraGoalTaskLink,
-  type PavraPlanProposal,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  PavraGoalTaskLink,
+  PavraPlanProposal,
+  PavraWorkspace,
+} from "@t3tools/contracts/pavraWorkspace";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

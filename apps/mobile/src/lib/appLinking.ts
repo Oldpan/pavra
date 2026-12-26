@@ -3,6 +3,9 @@ import { PAVRA } from "@t3tools/shared/pavraIdentity";
 
 const ESCAPED_SCHEME = PAVRA.scheme.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const SCHEME_ONLY_URL = new RegExp(`^${ESCAPED_SCHEME}(?:-dev|-preview)?:\\/*$`);
+const ANDROID_NOTIFICATION_THREAD_URL = new RegExp(
+  `^${ESCAPED_SCHEME}(?:-dev|-preview)?:\\/\\/(threads\\/[^/?#]+\\/[^/?#]+)$`,
+);
 
 /**
  * The Expo dev client launches the app via
@@ -57,6 +60,24 @@ export async function consumeInitialAppURL(input: {
  */
 const CLOUD_ONLY_LINK_PATH =
   /^[a-z][\w+.-]*:\/*(?:[^/]*\/--\/)?(?:connect-onboarding|settings\/(?:auth|waitlist))\/*$/i;
+
+/** Converts the cached Android notification URL to an app-relative thread path. */
+export function takeCachedAndroidNotificationPath(
+  linking: { getLinkingURL(): string | null; clearInitialURL(): void },
+  receivedURL?: string,
+): string | undefined {
+  const url = linking.getLinkingURL();
+  if (!url || (receivedURL !== undefined && receivedURL !== url)) return undefined;
+  const path = ANDROID_NOTIFICATION_THREAD_URL.exec(url)?.[1];
+  if (!path) return undefined;
+  linking.clearInitialURL();
+  try {
+    decodeURI(path);
+    return `/${path}`;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * A file path param spanning every remaining segment. React Navigation 7 has no `:param*`

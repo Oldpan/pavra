@@ -1,7 +1,8 @@
 import { computeAssistantTabBadges } from "@t3tools/client-runtime/pavra/assistantTabBadges";
 import { pavraHostCapabilities } from "@t3tools/client-runtime/pavra/capabilities";
 import { routineFailures, pendingReviewsForChat } from "@t3tools/client-runtime/pavra/workspace";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { isQuiet } from "@t3tools/client-runtime/pavra/journal";
 import { useChatRoutines } from "./useAssistantAttention";
 import { AssistantWorkNotice } from "./AssistantWorkNotice";
@@ -29,12 +30,9 @@ import {
   type WorkDraft,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type {
-  EnvironmentId,
-  PavraWorkspaceChange,
-  ScopedThreadRef,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { PavraWorkspaceChange } from "@t3tools/contracts/pavraWorkspace";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";

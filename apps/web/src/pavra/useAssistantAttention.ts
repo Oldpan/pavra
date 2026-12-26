@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { assistantAttention, type AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import { projectEnvironment } from "~/state/projects";
 import { useAssistantSession } from "./AssistantActions";

@@ -4,13 +4,13 @@ import {
   journalItemToActivity,
 } from "@t3tools/client-runtime/pavra/journal";
 import { saveChange, type AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type {
   PavraBriefFeedback,
   PavraBriefFeedbackActionKind,
   PavraBriefFeedbackKind,
   PavraJournalItem,
-  PavraTaskSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";

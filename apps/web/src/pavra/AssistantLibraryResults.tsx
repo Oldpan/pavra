@@ -11,7 +11,8 @@ import {
   type AssistantMessage,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraTaskSummary, PavraWorkResult } from "@t3tools/contracts";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraWorkResult } from "@t3tools/contracts/pavraWorkspace";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";

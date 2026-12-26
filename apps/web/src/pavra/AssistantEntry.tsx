@@ -7,15 +7,14 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_LINES,
-  type EnvironmentId,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import { T, useGT, useMessages } from "gt-react";
 import { BookOpenIcon, ChevronDownIcon } from "lucide-react";
 import { useContext, useRef, useState } from "react";

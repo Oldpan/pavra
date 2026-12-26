@@ -2,13 +2,11 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import { IsoDateTime, NonNegativeInt } from "@t3tools/contracts/baseSchemas";
+import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
 import {
-  IsoDateTime,
-  NonNegativeInt,
-  PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_CLAIMS_MAX,
   PAVRA_MEMORY_CONFLICTS_MAX,
-  PAVRA_MEMORY_LINES,
   PAVRA_MEMORY_VERSIONS_MAX,
   PavraDreamRunSummary,
   PavraMemoryActor,
@@ -18,7 +16,7 @@ import {
   PavraMemoryVersionSummary,
   type PavraRetrievalConfigPublic,
   type PavraRetrievalHealthStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraMemory";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,

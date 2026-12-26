@@ -1,5 +1,6 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
 import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
@@ -12,13 +13,13 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type {
   PavraGoalCheck,
   PavraGoalEvent,
-  PavraTaskSummary,
   PavraWorkResult,
   PavraWorkspaceChange,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";

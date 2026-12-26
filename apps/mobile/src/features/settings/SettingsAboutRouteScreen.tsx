@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { T, useGT } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -18,6 +19,7 @@ import { Progress } from "../../components/ui/Progress";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useWorkspaceState } from "../../state/workspace";
+import { storeUpdateAtom } from "../app-store/storeUpdate";
 import { isUnpairedSavedFamilyMember } from "../pavra/familyChat.logic";
 import { useFamilyPresence } from "../pavra/familySessionStore";
 import { pavraApkUpdater } from "../updates/pavra-apk-client";
@@ -184,6 +186,7 @@ function AppSettingsSection() {
   const confirmationExpired = useDeadlinePassed(checkState.settledUntil);
   const updateState =
     checkState.state === "current" && confirmationExpired ? "idle" : checkState.state;
+  const storeUpdate = useAtomValue(storeUpdateAtom);
   const updateInFlight = useRef(false);
   const hiddenUpdateTapCount = useRef(0);
 
@@ -236,7 +239,7 @@ function AppSettingsSection() {
           ? gt`Update ready`
           : updateState === "restarting"
             ? gt`Restarting…`
-            : updateState === "current"
+            : updateState === "current" && storeUpdate === null
               ? gt`Up to date`
               : null;
 

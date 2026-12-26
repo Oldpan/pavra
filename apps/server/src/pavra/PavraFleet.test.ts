@@ -5,11 +5,9 @@ import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
-import {
-  AuthStandardClientScopes,
-  EnvironmentId,
-  type ManagedPolicyDocument,
-} from "@t3tools/contracts";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { describe, expect, it } from "@effect/vitest";

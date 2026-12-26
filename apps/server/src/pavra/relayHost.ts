@@ -5,10 +5,12 @@ import * as NodeTimers from "node:timers";
 import { WebSocket } from "ws";
 import {
   PAVRA_FAMILY_CHAT_WS_PATH,
+  PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
+} from "@t3tools/contracts/pavraFamilyChat";
+import {
   PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES,
   PAVRA_FAMILY_GATEWAY_WS_PATH,
-  PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { acceptHostHandshake, type PavraCipher } from "@t3tools/shared/pavra/noise";
 import { createPavraCodec, PAVRA_MAX_BODY, type PavraPacket } from "@t3tools/shared/pavra/relay";
 import type { PavraNetwork } from "./network.ts";

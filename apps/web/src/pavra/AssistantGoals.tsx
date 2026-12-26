@@ -20,7 +20,7 @@ import {
   watchTimeFields,
   watchTimeInstant,
 } from "@t3tools/client-runtime/pavra/tracking";
-import type { PavraGoalCheck, PavraGoalSchedule } from "@t3tools/contracts";
+import type { PavraGoalCheck, PavraGoalSchedule } from "@t3tools/contracts/pavraWorkspace";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";

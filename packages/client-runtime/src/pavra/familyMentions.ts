@@ -6,7 +6,7 @@ import {
   type PavraFamilyMentionCandidate,
   type PavraFamilyMentionInput,
   type PavraFamilyMentionTarget,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { isInsideMarkdownCode } from "@t3tools/shared/composerContextReferences";
 import { detectComposerTrigger, replaceTextRange } from "@t3tools/shared/composerTrigger";
 

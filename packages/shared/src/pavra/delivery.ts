@@ -1,11 +1,10 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import type {
-  PavraDeliveryChunk,
-  PavraFetchDelivery,
-  PavraTaskDelivery,
-  ThreadId,
-} from "@t3tools/contracts";
-import { PAVRA_TASK_DELIVERY_MAX_BYTES } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  PAVRA_TASK_DELIVERY_MAX_BYTES,
+  type PavraTaskDelivery,
+} from "@t3tools/contracts/pavraAssistant";
+import type { PavraDeliveryChunk, PavraFetchDelivery } from "@t3tools/contracts/pavraWork";
 import * as Base64 from "effect/encoding/Base64";
 import * as Hex from "effect/encoding/Hex";
 import * as Result from "effect/Result";

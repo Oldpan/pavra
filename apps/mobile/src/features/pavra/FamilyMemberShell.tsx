@@ -1,5 +1,5 @@
 import { nativeLanguageName } from "@t3tools/client-runtime/locales";
-import type { PavraFamilyRoomId } from "@t3tools/contracts";
+import type { PavraFamilyRoomId } from "@t3tools/contracts/pavraFamilyChat";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import { StackActions, useIsFocused, useNavigation } from "@react-navigation/native";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";

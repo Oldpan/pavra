@@ -4,25 +4,27 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
-  EnvironmentId,
-  OrchestrationDispatchCommandError,
-  ThreadId,
   type AuthEnvironmentScope,
   type AuthSessionState,
-  type PavraAuthorizeDelivery,
-  type PavraDeliveryChunk,
-  type PavraDeliveryTicket,
-  type PavraFetchDelivery,
-  type PavraMemberDeliveryChunk,
-  type PavraReadMemberDelivery,
-  type PavraTaskDelivery,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { PavraTaskDelivery } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraAuthorizeDelivery,
+  PavraDeliveryChunk,
+  PavraDeliveryTicket,
+  PavraFetchDelivery,
+  PavraMemberDeliveryChunk,
+  PavraReadMemberDelivery,
+} from "@t3tools/contracts/pavraWork";
 import { retrieveDelivery } from "@t3tools/shared/pavra/delivery";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Base64 from "effect/encoding/Base64";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
-import { AsyncResult, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import * as Cause from "effect/Cause";
 import { describe, expect, it, vi } from "vite-plus/test";
 

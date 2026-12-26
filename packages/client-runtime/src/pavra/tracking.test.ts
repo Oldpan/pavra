@@ -1,12 +1,7 @@
-import {
-  EnvironmentId,
-  PavraWorkspace,
-  PavraWorkspaceFrame,
-  ThreadId,
-  TurnItemId,
-  type PavraJournal,
-  type PavraTaskSummary,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
+import { PavraWorkspace, PavraWorkspaceFrame } from "@t3tools/contracts/pavraWorkspace";
 import { applyWorkspaceFrame, workspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
 import * as Schema from "effect/Schema";
 import { describe, it, expect } from "vite-plus/test";

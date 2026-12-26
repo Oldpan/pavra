@@ -2,7 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts";
+import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
 import { machineNotesStore, PAVRA_MACHINE_NOTES_FILE } from "./machineNotes.ts";

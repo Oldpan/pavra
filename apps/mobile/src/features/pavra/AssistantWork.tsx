@@ -4,16 +4,17 @@ import {
   type AssistantSession,
   type WorkDraft,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraWorkerHandoffMode } from "@t3tools/contracts/pavraAssistant";
 import type {
   PavraRoutine,
   PavraRoutineProposal,
   PavraRoutinesSnapshot,
-  PavraWorkerHandoffMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState } from "react";
 import { Keyboard, View } from "react-native";

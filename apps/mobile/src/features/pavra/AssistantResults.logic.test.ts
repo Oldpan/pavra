@@ -1,9 +1,6 @@
-import {
-  ThreadId,
-  TurnItemId,
-  type PavraWorkOverview,
-  type PavraWorkResult,
-} from "@t3tools/contracts";
+import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { PavraWorkOverview } from "@t3tools/contracts/pavraAssistant";
+import type { PavraWorkResult } from "@t3tools/contracts/pavraWorkspace";
 import type { ResultCandidate } from "@t3tools/client-runtime/pavra/tracking";
 import { describe, expect, it } from "vite-plus/test";
 

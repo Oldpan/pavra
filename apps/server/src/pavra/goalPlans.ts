@@ -1,9 +1,9 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_ACTIVITY_LIMITS,
   PavraPlanReview,
   type PavraWorkspaceChange,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import * as Schema from "effect/Schema";
 import { checkPlanInput, type PavraPlanInput } from "./PavraPlanning.ts";
 import { applyWorkspaceChange, type StoredWorkspace } from "./assistantWorkspace.ts";

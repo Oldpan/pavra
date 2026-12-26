@@ -7,26 +7,29 @@ import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { afterEach, expect, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
   MessageId,
-  OrchestrationDispatchCommandError,
-  PAVRA_BRIEF_LATER_MS,
-  PAVRA_BRIEF_SIGNALS_MAX,
-  PAVRA_SIDE_CHAT_PREFIX,
   RunId,
   ThreadId,
   TurnItemId,
   type CommandId,
-  type ModelSelection,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2ThreadShell,
+  type ProjectId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type {
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  PAVRA_BRIEF_LATER_MS,
+  PAVRA_BRIEF_SIGNALS_MAX,
   type PavraJournal,
   type PavraJournalChange,
   type PavraJournalItem,
-  type Project,
-  type ProjectId,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
+import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
+import type { Project } from "@t3tools/contracts/project";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

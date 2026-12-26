@@ -1,4 +1,6 @@
-import type { PavraJournal, PavraWorkspace, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import * as DateTime from "effect/DateTime";
 
 import { briefingForChat } from "./briefing.ts";

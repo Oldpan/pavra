@@ -1,4 +1,5 @@
-import { ThreadId, type PavraJournal, type PavraJournalChange } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraJournal, PavraJournalChange } from "@t3tools/contracts/pavraJournal";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";

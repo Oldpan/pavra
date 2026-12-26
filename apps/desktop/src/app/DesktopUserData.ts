@@ -35,12 +35,16 @@ export class DesktopUserDataInitializationError extends Schema.TaggedError<Deskt
 export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPath")(
   function* (input: {
     readonly appDataDirectory: string;
+    readonly userDataDirectoryOverride?: string | undefined;
     readonly isDevelopment: boolean;
     readonly platform: NodeJS.Platform;
   }) {
     const path = yield* Path.Path;
     const directoryName = input.isDevelopment ? `${PAVRA.slug}-dev` : PAVRA.slug;
-    const destinationPath = path.join(input.appDataDirectory, directoryName);
+    const destinationPath =
+      input.isDevelopment && input.userDataDirectoryOverride !== undefined
+        ? path.resolve(input.userDataDirectoryOverride)
+        : path.join(input.appDataDirectory, directoryName);
     if (isForeignProfile(destinationPath)) {
       return yield* new DesktopUserDataInitializationError({
         operation: "inspect",

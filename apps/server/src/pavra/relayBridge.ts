@@ -2,18 +2,22 @@
 import * as NodeHttp from "node:http";
 import { WebSocket } from "ws";
 import {
-  PAVRA_FAMILY_CHAT_WS_PATH,
   PAVRA_FAMILY_DEVICE_PATH,
+  PAVRA_FAMILY_MAX_BODY_BYTES,
+} from "@t3tools/contracts/pavraFamily";
+import {
+  PAVRA_FAMILY_CHAT_WS_PATH,
   PAVRA_FAMILY_FILE_PATH,
   PAVRA_FAMILY_FILE_REQ_MAX_BYTES,
+  PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
+  PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES,
+} from "@t3tools/contracts/pavraFamilyChat";
+import {
   PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES,
   PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
   PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES,
   PAVRA_FAMILY_GATEWAY_WS_PATH,
-  PAVRA_FAMILY_MAX_BODY_BYTES,
-  PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
-  PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { PAVRA_MAX_BODY, type PavraPacket } from "@t3tools/shared/pavra/relay";
 
 const httpRoutes =

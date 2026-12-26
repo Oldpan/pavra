@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { isAtomCommandInterrupted, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type { ServerConfig } from "@t3tools/contracts";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { assistantModelDescription } from "@t3tools/shared/pavra/assistantModelCopy";
 import {
   assistantModelScopes,

@@ -1,5 +1,6 @@
 import type { AssistantTab } from "@t3tools/client-runtime/pavra/workspace";
-import { MessageId, type OrchestrationV2SearchThreadResult } from "@t3tools/contracts";
+import { MessageId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2SearchThreadResult } from "@t3tools/contracts/orchestrationV2";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 
 export interface LocalSearchMessage {

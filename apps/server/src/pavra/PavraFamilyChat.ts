@@ -2,8 +2,14 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import { PavraTaskDeliveryName, isPavraTaskSettled } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_FAMILY_NAME_MAX,
+  type PavraFamilyErrorCode,
+  PavraFamilyFailure,
+  type PavraFamilyMember,
+} from "@t3tools/contracts/pavraFamily";
+import {
   PAVRA_FAMILY_PAGE_MAX,
   PAVRA_FAMILY_PAGE_MAX_BYTES,
   PAVRA_FAMILY_ROOM_TITLE_MAX,
@@ -19,11 +25,8 @@ import {
   type PavraFamilyChatOwnerResult,
   type PavraFamilyChatEvent,
   type PavraFamilyDirectoryEntry,
-  type PavraFamilyErrorCode,
-  PavraFamilyFailure,
   type PavraFamilyHumanActorId,
   type PavraFamilyInvocation,
-  type PavraFamilyMember,
   type PavraFamilyMessage,
   type PavraFamilyRoomDetail,
   type PavraFamilyRoomId,
@@ -32,9 +35,7 @@ import {
   type PavraFamilySharedExcerpt,
   type PavraFamilySharedFile,
   type PavraFamilySharedFileId,
-  PavraTaskDeliveryName,
-  isPavraTaskSettled,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { isLocalWorkspaceMessage } from "@t3tools/shared/pavra/results";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

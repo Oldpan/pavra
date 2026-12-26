@@ -1,5 +1,7 @@
 import { type BriefingView } from "@t3tools/client-runtime/pavra/journal";
 import { clipped } from "@t3tools/client-runtime/pavra/workspace";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_BRIEF_READ_BATCH_MAX,
   activeFeedbackKind,
@@ -10,10 +12,8 @@ import {
   type PavraBriefFeedback,
   type PavraJournal,
   type PavraJournalItem,
-  type PavraTaskSummary,
-  type PavraWorkspace,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";

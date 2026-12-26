@@ -1,9 +1,9 @@
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 // oxlint-disable effecttsgo/node-builtin-import -- Runs before the CLI's Effect runtime loads.
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { enableRuntimeCompileCache } from "../../../scripts/lib/compile-cache.ts";
 
 export function enableCliCompileCache(): void {
   try {
@@ -21,6 +21,6 @@ export function enableCliCompileCache(): void {
       }
       return;
     }
-    NodeModule.enableCompileCache(directory);
+    enableRuntimeCompileCache(directory);
   } catch {}
 }

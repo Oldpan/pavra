@@ -1,11 +1,11 @@
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_WORKSPACE_LIMITS,
   PavraWorkspace,
   type PavraSource,
   type PavraWorkspaceChange,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,

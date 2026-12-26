@@ -7,8 +7,8 @@ import type {
   PavraMemoryForgetLocationKind,
   PavraRetrievalConfigInput,
   PavraRetrievalConfigPublic,
-  PavraSource,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraMemory";
+import type { PavraSource } from "@t3tools/contracts/pavraWorkspace";
 import type { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
 export { isPavraMemorySupported } from "./capabilities.ts";
 

@@ -1,14 +1,7 @@
+import { ProjectId, ThreadId, type IsoDateTime } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
-  OrchestratorMcpFailure,
-  PAVRA_FAMILY_ATTACHABLE_WORKERS_MAX,
-  PAVRA_FAMILY_SAFE_SINGLE_LINE_PATTERN,
-  PAVRA_FAMILY_WORKER_MACHINE_NAME_MAX,
   PAVRA_MEMORY_CHARS,
-  PavraFamilyFailure,
-  ProjectId,
-  ThreadId,
-  type IsoDateTime,
-  type PavraFamilyAttachableWorker,
   type PavraMachineNotesRequest,
   type PavraMachineNotesSnapshot,
   type PavraTaskDelivery,
@@ -19,7 +12,14 @@ import {
   type PavraWorkerName,
   type PavraWorkOverview,
   type PavraWorkQuery,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { PavraFamilyFailure } from "@t3tools/contracts/pavraFamily";
+import {
+  PAVRA_FAMILY_ATTACHABLE_WORKERS_MAX,
+  PAVRA_FAMILY_SAFE_SINGLE_LINE_PATTERN,
+  PAVRA_FAMILY_WORKER_MACHINE_NAME_MAX,
+  type PavraFamilyAttachableWorker,
+} from "@t3tools/contracts/pavraFamilyChat";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";

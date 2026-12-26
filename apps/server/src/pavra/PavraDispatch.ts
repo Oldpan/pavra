@@ -1,4 +1,6 @@
-import type { OrchestratorMcpFailure, PavraWorkerHandoffMode, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { PavraWorkerHandoffMode } from "@t3tools/contracts/pavraAssistant";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 

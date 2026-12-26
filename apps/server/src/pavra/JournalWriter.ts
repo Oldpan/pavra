@@ -1,4 +1,5 @@
-import { isProviderTextGenerationCapable, type ProjectId } from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { isProviderTextGenerationCapable } from "@t3tools/contracts/server";
 import type { AssistantDigest } from "@t3tools/provider-core/server/textGeneration";
 import { resolveAssistantModel } from "@t3tools/shared/pavra/assistantModel";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";

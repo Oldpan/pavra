@@ -5,14 +5,16 @@ import {
   PavraFamilyRequest,
   PavraFamilySession,
   pavraFamilyProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 
 import { checkRequestDpopProof } from "../auth/dpop.ts";

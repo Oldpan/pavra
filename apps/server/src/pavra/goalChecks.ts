@@ -1,15 +1,14 @@
+import { type IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PavraTaskId } from "@t3tools/contracts/pavraAssistant";
 import {
-  type IsoDateTime,
   PAVRA_TRACKING_LIMITS,
   PavraGoalCheck,
   type PavraGoalSchedule,
   type PavraGoalTracking,
   PavraGoalWatch,
-  PavraTaskId,
   type PavraWorkspace,
   type PavraWorkspaceChange,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import * as Schema from "effect/Schema";
 import type { StoredWorkspace } from "./assistantWorkspace.ts";
 import { nextGoalReminder, nextRepeatAt, validInstant, validSchedule } from "./goalTracking.ts";

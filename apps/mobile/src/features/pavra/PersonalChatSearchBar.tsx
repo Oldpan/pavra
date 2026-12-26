@@ -1,9 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import { assistantMessages } from "@t3tools/client-runtime/pavra/workspace";
-import { NonNegativeInt, type ScopedThreadRef } from "@t3tools/contracts";
+import { NonNegativeInt } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
@@ -18,7 +20,7 @@ import {
   clearThreadMessageHighlight,
   highlightThreadMessage,
   requestThreadMessageJump,
-} from "../threads/threadMessageJump";
+} from "@t3tools/client-runtime/thread-message-jump";
 import { resolveMobileChatSearchState, stepMobileSearchIndex } from "./personalChatSearch.logic";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 

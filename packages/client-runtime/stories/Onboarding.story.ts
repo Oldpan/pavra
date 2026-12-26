@@ -11,7 +11,8 @@ import {
 } from "../src/connection/catalog.ts";
 import { BearerConnectionTarget } from "../src/connection/model.ts";
 import { prepareBearerConnectionUpdate } from "../src/connection/onboarding.ts";
-import { EnvironmentId, ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ORCHESTRATION_PROTOCOL_VERSION } from "@t3tools/contracts/environment";
 import { describe, expect, it } from "@effect/vitest";
 
 import * as Story from "../testkit/story/Story.ts";

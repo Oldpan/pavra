@@ -7,12 +7,11 @@ import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_TASK_DELIVERIES_MAX,
   PAVRA_TASK_DELIVERY_MAX_BYTES,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";

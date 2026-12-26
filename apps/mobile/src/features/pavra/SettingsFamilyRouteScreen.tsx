@@ -7,9 +7,9 @@ import {
   resolveFamilyCoordinatorSelection,
   selectFamilyCoordinator,
 } from "@t3tools/client-runtime/pavra/familyHosts";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { part, plural, useGT, useMessages } from "gt-react-native";
 import { useEffect, useMemo, useState } from "react";
 import { AppState, View } from "react-native";

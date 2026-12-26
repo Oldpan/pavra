@@ -1,4 +1,4 @@
-import type { PavraJournalItem } from "@t3tools/contracts";
+import type { PavraJournalItem } from "@t3tools/contracts/pavraJournal";
 import { mSource, msg, type M } from "gt-i18n";
 
 export function briefExplanation(

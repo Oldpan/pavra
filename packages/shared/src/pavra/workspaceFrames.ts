@@ -9,7 +9,7 @@ import {
   PavraActivity,
   PavraWorkspace,
   type PavraWorkspaceFrame,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import * as Schema from "effect/Schema";
 
 type RangeEdit<T> = {

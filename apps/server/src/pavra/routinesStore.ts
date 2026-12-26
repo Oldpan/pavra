@@ -3,17 +3,18 @@ import * as NodePath from "node:path";
 import {
   IsoDateTime,
   NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
+import { PavraTaskId, PavraWorkerName } from "@t3tools/contracts/pavraAssistant";
+import {
   PAVRA_ROUTINE_LIMITS,
   PavraRoutine,
   PavraRoutineProposal,
   type PavraRoutineSchedule,
   PavraRoutineSpec,
-  PavraTaskId,
-  PavraWorkerName,
-  ProjectId,
-  ThreadId,
-  TrimmedNonEmptyString,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,

@@ -1,4 +1,4 @@
-import { PAVRA_FAMILY_AVATARS, type PavraFamilyAvatar } from "@t3tools/contracts";
+import { PAVRA_FAMILY_AVATARS, type PavraFamilyAvatar } from "@t3tools/contracts/pavraFamily";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon, ShieldIcon, UserIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -29,7 +29,7 @@ import { toastManager } from "~/components/ui/toast";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useNowSecond } from "~/hooks/useNowSecond";
 import { cn } from "~/lib/utils";
-import { formatExpiresInLabel } from "~/timestampFormat";
+import { formatExpiresInLabel } from "@t3tools/client-runtime/relative-time";
 import { FAMILY_AVATAR_LABELS } from "./familyCopy";
 import { describeFamilyOrigin, isIsoExpired } from "./familyLogic";
 

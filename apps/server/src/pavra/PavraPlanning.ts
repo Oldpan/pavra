@@ -1,9 +1,6 @@
-import type {
-  OrchestratorMcpFailure,
-  PavraGoalSchedule,
-  PavraPlanReview,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { PavraGoalSchedule, PavraPlanReview } from "@t3tools/contracts/pavraWorkspace";
 import type { PavraRoutines } from "./PavraRoutines.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

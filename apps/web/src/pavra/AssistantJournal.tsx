@@ -12,14 +12,14 @@ import {
   type AssistantActivity,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_BRIEF_READ_BATCH_MAX,
   isUrgentBriefItem,
   type PavraBriefFeedbackActionKind,
   type PavraJournalChange,
   type PavraJournalItem,
-  type PavraTaskSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";

@@ -1,14 +1,14 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Resolve aliases of the working folder before disclosing memory.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import {
   isPavraAgentThread,
-  isPavraSideChat,
-  PAVRA_PAGE_CHARS,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
-  type OrchestrationV2AppThread,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { PAVRA_PAGE_CHARS } from "@t3tools/contracts/pavraJournal";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { quoteSlashCommands } from "../orchestration-v2/ContextHandoffDelivery.ts";

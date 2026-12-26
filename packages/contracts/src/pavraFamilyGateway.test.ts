@@ -3,6 +3,7 @@ import * as Base64 from "effect/encoding/Base64";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
+import { ProviderInstanceId } from "./providerInstance.ts";
 import {
   PAVRA_FAMILY_GATEWAY_CATALOG_MAX_BODY_BYTES,
   PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
@@ -20,11 +21,10 @@ import {
   PavraFamilyGatewayLocalResult,
   PavraFamilyGatewayWsClientFrame,
   PavraFamilyGatewayWsServerFrame,
-  ProviderInstanceId,
   isAllowedPavraFamilyGatewayMethodPath,
   pavraFamilyGatewayProofInput,
   pavraFamilyProviderInstanceId,
-} from "./index.ts";
+} from "./pavraFamilyGateway.ts";
 
 const STRICT = { onExcessProperty: "error" } as const;
 const UUID_A = "11111111-1111-4111-8111-111111111111";

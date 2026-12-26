@@ -4,19 +4,17 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
+import { IsoDateTime, NonNegativeInt, PositiveInt } from "@t3tools/contracts/baseSchemas";
+import { PavraFamilyAvatar, PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import {
-  IsoDateTime,
-  NonNegativeInt,
   PAVRA_FAMILY_FILES_TOTAL_MAX_BYTES,
   PAVRA_FAMILY_MENTIONS_MAX,
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_ROOM_MESSAGES_MAX,
   PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
-  PavraFamilyAvatar,
   PavraFamilyClientMessageId,
   PavraFamilyDisplayName,
-  PavraFamilyErrorCode,
   PavraFamilyHumanActorId,
   PavraFamilyInvocationId,
   PavraFamilyInvocationStatus,
@@ -27,8 +25,7 @@ import {
   PavraFamilyRoomKind,
   PavraFamilyRoomOrigin,
   PavraFamilyRoomTitle,
-  PositiveInt,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import * as Schema from "effect/Schema";
 
 import {

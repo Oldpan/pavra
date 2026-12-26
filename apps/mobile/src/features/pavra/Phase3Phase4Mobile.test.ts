@@ -1,11 +1,11 @@
-import { MessageId, NonNegativeInt } from "@t3tools/contracts";
+import { MessageId, NonNegativeInt } from "@t3tools/contracts/baseSchemas";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   clearThreadMessageHighlight,
   highlightedThreadMessage,
   highlightThreadMessage,
   subscribeThreadMessageHighlight,
-} from "../threads/threadMessageJump";
+} from "@t3tools/client-runtime/thread-message-jump";
 import {
   resolveMobileChatSearchState,
   resolveMobileHeaderLayout,

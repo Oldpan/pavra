@@ -1,11 +1,11 @@
-import {
-  type OrchestrationV2ProjectedTurnItem,
-  type PavraJournalItem,
-  type PavraJournalNote,
-  type PavraJournalPreferences,
-  type PavraTaskSummary,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraJournalItem,
+  PavraJournalNote,
+  PavraJournalPreferences,
+} from "@t3tools/contracts/pavraJournal";
 import type { AssistantDigest } from "@t3tools/provider-core/server/textGeneration";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";

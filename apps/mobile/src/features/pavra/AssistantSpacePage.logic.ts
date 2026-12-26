@@ -1,5 +1,5 @@
 import { togglePageRow } from "@t3tools/shared/pavra/spacePage";
-import { PAVRA_PAGE_CHARS, type PavraSpacePage } from "@t3tools/contracts";
+import { PAVRA_PAGE_CHARS, type PavraSpacePage } from "@t3tools/contracts/pavraJournal";
 
 export function normalizePageContent(input: string): string | null {
   const trimmed = input.trim();

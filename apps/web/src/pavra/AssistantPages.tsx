@@ -10,7 +10,7 @@ import {
   type AssistantTab,
   type AssistantActivity,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraTaskSummary } from "@t3tools/contracts";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";

@@ -5,7 +5,7 @@ import {
   type PavraFamilyMention,
   type PavraFamilyMentionCandidate,
   type PavraFamilyMentionTarget,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";

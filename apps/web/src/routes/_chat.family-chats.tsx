@@ -1,4 +1,5 @@
-import { EnvironmentId, PavraFamilyRoomId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PavraFamilyRoomId } from "@t3tools/contracts/pavraFamilyChat";
 import { createFileRoute } from "@tanstack/react-router";
 import * as Schema from "effect/Schema";
 

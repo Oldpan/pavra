@@ -1,13 +1,12 @@
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_TASK_HISTORY_MAX,
   PAVRA_WORK_REPORTS_PAGE_SIZE,
   PavraTaskDetails,
   PavraTaskSummary,
   PavraWorkOverview,
-  ProjectId,
-  ThreadId,
   type PavraTaskStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import { createMachineContactTracker, projectPersonalReportPage } from "./machineWork.ts";

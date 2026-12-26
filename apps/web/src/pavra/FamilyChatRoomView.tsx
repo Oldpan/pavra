@@ -6,14 +6,14 @@ import type {
   FamilyChatSnapshot,
 } from "@t3tools/client-runtime/pavra/familyChatStore";
 import { splitPlainTextMentions } from "@t3tools/client-runtime/pavra/familyMentions";
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import type {
-  PavraFamilyErrorCode,
   PavraFamilyInvocation,
   PavraFamilyMessage,
   PavraFamilyRoomDetail,
   PavraFamilyRoomOrigin,
   PavraFamilySharedFile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatCopy,

@@ -3,13 +3,13 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_ROUTINE_LIMITS,
   PAVRA_ROUTINE_TEXT_MAX,
   PavraRoutineSpec,
   PavraRoutineUpdate,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { nextRepeatAt } from "./goalTracking.ts";

@@ -22,13 +22,13 @@ import {
   type ResolvedFamilyCoordinators,
 } from "@t3tools/client-runtime/pavra/familyHosts";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   PavraFamilyChatOwnerCommand,
   PavraFamilyChatOwnerResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import * as Effect from "effect/Effect";
-import type { AtomRegistry } from "effect/reactivity";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import {
   createContext,
   createElement,

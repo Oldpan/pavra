@@ -5,7 +5,7 @@ import {
   type PavraRoutine,
   type PavraRoutineProposal,
   type PavraRoutineRun,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";

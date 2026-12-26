@@ -16,7 +16,7 @@ import {
   PAVRA_FAMILY_WS_MAX_CLIENT_FRAME_BYTES,
   type PavraFamilyWsServerFrame,
   pavraFamilyWsProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Cause from "effect/Cause";

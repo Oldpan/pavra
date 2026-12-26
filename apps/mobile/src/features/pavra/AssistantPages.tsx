@@ -1,6 +1,7 @@
 import * as Haptics from "expo-haptics";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
 import { goalStarterCategories } from "@t3tools/client-runtime/pavra/goalStarters";
@@ -15,7 +16,7 @@ import {
   type AssistantSession,
   type AssistantFile,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraTaskSummary } from "@t3tools/contracts";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";

@@ -8,13 +8,13 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  type PavraFamilyGatewayAdminInput,
-  type PavraFamilyGatewayAdminResult,
-  type PavraFamilyGatewayChannelAdmin,
-  type PavraFamilyGatewayModel,
-  type PavraFamilyMember,
-} from "@t3tools/contracts";
+import type { PavraFamilyMember } from "@t3tools/contracts/pavraFamily";
+import type {
+  PavraFamilyGatewayAdminInput,
+  PavraFamilyGatewayAdminResult,
+  PavraFamilyGatewayChannelAdmin,
+  PavraFamilyGatewayModel,
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { KeyRoundIcon, PencilIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useContext, useEffect, useEffectEvent, useId, useRef, useState } from "react";

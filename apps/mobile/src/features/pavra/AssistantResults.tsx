@@ -10,10 +10,12 @@ import {
   type AssistantMessage,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraResultChange, PavraTaskSummary, PavraWorkResult } from "@t3tools/contracts";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraResultChange, PavraWorkResult } from "@t3tools/contracts/pavraWorkspace";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";

@@ -3,17 +3,16 @@ import {
   type DeliveryRoute,
 } from "@t3tools/client-runtime/pavra/deliveryRoute";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import {
-  EnvironmentId,
-  ThreadId,
-  type PavraDeliveryChunk,
-  type PavraDeliveryTicket,
-  type PavraFetchDelivery,
-  type PavraMemberDeliveryChunk,
-  type PavraReadMemberDelivery,
-  type PavraTaskDelivery,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskDelivery } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraDeliveryChunk,
+  PavraDeliveryTicket,
+  PavraFetchDelivery,
+  PavraMemberDeliveryChunk,
+  PavraReadMemberDelivery,
+} from "@t3tools/contracts/pavraWork";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import * as Base64 from "effect/encoding/Base64";
 import * as Hex from "effect/encoding/Hex";
 import { describe, expect, it, vi } from "vite-plus/test";

@@ -1,11 +1,11 @@
 import { familyErrorCode } from "@t3tools/client-runtime/pavra/family";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_FAMILY_ROOM_WORKERS_MAX,
-  type EnvironmentId,
   type PavraFamilyAttachableWorker,
   type PavraFamilyHumanActorId,
   type PavraFamilyRoomId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyAllowMemberMentionsConfirm,
   pavraFamilyChatConnectionLabel,

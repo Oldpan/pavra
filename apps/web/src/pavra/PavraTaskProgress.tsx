@@ -13,15 +13,14 @@ import {
   type PavraTaskTone,
   type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isPavraTaskSettled as isSettledTask,
-  type EnvironmentId,
   type PavraTaskPendingAttention,
   type PavraTaskStatus,
   type PavraTaskSummary,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import { DEFAULT_CLIENT_SETTINGS, type TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";

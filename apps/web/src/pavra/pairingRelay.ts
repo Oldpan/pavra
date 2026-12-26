@@ -1,4 +1,5 @@
-import type { AdvertisedEndpoint, ServerConfig } from "@t3tools/contracts";
+import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";

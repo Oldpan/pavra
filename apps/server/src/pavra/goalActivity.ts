@@ -1,3 +1,5 @@
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PavraTaskId } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_ACTIVITY_LIMITS,
   type PavraActivity,
@@ -5,10 +7,8 @@ import {
   PavraGoalTaskLink,
   PavraPlanReview,
   type PavraWatchProposal,
-  PavraTaskId,
-  ThreadId,
   type PavraWorkspaceChange,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import * as Schema from "effect/Schema";
 import type { StoredWorkspace } from "./assistantWorkspace.ts";
 import { taskKey } from "./taskLedger.ts";

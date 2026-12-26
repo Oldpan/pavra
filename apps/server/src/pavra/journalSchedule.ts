@@ -1,12 +1,12 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import {
   PAVRA_TOPIC_REFRESH_MS,
-  type OrchestrationDispatchCommandError,
-  type OrchestrationV2ThreadShell,
   type PavraFeedBriefResult,
   type PavraJournalChange,
   type PavraSpacePage,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

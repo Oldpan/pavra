@@ -2,7 +2,7 @@ import type {
   FamilyChatController,
   FamilyChatSnapshot,
 } from "@t3tools/client-runtime/pavra/familyChatStore";
-import type { PavraFamilyRoomId } from "@t3tools/contracts";
+import type { PavraFamilyRoomId } from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatErrorMessage,

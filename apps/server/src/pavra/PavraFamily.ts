@@ -10,7 +10,7 @@ import {
   type PavraFamilyMember,
   PavraFamilyRequest,
   type PavraFamilySession,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";

@@ -15,6 +15,7 @@ import {
 } from "@t3tools/client-runtime/pavra/familyMentions";
 import type { AssistantMessage } from "@t3tools/client-runtime/pavra/workspace";
 import type { DpopProof } from "@t3tools/client-runtime/relay";
+import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_FAMILY_CHAT_CAPABILITY,
   PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
@@ -23,14 +24,12 @@ import {
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PAVRA_FAMILY_SHARED_FILES_MAX,
   PAVRA_FAMILY_WS_CLOSE_REVOKED,
-  ThreadId,
-  TurnItemId,
   pavraFamilyWsProofInput,
   type PavraFamilyDirectoryEntry,
   type PavraFamilyMentionCandidate,
   type PavraFamilyMessage,
   type PavraFamilyRoomDetail,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";

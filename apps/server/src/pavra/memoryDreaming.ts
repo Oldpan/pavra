@@ -1,10 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Deterministic 4-stage Dreaming consolidation pipeline (Snapshot -> Extract -> Consolidate/Validate -> Atomic Commit/Conflict Queue).
 import * as NodeCrypto from "node:crypto";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
 import {
-  PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_CLAIMS_MAX,
   PAVRA_MEMORY_CONFLICTS_MAX,
-  PAVRA_MEMORY_LINES,
   type PavraDreamRunSummary,
   type PavraMemoryClaim,
   type PavraMemoryClaimConfidence,
@@ -13,8 +13,7 @@ import {
   type PavraMemoryClaimSpeaker,
   type PavraMemoryConflict,
   type PavraMemoryEvidenceHandle,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraMemory";
 import type { AssistantDigest } from "@t3tools/provider-core/server/textGeneration";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";

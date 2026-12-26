@@ -15,7 +15,7 @@ import {
   type PavraFamilyMentionInput,
   type PavraFamilyMessage,
   type PavraFamilyRoomKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";

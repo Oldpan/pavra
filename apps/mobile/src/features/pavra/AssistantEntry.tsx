@@ -5,14 +5,13 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_LINES,
-  type EnvironmentId,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import { part, plural, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
 import { View } from "react-native";

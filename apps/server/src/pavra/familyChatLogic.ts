@@ -1,9 +1,9 @@
+import { PAVRA_FAMILY_NAME_MAX, type PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_INVOCABLE_MENTIONS_MAX,
   PAVRA_FAMILY_MENTIONS_MAX,
   PAVRA_FAMILY_MESSAGE_MAX_CHARS,
   PAVRA_FAMILY_MESSAGE_PREVIEW_MAX_CHARS,
-  PAVRA_FAMILY_NAME_MAX,
   PAVRA_FAMILY_PAGE_MAX,
   PAVRA_FAMILY_PAGE_MAX_BYTES,
   PAVRA_FAMILY_ROOM_MESSAGES_MAX,
@@ -13,7 +13,6 @@ import {
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PAVRA_FAMILY_SHARED_FILE_MIME_TYPES,
   type PavraFamilyDirectoryEntry,
-  type PavraFamilyErrorCode,
   type PavraFamilyHumanActorId,
   type PavraFamilyMention,
   type PavraFamilyMentionCandidate,
@@ -26,7 +25,7 @@ import {
   type PavraFamilyRoomSummary,
   type PavraFamilyRoomWorker,
   type PavraFamilySharedFileMimeType,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { isInsideMarkdownCode } from "@t3tools/shared/composerContextReferences";
 
 export const PAVRA_FAMILY_ROOM_PRUNE_TARGET_BYTES = Math.floor(3.5 * 1024 * 1024);

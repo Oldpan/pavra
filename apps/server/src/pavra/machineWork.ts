@@ -1,10 +1,9 @@
+import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_WORK_REPORTS_PAGE_SIZE,
-  type IsoDateTime,
   type PavraTaskSummary,
   type PavraWorkOverview,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import type { Outbox } from "./taskLedger.ts";
 import {
   compareTaskUpdatedAtNewestFirst,

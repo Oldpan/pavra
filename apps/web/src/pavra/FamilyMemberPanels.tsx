@@ -10,7 +10,7 @@ import {
   type PavraFamilyInvitation,
   type PavraFamilyInviteInfo,
   type PavraFamilySession,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { msg, part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon, CpuIcon, PlusIcon } from "lucide-react";
 import { Link } from "@tanstack/react-router";
@@ -35,7 +35,7 @@ import { Separator } from "~/components/ui/separator";
 import { toastManager } from "~/components/ui/toast";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useNowSecond } from "~/hooks/useNowSecond";
-import { formatExpiresInLabel } from "~/timestampFormat";
+import { formatExpiresInLabel } from "@t3tools/client-runtime/relative-time";
 import { familyErrorMessage, familyNameValidationMessage } from "./familyCopy";
 import type { FamilyGatewaySyncSnapshot } from "./useFamilyGatewaySync";
 import { formatFamilyConfirmationCode, isIsoExpired, validateFamilyName } from "./familyLogic";

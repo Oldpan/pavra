@@ -5,7 +5,7 @@ import {
   type PavraFamilyDevice,
   type PavraFamilyErrorCode,
   type PavraFamilyMember,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { QrCode } from "@t3tools/shared/qrCode";
 import { mSource, msg } from "gt-react-native";
 

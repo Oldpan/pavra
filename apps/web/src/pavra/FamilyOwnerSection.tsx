@@ -20,15 +20,15 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import {
-  type EnvironmentId,
-  type PavraFamilyAdminInput,
-  type PavraFamilyAdminResult,
-  type PavraFamilyDevice,
-  type PavraFamilyInvitation,
-  type PavraFamilyInviteInfo,
-  type PavraFamilyMember,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  PavraFamilyAdminInput,
+  PavraFamilyAdminResult,
+  PavraFamilyDevice,
+  PavraFamilyInvitation,
+  PavraFamilyInviteInfo,
+  PavraFamilyMember,
+} from "@t3tools/contracts/pavraFamily";
 import { Link } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -62,7 +62,8 @@ import { useOwnerWindow } from "~/lib/ownerWindow";
 import { useEnvironments } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { textDirection } from "~/textDirection";
-import { formatDateTimeTimestamp, formatExpiresInLabel } from "~/timestampFormat";
+import { formatExpiresInLabel } from "@t3tools/client-runtime/relative-time";
+import { formatDateTimeTimestamp } from "~/timestampFormat";
 import {
   familyAdminEnvironmentIdsKey,
   familyAdminPermissionsAtom,

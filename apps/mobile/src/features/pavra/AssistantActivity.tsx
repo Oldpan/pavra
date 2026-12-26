@@ -2,7 +2,8 @@ import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGroup
 import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
 import { AssistantWorkNotice } from "./AssistantWorkNotice";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import {
   evaluatePlanProposal,
   formatProposalSchedule,
@@ -21,14 +22,15 @@ import {
 import {
   PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_LINES,
-  type PavraGoalEvent,
-  type PavraGoalWatch,
   type PavraMachineNotesSnapshot,
-  type PavraPlanReview,
-  type PavraRoutine,
-  type PavraRoutineProposal,
   type PavraTaskSummary,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import type { PavraRoutine, PavraRoutineProposal } from "@t3tools/contracts/pavraRoutines";
+import type {
+  PavraGoalEvent,
+  PavraGoalWatch,
+  PavraPlanReview,
+} from "@t3tools/contracts/pavraWorkspace";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,

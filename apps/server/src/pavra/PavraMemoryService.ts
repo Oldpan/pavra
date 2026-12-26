@@ -1,15 +1,15 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Server-owned memory control plane, Dreaming scheduler, and scoped MCP retrieval.
 import * as NodeCrypto from "node:crypto";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
-  isPavraSideChat,
-  OrchestrationDispatchCommandError,
-  OrchestratorMcpFailure,
   PavraMemoryCommandInput,
   type PavraMemoryCommandResult,
   PavraMemorySnapshot,
   type PavraMemoryClaim,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraMemory";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";

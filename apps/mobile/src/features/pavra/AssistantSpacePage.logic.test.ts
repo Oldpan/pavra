@@ -3,7 +3,8 @@ import {
   resolveOpenEditorThreadId,
 } from "@t3tools/client-runtime/pavra/journal";
 import { pageRows } from "@t3tools/shared/pavra/spacePage";
-import { PAVRA_PAGE_CHARS, ThreadId, type PavraSpacePage } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PAVRA_PAGE_CHARS, type PavraSpacePage } from "@t3tools/contracts/pavraJournal";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

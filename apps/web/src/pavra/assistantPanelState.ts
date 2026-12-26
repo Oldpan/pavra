@@ -1,4 +1,5 @@
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 export const ASSISTANT_NAV_PANEL_ID = "pavra-assistant-nav-panel";
 export const ASSISTANT_DESKTOP_MEDIA_QUERY = "(min-width: 40rem)";

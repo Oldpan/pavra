@@ -1,10 +1,10 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_WORKSPACE_LIMITS,
   PavraWorkspace,
   type PavraGoalSchedule,
   type PavraWorkspaceChange,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

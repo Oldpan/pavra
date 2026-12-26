@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
-import { HttpServer } from "effect/http";
+import * as HttpServer from "effect/http/HttpServer";
 import { ServerRuntimeStartup } from "../serverRuntimeStartup.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraFamilyChat } from "./PavraFamilyChat.ts";

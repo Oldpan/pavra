@@ -4,7 +4,7 @@ import {
   parseBriefFocusTerms,
   type PavraJournal,
   type PavraJournalChange,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";

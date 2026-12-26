@@ -6,22 +6,29 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
   IsoDateTime,
   MessageId,
   NonNegativeInt,
-  OrchestrationDispatchCommandError,
+  PositiveInt,
+  ProjectId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import {
+  PavraFamilyAvatar,
+  PavraFamilyErrorCode,
+  PavraFamilyFailure,
+} from "@t3tools/contracts/pavraFamily";
+import {
   PAVRA_FAMILY_MENTIONS_MAX,
   PAVRA_FAMILY_PAGE_MAX,
   PAVRA_FAMILY_PAGE_MAX_BYTES,
   PAVRA_FAMILY_ROOMS_MAX,
   PAVRA_FAMILY_ROOM_PARTICIPANTS_MAX,
-  PavraFamilyAvatar,
   PavraFamilyClientMessageId,
   PavraFamilyDirectoryEntry,
   PavraFamilyDisplayName,
-  PavraFamilyErrorCode,
-  PavraFamilyFailure,
   PavraFamilyHumanActorId,
   PavraFamilyInvocationId,
   PavraFamilyInvocationStatus,
@@ -35,19 +42,14 @@ import {
   PavraFamilyRoomOriginSummary,
   PavraFamilyRoomTitle,
   PavraFamilySelfReadCursor,
-  PositiveInt,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-  TurnItemId,
   type PavraFamilyAttachableWorker,
   type PavraFamilyChatEvent,
   type PavraFamilyChatMemberResult,
   type PavraFamilyChatOwnerEvent,
-  type ServerProvider,
-  type ServerSettings,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import * as Schema from "effect/Schema";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";

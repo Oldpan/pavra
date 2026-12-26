@@ -1,9 +1,9 @@
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import type {
-  PavraFamilyErrorCode,
   PavraFamilyInvocation,
   PavraFamilyInvocationStatus,
   PavraFamilyRoomKind,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { mSource, msg, type M, type Msg } from "gt-i18n";
 
 export type PavraFamilyChatConnectionStatus =

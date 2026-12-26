@@ -1,3 +1,4 @@
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_CHAT_CAPABILITY,
   PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
@@ -9,11 +10,10 @@ import {
   PAVRA_FAMILY_WS_MAX_SERVER_FRAME_BYTES,
   PAVRA_FAMILY_WS_PROOF_MAX_CHARS,
   type PavraFamilyChatEvent,
-  type PavraFamilyErrorCode,
   PavraFamilyWsClientFrame,
   type PavraFamilyWsServerFrame,
   pavraFamilyWsProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { verifyDpopProof } from "@t3tools/shared/dpop";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import * as DateTime from "effect/DateTime";
@@ -29,7 +29,9 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Semaphore from "effect/Semaphore";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Socket from "effect/socket/Socket";
 
 import { requestUrl } from "../requestUrl.ts";

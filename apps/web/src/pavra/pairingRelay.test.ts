@@ -1,4 +1,6 @@
-import { ThreadId, type AdvertisedEndpoint, type ServerConfig } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
 import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { describe, expect, it } from "vite-plus/test";

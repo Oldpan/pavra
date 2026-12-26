@@ -15,7 +15,8 @@ import {
   type DeliveryTransferMode,
 } from "@t3tools/client-runtime/pavra/deliveryRoute";
 import type { WorkDraft } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraTaskDelivery, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { PavraTaskDelivery } from "@t3tools/contracts/pavraAssistant";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { useMessages } from "gt-react-native";

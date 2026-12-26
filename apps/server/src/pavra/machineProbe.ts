@@ -3,7 +3,8 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { isProviderAvailable, type ProjectId, type ServerProvider } from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
 
 const MAX_PROJECTS = 32;
 const MAX_DISK_ENTRIES = 8;

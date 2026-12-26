@@ -3,7 +3,7 @@ import {
   AssetSourceControlMediaUrlValidationError,
   AssetWorkspaceAssetNotFoundError,
   SOURCE_CONTROL_MEDIA_ASSET,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/assets";
 import * as Schema from "effect/Schema";
 import { type M, getMessages, useMessages, msg, useGT } from "gt-react-native";
 import * as Dialog from "./Dialog";
@@ -15,9 +15,11 @@ import { loadLocalAttachmentPreview } from "../../lib/localAttachmentPreview";
 import { acquirePavraCachedFile } from "../../lib/pavraMedia";
 import {
   downloadAndShareAttachment,
+  isFileResponseMismatch,
   nativeViewerErrorMessage,
   shareLocalAttachment,
 } from "../../lib/attachmentDownload";
+import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { usePreviewPresentation } from "../../lib/previewPresentation";
 import { translatableError } from "@t3tools/client-runtime/errors";
 import { refreshAssetUrl } from "../../state/assets";
@@ -234,7 +236,13 @@ function ResolvedFilePreview(
   }
   const uri = uris[selectedIndex];
   if (!uri) return null;
-  const onOpenError = (error: unknown) => {
+  const onOpenError = async (error: unknown) => {
+    if (
+      selected.webLink &&
+      isFileResponseMismatch(error) &&
+      (await tryOpenExternalUrl(uri, "markdown-link"))
+    )
+      return;
     if (props.onOpenError) return props.onOpenError(error);
     Dialog.alert(gt`Could not open preview`, nativeViewerErrorMessage(error, m), [
       { text: gt`Cancel`, style: "cancel" },

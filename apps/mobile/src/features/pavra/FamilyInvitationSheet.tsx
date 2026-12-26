@@ -1,6 +1,6 @@
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { encodeFamilyKey } from "@t3tools/client-runtime/pavra/family";
-import type { PavraFamilyInvitation } from "@t3tools/contracts";
+import type { PavraFamilyInvitation } from "@t3tools/contracts/pavraFamily";
 import { T, useGT } from "gt-react-native";
 import { useMemo, useState } from "react";
 import { View } from "react-native";

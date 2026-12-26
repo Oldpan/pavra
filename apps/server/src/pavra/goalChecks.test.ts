@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { PAVRA_TRACKING_LIMITS, ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PAVRA_TRACKING_LIMITS } from "@t3tools/contracts/pavraWorkspace";
 import * as DateTime from "effect/DateTime";
 import type { StoredWorkspace } from "./assistantWorkspace.ts";
 import {

@@ -4,7 +4,7 @@ import type {
   PavraFamilyErrorCode,
   PavraFamilyInvitation,
   PavraFamilySession,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { LaptopIcon, LogOutIcon, PencilIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";

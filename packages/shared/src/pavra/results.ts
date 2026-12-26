@@ -1,8 +1,6 @@
-import type {
-  ChatAttachment,
-  OrchestrationV2ProjectedTurnItem,
-  PavraWorkResult,
-} from "@t3tools/contracts";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { PavraWorkResult } from "@t3tools/contracts/pavraWorkspace";
 
 // The picker and the server agree on which settled messages can be referenced.
 export function isLocalWorkspaceMessage(

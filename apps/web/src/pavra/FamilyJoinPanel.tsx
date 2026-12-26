@@ -4,7 +4,7 @@ import {
   PAVRA_FAMILY_NAME_MAX,
   type PavraFamilyAvatar,
   type PavraFamilyInvitation,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { T, useGT, useMessages } from "gt-react";
 import { InfoIcon, KeyRoundIcon } from "lucide-react";
 import { useId, useState } from "react";
@@ -16,7 +16,7 @@ import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { isElectron } from "~/env";
 import { useNowSecond } from "~/hooks/useNowSecond";
-import { formatExpiresInLabel } from "~/timestampFormat";
+import { formatExpiresInLabel } from "@t3tools/client-runtime/relative-time";
 import {
   familyDeviceLabelValidationMessage,
   familyErrorMessage,

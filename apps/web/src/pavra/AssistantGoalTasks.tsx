@@ -1,5 +1,5 @@
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraGoalTaskLink } from "@t3tools/contracts";
+import type { PavraGoalTaskLink } from "@t3tools/contracts/pavraWorkspace";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { useMessages } from "gt-react";
 import { Link2Icon, MonitorIcon, Unlink2Icon } from "lucide-react";

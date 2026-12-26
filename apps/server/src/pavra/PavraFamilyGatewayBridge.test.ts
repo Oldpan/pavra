@@ -14,12 +14,11 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   PAVRA_FAMILY_GATEWAY_WS_PATH,
   PAVRA_FAMILY_PROVIDER_PREFIX,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ServerProvider,
-  type ServerSettings as ServerSettingsContract,
   pavraFamilyProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings as ServerSettingsContract } from "@t3tools/contracts/settings";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -34,8 +33,10 @@ import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { HttpRouter, HttpServer } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 

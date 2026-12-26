@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
+import { storeReviewUrl } from "@t3tools/client-runtime/app-store";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { msg } from "gt-i18n";
@@ -29,6 +30,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { copyText, hitchRecorder, shareFile } from "../../ui/uikit.ts";
 import { WebView } from "../../ui/WebView.tsx";
+import { openStorePage, storePlatform, storeUpdateAtom } from "../appStore/storeUpdate.ts";
 import { ActionRow, ConfirmRow, Note, SettingsPage, TextBlock, ToggleRow } from "./controls.tsx";
 import { formatStartupCrashReport, type StartupCrashRecord } from "./crashLog.logic.ts";
 import { clearStartupCrashRecords, loadStartupCrashRecords } from "./crashLog.ts";
@@ -38,6 +40,7 @@ export function AboutScreen() {
   const navigation = useNavigation<StackNavigationProp<SettingsRoutes>>();
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const m = useMessages();
+  const storeUpdate = useAtomValue(storeUpdateAtom);
   const isAndroid = Platform.OS === "android";
   return (
     <SettingsPage>
@@ -58,6 +61,22 @@ export function AboutScreen() {
           title={m(msg("Version"))}
           detail={t3Platform().appVersion()}
         />
+        {PAVRA.updates && storeUpdate !== null ? (
+          <GroupedRow
+            icon="arrow.down.circle"
+            title={m(msg("Update available"))}
+            chevron
+            onPress={openStorePage}
+          />
+        ) : null}
+        {PAVRA.updates ? (
+          <GroupedRow
+            icon="star.fill"
+            title={m(msg`Rate ${{ product: PAVRA.name }}`)}
+            chevron
+            onPress={() => openUrl(storeReviewUrl(storePlatform))}
+          />
+        ) : null}
         <GroupedRow
           icon="atom"
           title={m(msg("Renderer"))}
@@ -174,11 +193,11 @@ export function ClientStorageScreen() {
         {isAndroid
           ? m(
               msg(
-                "This device caches each environment's thread list, opened threads and server config in the app cache directory so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. Android may also clear it when storage runs low.",
+                "This device caches each environment's thread list, opened threads, their images and server config in the app cache directory so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. Android may also clear it when storage runs low.",
               ),
             )
           : m(
-              msg`This device caches each environment's thread list, opened threads and server config under ${{ path: `Library/Caches/${PAVRA.slug}` }} so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. iOS may also clear it when storage runs low.`,
+              msg`This device caches each environment's thread list, opened threads, their images and server config under ${{ path: `Library/Caches/${PAVRA.slug}` }} so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. iOS may also clear it when storage runs low.`,
             )}
       </Note>
       <GroupedSection title={m(msg("Cached environments"))}>

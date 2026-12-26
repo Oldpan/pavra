@@ -5,19 +5,20 @@ import {
   type AssistantSession,
   type WorkDraft,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraWorkOverview } from "@t3tools/contracts/pavraAssistant";
 import type {
-  PavraDispatchTask,
   PavraRoutine,
   PavraRoutineChange,
   PavraRoutineProposal,
   PavraRoutinesSnapshot,
-  PavraWorkOverview,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
+import type { PavraDispatchTask } from "@t3tools/contracts/pavraWork";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT, useMessages } from "gt-react";
 import { ChevronLeftIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";

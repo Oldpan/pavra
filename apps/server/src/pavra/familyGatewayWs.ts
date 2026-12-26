@@ -1,13 +1,13 @@
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_GATEWAY_MAX_CHUNK_BYTES,
   PAVRA_FAMILY_GATEWAY_MAX_FRAME_BYTES,
   PAVRA_FAMILY_GATEWAY_MAX_REQUEST_BYTES,
   PAVRA_FAMILY_GATEWAY_WS_PATH,
-  type PavraFamilyErrorCode,
   PavraFamilyGatewayWsClientFrame,
   PavraFamilyGatewayWsServerFrame,
   isAllowedPavraFamilyGatewayMethodPath,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { parsePavraRelayUrl } from "@t3tools/shared/pavra/relay";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -17,7 +17,9 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Socket from "effect/socket/Socket";
 import {
   Agent as UndiciAgent,

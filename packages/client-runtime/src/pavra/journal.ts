@@ -1,12 +1,11 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_TOPIC_REFRESH_MS,
-  isPavraSideChat,
   type PavraSpacePage,
-  type ThreadId,
   type PavraJournal,
   type PavraJournalItem,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
+import { isPavraSideChat, type PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { clipped, sourceKey, type AssistantActivity, type WorkspaceEditor } from "./workspace.ts";
 import * as DateTime from "effect/DateTime";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";

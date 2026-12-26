@@ -5,7 +5,7 @@ import {
   PavraJournalPreferences,
   type PavraJournalChange,
   type PavraJournalItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import * as Schema from "effect/Schema";
 import {
   activeLaterIds,

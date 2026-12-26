@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { groupEntriesByDate } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
 import {
@@ -23,12 +24,12 @@ import {
   type AssistantGoal,
   type AssistantSession,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type {
   PavraGoalCheck,
   PavraGoalEvent,
-  PavraTaskSummary,
   PavraWorkResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";

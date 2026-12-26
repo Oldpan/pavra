@@ -5,8 +5,15 @@ import { expect, it, onTestFinished, vi } from "vite-plus/test";
 
 type ShouldStartLoad = (request: { url: string; isTopFrame?: boolean }) => boolean;
 
+interface LoadHandlers {
+  readonly onLoadStart: () => void;
+  readonly onLoadProgress: (event: { nativeEvent: { progress: number; url: string } }) => void;
+  readonly onLoadEnd: () => void;
+}
+
 const webView = vi.hoisted(() => ({
   shouldStartLoad: null as ShouldStartLoad | null,
+  load: null as LoadHandlers | null,
   sources: [] as Array<{
     readonly uri?: string;
     readonly html?: string;
@@ -14,6 +21,7 @@ const webView = vi.hoisted(() => ({
   }>,
   readPavraTextPreview: vi.fn(),
 }));
+const platform = vi.hoisted(() => ({ OS: "android" }));
 const openURL = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("react-native", () => {
@@ -21,17 +29,25 @@ vi.mock("react-native", () => {
   return {
     View: Slot,
     Text: Slot,
-    Platform: { OS: "android" },
+    Platform: platform,
     Linking: { openURL },
   };
 });
+vi.mock("expo-file-system", () => ({ File: vi.fn() }));
 vi.mock("react-native-webview", () => ({
-  WebView: (props: {
-    readonly source?: { readonly uri?: string; readonly html?: string; readonly baseUrl?: string };
-    readonly onShouldStartLoadWithRequest: ShouldStartLoad;
-  }) => {
+  WebView: (
+    props: LoadHandlers & {
+      readonly source?: {
+        readonly uri?: string;
+        readonly html?: string;
+        readonly baseUrl?: string;
+      };
+      readonly onShouldStartLoadWithRequest: ShouldStartLoad;
+    },
+  ) => {
     if (props.source) webView.sources.push(props.source);
     webView.shouldStartLoad = props.onShouldStartLoadWithRequest;
+    webView.load = props;
     return null;
   },
 }));
@@ -104,4 +120,42 @@ it("loads *.pavra.invalid HTML previews inline over Pavra relay without passing 
     webView.shouldStartLoad!({ url: `${pavraOrigin}/api/assets/tok/other.html`, isTopFrame: true }),
   ).toBe(false);
   expect(openURL).not.toHaveBeenCalled();
+});
+
+it("reports a page that iOS cut while it loaded, but no page that finished", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers();
+  platform.OS = "ios";
+  const root = createRoot(document.createElement("div"));
+  onTestFinished(() => {
+    act(() => root.unmount());
+    platform.OS = "android";
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const url = "http://192.168.1.20:3773/api/assets/abc/report.html?token=t";
+  const onLoadError = vi.fn();
+  act(() => root.render(<WorkspaceFileWebPreview uri={url} onLoadError={onLoadError} />));
+  const progress = (value: number) =>
+    webView.load!.onLoadProgress({ nativeEvent: { progress: value, url } });
+
+  act(() => {
+    webView.load!.onLoadStart();
+    progress(0.5);
+    progress(1);
+    webView.load!.onLoadEnd();
+  });
+  // A frame that the finished page adds later.
+  act(() => progress(1));
+  act(() => vi.advanceTimersByTime(5_000));
+  expect(onLoadError).not.toHaveBeenCalled();
+
+  act(() => {
+    webView.load!.onLoadStart();
+    // The page changes its own address while it loads.
+    webView.load!.onLoadEnd();
+    progress(1);
+  });
+  act(() => vi.advanceTimersByTime(5_000));
+  expect(onLoadError).toHaveBeenCalledTimes(1);
 });

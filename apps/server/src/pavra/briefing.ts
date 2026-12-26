@@ -16,7 +16,7 @@ import {
   type PavraJournalBriefing,
   type PavraJournalChange,
   type PavraJournalItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import * as DateTime from "effect/DateTime";
 import type { Conversation } from "./journalStore.ts";
 

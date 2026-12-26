@@ -3,15 +3,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import {
-  IsoDateTime,
-  NonNegativeInt,
-  PavraTaskId,
-  PavraWorkerKind,
-  PavraWorkerName,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { IsoDateTime, NonNegativeInt, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PavraTaskId, PavraWorkerKind, PavraWorkerName } from "@t3tools/contracts/pavraAssistant";
 import * as Schema from "effect/Schema";
 import {
   ensureLocalDirectory,

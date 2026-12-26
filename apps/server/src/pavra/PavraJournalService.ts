@@ -1,12 +1,12 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import {
-  OrchestrationDispatchCommandError,
   PavraJournal,
   PavraJournalUpdate,
   PavraSpacePage,
   PavraSpacePageUpdate,
-  type PavraTaskSummary,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";

@@ -1,9 +1,5 @@
-import {
-  EnvironmentId,
-  ThreadId,
-  type PavraFamilyAdminResult,
-  type PavraFamilyInvitation,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraFamilyAdminResult, PavraFamilyInvitation } from "@t3tools/contracts/pavraFamily";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { describe, expect, it } from "vite-plus/test";
 

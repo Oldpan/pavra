@@ -1,13 +1,11 @@
+import { EnvironmentId, ThreadId, type IsoDateTime } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   PAVRA_ROUTINE_LIMITS,
   PAVRA_ROUTINE_TEXT_MAX,
-  ThreadId,
-  type IsoDateTime,
   type PavraRoutine,
   type PavraRoutineProposal,
   type PavraRoutinesSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

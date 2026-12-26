@@ -16,7 +16,7 @@ import {
   type AssistantSession,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
-import { PAVRA_PREFERENCE_CHARS, type PavraGoalSchedule } from "@t3tools/contracts";
+import { PAVRA_PREFERENCE_CHARS, type PavraGoalSchedule } from "@t3tools/contracts/pavraWorkspace";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";

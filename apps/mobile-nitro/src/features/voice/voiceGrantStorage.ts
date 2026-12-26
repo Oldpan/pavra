@@ -1,4 +1,4 @@
-import { VoiceTranscriptionDestination } from "@t3tools/contracts";
+import { VoiceTranscriptionDestination } from "@t3tools/contracts/settings";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Schema from "effect/Schema";
 

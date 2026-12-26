@@ -1,6 +1,10 @@
 import { journalItemToActivity } from "@t3tools/client-runtime/pavra/journal";
-import { PAVRA_SUMMARY_CHARS } from "@t3tools/contracts";
-import { ThreadId, type PavraJournal, type PavraJournalItem } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  PAVRA_SUMMARY_CHARS,
+  type PavraJournal,
+  type PavraJournalItem,
+} from "@t3tools/contracts/pavraJournal";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

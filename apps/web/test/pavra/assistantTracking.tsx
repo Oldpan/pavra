@@ -1,13 +1,12 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import {
-  ThreadId,
-  WS_METHODS,
-  type PavraWorkQuery,
-  type PavraTaskSummary,
-  type PavraWorkspace,
-  type PavraWorkspaceFrame,
-  type PavraWorkspaceUpdate,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary, PavraWorkQuery } from "@t3tools/contracts/pavraAssistant";
+import type {
+  PavraWorkspace,
+  PavraWorkspaceFrame,
+  PavraWorkspaceUpdate,
+} from "@t3tools/contracts/pavraWorkspace";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { workspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
 import * as Effect from "effect/Effect";

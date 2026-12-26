@@ -1,4 +1,4 @@
-import { PAVRA_TOPIC_CHARS, PAVRA_TOPIC_PATTERN } from "@t3tools/contracts";
+import { PAVRA_TOPIC_CHARS, PAVRA_TOPIC_PATTERN } from "@t3tools/contracts/pavraJournal";
 import { parseUrl } from "../url.ts";
 
 // One policy for settings, the RSS reader, the on-disk projection and both clients.

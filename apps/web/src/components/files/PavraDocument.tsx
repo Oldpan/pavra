@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT } from "gt-react";
 import { lazy, Suspense } from "react";
 import { readPavraAsset } from "~/assets/pavraMedia";

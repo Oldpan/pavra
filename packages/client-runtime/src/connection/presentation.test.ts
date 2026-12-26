@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";

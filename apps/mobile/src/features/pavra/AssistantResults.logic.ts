@@ -1,5 +1,7 @@
 import type { ResultCandidate } from "@t3tools/client-runtime/pavra/tracking";
-import type { PavraWorkOverview, PavraWorkResult, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraWorkOverview } from "@t3tools/contracts/pavraAssistant";
+import type { PavraWorkResult } from "@t3tools/contracts/pavraWorkspace";
 
 export type ResultFilterKind = "all" | "report" | "message" | "files";
 

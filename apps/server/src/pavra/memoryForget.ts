@@ -3,13 +3,13 @@ import * as NodeCrypto from "node:crypto";
 import * as DateTime from "effect/DateTime";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_MEMORY_FORGET_TARGETS_MAX,
   type PavraMemoryForgetPlan,
   type PavraMemoryForgetReceipt,
   type PavraMemoryForgetTarget,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraMemory";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import {
   AssistantFileError,

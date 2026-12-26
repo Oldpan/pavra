@@ -7,7 +7,7 @@ import {
   type PavraFamilyInviteInfo,
   type PavraFamilyRequest,
   type PavraFamilySession,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { computeDpopJwkThumbprint, DpopPublicJwk, verifyDpopProof } from "@t3tools/shared/dpop";
 import { acceptHostHandshake, noisePublicKey, type PavraCipher } from "@t3tools/shared/pavra/noise";
 import {

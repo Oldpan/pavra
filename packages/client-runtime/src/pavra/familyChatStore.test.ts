@@ -1,14 +1,14 @@
-import {
-  ThreadId,
-  type PavraFamilyChatEvent,
-  type PavraFamilyChatOwnerCommand,
-  type PavraFamilyChatOwnerResult,
-  type PavraFamilyDirectoryEntry,
-  type PavraFamilyInvocation,
-  type PavraFamilyMessage,
-  type PavraFamilyRoomDetail,
-  type PavraFamilyRoomSummary,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  PavraFamilyChatEvent,
+  PavraFamilyChatOwnerCommand,
+  PavraFamilyChatOwnerResult,
+  PavraFamilyDirectoryEntry,
+  PavraFamilyInvocation,
+  PavraFamilyMessage,
+  PavraFamilyRoomDetail,
+  PavraFamilyRoomSummary,
+} from "@t3tools/contracts/pavraFamilyChat";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { PavraFamilyError } from "./family.ts";

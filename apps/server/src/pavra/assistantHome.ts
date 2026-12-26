@@ -4,18 +4,17 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as Schema from "effect/Schema";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_ASSISTANT_PROJECT_PREFIX,
   PAVRA_ASSISTANT_THREAD_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
-  PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_WORKER_PROJECT_PREFIX,
   PAVRA_WORKER_THREAD_PREFIX,
   PAVRA_MEMORY_CHARS,
   PAVRA_MEMORY_LINES,
-  ProjectId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
 
 const Binding = Schema.Struct({
   version: Schema.Literal(1),

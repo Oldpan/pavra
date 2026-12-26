@@ -1,17 +1,16 @@
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { canCreateProjectInEnvironment } from "@t3tools/client-runtime/operations/projects";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   PAVRA_ASSISTANT_THREAD_PREFIX,
   isPavraPersonalThread,
-  isPavraSideChat,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
-  type EnvironmentId,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
-  type ScopedThreadRef,
-  type ServerConfig,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
+import type { ServerConfig } from "@t3tools/contracts/server";
 
 export type PavraAgentRole = "personal" | "supervisor";
 

@@ -65,6 +65,14 @@ describe("parseAppLink", () => {
       kind: "settings",
       screen: { name: "NavigationTabs" },
     });
+    expect(parseAppLink(`${MOBILE_SCHEME}://settings/navigation-tabs`)).toEqual({
+      kind: "settings",
+      screen: { name: "NavigationTabs" },
+    });
+    expect(parseAppLink(`${MOBILE_SCHEME}://settings/organization`)).toEqual({
+      kind: "settings",
+      screen: { name: "General" },
+    });
     expect(parseAppLink(`${NITRO_SCHEME}://settings/diagnostics`)).toEqual({
       kind: "settings",
       screen: { name: "Diagnostics" },
@@ -214,6 +222,27 @@ describe("parseAppLink", () => {
     expect(parseAppLink(`${NITRO_SCHEME}://unknown/env/run`)).toBeNull();
     expect(parseAppLink(`${NITRO_SCHEME}://workflows/env`)).toBeNull();
     expect(parseAppLink(`${NITRO_SCHEME}://pull-requests/env/proj/repo/abc`)).toBeNull();
+    expect(parseAppLink(`${MOBILE_SCHEME}://settings/constructor`)).toBeNull();
+    expect(parseAppLink(`${MOBILE_SCHEME}://settings/voice/advanced/extra`)).toBeNull();
+    expect(parseAppLink(`${MOBILE_SCHEME}://settings/voice/other`)).toBeNull();
+    expect(parseAppLink(`${MOBILE_SCHEME}://new/other`)).toBeNull();
+    expect(parseAppLink(`${MOBILE_SCHEME}://new/project/extra`)).toBeNull();
+  });
+
+  it("maps classic thread-preferences, voice/advanced, and new/project links", () => {
+    expect(parseAppLink(`${MOBILE_SCHEME}://settings/thread-preferences`)).toEqual({
+      kind: "settings",
+      screen: { name: "ServerSettings", page: "threads" },
+    });
+    expect(parseAppLink(`${MOBILE_SCHEME}://settings/voice/advanced`)).toEqual({
+      kind: "settings",
+      screen: { name: "VoiceAdvanced" },
+    });
+    expect(parseAppLink(`${MOBILE_SCHEME}://new/project`)).toEqual({ kind: "new-chat" });
+    expect(parseAppLink(`${MOBILE_SCHEME}://new/project?prompt=Start+app`)).toEqual({
+      kind: "new-chat",
+      promptSearch: "prompt=Start+app",
+    });
   });
 });
 

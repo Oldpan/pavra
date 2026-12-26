@@ -9,12 +9,12 @@ import {
   type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isPavraAgentThread,
   isPavraTaskSettled,
   type PavraTaskSummary,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import { createMessageTimeFormatter } from "@t3tools/shared/messageTimestamp";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";

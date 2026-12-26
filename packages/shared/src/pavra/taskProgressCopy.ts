@@ -1,4 +1,4 @@
-import type { PavraTaskStatus } from "@t3tools/contracts";
+import type { PavraTaskStatus } from "@t3tools/contracts/pavraAssistant";
 import { mSource, msg, type M } from "gt-i18n";
 
 const labels = {

@@ -1,15 +1,15 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
   PAVRA_TASK_DELIVERIES_MAX,
-  PAVRA_ROUTINE_TEXT_MAX,
   PAVRA_TASK_HISTORY_MAX,
-  type OrchestrationV2Run,
   type PavraTaskDelivery,
   type PavraTaskDetails,
   type PavraTaskHistoryEntry,
   PavraTaskSummary,
   type PavraWorkerHandoffMode,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { PAVRA_ROUTINE_TEXT_MAX } from "@t3tools/contracts/pavraRoutines";
 import * as Schema from "effect/Schema";
 import { type Inbox, type Outbox, terminal } from "./taskLedger.ts";
 

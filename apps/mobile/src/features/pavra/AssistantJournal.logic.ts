@@ -1,6 +1,10 @@
-import { PAVRA_SUMMARY_CHARS } from "@t3tools/contracts";
 import { clockTime, parseClockTime } from "@t3tools/client-runtime/pavra/journal";
-import type { PavraJournal, PavraJournalPreferences, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  PAVRA_SUMMARY_CHARS,
+  type PavraJournal,
+  type PavraJournalPreferences,
+} from "@t3tools/contracts/pavraJournal";
 
 export function normalizeShareSummary(input: string): string | null {
   const trimmed = input.trim();

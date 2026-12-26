@@ -1,4 +1,4 @@
-import type { PavraFamilyInviteInfo, PavraFamilyMember } from "@t3tools/contracts";
+import type { PavraFamilyInviteInfo, PavraFamilyMember } from "@t3tools/contracts/pavraFamily";
 import * as Mac from "effect/crypto/Mac";
 import {
   MAX_STORED_INVITES,

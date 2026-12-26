@@ -1,6 +1,9 @@
 import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
-import type { PavraJournal, PavraSource, PavraTaskSummary, ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraJournal } from "@t3tools/contracts/pavraJournal";
+import type { PavraSource } from "@t3tools/contracts/pavraWorkspace";
 import {
   clipped,
   sourceKey,

@@ -1,4 +1,4 @@
-import type { PavraFamilyAvatar, PavraFamilyErrorCode } from "@t3tools/contracts";
+import type { PavraFamilyAvatar, PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import { msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";

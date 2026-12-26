@@ -4,7 +4,7 @@ import {
   PAVRA_FAMILY_PAGE_MAX_BYTES,
   type PavraFamilyHumanActorId,
   type PavraFamilyMessage,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 
 import {
   PAVRA_FAMILY_ROOM_MAX_BYTES,

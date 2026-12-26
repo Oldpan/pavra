@@ -3,9 +3,8 @@ import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
+import { IsoDateTime, NonNegativeInt } from "@t3tools/contracts/baseSchemas";
 import {
-  IsoDateTime,
-  NonNegativeInt,
   PAVRA_FAMILY_GATEWAY_MAX_CHANNELS,
   PAVRA_FAMILY_GATEWAY_MAX_MODELS,
   PavraFamilyGatewayAllowedMembers,
@@ -16,7 +15,7 @@ import {
   PavraFamilyGatewayProtocol,
   PavraFamilyGatewayTargetDriver,
   type PavraFamilyGatewayUsageRow,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import {

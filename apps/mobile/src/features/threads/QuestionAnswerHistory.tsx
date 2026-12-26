@@ -1,5 +1,6 @@
 import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
-import type { EnvironmentId, UserInputAttachments } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { UserInputAttachments } from "@t3tools/contracts/providerPolicy";
 import { Image } from "expo-image";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";

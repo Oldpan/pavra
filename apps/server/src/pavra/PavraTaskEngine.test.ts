@@ -5,33 +5,35 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
-  ChatAttachmentId,
   CommandId,
   MessageId,
-  OrchestrationDispatchCommandError,
-  OrchestratorMcpFailure,
+  ProjectId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId, type ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2PavraWorker,
+  OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
   PAVRA_TASK_HISTORY_MAX,
   PAVRA_WORK_REPORTS_PAGE_SIZE,
   PavraTaskDetails,
   PavraTaskSummary,
   PavraWorkOverview,
-  PAVRA_SIDE_CHAT_PREFIX,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  RuntimeRequestId,
-  ThreadId,
-  type ChatAttachment,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2PavraWorker,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadShell,
   type PavraTaskDelivery,
   type PavraTaskStatus,
-  type Project,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
+import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
+import type { Project } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as DateTime from "effect/DateTime";

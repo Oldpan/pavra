@@ -4,15 +4,15 @@ import type {
   FamilyChatResolvedRoom,
   FamilyChatSnapshot,
 } from "@t3tools/client-runtime/pavra/familyChatStore";
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_ROOM_TITLE_MAX,
   PAVRA_FAMILY_SEED_QUOTE_MAX_CHARS,
   type PavraFamilyDirectoryEntry,
-  type PavraFamilyErrorCode,
   type PavraFamilyHumanActorId,
   type PavraFamilyMessage,
   type PavraFamilyRoomId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyChatCopy,
   pavraFamilyChatErrorMessage,

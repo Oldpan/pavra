@@ -1,12 +1,12 @@
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import {
-  OrchestrationDispatchCommandError,
   PAVRA_RESULT_LIMIT,
-  type OrchestrationV2ProjectedTurnItem,
   type PavraResultChange,
   PavraWorkResult,
   type PavraWorkResults,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import { isLocalWorkspaceMessage, resultFile, resultText } from "@t3tools/shared/pavra/results";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

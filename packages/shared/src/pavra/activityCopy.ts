@@ -1,4 +1,4 @@
-import type { PavraGoalEvent } from "@t3tools/contracts";
+import type { PavraGoalEvent } from "@t3tools/contracts/pavraWorkspace";
 import { mSource, msg, type M } from "gt-i18n";
 
 export function pavraActivityCopy(resolve: M = mSource) {

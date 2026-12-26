@@ -3,7 +3,7 @@ import {
   PAVRA_FAMILY_AVATARS,
   PAVRA_FAMILY_NAME_MAX,
   type PavraFamilyAvatar,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import { Keyboard, Pressable, View } from "react-native";

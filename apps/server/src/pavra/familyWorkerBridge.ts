@@ -1,4 +1,5 @@
-import type { PavraFamilyAttachableWorker, PavraFamilyFailure } from "@t3tools/contracts";
+import type { PavraFamilyFailure } from "@t3tools/contracts/pavraFamily";
+import type { PavraFamilyAttachableWorker } from "@t3tools/contracts/pavraFamilyChat";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 

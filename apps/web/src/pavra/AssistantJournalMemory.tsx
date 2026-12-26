@@ -1,6 +1,10 @@
-import { PAVRA_SUMMARY_CHARS } from "@t3tools/contracts";
+import { PAVRA_SUMMARY_CHARS } from "@t3tools/contracts/pavraJournal";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraJournal, PavraJournalChange, PavraJournalNote } from "@t3tools/contracts";
+import type {
+  PavraJournal,
+  PavraJournalChange,
+  PavraJournalNote,
+} from "@t3tools/contracts/pavraJournal";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";

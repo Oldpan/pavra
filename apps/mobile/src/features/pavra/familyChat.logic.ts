@@ -14,6 +14,8 @@ import {
   type PavraRandomBytes,
 } from "@t3tools/client-runtime/pavra";
 import type { AssistantMessage } from "@t3tools/client-runtime/pavra/workspace";
+import type { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { PavraFamilyAvatar } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_EXCERPT_LABEL_MAX_CHARS,
   PAVRA_FAMILY_EXCERPT_MAX_CHARS,
@@ -26,7 +28,6 @@ import {
   PAVRA_FAMILY_SHARED_FILE_MAX_BYTES,
   PAVRA_FAMILY_SHARED_FILE_MIME_TYPES,
   PAVRA_FAMILY_SHARED_FILES_MAX,
-  type PavraFamilyAvatar,
   type PavraFamilyDirectoryEntry,
   type PavraFamilyHumanActorId,
   type PavraFamilyMentionCandidate,
@@ -36,9 +37,7 @@ import {
   type PavraFamilyRoomSummary,
   type PavraFamilySharedExcerptInput,
   type PavraFamilyShareFileRef,
-  type ThreadId,
-  type TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { mSource, msg } from "gt-react-native";
 

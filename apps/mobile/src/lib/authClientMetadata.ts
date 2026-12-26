@@ -1,4 +1,4 @@
-import type { AuthClientPresentationMetadata } from "@t3tools/contracts";
+import type { AuthClientPresentationMetadata } from "@t3tools/contracts/auth";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import * as Device from "expo-device";
 import { Platform } from "react-native";

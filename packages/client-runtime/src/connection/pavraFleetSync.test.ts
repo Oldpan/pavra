@@ -1,15 +1,14 @@
+import { AuthAccessWriteScope, EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthAccessWriteScope,
-  EnvironmentAuthorizationError,
-  EnvironmentId,
   type PavraFleetFailure,
   type PavraFleetIssuePairingInput,
   type PavraFleetIssuePairingResult,
   type PavraFleetListResult,
-  type ServerConfig,
-  WS_METHODS,
   pavraFleetFailure,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFleet";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -251,6 +250,7 @@ const makeHarness = Effect.fn("PavraFleetSyncTest.makeHarness")(function* (optio
     listDisabled: Effect.succeed([]),
     listRemoved: Ref.get(removedIdsRef),
     listPinned: Effect.succeed([]),
+    listLastConnectedRoutes: Effect.succeed(new Map()),
   });
 
   const layer = PavraFleetSync.layer.pipe(

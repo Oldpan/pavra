@@ -3,21 +3,22 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
-  OrchestrationDispatchCommandError,
-  OrchestratorMcpFailure,
   PAVRA_ASSISTANT_PROJECT_PREFIX,
-  PAVRA_ROUTINE_LIMITS,
-  PAVRA_SIDE_CHAT_PREFIX,
   PAVRA_SUPERVISOR_THREAD_PREFIX,
-  ProjectId,
-  ThreadId,
+  type PavraTaskDetails,
+  type PavraTaskStatus,
+} from "@t3tools/contracts/pavraAssistant";
+import {
+  PAVRA_ROUTINE_LIMITS,
   type PavraRoutineSchedule,
   type PavraRoutineUpdate,
   type PavraRoutinesSnapshot,
-  type PavraTaskDetails,
-  type PavraTaskStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
+import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

@@ -7,15 +7,16 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+} from "@t3tools/contracts/auth";
+import {
   PAVRA_FAMILY_DEVICE_PATH,
   PAVRA_FAMILY_MAX_BODY_BYTES,
   type PavraFamilyErrorCode,
   type PavraFamilyRequest,
   type PavraFamilySession,
-  WS_METHODS,
-  WsRpcGroup,
   pavraFamilyProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
+import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import { computeDpopAccessTokenHash, type DpopPublicJwk } from "@t3tools/shared/dpop";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";

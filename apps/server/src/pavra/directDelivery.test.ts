@@ -1,7 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Synthetic per-member credentials for the two ends of a private test network.
 import * as NodeCrypto from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
-import { ThreadId, type PavraTaskDetails, type PavraDeliveryTicket } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskDetails } from "@t3tools/contracts/pavraAssistant";
+import type { PavraDeliveryTicket } from "@t3tools/contracts/pavraWork";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";

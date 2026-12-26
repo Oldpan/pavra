@@ -1,13 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Constant-time comparison and HMACs using the private per-member pairing material.
 import * as NodeCrypto from "node:crypto";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import {
-  isPavraPersonalThread,
-  OrchestrationDispatchCommandError,
   type PavraAuthorizeDelivery,
   PavraDeliveryTicket,
   type PavraMemberDeliveryChunk,
   type PavraReadMemberDelivery,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWork";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

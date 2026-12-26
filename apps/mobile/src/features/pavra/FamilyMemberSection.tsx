@@ -13,7 +13,7 @@ import {
   type PavraFamilyInvitation,
   type PavraFamilyInviteInfo,
   type PavraFamilySession,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";

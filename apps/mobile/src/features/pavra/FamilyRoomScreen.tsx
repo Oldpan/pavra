@@ -3,14 +3,14 @@ import type { FamilyChatOutboxEntry } from "@t3tools/client-runtime/pavra/family
 import { splitPlainTextMentions } from "@t3tools/client-runtime/pavra/familyMentions";
 import { computePersonalBubbleLayout } from "@t3tools/client-runtime/pavra/personalBubbleLayout";
 import { computePersonalTimestampRowIds } from "@t3tools/client-runtime/pavra/personalFeedTimestamps";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
   PavraFamilyDirectoryEntry,
   PavraFamilyInvocation,
   PavraFamilyMessage,
   PavraFamilyRoomId,
   PavraFamilySharedFile,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import {
   pavraFamilyChatConnectionLabel,

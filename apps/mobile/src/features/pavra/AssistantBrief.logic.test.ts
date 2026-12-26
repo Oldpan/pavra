@@ -1,11 +1,11 @@
 import { briefingForChat, type BriefingView } from "@t3tools/client-runtime/pavra/journal";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   PAVRA_BRIEF_FOCUS_CHARS,
   PAVRA_BRIEF_READ_BATCH_MAX,
-  ThreadId,
   type PavraJournal,
   type PavraJournalItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -9,7 +9,8 @@ import {
   type DeliveryEnvironmentCandidate,
   type DeliveryRoute,
 } from "@t3tools/client-runtime/pavra/deliveryRoute";
-import { EnvironmentId, ThreadId, type PavraTaskDelivery } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskDelivery } from "@t3tools/contracts/pavraAssistant";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Option from "effect/Option";
 import { GTProvider } from "gt-react";

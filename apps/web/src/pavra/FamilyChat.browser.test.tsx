@@ -31,29 +31,32 @@ import {
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  EnvironmentId,
-  ThreadId,
   type AuthEnvironmentScope,
   type AuthSessionState,
-  type OrchestrationV2ProjectedTurnItem,
-  type PavraFamilyChatEvent,
-  type PavraFamilyChatOwnerCommand,
-  type PavraFamilyChatOwnerResult,
-  type PavraFamilyDirectoryEntry,
-  type PavraFamilyHumanActorId,
-  type PavraFamilyMessage,
-  type PavraFamilyRoomDetail,
-  type PavraFamilyRoomId,
-  type PavraFamilyRoomSummary,
-  type PavraFamilySession,
-  type ServerConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { PavraFamilySession } from "@t3tools/contracts/pavraFamily";
+import type {
+  PavraFamilyChatEvent,
+  PavraFamilyChatOwnerCommand,
+  PavraFamilyChatOwnerResult,
+  PavraFamilyDirectoryEntry,
+  PavraFamilyHumanActorId,
+  PavraFamilyMessage,
+  PavraFamilyRoomDetail,
+  PavraFamilyRoomId,
+  PavraFamilyRoomSummary,
+} from "@t3tools/contracts/pavraFamilyChat";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";

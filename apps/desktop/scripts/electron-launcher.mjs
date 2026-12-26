@@ -19,7 +19,7 @@ const APP_BUNDLE_ID = isDevelopment
   ? `${PAVRA.desktopId}.dev.${devBundleIdSuffix || "local"}`
   : PAVRA.desktopId;
 const APP_PROTOCOL_SCHEMES = isDevelopment ? [`${PAVRA.scheme}-dev`] : [PAVRA.scheme];
-const LAUNCHER_VERSION = 22;
+const LAUNCHER_VERSION = 23;
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
 
@@ -78,8 +78,8 @@ function setPlistJson(plistPath, key, value) {
   throw new Error(`Failed to update plist key "${key}" at ${plistPath}: ${details}`.trim());
 }
 
-function runChecked(command, args) {
-  const result = NodeChildProcess.spawnSync(command, args, { encoding: "utf8" });
+function runChecked(command, args, input) {
+  const result = NodeChildProcess.spawnSync(command, args, { encoding: "utf8", input });
   if (result.status === 0) {
     return;
   }
@@ -100,11 +100,12 @@ function shellSingleQuote(value) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function makeDevelopmentEnvironmentScript(environment) {
+export function makeDevelopmentEnvironmentScript(environment) {
   const envEntries = [
     ["PAVRA_RENDERER_URL", environment.PAVRA_RENDERER_URL],
     ["PAVRA_PORT", environment.PAVRA_PORT],
     ["PAVRA_HOME", environment.PAVRA_HOME],
+    ["PAVRA_DESKTOP_USER_DATA_DIR", environment.PAVRA_DESKTOP_USER_DATA_DIR],
     ["PAVRA_COMMIT_HASH", environment.PAVRA_COMMIT_HASH],
     ["PAVRA_OTLP_TRACES_URL", environment.PAVRA_OTLP_TRACES_URL],
     ["PAVRA_OTLP_EXPORT_INTERVAL_MS", environment.PAVRA_OTLP_EXPORT_INTERVAL_MS],
@@ -181,10 +182,9 @@ function registerMacLauncherBundle(appBundlePath) {
   }
 
   for (const scheme of APP_PROTOCOL_SCHEMES) {
-    runChecked("osascript", [
-      "-l",
-      "JavaScript",
-      "-e",
+    runChecked(
+      "osascript",
+      ["-l", "JavaScript", "-"],
       [
         'ObjC.import("CoreServices");',
         `const scheme = $.NSString.alloc.initWithUTF8String(${JSON.stringify(scheme)});`,
@@ -192,7 +192,7 @@ function registerMacLauncherBundle(appBundlePath) {
         "const status = $.LSSetDefaultHandlerForURLScheme(scheme, bundle);",
         "if (status !== 0) throw new Error(`LSSetDefaultHandlerForURLScheme failed: ${status}`);",
       ].join(" "),
-    ]);
+    );
   }
 }
 
@@ -263,9 +263,7 @@ function resolveMacBundleInfoPlistStrings(executableName) {
     CFBundleIdentifier: APP_BUNDLE_ID,
     CFBundleExecutable: executableName,
     CFBundleIconFile: "icon.icns",
-    NSScreenCaptureUsageDescription: `${PAVRA.name} uses screen access for window snapshots and to start chat minimap audio sync. Sync stops video immediately.`,
-    NSAudioCaptureUsageDescription:
-      "The chat minimap reacts to system audio, including calls and alerts. Audio stays on this Mac and is never saved.",
+    NSScreenCaptureUsageDescription: `${PAVRA.name} captures the active window when you use the snapshot shortcut.`,
     NSDocumentsFolderUsageDescription: `${PAVRA.name} reads project files you open in the desktop app.`,
   };
 }

@@ -1,14 +1,11 @@
 import { journalItemToActivity } from "@t3tools/client-runtime/pavra/journal";
-import { PAVRA_SUMMARY_CHARS } from "@t3tools/contracts";
+import { PAVRA_SUMMARY_CHARS } from "@t3tools/contracts/pavraJournal";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { type AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import {
-  EnvironmentId,
-  ThreadId,
-  type PavraJournalItem,
-  type PavraTaskSummary,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraJournalItem } from "@t3tools/contracts/pavraJournal";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { GTProvider } from "gt-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";

@@ -4,7 +4,8 @@ import type {
   FamilyCoordinatorUnavailableReason,
   ResolvedFamilyCoordinators,
 } from "@t3tools/client-runtime/pavra/familyHosts";
-import type { EnvironmentId, PavraFamilyRoomId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PavraFamilyRoomId } from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyChatConnectionLabel,
   pavraFamilyChatCopy,

@@ -1,20 +1,19 @@
 import { familyErrorCode } from "@t3tools/client-runtime/pavra/family";
 import type { FamilyChatController } from "@t3tools/client-runtime/pavra/familyChatStore";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { PavraFamilyErrorCode } from "@t3tools/contracts/pavraFamily";
 import {
   PAVRA_FAMILY_EXCERPT_LABEL_MAX_CHARS,
   PAVRA_FAMILY_EXCERPT_MAX_CHARS,
   PAVRA_FAMILY_ROOM_TITLE_MAX,
   PAVRA_FAMILY_SHARED_EXCERPTS_MAX,
   PAVRA_FAMILY_SHARED_FILES_MAX,
-  type EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
-  type PavraFamilyErrorCode,
   type PavraFamilyHumanActorId,
   type PavraFamilyRoomId,
   type PavraFamilySharedExcerptInput,
   type PavraFamilyShareFileRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyChatCopy,
   pavraFamilyChatErrorMessage,

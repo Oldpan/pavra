@@ -1,5 +1,5 @@
 import { isPavraVirtualUrl } from "@t3tools/client-runtime/pavra";
-import { downloadAttachmentForPreview } from "./attachmentDownload";
+import { downloadAttachmentForPreview, FileResponseMismatchError } from "./attachmentDownload";
 import { getMessages, msg } from "gt-react-native";
 
 export function isPdfPreviewUri(uri: string): boolean {
@@ -43,11 +43,11 @@ export async function preparePdfPreview(uri: string, signal: AbortSignal) {
     try {
       const header = await handle.readBytes(5);
       if (String.fromCharCode(...header) !== "%PDF-") {
-        throw new Error(
-          (await getMessages())(
+        throw new FileResponseMismatchError({
+          message: (await getMessages())(
             msg("The server did not return a PDF. Check the connection and try again."),
           ),
-        );
+        });
       }
     } finally {
       handle.close();

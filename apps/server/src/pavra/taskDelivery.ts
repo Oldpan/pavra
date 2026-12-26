@@ -3,15 +3,14 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import {
   PAVRA_TASK_DELIVERIES_MAX,
   PAVRA_TASK_DELIVERY_MAX_BYTES,
   PavraTaskDeliveryName,
-  type ChatAttachment,
   type PavraTaskDelivery,
-  type ProjectId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

@@ -1,14 +1,12 @@
+import { ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import { PavraTaskId, isPavraTaskSettled } from "@t3tools/contracts/pavraAssistant";
 import {
-  OrchestrationDispatchCommandError,
   type PavraRoutineProposal,
   PavraRoutineSpec,
   PavraRoutineUpdate,
   type PavraRoutinesSnapshot,
-  PavraTaskId,
-  ThreadId,
-  TrimmedNonEmptyString,
-  isPavraTaskSettled,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

@@ -1,3 +1,4 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   activeFeedbackKind,
   buildBriefSignal,
@@ -8,8 +9,7 @@ import {
   type PavraBriefSignal,
   type PavraJournal,
   type PavraJournalItem,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraJournal";
 import * as DateTime from "effect/DateTime";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 

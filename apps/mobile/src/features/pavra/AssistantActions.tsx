@@ -1,7 +1,7 @@
 import { createContext, useContext, useRef, type ReactNode, type RefObject } from "react";
 
 import type { AssistantActions, AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 
 export const AssistantActionsContext = createContext<AssistantActions | null>(null);
 export function useAssistantActions() {

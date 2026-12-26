@@ -1,4 +1,4 @@
-import type { PavraFamilyRoomId } from "@t3tools/contracts";
+import type { PavraFamilyRoomId } from "@t3tools/contracts/pavraFamilyChat";
 import { pavraFamilyChatCopy } from "@t3tools/shared/pavra/familyChatCopy";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
 import { Link } from "@tanstack/react-router";

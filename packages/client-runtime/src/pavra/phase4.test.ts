@@ -1,9 +1,6 @@
-import {
-  EnvironmentId,
-  ThreadId,
-  type PavraTaskSummary,
-  type PavraWorkspace,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { describe, expect, it } from "vite-plus/test";

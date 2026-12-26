@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Test uses node:crypto for deterministic non-WebCrypto (Hermes-equivalent) P-256 and SHA-256 fixtures.
 import * as NodeCrypto from "node:crypto";
+import { EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
 import {
-  EnvironmentAuthorizationError,
   PAVRA_FAMILY_CHAT_CAPABILITY,
   PAVRA_FAMILY_CHAT_PROTOCOL_VERSION,
   PAVRA_FAMILY_CHAT_WS_PATH,
@@ -18,7 +18,7 @@ import {
   type PavraFamilyChatOwnerEvent,
   type PavraFamilyChatOwnerResult,
   type PavraFamilyChatSyncResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { computeDpopJwkThumbprint, DpopPublicJwk, verifyDpopProof } from "@t3tools/shared/dpop";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";

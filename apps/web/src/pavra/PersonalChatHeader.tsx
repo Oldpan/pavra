@@ -1,5 +1,6 @@
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import { isPavraPersonalThread, type ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import { useGT, useMessages } from "gt-react";
 import {
   ArrowLeftIcon,

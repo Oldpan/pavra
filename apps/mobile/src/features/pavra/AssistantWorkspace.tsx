@@ -1,7 +1,8 @@
 import * as Haptics from "expo-haptics";
 import { computeAssistantTabBadges } from "@t3tools/client-runtime/pavra/assistantTabBadges";
 import { routineFailures } from "@t3tools/client-runtime/pavra/workspace";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { isQuiet } from "@t3tools/client-runtime/pavra/journal";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { useChatRoutines } from "./useAssistantAttention";
@@ -33,13 +34,10 @@ import {
   type WorkDraft,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
-import {
-  isPavraPersonalThread,
-  MessageId,
-  type PavraWorkspaceChange,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
+import type { PavraWorkspaceChange } from "@t3tools/contracts/pavraWorkspace";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
@@ -70,7 +68,7 @@ import type { ThreadDetailScreenProps } from "../threads/ThreadDetailScreen";
 import {
   clearThreadMessageHighlight,
   requestThreadMessageJump,
-} from "../threads/threadMessageJump";
+} from "@t3tools/client-runtime/thread-message-jump";
 import { linkedThreadStep } from "../../lib/android-workspace-navigation";
 import {
   AssistantActionsContext,

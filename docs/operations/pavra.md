@@ -1,6 +1,6 @@
 # Pavra
 
-Use the `pavra/main` branch for Pavra. The fork's `main` branch tracks [pingdotgg/t3code](https://github.com/pingdotgg/t3code) without product changes. The upstream baseline for this build is [52ae0ebe5](https://github.com/pingdotgg/t3code/commit/52ae0ebe542ddd2b499d2d7d0ce3254665d02bec), checked on 2026-12-16 UTC.
+Use the `pavra/main` branch for Pavra. The fork's `main` branch tracks [pingdotgg/t3code](https://github.com/pingdotgg/t3code) without product changes. The upstream baseline for this build is [c7e124f5d](https://github.com/pingdotgg/t3code/commit/c7e124f5df2ea46e7032f09b65728307ac2ee634), checked on 2026-12-26 UTC.
 
 ## Upgrade Pavra together
 

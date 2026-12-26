@@ -16,20 +16,22 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
-  EnvironmentId,
-  ProviderDriverKind,
-  WS_METHODS,
-  pavraFamilyProviderInstanceId,
   type AuthEnvironmentScope,
   type AuthSessionState,
+} from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PavraFamilyMember } from "@t3tools/contracts/pavraFamily";
+import {
+  pavraFamilyProviderInstanceId,
   type PavraFamilyGatewayAdminInput,
   type PavraFamilyGatewayAdminResult,
   type PavraFamilyGatewayChannelAdmin,
   type PavraFamilyGatewayLocalInput,
   type PavraFamilyGatewayLocalResult,
-  type PavraFamilyMember,
-  type ServerProvider,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import {
@@ -42,13 +44,16 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient, HttpClientResponse } from "effect/http";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { GTProvider, setLocale } from "gt-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import { ProviderInstanceCard } from "~/components/settings/ProviderInstanceCard";
+import { ProviderInstanceDetail } from "~/components/settings/ProviderInstanceDetail";
 import { Button } from "~/components/ui/button";
 import { ToastProvider } from "~/components/ui/toast";
 import { environmentCatalog } from "~/connection/catalog";
@@ -412,7 +417,7 @@ describe("Family Gateway web UI", () => {
     await expect.element(screen.getByText("••••9999")).toBeVisible();
   });
 
-  it("renders pavra-family-<uuid> ProviderInstanceCard with coordinator origin/fingerprint, sync, and install support", async () => {
+  it("renders pavra-family-<uuid> ProviderInstanceDetail with coordinator origin/fingerprint, sync, and install support", async () => {
     setLocale("en");
     const onSyncFamilyGateway = vi.fn();
     const onInstallRecommended = vi.fn();
@@ -440,7 +445,8 @@ describe("Family Gateway web UI", () => {
     await using screen = await render(
       <GTProvider>
         <ToastProvider>
-          <ProviderInstanceCard
+          <ProviderInstanceDetail
+            environmentId={SPARK_ENV}
             instanceId={instanceId}
             instance={{
               driver: ProviderDriverKind.make("codex"),
@@ -448,22 +454,30 @@ describe("Family Gateway web UI", () => {
               displayName: "Family OpenAI · Spark",
             }}
             driverOption={undefined}
-            liveProvider={liveProvider}
-            mode="editor"
+            provider={liveProvider}
             readOnly
-            familyManaged
-            familyGatewayOrigin={TEST_RELAY_ORIGIN}
-            setup={
+            canWriteSettings
+            projectOverride={undefined}
+            secretSources={[]}
+            account={() => (
               <Button type="button" size="xs" onClick={onInstallRecommended}>
                 Install Codex
               </Button>
-            }
+            )}
+            managedRuntime={null}
+            familyManaged
+            familyGatewayOrigin={TEST_RELAY_ORIGIN}
             onSyncFamilyGateway={onSyncFamilyGateway}
+            isUpdateDispatching={false}
             onUpdate={async () => false}
+            onRemove={undefined}
+            programActions={[]}
+            onRunUpdate={undefined}
+            onAcceptUrlAuth={undefined}
             hiddenModels={[]}
             favoriteModels={[]}
             modelOrder={[]}
-            onHiddenModelsChange={() => undefined}
+            onHiddenModelsChange={async () => false}
             onFavoriteModelsChange={() => undefined}
             onToggleFavorite={() => undefined}
             onModelOrderChange={() => undefined}

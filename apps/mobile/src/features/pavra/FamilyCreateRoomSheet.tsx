@@ -7,7 +7,7 @@ import {
   type PavraFamilyHumanActorId,
   type PavraFamilyMessage,
   type PavraFamilyRoomDetail,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import {
   pavraFamilyChatCopy,
   pavraFamilyChatErrorMessage,

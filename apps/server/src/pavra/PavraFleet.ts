@@ -1,14 +1,12 @@
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import { EnvironmentId, IsoDateTime, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthStandardClientScopes,
-  EnvironmentId,
-  IsoDateTime,
   type PavraFleetIssuePairingInput,
   type PavraFleetIssuePairingResult,
   type PavraFleetListResult,
   type PavraFleetFailure,
-  TrimmedNonEmptyString,
   pavraFleetFailure,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFleet";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

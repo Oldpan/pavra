@@ -1,19 +1,23 @@
 import {
   EnvironmentId,
   MessageId,
-  PAVRA_TOPIC_REFRESH_MS,
   ProjectId,
   RunId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2ProjectedTurnItem,
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import {
+  PAVRA_TOPIC_REFRESH_MS,
   type PavraJournal,
   type PavraJournalItem,
-  type PavraTaskSummary,
+} from "@t3tools/contracts/pavraJournal";
+import {
   type PavraWorkspace,
   type PavraWorkspaceChange,
   PavraWorkspaceFrame,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
 import { applyWorkspaceFrame, workspaceFrame } from "@t3tools/shared/pavra/workspaceFrames";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import * as Schema from "effect/Schema";

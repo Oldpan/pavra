@@ -13,7 +13,7 @@ import {
   type PavraFamilyGatewayCatalogResponse,
   type PavraFamilyGatewayWsServerFrame,
   pavraFamilyGatewayProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";
 import * as Cause from "effect/Cause";

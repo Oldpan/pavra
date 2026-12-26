@@ -1,28 +1,32 @@
 import {
+  ThreadId,
+  type TurnItemId,
+  type EnvironmentId,
+  type ProjectId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import {
   isPavraInternalProject,
   isPavraPersonalThread,
-  isPavraSideChat,
   isPavraTaskSettled,
+  type PavraTaskSummary,
+} from "@t3tools/contracts/pavraAssistant";
+import type { PavraRoutinesSnapshot } from "@t3tools/contracts/pavraRoutines";
+import {
+  isPavraSideChat,
   type PavraGoalEvent,
   type PavraPlanReview,
   PAVRA_SIDE_CHAT_PREFIX,
-  ThreadId,
-  type ChatAttachment,
-  type TurnItemId,
-  type EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
   PavraReaction,
   type PavraGoalSchedule,
   type PavraSource,
-  type PavraTaskSummary,
-  type PavraRoutinesSnapshot,
   type PavraWorkResult,
   type PavraWorkspace,
   type PavraWorkspaceChange,
-  type ProjectId,
-  type ScopedThreadRef,
-  type ServerConfig,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraWorkspace";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import { isLocalWorkspaceMessage } from "@t3tools/shared/pavra/results";
 export { isLocalWorkspaceMessage };

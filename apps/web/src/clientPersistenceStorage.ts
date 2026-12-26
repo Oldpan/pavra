@@ -1,5 +1,5 @@
+import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts/settings";
 import { PAVRA } from "@t3tools/shared/pavraIdentity";
-import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts";
 
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 

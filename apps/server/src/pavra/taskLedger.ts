@@ -3,9 +3,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import { IsoDateTime, NonNegativeInt, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  IsoDateTime,
-  NonNegativeInt,
   PAVRA_MEMORY_CHARS,
   PAVRA_TASK_DELIVERIES_MAX,
   PAVRA_TASK_DELIVERY_MAX_BYTES,
@@ -18,10 +17,8 @@ import {
   PavraTaskStatus,
   PavraWorkerKind,
   PavraWorkerName,
-  ProjectId,
-  ThreadId,
   isPavraTaskSettled,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraAssistant";
 import * as Schema from "effect/Schema";
 
 export const PAVRA_TASK_DELIVERY_CHUNK_BYTES = 512 * 1024;

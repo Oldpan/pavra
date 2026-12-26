@@ -4,16 +4,15 @@ import {
   assistantMessages,
   isLocalWorkspaceMessage,
 } from "@t3tools/client-runtime/pavra/workspace";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import {
-  isPavraPersonalThread,
   PAVRA_FAMILY_EXCERPT_MAX_CHARS,
   PAVRA_FAMILY_ROOM_TITLE_MAX,
   PAVRA_FAMILY_SHARED_EXCERPTS_MAX,
   PAVRA_FAMILY_SHARED_FILES_MAX,
-  type EnvironmentId,
   type PavraFamilyHumanActorId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyChat";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import {
   pavraFamilyChatCopy,

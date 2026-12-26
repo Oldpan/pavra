@@ -9,7 +9,7 @@ import {
   type PavraFamilyRequest,
   PavraFamilySession,
   pavraFamilyProofInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamily";
 import { pavraHostId } from "@t3tools/shared/pavra/relay";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";

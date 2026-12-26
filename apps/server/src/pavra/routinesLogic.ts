@@ -1,5 +1,5 @@
+import type { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type IsoDateTime,
   PAVRA_ROUTINE_LIMITS,
   type PavraRoutineChange,
   type PavraRoutineProposal,
@@ -7,8 +7,7 @@ import {
   type PavraRoutineSchedule,
   type PavraRoutineSpec,
   PavraRoutinesSnapshot,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraRoutines";
 import * as Schema from "effect/Schema";
 import { nextRepeatAt } from "./goalTracking.ts";
 import type { PavraNetwork } from "./network.ts";

@@ -4,12 +4,9 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
-import {
-  OrchestrationDispatchCommandError,
-  ThreadId,
-  type PavraTaskDelivery,
-  type PavraTaskDetails,
-} from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
+import type { PavraTaskDelivery, PavraTaskDetails } from "@t3tools/contracts/pavraAssistant";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as TestClock from "effect/testing/TestClock";

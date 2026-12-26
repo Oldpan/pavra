@@ -2,7 +2,7 @@ import {
   PAVRA_FAMILY_GATEWAY_CATALOG_PATH,
   pavraFamilyGatewayProofInput,
   type PavraFamilyGatewayCatalogResponse,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pavraFamilyGateway";
 import { verifyDpopProof, DpopPublicJwk } from "@t3tools/shared/dpop";
 import { noisePublicKey } from "@t3tools/shared/pavra/noise";
 import { pavraHostId, pavraRelayOrigin } from "@t3tools/shared/pavra/relay";

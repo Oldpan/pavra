@@ -14,12 +14,9 @@ import {
   type PavraTaskTone,
   type PavraTaskWorkerLink,
 } from "@t3tools/client-runtime/pavra/taskProgress";
-import {
-  isPavraTaskSettled,
-  type PavraTaskSummary,
-  type ScopedThreadRef,
-  type ServerConfig,
-} from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { isPavraTaskSettled, type PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";

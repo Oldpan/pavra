@@ -9,6 +9,7 @@ import {
   type PavraIdentityFileName,
   type PavraIdentityFileSummary,
   type PavraLibraryFileEntry,
+  type PavraMemoryClaim,
 } from "@t3tools/contracts/pavraMemory";
 import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 import * as DateTime from "effect/DateTime";
@@ -28,7 +29,7 @@ import {
   sha256Hex,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
-import { countMemoryLines } from "./memoryVersioning.ts";
+import { countMemoryLines, filterExpiredClaimLines } from "./memoryVersioning.ts";
 
 export const STANDING_IDENTITY_FILES: readonly Exclude<PavraIdentityFileName, "MEMORY.md">[] = [
   "SOUL.md",
@@ -92,7 +93,7 @@ async function ensureAssistantRootChain(
   return homeDir;
 }
 
-async function ensureSubdirChain(
+export async function ensureSubdirChain(
   rootDir: string,
   segments: readonly string[],
   create: boolean,
@@ -103,6 +104,19 @@ async function ensureSubdirChain(
     await ensureLocalDirectory(current, create);
   }
   return current;
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const b = Buffer.byteLength(ch, "utf8");
+    if (used + b > maxBytes) break;
+    out += ch;
+    used += b;
+  }
+  return out;
 }
 
 function localDateSlug(isoTimestamp: string): string {
@@ -120,6 +134,8 @@ export async function readStandingIdentityFile(input: {
   readonly binding: Binding;
   readonly fileName: PavraIdentityFileName;
   readonly exclusions?: ExclusionLookup;
+  readonly claims?: readonly PavraMemoryClaim[];
+  readonly nowMs?: number;
 }): Promise<PavraIdentityFileDetail> {
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false).catch(
     (cause) => {
@@ -142,9 +158,17 @@ export async function readStandingIdentityFile(input: {
   try {
     const raw = await readPrivateFile(filePath, { maxBytes: PAVRA_IDENTITY_FILE_MAX_CHARS * 4 });
     const stat = await NodeFSP.lstat(filePath);
-    const filtered = input.exclusions
+    const exclusionFiltered = input.exclusions
       ? filterExcludedMemoryLines(raw, input.exclusions).content
       : raw;
+    const filtered =
+      input.fileName === "MEMORY.md" && input.claims && input.claims.length > 0
+        ? filterExpiredClaimLines(
+            exclusionFiltered,
+            input.claims,
+            input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
+          ).content
+        : exclusionFiltered;
     const bounded = filtered.slice(0, PAVRA_IDENTITY_FILE_MAX_CHARS);
     return {
       fileName: input.fileName,
@@ -175,6 +199,8 @@ export async function listStandingIdentityFiles(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly exclusions?: ExclusionLookup;
+  readonly claims?: readonly PavraMemoryClaim[];
+  readonly nowMs?: number;
 }): Promise<readonly PavraIdentityFileSummary[]> {
   const details = await Promise.all(
     ALL_IDENTITY_FILES.map((fileName) =>
@@ -183,6 +209,8 @@ export async function listStandingIdentityFiles(input: {
         binding: input.binding,
         fileName,
         ...(input.exclusions ? { exclusions: input.exclusions } : {}),
+        ...(input.claims ? { claims: input.claims } : {}),
+        ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       }),
     ),
   );
@@ -439,6 +467,38 @@ export async function readDailyMemoryChunks(input: {
 }
 
 /**
+ * Safely deletes a retired side chat's daily memory directory (`<sideChatHome>/memory`).
+ * Ignores missing directory (ENOENT); propagates real filesystem errors so cleanup recovery retries.
+ */
+export async function removeSideChatMemoryDir(
+  stateDir: string,
+  binding: Binding,
+  threadId: ThreadId,
+): Promise<void> {
+  let sideRoot: string;
+  try {
+    sideRoot = await sideChatHome(stateDir, binding, threadId, false);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return;
+    throw cause;
+  }
+  const memoryDir = NodePath.join(sideRoot, "memory");
+  try {
+    const stat = await NodeFSP.lstat(memoryDir);
+    if (stat.isSymbolicLink()) {
+      await NodeFSP.unlink(memoryDir);
+      return;
+    }
+    if (stat.isDirectory()) {
+      await NodeFSP.rm(memoryDir, { recursive: true, force: true });
+    }
+  } catch (cause) {
+    if (isMissingFileError(cause)) return;
+    throw cause;
+  }
+}
+
+/**
  * Rebuilds `dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md` from ALL effective durable lines
  * (or removes it when none remain so forgotten/expired facts never linger in derived synthesis).
  */
@@ -510,13 +570,23 @@ export async function writeDreamReflectionFiles(input: {
     const rawBaseLines = existing
       ? existing.trimEnd().split(/\r\n?|\n/u)
       : [`# Dreaming ${dateSlug}`];
-    const heading = rawBaseLines[0]?.startsWith("# ") ? rawBaseLines[0]! : `# Dreaming ${dateSlug}`;
+    const rawHeading = rawBaseLines[0]?.startsWith("# ")
+      ? rawBaseLines[0]!
+      : `# Dreaming ${dateSlug}`;
+    const heading =
+      Buffer.byteLength(rawHeading, "utf8") <= 256
+        ? rawHeading
+        : truncateUtf8(rawHeading, 256).trimEnd() || `# Dreaming ${dateSlug}`;
     const existingBody = rawBaseLines[0]?.startsWith("# ") ? rawBaseLines.slice(1) : rawBaseLines;
     const seen = new Set(existingBody);
     const additions = input.reflectionLines
       .map((line) => redactMemorySecrets(line.trim()).text)
       .filter((line) => line.length > 0 && !seen.has(line));
-    if (additions.length > 0 || Buffer.byteLength(existing, "utf8") > MAX_DREAM_REFLECTION_BYTES) {
+    if (
+      additions.length > 0 ||
+      heading !== rawHeading ||
+      Buffer.byteLength(existing, "utf8") > MAX_DREAM_REFLECTION_BYTES
+    ) {
       const mergedBody = [...existingBody, ...additions].slice(-120);
       // Enforce strict UTF-8 byte bound (<= 48 KiB, well under 64 KiB read limit) so large CJK
       // reflections never wedge transaction recovery!
@@ -593,14 +663,21 @@ export async function readRelationshipIndexHead(input: {
     ["notes", "people.md"],
     ["notes", "groups.md"],
     ["notes", "relationships.md"],
+    ["memory", "people", "INDEX.md"],
+    ["memory", "groups", "INDEX.md"],
   ] as const;
   const sections: string[] = [];
+  const seenLabels = new Set<string>();
   let totalChars = 0;
   const MAX_CHARS = 1_500;
 
-  const appendFile = async (label: string, fullPath: string) => {
-    if (totalChars >= MAX_CHARS) return;
+  const appendFile = async (label: string, relParts: readonly string[]) => {
+    if (totalChars >= MAX_CHARS || seenLabels.has(label)) return;
     try {
+      const parentParts = relParts.slice(0, -1);
+      const parentDir =
+        parentParts.length > 0 ? await ensureSubdirChain(homeDir, parentParts, false) : homeDir;
+      const fullPath = NodePath.join(parentDir, relParts[relParts.length - 1]!);
       const raw = await readPrivateFile(fullPath, { maxBytes: 32 * 1024 });
       const filtered = input.exclusions
         ? filterExcludedMemoryLines(raw, input.exclusions).content
@@ -610,6 +687,7 @@ export async function readRelationshipIndexHead(input: {
       const remaining = MAX_CHARS - totalChars;
       const snippet = redacted.slice(0, Math.min(600, remaining)).trim();
       if (!snippet) return;
+      seenLabels.add(label);
       const block = `## ${label}\n${snippet}`;
       sections.push(block);
       totalChars += block.length + 2;
@@ -619,22 +697,23 @@ export async function readRelationshipIndexHead(input: {
   };
 
   for (const rel of candidateRelPaths) {
-    await appendFile(rel.join("/"), NodePath.join(homeDir, ...rel));
+    await appendFile(rel.join("/"), rel);
   }
-  for (const sub of ["people", "groups"] as const) {
-    if (totalChars >= MAX_CHARS) break;
-    const subDir = NodePath.join(homeDir, "notes", sub);
-    try {
-      await ensureLocalDirectory(subDir, false);
-      const dirents = await NodeFSP.readdir(subDir, { withFileTypes: true, encoding: "utf8" });
-      for (const entry of dirents.slice(0, 8)) {
-        if (!entry.isFile() || entry.isSymbolicLink() || !isSafeTextNoteFilename(entry.name)) {
-          continue;
+  for (const base of ["memory", "notes"] as const) {
+    for (const sub of ["people", "groups"] as const) {
+      if (totalChars >= MAX_CHARS) break;
+      try {
+        const subDir = await ensureSubdirChain(homeDir, [base, sub], false);
+        const dirents = await NodeFSP.readdir(subDir, { withFileTypes: true, encoding: "utf8" });
+        for (const entry of dirents.slice(0, 8)) {
+          if (!entry.isFile() || entry.isSymbolicLink() || !isSafeTextNoteFilename(entry.name)) {
+            continue;
+          }
+          await appendFile(`${base}/${sub}/${entry.name}`, [base, sub, entry.name]);
         }
-        await appendFile(`notes/${sub}/${entry.name}`, NodePath.join(subDir, entry.name));
+      } catch {
+        // Ignore missing relationship subdirectories.
       }
-    } catch {
-      // Ignore missing notes/people or notes/groups directory.
     }
   }
   return sections.join("\n\n").slice(0, MAX_CHARS).trim();

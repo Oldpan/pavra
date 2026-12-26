@@ -81,6 +81,7 @@ import {
   hasDueWatch,
   nextDueGoalWork,
   projectTracking,
+  pruneTrackingForGoalChange,
   retainTracking,
   runDueWatches,
   setGoalWatch,
@@ -101,7 +102,9 @@ import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSe
 import { feedBriefFile } from "./feedBriefStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
-import { filterExcludedMemoryLines } from "./memoryRedaction.ts";
+import type { WorkspaceForgetRequest, WorkspaceForgetResult } from "./memoryForget.ts";
+import { filterExcludedMemoryLines, stableSavedExcerptRef } from "./memoryRedaction.ts";
+import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
 import {
   buildExclusionLookup,
   filterExpiredClaimLines,
@@ -160,6 +163,10 @@ export class PavraAssistant extends Context.Service<
       page: Page,
       proposalEditor?: ThreadId,
     ) => Effect.Effect<boolean, OrchestrationDispatchCommandError>;
+    readonly removeForgottenWorkspaceItems?: (
+      binding: Binding,
+      request: WorkspaceForgetRequest,
+    ) => Effect.Effect<WorkspaceForgetResult, OrchestrationDispatchCommandError>;
     readonly displayName?: () => Effect.Effect<string>;
     readonly notifyChatActivity?: (threadId: ThreadId) => Effect.Effect<void>;
   }
@@ -613,52 +620,91 @@ export const make = Effect.gen(function* () {
   const retireDeletedSideChat = Effect.fnUntraced(function* (
     binding: Binding,
     targetThreadId: ThreadId,
-  ) {
-    yield* threads
+  ): Effect.fn.Return<boolean> {
+    let allSucceeded = true;
+    const threadRetired = yield* threads
       .dispatch({
         type: "thread.delete",
         commandId: CommandId.make("pavra-delete-chat-" + targetThreadId),
         threadId: targetThreadId,
       })
       .pipe(
+        Effect.as(true),
         Effect.catch(() =>
-          threads.dispatch({
-            type: "thread.archive",
-            commandId: CommandId.make("pavra-archive-deleted-chat-" + targetThreadId),
-            threadId: targetThreadId,
-          }),
+          threads
+            .dispatch({
+              type: "thread.archive",
+              commandId: CommandId.make("pavra-archive-deleted-chat-" + targetThreadId),
+              threadId: targetThreadId,
+            })
+            .pipe(
+              Effect.as(true),
+              Effect.catch(() =>
+                threads.getThreadShell(targetThreadId).pipe(
+                  Effect.map(
+                    (shell) =>
+                      shell === null || shell.deletedAt !== null || shell.archivedAt !== null,
+                  ),
+                  Effect.orElseSucceed(() => false),
+                ),
+              ),
+            ),
         ),
-        Effect.ignore,
       );
-    yield* Effect.all([
+    if (!threadRetired) allSucceeded = false;
+
+    const cleanupSteps = yield* Effect.all([
       files(() => conversationFile(config.stateDir, binding, targetThreadId).remove()).pipe(
-        Effect.ignore,
+        Effect.result,
       ),
       files(() => feedBriefFile(config.stateDir, binding, targetThreadId).remove()).pipe(
-        Effect.ignore,
+        Effect.result,
       ),
       files(() => feedTasteFile(config.stateDir, binding, targetThreadId).remove()).pipe(
-        Effect.ignore,
+        Effect.result,
       ),
       files(() => proactiveEditionsStore(config.stateDir, binding, targetThreadId).remove()).pipe(
-        Effect.ignore,
+        Effect.result,
       ),
-      files(() => seenStore.remove(binding.id, targetThreadId)).pipe(Effect.ignore),
+      files(() => seenStore.remove(binding.id, targetThreadId)).pipe(Effect.result),
+      files(() => removeSideChatMemoryDir(config.stateDir, binding, targetThreadId)).pipe(
+        Effect.result,
+      ),
+      files(() =>
+        memoryVersionStore(config.stateDir).removeSideExclusions(binding.id, targetThreadId),
+      ).pipe(Effect.result),
     ]);
+    for (const step of cleanupSteps) {
+      if (Result.isFailure(step)) allSucceeded = false;
+    }
+    return allSucceeded;
   });
 
-  // Crash recovery: if deletion persisted a tombstone before retiring the thread or pruning
-  // workspace.chats, finish retiring those chats immediately so they can never be exposed again.
+  // Crash recovery: if deletion persisted a tombstone before retiring the thread, pruning
+  // workspace.chats, or completing ALL sidecar/daily-memory/exclusion cleanups, finish retiring
+  // those chats immediately and retain recovery state until every step succeeds!
   const recoverInterruptedDeletions = Effect.fnUntraced(function* (
     binding: Binding,
     stored: StoredWorkspace,
   ) {
     const pinState = yield* files(() => pinStore.read(binding.id));
     const dangling = stored.chats.filter((entry) => isDeletedSideChat(pinState, entry.threadId));
-    if (dangling.length === 0) return stored;
-    for (const entry of dangling) {
-      yield* retireDeletedSideChat(binding, entry.threadId);
+    const pendingCleanup = new Map<string, ThreadId>();
+    for (const tid of pinState.pendingCleanupThreadIds ?? []) {
+      pendingCleanup.set(tid.toLowerCase(), tid);
     }
+    for (const entry of dangling) {
+      pendingCleanup.set(entry.threadId.toLowerCase(), entry.threadId);
+    }
+    if (dangling.length === 0 && pendingCleanup.size === 0) return stored;
+
+    for (const targetTid of pendingCleanup.values()) {
+      const cleanedOk = yield* retireDeletedSideChat(binding, targetTid);
+      if (cleanedOk) {
+        yield* files(() => pinStore.markCleanupComplete(binding.id, targetTid)).pipe(Effect.ignore);
+      }
+    }
+    if (dangling.length === 0) return stored;
     const danglingLower = new Set(dangling.map((entry) => entry.threadId.toLowerCase()));
     const cleaned: StoredWorkspace = {
       ...stored,
@@ -926,7 +972,7 @@ export const make = Effect.gen(function* () {
       }).pipe(Effect.orElseSucceed(() => null)),
       files(() => pinStore.read(binding.id)),
       Effect.tryPromise({
-        try: () => goalMeta.read(binding.id),
+        try: () => goalMeta.read(binding.id, stored.revision),
         catch: () => null,
       }).pipe(Effect.orElseSucceed(() => null)),
       threads.getThreadShell(binding.threadId).pipe(Effect.orElseSucceed(() => null)),
@@ -1333,7 +1379,13 @@ export const make = Effect.gen(function* () {
           return yield* failed("Only active side chats can be pinned.");
         }
         const changed = yield* files(() =>
-          pinStore.pinChat(binding.id, change.targetThreadId, change.pinned, change.beforeThreadId),
+          pinStore.pinChat(
+            binding.id,
+            change.targetThreadId,
+            change.pinned,
+            change.beforeThreadId,
+            change.afterThreadId,
+          ),
         );
         if (changed) yield* publishWorkspace(binding, current);
         return;
@@ -1350,12 +1402,18 @@ export const make = Effect.gen(function* () {
         const assignedSpace = current.spaces.find((space) => space.id === registered.spaceId);
         if (
           assignedSpace &&
-          registered.threadId === sideChatThreadId(editorId(binding, assignedSpace))
+          registered.threadId.toLowerCase() ===
+            sideChatThreadId(editorId(binding, assignedSpace)).toLowerCase()
         ) {
           return yield* failed("A space's dedicated editor chat cannot be deleted separately.");
         }
         yield* files(() => pinStore.markDeleted(binding.id, change.targetThreadId));
-        yield* retireDeletedSideChat(binding, change.targetThreadId);
+        const cleanedOk = yield* retireDeletedSideChat(binding, change.targetThreadId);
+        if (cleanedOk) {
+          yield* files(() => pinStore.markCleanupComplete(binding.id, change.targetThreadId)).pipe(
+            Effect.ignore,
+          );
+        }
         const nextStored: StoredWorkspace = {
           ...current,
           revision: current.revision + 1,
@@ -1395,22 +1453,28 @@ export const make = Effect.gen(function* () {
           if (!goalOutcome.ok) return yield* failed(goalOutcome.message);
           nextWorkspace = goalOutcome.next;
         }
+        const metaPatch = {
+          ...(change.origin !== undefined ? { origin: change.origin } : {}),
+          ...(change.status !== undefined ? { status: change.status } : {}),
+          ...(change.category !== undefined ? { category: change.category } : {}),
+          ...(wantsCompleted !== undefined ? { completedAt: wantsCompleted ? nowIso : null } : {}),
+          lastEventAt: nowIso,
+        };
         return yield* Effect.uninterruptible(
           Effect.gen(function* () {
-            // Commit authoritative workspace first (bumping revision for optimistic concurrency),
-            // then persist metadata sidecar before publishing so concurrent writes never collide.
-            yield* files(() => workspaceStore.write(binding, nextWorkspace));
+            // Stage pending goal metadata BEFORE writing workspace so any transient sidecar failure
+            // after workspace commit automatically recovers on the very next read!
             yield* files(() =>
-              goalMeta.upsert(binding.id, change.id, {
-                ...(change.origin !== undefined ? { origin: change.origin } : {}),
-                ...(change.status !== undefined ? { status: change.status } : {}),
-                ...(change.category !== undefined ? { category: change.category } : {}),
-                ...(wantsCompleted !== undefined
-                  ? { completedAt: wantsCompleted ? nowIso : null }
-                  : {}),
-                lastEventAt: nowIso,
-              }),
+              goalMeta.stagePending(
+                binding.id,
+                nextWorkspace.revision,
+                "upsert",
+                change.id,
+                metaPatch,
+              ),
             );
+            yield* files(() => workspaceStore.write(binding, nextWorkspace));
+            yield* files(() => goalMeta.upsert(binding.id, change.id, metaPatch));
             yield* publishWorkspace(binding, nextWorkspace);
           }),
         );
@@ -1606,6 +1670,15 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           if (change.action === "newChat") {
             const targetThreadId = sideChatThreadId(change.id);
+            const pinState = yield* files(() => pinStore.read(binding.id));
+            if (
+              isDeletedSideChat(pinState, targetThreadId) ||
+              current.chats.some(
+                (entry) => entry.threadId.toLowerCase() === targetThreadId.toLowerCase(),
+              )
+            ) {
+              return yield* failed("That side chat ID cannot be reused. Start a new chat instead.");
+            }
             const createCommandId = CommandId.make("pavra-side-chat-" + change.id);
             const existingShell = yield* threads.getThreadShell(targetThreadId);
             const hasReceipt = yield* threads.hasReceipt(createCommandId);
@@ -1663,37 +1736,64 @@ export const make = Effect.gen(function* () {
             }
           }
 
-          yield* files(() => workspaceStore.write(binding, outcome.next));
-          if (change.action === "goal" || change.action === "planGoal") {
-            const prevGoal = current.goals.find((entry) => entry.id === change.id);
-            const completedTransition =
-              change.completed && !prevGoal?.completed
-                ? now
-                : !change.completed && prevGoal?.completed
-                  ? null
-                  : undefined;
-            // Only change goalMeta.status on creation or an actual completed transition so
-            // ordinary edits to title/detail preserve `paused` or `archived` status!
-            const nextStatus = !prevGoal
-              ? change.completed
-                ? ("completed" as const)
-                : ("active" as const)
-              : change.completed !== prevGoal.completed
-                ? change.completed
-                  ? ("completed" as const)
-                  : ("active" as const)
-                : undefined;
+          const goalMetaPatch =
+            change.action === "goal" || change.action === "planGoal"
+              ? (() => {
+                  const prevGoal = current.goals.find((entry) => entry.id === change.id);
+                  const completedTransition =
+                    change.completed && !prevGoal?.completed
+                      ? now
+                      : !change.completed && prevGoal?.completed
+                        ? null
+                        : undefined;
+                  // Only change goalMeta.status on creation or an actual completed transition so
+                  // ordinary edits to title/detail preserve `paused` or `archived` status!
+                  const nextStatus = !prevGoal
+                    ? change.completed
+                      ? ("completed" as const)
+                      : ("active" as const)
+                    : change.completed !== prevGoal.completed
+                      ? change.completed
+                        ? ("completed" as const)
+                        : ("active" as const)
+                      : undefined;
+                  return {
+                    goalId: change.id,
+                    patch: {
+                      ...(change.origin !== undefined ? { origin: change.origin } : {}),
+                      ...(change.category !== undefined ? { category: change.category } : {}),
+                      ...(completedTransition !== undefined
+                        ? { completedAt: completedTransition }
+                        : {}),
+                      ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+                      lastEventAt: now,
+                    },
+                  };
+                })()
+              : null;
+          if (goalMetaPatch) {
             yield* files(() =>
-              goalMeta.upsert(binding.id, change.id, {
-                ...(change.origin !== undefined ? { origin: change.origin } : {}),
-                ...(change.category !== undefined ? { category: change.category } : {}),
-                ...(completedTransition !== undefined ? { completedAt: completedTransition } : {}),
-                ...(nextStatus !== undefined ? { status: nextStatus } : {}),
-                lastEventAt: now,
-              }),
-            ).pipe(Effect.ignore);
+              goalMeta.stagePending(
+                binding.id,
+                outcome.next.revision,
+                "upsert",
+                goalMetaPatch.goalId,
+                goalMetaPatch.patch,
+              ),
+            );
           } else if (change.action === "removeGoal") {
-            yield* files(() => goalMeta.remove(binding.id, change.id)).pipe(Effect.ignore);
+            yield* files(() =>
+              goalMeta.stagePending(binding.id, outcome.next.revision, "remove", change.id),
+            );
+          }
+
+          yield* files(() => workspaceStore.write(binding, outcome.next));
+          if (goalMetaPatch) {
+            yield* files(() =>
+              goalMeta.upsert(binding.id, goalMetaPatch.goalId, goalMetaPatch.patch),
+            );
+          } else if (change.action === "removeGoal") {
+            yield* files(() => goalMeta.remove(binding.id, change.id));
           }
           if (change.action === "removeSpace") {
             const removed = current.spaces.find((entry) => entry.id === change.id);
@@ -1865,6 +1965,61 @@ export const make = Effect.gen(function* () {
     yield* publishWorkspace(binding.value, stored);
   });
 
+  const removeForgottenWorkspaceItems = Effect.fn("PavraAssistant.removeForgottenWorkspaceItems")(
+    function* (binding: Binding, request: WorkspaceForgetRequest) {
+      const liveWorkspace = yield* files(() => workspaceStore.read(binding));
+      if (liveWorkspace.revision !== request.expectedWorkspaceRevision) {
+        return yield* failed(
+          "Workspace items changed since preview. Refresh the forget preview and try again.",
+        );
+      }
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const keptSaved = liveWorkspace.saved.filter(
+        (item) => !request.savedRefs.has(stableSavedExcerptRef(item.source, item.text)),
+      );
+      const removedSaved = liveWorkspace.saved.length - keptSaved.length;
+      const keptGoals = liveWorkspace.goals
+        .filter((g) => !request.goalIds.has(g.id))
+        .map((g) => {
+          if (!g.parentId || !request.goalIds.has(g.parentId)) return g;
+          const { parentId: _detached, ...rest } = g;
+          return { ...rest, updatedAt: nowIso };
+        });
+      const removedGoals = liveWorkspace.goals.length - keptGoals.length;
+      const currentResults = liveWorkspace.results ?? [];
+      const keptResults = currentResults.filter(
+        (item) => !(request.resultIdsByThread.get(item.threadId)?.has(item.id) ?? false),
+      );
+      const removedResults = currentResults.length - keptResults.length;
+      if (removedSaved > 0 || removedGoals > 0 || removedResults > 0) {
+        let nextTracking = liveWorkspace.tracking;
+        for (const goalId of request.goalIds) {
+          nextTracking = pruneTrackingForGoalChange(nextTracking, {
+            action: "removeGoal",
+            id: goalId,
+          });
+        }
+        const nextWorkspace: StoredWorkspace = {
+          ...liveWorkspace,
+          revision: liveWorkspace.revision + 1,
+          saved: keptSaved,
+          goals: keptGoals,
+          ...(liveWorkspace.results !== undefined ? { results: keptResults } : {}),
+          ...(nextTracking !== undefined ? { tracking: nextTracking } : {}),
+        };
+        yield* commitWorkspace(binding, nextWorkspace);
+        if (removedGoals > 0) {
+          for (const goalId of request.goalIds) {
+            yield* files(() => goalMeta.remove(binding.id, goalId)).pipe(Effect.ignore);
+          }
+        }
+      }
+      return { removedSaved, removedGoals, removedResults };
+    },
+    serial.withPermits(1),
+    Effect.mapError(toWorkspaceError),
+  );
+
   return PavraAssistant.of({
     plan,
     request,
@@ -1876,6 +2031,7 @@ export const make = Effect.gen(function* () {
     subscribeWorkspace,
     updateWorkspace,
     commitPage,
+    removeForgottenWorkspaceItems,
     displayName,
     notifyChatActivity,
     features: () => ({

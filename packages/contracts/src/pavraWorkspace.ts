@@ -394,6 +394,7 @@ export const PavraWorkspaceChange = Schema.Union([
     targetThreadId: ThreadId,
     pinned: Schema.Boolean,
     beforeThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+    afterThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
   }),
   Schema.Struct({
     action: Schema.Literal("deleteChat"),

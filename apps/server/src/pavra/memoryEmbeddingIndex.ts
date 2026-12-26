@@ -31,6 +31,7 @@ const StoredEmbeddingIndexSchema = Schema.Struct({
   embeddingDim: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8_192 })),
   lastReindexedAt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   totalEntries: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  activeIndexedEntries: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   entries: Schema.Array(IndexedVectorEntrySchema).check(Schema.isMaxLength(MAX_INDEX_ENTRIES)),
 });
 export type StoredEmbeddingIndex = typeof StoredEmbeddingIndexSchema.Type;
@@ -179,6 +180,9 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
       const filePath = await ensureIndexDirs(stateDir, bindingId, true);
       const next: StoredEmbeddingIndex = {
         ...current,
+        ...(current.activeIndexedEntries !== undefined
+          ? { activeIndexedEntries: Math.min(current.activeIndexedEntries, kept.length) }
+          : {}),
         entries: kept,
       };
       await replacePrivateFile(filePath, encodeIndex(next) + "\n", { syncDir: true });
@@ -200,12 +204,14 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
   async function readStats(bindingId: string): Promise<PavraRetrievalIndexStats | null> {
     const current = await read(bindingId);
     if (!current) return null;
+    const totalEntries = current.totalEntries ?? current.entries.length;
+    const indexedEntries =
+      current.activeIndexedEntries !== undefined
+        ? Math.min(current.activeIndexedEntries, totalEntries)
+        : Math.min(current.entries.length, totalEntries);
     return {
-      indexedEntries: current.entries.length,
-      totalEntries: Math.max(
-        current.entries.length,
-        current.totalEntries ?? current.entries.length,
-      ),
+      indexedEntries,
+      totalEntries,
       ...(current.embeddingModel ? { embeddingModel: current.embeddingModel } : {}),
       ...(current.embeddingDim > 0 ? { embeddingDim: current.embeddingDim } : {}),
       ...(current.lastReindexedAt ? { lastReindexedAt: current.lastReindexedAt } : {}),

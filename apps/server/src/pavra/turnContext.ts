@@ -23,11 +23,14 @@ import {
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
 import { projectTracking } from "./goalChecks.ts";
+import { goalMetaStore, type StoredGoalMeta } from "./goalMetaStore.ts";
 import { conversationFile, pageFile, pageForEditor, sharedFile } from "./journalStore.ts";
 import {
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
+  redactMemorySecrets,
+  type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import {
@@ -210,8 +213,32 @@ interface ContextSections {
   readonly goals?: string | undefined;
 }
 
-function compactGoalsSection(workspace: StoredWorkspace, threadId: ThreadId): string | undefined {
-  const activeGoals = workspace.goals.filter((g) => !g.completed);
+function compactGoalsSection(
+  workspace: StoredWorkspace,
+  threadId: ThreadId,
+  goalMeta?: StoredGoalMeta | null,
+  exclusions?: ExclusionLookup,
+): string | undefined {
+  const metaById = new Map(
+    (goalMeta?.entries ?? []).map((entry) => [entry.goalId, entry] as const),
+  );
+  const activeGoals = workspace.goals.filter((g) => {
+    if (g.completed) return false;
+    const metaStatus = metaById.get(g.id)?.status;
+    if (metaStatus === "paused" || metaStatus === "archived" || metaStatus === "completed") {
+      return false;
+    }
+    if (exclusions) {
+      const rawText = g.detail ? `${g.title}: ${g.detail}` : g.title;
+      if (
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`goal:${g.id}`)) ||
+        exclusions.contentHashes.has(fingerprintMemoryContent(rawText))
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
   if (activeGoals.length === 0) return undefined;
   const tracking = projectTracking(workspace, threadId);
   const watches = tracking.watches.filter((w) => !w.paused);
@@ -222,7 +249,7 @@ function compactGoalsSection(workspace: StoredWorkspace, threadId: ThreadId): st
     const reminderDue = goal.followUp?.threadId === threadId && goal.followUp.state === "due";
     return {
       id: goal.id,
-      title: quoteSlashCommands(goal.title),
+      title: quoteSlashCommands(redactMemorySecrets(goal.title).text),
       ...(goal.parentId ? { parentId: goal.parentId } : {}),
       ...(latestCheck ? { progress: latestCheck.progress } : {}),
       ...(hasWatch ? { tracked: true } : {}),
@@ -252,12 +279,13 @@ async function personalSections(
 > {
   const versionStore = memoryVersionStore(stateDir);
   // Never swallow unreadable exclusions: fail closed so forgotten facts cannot leak into a turn.
-  const [privateNotes, shared, exclusionsStore] = options.memoryPaused
-    ? [null, null, null]
+  const [privateNotes, shared, exclusionsStore, goalMeta] = options.memoryPaused
+    ? [null, null, null, await goalMetaStore(stateDir).read(binding.id, workspace.revision)]
     : await Promise.all([
         conversationFile(stateDir, binding, threadId).read(),
         sharedFile(stateDir, binding).read(),
         versionStore.readExclusions(binding.id),
+        goalMetaStore(stateDir).read(binding.id, workspace.revision),
       ]);
   const exclusions = exclusionsStore ? buildExclusionLookup(exclusionsStore, threadId) : undefined;
   const profile = sharedIdentity(workspace);
@@ -271,7 +299,11 @@ async function personalSections(
               !exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`summary:${row.id}`)) &&
               !exclusions.contentHashes.has(fingerprintMemoryContent(row.summary)),
           )
-          .map((row) => filterExcludedMemoryLines(row.summary, exclusions).content.trim())
+          .map((row) =>
+            redactMemorySecrets(
+              filterExcludedMemoryLines(row.summary, exclusions).content,
+            ).text.trim(),
+          )
           .filter(Boolean)
           .slice(0, MAX_CONFIRMED_SUMMARIES_IN_CONTEXT)
           .map((summary) => quoteSlashCommands(summary));
@@ -285,7 +317,11 @@ async function personalSections(
                 fingerprintSourceHandle(`note:${threadId}:${row.id}`),
               ) && !exclusions.contentHashes.has(fingerprintMemoryContent(row.summary)),
           )
-          .map((row) => filterExcludedMemoryLines(row.summary, exclusions).content.trim())
+          .map((row) =>
+            redactMemorySecrets(
+              filterExcludedMemoryLines(row.summary, exclusions).content,
+            ).text.trim(),
+          )
           .filter(Boolean)
           .slice(0, MAX_PRIVATE_NOTES_IN_CONTEXT)
           .map((summary) => quoteSlashCommands(summary));
@@ -310,8 +346,9 @@ async function personalSections(
           fileName,
           ...(exclusions ? { exclusions } : {}),
         });
-        if (detail.exists && detail.content.trim()) {
-          standingMap[fileName] = quoteSlashCommands(detail.content.slice(0, 2_400));
+        const redactedStanding = redactMemorySecrets(detail.content).text.trim();
+        if (detail.exists && redactedStanding) {
+          standingMap[fileName] = quoteSlashCommands(redactedStanding.slice(0, 2_400));
         }
       } catch {
         // Ignore missing/unreadable standing file safely.
@@ -327,11 +364,17 @@ async function personalSections(
         synthesis && claimsStore
           ? filterExpiredClaimLines(synthesis, claimsStore.claims, options.nowMs).content.trim()
           : synthesis;
-      if (filteredSynthesis) {
-        standingMap["ALIGNMENT_SYNTHESIS.md"] = quoteSlashCommands(filteredSynthesis);
+      const redactedSynthesis = filteredSynthesis
+        ? redactMemorySecrets(filteredSynthesis).text.trim()
+        : "";
+      if (redactedSynthesis) {
+        standingMap["ALIGNMENT_SYNTHESIS.md"] = quoteSlashCommands(redactedSynthesis);
       }
-      if (relationshipHead) {
-        standingMap["RELATIONSHIPS_INDEX"] = quoteSlashCommands(relationshipHead);
+      const redactedRelationship = relationshipHead
+        ? redactMemorySecrets(relationshipHead).text.trim()
+        : "";
+      if (redactedRelationship) {
+        standingMap["RELATIONSHIPS_INDEX"] = quoteSlashCommands(redactedRelationship);
       }
     }
     if (Object.keys(standingMap).length > 0) {
@@ -341,7 +384,7 @@ async function personalSections(
       ].join("\n");
     }
   }
-  const goals = compactGoalsSection(workspace, threadId);
+  const goals = compactGoalsSection(workspace, threadId, goalMeta, exclusions);
   const space = pageForEditor(binding, workspace, threadId);
   let page: string | undefined;
   if (space) {
@@ -560,9 +603,10 @@ export function assistantTurnContextDelivery(
               diskMem,
               buildExclusionLookup(exclusionsStore, binding.threadId),
             ).content;
-            rawMemoryContent = claimsStore
+            const expiryFiltered = claimsStore
               ? filterExpiredClaimLines(exclusionFiltered, claimsStore.claims, nowMs).content
               : exclusionFiltered;
+            rawMemoryContent = redactMemorySecrets(expiryFiltered).text;
           }
         }
         const encodedMemory =

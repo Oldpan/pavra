@@ -561,6 +561,14 @@ export const make = Effect.gen(function* () {
         { only: { threadId: input.threadId, routineId: input.change.id } },
       );
       stored = reconciledEdit.stored;
+      const targetKey = `${input.threadId}:${input.change.id}`;
+      // Always allow pausing even while task lookup is unavailable; block `save` so a pending
+      // manual run's status cannot be silently attributed to a modified routine specification!
+      if (input.change.action === "save" && reconciledEdit.unresolvedKeys.has(targetKey)) {
+        return yield* failed(
+          "This routine has an in-flight manual run whose status could not be confirmed. Pause it or try again shortly.",
+        );
+      }
     }
     if (input.change.action === "save") {
       yield* validateGoalExists(caller.binding, input.change.goalId);
@@ -651,6 +659,22 @@ export const make = Effect.gen(function* () {
         }
       }
       yield* commitStore(caller.binding, next, nowMs, nextLinks);
+      // Explicitly retire any orphaned pending manual run intent when a routine is removed!
+      if (change.action === "remove") {
+        const curManual = yield* files(() => manualRuns.read(caller.binding)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (curManual) {
+          const keptPending = curManual.pending.filter(
+            (e) => !(e.threadId === threadId && e.routineId === change.id),
+          );
+          if (keptPending.length !== curManual.pending.length) {
+            yield* files(() =>
+              manualRuns.write(caller.binding, { ...curManual, pending: keptPending }),
+            );
+          }
+        }
+      }
     }
     return projectSnapshot(next, input.threadId, machines, nextLinks);
   }, lock);
@@ -683,6 +707,7 @@ export const make = Effect.gen(function* () {
     if (!outcome.ok) {
       return yield* failed(outcome.message);
     }
+    let effectiveLinks = links;
     if (outcome.changed) {
       const nextLinks: StoredRoutineGoalLinks =
         input.goalId !== undefined
@@ -696,9 +721,11 @@ export const make = Effect.gen(function* () {
               ],
             }
           : links;
+      effectiveLinks = nextLinks;
       yield* commitStore(caller.binding, outcome.next, nowMs, nextLinks);
     }
-    return outcome.proposal;
+    const linkedGoalId = goalIdForProposal(effectiveLinks, threadId, outcome.proposal.id);
+    return linkedGoalId ? { ...outcome.proposal, goalId: linkedGoalId } : outcome.proposal;
   }, lock);
 
   const runDueRoutines = Effect.gen(function* () {

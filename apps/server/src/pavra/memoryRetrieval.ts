@@ -24,6 +24,7 @@ import {
   readPrivateFile,
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
 import {
   buildEmbeddingModelKey,
@@ -41,10 +42,12 @@ import {
   fingerprintMemoryContent,
   fingerprintSourceHandle,
   redactMemorySecrets,
-  sha256Hex,
+  redactMemorySecretsPreservingLines,
+  stableSavedExcerptRef,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
+  ensureSubdirChain,
   isSafeLibrarySegment,
   isSafeTextNoteFilename,
   readAlignmentSynthesis,
@@ -60,6 +63,7 @@ import {
   memoryVersionStore,
   readExclusionEpoch,
   readMemoryPaused,
+  readSideExclusionEpochsMap,
   retrievalConfigFingerprint,
   type StoredRetrievalConfig,
 } from "./memoryVersioning.ts";
@@ -82,6 +86,7 @@ export interface ScopedChatHistorySnippet {
   readonly role: "user" | "assistant";
   readonly text: string;
   readonly observedAt: string;
+  readonly runId?: string | null;
 }
 
 export interface RetrievalDocument {
@@ -91,6 +96,7 @@ export interface RetrievalDocument {
   readonly observedAt: string;
   readonly speaker: PavraMemoryClaimSpeaker;
   readonly salience: "high" | "medium" | "low";
+  readonly originThreadId?: ThreadId;
   readonly claimKind?: PavraMemoryClaimKind;
   readonly canonicalHandles?: readonly string[];
   readonly excludedTextVariants?: readonly string[];
@@ -759,20 +765,106 @@ function isDocumentExcluded(doc: RetrievalDocument, exclusions: ExclusionLookup)
   return false;
 }
 
-function stableSavedExcerptRef(
-  source: {
-    readonly kind: string;
-    readonly taskId?: string;
-    readonly threadId?: string;
-    readonly messageId?: string;
-  },
-  text: string,
-): string {
-  const sourcePart =
-    source.kind === "task"
-      ? `task:${source.taskId ?? ""}`
-      : `msg:${source.threadId ?? ""}:${source.messageId ?? ""}`;
-  return `saved_excerpt:${sha256Hex(`${sourcePart}|${fingerprintMemoryContent(text)}`).slice(0, 24)}`;
+function sameSideEpochMap(
+  left: ReadonlyMap<string, number> | null,
+  right: ReadonlyMap<string, number> | null,
+): boolean {
+  if (!left || !right) return false;
+  if (left.size !== right.size) return false;
+  for (const [k, v] of left) {
+    if (right.get(k) !== v) return false;
+  }
+  return true;
+}
+
+/**
+ * Authoritative live security fence checked before every outbound embedding batch, before rerank,
+ * and before returning results on both lexical and hybrid search/get paths.
+ * Verifies live binding, !memoryPaused, live workspace chat ownership & archive state, live pin
+ * tombstones, optional live thread/project ownership, and per-origin-thread Forget exclusions.
+ */
+async function filterLiveAuthorizedDocs(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly callerThreadId: ThreadId;
+  readonly docs: readonly RetrievalDocument[];
+  readonly isBindingLive?: () => Promise<boolean>;
+  readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
+}): Promise<{
+  readonly paused: boolean;
+  readonly invalidated: boolean;
+  readonly docs: readonly RetrievalDocument[];
+}> {
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    return { paused: true, invalidated: true, docs: [] };
+  }
+  try {
+    const liveBinding = await assistantHome(input.stateDir, "personal").readBinding();
+    if (
+      !liveBinding ||
+      liveBinding.id !== input.binding.id ||
+      (input.binding.launched && !liveBinding.launched)
+    ) {
+      return { paused: false, invalidated: true, docs: [] };
+    }
+    if (input.isBindingLive && !(await input.isBindingLive())) {
+      return { paused: false, invalidated: true, docs: [] };
+    }
+    const [workspace, pinState, exclusionsStore] = await Promise.all([
+      assistantWorkspaceStore(input.stateDir).read(input.binding),
+      chatPinStore(input.stateDir).read(input.binding.id),
+      memoryVersionStore(input.stateDir).readExclusions(input.binding.id),
+    ]);
+    const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+    const chatByLower = new Map(
+      workspace.chats.map((chat) => [chat.threadId.toLowerCase(), chat] as const),
+    );
+    const isSideCaller =
+      isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
+    const sideLiveCache = new Map<string, boolean>();
+    const checkSideLive = async (tid: ThreadId): Promise<boolean> => {
+      const lower = tid.toLowerCase();
+      if (deletedLower.has(lower)) return false;
+      const entry = chatByLower.get(lower);
+      if (!entry) return false;
+      if (!isSideCaller && entry.archived) return false;
+      if (!input.isSideThreadLive) return true;
+      const cached = sideLiveCache.get(lower);
+      if (cached !== undefined) return cached;
+      const ok = await input.isSideThreadLive(tid).catch(() => false);
+      sideLiveCache.set(lower, ok);
+      return ok;
+    };
+    if (isSideCaller && !(await checkSideLive(input.callerThreadId))) {
+      return { paused: false, invalidated: true, docs: [] };
+    }
+    const lookupCache = new Map<string, ExclusionLookup>();
+    const lookupForOrigin = (originTid: ThreadId | undefined): ExclusionLookup => {
+      const scopeTid = originTid ?? input.callerThreadId;
+      const key = scopeTid.toLowerCase();
+      let cached = lookupCache.get(key);
+      if (!cached) {
+        cached = buildExclusionLookup(exclusionsStore, scopeTid);
+        lookupCache.set(key, cached);
+      }
+      return cached;
+    };
+    const kept: RetrievalDocument[] = [];
+    for (const doc of input.docs) {
+      if (
+        doc.originThreadId &&
+        isPavraSideChat(doc.originThreadId) &&
+        doc.originThreadId !== input.binding.threadId
+      ) {
+        if (!(await checkSideLive(doc.originThreadId))) continue;
+      }
+      if (isDocumentExcluded(doc, lookupForOrigin(doc.originThreadId))) continue;
+      kept.push(doc);
+    }
+    return { paused: false, invalidated: false, docs: kept };
+  } catch {
+    return { paused: false, invalidated: true, docs: [] };
+  }
 }
 
 // Strictly server-side scoped document loader: side chats never read MEMORY.md,
@@ -818,17 +910,26 @@ async function loadScopedMemoryDocuments(input: {
     if (wants("memory")) {
       try {
         const mem = await home.readMemory(binding);
-        const lines = mem.content.split(/\r\n?|\n/u);
+        // Redact complete MEMORY.md BEFORE splitting lines so multiline secrets (PEM private keys)
+        // are stripped cleanly while preserving exact 1-based line numbers for `memory:L<n>`!
+        const rawLines = mem.content.split(/\r\n?|\n/u);
+        const redactedLines = redactMemorySecretsPreservingLines(mem.content).text.split(
+          /\r\n?|\n/u,
+        );
         const fallbackAt = input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe());
-        for (let i = 0; i < lines.length; i += 1) {
-          const rawLine = lines[i]!.trim();
-          if (!rawLine) continue;
-          if (exclusions.contentHashes.has(fingerprintMemoryContent(rawLine))) continue;
+        for (let i = 0; i < rawLines.length; i += 1) {
+          const rawLine = rawLines[i]!.trim();
+          const safeLine = (redactedLines[i] ?? "").trim();
+          if (!rawLine || !safeLine) continue;
+          if (
+            exclusions.contentHashes.has(fingerprintMemoryContent(rawLine)) ||
+            exclusions.contentHashes.has(fingerprintMemoryContent(safeLine))
+          ) {
+            continue;
+          }
           if (filterExpiredClaimLines(rawLine, claimsForStatus.claims, nowMs).removedCount > 0) {
             continue;
           }
-          const safeLine = redactSafe(rawLine).trim();
-          if (!safeLine) continue;
           docs.push({
             ref: `memory:L${i + 1}`,
             sourceKind: "memory",
@@ -836,6 +937,7 @@ async function loadScopedMemoryDocuments(input: {
             observedAt: fallbackAt,
             speaker: "user",
             salience: "high",
+            originThreadId: binding.threadId,
             canonicalHandles: [`memory:L${i + 1}`],
             excludedTextVariants: [rawLine],
           });
@@ -939,7 +1041,12 @@ async function loadScopedMemoryDocuments(input: {
             const filePath = NodePath.join(dirPath, entry.name);
             if (entry.isDirectory()) {
               if (!isSafeLibrarySegment(entry.name)) continue;
-              await walkNotes(filePath, rel, depth + 1);
+              try {
+                await ensureLocalDirectory(filePath, false);
+                await walkNotes(filePath, rel, depth + 1);
+              } catch {
+                // Skip symlinked or unreadable subdirectory safely.
+              }
               continue;
             }
             if (!entry.isFile() || !isSafeTextNoteFilename(entry.name)) continue;
@@ -1019,10 +1126,10 @@ async function loadScopedMemoryDocuments(input: {
             observedAt: chunk.observedAt,
             speaker: chunk.text.includes("(user/") ? "user" : "observed",
             salience: "medium",
+            originThreadId: dailyTid,
             canonicalHandles: [
               handle,
-              shortHandle,
-              legacyHandle,
+              ...(dailyTid === threadId ? [shortHandle, legacyHandle] : []),
               ...(chunk.claimId ? [`claim:${chunk.claimId}`] : []),
               ...(chunk.sourceHandleKey ? [chunk.sourceHandleKey] : []),
             ],
@@ -1053,6 +1160,7 @@ async function loadScopedMemoryDocuments(input: {
         observedAt: note.updatedAt,
         speaker: "observed",
         salience: "medium",
+        originThreadId: threadId,
         canonicalHandles: [noteHandle],
         excludedTextVariants: [note.summary],
       });
@@ -1084,16 +1192,28 @@ async function loadScopedMemoryDocuments(input: {
 
   if (wants("saved_excerpt")) {
     for (const item of workspace.saved) {
-      if (exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) continue;
+      const savedRef = stableSavedExcerptRef(item.source, item.text);
+      const srcHandle =
+        item.source.kind === "message"
+          ? `message:${item.source.threadId}:${item.source.messageId}`
+          : `task:${item.source.taskId}`;
+      if (
+        exclusions.contentHashes.has(fingerprintMemoryContent(item.text)) ||
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(savedRef)) ||
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(srcHandle))
+      ) {
+        continue;
+      }
       const safeText = redactSafe(item.text).trim();
       if (!safeText) continue;
       docs.push({
-        ref: stableSavedExcerptRef(item.source, item.text),
+        ref: savedRef,
         sourceKind: "saved_excerpt",
         text: safeText,
         observedAt: item.updatedAt,
         speaker: "user",
         salience: "medium",
+        canonicalHandles: [savedRef, srcHandle],
         excludedTextVariants: [item.text],
       });
     }
@@ -1102,16 +1222,23 @@ async function loadScopedMemoryDocuments(input: {
   if (wants("goal")) {
     for (const goal of workspace.goals) {
       const rawText = goal.detail ? `${goal.title}: ${goal.detail}` : goal.title;
-      if (exclusions.contentHashes.has(fingerprintMemoryContent(rawText))) continue;
+      const goalRef = `goal:${goal.id}`;
+      if (
+        exclusions.contentHashes.has(fingerprintMemoryContent(rawText)) ||
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(goalRef))
+      ) {
+        continue;
+      }
       const safeText = redactSafe(rawText).trim();
       if (!safeText) continue;
       docs.push({
-        ref: `goal:${goal.id}`,
+        ref: goalRef,
         sourceKind: "goal",
         text: safeText,
         observedAt: goal.updatedAt,
         speaker: "user",
         salience: goal.completed ? "low" : "high",
+        canonicalHandles: [goalRef],
         excludedTextVariants: [rawText],
       });
     }
@@ -1121,16 +1248,24 @@ async function loadScopedMemoryDocuments(input: {
     for (const item of workspace.results) {
       if (item.threadId !== threadId) continue;
       const rawText = item.preview ? `${item.title}: ${item.preview}` : item.title;
-      if (exclusions.contentHashes.has(fingerprintMemoryContent(rawText))) continue;
+      const resRef = `result:${item.id}`;
+      if (
+        exclusions.contentHashes.has(fingerprintMemoryContent(rawText)) ||
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(resRef))
+      ) {
+        continue;
+      }
       const safeText = redactSafe(rawText).trim();
       if (!safeText) continue;
       docs.push({
-        ref: `result:${item.id}`,
+        ref: resRef,
         sourceKind: "result",
         text: safeText,
         observedAt: item.updatedAt,
         speaker: "observed",
         salience: "medium",
+        originThreadId: item.threadId,
+        canonicalHandles: [resRef],
         excludedTextVariants: [rawText],
       });
     }
@@ -1163,6 +1298,7 @@ async function loadScopedMemoryDocuments(input: {
         observedAt: snippet.observedAt,
         speaker: snippet.role === "user" ? "user" : "observed",
         salience: "low",
+        originThreadId: snippet.threadId,
         canonicalHandles: [msgHandle],
         excludedTextVariants: [snippet.text],
       });
@@ -1179,29 +1315,37 @@ async function loadScopedMemoryDocuments(input: {
  */
 async function ensureIndexedEmbeddings(input: {
   readonly stateDir: string;
-  readonly bindingId: string;
+  readonly binding: Binding;
+  readonly callerThreadId: ThreadId;
   readonly endpoint: { readonly baseUrl: string; readonly model: string; readonly apiKey?: string };
   readonly docs: readonly RetrievalDocument[];
   readonly nowIso: string;
   readonly fetchImpl: RetrievalFetch;
   readonly expectedExclusionEpoch: number;
+  readonly expectedSideEpochs: ReadonlyMap<string, number> | null;
   readonly expectedConfigRevision: number;
   readonly expectedConfigFingerprint: string;
   readonly forceRebuild?: boolean;
+  readonly isBindingLive?: () => Promise<boolean>;
+  readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
 }): Promise<{
   readonly stale: boolean;
+  readonly dimMismatch: boolean;
   readonly vectorMap: ReadonlyMap<string, readonly Float32Array[]>;
   readonly stats: PavraRetrievalIndexStats;
 }> {
+  const bindingId = input.binding.id;
   const store = memoryVersionStore(input.stateDir);
   const indexStore = memoryEmbeddingIndexStore(input.stateDir);
   const modelKey = buildEmbeddingModelKey(input.endpoint.baseUrl, input.endpoint.model);
 
   const isFenceValid = async (): Promise<boolean> => {
-    if (await readMemoryPaused(input.stateDir, input.bindingId)) return false;
-    const epoch = await readExclusionEpoch(input.stateDir, input.bindingId);
+    if (await readMemoryPaused(input.stateDir, bindingId)) return false;
+    const epoch = await readExclusionEpoch(input.stateDir, bindingId);
     if (epoch !== input.expectedExclusionEpoch) return false;
-    const { config, corrupted } = await store.readRetrievalConfigSafe(input.bindingId);
+    const sideEpochs = await readSideExclusionEpochsMap(input.stateDir, bindingId);
+    if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return false;
+    const { config, corrupted } = await store.readRetrievalConfigSafe(bindingId);
     if (
       corrupted ||
       (config.configRevision ?? 0) !== input.expectedConfigRevision ||
@@ -1209,18 +1353,20 @@ async function ensureIndexedEmbeddings(input: {
     ) {
       return false;
     }
+    if (input.isBindingLive && !(await input.isBindingLive())) return false;
     return true;
   };
 
   if (!(await isFenceValid())) {
     return {
       stale: true,
+      dimMismatch: false,
       vectorMap: new Map(),
       stats: { indexedEntries: 0, totalEntries: input.docs.length, lastReindexedAt: input.nowIso },
     };
   }
 
-  const existing = input.forceRebuild ? null : await indexStore.read(input.bindingId);
+  const existing = input.forceRebuild ? null : await indexStore.read(bindingId);
   const byHash = new Map<string, IndexedVectorEntry>();
   if (existing && existing.modelKey === modelKey) {
     for (const entry of existing.entries) {
@@ -1229,17 +1375,29 @@ async function ensureIndexedEmbeddings(input: {
   }
 
   const docChunkHashes = new Map<string, readonly string[]>();
-  const missing: Array<{ readonly contentHash: string; readonly text: string }> = [];
-  const seenMissing = new Set<string>();
+  const missing: Array<{
+    readonly contentHash: string;
+    readonly text: string;
+    readonly docs: RetrievalDocument[];
+  }> = [];
+  const missingByHash = new Map<
+    string,
+    { readonly contentHash: string; readonly text: string; readonly docs: RetrievalDocument[] }
+  >();
   for (const doc of input.docs) {
     const chunks = chunkTextForEmbedding(doc.text);
     const hashes: string[] = [];
     for (const chunk of chunks) {
       const hash = fingerprintMemoryContent(chunk);
       hashes.push(hash);
-      if (!byHash.has(hash) && !seenMissing.has(hash)) {
-        seenMissing.add(hash);
-        missing.push({ contentHash: hash, text: chunk });
+      if (!byHash.has(hash)) {
+        let entry = missingByHash.get(hash);
+        if (!entry) {
+          entry = { contentHash: hash, text: chunk, docs: [] };
+          missingByHash.set(hash, entry);
+          missing.push(entry);
+        }
+        entry.docs.push(doc);
       }
     }
     docChunkHashes.set(doc.ref, hashes);
@@ -1249,10 +1407,11 @@ async function ensureIndexedEmbeddings(input: {
   let dirty = Boolean(input.forceRebuild) || !existing || existing.modelKey !== modelKey;
 
   for (let offset = 0; offset < missing.length; offset += EMBEDDING_BATCH_SIZE) {
-    // Re-check pause + exclusion fence before EVERY outbound HTTP batch!
+    // Re-check pause, main+side exclusion epochs, config, AND live side-chat ownership before EVERY outbound HTTP batch!
     if (!(await isFenceValid())) {
       return {
         stale: true,
+        dimMismatch: false,
         vectorMap: new Map(),
         stats: {
           indexedEntries: 0,
@@ -1261,7 +1420,32 @@ async function ensureIndexedEmbeddings(input: {
         },
       };
     }
-    const batch = missing.slice(offset, offset + EMBEDDING_BATCH_SIZE);
+    const rawBatch = missing.slice(offset, offset + EMBEDDING_BATCH_SIZE);
+    const batchDocs = Array.from(new Set(rawBatch.flatMap((item) => item.docs)));
+    const liveCheck = await filterLiveAuthorizedDocs({
+      stateDir: input.stateDir,
+      binding: input.binding,
+      callerThreadId: input.callerThreadId,
+      docs: batchDocs,
+      ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+      ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+    });
+    if (liveCheck.paused || liveCheck.invalidated) {
+      return {
+        stale: true,
+        dimMismatch: false,
+        vectorMap: new Map(),
+        stats: {
+          indexedEntries: 0,
+          totalEntries: input.docs.length,
+          lastReindexedAt: input.nowIso,
+        },
+      };
+    }
+    const liveRefSet = new Set(liveCheck.docs.map((d) => d.ref));
+    const batch = rawBatch.filter((item) => item.docs.some((d) => liveRefSet.has(d.ref)));
+    if (batch.length === 0) continue;
+
     const vectors = await fetchEmbeddings(
       input.endpoint,
       batch.map((item) => item.text),
@@ -1271,9 +1455,18 @@ async function ensureIndexedEmbeddings(input: {
     for (let i = 0; i < batch.length; i += 1) {
       const vec = vectors[i]!;
       if (dim > 0 && vec.length !== dim) {
-        // Dimension changed mid-stream -> discard old cached entries of previous dimension.
-        byHash.clear();
-        dirty = true;
+        // Dimension changed mid-build -> clear stale cache immediately and signal degraded status!
+        await indexStore.clear(bindingId).catch(() => {});
+        return {
+          stale: false,
+          dimMismatch: true,
+          vectorMap: new Map(),
+          stats: {
+            indexedEntries: 0,
+            totalEntries: input.docs.length,
+            lastReindexedAt: input.nowIso,
+          },
+        };
       }
       dim = vec.length;
       byHash.set(batch[i]!.contentHash, {
@@ -1286,58 +1479,12 @@ async function ensureIndexedEmbeddings(input: {
     dirty = true;
   }
 
-  // Prune stale hashes on full rebuild so forgotten/deleted entries leave zero residue.
+  // Always compute active corpus coverage separately from cached entries so replacing a document
+  // never inflates indexedEntries or totalEntries beyond actual valid vectors for the live corpus!
   const allActiveHashes = new Set<string>();
   for (const hashes of docChunkHashes.values()) {
     for (const h of hashes) allActiveHashes.add(h);
   }
-  const entriesToSave = (
-    input.forceRebuild
-      ? Array.from(allActiveHashes)
-          .map((h) => byHash.get(h))
-          .filter((e): e is IndexedVectorEntry => e !== undefined)
-      : Array.from(byHash.values())
-  ).filter((entry) => dim === 0 || entry.dim === dim);
-
-  let persistedCount = entriesToSave.length;
-  if (dirty) {
-    const nextIndex: StoredEmbeddingIndex = {
-      version: 1,
-      bindingId: input.bindingId,
-      modelKey,
-      embeddingModel: input.endpoint.model.trim() || "default",
-      embeddingDim: dim,
-      lastReindexedAt: input.nowIso,
-      totalEntries: allActiveHashes.size,
-      entries: entriesToSave,
-    };
-    const commitRes = await indexStore.writeIfFenced(nextIndex, isFenceValid);
-    if (!commitRes.written) {
-      return {
-        stale: true,
-        vectorMap: new Map(),
-        stats: {
-          indexedEntries: 0,
-          totalEntries: allActiveHashes.size,
-          lastReindexedAt: input.nowIso,
-        },
-      };
-    }
-    persistedCount = commitRes.persistedCount;
-  } else if (!(await isFenceValid())) {
-    return {
-      stale: true,
-      vectorMap: new Map(),
-      stats: {
-        indexedEntries: 0,
-        totalEntries: allActiveHashes.size,
-        lastReindexedAt: input.nowIso,
-      },
-    };
-  }
-
-  // Always count active corpus hashes separately from cached entries so replacing a document
-  // never inflates indexedEntries beyond actual valid vectors for the current authorized corpus!
   const activeIndexedHashes = new Set<string>();
   const vectorMap = new Map<string, readonly Float32Array[]>();
   for (const doc of input.docs) {
@@ -1355,8 +1502,64 @@ async function ensureIndexedEmbeddings(input: {
     if (vecs.length > 0) vectorMap.set(doc.ref, vecs);
   }
 
+  // Prune stale hashes on full rebuild; on incremental updates record exact active coverage in
+  // `activeIndexedEntries` and `totalEntries` so `readStats` never counts dead cached entries!
+  const entriesToSave = (
+    input.forceRebuild
+      ? Array.from(allActiveHashes)
+          .map((h) => byHash.get(h))
+          .filter((e): e is IndexedVectorEntry => e !== undefined)
+      : Array.from(byHash.values())
+  ).filter((entry) => dim === 0 || entry.dim === dim);
+
+  const statsChanged =
+    !existing ||
+    existing.totalEntries !== allActiveHashes.size ||
+    existing.activeIndexedEntries !== activeIndexedHashes.size;
+
+  let persistedCount = entriesToSave.length;
+  if (dirty || statsChanged) {
+    const nextIndex: StoredEmbeddingIndex = {
+      version: 1,
+      bindingId,
+      modelKey,
+      embeddingModel: input.endpoint.model.trim() || "default",
+      embeddingDim: dim,
+      lastReindexedAt: input.nowIso,
+      totalEntries: allActiveHashes.size,
+      activeIndexedEntries: activeIndexedHashes.size,
+      entries: entriesToSave,
+    };
+    const commitRes = await indexStore.writeIfFenced(nextIndex, isFenceValid);
+    if (!commitRes.written) {
+      return {
+        stale: true,
+        dimMismatch: false,
+        vectorMap: new Map(),
+        stats: {
+          indexedEntries: 0,
+          totalEntries: allActiveHashes.size,
+          lastReindexedAt: input.nowIso,
+        },
+      };
+    }
+    persistedCount = commitRes.persistedCount;
+  } else if (!(await isFenceValid())) {
+    return {
+      stale: true,
+      dimMismatch: false,
+      vectorMap: new Map(),
+      stats: {
+        indexedEntries: 0,
+        totalEntries: allActiveHashes.size,
+        lastReindexedAt: input.nowIso,
+      },
+    };
+  }
+
   return {
     stale: false,
+    dimMismatch: false,
     vectorMap,
     stats: {
       indexedEntries: Math.min(persistedCount, activeIndexedHashes.size),
@@ -1377,6 +1580,8 @@ export async function reindexScopedMemory(input: {
   readonly fetchImpl?: RetrievalFetch;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
   readonly authorizedSideThreadIds?: readonly ThreadId[];
+  readonly isBindingLive?: () => Promise<boolean>;
+  readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
 }): Promise<PavraRetrievalIndexStats> {
   const now = DateTime.nowUnsafe();
   const nowMs = input.nowMs ?? DateTime.toEpochMillis(now);
@@ -1389,7 +1594,10 @@ export async function reindexScopedMemory(input: {
     return { indexedEntries: 0, totalEntries: 0, lastReindexedAt: nowIso };
   }
 
-  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+  const [startExclusionEpoch, startSideEpochs] = await Promise.all([
+    readExclusionEpoch(input.stateDir, input.binding.id),
+    readSideExclusionEpochsMap(input.stateDir, input.binding.id),
+  ]);
   const docs = await loadScopedMemoryDocuments({
     stateDir: input.stateDir,
     binding: input.binding,
@@ -1427,7 +1635,8 @@ export async function reindexScopedMemory(input: {
 
   const { stats } = await ensureIndexedEmbeddings({
     stateDir: input.stateDir,
-    bindingId: input.binding.id,
+    binding: input.binding,
+    callerThreadId: input.threadId,
     endpoint: {
       baseUrl: retrievalConfig.embedding.baseUrl,
       model: retrievalConfig.embedding.model,
@@ -1437,9 +1646,12 @@ export async function reindexScopedMemory(input: {
     nowIso,
     fetchImpl: input.fetchImpl ?? globalThis.fetch,
     expectedExclusionEpoch: startExclusionEpoch,
+    expectedSideEpochs: startSideEpochs,
     expectedConfigRevision: retrievalConfig.configRevision ?? 0,
     expectedConfigFingerprint: retrievalConfigFingerprint(retrievalConfig),
     forceRebuild: true,
+    ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+    ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
   });
   return stats;
 }
@@ -1456,6 +1668,8 @@ export async function searchScopedMemory(input: {
   readonly fetchImpl?: RetrievalFetch;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
   readonly authorizedSideThreadIds?: readonly ThreadId[];
+  readonly isBindingLive?: () => Promise<boolean>;
+  readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
 }): Promise<
   RetrievalSearchResponse & { readonly lastError?: string; readonly lastErrorCode?: string }
 > {
@@ -1468,7 +1682,15 @@ export async function searchScopedMemory(input: {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
 
-  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+  // Redact secrets from query BEFORE sending to any outbound embedding or reranker endpoint!
+  const safeOutboundQuery = redactMemorySecrets(input.query)
+    .text.trim()
+    .slice(0, MAX_HYBRID_DOC_CHARS);
+
+  const [startExclusionEpoch, startSideEpochs] = await Promise.all([
+    readExclusionEpoch(input.stateDir, input.binding.id),
+    readSideExclusionEpochsMap(input.stateDir, input.binding.id),
+  ]);
   const docs = await loadScopedMemoryDocuments({
     stateDir: input.stateDir,
     binding: input.binding,
@@ -1481,7 +1703,7 @@ export async function searchScopedMemory(input: {
       ? { authorizedSideThreadIds: input.authorizedSideThreadIds }
       : {}),
   });
-  const lexical = scoreLexicalDocuments(input.query, docs, nowMs);
+  const lexical = scoreLexicalDocuments(safeOutboundQuery || input.query, docs, nowMs);
   const { config: retrievalConfig, corrupted: configCorrupted } =
     await store.readRetrievalConfigSafe(input.binding.id);
   const configRevision = retrievalConfig.configRevision ?? 0;
@@ -1500,26 +1722,33 @@ export async function searchScopedMemory(input: {
 
   const useEmbedding =
     !configCorrupted &&
+    safeOutboundQuery.length > 0 &&
     retrievalConfig.embedding.enabled &&
     validateRetrievalBaseUrl(retrievalConfig.embedding.baseUrl) !== null;
   const useRerank =
     !configCorrupted &&
+    safeOutboundQuery.length > 0 &&
     retrievalConfig.rerank.enabled &&
     validateRetrievalBaseUrl(retrievalConfig.rerank.baseUrl) !== null;
 
   if (!useEmbedding && !useRerank) {
-    // Re-check BOTH pause AND scoped exclusion epoch even on lexical-only paths!
-    if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    // Re-check live binding, pause, live side-chat ownership, AND per-origin exclusions!
+    const liveLexical = await filterLiveAuthorizedDocs({
+      stateDir: input.stateDir,
+      binding: input.binding,
+      callerThreadId: input.threadId,
+      docs: lexical.map((item) => item.doc),
+      ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+      ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+    });
+    if (liveLexical.paused) {
       return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
-    const endEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-    const liveExclusions =
-      endEpoch !== startExclusionEpoch
-        ? buildExclusionLookup(await store.readExclusions(input.binding.id), input.threadId)
-        : null;
-    const filteredLexical = liveExclusions
-      ? lexical.filter(({ doc }) => !isDocumentExcluded(doc, liveExclusions))
-      : lexical;
+    if (liveLexical.invalidated) {
+      return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+    }
+    const allowedRefs = new Set(liveLexical.docs.map((d) => d.ref));
+    const filteredLexical = lexical.filter(({ doc }) => allowedRefs.has(doc.ref));
     return {
       paused: false,
       retrievalMode: "lexical",
@@ -1538,7 +1767,7 @@ export async function searchScopedMemory(input: {
         score: Number(score.toFixed(4)),
         observedAt: doc.observedAt,
         speaker: doc.speaker,
-        excerpt: buildExcerpt(doc.text, input.query),
+        excerpt: buildExcerpt(doc.text, safeOutboundQuery),
         retrievalMode: "lexical",
       })),
     };
@@ -1552,7 +1781,7 @@ export async function searchScopedMemory(input: {
   let rerankStatus: "idle" | "ok" | "degraded" = "idle";
 
   // Full-corpus persistent dense retrieval: embed only missing chunks once, then embed query
-  // (1 string) and score 100% of authorized scoped documents via max-chunk cosine similarity.
+  // (1 redacted string) and score 100% of authorized scoped documents via max-chunk cosine similarity.
   const denseScores = new Map<string, number>();
   if (useEmbedding && docs.length > 0) {
     const bound = resolveOriginBoundApiKey({
@@ -1567,53 +1796,66 @@ export async function searchScopedMemory(input: {
       ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
     };
     try {
-      const [{ stale, vectorMap }, queryVectors] = await Promise.all([
-        ensureIndexedEmbeddings({
-          stateDir: input.stateDir,
-          bindingId: input.binding.id,
-          endpoint,
-          docs,
-          nowIso,
-          fetchImpl,
-          expectedExclusionEpoch: startExclusionEpoch,
-          expectedConfigRevision: configRevision,
-          expectedConfigFingerprint: configFingerprint,
-        }),
-        fetchEmbeddings(endpoint, [input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS)], fetchImpl),
-      ]);
+      const [{ stale, dimMismatch: buildDimMismatch, vectorMap }, queryVectors] = await Promise.all(
+        [
+          ensureIndexedEmbeddings({
+            stateDir: input.stateDir,
+            binding: input.binding,
+            callerThreadId: input.threadId,
+            endpoint,
+            docs,
+            nowIso,
+            fetchImpl,
+            expectedExclusionEpoch: startExclusionEpoch,
+            expectedSideEpochs: startSideEpochs,
+            expectedConfigRevision: configRevision,
+            expectedConfigFingerprint: configFingerprint,
+            ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+            ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+          }),
+          fetchEmbeddings(endpoint, [safeOutboundQuery], fetchImpl),
+        ],
+      );
       if (stale) {
         if (await readMemoryPaused(input.stateDir, input.binding.id)) {
           return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
         }
         return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
       }
-      const queryUnit = normalizeQueryVector(queryVectors[0]!);
-      let dimMismatch = false;
-      for (const doc of docs) {
-        const docVecs = vectorMap.get(doc.ref);
-        if (!docVecs || docVecs.length === 0) continue;
-        let best = 0;
-        for (const docVec of docVecs) {
-          if (docVec.length !== queryUnit.length) {
-            dimMismatch = true;
-            continue;
-          }
-          const sim = dotCosineNormalized(queryUnit, docVec);
-          if (sim > best) best = sim;
-        }
-        if (best > 0) denseScores.set(doc.ref, best);
-      }
-      if (dimMismatch) {
-        await memoryEmbeddingIndexStore(input.stateDir)
-          .clear(input.binding.id)
-          .catch(() => {});
+      if (buildDimMismatch) {
         degradedToLexical = true;
         embeddingStatus = "degraded";
         lastErrorCode = "invalid_payload";
         lastError = "Embedding dimension changed; cache cleared for rebuild.";
       } else {
-        hybridSucceeded = true;
-        embeddingStatus = "ok";
+        const queryUnit = normalizeQueryVector(queryVectors[0]!);
+        let dimMismatch = false;
+        for (const doc of docs) {
+          const docVecs = vectorMap.get(doc.ref);
+          if (!docVecs || docVecs.length === 0) continue;
+          let best = 0;
+          for (const docVec of docVecs) {
+            if (docVec.length !== queryUnit.length) {
+              dimMismatch = true;
+              continue;
+            }
+            const sim = dotCosineNormalized(queryUnit, docVec);
+            if (sim > best) best = sim;
+          }
+          if (best > 0) denseScores.set(doc.ref, best);
+        }
+        if (dimMismatch) {
+          await memoryEmbeddingIndexStore(input.stateDir)
+            .clear(input.binding.id)
+            .catch(() => {});
+          degradedToLexical = true;
+          embeddingStatus = "degraded";
+          lastErrorCode = "invalid_payload";
+          lastError = "Embedding dimension changed; cache cleared for rebuild.";
+        } else {
+          hybridSucceeded = true;
+          embeddingStatus = "ok";
+        }
       }
     } catch (cause) {
       const sanitized = sanitizeRetrievalError(cause);
@@ -1707,24 +1949,29 @@ export async function searchScopedMemory(input: {
   let scores = preRanked.map((c) => c.preScore);
 
   if (useRerank && preRanked.length > 0) {
-    // Recheck pause, exclusion generation, AND endpoint config IMMEDIATELY BEFORE sending ANY
-    // candidate document to the remote reranker so concurrent Forget/Pause/Config change can NEVER
-    // disclose forgotten plaintext to an outbound HTTP reranker!
-    if (await readMemoryPaused(input.stateDir, input.binding.id)) {
-      return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
-    }
+    // Recheck pause, live binding, live side ownership, per-origin exclusions, AND endpoint config
+    // IMMEDIATELY BEFORE sending ANY candidate document to the remote reranker!
     if (!(await isSearchConfigStillCurrent())) {
       return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
-    const preRerankEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-    if (preRerankEpoch !== startExclusionEpoch) {
-      const liveBeforeRerank = buildExclusionLookup(
-        await store.readExclusions(input.binding.id),
-        input.threadId,
-      );
-      preRanked = preRanked.filter((entry) => !isDocumentExcluded(entry.doc, liveBeforeRerank));
-      scores = preRanked.map((c) => c.preScore);
+    const preRerankLive = await filterLiveAuthorizedDocs({
+      stateDir: input.stateDir,
+      binding: input.binding,
+      callerThreadId: input.threadId,
+      docs: preRanked.map((entry) => entry.doc),
+      ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+      ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+    });
+    if (preRerankLive.paused) {
+      return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
+    if (preRerankLive.invalidated) {
+      return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+    }
+    const preRerankAllowed = new Set(preRerankLive.docs.map((d) => d.ref));
+    preRanked = preRanked.filter((entry) => preRerankAllowed.has(entry.doc.ref));
+    scores = preRanked.map((c) => c.preScore);
+
     if (preRanked.length > 0) {
       const bound = resolveOriginBoundApiKey({
         nextBaseUrl: retrievalConfig.rerank.baseUrl,
@@ -1739,7 +1986,7 @@ export async function searchScopedMemory(input: {
             model: retrievalConfig.rerank.model,
             ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
           },
-          input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS),
+          safeOutboundQuery,
           preRanked.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
           preRanked.length,
           fetchImpl,
@@ -1786,16 +2033,23 @@ export async function searchScopedMemory(input: {
     updatedAt: nowIso,
   });
 
-  // Perform the FINAL pause + exclusionEpoch check AFTER ALL awaited bookkeeping (including health write)
-  // so no concurrent Forget or Pause can ever leak through the post-rerank / post-health window!
-  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+  // Perform the FINAL live binding + pause + side ownership + per-origin exclusion check AFTER
+  // ALL awaited bookkeeping so no concurrent Forget, side deletion, or Pause can ever leak!
+  const finalLive = await filterLiveAuthorizedDocs({
+    stateDir: input.stateDir,
+    binding: input.binding,
+    callerThreadId: input.threadId,
+    docs: preRanked.map((entry) => entry.doc),
+    ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+    ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+  });
+  if (finalLive.paused) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
-  const endExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-  const liveExclusions =
-    endExclusionEpoch !== startExclusionEpoch
-      ? buildExclusionLookup(await store.readExclusions(input.binding.id), input.threadId)
-      : null;
+  if (finalLive.invalidated) {
+    return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+  }
+  const finalAllowedRefs = new Set(finalLive.docs.map((d) => d.ref));
 
   const mode: "lexical" | "hybrid" = hybridSucceeded ? "hybrid" : "lexical";
   const ranked = preRanked
@@ -1805,9 +2059,7 @@ export async function searchScopedMemory(input: {
       lexicalScore: entry.lexicalScore,
     }))
     .filter((entry) => {
-      if (liveExclusions && isDocumentExcluded(entry.doc, liveExclusions)) {
-        return false;
-      }
+      if (!finalAllowedRefs.has(entry.doc.ref)) return false;
       return mode === "lexical" ? entry.lexicalScore > 0 : entry.score > 0.05;
     })
     .sort((a, b) => b.score - a.score)
@@ -1825,7 +2077,7 @@ export async function searchScopedMemory(input: {
       score: Number(score.toFixed(4)),
       observedAt: doc.observedAt,
       speaker: doc.speaker,
-      excerpt: buildExcerpt(doc.text, input.query),
+      excerpt: buildExcerpt(doc.text, safeOutboundQuery),
       retrievalMode: mode,
     })),
   };
@@ -1864,6 +2116,8 @@ export async function getScopedMemoryRef(input: {
   readonly nowMs?: number;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
   readonly authorizedSideThreadIds?: readonly ThreadId[];
+  readonly isBindingLive?: () => Promise<boolean>;
+  readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
 }): Promise<RetrievalGetResponse> {
   const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
   const store = memoryVersionStore(input.stateDir);
@@ -1878,7 +2132,6 @@ export async function getScopedMemoryRef(input: {
     };
   }
 
-  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
   const exclusions = buildExclusionLookup(
     await store.readExclusions(input.binding.id),
     input.threadId,
@@ -1889,6 +2142,7 @@ export async function getScopedMemoryRef(input: {
   const finalizeGet = async (
     result: RetrievalGetResponse,
     recheckTyped?: (liveExclusions: ExclusionLookup) => Promise<boolean>,
+    originThreadId?: ThreadId,
   ): Promise<RetrievalGetResponse> => {
     if (await readMemoryPaused(input.stateDir, input.binding.id)) {
       return {
@@ -1900,11 +2154,39 @@ export async function getScopedMemoryRef(input: {
         totalLines: 0,
       };
     }
-    const endEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-    if (endEpoch !== startExclusionEpoch) {
+    try {
+      const liveBinding = await assistantHome(input.stateDir, "personal").readBinding();
+      if (
+        !liveBinding ||
+        liveBinding.id !== input.binding.id ||
+        (input.binding.launched && !liveBinding.launched)
+      ) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
+      if (input.isBindingLive && !(await input.isBindingLive())) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
+      const checkOrigin = originThreadId ?? input.threadId;
+      if (isPavraSideChat(checkOrigin) && checkOrigin !== input.binding.threadId) {
+        const [workspace, pinState] = await Promise.all([
+          assistantWorkspaceStore(input.stateDir).read(input.binding),
+          chatPinStore(input.stateDir).read(input.binding.id),
+        ]);
+        const lower = checkOrigin.toLowerCase();
+        if (pinState.deletedThreadIds.some((id) => id.toLowerCase() === lower)) {
+          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+        }
+        const entry = workspace.chats.find((c) => c.threadId.toLowerCase() === lower);
+        if (!entry || (!isSide && entry.archived)) {
+          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+        }
+        if (input.isSideThreadLive && !(await input.isSideThreadLive(checkOrigin))) {
+          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+        }
+      }
       const liveExclusions = buildExclusionLookup(
         await store.readExclusions(input.binding.id),
-        input.threadId,
+        checkOrigin,
       );
       if (recheckTyped && !(await recheckTyped(liveExclusions))) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
@@ -1914,8 +2196,9 @@ export async function getScopedMemoryRef(input: {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
       return { ...result, content: redactMemorySecrets(scrubbed).text };
+    } catch {
+      return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    return { ...result, content: redactMemorySecrets(result.content).text };
   };
 
   if (ref === "memory" || ref.startsWith("memory:L")) {
@@ -1927,9 +2210,10 @@ export async function getScopedMemoryRef(input: {
       home.readMemory(input.binding),
       store.readClaims(input.binding.id),
     ]);
-    // Preserve exact 1-based line numbers when masking excluded or expired lines so `memory:L2`
-    // returned by search ALWAYS maps to original line 2 instead of shifting off by 1!
+    // Redact complete MEMORY.md BEFORE splitting lines so multiline PEM private keys are redacted
+    // cleanly while preserving exact 1-based line numbers for `memory:L<n>`!
     const rawLines = rawContent.split(/\r\n?|\n/u);
+    const redactedLines = redactMemorySecretsPreservingLines(rawContent).text.split(/\r\n?|\n/u);
     const lineMatch = /^memory:L(\d+)$/u.exec(ref);
     const isLineSuppressed = (line: string, lookup: ExclusionLookup) =>
       line.trim().length > 0 &&
@@ -1943,7 +2227,7 @@ export async function getScopedMemoryRef(input: {
       }
     }
     const maskedContent = rawLines
-      .map((line) => (isLineSuppressed(line, exclusions) ? "" : redactMemorySecrets(line).text))
+      .map((line, idx) => (isLineSuppressed(line, exclusions) ? "" : (redactedLines[idx] ?? "")))
       .join("\n");
     const defaultStart = lineMatch ? Number(lineMatch[1]) : input.startLine;
     const defaultEnd = lineMatch ? Math.min(defaultStart! + 15, rawLines.length) : input.endLine;
@@ -1964,6 +2248,7 @@ export async function getScopedMemoryRef(input: {
         }
         return true;
       },
+      input.binding.threadId,
     );
   }
 
@@ -2021,7 +2306,14 @@ export async function getScopedMemoryRef(input: {
   if (legacySavedMatch) {
     const workspace = await assistantWorkspaceStore(input.stateDir).read(input.binding);
     const item = workspace.saved[Number(legacySavedMatch[1])];
-    if (!item || exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) {
+    if (!item) {
+      return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+    }
+    const savedRef = stableSavedExcerptRef(item.source, item.text);
+    if (
+      exclusions.contentHashes.has(fingerprintMemoryContent(item.text)) ||
+      exclusions.sourceHandleHashes.has(fingerprintSourceHandle(savedRef))
+    ) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
     return finalizeGet(
@@ -2033,7 +2325,9 @@ export async function getScopedMemoryRef(input: {
         ...sliceLinesBounded(redactMemorySecrets(item.text).text, input.startLine, input.endLine),
       },
       async (liveExclusions) =>
-        !liveExclusions.contentHashes.has(fingerprintMemoryContent(item.text)),
+        !liveExclusions.contentHashes.has(fingerprintMemoryContent(item.text)) &&
+        !liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(savedRef)),
+      input.binding.threadId,
     );
   }
 
@@ -2056,7 +2350,9 @@ export async function getScopedMemoryRef(input: {
     }
     try {
       const notesDir = await ensureHomeNotesDirChain(input.stateDir, input.binding);
-      const filePath = NodePath.join(notesDir, ...parts);
+      const parentDir =
+        parts.length > 1 ? await ensureSubdirChain(notesDir, parts.slice(0, -1), false) : notesDir;
+      const filePath = NodePath.join(parentDir, parts[parts.length - 1]!);
       const rawContent = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
       const content = redactMemorySecrets(
         filterExcludedMemoryLines(rawContent, exclusions).content,
@@ -2075,6 +2371,7 @@ export async function getScopedMemoryRef(input: {
         async (liveExclusions) =>
           !liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${relPath}`)) &&
           filterExcludedMemoryLines(rawContent, liveExclusions).content.trim().length > 0,
+        input.binding.threadId,
       );
     } catch {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
@@ -2106,6 +2403,7 @@ export async function getScopedMemoryRef(input: {
       ...sliceLinesBounded(doc.text, input.startLine, input.endLine),
     },
     async (liveExclusions) => !isDocumentExcluded(doc, liveExclusions),
+    doc.originThreadId,
   );
 }
 
@@ -2188,16 +2486,28 @@ export async function explainScopedClaims(input: {
       const predecessorChain: PavraMemoryClaim[] = [];
       const visited = new Set<string>([claim.claimId]);
       let cursorId = claim.supersedesClaimId;
-      while (cursorId && !visited.has(cursorId) && predecessorChain.length < 8) {
+      while (cursorId && !visited.has(cursorId) && predecessorChain.length < 64) {
         visited.add(cursorId);
         const prev = claimById.get(cursorId);
         if (!prev) break;
         predecessorChain.push(prev);
         cursorId = prev.supersedesClaimId;
       }
-      const supersededByClaimIds = visibleClaims
-        .filter((other) => other.supersedesClaimId === claim.claimId)
-        .map((other) => other.claimId);
+      const supersededByClaimIds: string[] = [];
+      const visitedSuccessors = new Set<string>([claim.claimId]);
+      const queue: string[] = [claim.claimId];
+      while (queue.length > 0 && supersededByClaimIds.length < 64) {
+        const currentId = queue.shift()!;
+        for (const other of visibleClaims) {
+          if (other.supersedesClaimId !== currentId || visitedSuccessors.has(other.claimId)) {
+            continue;
+          }
+          visitedSuccessors.add(other.claimId);
+          supersededByClaimIds.push(other.claimId);
+          queue.push(other.claimId);
+          if (supersededByClaimIds.length >= 64) break;
+        }
+      }
       const effectiveStatus: PavraMemoryClaim["status"] =
         claim.status === "active" && !isClaimEffective(claim, nowMs) ? "expired" : claim.status;
       return {

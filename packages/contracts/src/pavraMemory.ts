@@ -91,6 +91,7 @@ export const PavraMemoryClaim = Schema.Struct({
   speaker: PavraMemoryClaimSpeaker,
   text: TrimmedNonEmptyString.check(Schema.isMaxLength(500)),
   quote: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(280))),
+  memoryLine: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(240))),
   evidenceHandles: Schema.Array(PavraMemoryEvidenceHandle).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(16),

@@ -21,6 +21,9 @@ const StoredChatPinsSchema = Schema.Struct({
   bindingId: uuid,
   pinnedThreadIds: Schema.Array(ThreadId).check(Schema.isMaxLength(MAX_PINS)),
   deletedThreadIds: Schema.Array(ThreadId).check(Schema.isMaxLength(MAX_DELETED)),
+  pendingCleanupThreadIds: Schema.optionalKey(
+    Schema.Array(ThreadId).check(Schema.isMaxLength(MAX_DELETED)),
+  ),
 });
 export type StoredChatPins = typeof StoredChatPinsSchema.Type;
 
@@ -88,6 +91,7 @@ export function chatPinStore(stateDir: string) {
       targetThreadId: ThreadId,
       pinned: boolean,
       beforeThreadId?: ThreadId | null,
+      afterThreadId?: ThreadId | null,
     ): Promise<boolean> {
       const current = await read(bindingId);
       const canonical = canonicalThreadKey(targetThreadId);
@@ -104,8 +108,18 @@ export function chatPinStore(stateDir: string) {
         } else {
           nextPins = [canonical, ...without];
         }
+      } else if (afterThreadId) {
+        const afterCanonical = canonicalThreadKey(afterThreadId);
+        const idx = without.findIndex((id) => id.toLowerCase() === afterCanonical);
+        if (idx >= 0) {
+          nextPins = [...without.slice(0, idx + 1), canonical, ...without.slice(idx + 1)];
+        } else {
+          nextPins = [...without, canonical];
+        }
       } else if (beforeThreadId === null) {
         nextPins = [...without, canonical];
+      } else if (afterThreadId === null) {
+        nextPins = [canonical, ...without];
       } else {
         nextPins = [canonical, ...without];
       }
@@ -135,7 +149,22 @@ export function chatPinStore(stateDir: string) {
         canonical,
         ...current.deletedThreadIds.filter((id) => id.toLowerCase() !== canonical),
       ];
-      await write({ ...current, pinnedThreadIds, deletedThreadIds });
+      // Preserve exact threadId casing in pendingCleanupThreadIds so legacy uppercase side chat
+      // directories and sidecars are cleaned completely even across restarts!
+      const pendingCleanupThreadIds = [
+        targetThreadId,
+        ...(current.pendingCleanupThreadIds ?? []).filter((id) => id.toLowerCase() !== canonical),
+      ].slice(0, MAX_DELETED);
+      await write({ ...current, pinnedThreadIds, deletedThreadIds, pendingCleanupThreadIds });
+    },
+    async markCleanupComplete(bindingId: string, targetThreadId: ThreadId): Promise<void> {
+      const current = await read(bindingId);
+      const canonical = canonicalThreadKey(targetThreadId);
+      const existing = current.pendingCleanupThreadIds ?? [];
+      const remaining = existing.filter((id) => id.toLowerCase() !== canonical);
+      if (remaining.length === existing.length) return;
+      const { pendingCleanupThreadIds: _old, ...rest } = current;
+      await write(remaining.length > 0 ? { ...rest, pendingCleanupThreadIds: remaining } : rest);
     },
   };
 }

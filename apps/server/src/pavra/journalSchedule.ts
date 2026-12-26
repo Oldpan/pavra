@@ -15,9 +15,11 @@ import * as Semaphore from "effect/Semaphore";
 import type { ThreadManagementServiceShape } from "../orchestration-v2/ThreadManagementService.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { AssistantFileError } from "./assistantHome.ts";
+import { goalMetaStore } from "./goalMetaStore.ts";
 import { dueTopics, finishTopic } from "./journalChanges.ts";
 import {
   appendDigests,
+  appendInstructionDigests,
   digestBatch,
   eligibleExchanges,
   regenerateDigestBatch,
@@ -30,7 +32,11 @@ import {
   FEED_REGENERATE_COOLDOWN_MS,
   feedBriefFile,
 } from "./feedBriefStore.ts";
-import { buildTasteSignalsBlock, feedTasteFile } from "./feedTasteStore.ts";
+import {
+  buildTasteSignalsBlock,
+  feedTasteFile,
+  type StoredEditorialProvenance,
+} from "./feedTasteStore.ts";
 import { conversationFile, pageForEditor, type Conversation } from "./journalStore.ts";
 import { filterExcludedMemoryLines, type ExclusionLookup } from "./memoryRedaction.ts";
 import {
@@ -117,6 +123,9 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
   const active = new Map<ThreadId, Deferred.Deferred<void>>();
   const regenerateRequested = new Set<ThreadId>();
   const pendingFollowUpRegenerate = new Set<ThreadId>();
+  const deferredRegenAt = new Map<ThreadId, number>();
+  const visitTriggerPending = new Set<ThreadId>();
+  const lastVisitCheckAt = new Map<ThreadId, number>();
   const briefChangedRegen = new Set<ThreadId>();
   const generating = new Set<ThreadId>();
   const requests = yield* Queue.sliding<void>(1);
@@ -124,11 +133,24 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
     generating.has(id) || regenerateRequested.has(id) || pendingFollowUpRegenerate.has(id);
   const requestRegenerate = Effect.fnUntraced(function* (
     id: ThreadId,
-    options?: { readonly queueIfBusy?: boolean; readonly bypassCooldown?: boolean },
+    options?: {
+      readonly queueIfBusy?: boolean;
+      readonly bypassCooldown?: boolean;
+      readonly notBeforeMs?: number;
+    },
   ) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (options?.notBeforeMs !== undefined && options.notBeforeMs > nowMs && !generating.has(id)) {
+      deferredRegenAt.set(id, options.notBeforeMs);
+      briefChangedRegen.add(id);
+      scheduled.set(id, { key: "", at: options.notBeforeMs });
+      yield* Queue.offer(requests, undefined);
+      return true;
+    }
     if (options?.bypassCooldown) {
       briefChangedRegen.add(id);
     }
+    deferredRegenAt.delete(id);
     if (generating.has(id)) {
       if (options?.queueIfBusy) {
         pendingFollowUpRegenerate.add(id);
@@ -143,6 +165,15 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
     yield* input.notify;
     yield* Queue.offer(requests, undefined);
     return true;
+  });
+  const notifyFeedVisit = Effect.fnUntraced(function* (id: ThreadId) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const lastChecked = lastVisitCheckAt.get(id) ?? 0;
+    if (nowMs - lastChecked < 30 * 60_000) return;
+    lastVisitCheckAt.set(id, nowMs);
+    visitTriggerPending.add(id);
+    dirty.add(id);
+    yield* Queue.offer(requests, undefined);
   });
   const invalidate = Effect.fnUntraced(function* (id: ThreadId, change: PavraJournalChange) {
     if (
@@ -214,6 +245,18 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
     }
     if (prunedRegen) yield* input.notify;
     const now = DateTime.toEpochMillis(yield* DateTime.now);
+    for (const [tid, dueAt] of deferredRegenAt) {
+      if (!allowed.has(tid)) {
+        deferredRegenAt.delete(tid);
+      } else if (dueAt <= now) {
+        deferredRegenAt.delete(tid);
+        if (!generating.has(tid) && !regenerateRequested.has(tid)) {
+          regenerateRequested.add(tid);
+          dirty.add(tid);
+          yield* input.notify;
+        }
+      }
+    }
     let fetchBudget = 1;
     let writerBudget = 1;
     let count = 0;
@@ -350,8 +393,18 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         const safeSavedExcerpts = workspace.saved
           .map((entry) => filterExcludedMemoryLines(entry.text, initialExclusions).content.trim())
           .filter(Boolean);
+        const goalMeta = yield* file(() =>
+          goalMetaStore(stateDir).read(binding.id, workspace.revision),
+        ).pipe(
+          Effect.orElseSucceed(() => ({ version: 1 as const, bindingId: binding.id, entries: [] })),
+        );
+        const metaById = new Map(goalMeta.entries.map((entry) => [entry.goalId, entry] as const));
         const activeGoalTitles = workspace.goals
-          .filter((g) => !g.completed)
+          .filter((g) => {
+            if (g.completed) return false;
+            const status = metaById.get(g.id)?.status;
+            return status !== "paused" && status !== "archived" && status !== "completed";
+          })
           .map((g) => filterExcludedMemoryLines(g.title, initialExclusions).content.trim())
           .filter(Boolean)
           .slice(0, 6);
@@ -362,10 +415,15 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           tasteSignals: id === binding.threadId ? buildTasteSignalsBlock(storedTaste) : null,
         });
         const newsGuidance = buildNewsBriefGuidance(storedBrief.text);
+        const hasUrgentSignal =
+          workspace.goals.some(
+            (g) => !g.completed && g.followUp?.threadId === id && g.followUp.state === "due",
+          ) || before.feed.some((item) => item.reason === "waiting" || item.reason === "failed");
+        const visitRequested = visitTriggerPending.delete(id);
         const editionCheck = yield* file(() =>
           proactiveStore.canEmitEdition({
             nowIso,
-            urgent: false,
+            urgent: hasUrgentSignal,
             manual: manualRegenerate,
             convSequence: before.sequence,
           }),
@@ -390,9 +448,15 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             : dueTopics(before, nowMs);
         const topic = fetchBudget > 0 ? due[0] : undefined;
         const eligibleAt = idleSince(shell) + idleMs;
+        const visitEditionStale =
+          visitRequested &&
+          feedDeliveryAllowed &&
+          before.preferences.autoBriefs &&
+          (before.feed.length === 0 ||
+            nowMs - Date.parse(before.feed[0]!.updatedAt) >= 4 * 60 * 60_000);
         const readMessages =
           !memoryPaused &&
-          (manualRegenerate
+          (manualRegenerate || visitEditionStale
             ? before.preferences.autoBriefs && !!shell.latestRunId
             : (before.preferences.autoNotes ||
                 (before.preferences.autoBriefs && feedDeliveryAllowed)) &&
@@ -427,7 +491,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               })
             : null;
         const regenBatch =
-          manualRegenerate && !editorialBatch
+          (manualRegenerate || visitEditionStale) && !editorialBatch
             ? regenerateDigestBatch(before, pairs, guidance, pausedRanges, initialExclusions, {
                 activeGoalTitles,
               })
@@ -481,6 +545,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             readonly digest?: boolean;
             readonly checkPaused?: boolean;
             readonly proactivePublish?: boolean;
+            readonly urgent?: boolean;
+            readonly editorialLinks?: readonly StoredEditorialProvenance[];
           },
           apply: (
             local: Conversation,
@@ -515,12 +581,13 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               );
               const liveExclusions = buildExclusionLookup(liveExclusionsStore, id);
               const commitNowIso = DateTime.formatIso(yield* DateTime.now);
+              const isUrgent = Boolean(options.urgent);
               let livePolicy = editionCheck.policy;
               if (options.proactivePublish) {
                 const liveCadence = yield* file(() =>
                   proactiveStore.canEmitEdition({
                     nowIso: commitNowIso,
-                    urgent: false,
+                    urgent: isUrgent,
                     manual: manualRegenerate,
                     convSequence: latest.sequence,
                   }),
@@ -557,7 +624,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     expectedConvSequence: next.sequence,
                     at: commitNowIso,
                     kind: editionKind,
-                    urgent: false,
+                    urgent: isUrgent,
                     itemCount: deliveredCount,
                     summary: `${editionKind} edition (${deliveredCount} items)`,
                   }),
@@ -571,7 +638,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   proactiveStore.recordEdition({
                     at: commitNowIso,
                     kind: editionKind,
-                    urgent: false,
+                    urgent: isUrgent,
                     itemCount: deliveredCount,
                     summary: `${editionKind} edition (${deliveredCount} items)`,
                   }),
@@ -584,11 +651,25 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                         ...latestTaste.editionKinds.filter((e) => !addedFeedIds.includes(e.itemId)),
                       ].slice(0, 64)
                     : latestTaste.editionKinds;
+                const incomingLinks = options.editorialLinks ?? [];
+                const incomingLinkIds = new Set(incomingLinks.map((row) => row.itemId));
+                const mergedProvenance =
+                  incomingLinks.length > 0
+                    ? [
+                        ...incomingLinks,
+                        ...(latestTaste.editorialProvenance ?? []).filter(
+                          (row) => !incomingLinkIds.has(row.itemId),
+                        ),
+                      ].slice(0, 64)
+                    : latestTaste.editorialProvenance;
                 yield* file(() =>
                   tasteStore.write({
                     ...latestTaste,
                     sequence: latestTaste.sequence + 1,
                     editionKinds: mergedKinds,
+                    ...(mergedProvenance !== undefined
+                      ? { editorialProvenance: mergedProvenance }
+                      : {}),
                     ...(addedIdeaIds.length > 0 ? { onboardingSeenRealIdeas: true } : {}),
                     updatedAt: commitNowIso,
                   }),
@@ -692,17 +773,31 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   if (rawEditorial === null) modelUnavailable = true;
                   const editorialDigests = editorialBatch.match(rawEditorial);
                   const editorialFinishedAt = DateTime.formatIso(yield* DateTime.now);
+                  const collectedLinks: StoredEditorialProvenance[] = [];
                   const editorialCommitted = yield* commit(
-                    { checkPaused: true, proactivePublish: true },
-                    (local, liveExclusions, livePolicy) =>
-                      appendDigests(local, fresh, editorialDigests, through, editorialFinishedAt, {
-                        feedOnly: true,
-                        editorialBoundary: true,
-                        exclusions: liveExclusions,
-                        ...(!manualRegenerate
-                          ? { maxTotalItems: livePolicy.maxItemsPerEdition }
-                          : {}),
-                      }),
+                    {
+                      checkPaused: true,
+                      proactivePublish: true,
+                      urgent: hasUrgentSignal,
+                      editorialLinks: collectedLinks,
+                    },
+                    (local, liveExclusions, livePolicy) => {
+                      collectedLinks.length = 0;
+                      return appendDigests(
+                        local,
+                        fresh,
+                        editorialDigests,
+                        through,
+                        editorialFinishedAt,
+                        {
+                          feedOnly: true,
+                          editorialBoundary: true,
+                          exclusions: liveExclusions,
+                          maxTotalItems: livePolicy.maxItemsPerEdition,
+                          onEditorialLink: (link) => collectedLinks.push(link),
+                        },
+                      );
+                    },
                   );
                   if (!editorialCommitted) {
                     if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
@@ -714,24 +809,45 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 }
               }
             }
-          } else if (!pausedMidFlight && manualRegenerate && regenBatch) {
+          } else if (!pausedMidFlight && (manualRegenerate || visitEditionStale) && regenBatch) {
             if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
               pausedMidFlight = true;
             } else {
               const rawEntries = yield* input.writer.write(binding.projectId, regenBatch.prompt);
               if (rawEntries === null) modelUnavailable = true;
-              const digests = regenBatch.match(rawEntries);
               const finishedAt = DateTime.formatIso(yield* DateTime.now);
-              const regenThrough =
-                before.processedAt ?? regenBatch.batch.at(-1)?.answer.updatedAt ?? finishedAt;
+              const collectedLinks: StoredEditorialProvenance[] = [];
               const committed = yield* commit(
-                { checkPaused: true, proactivePublish: true },
-                (local, liveExclusions) =>
-                  appendDigests(local, regenBatch.batch, digests, regenThrough, finishedAt, {
+                {
+                  checkPaused: true,
+                  proactivePublish: true,
+                  urgent: hasUrgentSignal,
+                  editorialLinks: collectedLinks,
+                },
+                (local, liveExclusions, livePolicy) => {
+                  collectedLinks.length = 0;
+                  if (regenBatch.instructionOnly) {
+                    return appendInstructionDigests(
+                      local,
+                      regenBatch.match(rawEntries),
+                      finishedAt,
+                      {
+                        maxTotalItems: livePolicy.maxItemsPerEdition,
+                        exclusions: liveExclusions,
+                      },
+                    );
+                  }
+                  const digests = regenBatch.match(rawEntries);
+                  const regenThrough =
+                    before.processedAt ?? regenBatch.batch.at(-1)?.answer.updatedAt ?? finishedAt;
+                  return appendDigests(local, regenBatch.batch, digests, regenThrough, finishedAt, {
                     feedOnly: true,
                     editorialBoundary: true,
                     exclusions: liveExclusions,
-                  }),
+                    maxTotalItems: livePolicy.maxItemsPerEdition,
+                    onEditorialLink: (link) => collectedLinks.push(link),
+                  });
+                },
               );
               if (committed) {
                 if (committed.feedChanged) updatedAnything = true;
@@ -804,9 +920,21 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
     }
   });
   const tick = scan.pipe(Effect.ignore, serial.withPermits(1));
+  const nextWakeWait = Effect.gen(function* () {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    let waitMs = 30_000;
+    for (const dueAt of deferredRegenAt.values()) {
+      waitMs = Math.min(waitMs, Math.max(50, dueAt - nowMs));
+    }
+    return waitMs;
+  });
   const run = tick.pipe(
-    Effect.andThen(Queue.take(requests).pipe(Effect.timeoutOption("30 seconds"))),
+    Effect.andThen(
+      nextWakeWait.pipe(
+        Effect.flatMap((ms) => Queue.take(requests).pipe(Effect.timeoutOption(`${ms} millis`))),
+      ),
+    ),
     Effect.forever,
   );
-  return { invalidate, isGenerating, requestRegenerate, tick, run };
+  return { invalidate, isGenerating, requestRegenerate, notifyFeedVisit, tick, run };
 });

@@ -2643,10 +2643,9 @@ it.effect(
       expect(prompts).toHaveLength(4);
       const next = yield* view(id);
       expect(next.notes.map((note) => note.summary)).not.toContain("来源不确定");
-      expect(next.feed.slice(0, 2).map((item) => item.title)).toEqual([
-        "第四次讨论的住宿",
-        "第三次讨论的车辆",
-      ]);
+      // Strict Muse editorial privacy boundary (P1-3): when the editorial writer returns an
+      // invalid/duplicate index, NEVER fall back to copying raw chat text into Feed!
+      expect(next.feed.slice(0, 2).map((item) => item.title)).toEqual(["时间待核对", "完成选择"]);
     }),
 );
 

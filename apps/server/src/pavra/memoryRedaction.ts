@@ -26,13 +26,9 @@ const LABELED_SECRET_RE = new RegExp(
   "giu",
 );
 
-export function redactMemorySecrets(input: string): RedactionResult {
-  let redactedCount = 0;
-  let text = input.replace(PEM_PRIVATE_KEY_RE, () => {
-    redactedCount += 1;
-    return "[REDACTED_PRIVATE_KEY]";
-  });
-  text = text.replace(KNOWN_SECRET_TOKEN_RE, () => {
+function applySingleLineRedactions(input: string, initialRedactedCount: number): RedactionResult {
+  let redactedCount = initialRedactedCount;
+  let text = input.replace(KNOWN_SECRET_TOKEN_RE, () => {
     redactedCount += 1;
     return "[REDACTED_TOKEN]";
   });
@@ -62,6 +58,29 @@ export function redactMemorySecrets(input: string): RedactionResult {
     return `${prefix}[REDACTED]`;
   });
   return { text, redactedCount };
+}
+
+export function redactMemorySecrets(input: string): RedactionResult {
+  let redactedCount = 0;
+  const text = input.replace(PEM_PRIVATE_KEY_RE, () => {
+    redactedCount += 1;
+    return "[REDACTED_PRIVATE_KEY]";
+  });
+  return applySingleLineRedactions(text, redactedCount);
+}
+
+/**
+ * Redacts multiline secrets (such as PEM private keys) BEFORE splitting a document into lines
+ * while preserving exact 1-based line numbers for every subsequent line (e.g. `memory:L<n>`).
+ */
+export function redactMemorySecretsPreservingLines(input: string): RedactionResult {
+  let redactedCount = 0;
+  const text = input.replace(PEM_PRIVATE_KEY_RE, (match) => {
+    redactedCount += 1;
+    const newlines = (match.match(/\r\n?|\n/gu) ?? []).length;
+    return "[REDACTED_PRIVATE_KEY]" + "\n".repeat(newlines);
+  });
+  return applySingleLineRedactions(text, redactedCount);
 }
 
 const DO_NOT_REMEMBER_LINE_RE =
@@ -122,6 +141,22 @@ export function sha256Hex(value: string): string {
 /** Opaque SHA-256 fingerprint of normalized memory text; never stores forgotten plaintext. */
 export function fingerprintMemoryContent(text: string): string {
   return sha256Hex("pavra-memory-content:" + normalizeMemoryMatchText(text));
+}
+
+export function stableSavedExcerptRef(
+  source: {
+    readonly kind: string;
+    readonly taskId?: string;
+    readonly threadId?: string;
+    readonly messageId?: string;
+  },
+  text: string,
+): string {
+  const sourcePart =
+    source.kind === "task"
+      ? `task:${source.taskId ?? ""}`
+      : `msg:${source.threadId ?? ""}:${source.messageId ?? ""}`;
+  return `saved_excerpt:${sha256Hex(`${sourcePart}|${fingerprintMemoryContent(text)}`).slice(0, 24)}`;
 }
 
 export function canonicalEvidenceHandleKey(handle: PavraMemoryEvidenceHandle): string {

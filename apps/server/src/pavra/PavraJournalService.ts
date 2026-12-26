@@ -159,6 +159,9 @@ export const make = Effect.gen(function* () {
             const proactiveBudget = yield* files(() =>
               proactiveStore.projectBudget(nowIso, local.sequence),
             );
+            if (threadId === caller.binding.threadId) {
+              yield* schedule.notifyFeedVisit(threadId).pipe(Effect.ignore);
+            }
             return journalView(
               reconcileSources(local, current, owned, nowMs),
               common,
@@ -220,12 +223,22 @@ export const make = Effect.gen(function* () {
         const lastAttemptMs = brief.lastAttemptAt ? Date.parse(brief.lastAttemptAt) : Number.NaN;
         const inCooldown =
           Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < FEED_REGENERATE_COOLDOWN_MS;
-        if (!paused && (!inCooldown || schedule.isGenerating(threadId))) {
-          // Queue a follow-up regen if one is already in-flight so mid-generation edits are never dropped.
-          yield* schedule.requestRegenerate(threadId, {
-            queueIfBusy: true,
-            bypassCooldown: true,
-          });
+        if (!paused) {
+          if (!inCooldown || schedule.isGenerating(threadId)) {
+            // Queue a follow-up regen if one is already in-flight so mid-generation edits are never dropped.
+            yield* schedule.requestRegenerate(threadId, {
+              queueIfBusy: true,
+              bypassCooldown: true,
+            });
+          } else {
+            // Queue a delayed regeneration for when the 60s cooldown elapses so substantive edits
+            // made during cooldown are never dropped!
+            yield* schedule.requestRegenerate(threadId, {
+              queueIfBusy: true,
+              bypassCooldown: true,
+              notBeforeMs: lastAttemptMs + FEED_REGENERATE_COOLDOWN_MS,
+            });
+          }
         }
       }
       return;

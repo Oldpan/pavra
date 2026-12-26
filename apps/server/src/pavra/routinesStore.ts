@@ -278,36 +278,50 @@ export function routineGoalLinksStore(stateDir: string) {
   ): Promise<StoredRoutineGoalLinks> {
     const paths = routinesPaths(stateDir, binding.id);
     // Recover any interrupted two-phase goal-links commit against the committed routine ledger.
+    // NEVER discard the pending file on transient read/write errors — only clear it after
+    // successful promotion OR authoritative proof that the routine commit never happened!
     if (stored) {
+      let pendingRaw: string | null = null;
       try {
         await ensureLocalDirectory(paths.root);
         await ensureLocalDirectory(paths.directory);
-        const pendingRaw = await readPrivateFile(paths.goalLinksPendingFile, {
+        pendingRaw = await readPrivateFile(paths.goalLinksPendingFile, {
           maxBytes: 256 * 1024,
           privateMode: true,
         });
-        const pending = decodePendingGoalLinks(pendingRaw);
-        if (pending.bindingId === binding.id) {
-          const revisionsMet = Object.entries(pending.expectedRevisions).every(
-            ([tid, rev]) => (stored.revisions[tid as ThreadId] ?? 0) >= rev,
-          );
-          const removalsMet =
-            !pending.removedThreadIds ||
-            pending.removedThreadIds.every(
-              (tid) =>
-                !stored.routines.some((r) => r.threadId === tid) &&
-                !stored.proposals.some((p) => p.threadId === tid),
-            );
-          if (revisionsMet && removalsMet) {
-            await write(binding, pending.links);
-            await clearPending(binding);
-            return pending.links;
-          }
-          await clearPending(binding);
-        }
       } catch (cause) {
-        if (!isMissingFileError(cause)) {
+        if (!isMissingFileError(cause)) throw invalidFile();
+      }
+      if (pendingRaw !== null) {
+        let pending: typeof PendingRoutineGoalLinksSchema.Type;
+        try {
+          pending = decodePendingGoalLinks(pendingRaw);
+        } catch {
           await clearPending(binding);
+          pending = undefined as never;
+        }
+        if (pending) {
+          if (pending.bindingId !== binding.id) {
+            await clearPending(binding);
+          } else {
+            const revisionsMet = Object.entries(pending.expectedRevisions).every(
+              ([tid, rev]) => (stored.revisions[tid as ThreadId] ?? 0) >= rev,
+            );
+            const removalsMet =
+              !pending.removedThreadIds ||
+              pending.removedThreadIds.every(
+                (tid) =>
+                  !stored.routines.some((r) => r.threadId === tid) &&
+                  !stored.proposals.some((p) => p.threadId === tid),
+              );
+            if (revisionsMet && removalsMet) {
+              await write(binding, pending.links);
+              await clearPending(binding);
+              return pending.links;
+            }
+            // Authoritative proof from committed `stored` ledger that the commit did not happen.
+            await clearPending(binding);
+          }
         }
       }
     }
@@ -323,7 +337,7 @@ export function routineGoalLinksStore(stateDir: string) {
       return parsed;
     } catch (cause) {
       if (isMissingFileError(cause)) return defaultRoutineGoalLinks(binding.id);
-      return defaultRoutineGoalLinks(binding.id);
+      throw invalidFile();
     }
   }
 

@@ -36,6 +36,14 @@ const StoredActivatedIdeaSchema = Schema.Struct({
 const EditionKindSchema = Schema.Literals(["morning", "midday", "evening", "adhoc"]);
 export type FeedEditionKind = typeof EditionKindSchema.Type;
 
+const StoredEditorialProvenanceSchema = Schema.Struct({
+  itemId: key,
+  kind: Schema.Literals(["feed", "idea"]),
+  requestMessageId: Schema.String.check(Schema.isMaxLength(300)),
+  answerMessageId: Schema.String.check(Schema.isMaxLength(300)),
+});
+export type StoredEditorialProvenance = typeof StoredEditorialProvenanceSchema.Type;
+
 const StoredFeedTasteSchema = Schema.Struct({
   version: Schema.Literal(1),
   bindingId: uuid,
@@ -71,6 +79,11 @@ const StoredFeedTasteSchema = Schema.Struct({
       kind: EditionKindSchema,
     }),
   ).check(Schema.isMaxLength(64)),
+  // Private link from synthetic `pavra-edition:*` Feed/Idea cards back to originating message IDs
+  // so Forget by originating message removes paraphrased editorial derivations too.
+  editorialProvenance: Schema.optionalKey(
+    Schema.Array(StoredEditorialProvenanceSchema).check(Schema.isMaxLength(64)),
+  ),
   updatedAt: Schema.NullOr(IsoDateTime),
 });
 export type StoredFeedTaste = typeof StoredFeedTasteSchema.Type;
@@ -237,6 +250,9 @@ export function applyFeedTasteUpdate(
       const mirroredIdeaFeedbackIds = (current.mirroredIdeaFeedbackIds ?? []).filter(
         (id) => id !== update.itemId,
       );
+      const editorialProvenance = current.editorialProvenance?.filter(
+        (row) => row.itemId !== update.itemId,
+      );
       const nextLovedTerms = existingLovedTerms.filter((row) => row.itemId !== update.itemId);
       const tasteTerms = recomputeTasteTerms(lovedIds, nextLovedTerms);
       return {
@@ -248,6 +264,7 @@ export function applyFeedTasteUpdate(
         customOrderIds,
         ideaFeedback,
         ...(current.mirroredIdeaFeedbackIds !== undefined ? { mirroredIdeaFeedbackIds } : {}),
+        ...(editorialProvenance !== undefined ? { editorialProvenance } : {}),
         tasteTerms,
         lovedTermsByItem: nextLovedTerms,
         updatedAt: nowIso,

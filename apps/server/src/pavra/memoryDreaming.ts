@@ -195,23 +195,45 @@ export async function buildDreamingSnapshot(input: {
       const derivedNoteId = taskKey("note", input.mainThreadId, pair.request.messageId);
       if (ignoredSet.has(derivedNoteId) || ignoredSet.has(pair.request.messageId)) continue;
 
-      const handle: PavraMemoryEvidenceHandle = {
+      const reqHandle: PavraMemoryEvidenceHandle = {
         sourceKind: "message",
         threadId: pair.request.threadId,
         messageId: pair.request.messageId,
         observedAt: pair.answer.updatedAt,
       };
-      const handleHash = fingerprintSourceHandle(canonicalEvidenceHandleKey(handle));
-      if (exclusions.sourceHandleHashes.has(handleHash)) continue;
+      const ansHandle: PavraMemoryEvidenceHandle = {
+        sourceKind: "message",
+        threadId: pair.answer.threadId,
+        messageId: pair.answer.messageId,
+        observedAt: pair.answer.updatedAt,
+      };
+      const reqHandleHash = fingerprintSourceHandle(canonicalEvidenceHandleKey(reqHandle));
+      const ansHandleHash = fingerprintSourceHandle(canonicalEvidenceHandleKey(ansHandle));
+      if (
+        exclusions.sourceHandleHashes.has(reqHandleHash) ||
+        exclusions.sourceHandleHashes.has(ansHandleHash)
+      ) {
+        continue;
+      }
       const sanitizedUser = stripSensitiveInput(pair.request.text);
       const sanitizedAssistant = stripSensitiveInput(pair.answer.text);
       if (!sanitizedUser || sanitizedUser.length < 4) continue;
-      if (exclusions.contentHashes.has(fingerprintMemoryContent(sanitizedUser))) continue;
+      if (
+        exclusions.contentHashes.has(fingerprintMemoryContent(pair.request.text)) ||
+        exclusions.contentHashes.has(fingerprintMemoryContent(sanitizedUser)) ||
+        exclusions.contentHashes.has(fingerprintMemoryContent(pair.answer.text)) ||
+        (sanitizedAssistant &&
+          exclusions.contentHashes.has(fingerprintMemoryContent(sanitizedAssistant))) ||
+        filterExcludedMemoryLines(pair.request.text, exclusions).removedCount > 0 ||
+        filterExcludedMemoryLines(pair.answer.text, exclusions).removedCount > 0
+      ) {
+        continue;
+      }
       rawSignals.push({
         signalId,
         seqMs,
         observedAt: pair.answer.updatedAt,
-        evidenceHandle: handle,
+        evidenceHandle: reqHandle,
         userText: sanitizedUser.slice(0, 1200),
         assistantText: sanitizedAssistant.slice(0, 800),
       });
@@ -418,34 +440,95 @@ const DREAM_GROUNDING_STOPWORDS = new Set([
   "check",
   "note",
   "notes",
+  "use",
+  "uses",
+  "using",
+  "make",
+  "makes",
 ]);
 
 function tokenSet(text: string): Set<string> {
   const norm = normalizeMemoryMatchText(text);
   const tokens = new Set<string>();
-  for (const m of norm.matchAll(/[a-z0-9]{2,}|\p{Script=Han}{2}/gu)) {
+  for (const m of norm.matchAll(/[a-z0-9]{2,}/gu)) {
     const tok = m[0];
     if (DREAM_GROUNDING_STOPWORDS.has(tok)) continue;
     tokens.add(tok);
   }
+  for (const m of norm.matchAll(/\p{Script=Han}+/gu)) {
+    const run = m[0];
+    if (run.length === 1) {
+      tokens.add(run);
+    } else {
+      for (let i = 0; i <= run.length - 2; i += 1) {
+        tokens.add(run.slice(i, i + 2));
+      }
+    }
+  }
   return tokens;
 }
 
-function overlapsSource(claimText: string, sourceText: string): boolean {
+const USER_ASSERTION_RE =
+  /(?:\b(?:i\s+(?:prefer|like|love|hate|dislike|use|always|never|want|need|am|work|live|have|take|taking|switched|chose|decided)|my\s+[a-z]+\s+(?:is|are)|please\s+(?:always|never|remember|don't|do\s+not)|don't\s+\w+|never\s+\w+|actually[,\s]+i|remember\s+that|from\s+now\s+on)\b|(?:我(?:喜欢|偏好|习惯|只用|不用|讨厌|希望|不要|住在|从事|是|决定|打算|以后|默认|正在|每天|这周|本周)|请(?:始终|以后|不要|记住|默认)|记住|别再|以后请))/iu;
+
+const QUESTION_OR_COMPARE_RE =
+  /^(?:compare|explain|what|which|how|why|can\s+you|could\s+you|would\s+you|tell\s+me|list|describe|recommend|suggest|对比|比较|介绍|说说|讲讲|什么是|怎么|如何|为什么|能不能|可以帮我|帮我(?:对比|比较|查|看看|推荐))/iu;
+
+function isQuestionOnlyUserPrompt(userText: string): boolean {
+  const trimmed = userText.trim();
+  if (!trimmed) return true;
+  if (USER_ASSERTION_RE.test(trimmed)) return false;
+  if (QUESTION_OR_COMPARE_RE.test(trimmed)) return true;
+  if (/[?？]\s*$/u.test(trimmed) && !/[.。!！]/u.test(trimmed.slice(0, -1))) return true;
+  return false;
+}
+
+function overlapsSource(
+  claimText: string,
+  sourceText: string,
+  options?: {
+    readonly strictUserEvidence?: boolean;
+    readonly assistantText?: string;
+  },
+): boolean {
   const normSource = normalizeMemoryMatchText(sourceText);
   const normClaim = normalizeMemoryMatchText(claimText);
   if (!normSource || !normClaim) return false;
-  if (normClaim.length >= 4 && normSource.includes(normClaim)) return true;
+  if (options?.strictUserEvidence && isQuestionOnlyUserPrompt(sourceText)) {
+    return false;
+  }
   const claimTokens = tokenSet(claimText);
   const sourceTokens = tokenSet(sourceText);
+  if (options?.strictUserEvidence && options.assistantText) {
+    // If ANY distinctive token in the claim came strictly from the assistant response and NEVER
+    // appeared in the user's message (e.g. assistant suggested "cinnamon" when user only asked
+    // to compare coffee methods), reject auto-grounding so speculation routes to human review!
+    const assistantTokens = tokenSet(options.assistantText);
+    for (const token of claimTokens) {
+      if (!sourceTokens.has(token) && assistantTokens.has(token)) {
+        return false;
+      }
+    }
+  }
+  if (normClaim.length >= 4 && normSource.includes(normClaim)) return true;
   if (claimTokens.size === 0 || sourceTokens.size === 0) return false;
   let shared = 0;
   let sharedHan = 0;
+  let claimHanCount = 0;
   for (const token of claimTokens) {
+    const isHan = /\p{Script=Han}/u.test(token);
+    if (isHan) claimHanCount += 1;
     if (sourceTokens.has(token)) {
       shared += 1;
-      if (/\p{Script=Han}/u.test(token)) sharedHan += 1;
+      if (isHan) sharedHan += 1;
     }
+  }
+  if (options?.strictUserEvidence) {
+    if (claimTokens.size === 1) return shared === 1;
+    if (claimHanCount > 0) {
+      return sharedHan / claimHanCount >= 0.5 && (claimHanCount === 1 || sharedHan >= 2);
+    }
+    return shared / claimTokens.size >= 0.6 && shared >= 2;
   }
   if (sharedHan >= 1) return true;
   if (claimTokens.size === 1) return shared === 1;
@@ -501,12 +584,15 @@ export function parseDreamCandidates(
     const verifiedQuote = quoteInUser || quoteInAssistant ? rawQuote : undefined;
     // Always verify the claim text itself overlaps the source text (a verbatim unrelated quote
     // in `reason` must NEVER ground a hallucinated `note`!).
-    const groundedInUser = overlapsSource(rawText, signal.userText);
+    const isPersonalDurableKind =
+      kind === "preference" || kind === "boundary" || kind === "correction" || kind === "fact";
+    const groundedInUser = overlapsSource(rawText, signal.userText, {
+      strictUserEvidence: isPersonalDurableKind,
+      ...(signal.assistantText ? { assistantText: signal.assistantText } : {}),
+    });
     const groundedInAssistant = signal.assistantText
       ? overlapsSource(rawText, signal.assistantText)
       : false;
-    const isPersonalDurableKind =
-      kind === "preference" || kind === "boundary" || kind === "correction" || kind === "fact";
     // Durable personal preferences, boundaries, identity facts, and corrections MUST be grounded
     // in the user's own message — assistant-only speculation can NEVER be silently promoted!
     const isGrounded = isPersonalDurableKind
@@ -531,7 +617,12 @@ export function parseDreamCandidates(
 
     // Independently verify any proposed MEMORY.md bullet against the user's own source message so
     // assistant-invented speculation or unrelated bullets never silently enter durable MEMORY.md!
-    const lineGrounded = cleanedLine === undefined || overlapsSource(cleanedLine, signal.userText);
+    const lineGrounded =
+      cleanedLine === undefined ||
+      overlapsSource(cleanedLine, signal.userText, {
+        strictUserEvidence: true,
+        ...(signal.assistantText ? { assistantText: signal.assistantText } : {}),
+      });
 
     // Route sensitive behavior/authority proposals AND ungrounded/assistant-only claims/bullets
     // to human conflict review so Dreaming never silently commits hallucinated facts or bullets!
@@ -786,6 +877,14 @@ export function consolidateDreamCandidates(
         continue;
       }
 
+      const formattedMemoryLine =
+        candidate.memoryLine &&
+        !snapshot.exclusions.contentHashes.has(fingerprintMemoryContent(candidate.memoryLine))
+          ? (candidate.memoryLine.startsWith("- ")
+              ? candidate.memoryLine
+              : `- ${candidate.memoryLine}`
+            ).slice(0, 240)
+          : undefined;
       const created: PavraMemoryClaim = {
         claimId: NodeCrypto.randomUUID(),
         kind: candidate.kind,
@@ -794,6 +893,7 @@ export function consolidateDreamCandidates(
         speaker: candidate.speaker,
         text: candidate.text,
         ...(candidate.quote ? { quote: candidate.quote } : {}),
+        ...(formattedMemoryLine ? { memoryLine: formattedMemoryLine } : {}),
         evidenceHandles: [candidate.evidenceHandle],
         status: "active",
         ...(candidate.validUntil ? { validUntil: candidate.validUntil } : {}),

@@ -313,7 +313,7 @@ const PavraMemoryTool = Tool.make(PAVRA_MEMORY_TOOL_NAME, {
     query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
     limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))),
     kinds: Schema.optional(Schema.Array(PavraMemorySourceKind).check(Schema.isMaxLength(10))),
-    ref: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
+    ref: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
     startLine: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     endLine: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     claimId: Schema.optional(Schema.String.check(Schema.isUUID())),

@@ -83,9 +83,10 @@ export function parseProactivePreferencesMarkdown(markdown: string): ParsedProac
     );
   if (maxMatch) {
     const parsed = Number(maxMatch[1]);
-    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 6) {
+    // Muse 07 proactive cadence cap: max 5 regular daily editions + 1 dedicated urgent slot.
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 5) {
       dailyEditionsMax = parsed;
-      urgentEditionsMax = Math.max(parsed, Math.min(6, parsed + 1));
+      urgentEditionsMax = parsed + 1;
     }
   }
 
@@ -203,47 +204,59 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
 
   const read = async (convSequence?: number): Promise<StoredProactiveEditions> => {
     // Reconcile any staged pending edition from an interrupted publication commit.
+    // NEVER discard the pending marker on transient read/write errors — only clear it after
+    // successful promotion OR authoritative proof that the commit never happened!
     if (convSequence !== undefined) {
+      let pendingRaw: string | null = null;
       try {
         await ensureDirs(false);
-        const pendingRaw = await readPrivateFile(pendingPath, {
+        pendingRaw = await readPrivateFile(pendingPath, {
           maxBytes: 16 * 1024,
           privateMode: true,
         });
-        const pending = decodePending(pendingRaw);
-        if (pending.bindingId === binding.id) {
-          if (convSequence >= pending.expectedConvSequence) {
-            const current = await readRaw();
-            const alreadyRecorded = current.editions.some(
-              (e) =>
-                e.at === pending.entry.at &&
-                e.kind === pending.entry.kind &&
-                e.itemCount === pending.entry.itemCount,
-            );
-            if (!alreadyRecorded) {
-              const promoted: StoredProactiveEditions = {
-                ...current,
-                editions: [pending.entry, ...current.editions].slice(0, 64),
-                changes: pending.summary
-                  ? [{ at: pending.entry.at, summary: pending.summary }, ...current.changes].slice(
-                      0,
-                      64,
-                    )
-                  : current.changes,
-              };
-              await write(promoted);
-              await clearPendingEdition();
-              return promoted;
-            }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
+      if (pendingRaw !== null) {
+        let pending: typeof PendingEditionRecordSchema.Type;
+        try {
+          pending = decodePending(pendingRaw);
+        } catch {
+          await clearPendingEdition();
+          return readRaw();
+        }
+        if (pending.bindingId !== binding.id) {
+          await clearPendingEdition();
+          return readRaw();
+        }
+        if (convSequence >= pending.expectedConvSequence) {
+          const current = await readRaw();
+          const alreadyRecorded = current.editions.some(
+            (e) =>
+              e.at === pending.entry.at &&
+              e.kind === pending.entry.kind &&
+              e.itemCount === pending.entry.itemCount,
+          );
+          if (!alreadyRecorded) {
+            const promoted: StoredProactiveEditions = {
+              ...current,
+              editions: [pending.entry, ...current.editions].slice(0, 64),
+              changes: pending.summary
+                ? [{ at: pending.entry.at, summary: pending.summary }, ...current.changes].slice(
+                    0,
+                    64,
+                  )
+                : current.changes,
+            };
+            await write(promoted);
             await clearPendingEdition();
-            return current;
+            return promoted;
           }
           await clearPendingEdition();
+          return current;
         }
-      } catch (cause) {
-        if (!isMissingFileError(cause)) {
-          await clearPendingEdition();
-        }
+        // Authoritative proof that the conversation commit did not happen.
+        await clearPendingEdition();
       }
     }
     return readRaw();

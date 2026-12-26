@@ -1,6 +1,7 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar storing Muse goal taxonomy (origin: user_goal vs assistant_tracking, status, category, completedAt, lastEventAt) so 2.16.0 workspace files stay rollback-safe.
+// oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar storing Muse goal taxonomy (origin: user_goal vs assistant_tracking, status, category, completedAt, lastEventAt) with crash-safe two-phase pending recovery so 2.16.0 workspace files stay rollback-safe.
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { IsoDateTime } from "@t3tools/contracts/baseSchemas";
+import { IsoDateTime, NonNegativeInt } from "@t3tools/contracts/baseSchemas";
 import { PavraGoalOrigin, PavraGoalStatus } from "@t3tools/contracts/pavraWorkspace";
 import * as Schema from "effect/Schema";
 import {
@@ -33,13 +34,64 @@ const StoredGoalMetaSchema = Schema.Struct({
 });
 export type StoredGoalMeta = typeof StoredGoalMetaSchema.Type;
 
+const PendingGoalMetaPatchSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  expectedWorkspaceRevision: NonNegativeInt,
+  action: Schema.Literals(["upsert", "remove"]),
+  goalId: uuid,
+  origin: Schema.optionalKey(PavraGoalOrigin),
+  status: Schema.optionalKey(PavraGoalStatus),
+  category: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(40)))),
+  completedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  lastEventAt: Schema.optionalKey(IsoDateTime),
+});
+
 const codec = Schema.fromJsonString(StoredGoalMetaSchema);
 const decode = Schema.decodeUnknownSync(codec);
 const encode = Schema.encodeSync(codec);
+const pendingCodec = Schema.fromJsonString(PendingGoalMetaPatchSchema);
+const decodePending = Schema.decodeUnknownSync(pendingCodec);
+const encodePending = Schema.encodeSync(pendingCodec);
 const invalid = () => new AssistantFileError({ message: "Invalid goal metadata state." });
 
 function defaultGoalMeta(bindingId: string): StoredGoalMeta {
   return { version: 1, bindingId, entries: [] };
+}
+
+export interface GoalMetaPatch {
+  readonly origin?: PavraGoalOrigin | undefined;
+  readonly status?: PavraGoalStatus | undefined;
+  readonly category?: string | null | undefined;
+  readonly completedAt?: string | null | undefined;
+  readonly lastEventAt?: string | undefined;
+}
+
+function applyUpsert(
+  current: StoredGoalMeta,
+  goalId: string,
+  patch: GoalMetaPatch,
+): StoredGoalMeta {
+  const existing = current.entries.find((e) => e.goalId === goalId);
+  const nextOrigin = patch.origin ?? existing?.origin;
+  const nextStatus = patch.status ?? existing?.status;
+  const nextCategory = patch.category === null ? undefined : (patch.category ?? existing?.category);
+  const nextCompletedAt =
+    patch.completedAt === null ? undefined : (patch.completedAt ?? existing?.completedAt);
+  const nextLastEventAt = patch.lastEventAt ?? existing?.lastEventAt;
+  const merged: GoalMetaEntry = {
+    goalId,
+    ...(nextOrigin !== undefined ? { origin: nextOrigin } : {}),
+    ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+    ...(nextCategory !== undefined ? { category: nextCategory } : {}),
+    ...(nextCompletedAt !== undefined ? { completedAt: nextCompletedAt } : {}),
+    ...(nextLastEventAt !== undefined ? { lastEventAt: nextLastEventAt } : {}),
+  };
+  const entries = [merged, ...current.entries.filter((e) => e.goalId !== goalId)].slice(
+    0,
+    MAX_ENTRIES,
+  );
+  return { ...current, entries };
 }
 
 export function goalMetaStore(stateDir: string) {
@@ -51,13 +103,22 @@ export function goalMetaStore(stateDir: string) {
     return NodePath.join(metaRoot, `${bindingId}.json`);
   };
 
+  const pendingFileFor = (bindingId: string) => {
+    if (!isUuid(bindingId)) throw invalid();
+    return NodePath.join(metaRoot, `${bindingId}.pending.json`);
+  };
+
   const ensureDirs = async (create: boolean) => {
     for (const dir of [pavraRoot, metaRoot]) {
       await ensureLocalDirectory(dir, create, { privateMode: true });
     }
   };
 
-  const read = async (bindingId: string): Promise<StoredGoalMeta> => {
+  const clearPending = async (bindingId: string): Promise<void> => {
+    await NodeFSP.rm(pendingFileFor(bindingId), { force: true }).catch(() => {});
+  };
+
+  const readRaw = async (bindingId: string): Promise<StoredGoalMeta> => {
     try {
       await ensureDirs(false);
       const raw = await readPrivateFile(fileFor(bindingId), {
@@ -69,7 +130,9 @@ export function goalMetaStore(stateDir: string) {
       return parsed;
     } catch (cause) {
       if (isMissingFileError(cause)) return defaultGoalMeta(bindingId);
-      return defaultGoalMeta(bindingId);
+      // Fail closed on non-ENOENT errors so corrupted or temporarily unavailable metadata is never
+      // silently treated as empty and overwritten!
+      throw invalid();
     }
   };
 
@@ -80,48 +143,92 @@ export function goalMetaStore(stateDir: string) {
     await replacePrivateFile(fileFor(next.bindingId), raw, { syncDir: true });
   };
 
+  const read = async (bindingId: string, workspaceRevision?: number): Promise<StoredGoalMeta> => {
+    // Recover any staged goal-meta mutation left behind by a partial write after workspace commit.
+    // Never discard the pending file on transient I/O errors!
+    if (workspaceRevision !== undefined) {
+      let pendingRaw: string | null = null;
+      try {
+        await ensureDirs(false);
+        pendingRaw = await readPrivateFile(pendingFileFor(bindingId), {
+          maxBytes: 32 * 1024,
+          privateMode: true,
+        });
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw invalid();
+      }
+      if (pendingRaw !== null) {
+        let pending: typeof PendingGoalMetaPatchSchema.Type;
+        try {
+          pending = decodePending(pendingRaw);
+        } catch {
+          await clearPending(bindingId);
+          return readRaw(bindingId);
+        }
+        if (pending.bindingId !== bindingId) {
+          await clearPending(bindingId);
+          return readRaw(bindingId);
+        }
+        if (workspaceRevision >= pending.expectedWorkspaceRevision) {
+          const current = await readRaw(bindingId);
+          const promoted =
+            pending.action === "remove"
+              ? { ...current, entries: current.entries.filter((e) => e.goalId !== pending.goalId) }
+              : applyUpsert(current, pending.goalId, {
+                  origin: pending.origin,
+                  status: pending.status,
+                  category: pending.category,
+                  completedAt: pending.completedAt,
+                  lastEventAt: pending.lastEventAt,
+                });
+          await write(promoted);
+          await clearPending(bindingId);
+          return promoted;
+        }
+        await clearPending(bindingId);
+      }
+    }
+    return readRaw(bindingId);
+  };
+
   return {
     read,
-    async upsert(
+    clearPending,
+    async stagePending(
       bindingId: string,
+      expectedWorkspaceRevision: number,
+      action: "upsert" | "remove",
       goalId: string,
-      patch: {
-        readonly origin?: PavraGoalOrigin | undefined;
-        readonly status?: PavraGoalStatus | undefined;
-        readonly category?: string | null | undefined;
-        readonly completedAt?: string | null | undefined;
-        readonly lastEventAt?: string | undefined;
-      },
-    ): Promise<boolean> {
-      const current = await read(bindingId);
-      const existing = current.entries.find((e) => e.goalId === goalId);
-      const nextOrigin = patch.origin ?? existing?.origin;
-      const nextStatus = patch.status ?? existing?.status;
-      const nextCategory =
-        patch.category === null ? undefined : (patch.category ?? existing?.category);
-      const nextCompletedAt =
-        patch.completedAt === null ? undefined : (patch.completedAt ?? existing?.completedAt);
-      const nextLastEventAt = patch.lastEventAt ?? existing?.lastEventAt;
-      const merged: GoalMetaEntry = {
+      patch?: GoalMetaPatch,
+    ): Promise<void> {
+      const raw = encodePending({
+        version: 1,
+        bindingId,
+        expectedWorkspaceRevision,
+        action,
         goalId,
-        ...(nextOrigin !== undefined ? { origin: nextOrigin } : {}),
-        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
-        ...(nextCategory !== undefined ? { category: nextCategory } : {}),
-        ...(nextCompletedAt !== undefined ? { completedAt: nextCompletedAt } : {}),
-        ...(nextLastEventAt !== undefined ? { lastEventAt: nextLastEventAt } : {}),
-      };
-      const entries = [merged, ...current.entries.filter((e) => e.goalId !== goalId)].slice(
-        0,
-        MAX_ENTRIES,
-      );
-      await write({ ...current, entries });
+        ...(patch?.origin !== undefined ? { origin: patch.origin } : {}),
+        ...(patch?.status !== undefined ? { status: patch.status } : {}),
+        ...(patch?.category !== undefined ? { category: patch.category } : {}),
+        ...(patch?.completedAt !== undefined ? { completedAt: patch.completedAt } : {}),
+        ...(patch?.lastEventAt !== undefined ? { lastEventAt: patch.lastEventAt } : {}),
+      });
+      await ensureDirs(true);
+      await replacePrivateFile(pendingFileFor(bindingId), raw, { syncDir: true });
+    },
+    async upsert(bindingId: string, goalId: string, patch: GoalMetaPatch): Promise<boolean> {
+      const current = await readRaw(bindingId);
+      await write(applyUpsert(current, goalId, patch));
+      await clearPending(bindingId);
       return true;
     },
     async remove(bindingId: string, goalId: string): Promise<void> {
-      const current = await read(bindingId);
+      const current = await readRaw(bindingId);
       const entries = current.entries.filter((e) => e.goalId !== goalId);
-      if (entries.length === current.entries.length) return;
-      await write({ ...current, entries });
+      if (entries.length !== current.entries.length) {
+        await write({ ...current, entries });
+      }
+      await clearPending(bindingId);
     },
   };
 }

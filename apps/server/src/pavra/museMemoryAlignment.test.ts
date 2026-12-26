@@ -3,7 +3,9 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PAVRA_ASSISTANT_PROJECT_PREFIX } from "@t3tools/contracts/pavraAssistant";
 import { PavraMemoryForgetPlan } from "@t3tools/contracts/pavraMemory";
+import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -16,7 +18,15 @@ import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { assistantHome, sideChatHome, sideChatProjectId } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
-import { eligibleExchanges, regenerateDigestBatch } from "./journalDigest.ts";
+import { chatPinStore } from "./chatPinStore.ts";
+import { feedTasteFile } from "./feedTasteStore.ts";
+import { goalMetaStore } from "./goalMetaStore.ts";
+import {
+  appendDigests,
+  digestBatch,
+  eligibleExchanges,
+  regenerateDigestBatch,
+} from "./journalDigest.ts";
 import { conversationFile, pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import {
@@ -27,6 +37,7 @@ import {
 } from "./memoryDreaming.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
+import { stableSavedExcerptRef } from "./memoryRedaction.ts";
 import {
   explainScopedClaims,
   getScopedMemoryRef,
@@ -41,6 +52,7 @@ import {
   mkdirAssistantLibrary,
   readAlignmentSynthesis,
   readDailyMemoryChunks,
+  readRelationshipIndexHead,
   readAssistantLibraryFile,
   saveStandingIdentityFile,
   writeAssistantLibraryFile,
@@ -51,7 +63,10 @@ import {
   confidenceForSalience,
   memoryStatePaths,
   memoryVersionStore,
+  readExclusionEpoch,
 } from "./memoryVersioning.ts";
+import { parseProactivePreferencesMarkdown, proactiveEditionsStore } from "./proactiveEditions.ts";
+import { routineGoalLinksStore } from "./routinesStore.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraMemoryService from "./PavraMemoryService.ts";
 import { taskKey } from "./taskLedger.ts";
@@ -2412,6 +2427,870 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           });
           expect(mainTurnCtx).toContain("RELATIONSHIPS_INDEX");
           expect(mainTurnCtx).toContain("Design lead for Pavra mobile");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra Round 3 P0-1..P0-8, P1-1..P1-8, P2-1..P2-13, P3-1..P3-2: side exclusion split, live retrieval fences, multiline & query redaction, non-silent forget, workspace/relationship forget, editorial provenance & privacy, grounding, expiry paraphrase, transient recovery, legacy uppercase side chat, and pin afterThreadId",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r3-reg-" });
+          const home = assistantHome(stateDir, "personal");
+          const rawBinding = yield* Effect.promise(() => home.initialize());
+          const binding = yield* Effect.promise(() =>
+            home.storeBinding({ ...rawBinding, launched: true }),
+          );
+          const homeDir = home.directory(binding);
+          const store = memoryVersionStore(stateDir);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const nowIso = "2026-12-27T10:00:00.000Z";
+          const sideA = sideChatThreadId(NodeCrypto.randomUUID());
+          const sideB = sideChatThreadId(NodeCrypto.randomUUID());
+
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  spaceId: null,
+                  title: "Side A",
+                  archived: false,
+                  updatedAt: nowIso,
+                },
+                {
+                  threadId: sideB,
+                  spaceId: null,
+                  title: "Side B",
+                  archived: false,
+                  updatedAt: nowIso,
+                },
+              ],
+            });
+          });
+
+          // P0-1 & P1-1: Side Forget uses isolated side-exclusions.json, NEVER removes identical
+          // main exclusion, and NEVER bumps manifest.exclusionEpoch (unrelated main Dreaming commits).
+          const sharedPhrase = "SharedSecretPhraseR3";
+          const mainInit = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: mainInit.revision,
+              content: `- ${sharedPhrase}\n- KeepMainLineR3`,
+              actor: "user",
+              summary: "Seed main",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding,
+              threadId: sideA,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: sharedPhrase,
+              handleKey: `message:${sideA}:m-side-dup`,
+            }),
+          );
+          const mainForgetPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: sharedPhrase,
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: mainForgetPlan,
+              targetIds: mainForgetPlan.plan.targets
+                .filter((t) => t.locationKind === "memory_line")
+                .map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const epochAfterMainForget = yield* Effect.promise(() =>
+            readExclusionEpoch(stateDir, binding.id),
+          );
+
+          // Stage an unrelated ready Dreaming snapshot on main before side Forget runs.
+          const readySnapshot = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding,
+              mainThreadId: binding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: "m-dream-ok",
+                    text: "I always prefer dark theme for long reading sessions.",
+                    updatedAt: "2026-12-27T10:05:00.000Z",
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: "m-dream-ok-a",
+                    text: "Got it, dark theme noted.",
+                    updatedAt: "2026-12-27T10:05:05.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-27T10:06:00.000Z",
+            }),
+          );
+          expect(readySnapshot).not.toBeNull();
+
+          // Now run side Forget for the identical phrase on sideA!
+          const sideForgetPlan = yield* Effect.promise(() =>
+            buildForgetPlan({ stateDir, binding, threadId: sideA, query: sharedPhrase, nowIso }),
+          );
+          expect(sideForgetPlan.plan.targets.length).toBeGreaterThan(0);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: sideForgetPlan,
+              targetIds: sideForgetPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          // 1) Main exclusion epoch MUST NOT change on side Forget.
+          expect(yield* Effect.promise(() => readExclusionEpoch(stateDir, binding.id))).toBe(
+            epochAfterMainForget,
+          );
+          // 2) Main exclusion for sharedPhrase MUST still be present in exclusions.json,
+          //    and exclusions.json MUST contain ZERO `thread:` entries (2.16.0 rollback safe!).
+          const paths = memoryStatePaths(stateDir, binding.id);
+          const mainExclDisk = JSON.parse(
+            yield* Effect.promise(() => NodeFSP.readFile(paths.exclusionsFile, "utf8")),
+          ) as { exclusions: Array<{ scopeKey: string }> };
+          expect(mainExclDisk.exclusions.every((e) => e.scopeKey === `binding:${binding.id}`)).toBe(
+            true,
+          );
+          const mergedExcl = yield* Effect.promise(() => store.readExclusions(binding.id));
+          expect(buildExclusionLookup(mergedExcl).contentHashes.size).toBeGreaterThan(0);
+          // 3) Ready main Dreaming plan MUST still commit cleanly!
+          const dreamCandidates = parseDreamCandidates(readySnapshot!, [
+            {
+              index: 0,
+              note: "User prefers dark theme for long reading sessions",
+              headline: "preference|high|0.9|user",
+              update: "Prefer dark theme for long reading sessions",
+              idea: "",
+              reason: "dark theme for long reading sessions",
+            },
+          ]);
+          const dreamPlan = consolidateDreamCandidates(
+            readySnapshot!,
+            dreamCandidates,
+            "2026-12-27T10:06:30.000Z",
+          );
+          const dreamCommitted = yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: readySnapshot!,
+              plan: dreamPlan,
+              startedAt: "2026-12-27T10:06:00.000Z",
+              nowIso: "2026-12-27T10:06:30.000Z",
+              nowDate: "2026-12-27",
+            }),
+          );
+          expect(dreamCommitted.summary.outcome).toBe("committed");
+
+          // P0-2: Live side deletion during embedding blocks rerank transmission & return!
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding,
+              threadId: sideB,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "RevokedSideTokenAlpha99 unique project note",
+              handleKey: `message:${sideB}:m-revoked`,
+            }),
+          );
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:9991/v1",
+                model: "test-embed",
+              },
+              rerank: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:9992/v1",
+                model: "bge-reranker-v2-m3",
+              },
+              degradedToLexical: false,
+            }),
+          );
+          const rerankQueries: string[] = [];
+          const rerankDocuments: string[] = [];
+          const embedPayloads: string[] = [];
+          const raceFetch: RetrievalFetch = async (url, init) => {
+            const rawBody = typeof init?.body === "string" ? init.body : "";
+            const parsed = JSON.parse(rawBody) as {
+              input?: string[];
+              documents?: string[];
+              query?: string;
+            };
+            if (String(url).includes("/embeddings")) {
+              embedPayloads.push(rawBody);
+              // Delete & unregister sideB mid-flight during embedding!
+              await chatPinStore(stateDir).markDeleted(binding.id, sideB);
+              const curWs = await wsStore.read(binding);
+              await wsStore.write(binding, {
+                ...curWs,
+                revision: curWs.revision + 1,
+                chats: curWs.chats.filter((c) => c.threadId !== sideB),
+              });
+              const count = parsed.input?.length ?? 1;
+              return new Response(
+                JSON.stringify({
+                  data: Array.from({ length: count }, (_, idx) => ({
+                    index: idx,
+                    embedding: [1, 0, 0, 0],
+                  })),
+                }),
+                { status: 200 },
+              );
+            }
+            if (parsed.query) rerankQueries.push(parsed.query);
+            const docs = parsed.documents ?? [];
+            rerankDocuments.push(...docs);
+            return new Response(
+              JSON.stringify({
+                results: docs.map((_, idx) => ({ index: idx, relevance_score: 5.0 })),
+              }),
+              { status: 200 },
+            );
+          };
+          const racedSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "RevokedSideTokenAlpha99 password=SuperSecretQuery99",
+              authorizedSideThreadIds: [sideB],
+              nowIso,
+              fetchImpl: raceFetch,
+            }),
+          );
+          // P0-2: Revoked sideB document MUST NEVER be sent to rerank or returned!
+          expect(rerankDocuments.some((d) => d.includes("RevokedSideTokenAlpha99"))).toBe(false);
+          expect(
+            racedSearch.results.some((r) => r.excerpt.includes("RevokedSideTokenAlpha99")),
+          ).toBe(false);
+          // P0-5: Outbound query MUST have redacted password before sending to embedding/rerank!
+          expect(embedPayloads.some((p) => p.includes("SuperSecretQuery99"))).toBe(false);
+          expect(rerankQueries.some((q) => q.includes("SuperSecretQuery99"))).toBe(false);
+
+          // P0-5: Multiline PEM private key in MEMORY.md redacted before splitting + USER.md secret redacted in turnContext!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "MEMORY.md"),
+              [
+                "LineOneSafeAnchor",
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "MIIEowIBAAKCAQEASecretPemBodyLine999",
+                "-----END RSA PRIVATE KEY-----",
+                "LineFiveAfterPemAnchor",
+              ].join("\n") + "\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "USER.md"),
+              "User profile password=ExternalUserSecret777\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              embedding: { enabled: false, baseUrl: "", model: "" },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          const pemSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "SecretPemBodyLine999",
+              nowIso,
+            }),
+          );
+          expect(pemSearch.results).toEqual([]);
+          const afterPemSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "LineFiveAfterPemAnchor",
+              nowIso,
+            }),
+          );
+          expect(afterPemSearch.results[0]?.ref).toBe("memory:L5");
+          const ctxWithRedactedUser = yield* assistantTurnContext({
+            thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+            cwd: homeDir,
+            stateDir,
+          });
+          expect(ctxWithRedactedUser).not.toContain("ExternalUserSecret777");
+
+          // P0-7: Missing version detail file still scrubs matching manifest summary!
+          yield* Effect.promise(() => store.reconcileWithDisk(binding, nowIso));
+          const curDisk = yield* Effect.promise(() => store.readDiskMemory(binding));
+          const sumCommit = yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: curDisk.revision,
+              content: curDisk.content + "\n- TempMarkerZ9",
+              actor: "user",
+              summary: "Saved note about 王明",
+              nowIso,
+            }),
+          );
+          expect(sumCommit.conflict).toBe(false);
+          yield* Effect.promise(() =>
+            NodeFSP.rm(paths.versionFile(sumCommit.versionId!), { force: true }),
+          );
+          const summaryForgetPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "王明",
+              nowIso,
+            }),
+          );
+          expect(summaryForgetPlan.plan.targets.length).toBeGreaterThan(0);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: summaryForgetPlan,
+              targetIds: summaryForgetPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const manifestAfterScrub = yield* Effect.promise(() => store.readManifestRaw(binding.id));
+          expect(manifestAfterScrub?.versions.some((v) => v.summary.includes("王明"))).toBe(false);
+
+          // P0-8: Root people.md + workspace.saved + workspace.goals produce Forget targets & are scrubbed!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "people.md"),
+              "- RootPersonUnique88 handles legal reviews\n",
+              { mode: 0o600 },
+            ),
+          );
+          const savedItem = {
+            source: {
+              kind: "message" as const,
+              threadId: binding.threadId,
+              messageId: "m-saved-88",
+            },
+            text: "SavedExcerptUnique88 important clause",
+            updatedAt: nowIso,
+          };
+          const savedRef = stableSavedExcerptRef(savedItem.source, savedItem.text);
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: ws.revision + 1,
+              saved: [savedItem],
+            });
+          });
+          const rootPeoplePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "RootPersonUnique88",
+              nowIso,
+            }),
+          );
+          expect(rootPeoplePlan.plan.targets.length).toBe(1);
+          const savedRefPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              sourceHandle: savedRef,
+              nowIso,
+            }),
+          );
+          expect(savedRefPlan.plan.targets.length).toBe(1);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding,
+              storedPlan: savedRefPlan,
+              targetIds: savedRefPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const afterSavedForget = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "SavedExcerptUnique88",
+              nowIso,
+            }),
+          );
+          expect(afterSavedForget.results).toEqual([]);
+
+          // P1-3, P1-4, P2-6, P2-13: Feed privacy boundary, editorial provenance Forget, instruction-only regen, reason != "topic"
+          const conv = yield* Effect.promise(() =>
+            conversationFile(stateDir, binding, binding.threadId).read(),
+          );
+          const medicalPair = {
+            request: {
+              threadId: binding.threadId,
+              messageId: "m-med-req",
+              text: "王明患有哮喘",
+              updatedAt: nowIso,
+            },
+            answer: {
+              threadId: binding.threadId,
+              messageId: "m-med-ans",
+              text: "了解，注意避免过敏原并随身带药。",
+              updatedAt: nowIso,
+            },
+          };
+          expect(digestBatch(conv, [medicalPair], 0, null, { feedOnly: true })).toBeNull();
+          const noFallbackConv = appendDigests(conv, [medicalPair], undefined, nowIso, nowIso, {
+            feedOnly: true,
+            editorialBoundary: true,
+          });
+          expect(noFallbackConv.feed).toEqual([]);
+          expect(noFallbackConv.ideas).toEqual([]);
+
+          const links: Array<{
+            readonly itemId: string;
+            readonly kind: "feed" | "idea";
+            readonly requestMessageId: string;
+            readonly answerMessageId: string;
+          }> = [];
+          const normalPair = {
+            request: {
+              threadId: binding.threadId,
+              messageId: "m-orig-req",
+              text: "Let us track quarterly cloud cost optimization benchmarks",
+              updatedAt: nowIso,
+            },
+            answer: {
+              threadId: binding.threadId,
+              messageId: "m-orig-ans",
+              text: "We can review compute reservations and storage tiering.",
+              updatedAt: nowIso,
+            },
+          };
+          const generatedMap = new Map([
+            [
+              normalPair,
+              {
+                index: 0,
+                note: "",
+                headline: "Infrastructure spending trends",
+                update: "Reviewing compute utilization quarterly lowers baseline costs.",
+                idea: "Audit idle clusters",
+                reason: "Helps trim recurring overhead.",
+              },
+            ],
+          ]);
+          const editorialConv = appendDigests(conv, [normalPair], generatedMap, nowIso, nowIso, {
+            feedOnly: true,
+            editorialBoundary: true,
+            onEditorialLink: (l) => links.push(l),
+          });
+          expect(editorialConv.feed[0]?.reason).toBe("conversation");
+          expect(links.length).toBe(2);
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, binding, binding.threadId).write(editorialConv),
+          );
+          const tasteStore = feedTasteFile(stateDir, binding, binding.threadId);
+          const curTaste = yield* Effect.promise(() => tasteStore.read());
+          yield* Effect.promise(() =>
+            tasteStore.write({ ...curTaste, editorialProvenance: links }),
+          );
+          const forgetByOrigin = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              sourceHandle: `message:${binding.threadId}:m-orig-req`,
+              nowIso,
+            }),
+          );
+          expect(forgetByOrigin.plan.targets.length).toBe(2);
+          const instructionOnlyRegen = regenerateDigestBatch(
+            conv,
+            [],
+            "Daily concise brief on Rust and local LLMs",
+          );
+          expect(instructionOnlyRegen?.instructionOnly).toBe(true);
+
+          // P1-5: Asking to compare coffee methods with assistant suggesting cinnamon routes to conflict review!
+          const coffeeSnapshot = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding,
+              mainThreadId: binding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: "m-coffee-u",
+                    text: "Compare pour-over and espresso coffee brewing methods",
+                    updatedAt: "2026-12-27T11:00:00.000Z",
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: "m-coffee-a",
+                    text: "Pour-over highlights citrus notes, and adding cinnamon brings extra warmth.",
+                    updatedAt: "2026-12-27T11:00:05.000Z",
+                  },
+                },
+              ],
+              nowIso: "2026-12-27T11:01:00.000Z",
+            }),
+          );
+          const coffeeCandidates = parseDreamCandidates(coffeeSnapshot!, [
+            {
+              index: 0,
+              note: "User prefers coffee brewing with cinnamon",
+              headline: "preference|high|0.9|user",
+              update: "Prefer cinnamon in coffee brewing",
+              idea: "",
+              reason: "coffee brewing",
+            },
+          ]);
+          expect(coffeeCandidates[0]?.requiresHumanReview).toBe(true);
+
+          // P1-6: Expired claim with paraphrased memoryLine suppresses the bullet in retrieval!
+          const expiredClaimId = NodeCrypto.randomUUID();
+          const curClaims = yield* Effect.promise(() => store.readClaims(binding.id));
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              ...curClaims,
+              claims: [
+                {
+                  claimId: expiredClaimId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  text: "Temporarily commuting via ExpressTrain until Dec 20",
+                  memoryLine: "- Use ExpressTrain service",
+                  evidenceHandles: [
+                    { sourceKind: "memory", observedAt: "2026-12-01T00:00:00.000Z" },
+                  ],
+                  status: "active",
+                  validUntil: "2026-12-20T00:00:00.000Z",
+                  createdAt: "2026-12-01T00:00:00.000Z",
+                  updatedAt: "2026-12-01T00:00:00.000Z",
+                },
+                ...curClaims.claims,
+              ],
+            }),
+          );
+          const diskBeforeExp = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: diskBeforeExp.revision,
+              content: "- Use ExpressTrain service\n- KeepAlwaysVisibleR3",
+              actor: "user",
+              summary: "Add temp bullet",
+              nowIso,
+            }),
+          );
+          const expiredSearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              query: "ExpressTrain",
+              nowIso,
+            }),
+          );
+          expect(expiredSearch.results).toEqual([]);
+
+          // P1-7 & P2-5: Transient recovery preserves pending markers; daily editions cap is 5!
+          expect(
+            parseProactivePreferencesMarkdown("Max editions per day: 6").dailyEditionsMax,
+          ).toBe(2);
+          expect(
+            parseProactivePreferencesMarkdown("Max editions per day: 5").dailyEditionsMax,
+          ).toBe(5);
+          const edStore = proactiveEditionsStore(stateDir, binding);
+          yield* Effect.promise(() =>
+            edStore.stagePendingEdition({
+              expectedConvSequence: 1,
+              at: nowIso,
+              kind: "morning",
+              urgent: false,
+              itemCount: 2,
+              summary: "morning edition",
+            }),
+          );
+          // Make destination temporarily unreadable (directory with same name -> non-ENOENT error)
+          const edFilePath = NodePath.join(
+            stateDir,
+            "pavra",
+            "journals",
+            binding.id,
+            "proactive-editions.json",
+          );
+          yield* Effect.promise(() => NodeFSP.mkdir(edFilePath, { recursive: true }));
+          const failedRead = yield* Effect.exit(Effect.promise(() => edStore.read(1)));
+          expect(failedRead._tag).toBe("Failure");
+          yield* Effect.promise(() => NodeFSP.rmdir(edFilePath));
+          const recoveredEd = yield* Effect.promise(() => edStore.read(1));
+          expect(recoveredEd.editions.length).toBe(1);
+
+          // Same transient recovery check for routineGoalLinksStore!
+          const rStore = routineGoalLinksStore(stateDir);
+          const fakeGoalId = NodeCrypto.randomUUID();
+          const fakeRoutineId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            rStore.stagePending(binding, {
+              expectedRevisions: { [binding.threadId]: 1 },
+              links: {
+                version: 1,
+                bindingId: binding.id,
+                routines: [{ threadId: binding.threadId, id: fakeRoutineId, goalId: fakeGoalId }],
+                proposals: [],
+              },
+            }),
+          );
+          const rLinksPath = NodePath.join(
+            stateDir,
+            "pavra",
+            "routines",
+            `${binding.id}.goal-links.json`,
+          );
+          yield* Effect.promise(() => NodeFSP.mkdir(rLinksPath, { recursive: true }));
+          const fakeStoredRoutines = {
+            version: 1 as const,
+            bindingId: binding.id,
+            revisions: { [binding.threadId]: 1 },
+            routines: [],
+            proposals: [],
+            receipts: [],
+          };
+          const failedRRead = yield* Effect.exit(
+            Effect.promise(() => rStore.read(binding, fakeStoredRoutines)),
+          );
+          expect(failedRRead._tag).toBe("Failure");
+          yield* Effect.promise(() => NodeFSP.rmdir(rLinksPath));
+          const recoveredR = yield* Effect.promise(() => rStore.read(binding, fakeStoredRoutines));
+          expect(recoveredR.routines[0]?.goalId).toBe(fakeGoalId);
+
+          // P1-8: Legacy uppercase side-chat UUID preserves exact 2.16.0 projectId and directory!
+          const upperUuid = NodeCrypto.randomUUID().toUpperCase();
+          const legacyUpperTid = ThreadId.make(`${PAVRA_SIDE_CHAT_PREFIX}${upperUuid}`);
+          expect(sideChatProjectId(binding, legacyUpperTid)).toBe(
+            `${PAVRA_ASSISTANT_PROJECT_PREFIX}side-${binding.id}-${upperUuid}`,
+          );
+          const legacyUpperDir = yield* Effect.promise(() =>
+            sideChatHome(stateDir, binding, legacyUpperTid, true),
+          );
+          expect(legacyUpperDir.endsWith(NodePath.join(binding.id, upperUuid))).toBe(true);
+
+          // P2-3: Qualified side daily handle never widens to main!
+          const dupEntryId = "dupentry1234";
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "MainOnlyFactForDupEntry",
+              handleKey: `message:${binding.threadId}:m-main-dup`,
+              entryId: dupEntryId,
+            }),
+          );
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding,
+              threadId: sideA,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "SideOnlyFactForDupEntry",
+              handleKey: `message:${sideA}:m-side-dup2`,
+              entryId: dupEntryId,
+            }),
+          );
+          const qualifiedPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              sourceHandle: `daily_note:${sideA}:2026-12-27.md:${dupEntryId}`,
+              nowIso,
+            }),
+          );
+          expect(qualifiedPlan.plan.targets.length).toBe(1);
+          expect(qualifiedPlan.plan.targets[0]?.excerpt).toContain("SideOnlyFactForDupEntry");
+
+          // P2-7: memory/people/INDEX.md & memory/groups/INDEX.md included in relationship index!
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(NodePath.join(homeDir, "memory", "people"), {
+              recursive: true,
+              mode: 0o700,
+            });
+            await NodeFSP.mkdir(NodePath.join(homeDir, "memory", "groups"), {
+              recursive: true,
+              mode: 0o700,
+            });
+            await NodeFSP.writeFile(
+              NodePath.join(homeDir, "memory", "people", "INDEX.md"),
+              "- Bob: Backend architect\n",
+              { mode: 0o600 },
+            );
+            await NodeFSP.writeFile(
+              NodePath.join(homeDir, "memory", "groups", "INDEX.md"),
+              "- CoreTeam: Platform engineering\n",
+              { mode: 0o600 },
+            );
+          });
+          const relHead = yield* Effect.promise(() =>
+            readRelationshipIndexHead({ stateDir, binding }),
+          );
+          expect(relHead).toContain("memory/people/INDEX.md");
+          expect(relHead).toContain("Backend architect");
+          expect(relHead).toContain("memory/groups/INDEX.md");
+
+          // P2-8 & P2-9: goalMeta staged pending recovery + paused goal excluded from turnContext!
+          const pausedGoalId = NodeCrypto.randomUUID();
+          const gmStore = goalMetaStore(stateDir);
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            const nextRev = ws.revision + 1;
+            await gmStore.stagePending(binding.id, nextRev, "upsert", pausedGoalId, {
+              status: "paused",
+              category: "career",
+              lastEventAt: nowIso,
+            });
+            await wsStore.write(binding, {
+              ...ws,
+              revision: nextRev,
+              goals: [
+                {
+                  id: pausedGoalId,
+                  title: "PausedGoalHiddenFromContext",
+                  spaceId: null,
+                  completed: false,
+                  detail: "",
+                  source: null,
+                  updatedAt: nowIso,
+                },
+              ],
+            });
+          });
+          const turnCtxPausedGoal = yield* assistantTurnContext({
+            thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+            cwd: homeDir,
+            stateDir,
+          });
+          expect(turnCtxPausedGoal).not.toContain("PausedGoalHiddenFromContext");
+
+          // P2-10: explainScopedClaims returns > 8 predecessors AND transitive successors!
+          const chainIds = Array.from({ length: 11 }, () => NodeCrypto.randomUUID());
+          const chainClaims = chainIds.map((cid, idx) => ({
+            claimId: cid,
+            kind: "fact" as const,
+            salience: "high" as const,
+            confidence: 0.9 as const,
+            speaker: "user" as const,
+            text: `ChainClaimStep${idx}`,
+            evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+            status: idx === chainIds.length - 1 ? ("active" as const) : ("superseded" as const),
+            ...(idx > 0 ? { supersedesClaimId: chainIds[idx - 1]! } : {}),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+          yield* Effect.promise(() =>
+            store.writeClaims({ version: 1, bindingId: binding.id, claims: chainClaims }),
+          );
+          const explainedHead = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              claimId: chainIds[chainIds.length - 1]!,
+            }),
+          );
+          expect(explainedHead.claims[0]?.predecessorChain.length).toBe(10);
+          const explainedRoot = yield* Effect.promise(() =>
+            explainScopedClaims({
+              stateDir,
+              binding,
+              threadId: binding.threadId,
+              claimId: chainIds[0]!,
+            }),
+          );
+          expect(explainedRoot.claims[0]?.supersededByClaimIds.length).toBe(10);
+
+          // P3-1: Preexisting 18,000-Han heading capped <= 48 KiB on rewrite!
+          const dreamsDir = NodePath.join(homeDir, "dreams");
+          yield* Effect.promise(() => NodeFSP.mkdir(dreamsDir, { recursive: true, mode: 0o700 }));
+          const reflPath = NodePath.join(dreamsDir, "2026-12-27.md");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(reflPath, `# ${"梦".repeat(18_000)}\n- old line\n`, { mode: 0o600 }),
+          );
+          yield* Effect.promise(() =>
+            writeDreamReflectionFiles({
+              stateDir,
+              binding,
+              nowIso,
+              reflectionLines: ["- new reflection entry"],
+              synthesisLines: [],
+            }),
+          );
+          const reflStat = yield* Effect.promise(() => NodeFSP.stat(reflPath));
+          expect(reflStat.size).toBeLessThanOrEqual(48 * 1024);
+
+          // P3-2: chatPinStore supports afterThreadId ordering!
+          const pStore = chatPinStore(stateDir);
+          const pin1 = sideChatThreadId(NodeCrypto.randomUUID());
+          const pin2 = sideChatThreadId(NodeCrypto.randomUUID());
+          const pin3 = sideChatThreadId(NodeCrypto.randomUUID());
+          yield* Effect.promise(async () => {
+            await pStore.pinChat(binding.id, pin1, true);
+            await pStore.pinChat(binding.id, pin2, true, null);
+            await pStore.pinChat(binding.id, pin3, true, undefined, pin1);
+          });
+          const pinAfter = yield* Effect.promise(() => pStore.read(binding.id));
+          expect(pinAfter.pinnedThreadIds).toEqual([pin1, pin3, pin2]);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

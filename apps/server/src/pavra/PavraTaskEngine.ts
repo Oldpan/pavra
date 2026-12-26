@@ -1394,9 +1394,15 @@ export const make = Effect.gen(function* () {
 
   const deliverPersonalCompletion = Effect.fnUntraced(function* (row: Outbox, ledger: Ledger) {
     const resultKey = personalTurnDeliveryKey(row.id, row.activeRequestKey, row.turnSeq);
-    const binding = yield* assistant.resolve("personal").pipe(Effect.option);
-    const handoffState = Option.isSome(binding) ? yield* readHandoffState(binding.value.id) : null;
-    if (Option.isSome(binding) && handoffState === null) {
+    const bindingResult = yield* Effect.result(assistant.resolve("personal"));
+    if (Result.isFailure(bindingResult)) {
+      // Transient binding lookup failure: defer delivery rather than falling back to "immediate"
+      // and bypassing a configured silent or batch handoff preference!
+      return;
+    }
+    const binding = Option.some(bindingResult.success);
+    const handoffState = yield* readHandoffState(bindingResult.success.id);
+    if (handoffState === null) {
       // Transient preference read failure: defer delivery and keep the unsettled receipt intact
       // rather than dropping it silently or falling back to a stale cached mode.
       return;

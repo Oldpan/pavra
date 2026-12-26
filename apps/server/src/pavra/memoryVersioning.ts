@@ -147,6 +147,21 @@ export const MemoryExclusionsStoreSchema = Schema.Struct({
 });
 export type MemoryExclusionsStore = typeof MemoryExclusionsStoreSchema.Type;
 
+export const SideExclusionEpochSchema = Schema.Struct({
+  threadId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  epoch: NonNegativeInt,
+});
+
+export const SideMemoryExclusionsStoreSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  sideEpochs: Schema.optionalKey(
+    Schema.Array(SideExclusionEpochSchema).check(Schema.isMaxLength(1024)),
+  ),
+  exclusions: Schema.Array(MemoryExclusionEntrySchema).check(Schema.isMaxLength(MAX_EXCLUSIONS)),
+});
+export type SideMemoryExclusionsStore = typeof SideMemoryExclusionsStoreSchema.Type;
+
 const StoredRetrievalEndpointSchema = Schema.Struct({
   enabled: Schema.Boolean,
   baseUrl: Schema.String.check(Schema.isMaxLength(512)),
@@ -258,6 +273,12 @@ const decodeExclusions = Schema.decodeUnknownSync(
   Schema.fromJsonString(MemoryExclusionsStoreSchema),
 );
 const encodeExclusions = Schema.encodeSync(Schema.fromJsonString(MemoryExclusionsStoreSchema));
+const decodeSideExclusions = Schema.decodeUnknownSync(
+  Schema.fromJsonString(SideMemoryExclusionsStoreSchema),
+);
+const encodeSideExclusions = Schema.encodeSync(
+  Schema.fromJsonString(SideMemoryExclusionsStoreSchema),
+);
 const decodeRetrieval = Schema.decodeUnknownSync(
   Schema.fromJsonString(StoredRetrievalConfigSchema),
 );
@@ -288,6 +309,7 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
     pendingTxFile: NodePath.join(dir, "pending-tx.json"),
     claimsFile: NodePath.join(dir, "claims.json"),
     exclusionsFile: NodePath.join(dir, "exclusions.json"),
+    sideExclusionsFile: NodePath.join(dir, "side-exclusions.json"),
     retrievalConfigFile: NodePath.join(dir, "retrieval-config.json"),
     retrievalHealthFile: NodePath.join(dir, "retrieval-health.json"),
     versionFile: (versionId: string) => {
@@ -369,7 +391,14 @@ export function toPublicRetrievalConfig(
   const rerankEnabled = stored.rerank.enabled && Boolean(stored.rerank.baseUrl.trim());
   const hybridConfigured = embeddingEnabled || rerankEnabled;
   const currentRev = stored.configRevision ?? 0;
-  const matchingHealth = health && health.configRevision === currentRev ? health : null;
+  const matchingHealth =
+    health &&
+    health.configRevision === currentRev &&
+    (stored.configEpoch === undefined || health.configEpoch === stored.configEpoch) &&
+    (health.configFingerprint === undefined ||
+      health.configFingerprint === retrievalConfigFingerprint(stored))
+      ? health
+      : null;
 
   const degradedToLexical = matchingHealth
     ? matchingHealth.degradedToLexical
@@ -466,11 +495,19 @@ export function filterExpiredClaimLines(
 ): { readonly content: string; readonly removedCount: number } {
   const expiredNorms = new Set<string>();
   for (const claim of claims) {
-    if (!claim.validUntil) continue;
-    const expiresAt = Date.parse(claim.validUntil);
-    if (Number.isFinite(expiresAt) && expiresAt <= nowMs) {
-      const norm = fingerprintMemoryContent(claim.text);
-      if (norm) expiredNorms.add(norm);
+    const expiresAt = claim.validUntil ? Date.parse(claim.validUntil) : Number.NaN;
+    const isExpired =
+      claim.status === "expired" || (Number.isFinite(expiresAt) && expiresAt <= nowMs);
+    if (!isExpired) continue;
+    const textNorm = fingerprintMemoryContent(claim.text);
+    if (textNorm) expiredNorms.add(textNorm);
+    if (claim.memoryLine) {
+      const lineNorm = fingerprintMemoryContent(claim.memoryLine);
+      if (lineNorm) expiredNorms.add(lineNorm);
+    }
+    if (claim.quote) {
+      const quotedNorm = fingerprintMemoryContent(`${claim.text} (${claim.quote})`);
+      if (quotedNorm) expiredNorms.add(quotedNorm);
     }
   }
   if (expiredNorms.size === 0 || !content.trim()) {
@@ -500,6 +537,9 @@ export function filterExpiredClaimLines(
 
 export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup): boolean {
   if (lookup.contentHashes.has(fingerprintMemoryContent(claim.text))) return true;
+  if (claim.memoryLine && lookup.contentHashes.has(fingerprintMemoryContent(claim.memoryLine))) {
+    return true;
+  }
   if (lookup.sourceHandleHashes.has(fingerprintSourceHandle(`claim:${claim.claimId}`))) return true;
   for (const handle of claim.evidenceHandles) {
     if (
@@ -666,6 +706,32 @@ export async function readExclusionEpoch(stateDir: string, bindingId: string): P
   } catch (cause) {
     if (isMissingFileError(cause)) return 0;
     return -1;
+  }
+}
+
+/**
+ * Reads per-side-chat exclusion epochs from `side-exclusions.json` without touching
+ * `manifest.exclusionEpoch`, so side Forget never cancels unrelated main Dreaming runs.
+ */
+export async function readSideExclusionEpochsMap(
+  stateDir: string,
+  bindingId: string,
+): Promise<ReadonlyMap<string, number> | null> {
+  if (!isUuid(bindingId)) return null;
+  try {
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+    const raw = await readPrivateFile(paths.sideExclusionsFile, {
+      maxBytes: MAX_EXCLUSIONS_BYTES,
+      privateMode: true,
+    });
+    const parsed = decodeSideExclusions(raw);
+    if (parsed.bindingId !== bindingId) return null;
+    return new Map(
+      (parsed.sideEpochs ?? []).map((entry) => [entry.threadId.toLowerCase(), entry.epoch]),
+    );
+  } catch (cause) {
+    if (isMissingFileError(cause)) return new Map();
+    return null;
   }
 }
 async function cleanupTmpInDir(dir: string): Promise<void> {
@@ -1175,7 +1241,7 @@ export function memoryVersionStore(stateDir: string) {
     return withBindingMemoryLock(stateDir, store.bindingId, () => writeClaimsUnlocked(store));
   }
 
-  async function readExclusions(bindingId: string): Promise<MemoryExclusionsStore> {
+  async function readMainExclusionsRaw(bindingId: string): Promise<MemoryExclusionsStore> {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
       const raw = await readPrivateFile(paths.exclusionsFile, {
@@ -1193,13 +1259,56 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function prepareExclusionsPayloadUnlocked(
-    store: MemoryExclusionsStore,
-  ): Promise<{ readonly payload: MemoryExclusionsStore; readonly encoded: string }> {
-    const seenContent = new Set<string>();
-    const seenHandles = new Set<string>();
+  async function readSideExclusionsRaw(bindingId: string): Promise<SideMemoryExclusionsStore> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+      const raw = await readPrivateFile(paths.sideExclusionsFile, {
+        maxBytes: MAX_EXCLUSIONS_BYTES,
+        privateMode: true,
+      });
+      const parsed = decodeSideExclusions(raw);
+      if (parsed.bindingId !== bindingId) {
+        throw new AssistantFileError({
+          message: "Side memory exclusions belong to another binding.",
+        });
+      }
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause))
+        return { version: 1, bindingId, sideEpochs: [], exclusions: [] };
+      throw cause;
+    }
+  }
+
+  async function readExclusions(bindingId: string): Promise<MemoryExclusionsStore> {
+    const [main, side] = await Promise.all([
+      readMainExclusionsRaw(bindingId),
+      readSideExclusionsRaw(bindingId),
+    ]);
+    return {
+      version: 1,
+      bindingId,
+      exclusions: [...main.exclusions, ...side.exclusions],
+    };
+  }
+
+  function dedupeScopedExclusions(
+    entries: readonly MemoryExclusionEntry[],
+  ): MemoryExclusionEntry[] {
+    const seenContentByScope = new Map<string, Set<string>>();
+    const seenHandlesByScope = new Map<string, Set<string>>();
     const deduped: MemoryExclusionEntry[] = [];
-    for (const entry of store.exclusions) {
+    for (const entry of entries) {
+      let seenContent = seenContentByScope.get(entry.scopeKey);
+      if (!seenContent) {
+        seenContent = new Set<string>();
+        seenContentByScope.set(entry.scopeKey, seenContent);
+      }
+      let seenHandles = seenHandlesByScope.get(entry.scopeKey);
+      if (!seenHandles) {
+        seenHandles = new Set<string>();
+        seenHandlesByScope.set(entry.scopeKey, seenHandles);
+      }
       const keyC = entry.contentHash;
       const keyH = entry.sourceHandleHash;
       if (keyC && seenContent.has(keyC) && (!keyH || seenHandles.has(keyH))) continue;
@@ -1208,9 +1317,29 @@ export function memoryVersionStore(stateDir: string) {
       if (keyH) seenHandles.add(keyH);
       deduped.push(entry);
     }
+    return deduped;
+  }
 
-    let finalList = deduped;
-    if (finalList.length > MAX_EXCLUSIONS) {
+  async function prepareExclusionsPayloadsUnlocked(store: MemoryExclusionsStore): Promise<{
+    readonly mainPayload: MemoryExclusionsStore;
+    readonly mainEncoded: string;
+    readonly sidePayload: SideMemoryExclusionsStore;
+    readonly sideEncoded: string;
+    readonly hasSideData: boolean;
+  }> {
+    const bindingScope = `binding:${store.bindingId}`;
+    const mainRaw: MemoryExclusionEntry[] = [];
+    const sideRaw: MemoryExclusionEntry[] = [];
+    for (const entry of store.exclusions) {
+      if (entry.scopeKey === bindingScope) {
+        mainRaw.push(entry);
+      } else {
+        sideRaw.push(entry);
+      }
+    }
+
+    let finalMain = dedupeScopedExclusions(mainRaw);
+    if (finalMain.length > MAX_EXCLUSIONS) {
       // Compute hashes present in retained versions so we NEVER drop a tombstone that protects rollback.
       const protectedContentHashes = new Set<string>();
       const manifest = await readManifestRaw(store.bindingId);
@@ -1226,7 +1355,7 @@ export function memoryVersionStore(stateDir: string) {
       }
       const protectedEntries: MemoryExclusionEntry[] = [];
       const optionalEntries: MemoryExclusionEntry[] = [];
-      for (const entry of finalList) {
+      for (const entry of finalMain) {
         if (
           entry.sourceHandleHash !== undefined ||
           (entry.contentHash !== undefined && protectedContentHashes.has(entry.contentHash))
@@ -1241,20 +1370,58 @@ export function memoryVersionStore(stateDir: string) {
           message: "Exclusion tombstone storage limit reached while retaining rollback protection.",
         });
       }
-      finalList = [
+      finalMain = [
         ...protectedEntries,
         ...optionalEntries.slice(0, MAX_EXCLUSIONS - protectedEntries.length),
       ];
     }
 
-    const payload: MemoryExclusionsStore = { ...store, exclusions: finalList };
-    const encoded = encodeExclusions(payload) + "\n";
-    if (Buffer.byteLength(encoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
+    let finalSide = dedupeScopedExclusions(sideRaw);
+    if (finalSide.length > MAX_EXCLUSIONS) {
+      const handleProtected = finalSide.filter((e) => e.sourceHandleHash !== undefined);
+      const optionalSide = finalSide.filter((e) => e.sourceHandleHash === undefined);
+      if (handleProtected.length > MAX_EXCLUSIONS) {
+        throw new AssistantFileError({
+          message: "Side exclusion tombstone storage limit reached.",
+        });
+      }
+      finalSide = [
+        ...handleProtected,
+        ...optionalSide.slice(0, MAX_EXCLUSIONS - handleProtected.length),
+      ];
+    }
+
+    const existingSide = await readSideExclusionsRaw(store.bindingId);
+    const mainPayload: MemoryExclusionsStore = {
+      version: 1,
+      bindingId: store.bindingId,
+      exclusions: finalMain,
+    };
+    const mainEncoded = encodeExclusions(mainPayload) + "\n";
+    if (Buffer.byteLength(mainEncoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
       throw new AssistantFileError({
         message: "Exclusion tombstone file exceeds maximum safe size.",
       });
     }
-    return { payload, encoded };
+
+    const sidePayload: SideMemoryExclusionsStore = {
+      version: 1,
+      bindingId: store.bindingId,
+      ...(existingSide.sideEpochs && existingSide.sideEpochs.length > 0
+        ? { sideEpochs: existingSide.sideEpochs }
+        : {}),
+      exclusions: finalSide,
+    };
+    const sideEncoded = encodeSideExclusions(sidePayload) + "\n";
+    if (Buffer.byteLength(sideEncoded, "utf8") > MAX_EXCLUSIONS_BYTES) {
+      throw new AssistantFileError({
+        message: "Side exclusion tombstone file exceeds maximum safe size.",
+      });
+    }
+    const hasSideData =
+      finalSide.length > 0 ||
+      (existingSide.sideEpochs !== undefined && existingSide.sideEpochs.length > 0);
+    return { mainPayload, mainEncoded, sidePayload, sideEncoded, hasSideData };
   }
 
   /**
@@ -1262,20 +1429,92 @@ export function memoryVersionStore(stateDir: string) {
    */
   async function validateExclusionsCapacity(store: MemoryExclusionsStore): Promise<void> {
     await withBindingMemoryLock(stateDir, store.bindingId, async () => {
-      await prepareExclusionsPayloadUnlocked(store);
+      await prepareExclusionsPayloadsUnlocked(store);
     });
   }
 
   /**
-   * Deduplicates tombstones and NEVER silently drops an exclusion that could still protect a
-   * retained version snapshot or active claim. Only compacts unreachable content hashes when
-   * over capacity, and fails closed if the hard storage ceiling would still be exceeded.
+   * Deduplicates tombstones per scope (`binding:<id>` vs `thread:<sideId>`) and writes binding-wide
+   * exclusions ONLY to `exclusions.json` (2.16.0 rollback-safe!) and side-chat exclusions ONLY to
+   * `side-exclusions.json`. Fails closed if capacity would be exceeded.
    */
   async function writeExclusions(store: MemoryExclusionsStore): Promise<void> {
     return withBindingMemoryLock(stateDir, store.bindingId, async () => {
       const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
-      const { encoded } = await prepareExclusionsPayloadUnlocked(store);
-      await replacePrivateFile(paths.exclusionsFile, encoded, { syncDir: true });
+      const { mainEncoded, sideEncoded, hasSideData } =
+        await prepareExclusionsPayloadsUnlocked(store);
+      await replacePrivateFile(paths.exclusionsFile, mainEncoded, { syncDir: true });
+      if (hasSideData) {
+        await replacePrivateFile(paths.sideExclusionsFile, sideEncoded, { syncDir: true });
+      }
+    });
+  }
+
+  async function bumpSideExclusionEpochUnlocked(
+    bindingId: string,
+    sideThreadId: string,
+  ): Promise<number> {
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
+    const current = await readSideExclusionsRaw(bindingId);
+    const targetLower = sideThreadId.toLowerCase();
+    const nextEpochs = [...(current.sideEpochs ?? [])];
+    const idx = nextEpochs.findIndex((entry) => entry.threadId.toLowerCase() === targetLower);
+    const nextEpoch = idx >= 0 ? nextEpochs[idx]!.epoch + 1 : 1;
+    if (idx >= 0) {
+      nextEpochs[idx] = { threadId: nextEpochs[idx]!.threadId, epoch: nextEpoch };
+    } else {
+      nextEpochs.unshift({ threadId: sideThreadId, epoch: nextEpoch });
+    }
+    const nextStore: SideMemoryExclusionsStore = {
+      ...current,
+      sideEpochs: nextEpochs.slice(0, 1024),
+    };
+    await replacePrivateFile(paths.sideExclusionsFile, encodeSideExclusions(nextStore) + "\n", {
+      syncDir: true,
+    });
+    return nextEpoch;
+  }
+
+  async function removeSideExclusions(bindingId: string, sideThreadId: string): Promise<void> {
+    return withBindingMemoryLock(stateDir, bindingId, async () => {
+      const targetScopeLower = `thread:${sideThreadId.toLowerCase()}`;
+      const targetTidLower = sideThreadId.toLowerCase();
+      const paths = memoryStatePaths(stateDir, bindingId);
+      const side = await readSideExclusionsRaw(bindingId);
+      const keptSide = side.exclusions.filter(
+        (entry) => entry.scopeKey.toLowerCase() !== targetScopeLower,
+      );
+      const keptEpochs = (side.sideEpochs ?? []).filter(
+        (entry) => entry.threadId.toLowerCase() !== targetTidLower,
+      );
+      if (
+        keptSide.length !== side.exclusions.length ||
+        keptEpochs.length !== (side.sideEpochs?.length ?? 0)
+      ) {
+        await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
+        const nextSide: SideMemoryExclusionsStore = {
+          version: 1,
+          bindingId,
+          ...(keptEpochs.length > 0 ? { sideEpochs: keptEpochs } : {}),
+          exclusions: keptSide,
+        };
+        await replacePrivateFile(paths.sideExclusionsFile, encodeSideExclusions(nextSide) + "\n", {
+          syncDir: true,
+        });
+      }
+      // Also strip any legacy thread-scoped entries if present in exclusions.json.
+      const main = await readMainExclusionsRaw(bindingId);
+      const keptMain = main.exclusions.filter(
+        (entry) => entry.scopeKey.toLowerCase() !== targetScopeLower,
+      );
+      if (keptMain.length !== main.exclusions.length) {
+        await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
+        await replacePrivateFile(
+          paths.exclusionsFile,
+          encodeExclusions({ ...main, exclusions: keptMain }) + "\n",
+          { syncDir: true },
+        );
+      }
     });
   }
 
@@ -1361,13 +1600,15 @@ export function memoryVersionStore(stateDir: string) {
 
   /**
    * Lists all retained raw historical version details (for Forget preview scanning).
+   * Missing version detail files return null from `readVersionRaw`, while non-ENOENT errors
+   * (permissions, corruption, symlinks) propagate cleanly instead of being silently skipped.
    */
   async function listRawVersions(bindingId: string): Promise<readonly PavraMemoryVersionDetail[]> {
     const manifest = await readManifestRaw(bindingId);
     if (!manifest || manifest.versions.length === 0) return [];
     const results: PavraMemoryVersionDetail[] = [];
     for (const summary of manifest.versions) {
-      const detail = await readVersionRaw(bindingId, summary.versionId).catch(() => null);
+      const detail = await readVersionRaw(bindingId, summary.versionId);
       if (detail) results.push(detail);
     }
     return results;
@@ -1389,9 +1630,10 @@ export function memoryVersionStore(stateDir: string) {
       .map((t) => t.trim().toLowerCase())
       .filter((t) => (CJK_RE.test(t) ? t.length >= 2 : t.length >= 3));
     let scrubbedVersions = 0;
+    let manifestChanged = false;
     const nextVersions: PavraMemoryVersionSummary[] = [];
     for (const summary of input.manifest.versions) {
-      const detail = await readVersionRaw(input.bindingId, summary.versionId).catch(() => null);
+      const detail = await readVersionRaw(input.bindingId, summary.versionId);
       let nextSummaryText = summary.summary;
       if (
         lowerTerms.some((term) => nextSummaryText.toLowerCase().includes(term)) ||
@@ -1400,6 +1642,10 @@ export function memoryVersionStore(stateDir: string) {
         nextSummaryText = "Memory snapshot (redacted after forget)";
       }
       if (!detail) {
+        if (nextSummaryText !== summary.summary) {
+          manifestChanged = true;
+          scrubbedVersions += 1;
+        }
         nextVersions.push({ ...summary, summary: nextSummaryText });
         continue;
       }
@@ -1407,6 +1653,7 @@ export function memoryVersionStore(stateDir: string) {
       const summaryChanged =
         nextSummaryText !== detail.summary || nextSummaryText !== summary.summary;
       if (filtered.removedCount > 0 || summaryChanged) {
+        manifestChanged = true;
         scrubbedVersions += 1;
         const nextContent = filtered.content;
         const nextRev = sha256Hex(nextContent);
@@ -1430,7 +1677,7 @@ export function memoryVersionStore(stateDir: string) {
         nextVersions.push(summary);
       }
     }
-    if (scrubbedVersions === 0) {
+    if (!manifestChanged) {
       return { manifest: input.manifest, scrubbedVersions: 0 };
     }
     const nextManifest: MemoryManifest = {
@@ -1445,6 +1692,12 @@ export function memoryVersionStore(stateDir: string) {
     return withBindingMemoryLock(stateDir, health.bindingId, async () => {
       const currentConfig = await readRetrievalConfig(health.bindingId);
       if ((currentConfig.configRevision ?? 0) !== health.configRevision) {
+        return false;
+      }
+      if (
+        currentConfig.configEpoch !== undefined &&
+        health.configEpoch !== currentConfig.configEpoch
+      ) {
         return false;
       }
       if (health.configEpoch !== undefined && currentConfig.configEpoch !== health.configEpoch) {
@@ -1832,6 +2085,8 @@ export function memoryVersionStore(stateDir: string) {
     readExclusions,
     validateExclusionsCapacity,
     writeExclusions,
+    bumpSideExclusionEpochUnlocked,
+    removeSideExclusions,
     readRetrievalConfig,
     readRetrievalConfigSafe,
     readRetrievalHealth,

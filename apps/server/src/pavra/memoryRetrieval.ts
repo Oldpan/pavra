@@ -749,15 +749,22 @@ function chunkTextForEmbedding(text: string): readonly string[] {
 
 function isDocumentExcluded(doc: RetrievalDocument, exclusions: ExclusionLookup): boolean {
   if (exclusions.contentHashes.has(fingerprintMemoryContent(doc.text))) return true;
-  if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(doc.ref))) return true;
+  if (
+    !/^memory:L\d+$/u.test(doc.ref) &&
+    exclusions.sourceHandleHashes.has(fingerprintSourceHandle(doc.ref))
+  ) {
+    return true;
+  }
   if (doc.canonicalHandles) {
     for (const handle of doc.canonicalHandles) {
+      if (/^memory:L\d+$/u.test(handle)) continue;
       if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle))) return true;
     }
   }
   if (doc.excludedTextVariants) {
     for (const variant of doc.excludedTextVariants) {
       if (exclusions.contentHashes.has(fingerprintMemoryContent(variant))) return true;
+      if (filterExcludedMemoryLines(variant, exclusions).removedCount > 0) return true;
     }
   }
   // Line-level scrub check catches multiline home notes, standing files, daily entries, and chat turns!
@@ -1272,6 +1279,21 @@ async function loadScopedMemoryDocuments(input: {
   }
 
   if (wants("chat_history") && input.chatHistory && input.chatHistory.length > 0) {
+    // Group snippets by (threadId, runId) so BOTH user prompt and assistant reply carry each
+    // other's handles and text variants — if EITHER half is forgotten before OR during retrieval,
+    // the entire exchange is blocked across lexical, hybrid, reindex, and get!
+    const runSiblings = new Map<string, ScopedChatHistorySnippet[]>();
+    for (const snippet of input.chatHistory) {
+      if (!snippet.runId) continue;
+      const runKey = `${snippet.threadId.toLowerCase()}\0${snippet.runId}`;
+      let list = runSiblings.get(runKey);
+      if (!list) {
+        list = [];
+        runSiblings.set(runKey, list);
+      }
+      list.push(snippet);
+    }
+
     for (const snippet of input.chatHistory) {
       // Enforce strict scope: side chats may ONLY search their own thread history.
       if (isSide && snippet.threadId !== threadId) continue;
@@ -1281,14 +1303,30 @@ async function loadScopedMemoryDocuments(input: {
           : buildExclusionLookup(exclusionsStore, snippet.threadId);
       const redactedText = redactSafe(snippet.text).trim();
       if (!redactedText) continue;
-      const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
-      if (
-        snippetExclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-        snippetExclusions.contentHashes.has(fingerprintMemoryContent(snippet.text)) ||
+      const siblings = snippet.runId
+        ? (runSiblings.get(`${snippet.threadId.toLowerCase()}\0${snippet.runId}`) ?? [snippet])
+        : [snippet];
+      const pairedHandles = Array.from(
+        new Set(
+          siblings.flatMap((sib) => [
+            `message:${sib.threadId}:${sib.messageId}`,
+            `chat:${sib.threadId}:${sib.messageId}`,
+          ]),
+        ),
+      );
+      const pairedTextVariants = Array.from(new Set(siblings.map((sib) => sib.text)));
+      const anyHalfExcluded =
+        pairedHandles.some((h) =>
+          snippetExclusions.sourceHandleHashes.has(fingerprintSourceHandle(h)),
+        ) ||
+        pairedTextVariants.some(
+          (t) =>
+            snippetExclusions.contentHashes.has(fingerprintMemoryContent(t)) ||
+            filterExcludedMemoryLines(t, snippetExclusions).removedCount > 0,
+        ) ||
         snippetExclusions.contentHashes.has(fingerprintMemoryContent(redactedText)) ||
-        filterExcludedMemoryLines(snippet.text, snippetExclusions).removedCount > 0 ||
-        filterExcludedMemoryLines(redactedText, snippetExclusions).removedCount > 0
-      ) {
+        filterExcludedMemoryLines(redactedText, snippetExclusions).removedCount > 0;
+      if (anyHalfExcluded) {
         continue;
       }
       docs.push({
@@ -1299,8 +1337,8 @@ async function loadScopedMemoryDocuments(input: {
         speaker: snippet.role === "user" ? "user" : "observed",
         salience: "low",
         originThreadId: snippet.threadId,
-        canonicalHandles: [msgHandle],
-        excludedTextVariants: [snippet.text],
+        canonicalHandles: pairedHandles,
+        excludedTextVariants: pairedTextVariants,
       });
     }
   }
@@ -1469,11 +1507,23 @@ async function ensureIndexedEmbeddings(input: {
         };
       }
       dim = vec.length;
+      const originThreadIds = Array.from(
+        new Set(
+          batch[i]!.docs.map((d) => d.originThreadId).filter(
+            (tid): tid is ThreadId => tid !== undefined,
+          ),
+        ),
+      ).slice(0, 16);
+      const sourceHandles = Array.from(
+        new Set(batch[i]!.docs.flatMap((d) => [d.ref, ...(d.canonicalHandles ?? [])])),
+      ).slice(0, 32);
       byHash.set(batch[i]!.contentHash, {
         contentHash: batch[i]!.contentHash,
         dim: vec.length,
         vectorB64: encodeFloat32Vector(vec),
         updatedAt: input.nowIso,
+        ...(originThreadIds.length > 0 ? { originThreadIds } : {}),
+        ...(sourceHandles.length > 0 ? { sourceHandles } : {}),
       });
     }
     dirty = true;
@@ -1633,7 +1683,7 @@ export async function reindexScopedMemory(input: {
     savedApiKeyOrigin: retrievalConfig.embedding.apiKeyOrigin,
   });
 
-  const { stats } = await ensureIndexedEmbeddings({
+  const { stale, dimMismatch, stats } = await ensureIndexedEmbeddings({
     stateDir: input.stateDir,
     binding: input.binding,
     callerThreadId: input.threadId,
@@ -1653,6 +1703,33 @@ export async function reindexScopedMemory(input: {
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
     ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
   });
+  if (dimMismatch) {
+    await store.writeRetrievalHealth({
+      version: 1,
+      bindingId: input.binding.id,
+      configRevision: retrievalConfig.configRevision ?? 0,
+      ...(retrievalConfig.configEpoch ? { configEpoch: retrievalConfig.configEpoch } : {}),
+      configFingerprint: retrievalConfigFingerprint(retrievalConfig),
+      degradedToLexical: true,
+      embeddingStatus: "degraded",
+      rerankStatus: "idle",
+      lastErrorCode: "invalid_payload",
+      lastError: "Embedding dimension changed; cache cleared for rebuild.",
+      updatedAt: nowIso,
+    });
+  } else if (!stale) {
+    await store.writeRetrievalHealth({
+      version: 1,
+      bindingId: input.binding.id,
+      configRevision: retrievalConfig.configRevision ?? 0,
+      ...(retrievalConfig.configEpoch ? { configEpoch: retrievalConfig.configEpoch } : {}),
+      configFingerprint: retrievalConfigFingerprint(retrievalConfig),
+      degradedToLexical: false,
+      embeddingStatus: "ok",
+      rerankStatus: "idle",
+      updatedAt: nowIso,
+    });
+  }
   return stats;
 }
 
@@ -1780,10 +1857,28 @@ export async function searchScopedMemory(input: {
   let embeddingStatus: "idle" | "ok" | "degraded" = "idle";
   let rerankStatus: "idle" | "ok" | "degraded" = "idle";
 
+  // Authorize live binding, pause state, and caller scope BEFORE making ANY outbound embedding
+  // or rerank HTTP request so unauthorized/retired sessions NEVER leak search queries!
+  const preAuth = await filterLiveAuthorizedDocs({
+    stateDir: input.stateDir,
+    binding: input.binding,
+    callerThreadId: input.threadId,
+    docs,
+    ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+    ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+  });
+  if (preAuth.paused) {
+    return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+  }
+  if (preAuth.invalidated) {
+    return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+  }
+  const authorizedDocs = preAuth.docs;
+
   // Full-corpus persistent dense retrieval: embed only missing chunks once, then embed query
   // (1 redacted string) and score 100% of authorized scoped documents via max-chunk cosine similarity.
   const denseScores = new Map<string, number>();
-  if (useEmbedding && docs.length > 0) {
+  if (useEmbedding && authorizedDocs.length > 0) {
     const bound = resolveOriginBoundApiKey({
       nextBaseUrl: retrievalConfig.embedding.baseUrl,
       savedBaseUrl: retrievalConfig.embedding.baseUrl,
@@ -1803,7 +1898,7 @@ export async function searchScopedMemory(input: {
             binding: input.binding,
             callerThreadId: input.threadId,
             endpoint,
-            docs,
+            docs: authorizedDocs,
             nowIso,
             fetchImpl,
             expectedExclusionEpoch: startExclusionEpoch,

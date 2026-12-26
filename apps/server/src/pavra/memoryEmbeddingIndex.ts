@@ -13,14 +13,20 @@ import {
 import { memoryStatePaths } from "./memoryVersioning.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
-const MAX_EMBEDDING_INDEX_BYTES = 48 * 1024 * 1024;
-const MAX_INDEX_ENTRIES = 8_000;
+const MAX_EMBEDDING_INDEX_BYTES = 96 * 1024 * 1024;
+const MAX_INDEX_ENTRIES = 20_000;
 
 const IndexedVectorEntrySchema = Schema.Struct({
   contentHash: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
   dim: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8_192 })),
   vectorB64: Schema.String.check(Schema.isMinLength(4), Schema.isMaxLength(64 * 1024)),
   updatedAt: Schema.String.check(Schema.isMaxLength(64)),
+  originThreadIds: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(160))).check(Schema.isMaxLength(16)),
+  ),
+  sourceHandles: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(320))).check(Schema.isMaxLength(32)),
+  ),
 });
 
 const StoredEmbeddingIndexSchema = Schema.Struct({
@@ -155,6 +161,9 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
       const boundedEntries = index.entries.slice(0, MAX_INDEX_ENTRIES);
       const bounded: StoredEmbeddingIndex = {
         ...index,
+        ...(index.activeIndexedEntries !== undefined
+          ? { activeIndexedEntries: Math.min(index.activeIndexedEntries, boundedEntries.length) }
+          : {}),
         entries: boundedEntries,
       };
       const encoded = encodeIndex(bounded) + "\n";
@@ -169,12 +178,35 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
   async function scrubContentHashes(
     bindingId: string,
     excludedHashes: ReadonlySet<string>,
+    options?: {
+      readonly sourceHandles?: ReadonlySet<string>;
+      readonly originThreadId?: string;
+    },
   ): Promise<number> {
-    if (excludedHashes.size === 0) return 0;
+    const hasHandles = Boolean(options?.sourceHandles && options.sourceHandles.size > 0);
+    const originLower = options?.originThreadId?.toLowerCase();
+    if (excludedHashes.size === 0 && !hasHandles && !originLower) return 0;
     return withBindingMemoryLock(stateDir, bindingId, async () => {
       const current = await read(bindingId);
       if (!current) return 0;
-      const kept = current.entries.filter((entry) => !excludedHashes.has(entry.contentHash));
+      const kept = current.entries.filter((entry) => {
+        if (excludedHashes.has(entry.contentHash)) return false;
+        if (
+          originLower &&
+          (!entry.originThreadIds ||
+            entry.originThreadIds.length === 0 ||
+            entry.originThreadIds.some((tid) => tid.toLowerCase() === originLower))
+        ) {
+          return false;
+        }
+        if (
+          hasHandles &&
+          entry.sourceHandles?.some((handle) => options!.sourceHandles!.has(handle))
+        ) {
+          return false;
+        }
+        return true;
+      });
       const removed = current.entries.length - kept.length;
       if (removed === 0) return 0;
       const filePath = await ensureIndexDirs(stateDir, bindingId, true);
@@ -207,7 +239,7 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
     const totalEntries = current.totalEntries ?? current.entries.length;
     const indexedEntries =
       current.activeIndexedEntries !== undefined
-        ? Math.min(current.activeIndexedEntries, totalEntries)
+        ? Math.min(current.activeIndexedEntries, current.entries.length, totalEntries)
         : Math.min(current.entries.length, totalEntries);
     return {
       indexedEntries,

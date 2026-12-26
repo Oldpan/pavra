@@ -2,7 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { PAVRA_ASSISTANT_PROJECT_PREFIX } from "@t3tools/contracts/pavraAssistant";
 import { PavraMemoryForgetPlan } from "@t3tools/contracts/pavraMemory";
 import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
@@ -30,6 +30,7 @@ import {
 import { conversationFile, pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import {
+  buildDreamingExtractionPrompt,
   buildDreamingSnapshot,
   commitDreamingPlan,
   consolidateDreamCandidates,
@@ -42,6 +43,7 @@ import {
   explainScopedClaims,
   getScopedMemoryRef,
   normalizeRerankScores,
+  reindexScopedMemory,
   searchScopedMemory,
   testRetrievalEndpoints,
   type RetrievalFetch,
@@ -3293,5 +3295,519 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           expect(pinAfter.pinnedThreadIds).toEqual([pin1, pin3, pin2]);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
+  );
+
+  it.effect(
+    "Astra Round 4 P0-1..5, P1-6..16, P2-17..21, P3-22: paired exchange Forget fence, pre-query auth, multiline daily/synthesis PEM, claim-by-ID memoryLine & claim-meta rollback, Dreaming polarity/question/value grounding, mixed batch & medical Feed filter, goal-result unlinking, orphan result Forget, and memory:L1 shift",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r4-" });
+        const home = assistantHome(stateDir, "personal");
+        const binding = yield* Effect.promise(async () =>
+          home.storeBinding({ ...(await home.initialize()), launched: true }),
+        );
+        const homeDir = home.directory(binding);
+        const nowIso = "2026-12-27T11:00:00.000Z";
+        const store = memoryVersionStore(stateDir);
+        const wsStore = assistantWorkspaceStore(stateDir);
+        const side = sideChatThreadId(NodeCrypto.randomUUID());
+        const ws0 = yield* Effect.promise(() => wsStore.read(binding));
+        yield* Effect.promise(() =>
+          wsStore.write(binding, {
+            ...ws0,
+            revision: ws0.revision + 1,
+            chats: [
+              {
+                threadId: side,
+                title: "Side R4",
+                spaceId: null,
+                archived: false,
+                updatedAt: nowIso,
+              },
+            ],
+          }),
+        );
+
+        // #1 & #2 & #10: Paired exchange Forget during rerank/lexical/get/reindex + pre-query live auth + side vector scrub
+        yield* Effect.promise(() =>
+          appendDailyMemoryEntry({
+            stateDir,
+            binding,
+            threadId: side,
+            observedAt: nowIso,
+            speaker: "user",
+            kind: "fact",
+            text: "Lakeside carbon workshop prompt",
+            handleKey: `message:${side}:u-r4`,
+          }),
+        );
+        const sidePlan = yield* Effect.promise(() =>
+          buildForgetPlan({
+            stateDir,
+            binding,
+            threadId: side,
+            sourceHandle: `message:${side}:u-r4`,
+            nowIso,
+          }),
+        );
+        const chatHistory = [
+          {
+            threadId: side,
+            messageId: "u-r4",
+            role: "user" as const,
+            text: "Lakeside carbon workshop prompt",
+            runId: "run-r4",
+            observedAt: nowIso,
+          },
+          {
+            threadId: side,
+            messageId: "a-r4",
+            role: "assistant" as const,
+            text: "Bring notebook to Lakeside carbon meeting",
+            runId: "run-r4",
+            observedAt: nowIso,
+          },
+        ];
+        const mockHttp = async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            input?: string[];
+            documents?: string[];
+          };
+          return Response.json(
+            body.input
+              ? { data: body.input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }
+              : {
+                  results: (body.documents ?? []).map((_, index) => ({
+                    index,
+                    relevance_score: 0.9,
+                  })),
+                },
+          );
+        };
+        yield* Effect.promise(() =>
+          store.writeRetrievalConfig({
+            version: 1,
+            bindingId: binding.id,
+            embedding: { enabled: true, baseUrl: "http://127.0.0.1:9991/v1", model: "embed" },
+            rerank: { enabled: true, baseUrl: "http://127.0.0.1:9992/v1", model: "rank" },
+            degradedToLexical: false,
+          }),
+        );
+        const unauthQueries: string[] = [];
+        yield* Effect.promise(() =>
+          searchScopedMemory({
+            stateDir,
+            binding,
+            threadId: side,
+            query: "UnauthorizedTerm",
+            chatHistory,
+            kinds: ["chat_history"],
+            isBindingLive: async () => false,
+            fetchImpl: async (url, init) => {
+              const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string[] };
+              if (body.input) unauthQueries.push(...body.input);
+              return mockHttp(url, init);
+            },
+          }),
+        );
+        expect(unauthQueries).toEqual([]);
+
+        const midForgetRes = yield* Effect.promise(() =>
+          searchScopedMemory({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            query: "Lakeside",
+            authorizedSideThreadIds: [side],
+            chatHistory,
+            kinds: ["chat_history"],
+            fetchImpl: async (url, init) => {
+              if (String(url).includes("rerank")) {
+                await executeForgetSweep({
+                  stateDir,
+                  binding,
+                  storedPlan: sidePlan,
+                  targetIds: sidePlan.targets.map((t) => t.targetId),
+                  nowIso,
+                });
+              }
+              return mockHttp(url, init);
+            },
+          }),
+        );
+        expect(midForgetRes.results).toEqual([]);
+        const getAfterForget = yield* Effect.promise(() =>
+          getScopedMemoryRef({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            ref: `chat:${side}:a-r4`,
+            authorizedSideThreadIds: [side],
+            chatHistory,
+          }),
+        );
+        expect(getAfterForget.found).toBe(false);
+
+        // #4: Multiline PEM in daily log & truncated ALIGNMENT_SYNTHESIS.md redacted before split/slice
+        const pem = (tag: string) =>
+          `-----BEGIN PRIVATE KEY-----\n${tag}\n${"X".repeat(550)}\n-----END PRIVATE KEY-----`;
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(homeDir, "memory"), { recursive: true, mode: 0o700 });
+          await NodeFSP.writeFile(
+            NodePath.join(homeDir, "memory", "2026-12-27.md"),
+            `# 2026-12-27\n${pem("DailySecretTag")}\n`,
+            { mode: 0o600 },
+          );
+          await NodeFSP.mkdir(NodePath.join(homeDir, "dreams", "alignment", "derived"), {
+            recursive: true,
+            mode: 0o700,
+          });
+          await NodeFSP.writeFile(
+            NodePath.join(homeDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md"),
+            `${"A".repeat(2300)}\n${pem("SynthSecretTag")}\n`,
+            { mode: 0o600 },
+          );
+        });
+        const ctxSec = yield* assistantTurnContext({
+          thread: { id: binding.threadId, projectId: binding.projectId, worktreePath: null },
+          cwd: homeDir,
+          stateDir,
+        });
+        expect(ctxSec).not.toContain("SynthSecretTag");
+        const sentToEmbed: string[] = [];
+        yield* Effect.promise(() =>
+          reindexScopedMemory({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            nowIso,
+            fetchImpl: async (url, init) => {
+              const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string[] };
+              if (body.input) sentToEmbed.push(...body.input);
+              return mockHttp(url, init);
+            },
+          }),
+        );
+        expect(sentToEmbed.join("\n")).not.toContain("DailySecretTag");
+        expect(sentToEmbed.join("\n")).not.toContain("SynthSecretTag");
+
+        // #5 & #14 & #21: Claim-by-ID forgets linked memoryLine, Dreaming omits expired lines, and memory:L1 deletion doesn't hide surviving L2
+        const expClaimId = NodeCrypto.randomUUID();
+        yield* Effect.promise(async () => {
+          await store.writeClaims({
+            version: 1,
+            bindingId: binding.id,
+            claims: [
+              {
+                claimId: expClaimId,
+                kind: "preference",
+                salience: "high",
+                confidence: 0.9,
+                speaker: "user",
+                text: "Temporarily commuting via ExpressTrain until Dec 20",
+                memoryLine: "- Use ExpressTrain service",
+                evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                status: "active",
+                validUntil: "2026-12-20T00:00:00.000Z",
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+            ],
+          });
+          const curDisk = await store.readDiskMemory(binding);
+          await store.commitMemoryWrite({
+            binding,
+            baseRevision: curDisk.revision,
+            content: "- DeletePosFirst\n- Use ExpressTrain service\n- KeepPosSurviving",
+            actor: "user",
+            summary: "Seed memory lines",
+            nowIso,
+          });
+        });
+        const dreamSnap = yield* Effect.promise(() =>
+          buildDreamingSnapshot({
+            stateDir,
+            binding,
+            mainThreadId: binding.threadId,
+            exchanges: [
+              {
+                request: {
+                  threadId: binding.threadId,
+                  messageId: "m-d1",
+                  text: "I prefer working in the garden.",
+                  updatedAt: nowIso,
+                },
+                answer: {
+                  threadId: binding.threadId,
+                  messageId: "a-d1",
+                  text: "Noted.",
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+            nowIso,
+          }),
+        );
+        expect(buildDreamingExtractionPrompt(dreamSnap!)).not.toContain("ExpressTrain");
+
+        const claimPlan = yield* Effect.promise(() =>
+          buildForgetPlan({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            claimId: expClaimId,
+            nowIso,
+          }),
+        );
+        yield* Effect.promise(() =>
+          executeForgetSweep({
+            stateDir,
+            binding,
+            storedPlan: claimPlan,
+            targetIds: claimPlan.targets.map((t) => t.targetId),
+            nowIso,
+          }),
+        );
+        expect((yield* Effect.promise(() => store.readDiskMemory(binding))).content).not.toContain(
+          "ExpressTrain",
+        );
+
+        const posPlan = yield* Effect.promise(() =>
+          buildForgetPlan({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            sourceHandle: "memory:L1",
+            nowIso,
+          }),
+        );
+        yield* Effect.promise(() =>
+          executeForgetSweep({
+            stateDir,
+            binding,
+            storedPlan: posPlan,
+            targetIds: posPlan.targets.map((t) => t.targetId),
+            nowIso,
+          }),
+        );
+        const posSearch = yield* Effect.promise(() =>
+          searchScopedMemory({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            query: "KeepPosSurviving",
+            nowIso,
+          }),
+        );
+        expect(posSearch.results.length).toBeGreaterThanOrEqual(1);
+
+        // #13: Dreaming rejects interrogative questions, negated polarity flips, and invented values
+        for (const [u, a, n] of [
+          [
+            "Do I prefer cinnamon coffee brewing methods?",
+            "I do not know.",
+            "I prefer cinnamon coffee brewing methods",
+          ],
+          ["I never use cinnamon in drip coffee.", "Understood.", "I use cinnamon in drip coffee"],
+          [
+            "I prefer dark roast Colombian coffee.",
+            "Understood.",
+            "I prefer dark roast Colombian coffee with cinnamon",
+          ],
+        ] as const) {
+          const snap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding,
+              mainThreadId: binding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: "u-g",
+                    text: u,
+                    updatedAt: nowIso,
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: "a-g",
+                    text: a,
+                    updatedAt: nowIso,
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          const cands = parseDreamCandidates(snap!, [
+            {
+              index: 0,
+              note: n,
+              headline: "preference|high|0.9|user",
+              update: n,
+              idea: "",
+              reason: "",
+            },
+          ]);
+          expect(cands[0]?.requiresHumanReview).toBe(true);
+        }
+
+        // #11 & #20: Sensitive third-party medical disclosures blocked while sibling safe topic publishes
+        const conv = yield* Effect.promise(() =>
+          conversationFile(stateDir, binding, binding.threadId).read(),
+        );
+        for (const sensitive of [
+          "Alice has HIV",
+          "Alice has leukemia",
+          "张三，患白血病，正在化疗",
+          "Jane Smith is pregnant",
+        ]) {
+          const blocked = digestBatch(
+            conv,
+            [
+              {
+                request: {
+                  threadId: binding.threadId,
+                  messageId: "u-s",
+                  text: sensitive,
+                  updatedAt: nowIso,
+                },
+                answer: {
+                  threadId: binding.threadId,
+                  messageId: "a-s",
+                  text: "Noted.",
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+            0,
+            null,
+            { feedOnly: true },
+          );
+          expect(blocked).toBeNull();
+        }
+        const mixedPairs = [
+          {
+            request: {
+              threadId: binding.threadId,
+              messageId: "u-m0",
+              text: "王明患有哮喘",
+              updatedAt: nowIso,
+            },
+            answer: {
+              threadId: binding.threadId,
+              messageId: "a-m0",
+              text: "Noted.",
+              updatedAt: nowIso,
+            },
+          },
+          {
+            request: {
+              threadId: binding.threadId,
+              messageId: "u-m1",
+              text: "Latest telescope sensor research",
+              updatedAt: nowIso,
+            },
+            answer: {
+              threadId: binding.threadId,
+              messageId: "a-m1",
+              text: "Great topic.",
+              updatedAt: nowIso,
+            },
+          },
+        ];
+        const mixedBatch = digestBatch(conv, mixedPairs, 0, null, { feedOnly: true });
+        expect(mixedBatch).not.toBeNull();
+        const mixedConv = appendDigests(
+          conv,
+          mixedPairs,
+          mixedBatch!.match([
+            {
+              index: 1,
+              note: "",
+              headline: "New telescope sensor advances",
+              update: "Improved optical clarity for sky surveys.",
+              idea: "",
+              reason: "",
+            },
+          ]),
+          nowIso,
+          nowIso,
+          { feedOnly: true, editorialBoundary: true },
+        );
+        expect(mixedConv.feed.length).toBe(1);
+
+        // #6 & #8: Forgetting a goal unlinks retained results cleanly, and orphaned side results are forgettable by main
+        const gId = NodeCrypto.randomUUID();
+        const retiredSide = sideChatThreadId(NodeCrypto.randomUUID());
+        const ws1 = yield* Effect.promise(() => wsStore.read(binding));
+        yield* Effect.promise(() =>
+          wsStore.write(binding, {
+            ...ws1,
+            revision: ws1.revision + 1,
+            goals: [
+              {
+                id: gId,
+                title: "Quarterly study program",
+                detail: "",
+                spaceId: null,
+                completed: false,
+                source: null,
+                updatedAt: nowIso,
+              },
+            ],
+            results: [
+              {
+                id: taskKey("message", retiredSide, "m-res", ""),
+                threadId: retiredSide,
+                source: {
+                  kind: "message",
+                  threadId: retiredSide,
+                  messageId: "m-res",
+                  itemId: TurnItemId.make("i-res"),
+                },
+                kind: "message",
+                title: "Saved work",
+                preview: "OrchidOrphanResult",
+                goalId: gId,
+                updatedAt: nowIso,
+              },
+            ],
+          }),
+        );
+        const goalPlan = yield* Effect.promise(() =>
+          buildForgetPlan({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            sourceHandle: `goal:${gId}`,
+            nowIso,
+          }),
+        );
+        const goalSweep = yield* Effect.promise(() =>
+          executeForgetSweep({
+            stateDir,
+            binding,
+            storedPlan: goalPlan,
+            targetIds: goalPlan.targets.map((t) => t.targetId),
+            nowIso,
+          }),
+        );
+        expect(goalSweep.removedSharedSummaries).toBe(1);
+        const wsAfterGoal = yield* Effect.promise(() => wsStore.read(binding));
+        expect(wsAfterGoal.results?.[0]?.goalId).toBeNull();
+
+        const orphanPlan = yield* Effect.promise(() =>
+          buildForgetPlan({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            query: "OrchidOrphanResult",
+            nowIso,
+          }),
+        );
+        expect(orphanPlan.targets.length).toBe(1);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -92,7 +92,11 @@ export function feedBriefFile(stateDir: string, binding: Binding, threadId: Thre
       await replacePrivateFile(filePath, raw, { syncDir: true });
     },
     async remove(): Promise<void> {
-      await NodeFSP.rm(filePath, { force: true }).catch(() => {});
+      try {
+        await NodeFSP.unlink(filePath);
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
     },
   };
 }

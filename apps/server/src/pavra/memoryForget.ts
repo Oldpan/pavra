@@ -29,6 +29,7 @@ import { pruneTrackingForGoalChange } from "./goalChecks.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
+import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import {
   canonicalEvidenceHandleKey,
   fingerprintMemoryContent,
@@ -272,18 +273,23 @@ export async function buildForgetPlan(input: {
   const homeNoteRevisions: Record<string, string> = {};
 
   if (scope === "main" && manifest && claimsStore && workspace) {
-    // 1. Scan MEMORY.md lines (supports query, targetClaim text, AND direct `memory:L<n>` handle!)
+    const targetClaimMemoryLineHash = targetClaim?.memoryLine
+      ? fingerprintMemoryContent(targetClaim.memoryLine)
+      : null;
+    // 1. Scan MEMORY.md lines (supports query, targetClaim text + linked memoryLine, AND direct `memory:L<n>` handle!)
     const memLines = diskMemory.content.split(/\r\n?|\n/u);
     for (let i = 0; i < memLines.length; i += 1) {
       const rawLine = memLines[i]!;
       const line = rawLine.trim();
       if (!line) continue;
       const lineHandle = `memory:L${i + 1}`;
+      const lineHash = fingerprintMemoryContent(line);
       const hit =
         effectiveHandles.has(lineHandle) ||
         (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
         (targetClaim &&
-          fingerprintMemoryContent(line) === fingerprintMemoryContent(targetClaim.text));
+          (lineHash === fingerprintMemoryContent(targetClaim.text) ||
+            (targetClaimMemoryLineHash !== null && lineHash === targetClaimMemoryLineHash)));
       if (hit) {
         push({
           targetId: `memory_line:${i + 1}`,
@@ -291,7 +297,7 @@ export async function buildForgetPlan(input: {
           label: `MEMORY.md:${i + 1}`,
           excerpt: line.slice(0, 400),
           sourceHandle: lineHandle,
-          contentHash: fingerprintMemoryContent(line),
+          contentHash: lineHash,
           memoryLineIndex: i,
           expectedLineText: rawLine,
         });
@@ -313,7 +319,9 @@ export async function buildForgetPlan(input: {
         if (seenVersionHashes.has(hash)) continue;
         const hit =
           (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-          (targetClaim && hash === fingerprintMemoryContent(targetClaim.text));
+          (targetClaim &&
+            (hash === fingerprintMemoryContent(targetClaim.text) ||
+              (targetClaimMemoryLineHash !== null && hash === targetClaimMemoryLineHash)));
         if (hit) {
           seenVersionHashes.add(hash);
           push({
@@ -575,8 +583,9 @@ export async function buildForgetPlan(input: {
         });
       }
     }
-    // 4b. Scan derived Feed briefs & Ideas in scoped conversations (including private editorial
-    // provenance links back to BOTH originating request and answer messages!).
+    // 4b. Scan derived Feed briefs & Ideas in scoped conversations (reconciling any crash-pending
+    // edition provenance first, and failing closed if taste provenance is unreadable!).
+    await proactiveEditionsStore(stateDir, binding, conv.threadId).read(conv.sequence);
     const taste = await feedTasteFile(stateDir, binding, conv.threadId).read();
     const provenanceByItemId = new Map(
       (taste.editorialProvenance ?? []).map((row) => [row.itemId, row] as const),
@@ -720,7 +729,7 @@ export async function buildForgetPlan(input: {
   }
   if (workspace.results) {
     for (const item of workspace.results) {
-      if (!convThreadIds.has(item.threadId)) continue;
+      if (scope === "side" && item.threadId !== threadId) continue;
       const rawText = item.preview ? `${item.title}: ${item.preview}` : item.title;
       const resRef = `result:${item.id}`;
       const hit =
@@ -819,6 +828,142 @@ export async function executeForgetSweep(input: {
     throw stalePreviewError("One or more selected forget targets do not match this preview.");
   }
 
+  const savedExcerptTargets = selected.filter(
+    (t) => t.workspaceSavedRef !== undefined && storedPlan.scope === "main",
+  );
+  const goalTargets = selected.filter(
+    (t) => t.workspaceGoalId !== undefined && storedPlan.scope === "main",
+  );
+  const resultTargets = selected.filter(
+    (t) =>
+      t.workspaceResultId !== undefined &&
+      t.workspaceResultThreadId !== undefined &&
+      (storedPlan.scope === "main" || t.workspaceResultThreadId === storedPlan.threadId),
+  );
+  const savedRefsToRemove = new Set(savedExcerptTargets.map((t) => t.workspaceSavedRef!));
+  const goalIdsToRemove = new Set(goalTargets.map((t) => t.workspaceGoalId!));
+  const resultIdsByThread = new Map<ThreadId, Set<string>>();
+  for (const target of resultTargets) {
+    let set = resultIdsByThread.get(target.workspaceResultThreadId!);
+    if (!set) {
+      set = new Set();
+      resultIdsByThread.set(target.workspaceResultThreadId!, set);
+    }
+    set.add(target.workspaceResultId!);
+  }
+  const hasWorkspaceTargets =
+    savedRefsToRemove.size > 0 || goalIdsToRemove.size > 0 || resultIdsByThread.size > 0;
+
+  // Execute workspace mutations BEFORE acquiring `withBindingMemoryLock` so the global lock
+  // ordering is strictly `PavraAssistant.serial -> withBindingMemoryLock` (eliminating lock
+  // inversion deadlocks with concurrent `deleteChat` / recovery!).
+  let workspaceRemovedShared = 0;
+  let workspaceRemovedPrivate = 0;
+  if (hasWorkspaceTargets) {
+    const wsStore = assistantWorkspaceStore(stateDir);
+    const liveWorkspace = await wsStore.read(binding);
+    if (
+      storedPlan.workspaceRevision !== undefined &&
+      liveWorkspace.revision !== storedPlan.workspaceRevision
+    ) {
+      throw stalePreviewError("Workspace items changed since preview.");
+    }
+    const existingSavedRefs = new Map(
+      liveWorkspace.saved.map((item) => [stableSavedExcerptRef(item.source, item.text), item]),
+    );
+    for (const target of savedExcerptTargets) {
+      if (!existingSavedRefs.has(target.workspaceSavedRef!)) {
+        throw stalePreviewError("A selected saved excerpt was already removed.");
+      }
+    }
+    const existingGoals = new Map(liveWorkspace.goals.map((g) => [g.id, g] as const));
+    for (const target of goalTargets) {
+      const currentGoal = existingGoals.get(target.workspaceGoalId!);
+      if (!currentGoal) {
+        throw stalePreviewError("A selected goal was already removed.");
+      }
+      const rawText = currentGoal.detail
+        ? `${currentGoal.title}: ${currentGoal.detail}`
+        : currentGoal.title;
+      if (fingerprintMemoryContent(rawText) !== target.contentHash) {
+        throw stalePreviewError("A selected goal changed since preview.");
+      }
+    }
+    const existingResults = new Map(
+      (liveWorkspace.results ?? []).map((r) => [`${r.threadId}:${r.id}`, r] as const),
+    );
+    for (const target of resultTargets) {
+      const currentResult = existingResults.get(
+        `${target.workspaceResultThreadId!}:${target.workspaceResultId!}`,
+      );
+      if (!currentResult) {
+        throw stalePreviewError("A selected saved result was already removed.");
+      }
+      const rawText = currentResult.preview
+        ? `${currentResult.title}: ${currentResult.preview}`
+        : currentResult.title;
+      if (fingerprintMemoryContent(rawText) !== target.contentHash) {
+        throw stalePreviewError("A selected saved result changed since preview.");
+      }
+    }
+
+    if (input.removeWorkspaceTargets) {
+      const wsRes = await input.removeWorkspaceTargets({
+        savedRefs: savedRefsToRemove,
+        goalIds: goalIdsToRemove,
+        resultIdsByThread,
+        expectedWorkspaceRevision: storedPlan.workspaceRevision ?? liveWorkspace.revision,
+      });
+      workspaceRemovedShared = wsRes.removedSaved + wsRes.removedGoals;
+      workspaceRemovedPrivate = wsRes.removedResults;
+    } else {
+      const keptSaved = liveWorkspace.saved.filter(
+        (item) => !savedRefsToRemove.has(stableSavedExcerptRef(item.source, item.text)),
+      );
+      const removedSaved = liveWorkspace.saved.length - keptSaved.length;
+      const keptGoals = liveWorkspace.goals
+        .filter((g) => !goalIdsToRemove.has(g.id))
+        .map((g) => {
+          if (!g.parentId || !goalIdsToRemove.has(g.parentId)) return g;
+          const { parentId: _detached, ...rest } = g;
+          return { ...rest, updatedAt: nowIso };
+        });
+      const removedGoals = liveWorkspace.goals.length - keptGoals.length;
+      const currentResults = liveWorkspace.results ?? [];
+      const keptResults = currentResults
+        .filter((item) => !(resultIdsByThread.get(item.threadId)?.has(item.id) ?? false))
+        .map((row) =>
+          row.goalId && goalIdsToRemove.has(row.goalId) ? { ...row, goalId: null } : row,
+        );
+      const removedResults = currentResults.length - keptResults.length;
+      if (removedSaved > 0 || removedGoals > 0 || removedResults > 0) {
+        let nextTracking = liveWorkspace.tracking;
+        for (const goalId of goalIdsToRemove) {
+          nextTracking = pruneTrackingForGoalChange(nextTracking, {
+            action: "removeGoal",
+            id: goalId,
+          });
+        }
+        await wsStore.write(binding, {
+          ...liveWorkspace,
+          revision: liveWorkspace.revision + 1,
+          saved: keptSaved,
+          goals: keptGoals,
+          ...(liveWorkspace.results !== undefined ? { results: keptResults } : {}),
+          ...(nextTracking !== undefined ? { tracking: nextTracking } : {}),
+        });
+        if (removedGoals > 0) {
+          const meta = goalMetaStore(stateDir);
+          for (const goalId of goalIdsToRemove) {
+            await meta.remove(binding.id, goalId);
+          }
+        }
+        workspaceRemovedShared = removedSaved + removedGoals;
+        workspaceRemovedPrivate = removedResults;
+      }
+    }
+  }
+
   return withBindingMemoryLock(stateDir, binding.id, async () => {
     const store = memoryVersionStore(stateDir);
 
@@ -872,18 +1017,6 @@ export async function executeForgetSweep(input: {
         t.locationKind === "shared_summary" &&
         t.sharedSummaryId !== undefined &&
         storedPlan.scope === "main",
-    );
-    const savedExcerptTargets = selected.filter(
-      (t) => t.workspaceSavedRef !== undefined && storedPlan.scope === "main",
-    );
-    const goalTargets = selected.filter(
-      (t) => t.workspaceGoalId !== undefined && storedPlan.scope === "main",
-    );
-    const resultTargets = selected.filter(
-      (t) =>
-        t.workspaceResultId !== undefined &&
-        t.workspaceResultThreadId !== undefined &&
-        (storedPlan.scope === "main" || t.workspaceResultThreadId === storedPlan.threadId),
     );
     const conflictTargets = selected.filter(
       (t) =>
@@ -1103,67 +1236,6 @@ export async function executeForgetSweep(input: {
       }
     }
 
-    const savedRefsToRemove = new Set(savedExcerptTargets.map((t) => t.workspaceSavedRef!));
-    const goalIdsToRemove = new Set(goalTargets.map((t) => t.workspaceGoalId!));
-    const resultIdsByThread = new Map<ThreadId, Set<string>>();
-    for (const target of resultTargets) {
-      let set = resultIdsByThread.get(target.workspaceResultThreadId!);
-      if (!set) {
-        set = new Set();
-        resultIdsByThread.set(target.workspaceResultThreadId!, set);
-      }
-      set.add(target.workspaceResultId!);
-    }
-    const hasWorkspaceTargets =
-      savedRefsToRemove.size > 0 || goalIdsToRemove.size > 0 || resultIdsByThread.size > 0;
-    if (hasWorkspaceTargets) {
-      const liveWorkspace = await assistantWorkspaceStore(stateDir).read(binding);
-      if (
-        storedPlan.workspaceRevision !== undefined &&
-        liveWorkspace.revision !== storedPlan.workspaceRevision
-      ) {
-        throw stalePreviewError("Workspace items changed since preview.");
-      }
-      const existingSavedRefs = new Set(
-        liveWorkspace.saved.map((item) => stableSavedExcerptRef(item.source, item.text)),
-      );
-      for (const ref of savedRefsToRemove) {
-        if (!existingSavedRefs.has(ref)) {
-          throw stalePreviewError("A selected saved excerpt was already removed.");
-        }
-      }
-      const existingGoals = new Map(liveWorkspace.goals.map((g) => [g.id, g] as const));
-      for (const target of goalTargets) {
-        const currentGoal = existingGoals.get(target.workspaceGoalId!);
-        if (!currentGoal) {
-          throw stalePreviewError("A selected goal was already removed.");
-        }
-        const rawText = currentGoal.detail
-          ? `${currentGoal.title}: ${currentGoal.detail}`
-          : currentGoal.title;
-        if (fingerprintMemoryContent(rawText) !== target.contentHash) {
-          throw stalePreviewError("A selected goal changed since preview.");
-        }
-      }
-      const existingResults = new Map(
-        (liveWorkspace.results ?? []).map((r) => [`${r.threadId}:${r.id}`, r] as const),
-      );
-      for (const target of resultTargets) {
-        const currentResult = existingResults.get(
-          `${target.workspaceResultThreadId!}:${target.workspaceResultId!}`,
-        );
-        if (!currentResult) {
-          throw stalePreviewError("A selected saved result was already removed.");
-        }
-        const rawText = currentResult.preview
-          ? `${currentResult.title}: ${currentResult.preview}`
-          : currentResult.title;
-        if (fingerprintMemoryContent(rawText) !== target.contentHash) {
-          throw stalePreviewError("A selected saved result changed since preview.");
-        }
-      }
-    }
-
     // Pre-compute scoped exclusion tombstones and validate capacity BEFORE mutating files.
     // Side-chat Forget creates conversation-scoped tombstones (`thread:<sideId>`) so it never
     // alters main memory; main Forget uses binding-wide tombstones (`binding:<id>`).
@@ -1184,8 +1256,14 @@ export async function executeForgetSweep(input: {
 
     for (const target of selected) {
       const handles = new Set<string>();
-      if (target.sourceHandle) handles.add(target.sourceHandle);
-      for (const h of target.extraSourceHandles ?? []) handles.add(h);
+      // Never persist mutable positional handles like `memory:L1` into exclusions.json because
+      // deleting line 1 shifts surviving line 2 into L1; rely on exact contentHash for MEMORY.md!
+      if (target.sourceHandle && !/^memory:L\d+$/u.test(target.sourceHandle)) {
+        handles.add(target.sourceHandle);
+      }
+      for (const h of target.extraSourceHandles ?? []) {
+        if (!/^memory:L\d+$/u.test(h)) handles.add(h);
+      }
 
       if (!seenContent.has(target.contentHash)) {
         seenContent.add(target.contentHash);
@@ -1195,6 +1273,23 @@ export async function executeForgetSweep(input: {
           contentHash: target.contentHash,
           createdAt: nowIso,
         });
+      }
+      // If forgetting a claim that has a linked `memoryLine`, also tombstone the linked bullet
+      // content hash so deleting the claim record can NEVER resurrect an expired or active bullet!
+      if (target.claimId) {
+        const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
+        if (matchedClaim?.memoryLine) {
+          const lineHash = fingerprintMemoryContent(matchedClaim.memoryLine);
+          if (!seenContent.has(lineHash)) {
+            seenContent.add(lineHash);
+            newExclusions.push({
+              id: NodeCrypto.randomUUID(),
+              scopeKey: exclusionScopeKey,
+              contentHash: lineHash,
+              createdAt: nowIso,
+            });
+          }
+        }
       }
       for (const rawHandle of handles) {
         const hash = fingerprintSourceHandle(rawHandle);
@@ -1218,8 +1313,8 @@ export async function executeForgetSweep(input: {
 
     // 1. Execute journal/shared-summary mutation via PavraJournalService (when supplied) before
     // recording exclusions if it can still fail on sequence conflict under the journal lock.
-    let removedPrivateNotes = 0;
-    let removedSharedSummaries = 0;
+    let removedPrivateNotes = workspaceRemovedPrivate;
+    let removedSharedSummaries = workspaceRemovedShared;
     if (allJournalThreads.size > 0 || sharedIds.size > 0) {
       if (input.removeJournalTargets) {
         const journalRes = await input.removeJournalTargets({
@@ -1309,71 +1404,6 @@ export async function executeForgetSweep(input: {
             ...(nextProv !== undefined ? { editorialProvenance: nextProv } : {}),
             updatedAt: nowIso,
           });
-        }
-      }
-    }
-
-    // 1b. Execute workspace saved excerpt / goal / result removal.
-    if (hasWorkspaceTargets) {
-      if (input.removeWorkspaceTargets) {
-        const wsRes = await input.removeWorkspaceTargets({
-          savedRefs: savedRefsToRemove,
-          goalIds: goalIdsToRemove,
-          resultIdsByThread,
-          expectedWorkspaceRevision: storedPlan.workspaceRevision ?? 0,
-        });
-        removedSharedSummaries += wsRes.removedSaved + wsRes.removedGoals;
-        removedPrivateNotes += wsRes.removedResults;
-      } else {
-        const wsStore = assistantWorkspaceStore(stateDir);
-        const liveWorkspace = await wsStore.read(binding);
-        if (
-          storedPlan.workspaceRevision !== undefined &&
-          liveWorkspace.revision !== storedPlan.workspaceRevision
-        ) {
-          throw stalePreviewError("Workspace items changed since preview.");
-        }
-        const keptSaved = liveWorkspace.saved.filter(
-          (item) => !savedRefsToRemove.has(stableSavedExcerptRef(item.source, item.text)),
-        );
-        const removedSaved = liveWorkspace.saved.length - keptSaved.length;
-        const keptGoals = liveWorkspace.goals
-          .filter((g) => !goalIdsToRemove.has(g.id))
-          .map((g) => {
-            if (!g.parentId || !goalIdsToRemove.has(g.parentId)) return g;
-            const { parentId: _detached, ...rest } = g;
-            return { ...rest, updatedAt: nowIso };
-          });
-        const removedGoals = liveWorkspace.goals.length - keptGoals.length;
-        const currentResults = liveWorkspace.results ?? [];
-        const keptResults = currentResults.filter(
-          (item) => !(resultIdsByThread.get(item.threadId)?.has(item.id) ?? false),
-        );
-        const removedResults = currentResults.length - keptResults.length;
-        if (removedSaved > 0 || removedGoals > 0 || removedResults > 0) {
-          let nextTracking = liveWorkspace.tracking;
-          for (const goalId of goalIdsToRemove) {
-            nextTracking = pruneTrackingForGoalChange(nextTracking, {
-              action: "removeGoal",
-              id: goalId,
-            });
-          }
-          await wsStore.write(binding, {
-            ...liveWorkspace,
-            revision: liveWorkspace.revision + 1,
-            saved: keptSaved,
-            goals: keptGoals,
-            ...(liveWorkspace.results !== undefined ? { results: keptResults } : {}),
-            ...(nextTracking !== undefined ? { tracking: nextTracking } : {}),
-          });
-          if (removedGoals > 0) {
-            const meta = goalMetaStore(stateDir);
-            for (const goalId of goalIdsToRemove) {
-              await meta.remove(binding.id, goalId);
-            }
-          }
-          removedSharedSummaries += removedSaved + removedGoals;
-          removedPrivateNotes += removedResults;
         }
       }
     }
@@ -1519,13 +1549,14 @@ export async function executeForgetSweep(input: {
     }
 
     // 6. On main-scope Forget, clear the disposable embedding index sidecar completely;
-    // on side-scope Forget, scrub ONLY the forgotten side content hashes so forgotten side
-    // vectors never linger while unrelated main semantic vectors remain intact!
+    // on side-scope Forget, scrub forgotten side content hashes, source handles, AND all vectors
+    // owned by that side chat origin so raw message/exchange vectors never linger!
     if (selected.length > 0) {
       if (storedPlan.scope === "main") {
         await memoryEmbeddingIndexStore(stateDir).clear(binding.id);
       } else {
         const hashesToScrub = new Set<string>();
+        const handlesToScrub = new Set<string>();
         for (const target of selected) {
           hashesToScrub.add(target.contentHash);
           hashesToScrub.add(fingerprintMemoryContent(target.excerpt));
@@ -1536,8 +1567,13 @@ export async function executeForgetSweep(input: {
             const redactedRaw = redactMemorySecrets(target.expectedLineText).text.trim();
             if (redactedRaw) hashesToScrub.add(fingerprintMemoryContent(redactedRaw));
           }
+          if (target.sourceHandle) handlesToScrub.add(target.sourceHandle);
+          for (const h of target.extraSourceHandles ?? []) handlesToScrub.add(h);
         }
-        await memoryEmbeddingIndexStore(stateDir).scrubContentHashes(binding.id, hashesToScrub);
+        await memoryEmbeddingIndexStore(stateDir).scrubContentHashes(binding.id, hashesToScrub, {
+          sourceHandles: handlesToScrub,
+          originThreadId: storedPlan.threadId,
+        });
       }
     }
 

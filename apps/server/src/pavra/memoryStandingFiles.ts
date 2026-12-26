@@ -26,10 +26,12 @@ import {
 import {
   filterExcludedMemoryLines,
   redactMemorySecrets,
+  redactMemorySecretsPreservingLines,
   sha256Hex,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import { countMemoryLines, filterExpiredClaimLines } from "./memoryVersioning.ts";
+import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 export const STANDING_IDENTITY_FILES: readonly Exclude<PavraIdentityFileName, "MEMORY.md">[] = [
   "SOUL.md",
@@ -158,9 +160,10 @@ export async function readStandingIdentityFile(input: {
   try {
     const raw = await readPrivateFile(filePath, { maxBytes: PAVRA_IDENTITY_FILE_MAX_CHARS * 4 });
     const stat = await NodeFSP.lstat(filePath);
+    const redactedRaw = redactMemorySecretsPreservingLines(raw).text;
     const exclusionFiltered = input.exclusions
-      ? filterExcludedMemoryLines(raw, input.exclusions).content
-      : raw;
+      ? filterExcludedMemoryLines(redactedRaw, input.exclusions).content
+      : redactedRaw;
     const filtered =
       input.fileName === "MEMORY.md" && input.claims && input.claims.length > 0
         ? filterExpiredClaimLines(
@@ -426,18 +429,21 @@ export async function readDailyMemoryChunks(input: {
       const raw = await readPrivateFile(filePath, { maxBytes: MAX_DAILY_LOG_BYTES });
       const stat = await NodeFSP.lstat(filePath);
       const fallbackDate = `${fileName.slice(0, 10)}T12:00:00.000Z`;
-      const lines = raw.split(/\r\n?|\n/u);
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i]!.trim();
-        if (!line || line.startsWith("# ")) continue;
-        const meta = parseDailyEntryMeta(line);
+      const rawLines = raw.split(/\r\n?|\n/u);
+      const redactedLines = redactMemorySecretsPreservingLines(raw).text.split(/\r\n?|\n/u);
+      for (let i = 0; i < rawLines.length; i += 1) {
+        const rawLine = rawLines[i]!.trim();
+        const line = (redactedLines[i] ?? "").trim();
+        if (!rawLine || !line || line.startsWith("# ")) continue;
+        const meta = parseDailyEntryMeta(rawLine);
         if (meta.claimId && input.inactiveClaimIds?.has(meta.claimId)) continue;
+        const rawCleaned = rawLine.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
         const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
         if (!cleaned) continue;
-        const entryId = meta.entryId ?? sha256Hex(`${fileName}|${cleaned}`).slice(0, 16);
-        // Check both raw line and cleaned body against exclusions, plus stable scoped handles.
+        const entryId = meta.entryId ?? sha256Hex(`${fileName}|${rawCleaned}`).slice(0, 16);
         if (
-          filterExcludedMemoryLines(line, input.exclusions).removedCount > 0 ||
+          filterExcludedMemoryLines(rawLine, input.exclusions).removedCount > 0 ||
+          filterExcludedMemoryLines(rawCleaned, input.exclusions).removedCount > 0 ||
           filterExcludedMemoryLines(cleaned, input.exclusions).removedCount > 0
         ) {
           continue;
@@ -475,27 +481,29 @@ export async function removeSideChatMemoryDir(
   binding: Binding,
   threadId: ThreadId,
 ): Promise<void> {
-  let sideRoot: string;
-  try {
-    sideRoot = await sideChatHome(stateDir, binding, threadId, false);
-  } catch (cause) {
-    if (isMissingFileError(cause)) return;
-    throw cause;
-  }
-  const memoryDir = NodePath.join(sideRoot, "memory");
-  try {
-    const stat = await NodeFSP.lstat(memoryDir);
-    if (stat.isSymbolicLink()) {
-      await NodeFSP.unlink(memoryDir);
-      return;
+  await withBindingMemoryLock(stateDir, binding.id, async () => {
+    let sideRoot: string;
+    try {
+      sideRoot = await sideChatHome(stateDir, binding, threadId, false);
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      throw cause;
     }
-    if (stat.isDirectory()) {
-      await NodeFSP.rm(memoryDir, { recursive: true, force: true });
+    const memoryDir = NodePath.join(sideRoot, "memory");
+    try {
+      const stat = await NodeFSP.lstat(memoryDir);
+      if (stat.isSymbolicLink()) {
+        await NodeFSP.unlink(memoryDir);
+        return;
+      }
+      if (stat.isDirectory()) {
+        await NodeFSP.rm(memoryDir, { recursive: true, force: true });
+      }
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      throw cause;
     }
-  } catch (cause) {
-    if (isMissingFileError(cause)) return;
-    throw cause;
-  }
+  });
 }
 
 /**
@@ -635,9 +643,10 @@ export async function readAlignmentSynthesis(input: {
     const raw = await readPrivateFile(NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md"), {
       maxBytes: 16 * 1024,
     });
+    const redacted = redactMemorySecrets(raw).text;
     const cleaned = input.exclusions
-      ? filterExcludedMemoryLines(raw, input.exclusions).content
-      : raw;
+      ? filterExcludedMemoryLines(redacted, input.exclusions).content
+      : redacted;
     return cleaned.trim().slice(0, 2_400);
   } catch (cause) {
     if (isMissingFileError(cause)) return "";

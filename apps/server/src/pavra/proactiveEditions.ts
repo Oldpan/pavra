@@ -16,6 +16,11 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
+import {
+  feedTasteFile,
+  StoredEditorialProvenanceSchema,
+  type StoredEditorialProvenance,
+} from "./feedTasteStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -38,6 +43,19 @@ const PendingEditionRecordSchema = Schema.Struct({
   expectedConvSequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   entry: EditionRecordSchema,
   summary: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  addedFeedIds: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))).check(
+      Schema.isMaxLength(32),
+    ),
+  ),
+  addedIdeaIds: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))).check(
+      Schema.isMaxLength(32),
+    ),
+  ),
+  editorialLinks: Schema.optionalKey(
+    Schema.Array(StoredEditorialProvenanceSchema).check(Schema.isMaxLength(32)),
+  ),
 });
 
 const ProactivityChangeSchema = Schema.Struct({
@@ -237,8 +255,9 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
               e.kind === pending.entry.kind &&
               e.itemCount === pending.entry.itemCount,
           );
+          let nextLedger = current;
           if (!alreadyRecorded) {
-            const promoted: StoredProactiveEditions = {
+            nextLedger = {
               ...current,
               editions: [pending.entry, ...current.editions].slice(0, 64),
               changes: pending.summary
@@ -248,12 +267,45 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
                   )
                 : current.changes,
             };
-            await write(promoted);
-            await clearPendingEdition();
-            return promoted;
+            await write(nextLedger);
+          }
+          // Also recover staged edition kinds & editorial provenance into feed-taste sidecar
+          // BEFORE clearing the pending marker so a crash between conversation save and taste write
+          // NEVER permanently drops Forget provenance links!
+          const addedFeedIds = pending.addedFeedIds ?? [];
+          const addedIdeaIds = pending.addedIdeaIds ?? [];
+          const incomingLinks = pending.editorialLinks ?? [];
+          if (addedFeedIds.length > 0 || addedIdeaIds.length > 0 || incomingLinks.length > 0) {
+            const tasteStore = feedTasteFile(stateDir, binding, threadId ?? binding.threadId);
+            const latestTaste = await tasteStore.read();
+            const mergedKinds =
+              addedFeedIds.length > 0
+                ? [
+                    ...addedFeedIds.map((itemId) => ({ itemId, kind: pending.entry.kind })),
+                    ...latestTaste.editionKinds.filter((e) => !addedFeedIds.includes(e.itemId)),
+                  ].slice(0, 64)
+                : latestTaste.editionKinds;
+            const incomingLinkIds = new Set(incomingLinks.map((row) => row.itemId));
+            const mergedProvenance =
+              incomingLinks.length > 0
+                ? [
+                    ...incomingLinks,
+                    ...(latestTaste.editorialProvenance ?? []).filter(
+                      (row) => !incomingLinkIds.has(row.itemId),
+                    ),
+                  ].slice(0, 64)
+                : latestTaste.editorialProvenance;
+            await tasteStore.write({
+              ...latestTaste,
+              sequence: latestTaste.sequence + 1,
+              editionKinds: mergedKinds,
+              ...(mergedProvenance !== undefined ? { editorialProvenance: mergedProvenance } : {}),
+              ...(addedIdeaIds.length > 0 ? { onboardingSeenRealIdeas: true } : {}),
+              updatedAt: pending.entry.at,
+            });
           }
           await clearPendingEdition();
-          return current;
+          return nextLedger;
         }
         // Authoritative proof that the conversation commit did not happen.
         await clearPendingEdition();
@@ -272,6 +324,9 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly urgent: boolean;
       readonly itemCount: number;
       readonly summary?: string;
+      readonly addedFeedIds?: readonly string[];
+      readonly addedIdeaIds?: readonly string[];
+      readonly editorialLinks?: readonly StoredEditorialProvenance[];
     }): Promise<void> {
       const raw = encodePending({
         version: 1,
@@ -284,13 +339,27 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           itemCount: Math.max(0, input.itemCount),
         },
         ...(input.summary ? { summary: input.summary.slice(0, 200) } : {}),
+        ...(input.addedFeedIds && input.addedFeedIds.length > 0
+          ? { addedFeedIds: input.addedFeedIds.slice(0, 32) }
+          : {}),
+        ...(input.addedIdeaIds && input.addedIdeaIds.length > 0
+          ? { addedIdeaIds: input.addedIdeaIds.slice(0, 32) }
+          : {}),
+        ...(input.editorialLinks && input.editorialLinks.length > 0
+          ? { editorialLinks: input.editorialLinks.slice(0, 32) }
+          : {}),
       });
       await ensureDirs(true);
       await replacePrivateFile(pendingPath, raw, { syncDir: true });
     },
     async remove(): Promise<void> {
-      await NodeFSP.rm(filePath, { force: true }).catch(() => {});
-      await NodeFSP.rm(pendingPath, { force: true }).catch(() => {});
+      for (const p of [filePath, pendingPath]) {
+        try {
+          await NodeFSP.unlink(p);
+        } catch (cause) {
+          if (!isMissingFileError(cause)) throw cause;
+        }
+      }
     },
     async loadPolicy(): Promise<ParsedProactivePolicy> {
       const file = await readStandingIdentityFile({

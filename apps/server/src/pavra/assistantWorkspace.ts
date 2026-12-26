@@ -131,8 +131,7 @@ function validateWorkspaceIntegrity(
   }
   const chatIds = new Set<string>();
   for (const chat of workspace.chats) {
-    const normalized = chat.threadId.toLowerCase();
-    if (!isValidSideChatId(chat.threadId) || chatIds.has(normalized)) {
+    if (!isValidSideChatId(chat.threadId) || chatIds.has(chat.threadId)) {
       throw new AssistantFileError({
         message: "The assistant workspace contains invalid side chats.",
       });
@@ -142,7 +141,7 @@ function validateWorkspaceIntegrity(
         message: "The assistant workspace references an unknown space.",
       });
     }
-    chatIds.add(normalized);
+    chatIds.add(chat.threadId);
   }
   if (!validGoalTree(workspace.goals) || !validTracking(workspace.tracking, workspace.goals)) {
     throw new AssistantFileError({

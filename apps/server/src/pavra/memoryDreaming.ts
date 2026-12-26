@@ -37,6 +37,7 @@ import {
   buildExclusionLookup,
   confidenceForSalience,
   countMemoryLines,
+  filterExpiredClaimLines,
   isClaimEffective,
   isClaimExcluded,
   isConflictExcluded,
@@ -284,12 +285,20 @@ export async function buildDreamingSnapshot(input: {
   const newest = signals[signals.length - 1]!;
 
   const nowMs = Date.parse(input.nowIso);
+  const effectiveNowMs = Number.isFinite(nowMs)
+    ? nowMs
+    : DateTime.toEpochMillis(DateTime.nowUnsafe());
+  const filteredDiskMemory = filterExpiredClaimLines(
+    filterExcludedMemoryLines(disk.content, exclusions).content,
+    claimsStore.claims,
+    effectiveNowMs,
+  ).content;
   return {
     jobId: NodeCrypto.randomUUID(),
     bindingId: input.binding.id,
     baseRevision: disk.revision,
     exclusionEpoch: manifest.exclusionEpoch ?? 0,
-    currentMemory: disk.content,
+    currentMemory: filteredDiskMemory,
     policyVersion: 1,
     cursorAt: manifest.dreaming.cursorAt,
     cursorSeq: manifest.dreaming.cursorSeq,
@@ -299,11 +308,7 @@ export async function buildDreamingSnapshot(input: {
     nextCursorLastId: newest.signalId,
     signals,
     activeClaims: claimsStore.claims.filter(
-      (c) =>
-        isClaimEffective(
-          c,
-          Number.isFinite(nowMs) ? nowMs : DateTime.toEpochMillis(DateTime.nowUnsafe()),
-        ) && !isClaimExcluded(c, exclusions),
+      (c) => isClaimEffective(c, effectiveNowMs) && !isClaimExcluded(c, exclusions),
     ),
     exclusions,
     rejectedFingerprints: new Set(manifest.dreaming.rejectedCandidates.map((r) => r.fingerprint)),
@@ -468,19 +473,133 @@ function tokenSet(text: string): Set<string> {
   return tokens;
 }
 
-const USER_ASSERTION_RE =
-  /(?:\b(?:i\s+(?:prefer|like|love|hate|dislike|use|always|never|want|need|am|work|live|have|take|taking|switched|chose|decided)|my\s+[a-z]+\s+(?:is|are)|please\s+(?:always|never|remember|don't|do\s+not)|don't\s+\w+|never\s+\w+|actually[,\s]+i|remember\s+that|from\s+now\s+on)\b|(?:我(?:喜欢|偏好|习惯|只用|不用|讨厌|希望|不要|住在|从事|是|决定|打算|以后|默认|正在|每天|这周|本周)|请(?:始终|以后|不要|记住|默认)|记住|别再|以后请))/iu;
+const INTERROGATIVE_START_RE =
+  /^(?:do|does|did|am|is|are|was|were|can|could|would|will|should|have|has|had|what|which|who|where|when|why|how|compare|explain|tell\s+me|list|describe|recommend|suggest|对比|比较|介绍|说说|讲讲|什么是|怎么|如何|为什么|能不能|可以帮我|帮我(?:对比|比较|查|看看|推荐)|请问|有没有|是不是)\b/iu;
 
-const QUESTION_OR_COMPARE_RE =
-  /^(?:compare|explain|what|which|how|why|can\s+you|could\s+you|would\s+you|tell\s+me|list|describe|recommend|suggest|对比|比较|介绍|说说|讲讲|什么是|怎么|如何|为什么|能不能|可以帮我|帮我(?:对比|比较|查|看看|推荐))/iu;
+const NEGATION_POLARITY_RE =
+  /(?:\b(?:never|no|not|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|avoid|hate|dislike|stop(?:ped)?|without|refuse|quit)\b|(?:从不|决不|绝不|不要|不用|不喜欢|讨厌|不喝|不吃|避免|拒绝|别再|不再|没有|并非|不是))/iu;
+
+const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
+  "user",
+  "prefer",
+  "prefers",
+  "preferred",
+  "like",
+  "likes",
+  "love",
+  "loves",
+  "hate",
+  "hates",
+  "dislike",
+  "dislikes",
+  "avoid",
+  "avoids",
+  "use",
+  "uses",
+  "using",
+  "always",
+  "never",
+  "only",
+  "send",
+  "when",
+  "happen",
+  "happens",
+  "keep",
+  "make",
+  "want",
+  "wants",
+  "need",
+  "needs",
+  "about",
+  "with",
+  "from",
+  "into",
+  "that",
+  "this",
+  "their",
+  "they",
+  "them",
+  "have",
+  "your",
+  "would",
+  "could",
+  "should",
+  "really",
+  "every",
+  "very",
+  "more",
+  "also",
+  "just",
+  "some",
+  "there",
+  "here",
+  "been",
+  "were",
+  "being",
+  "report",
+  "reports",
+  "short",
+  "brief",
+  "concise",
+  "用户",
+  "偏好",
+  "喜欢",
+  "习惯",
+  "使用",
+  "总是",
+  "始终",
+  "从不",
+  "不要",
+  "希望",
+  "需要",
+]);
+
+function stemEnglishToken(token: string): string {
+  if (!/^[a-z]+$/u.test(token) || token.length < 5) return token;
+  if (token.endsWith("ing") && token.length >= 6) return token.slice(0, -3);
+  if (token.endsWith("es") && token.length >= 5) return token.slice(0, -2);
+  if (token.endsWith("ed") && token.length >= 5) return token.slice(0, -2);
+  if (token.endsWith("s") && !token.endsWith("ss")) return token.slice(0, -1);
+  return token;
+}
 
 function isQuestionOnlyUserPrompt(userText: string): boolean {
   const trimmed = userText.trim();
   if (!trimmed) return true;
-  if (USER_ASSERTION_RE.test(trimmed)) return false;
-  if (QUESTION_OR_COMPARE_RE.test(trimmed)) return true;
+  // Interrogative prompts (e.g. "Do I prefer cinnamon coffee brewing methods?") are questions,
+  // NOT positive user assertions, even when they contain an embedded "I prefer" substring!
   if (/[?？]\s*$/u.test(trimmed) && !/[.。!！]/u.test(trimmed.slice(0, -1))) return true;
+  if (INTERROGATIVE_START_RE.test(trimmed) && !/[.。!！]/u.test(trimmed.slice(0, -1))) return true;
   return false;
+}
+
+function hasNegationPolarity(text: string): boolean {
+  return NEGATION_POLARITY_RE.test(text);
+}
+
+const IANA_TIMEZONE_RE =
+  /\b(africa|america|antarctica|arctic|asia|atlantic|australia|europe|indian|pacific)\/([a-z][a-z0-9_+-]{2,})\b/giu;
+
+function supportedIanaRegionTokens(
+  claimText: string,
+  sourceTokens: ReadonlySet<string>,
+  sourceStems: ReadonlySet<string>,
+): Set<string> {
+  const allowed = new Set<string>();
+  for (const match of claimText.matchAll(IANA_TIMEZONE_RE)) {
+    const region = match[1]?.toLowerCase();
+    const cityParts = (match[2] ?? "")
+      .toLowerCase()
+      .split(/[_-]+/u)
+      .filter((part) => part.length >= 2);
+    if (!region || cityParts.length === 0) continue;
+    if (
+      cityParts.every((part) => sourceTokens.has(part) || sourceStems.has(stemEnglishToken(part)))
+    ) {
+      allowed.add(region);
+    }
+  }
+  return allowed;
 }
 
 function overlapsSource(
@@ -494,20 +613,36 @@ function overlapsSource(
   const normSource = normalizeMemoryMatchText(sourceText);
   const normClaim = normalizeMemoryMatchText(claimText);
   if (!normSource || !normClaim) return false;
-  if (options?.strictUserEvidence && isQuestionOnlyUserPrompt(sourceText)) {
-    return false;
+  if (options?.strictUserEvidence) {
+    if (isQuestionOnlyUserPrompt(sourceText)) return false;
+    // Reject inverted polarity (e.g. "I never use cinnamon" -> "I use cinnamon").
+    if (hasNegationPolarity(sourceText) !== hasNegationPolarity(claimText)) return false;
   }
   const claimTokens = tokenSet(claimText);
   const sourceTokens = tokenSet(sourceText);
-  if (options?.strictUserEvidence && options.assistantText) {
-    // If ANY distinctive token in the claim came strictly from the assistant response and NEVER
-    // appeared in the user's message (e.g. assistant suggested "cinnamon" when user only asked
-    // to compare coffee methods), reject auto-grounding so speculation routes to human review!
-    const assistantTokens = tokenSet(options.assistantText);
-    for (const token of claimTokens) {
-      if (!sourceTokens.has(token) && assistantTokens.has(token)) {
-        return false;
+  const sourceStems = new Set(Array.from(sourceTokens, stemEnglishToken));
+  if (options?.strictUserEvidence) {
+    if (options.assistantText) {
+      const assistantTokens = tokenSet(options.assistantText);
+      for (const token of claimTokens) {
+        if (!sourceTokens.has(token) && assistantTokens.has(token)) {
+          return false;
+        }
       }
+    }
+    const allowedIanaRegions = supportedIanaRegionTokens(claimText, sourceTokens, sourceStems);
+    // Every distinctive content token asserted in a durable user claim MUST be supported by the
+    // user's own message so invented values (e.g. adding "cinnamon" to a dark-roast preference)
+    // route to human review instead of silently committing!
+    for (const token of claimTokens) {
+      if (GENERIC_CLAIM_FRAMING_TOKENS.has(token)) continue;
+      if (allowedIanaRegions.has(token)) continue;
+      if (sourceTokens.has(token)) continue;
+      const stem = stemEnglishToken(token);
+      if (sourceStems.has(stem)) continue;
+      if (token.length >= 4 && normSource.includes(token)) continue;
+      if (stem.length >= 4 && normSource.includes(stem)) continue;
+      return false;
     }
   }
   if (normClaim.length >= 4 && normSource.includes(normClaim)) return true;
@@ -518,7 +653,8 @@ function overlapsSource(
   for (const token of claimTokens) {
     const isHan = /\p{Script=Han}/u.test(token);
     if (isHan) claimHanCount += 1;
-    if (sourceTokens.has(token)) {
+    const stem = stemEnglishToken(token);
+    if (sourceTokens.has(token) || sourceStems.has(stem)) {
       shared += 1;
       if (isHan) sharedHan += 1;
     }

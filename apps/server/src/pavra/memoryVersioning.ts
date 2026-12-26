@@ -267,6 +267,20 @@ const decodePendingTx = Schema.decodeUnknownSync(Schema.fromJsonString(PendingDr
 const encodePendingTx = Schema.encodeSync(Schema.fromJsonString(PendingDreamingTxSchema));
 const decodeVersion = Schema.decodeUnknownSync(Schema.fromJsonString(PavraMemoryVersionDetail));
 const encodeVersion = Schema.encodeSync(Schema.fromJsonString(PavraMemoryVersionDetail));
+const ClaimMetaEntrySchema = Schema.Struct({
+  claimId: uuid,
+  memoryLine: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  validUntil: Schema.optionalKey(IsoDateTime),
+});
+
+const ClaimMetaSidecarSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  entries: Schema.Array(ClaimMetaEntrySchema).check(Schema.isMaxLength(PAVRA_MEMORY_CLAIMS_MAX)),
+});
+
+const decodeClaimMeta = Schema.decodeUnknownSync(Schema.fromJsonString(ClaimMetaSidecarSchema));
+const encodeClaimMeta = Schema.encodeSync(Schema.fromJsonString(ClaimMetaSidecarSchema));
 const decodeClaims = Schema.decodeUnknownSync(Schema.fromJsonString(MemoryClaimsStoreSchema));
 const encodeClaims = Schema.encodeSync(Schema.fromJsonString(MemoryClaimsStoreSchema));
 const decodeExclusions = Schema.decodeUnknownSync(
@@ -308,6 +322,7 @@ export function memoryStatePaths(stateDir: string, bindingId: string) {
     manifestFile: NodePath.join(dir, "manifest.json"),
     pendingTxFile: NodePath.join(dir, "pending-tx.json"),
     claimsFile: NodePath.join(dir, "claims.json"),
+    claimMetaFile: NodePath.join(dir, "claim-meta.json"),
     exclusionsFile: NodePath.join(dir, "exclusions.json"),
     sideExclusionsFile: NodePath.join(dir, "side-exclusions.json"),
     retrievalConfigFile: NodePath.join(dir, "retrieval-config.json"),
@@ -1206,6 +1221,24 @@ export function memoryVersionStore(stateDir: string) {
     );
   }
 
+  async function readClaimMetaRaw(
+    bindingId: string,
+  ): Promise<ReadonlyMap<string, typeof ClaimMetaEntrySchema.Type>> {
+    try {
+      const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+      const raw = await readPrivateFile(paths.claimMetaFile, {
+        maxBytes: MAX_CLAIMS_BYTES,
+        privateMode: true,
+      });
+      const parsed = decodeClaimMeta(raw);
+      if (parsed.bindingId !== bindingId) return new Map();
+      return new Map(parsed.entries.map((entry) => [entry.claimId, entry] as const));
+    } catch (cause) {
+      if (isMissingFileError(cause)) return new Map();
+      throw cause;
+    }
+  }
+
   async function readClaims(bindingId: string): Promise<MemoryClaimsStore> {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
@@ -1217,7 +1250,24 @@ export function memoryVersionStore(stateDir: string) {
       if (parsed.bindingId !== bindingId) {
         throw new AssistantFileError({ message: "Memory claims belong to another binding." });
       }
-      return parsed;
+      const metaByClaimId = await readClaimMetaRaw(bindingId);
+      if (metaByClaimId.size === 0) return parsed;
+      return {
+        ...parsed,
+        claims: parsed.claims.map((claim) => {
+          const meta = metaByClaimId.get(claim.claimId);
+          if (!meta) return claim;
+          return {
+            ...claim,
+            ...(claim.memoryLine === undefined && meta.memoryLine !== undefined
+              ? { memoryLine: meta.memoryLine }
+              : {}),
+            ...(claim.validUntil === undefined && meta.validUntil !== undefined
+              ? { validUntil: meta.validUntil }
+              : {}),
+          };
+        }),
+      };
     } catch (cause) {
       if (isMissingFileError(cause)) return { version: 1, bindingId, claims: [] };
       throw cause;
@@ -1226,15 +1276,39 @@ export function memoryVersionStore(stateDir: string) {
 
   async function writeClaimsUnlocked(store: MemoryClaimsStore): Promise<void> {
     const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
+    const boundedClaims = store.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
     const bounded: MemoryClaimsStore = {
       ...store,
-      claims: store.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX),
+      claims: boundedClaims,
     };
     const encoded = encodeClaims(bounded) + "\n";
     if (Buffer.byteLength(encoded, "utf8") > MAX_CLAIMS_BYTES) {
       throw new AssistantFileError({ message: "Memory claims store exceeds size limit." });
     }
     await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
+    // Persist rollback-safe claim-to-MEMORY-bullet provenance in a dedicated sidecar so a v2.16.0
+    // claims.json round-trip never strips `memoryLine` or `validUntil`!
+    const metaEntries: Array<typeof ClaimMetaEntrySchema.Type> = [];
+    for (const claim of boundedClaims) {
+      if (claim.memoryLine !== undefined || claim.validUntil !== undefined) {
+        metaEntries.push({
+          claimId: claim.claimId,
+          ...(claim.memoryLine !== undefined ? { memoryLine: claim.memoryLine } : {}),
+          ...(claim.validUntil !== undefined ? { validUntil: claim.validUntil } : {}),
+        });
+      }
+    }
+    if (metaEntries.length > 0) {
+      const encodedMeta =
+        encodeClaimMeta({
+          version: 1,
+          bindingId: store.bindingId,
+          entries: metaEntries,
+        }) + "\n";
+      await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
+    } else {
+      await NodeFSP.rm(paths.claimMetaFile, { force: true }).catch(() => {});
+    }
   }
 
   async function writeClaims(store: MemoryClaimsStore): Promise<void> {

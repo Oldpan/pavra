@@ -508,8 +508,9 @@ export const make = Effect.gen(function* () {
     if (rawRows.length === 0) return [];
 
     // Fetch up to 1 extra older provenance page when an assistant reply at the top of the window
-    // lacks its originating user prompt inside the window, so boundary runs can be positively proven.
-    if (options.filterSensitive && hasEarlierAfterWindow && Number.isFinite(beforePosition)) {
+    // lacks its originating user prompt inside the window, so boundary runs can ALWAYS be positively
+    // proven or excluded (regardless of filterSensitive)!
+    if (hasEarlierAfterWindow && Number.isFinite(beforePosition)) {
       const observedUserRuns = new Set<string>();
       let needsBoundaryRun = false;
       for (const row of rawRows) {
@@ -637,10 +638,10 @@ export const make = Effect.gen(function* () {
       if (runId && blockedRuns.has(runId)) {
         continue;
       }
-      // Positive confirmation: when filtering sensitive history for retrieval, EVERY assistant reply
-      // MUST belong to a positively observed, eligible originating user turn (fail closed on
-      // orphaned/unproven runs so `never remember` or paused prompts outside the window never leak!).
-      if (options.filterSensitive && (!runId || !eligibleUserRuns.has(runId))) {
+      // Positive confirmation: EVERY assistant reply with a runId MUST belong to a positively
+      // observed, eligible originating user turn (fail closed on truncated/unproven boundary runs
+      // so forgotten prompts just outside the 1,000-row window NEVER leak their assistant echo!).
+      if (runId ? !eligibleUserRuns.has(runId) : options.filterSensitive) {
         continue;
       }
       if (options.filterSensitive && !suitableForDigest(item.text)) {
@@ -661,9 +662,8 @@ export const make = Effect.gen(function* () {
     for (const row of eligibleRows) {
       if (row.runId && blockedRuns.has(row.runId)) continue;
       if (
-        options.filterSensitive &&
         row.role === "assistant" &&
-        (!row.runId || !eligibleUserRuns.has(row.runId))
+        (row.runId ? !eligibleUserRuns.has(row.runId) : options.filterSensitive)
       ) {
         continue;
       }
@@ -2210,6 +2210,8 @@ export const make = Effect.gen(function* () {
         ? userSnippets.findIndex((entry) => entry.messageId === lastCapturedId) + 1
         : Math.max(0, userSnippets.length - 3);
       const fresh = userSnippets.slice(Math.max(0, startIndex));
+      const services = yield* Effect.context<never>();
+      const runWithServices = Effect.runPromiseWith(services);
       let capturedUpTo: string | null = null;
       for (const snippet of fresh) {
         const msgHandle = `message:${chat.threadId}:${snippet.messageId}`;
@@ -2219,11 +2221,19 @@ export const make = Effect.gen(function* () {
           .pipe(Effect.orElseSucceed(() => null));
         if (!stillOwned || stillOwned.binding.id !== binding.id || stillOwned.archived) break;
 
-        // Re-verify pause, live registration, tombstones, autoNotes, notesAfter, and live
-        // exclusions UNDER the binding write lock before creating/appending any side daily file!
+        // Re-verify live ownership, pause, live registration, tombstones, autoNotes, notesAfter,
+        // and live exclusions UNDER the binding write lock before appending any side daily file!
         const wrote = yield* files(() =>
           withBindingMemoryLock(stateDir, binding.id, async () => {
             if (await readMemoryPaused(stateDir, binding.id)) return false;
+            const liveOwned = await runWithServices(
+              assistant
+                .resolvePersonalConversation(chat.threadId)
+                .pipe(Effect.orElseSucceed(() => null)),
+            );
+            if (!liveOwned || liveOwned.binding.id !== binding.id || liveOwned.archived) {
+              return false;
+            }
             const [liveWs, livePin, liveConv, liveExclStore] = await Promise.all([
               assistantWorkspaceStore(stateDir).read(binding),
               chatPinStore(stateDir).read(binding.id),

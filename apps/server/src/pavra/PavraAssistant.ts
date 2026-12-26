@@ -713,6 +713,11 @@ export const make = Effect.gen(function* () {
       reactions: stored.reactions.filter(
         (row) => !danglingLower.has(row.source.threadId.toLowerCase()),
       ),
+      ...(stored.results !== undefined
+        ? {
+            results: stored.results.filter((row) => !danglingLower.has(row.threadId.toLowerCase())),
+          }
+        : {}),
     };
     yield* commitWorkspace(binding, cleaned);
     return cleaned;
@@ -1421,6 +1426,11 @@ export const make = Effect.gen(function* () {
           reactions: current.reactions.filter(
             (row) => row.source.threadId !== change.targetThreadId,
           ),
+          ...(current.results !== undefined
+            ? {
+                results: current.results.filter((row) => row.threadId !== change.targetThreadId),
+              }
+            : {}),
         };
         return yield* commitWorkspace(binding, nextStored);
       }
@@ -1462,8 +1472,8 @@ export const make = Effect.gen(function* () {
         };
         return yield* Effect.uninterruptible(
           Effect.gen(function* () {
-            // Stage pending goal metadata BEFORE writing workspace so any transient sidecar failure
-            // after workspace commit automatically recovers on the very next read!
+            // Reconcile any previously committed pending goal metadata and stage the new pending
+            // patch BEFORE writing workspace so a second goal edit never clobbers a committed one!
             yield* files(() =>
               goalMeta.stagePending(
                 binding.id,
@@ -1471,6 +1481,7 @@ export const make = Effect.gen(function* () {
                 "upsert",
                 change.id,
                 metaPatch,
+                current.revision,
               ),
             );
             yield* files(() => workspaceStore.write(binding, nextWorkspace));
@@ -1987,9 +1998,11 @@ export const make = Effect.gen(function* () {
         });
       const removedGoals = liveWorkspace.goals.length - keptGoals.length;
       const currentResults = liveWorkspace.results ?? [];
-      const keptResults = currentResults.filter(
-        (item) => !(request.resultIdsByThread.get(item.threadId)?.has(item.id) ?? false),
-      );
+      const keptResults = currentResults
+        .filter((item) => !(request.resultIdsByThread.get(item.threadId)?.has(item.id) ?? false))
+        .map((row) =>
+          row.goalId && request.goalIds.has(row.goalId) ? { ...row, goalId: null } : row,
+        );
       const removedResults = currentResults.length - keptResults.length;
       if (removedSaved > 0 || removedGoals > 0 || removedResults > 0) {
         let nextTracking = liveWorkspace.tracking;

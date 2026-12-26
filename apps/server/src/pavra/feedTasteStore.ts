@@ -36,7 +36,7 @@ const StoredActivatedIdeaSchema = Schema.Struct({
 const EditionKindSchema = Schema.Literals(["morning", "midday", "evening", "adhoc"]);
 export type FeedEditionKind = typeof EditionKindSchema.Type;
 
-const StoredEditorialProvenanceSchema = Schema.Struct({
+export const StoredEditorialProvenanceSchema = Schema.Struct({
   itemId: key,
   kind: Schema.Literals(["feed", "idea"]),
   requestMessageId: Schema.String.check(Schema.isMaxLength(300)),
@@ -134,7 +134,7 @@ export function feedTasteFile(stateDir: string, binding: Binding, threadId: Thre
         return parsed;
       } catch (cause) {
         if (isMissingFileError(cause)) return initial;
-        return initial;
+        throw invalid();
       }
     },
     async write(next: StoredFeedTaste): Promise<void> {
@@ -145,7 +145,11 @@ export function feedTasteFile(stateDir: string, binding: Binding, threadId: Thre
       await replacePrivateFile(filePath, raw, { syncDir: true });
     },
     async remove(): Promise<void> {
-      await NodeFSP.rm(filePath, { force: true }).catch(() => {});
+      try {
+        await NodeFSP.unlink(filePath);
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
     },
   };
 }

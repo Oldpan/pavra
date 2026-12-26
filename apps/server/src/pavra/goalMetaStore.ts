@@ -185,7 +185,8 @@ export function goalMetaStore(stateDir: string) {
           await clearPending(bindingId);
           return promoted;
         }
-        await clearPending(bindingId);
+        // Leave pending intent intact when observed by an older workspace revision so stale
+        // readers cannot discard an in-progress commit!
       }
     }
     return readRaw(bindingId);
@@ -200,7 +201,22 @@ export function goalMetaStore(stateDir: string) {
       action: "upsert" | "remove",
       goalId: string,
       patch?: GoalMetaPatch,
+      currentWorkspaceRevision?: number,
     ): Promise<void> {
+      if (currentWorkspaceRevision !== undefined) {
+        // Reconcile any previously committed pending patch BEFORE staging a replacement,
+        // only touching the main metadata file when a pending file actually exists!
+        let hasPending = false;
+        try {
+          await NodeFSP.lstat(pendingFileFor(bindingId));
+          hasPending = true;
+        } catch (cause) {
+          if (!isMissingFileError(cause)) throw invalid();
+        }
+        if (hasPending) {
+          await read(bindingId, currentWorkspaceRevision);
+        }
+      }
       const raw = encodePending({
         version: 1,
         bindingId,

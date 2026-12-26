@@ -114,6 +114,10 @@ const files = <A>(load: () => Promise<A>) =>
       ),
   });
 
+function routinePendingKey(threadId: ThreadId, routineId: string): string {
+  return `${threadId}\0${routineId}`;
+}
+
 export const make = Effect.gen(function* () {
   const { stateDir } = yield* ServerConfig;
   const assistant = yield* PavraAssistant;
@@ -236,7 +240,7 @@ export const make = Effect.gen(function* () {
     let pendingChanged = false;
 
     for (const entry of manualState.pending) {
-      const key = `${entry.threadId}\0${entry.routineId}`;
+      const key = routinePendingKey(entry.threadId, entry.routineId);
       if (
         options?.only &&
         (entry.threadId !== options.only.threadId || entry.routineId !== options.only.routineId)
@@ -561,7 +565,7 @@ export const make = Effect.gen(function* () {
         { only: { threadId: input.threadId, routineId: input.change.id } },
       );
       stored = reconciledEdit.stored;
-      const targetKey = `${input.threadId}:${input.change.id}`;
+      const targetKey = routinePendingKey(input.threadId, input.change.id);
       // Always allow pausing even while task lookup is unavailable; block `save` so a pending
       // manual run's status cannot be silently attributed to a modified routine specification!
       if (input.change.action === "save" && reconciledEdit.unresolvedKeys.has(targetKey)) {

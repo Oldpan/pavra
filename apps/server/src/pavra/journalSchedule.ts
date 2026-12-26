@@ -11,6 +11,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
 import type { ThreadManagementServiceShape } from "../orchestration-v2/ThreadManagementService.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
@@ -393,18 +394,25 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         const safeSavedExcerpts = workspace.saved
           .map((entry) => filterExcludedMemoryLines(entry.text, initialExclusions).content.trim())
           .filter(Boolean);
-        const goalMeta = yield* file(() =>
+        const goalMetaOutcome = yield* file(() =>
           goalMetaStore(stateDir).read(binding.id, workspace.revision),
-        ).pipe(
-          Effect.orElseSucceed(() => ({ version: 1 as const, bindingId: binding.id, entries: [] })),
+        ).pipe(Effect.result);
+        const goalMetaAvailable = Result.isSuccess(goalMetaOutcome);
+        const metaById = new Map(
+          goalMetaAvailable
+            ? goalMetaOutcome.success.entries.map((entry) => [entry.goalId, entry] as const)
+            : [],
         );
-        const metaById = new Map(goalMeta.entries.map((entry) => [entry.goalId, entry] as const));
-        const activeGoalTitles = workspace.goals
-          .filter((g) => {
-            if (g.completed) return false;
-            const status = metaById.get(g.id)?.status;
-            return status !== "paused" && status !== "archived" && status !== "completed";
-          })
+        // Fail closed when goal metadata is unreadable so paused/archived goals can neither
+        // re-enter editorial prompts nor bypass Feed cadence via urgent slots!
+        const activeGoals = goalMetaAvailable
+          ? workspace.goals.filter((g) => {
+              if (g.completed) return false;
+              const status = metaById.get(g.id)?.status;
+              return status !== "paused" && status !== "archived" && status !== "completed";
+            })
+          : [];
+        const activeGoalTitles = activeGoals
           .map((g) => filterExcludedMemoryLines(g.title, initialExclusions).content.trim())
           .filter(Boolean)
           .slice(0, 6);
@@ -416,9 +424,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         });
         const newsGuidance = buildNewsBriefGuidance(storedBrief.text);
         const hasUrgentSignal =
-          workspace.goals.some(
-            (g) => !g.completed && g.followUp?.threadId === id && g.followUp.state === "due",
-          ) || before.feed.some((item) => item.reason === "waiting" || item.reason === "failed");
+          activeGoals.some((g) => g.followUp?.threadId === id && g.followUp.state === "due") ||
+          before.feed.some((item) => item.reason === "waiting" || item.reason === "failed");
         const visitRequested = visitTriggerPending.delete(id);
         const editionCheck = yield* file(() =>
           proactiveStore.canEmitEdition({
@@ -612,13 +619,15 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 .filter((item) => !priorIdeaIds.has(item.id))
                 .map((item) => item.id);
               const deliveredCount = addedFeedIds.length + addedIdeaIds.length;
-              const editionKind = manualRegenerate
-                ? ("adhoc" as const)
-                : editionKindForDate(commitNowIso);
+              const editionKind =
+                manualRegenerate || visitEditionStale
+                  ? ("adhoc" as const)
+                  : editionKindForDate(commitNowIso);
+              const incomingLinks = options.editorialLinks ?? [];
 
               if (options.proactivePublish && deliveredCount > 0) {
-                // Stage crash-recoverable edition accounting BEFORE committing conversation file so
-                // an accounting failure aborts publication and a crash after publish self-recovers!
+                // Stage crash-recoverable edition accounting + editorial provenance BEFORE
+                // committing conversation file so a crash after publish self-recovers both!
                 yield* file(() =>
                   proactiveStore.stagePendingEdition({
                     expectedConvSequence: next.sequence,
@@ -627,6 +636,9 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     urgent: isUrgent,
                     itemCount: deliveredCount,
                     summary: `${editionKind} edition (${deliveredCount} items)`,
+                    addedFeedIds,
+                    addedIdeaIds,
+                    editorialLinks: incomingLinks,
                   }),
                 );
               }
@@ -651,7 +663,6 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                         ...latestTaste.editionKinds.filter((e) => !addedFeedIds.includes(e.itemId)),
                       ].slice(0, 64)
                     : latestTaste.editionKinds;
-                const incomingLinks = options.editorialLinks ?? [];
                 const incomingLinkIds = new Set(incomingLinks.map((row) => row.itemId));
                 const mergedProvenance =
                   incomingLinks.length > 0

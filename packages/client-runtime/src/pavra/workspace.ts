@@ -77,6 +77,7 @@ export interface AssistantSession {
   /** Prefill this conversation without submitting or replacing existing drafts. Returns false if composer already has a draft. */
   readonly draft?: (text: string) => boolean | void;
   readonly openQuickSearch?: () => void;
+  readonly openLibrary?: () => void;
   readonly workspace: PavraWorkspace;
   readonly save: (change: PavraWorkspaceChange) => Promise<boolean>;
   readonly edit: (editor: WorkspaceEditor) => void;
@@ -571,7 +572,12 @@ export function workspaceContent(
 
 export type WorkspaceEditor =
   | { readonly type: "rename" }
-  | { readonly type: "space"; readonly space?: AssistantSpace; readonly draftTitle?: string }
+  | {
+      readonly type: "space";
+      readonly space?: AssistantSpace;
+      readonly draftTitle?: string;
+      readonly onSaved?: () => void | Promise<void>;
+    }
   | { readonly type: "chat"; readonly chat?: AssistantChat; readonly spaceId?: string }
   | {
       readonly type: "goal";
@@ -579,9 +585,40 @@ export type WorkspaceEditor =
       readonly parent?: AssistantGoal;
       readonly activity?: AssistantActivity;
       readonly newsDraft?: Pick<AssistantGoal, "title" | "detail">;
+      readonly ideaDraft?: Pick<AssistantGoal, "title" | "detail">;
       readonly starterId?: GoalStarterId;
       readonly spaceId?: string;
+      readonly onSaved?: () => void | Promise<void>;
     };
+
+/**
+ * Shared discuss prompt builder for goal creation/starters (Muse parity across Web & Mobile).
+ * Compares BOTH title and detail against the starter template so deliberate deletions or
+ * custom details with an empty title are never overwritten or dropped.
+ */
+export function buildStarterDiscussPrompt(input: {
+  readonly title: string;
+  readonly detail: string;
+  readonly starter?: {
+    readonly title: string;
+    readonly detail: string;
+    readonly discussPrompt: string;
+  } | null;
+  readonly fallbackPrompt: string;
+}): string {
+  const title = input.title.trim();
+  const detail = input.detail.trim();
+  if (
+    input.starter &&
+    title === input.starter.title.trim() &&
+    detail === input.starter.detail.trim()
+  ) {
+    return input.starter.discussPrompt;
+  }
+  const lines = [title, detail].filter(Boolean);
+  if (lines.length === 0) return input.fallbackPrompt;
+  return `${input.fallbackPrompt}\n\n${lines.map((line) => `> ${line}`).join("\n")}`;
+}
 
 export function partitionedSidebarChats(chats: readonly AssistantChat[]): {
   readonly pinned: readonly AssistantChat[];
@@ -747,8 +784,19 @@ function canReplayChange(
       return before.workerHandoffMode === after.workerHandoffMode;
     case "markChatSeen":
     case "pinChat":
-    case "setGoalMeta":
       return true;
+    case "setGoalMeta": {
+      const oldGoal = before.goals.find((entry) => entry.id === change.id);
+      const nextGoal = after.goals.find((entry) => entry.id === change.id);
+      if (!oldGoal || !nextGoal) return false;
+      return (
+        oldGoal.origin === nextGoal.origin &&
+        oldGoal.category === nextGoal.category &&
+        oldGoal.status === nextGoal.status &&
+        oldGoal.completed === nextGoal.completed &&
+        oldGoal.updatedAt === nextGoal.updatedAt
+      );
+    }
     case "deleteChat":
       return false;
   }
@@ -775,14 +823,12 @@ export function initialWorkspaceForm(workspace: PavraWorkspace, editor: Workspac
         ? (editor.space?.title ?? clipped(editor.draftTitle ?? "", 80))
         : editor.type === "chat"
           ? editor.chat?.title
-          : (editor.goal?.title ??
-            editor.newsDraft?.title ??
-            clipped(quote.split("\n")[0] ?? "", 120));
+          : (editor.goal?.title ?? editor.newsDraft?.title ?? editor.ideaDraft?.title);
   return {
     title: title ?? "",
     detail:
       editor.type === "goal"
-        ? (editor.goal?.detail ?? editor.newsDraft?.detail ?? quote)
+        ? (editor.goal?.detail ?? editor.newsDraft?.detail ?? editor.ideaDraft?.detail ?? quote)
         : editor.type === "rename"
           ? workspace.preferences
           : "",
@@ -801,6 +847,10 @@ export function formChange(
   form: ReturnType<typeof initialWorkspaceForm>,
   id: string,
   schedule?: PavraGoalSchedule | null,
+  goalMeta?: {
+    readonly category?: string | null;
+    readonly origin?: "user_goal" | "assistant_tracking";
+  },
 ): PavraWorkspaceChange {
   const title = form.title.trim();
   switch (editor.type) {
@@ -816,6 +866,8 @@ export function formChange(
         source: editor.goal?.source ?? editor.activity?.source ?? null,
         completed: editor.goal?.completed ?? false,
         spaceId: form.spaceId,
+        ...(goalMeta?.category !== undefined ? { category: goalMeta.category } : {}),
+        ...(goalMeta?.origin !== undefined ? { origin: goalMeta.origin } : {}),
       };
       return editor.parent || schedule
         ? {

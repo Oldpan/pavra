@@ -50,7 +50,8 @@ export function AssistantLibraryBrowser({ session }: { readonly session: Assista
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
-  if (!allowed || !session.museSupported || !session.memorySupported) {
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
+  if (!allowed || !isMainChat || !session.museSupported || !session.memorySupported) {
     return null;
   }
   return <AuthorizedMobileLibraryBrowser session={session} />;
@@ -68,53 +69,73 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
   });
 
   const [dir, setDir] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const [loadState, setLoadState] = useState<{
     readonly key: string;
     readonly entries: readonly PavraLibraryFileEntry[];
+    readonly total: number;
+    readonly truncated: boolean;
     readonly failed: boolean;
-  }>({ key: "", entries: [], failed: false });
+  }>({ key: "", entries: [], total: 0, truncated: false, failed: false });
 
   const [openedFile, setOpenedFile] = useState<OpenedLibraryFile | null>(null);
   const [creatingKind, setCreatingKind] = useState<"file" | "folder" | null>(null);
   const [createName, setCreateName] = useState("");
+  const [createConflict, setCreateConflict] = useState<string | null>(null);
   const [renamingEntry, setRenamingEntry] = useState<PavraLibraryFileEntry | null>(null);
   const [renameTarget, setRenameTarget] = useState("");
 
   const requestSeqRef = useRef(0);
-  const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${dir}:${reloadTick}`;
+  const trimmedSearch = searchQuery.trim();
+  const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${dir}:${trimmedSearch}:${reloadTick}`;
   const loading = loadState.key !== fetchKey;
   const loadFailed = !loading && loadState.failed;
   const entries = loadState.entries;
 
-  const fetchDirectory = useEffectEvent((key: string, currentDir: string, seq: number) => {
-    void runCommand({
-      environmentId: session.threadRef.environmentId,
-      input: {
-        action: "listLibraryFiles",
-        threadId: session.threadRef.threadId,
-        ...(currentDir ? { subpath: currentDir } : {}),
-        limit: 200,
-      },
-    }).then((outcome) => {
-      if (requestSeqRef.current !== seq) return;
-      if (outcome._tag === "Success") {
-        const value = outcome.value;
-        if (value.kind === "libraryFiles") {
-          setLoadState({ key, entries: value.entries, failed: false });
-          return;
+  const fetchDirectory = useEffectEvent(
+    (key: string, currentDir: string, query: string, seq: number) => {
+      void runCommand({
+        environmentId: session.threadRef.environmentId,
+        input: {
+          action: "listLibraryFiles",
+          threadId: session.threadRef.threadId,
+          ...(currentDir ? { subpath: currentDir } : {}),
+          ...(query ? { query } : {}),
+          limit: 200,
+        },
+      }).then((outcome) => {
+        if (requestSeqRef.current !== seq) return;
+        if (outcome._tag === "Success") {
+          const value = outcome.value;
+          if (value.kind === "libraryFiles") {
+            setLoadState({
+              key,
+              entries: value.entries,
+              total: value.total,
+              truncated: value.truncated,
+              failed: false,
+            });
+            return;
+          }
         }
-      }
-      setLoadState((prev) => ({ key, entries: prev.entries, failed: true }));
-    });
-  });
+        setLoadState((prev) => ({
+          key,
+          entries: prev.entries,
+          total: prev.total,
+          truncated: prev.truncated,
+          failed: true,
+        }));
+      });
+    },
+  );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch directory contents when navigating directories or refreshing.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch directory contents when navigating directories, searching, or refreshing.
   useEffect(() => {
     const seq = ++requestSeqRef.current;
-    fetchDirectory(fetchKey, dir, seq);
-  }, [dir, fetchKey]);
+    fetchDirectory(fetchKey, dir, trimmedSearch, seq);
+  }, [dir, fetchKey, trimmedSearch]);
 
   const refresh = () => setReloadTick((n) => n + 1);
 
@@ -182,11 +203,39 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
     }
   };
 
+  const handleReloadOpenedFile = async () => {
+    if (!openedFile || busy) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "readLibraryFile",
+        threadId: session.threadRef.threadId,
+        path: openedFile.path,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+      setOpenedFile({
+        ...openedFile,
+        content: outcome.value.content,
+        draft: outcome.value.content,
+        revision: outcome.value.revision,
+        truncated: outcome.value.truncated,
+        readOnly: openedFile.readOnly || outcome.value.truncated,
+        conflict: false,
+      });
+    } else {
+      Dialog.alert(copy.loadError);
+    }
+  };
+
   const handleCreate = async () => {
     const trimmed = createName.trim();
     if (!creatingKind || !trimmed || busy) return;
     const targetPath = joinLibraryPath(dir, trimmed);
     setBusy(true);
+    setCreateConflict(null);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
       input:
@@ -200,16 +249,22 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
               action: "writeLibraryFile",
               threadId: session.threadRef.threadId,
               path: targetPath,
+              createOnly: true,
               content: "",
             },
     });
     setBusy(false);
     if (outcome._tag === "Success") {
+      if (outcome.value.kind === "libraryFileSaved" && outcome.value.conflict) {
+        setCreateConflict(gt`A file already exists at this path. Choose a different name.`);
+        return;
+      }
       setCreatingKind(null);
       setCreateName("");
+      setCreateConflict(null);
       refresh();
     } else {
-      Dialog.alert(copy.saveError);
+      setCreateConflict(copy.saveError);
     }
   };
 
@@ -275,6 +330,19 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
 
   return (
     <View className="gap-3">
+      <AppTextInput
+        accessibilityLabel={gt`Filter files`}
+        placeholder={gt`Filter files…`}
+        value={searchQuery}
+        onChangeText={setSearchQuery}
+        className="min-h-10 rounded-xl border px-3 text-sm text-foreground"
+        style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+      />
+      {loadState.truncated && !loading ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt`Showing ${entries.length} of ${loadState.total} files. Filter to find more.`}
+        </Text>
+      ) : null}
       <View className="flex-row flex-wrap items-center justify-between gap-2">
         <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1">
           {dir ? (
@@ -468,9 +536,18 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
               </Text>
             ) : null}
             {openedFile.conflict ? (
-              <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
-                {pcopy.identityConflictWarning}
-              </Text>
+              <View className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning/10 p-2.5">
+                <Text accessibilityRole="alert" className="flex-1 text-xs text-warning-foreground">
+                  {pcopy.identityConflictWarning}
+                </Text>
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  disabled={busy}
+                  label={gt`Reload latest`}
+                  onPress={() => void handleReloadOpenedFile()}
+                />
+              </View>
             ) : null}
             {openedFile.editing ? (
               <AppTextInput
@@ -478,7 +555,7 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
                 editable={!busy}
                 accessibilityLabel={openedFile.path}
                 value={openedFile.draft}
-                onChangeText={(draft) => setOpenedFile({ ...openedFile, draft, conflict: false })}
+                onChangeText={(draft) => setOpenedFile({ ...openedFile, draft })}
                 textAlignVertical="top"
                 className="min-h-60 rounded-xl border p-3 text-xs leading-relaxed text-foreground"
                 style={{ borderColor: theme.controlBorder }}
@@ -539,7 +616,10 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
         <Sheet
           title={creatingKind === "folder" ? pcopy.newFolder : pcopy.newFile}
           dismissDisabled={busy}
-          onClose={() => setCreatingKind(null)}
+          onClose={() => {
+            setCreatingKind(null);
+            setCreateConflict(null);
+          }}
         >
           <SheetScrollView
             keyboardShouldPersistTaps="handled"
@@ -557,15 +637,26 @@ function AuthorizedMobileLibraryBrowser({ session }: { readonly session: Assista
               accessibilityLabel={copy.name}
               placeholder={creatingKind === "folder" ? "notes" : "notes.md"}
               value={createName}
-              onChangeText={setCreateName}
+              onChangeText={(next) => {
+                setCreateName(next);
+                setCreateConflict(null);
+              }}
               onSubmitEditing={() => void handleCreate()}
             />
+            {createConflict ? (
+              <Text accessibilityRole="alert" className="text-xs text-destructive">
+                {createConflict}
+              </Text>
+            ) : null}
             <View className="flex-row justify-end gap-2">
               <Button
                 tone="secondary"
                 disabled={busy}
                 label={copy.cancel}
-                onPress={() => setCreatingKind(null)}
+                onPress={() => {
+                  setCreatingKind(null);
+                  setCreateConflict(null);
+                }}
               />
               <Button
                 tone="contrast"

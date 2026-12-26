@@ -95,7 +95,11 @@ export function groupEntriesByDate<T>(
     .map(([key, bucket]) => ({
       key,
       label: bucket.label,
-      items: bucket.items,
+      items: [...bucket.items].sort((left, right) => {
+        const leftMs = Date.parse(getIso(left) ?? "") || 0;
+        const rightMs = Date.parse(getIso(right) ?? "") || 0;
+        return rightMs - leftMs;
+      }),
     }));
 
   if (undated.length > 0) {
@@ -158,11 +162,64 @@ export function groupCompletedGoalsByMonth<T>(
     .map(([key, bucket]) => ({
       key,
       label: bucket.label,
-      items: bucket.items,
+      items: [...bucket.items].sort((left, right) => {
+        const leftMs = Date.parse(getIso(left) ?? "") || 0;
+        const rightMs = Date.parse(getIso(right) ?? "") || 0;
+        return rightMs - leftMs;
+      }),
     }));
 
   if (undated.length > 0) {
     groups.push({ key: "undated", label: options.undatedLabel, items: undated });
   }
   return groups;
+}
+
+export interface CompletedGoalEntry<G> {
+  readonly goal: G;
+  readonly parentTitle: string | null;
+}
+
+/**
+ * Separates ALL completed goals (including completed subgoals under active parents) into
+ * independent entries with optional ancestor context so completed subgoals are never lost
+ * and never inherit their parent's completion month.
+ */
+export function collectCompletedGoalsWithContext<
+  G extends {
+    readonly id: string;
+    readonly title: string;
+    readonly completed: boolean;
+    readonly parentId?: string | undefined;
+  },
+>(goals: readonly G[]): readonly CompletedGoalEntry<G>[] {
+  const byId = new Map(goals.map((goal) => [goal.id, goal]));
+  const entries: CompletedGoalEntry<G>[] = [];
+  for (const goal of goals) {
+    if (!goal.completed) continue;
+    const parent = goal.parentId ? byId.get(goal.parentId) : undefined;
+    entries.push({ goal, parentTitle: parent?.title ?? null });
+  }
+  return entries;
+}
+
+/**
+ * Recursively sorts goal trees by most recent activity (`lastEventAt ?? updatedAt`) descending
+ * for Recent mode, covering both top-level goals and their nested subgoals.
+ */
+export function sortGoalNodesRecent<
+  G extends { readonly updatedAt: string; readonly lastEventAt?: string | undefined },
+  N extends { readonly goal: G; readonly subgoals: readonly G[] },
+>(nodes: readonly N[]): readonly N[] {
+  const ts = (goal: G) => Date.parse(goal.lastEventAt ?? goal.updatedAt) || 0;
+  return [...nodes]
+    .map((node) => ({
+      ...node,
+      subgoals: [...node.subgoals].sort((a, b) => ts(b) - ts(a)),
+    }))
+    .sort((a, b) => {
+      const aLatest = Math.max(ts(a.goal), ...a.subgoals.map(ts));
+      const bLatest = Math.max(ts(b.goal), ...b.subgoals.map(ts));
+      return bLatest - aLatest;
+    });
 }

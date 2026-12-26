@@ -2,6 +2,7 @@ import {
   journalDraft,
   journalGoal,
   journalItemToActivity,
+  resolveJournalItemPresentation,
 } from "@t3tools/client-runtime/pavra/journal";
 import { saveChange, type AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
@@ -312,16 +313,34 @@ export function AssistantBriefItem({
 
   const isNews = item.source.kind === "news";
   const safeNewsUrl = item.source.kind === "news" ? pavraNewsUrl(item.source.url) : null;
-  const activity = journalItemToActivity(item, saved);
-  const canSave = activity !== null;
-  const canLove = Boolean(onToggleLove) && session.museSupported !== false;
+  const sourceTaskId = item.source.kind === "task" ? item.source.taskId : null;
+  const fallbackWhy = briefExplanation(
+    item,
+    {
+      machine: sourceTaskId
+        ? tasks.find((task) => task.id === sourceTaskId)?.machineName
+        : undefined,
+      topic: topicQuery,
+      focusTerms: focused ? matchedFocusTerms(item, focusText, topicQuery) : [],
+      reduced,
+    },
+    m,
+  );
+  const presentation = resolveJournalItemPresentation(item, { pcopy, fallbackWhy });
+  const displayItem: PavraJournalItem =
+    presentation.title === item.title && presentation.detail === item.detail
+      ? item
+      : { ...item, title: presentation.title, detail: presentation.detail };
+  const activity = journalItemToActivity(displayItem, saved);
+  const canSave = activity !== null && !presentation.syntheticSource;
+  const canLove = Boolean(onToggleLove) && session.museSupported === true;
   const isLoved = item.loved === true;
   const canDiscuss = Boolean(session.draft || activity);
   const canReviewWork =
     ideas &&
     Boolean(session.openWork) &&
     ((item.reason === "followUp" && item.source.kind === "task") ||
-      buildIdeaWorkDraftText(item).length > 0);
+      buildIdeaWorkDraftText(displayItem).length > 0);
   const sourceLabel = journalSourceLabel(item, session.workspace, tasks, {
     savedExcerpt: copy.savedExcerpt,
     unknownMachine: taskCopy.unknownMachine,
@@ -331,7 +350,6 @@ export function AssistantBriefItem({
   const createdAt = item.source.kind === "news" ? item.source.publishedAt : item.updatedAt;
   const taskId = item.source.kind === "task" ? item.source.taskId : null;
   const matchedTask = taskId ? tasks.find((task) => task.id === taskId) : undefined;
-  const focusMatches = focused ? matchedFocusTerms(item, focusText, topicQuery) : [];
   const showUnreadDot = unread && activeFeedback === null && item.origin !== "onboarding";
   const feedbackBadge = activeFeedback ? feedbackKindLabel(activeFeedback.kind, bcopy) : null;
   const editionBadge =
@@ -344,48 +362,45 @@ export function AssistantBriefItem({
           : item.editionKind === "adhoc"
             ? pcopy.editionAdhoc
             : null;
-  const whyText =
-    item.whyDidISeeThis?.trim() ||
-    briefExplanation(
-      item,
-      {
-        machine: matchedTask?.machineName,
-        topic: topicQuery,
-        focusTerms: focusMatches,
-        reduced,
-      },
-      m,
-    );
+  const whyText = presentation.whyText;
 
   const openSource = () => {
-    if (item.source.kind !== "news" && item.origin !== "onboarding") {
-      session.openSource(item.source, item.detail || item.title);
+    if (item.source.kind !== "news" && !presentation.syntheticSource) {
+      session.openSource(item.source, displayItem.detail || displayItem.title);
     }
   };
 
   const discuss = () => {
-    if (ideas && onActivateIdea) onActivateIdea(item, "chat");
     if (session.draft) {
-      session.draft(journalDraft(copy.discussPrompt, item));
+      if (session.draft(journalDraft(copy.discussPrompt, displayItem)) !== false) {
+        if (ideas && onActivateIdea) onActivateIdea(item, "chat");
+      }
     } else if (activity) {
       session.discuss(activity);
+      if (ideas && onActivateIdea) onActivateIdea(item, "chat");
     }
   };
 
   const toggleSave = () => {
-    if (activity) void session.save(saveChange(activity.source, activity.text, saved));
+    if (activity && !presentation.syntheticSource) {
+      void session.save(saveChange(activity.source, activity.text, saved));
+    }
   };
 
   const createGoal = () => {
-    if (ideas && onActivateIdea) onActivateIdea(item, "goal");
-    session.edit(journalGoal(item, saved));
+    session.edit(
+      journalGoal(displayItem, saved, {
+        prefillIdea: ideas,
+        ...(ideas && onActivateIdea ? { onSaved: () => onActivateIdea(item, "goal") } : {}),
+      }),
+    );
   };
 
   const createSpace = () => {
-    if (ideas && onActivateIdea) onActivateIdea(item, "space");
     session.edit({
       type: "space",
-      draftTitle: buildIdeaSpaceDraftTitle(item),
+      draftTitle: buildIdeaSpaceDraftTitle(displayItem),
+      ...(ideas && onActivateIdea ? { onSaved: () => onActivateIdea(item, "space") } : {}),
     });
   };
 
@@ -473,10 +488,10 @@ export function AssistantBriefItem({
 
   const body = (
     <>
-      {(item.kicker || (ideas && item.featured)) && (
+      {(presentation.kicker || (ideas && item.featured)) && (
         <span className="mb-1 flex flex-wrap items-center gap-1.5 text-2xs font-semibold tracking-wide text-muted-foreground uppercase">
           {item.emoji && <span aria-hidden>{item.emoji}</span>}
-          {item.kicker && <span>{item.kicker}</span>}
+          {presentation.kicker && <span>{presentation.kicker}</span>}
           {ideas && item.featured && (
             <Badge size="sm" variant="info">
               {pcopy.ideasFeatured}
@@ -502,7 +517,7 @@ export function AssistantBriefItem({
             className="me-1.5 inline-block size-2 rounded-full bg-primary align-middle"
           />
         )}
-        {item.title}
+        {displayItem.title}
       </span>
 
       <span className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
@@ -559,7 +574,7 @@ export function AssistantBriefItem({
         )}
       </span>
 
-      {item.detail.trim() && (
+      {displayItem.detail.trim() && (
         <span
           dir="auto"
           className={cn(
@@ -571,7 +586,7 @@ export function AssistantBriefItem({
                 : "line-clamp-6 text-base text-foreground/90",
           )}
         >
-          {item.detail}
+          {displayItem.detail}
         </span>
       )}
     </>
@@ -666,7 +681,7 @@ export function AssistantBriefItem({
                       {copy.source}
                     </Button>
                   ) : null
-                ) : item.origin !== "onboarding" ? (
+                ) : !presentation.syntheticSource ? (
                   <Button
                     size="sm"
                     variant="outline"

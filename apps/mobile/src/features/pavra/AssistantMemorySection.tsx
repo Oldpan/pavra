@@ -114,6 +114,9 @@ function AuthorizedMobileMemorySection({
   const inFlight = useRef(false);
   const pauseInFlight = useRef(false);
   const testInFlight = useRef(false);
+  const retrievalDraftGenRef = useRef(0);
+  const explainReqGenRef = useRef(0);
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Auto-dismiss transient memory status banners so they never linger permanently.
@@ -140,6 +143,9 @@ function AuthorizedMobileMemorySection({
   const [editingIndex, setEditingIndex] = useState<{
     readonly baseRevision: string;
     readonly draft: string;
+    readonly conflict?: boolean;
+    readonly latestRevision?: string;
+    readonly latestContent?: string;
   } | null>(null);
   const [retrievalDraft, setRetrievalDraft] = useState<RetrievalConfigDraft | null>(null);
   const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
@@ -167,7 +173,7 @@ function AuthorizedMobileMemorySection({
   };
 
   const handleTogglePaused = async (paused: boolean) => {
-    if (pauseInFlight.current || pauseBusy) return;
+    if (!isMainChat || pauseInFlight.current || pauseBusy) return;
     pauseInFlight.current = true;
     setPauseBusy(true);
     const outcome = await runCommand({
@@ -182,7 +188,8 @@ function AuthorizedMobileMemorySection({
   };
 
   const handleTestRetrieval = async () => {
-    if (!activeRetrievalDraft || testInFlight.current || testingRetrieval) return;
+    if (!isMainChat || !activeRetrievalDraft || testInFlight.current || testingRetrieval) return;
+    const gen = retrievalDraftGenRef.current;
     testInFlight.current = true;
     setTestingRetrieval(true);
     const embActive =
@@ -203,6 +210,7 @@ function AuthorizedMobileMemorySection({
     });
     testInFlight.current = false;
     setTestingRetrieval(false);
+    if (retrievalDraftGenRef.current !== gen) return;
     if (outcome._tag !== "Success") {
       Dialog.alert(wcopy.saveError);
       return;
@@ -218,7 +226,7 @@ function AuthorizedMobileMemorySection({
   };
 
   const handleReindexMemory = async () => {
-    if (reindexing || busy || snapshot?.paused) return;
+    if (!isMainChat || reindexing || busy || snapshot?.paused) return;
     setReindexing(true);
     const res = await send({
       action: "reindexMemory",
@@ -233,7 +241,16 @@ function AuthorizedMobileMemorySection({
     }
   };
 
+  const closeClaimProvenance = () => {
+    explainReqGenRef.current += 1;
+    setExplainedClaim(null);
+    setExplainedPredecessors([]);
+    setExplainedSourceRef(null);
+  };
+
   const openClaimProvenance = async (claim: PavraMemoryClaim) => {
+    const gen = ++explainReqGenRef.current;
+    const reqThreadId = session.threadRef.threadId;
     setExplainedClaim(claim);
     setExplainedPredecessors([]);
     setExplainedSourceRef(
@@ -247,9 +264,10 @@ function AuthorizedMobileMemorySection({
     if (session.museSupported !== true) return;
     const res = await send({
       action: "explainClaim",
-      threadId: session.threadRef.threadId,
+      threadId: reqThreadId,
       claimId: claim.claimId,
     });
+    if (explainReqGenRef.current !== gen || session.threadRef.threadId !== reqThreadId) return;
     if (res?.kind === "claimDetail" && res.claim) {
       setExplainedClaim(res.claim);
       setExplainedPredecessors(res.predecessorChain ?? []);
@@ -265,6 +283,7 @@ function AuthorizedMobileMemorySection({
   };
 
   const handleRunDreaming = async () => {
+    if (!isMainChat) return;
     const res = await send({ action: "runDreaming", threadId: session.threadRef.threadId });
     if (res?.kind !== "dreaming") return;
     setStatusBanner(
@@ -348,6 +367,7 @@ function AuthorizedMobileMemorySection({
 
   const activeRetrievalDraft =
     retrievalDraft ?? (snapshot ? buildRetrievalDraft(snapshot.retrieval) : null);
+  const isMainScope = isMainChat && snapshot?.scope !== "side";
   const activeClaims = snapshot ? snapshot.claims.filter((c) => c.status === "active") : [];
 
   return (
@@ -421,21 +441,23 @@ function AuthorizedMobileMemorySection({
                   </View>
                 ) : null}
 
-                {/* Pause Memory */}
-                <View className="flex-row items-center justify-between gap-3">
-                  <View className="min-w-0 flex-1">
-                    <Text className="font-t3-medium text-sm">{copy.pauseMemory}</Text>
-                    <Text className="mt-0.5 text-xs leading-relaxed text-foreground-secondary">
-                      {copy.pauseHint}
-                    </Text>
+                {/* Pause Memory (main chat only) */}
+                {isMainScope ? (
+                  <View className="flex-row items-center justify-between gap-3">
+                    <View className="min-w-0 flex-1">
+                      <Text className="font-t3-medium text-sm">{copy.pauseMemory}</Text>
+                      <Text className="mt-0.5 text-xs leading-relaxed text-foreground-secondary">
+                        {copy.pauseHint}
+                      </Text>
+                    </View>
+                    <ThemedSwitch
+                      accessibilityLabel={copy.pauseMemory}
+                      value={snapshot.paused}
+                      disabled={pauseBusy}
+                      onValueChange={(paused) => void handleTogglePaused(paused)}
+                    />
                   </View>
-                  <ThemedSwitch
-                    accessibilityLabel={copy.pauseMemory}
-                    value={snapshot.paused}
-                    disabled={pauseBusy}
-                    onValueChange={(paused) => void handleTogglePaused(paused)}
-                  />
-                </View>
+                ) : null}
                 {snapshot.paused ? (
                   <View className="gap-2 pt-1">
                     <Text className="text-xs text-warning-foreground">{copy.pausedBanner}</Text>
@@ -448,13 +470,13 @@ function AuthorizedMobileMemorySection({
                     />
                   </View>
                 ) : null}
-                {snapshot.scope === "side" ? (
+                {!isMainScope ? (
                   <Text className="text-xs text-foreground-muted">{copy.sideChatMemoryNote}</Text>
                 ) : null}
               </View>
 
               {/* Dreaming (main chat only) */}
-              {snapshot.scope !== "side" ? (
+              {isMainScope ? (
                 <View
                   className="gap-2 border-t py-3"
                   style={{ borderTopColor: theme.controlBorder }}
@@ -624,7 +646,7 @@ function AuthorizedMobileMemorySection({
               </View>
 
               {/* Version History (main chat only) */}
-              {snapshot.scope !== "side" ? (
+              {isMainScope ? (
                 <View className="border-t py-1" style={{ borderTopColor: theme.controlBorder }}>
                   <Pressable
                     accessibilityRole="button"
@@ -692,7 +714,7 @@ function AuthorizedMobileMemorySection({
               ) : null}
 
               {/* Advanced: Raw memory notes editor (main chat only, collapsed by default) */}
-              {snapshot.scope !== "side" ? (
+              {isMainScope ? (
                 <View className="border-t py-1" style={{ borderTopColor: theme.controlBorder }}>
                   <Pressable
                     accessibilityRole="button"
@@ -721,6 +743,7 @@ function AuthorizedMobileMemorySection({
                           setEditingIndex({
                             baseRevision: snapshot.revision,
                             draft: snapshot.content,
+                            conflict: false,
                           })
                         }
                       />
@@ -730,7 +753,7 @@ function AuthorizedMobileMemorySection({
               ) : null}
 
               {/* Optional Retrieval Settings (main chat only) */}
-              {snapshot.scope !== "side" ? (
+              {isMainScope ? (
                 <View className="border-t py-1" style={{ borderTopColor: theme.controlBorder }}>
                   <Pressable
                     accessibilityRole="button"
@@ -784,6 +807,7 @@ function AuthorizedMobileMemorySection({
                         const sectionLabel =
                           kind === "embedding" ? copy.embeddingSection : copy.rerankSection;
                         const patch = (next: Partial<typeof ep>) => {
+                          retrievalDraftGenRef.current += 1;
                           setRetrievalTest(null);
                           setRetrievalDraft({
                             ...activeRetrievalDraft,
@@ -896,7 +920,8 @@ function AuthorizedMobileMemorySection({
                           size="compact"
                           disabled={busy || retrievalDraft === null}
                           label={copy.saveRetrieval}
-                          onPress={() =>
+                          onPress={() => {
+                            retrievalDraftGenRef.current += 1;
                             void send({
                               action: "updateRetrievalConfig",
                               threadId: session.threadRef.threadId,
@@ -907,8 +932,8 @@ function AuthorizedMobileMemorySection({
                                 setRetrievalTest(null);
                                 setStatusBanner(copy.retrievalSavedToast);
                               }
-                            })
-                          }
+                            });
+                          }}
                         />
                       </View>
                     </View>
@@ -922,14 +947,7 @@ function AuthorizedMobileMemorySection({
 
       {/* Provenance Sheet */}
       {explainedClaim ? (
-        <Sheet
-          title={copy.provenanceTitle}
-          onClose={() => {
-            setExplainedClaim(null);
-            setExplainedPredecessors([]);
-            setExplainedSourceRef(null);
-          }}
-        >
+        <Sheet title={copy.provenanceTitle} onClose={closeClaimProvenance}>
           <SheetScrollView className="px-4 pb-6">
             <View className="gap-3">
               <Text className="text-xs text-foreground-muted">
@@ -968,7 +986,7 @@ function AuthorizedMobileMemorySection({
                         size="compact"
                         label={wcopy.source}
                         onPress={() => {
-                          setExplainedClaim(null);
+                          closeClaimProvenance();
                           session.openSource(source, explainedClaim.text);
                         }}
                       />
@@ -1098,6 +1116,41 @@ function AuthorizedMobileMemorySection({
         >
           <SheetScrollView className="px-4 pb-6">
             <View className="gap-3">
+              {editingIndex.conflict ? (
+                <View
+                  className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
+                  style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+                >
+                  <Text
+                    accessibilityRole="alert"
+                    className="min-w-0 flex-1 text-xs text-warning-foreground"
+                  >
+                    {pcopy.identityConflictWarning}
+                  </Text>
+                  <Button
+                    size="compact"
+                    tone="secondary"
+                    disabled={busy}
+                    label={gt`Reload latest`}
+                    onPress={() => {
+                      const latestRev =
+                        snapshot && snapshot.revision !== editingIndex.baseRevision
+                          ? snapshot.revision
+                          : (editingIndex.latestRevision ?? editingIndex.baseRevision);
+                      const latestText =
+                        snapshot && snapshot.revision !== editingIndex.baseRevision
+                          ? snapshot.content
+                          : (editingIndex.latestContent ?? editingIndex.draft);
+                      setEditingIndex({
+                        baseRevision: latestRev,
+                        draft: latestText,
+                        conflict: false,
+                      });
+                      retry();
+                    }}
+                  />
+                </View>
+              ) : null}
               <AppTextInput
                 multiline
                 maxLength={PAVRA_MEMORY_CHARS}
@@ -1114,6 +1167,7 @@ function AuthorizedMobileMemorySection({
                 tone="primary"
                 disabled={
                   busy ||
+                  editingIndex.conflict === true ||
                   editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
                 }
                 label={wcopy.save}
@@ -1126,8 +1180,12 @@ function AuthorizedMobileMemorySection({
                   }).then((res) => {
                     if (res?.kind !== "save") return;
                     if (res.conflict) {
-                      Dialog.alert(pcopy.identityConflictWarning);
-                      retry();
+                      setEditingIndex({
+                        ...editingIndex,
+                        conflict: true,
+                        latestRevision: res.snapshot.revision,
+                        latestContent: res.snapshot.content,
+                      });
                       return;
                     }
                     setEditingIndex(null);

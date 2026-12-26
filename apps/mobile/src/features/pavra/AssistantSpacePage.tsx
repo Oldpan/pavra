@@ -28,7 +28,7 @@ import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
-import { Keyboard, Pressable, Share, View } from "react-native";
+import { Keyboard, Pressable, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -38,6 +38,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { Notice } from "../../components/ui/Notice";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { shareGeneratedAttachment } from "../../lib/attachmentDownload";
 import { cn } from "../../lib/cn";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { projectEnvironment } from "../../state/projects";
@@ -494,6 +495,7 @@ type FailedSpaceAction = {
   readonly key: string;
   readonly revision: string;
   readonly change: PavraSpacePageChange;
+  readonly sectionEditPrompt?: string;
 };
 
 function SpacePageSheetInner({
@@ -558,42 +560,102 @@ function SpacePageSheetInner({
   const exportHtml = async () => {
     if (!canExportHtml || !current || exportingHtml) return;
     setExportingHtml(true);
-    const outcome = await runMemoryCommand({
-      environmentId: session.threadRef.environmentId,
-      input: {
-        action: "exportSpaceHtml",
-        threadId: session.threadRef.threadId,
-        spaceId: space.id,
-      },
-    });
-    setExportingHtml(false);
-    if (outcome._tag === "Success" && outcome.value.kind === "spaceHtml") {
-      await Share.share({
-        title: outcome.value.filename,
-        message: outcome.value.html,
-      }).catch(() => {});
-    } else {
+    try {
+      const outcome = await runMemoryCommand({
+        environmentId: session.threadRef.environmentId,
+        input: {
+          action: "exportSpaceHtml",
+          threadId: session.threadRef.threadId,
+          spaceId: space.id,
+        },
+      });
+      if (outcome._tag !== "Success" || outcome.value.kind !== "spaceHtml") {
+        Dialog.alert(copy.loadError);
+        return;
+      }
+      const rawName = outcome.value.filename.trim() || `${space.id}.html`;
+      const name = /\.html?$/i.test(rawName) ? rawName : `${rawName}.html`;
+      const shared = await shareGeneratedAttachment({
+        bytes: new TextEncoder().encode(outcome.value.html),
+        attachment: { name, mimeType: "text/html" },
+        signal: new AbortController().signal,
+      });
+      if (!shared) {
+        Dialog.alert(copy.loadError);
+      }
+    } catch {
       Dialog.alert(copy.loadError);
+    } finally {
+      setExportingHtml(false);
     }
   };
 
-  const openEditor = async () => {
+  const deliverSectionEditPrompt = (targetThreadId: ThreadId, prompt: string) => {
+    const draftKey = scopedThreadKey(session.threadRef.environmentId, targetThreadId);
+    const existing = getComposerDraftSnapshot(draftKey).text;
+    if (existing.trim().length > 0) {
+      Dialog.alert(pCopy.editSectionDraftTitle, pCopy.editSectionDraftMessage, [
+        {
+          text: pCopy.appendToDraft,
+          onPress: () => {
+            appendComposerDraftText(draftKey, `\n\n${prompt}`);
+            onClose();
+            session.openChat(targetThreadId);
+          },
+        },
+        {
+          text: pCopy.replaceDraft,
+          style: "destructive",
+          onPress: () => {
+            setComposerDraftText(draftKey, prompt);
+            onClose();
+            session.openChat(targetThreadId);
+          },
+        },
+        {
+          text: copy.cancel,
+          style: "cancel",
+        },
+      ]);
+      return;
+    }
+    setComposerDraftText(draftKey, prompt);
+    onClose();
+    session.openChat(targetThreadId);
+  };
+
+  const openEditorWithPrompt = async (sectionEditPrompt?: string) => {
     if (!page) return;
-    const result = await runAction("openEditor", page.revision, { action: "openEditor" });
+    setFailedAction(null);
+    const result = await mutation.run("openEditor", page.revision, { action: "openEditor" });
     if (result.status === "ok") {
       const editorThreadId = resolveOpenEditorThreadId(result.page, space.id);
       if (editorThreadId) {
-        onClose();
-        session.openChat(editorThreadId);
+        if (sectionEditPrompt !== undefined) {
+          deliverSectionEditPrompt(editorThreadId, sectionEditPrompt);
+        } else {
+          onClose();
+          session.openChat(editorThreadId);
+        }
       } else {
         setFailedAction({
           key: "openEditor",
           revision: page.revision,
           change: { action: "openEditor" },
+          ...(sectionEditPrompt !== undefined ? { sectionEditPrompt } : {}),
         });
       }
+    } else if (result.status === "failed") {
+      setFailedAction({
+        key: "openEditor",
+        revision: page.revision,
+        change: { action: "openEditor" },
+        ...(sectionEditPrompt !== undefined ? { sectionEditPrompt } : {}),
+      });
     }
   };
+
+  const openEditor = () => openEditorWithPrompt();
 
   const startEdit = (initialContent: string) => {
     if (!page) return;
@@ -711,7 +773,7 @@ function SpacePageSheetInner({
                     loading={mutation.busyKey === failedAction.key}
                     onPress={() => {
                       if (failedAction.key === "openEditor") {
-                        void openEditor();
+                        void openEditorWithPrompt(failedAction.sectionEditPrompt);
                         return;
                       }
                       void runAction(failedAction.key, failedAction.revision, failedAction.change);
@@ -943,7 +1005,6 @@ function SpacePageSheetInner({
                       onToggleCheck={toggleCheck}
                       onEditSection={(section) => {
                         if (!page || mutation.busy) return;
-                        const pCopy = pavraProactiveCopy(messages);
                         const prompt = buildSpaceSectionEditPrompt({
                           spaceTitle: space.title,
                           section,
@@ -954,74 +1015,11 @@ function SpacePageSheetInner({
                               `${pCopy.editSectionPromptPrefix} (${spaceTitle}):\n${snippet ? `> ${snippet}\n\n` : "\n"}${pCopy.editSectionPromptAsk} `,
                           },
                         });
-                        const finishToChat = (targetThreadId: ThreadId) => {
-                          const draftKey = scopedThreadKey(
-                            session.threadRef.environmentId,
-                            targetThreadId,
-                          );
-                          const existing = getComposerDraftSnapshot(draftKey).text;
-                          if (existing.trim().length > 0) {
-                            Dialog.alert(
-                              pCopy.editSectionDraftTitle,
-                              pCopy.editSectionDraftMessage,
-                              [
-                                {
-                                  text: pCopy.appendToDraft,
-                                  onPress: () => {
-                                    appendComposerDraftText(draftKey, `\n\n${prompt}`);
-                                    onClose();
-                                    session.openChat(targetThreadId);
-                                  },
-                                },
-                                {
-                                  text: pCopy.replaceDraft,
-                                  style: "destructive",
-                                  onPress: () => {
-                                    setComposerDraftText(draftKey, prompt);
-                                    onClose();
-                                    session.openChat(targetThreadId);
-                                  },
-                                },
-                                {
-                                  text: copy.cancel,
-                                  style: "cancel",
-                                },
-                              ],
-                            );
-                            return;
-                          }
-                          setComposerDraftText(draftKey, prompt);
-                          onClose();
-                          session.openChat(targetThreadId);
-                        };
                         if (page.editorThreadId && !page.editorArchived) {
-                          finishToChat(page.editorThreadId);
+                          deliverSectionEditPrompt(page.editorThreadId, prompt);
                           return;
                         }
-                        void mutation
-                          .run("openEditor", page.revision, { action: "openEditor" })
-                          .then((res) => {
-                            if (res.status !== "ok") {
-                              if (res.status === "failed") {
-                                setFailedAction({
-                                  key: "openEditor",
-                                  revision: page.revision,
-                                  change: { action: "openEditor" },
-                                });
-                              }
-                              return;
-                            }
-                            const target = resolveOpenEditorThreadId(res.page, space.id);
-                            if (target) {
-                              finishToChat(target);
-                            } else {
-                              setFailedAction({
-                                key: "openEditor",
-                                revision: page.revision,
-                                change: { action: "openEditor" },
-                              });
-                            }
-                          });
+                        void openEditorWithPrompt(prompt);
                       }}
                     />
                   </View>

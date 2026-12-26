@@ -54,6 +54,7 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
+import { toastManager } from "~/components/ui/toast";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { useClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
@@ -597,6 +598,11 @@ function SpacePageFullView({
   const [restoreConfirm, setRestoreConfirm] = useState<RestoreConfirmState | null>(null);
   const [previewWidth, setPreviewWidth] = useState<"desktop" | "mobile">("desktop");
   const [exportingHtml, setExportingHtml] = useState(false);
+  const hasMemoryPermission = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  const canExportHtml =
+    session.museSupported === true && session.memorySupported === true && hasMemoryPermission;
   const runMemoryCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
     reportFailure: false,
   });
@@ -607,7 +613,7 @@ function SpacePageFullView({
   } | null>(null);
 
   const handleDownloadHtml = async () => {
-    if (exportingHtml || !session.museSupported) return;
+    if (exportingHtml || !canExportHtml) return;
     setExportingHtml(true);
     const outcome = await runMemoryCommand({
       environmentId: session.threadRef.environmentId,
@@ -628,6 +634,8 @@ function SpacePageFullView({
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(url);
+    } else {
+      toastManager.add({ type: "error", title: copy.loadError });
     }
   };
 
@@ -665,7 +673,10 @@ function SpacePageFullView({
       if (!opened) return;
       targetThreadId = resolveOpenEditorThreadId(opened, space.id);
     }
-    if (!targetThreadId) return;
+    if (!targetThreadId) {
+      toastManager.add({ type: "error", title: copy.saveError });
+      return;
+    }
     const targetRef = scopeThreadRef(session.threadRef.environmentId, targetThreadId);
     const existingPrompt =
       useComposerDraftStore.getState().draftsByThreadKey[scopedThreadKey(targetRef)]?.prompt ?? "";
@@ -788,7 +799,7 @@ function SpacePageFullView({
                 </Button>
               </div>
             )}
-            {session.museSupported && currentVersion && !editorState && (
+            {canExportHtml && currentVersion && !editorState && (
               <Button
                 size="xs"
                 variant="outline"

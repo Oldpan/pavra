@@ -4,11 +4,13 @@ import {
   goalStarterCategories,
 } from "@t3tools/client-runtime/pavra/goalStarters";
 import {
+  buildStarterDiscussPrompt,
   canScheduleGoal,
   createdChatId,
   editorHeading,
   formChange,
   initialWorkspaceForm,
+  partitionedSidebarChats,
   projectChoices,
   validGoalTime,
   workspaceDrawerRows,
@@ -509,20 +511,32 @@ export function AssistantDrawer({
                         ) : null}
                       </View>
                       {(() => {
-                        const visibleChats = chats.slice(0, limit);
-                        const pinnedChats = !archived
-                          ? visibleChats.filter((chat) => chat.pinned === true)
-                          : [];
-                        const unpinnedChats = !archived
-                          ? visibleChats.filter((chat) => chat.pinned !== true)
-                          : visibleChats;
+                        const partitioned = archived
+                          ? { pinned: [] as typeof chats, active: chats }
+                          : partitionedSidebarChats(chats);
+                        const pinnedChats = partitioned.pinned;
+                        const unpinnedChats = partitioned.active.slice(0, limit);
                         const sections =
                           pinnedChats.length > 0
                             ? [
                                 { key: "pinned", label: pcopy.pinnedSection, rows: pinnedChats },
                                 { key: "recent", label: pcopy.recentsSection, rows: unpinnedChats },
                               ]
-                            : [{ key: "all", label: null as string | null, rows: visibleChats }];
+                            : [{ key: "all", label: null as string | null, rows: unpinnedChats }];
+                        const movePinnedChat = (pinnedIndex: number, delta: -1 | 1) => {
+                          if (session.museSupported !== true) return;
+                          const target = pinnedChats[pinnedIndex];
+                          const nextIndex = pinnedIndex + delta;
+                          if (!target || nextIndex < 0 || nextIndex >= pinnedChats.length) return;
+                          const remaining = pinnedChats.filter((_, i) => i !== pinnedIndex);
+                          const beforeThreadId = remaining[nextIndex]?.threadId ?? null;
+                          void session.save({
+                            action: "pinChat",
+                            targetThreadId: target.threadId,
+                            pinned: true,
+                            beforeThreadId,
+                          });
+                        };
                         return sections.map((section) =>
                           section.rows.length === 0 ? null : (
                             <View key={section.key}>
@@ -531,7 +545,8 @@ export function AssistantDrawer({
                                   {section.label}
                                 </Text>
                               ) : null}
-                              {section.rows.map((chat) => {
+                              {section.rows.map((chat, rowIndex) => {
+                                const isPinnedRow = section.key === "pinned";
                                 const chatMenuActions: MenuAction[] = [
                                   { id: "edit", title: copy.editChat, image: "pencil" },
                                   ...(session.museSupported === true && !archived
@@ -540,6 +555,26 @@ export function AssistantDrawer({
                                           id: "toggle-pin",
                                           title: chat.pinned ? pcopy.unpinChat : pcopy.pinChat,
                                           image: chat.pinned ? "pin.slash" : "pin",
+                                        },
+                                      ]
+                                    : []),
+                                  ...(session.museSupported === true && isPinnedRow && rowIndex > 0
+                                    ? [
+                                        {
+                                          id: "pin-move-up",
+                                          title: pcopy.moveUp,
+                                          image: "arrow.up",
+                                        },
+                                      ]
+                                    : []),
+                                  ...(session.museSupported === true &&
+                                  isPinnedRow &&
+                                  rowIndex < pinnedChats.length - 1
+                                    ? [
+                                        {
+                                          id: "pin-move-down",
+                                          title: pcopy.moveDown,
+                                          image: "arrow.down",
                                         },
                                       ]
                                     : []),
@@ -552,7 +587,7 @@ export function AssistantDrawer({
                                         },
                                       ]
                                     : []),
-                                  ...(session.museSupported === true
+                                  ...(session.museSupported === true && !chat.pageEditor
                                     ? [
                                         {
                                           id: "delete-chat",
@@ -620,7 +655,14 @@ export function AssistantDrawer({
                                               targetThreadId: chat.threadId,
                                               pinned: chat.pinned !== true,
                                             });
-                                          } else if (nativeEvent.event === "delete-chat") {
+                                          } else if (nativeEvent.event === "pin-move-up") {
+                                            movePinnedChat(rowIndex, -1);
+                                          } else if (nativeEvent.event === "pin-move-down") {
+                                            movePinnedChat(rowIndex, 1);
+                                          } else if (
+                                            nativeEvent.event === "delete-chat" &&
+                                            !chat.pageEditor
+                                          ) {
                                             void Dialog.confirm({
                                               title: pcopy.deleteChatConfirmTitle,
                                               message: pcopy.deleteChatConfirmBody,
@@ -792,36 +834,29 @@ export function AssistantEditor({
   };
   const submit = async (action: "save" | "archive" | "remove") => {
     if (busy || conflict) return;
+    const goalMeta =
+      action === "save" &&
+      editor.type === "goal" &&
+      !goal &&
+      session.museSupported === true &&
+      selectedStarterId &&
+      selectedStarterId !== "custom"
+        ? { origin: "user_goal" as const, category: selectedStarterId }
+        : undefined;
     const change =
       action === "archive"
         ? archive
         : action === "remove"
           ? remove
-          : formChange(editor, form, id, schedule);
+          : formChange(editor, form, id, schedule, goalMeta);
     if (!change) return;
     setBusy(true);
     if (await session.save(change)) {
       if (
         action === "save" &&
-        editor.type === "goal" &&
-        !goal &&
-        session.museSupported === true &&
-        selectedStarterId &&
-        selectedStarterId !== "custom" &&
-        change.action === "goal"
+        ((editor.type === "goal" && !goal) || (editor.type === "space" && !editor.space))
       ) {
-        await session.save({
-          action: "setGoalMeta",
-          id: change.id,
-          category: selectedStarterId as
-            | "health"
-            | "relationships"
-            | "finance"
-            | "career"
-            | "interests"
-            | "productivity",
-          origin: "user_goal",
-        });
+        void editor.onSaved?.();
       }
       onClose();
       const created = createdChatId(change);
@@ -888,18 +923,22 @@ export function AssistantEditor({
                     tone="text"
                     label={pcopy.discussWithAssistant}
                     onPress={() => {
-                      const trimmedTitle = form.title.trim();
-                      const trimmedDetail = form.detail.trim();
-                      const userCustomized =
-                        trimmedTitle.length > 0 &&
-                        (!appliedTemplate ||
-                          trimmedTitle !== appliedTemplate.title ||
-                          trimmedDetail !== appliedTemplate.detail);
-                      const prompt = userCustomized
-                        ? `${pcopy.starterDiscussTemplate} ${trimmedTitle}${trimmedDetail ? `: ${trimmedDetail}` : ""}`
-                        : activeStarter
-                          ? activeStarter.discussPrompt
-                          : pcopy.starterDiscussNeutral;
+                      const prompt = buildStarterDiscussPrompt({
+                        title: form.title,
+                        detail: form.detail,
+                        starter:
+                          appliedTemplate && activeStarter
+                            ? {
+                                title: appliedTemplate.title,
+                                detail: appliedTemplate.detail,
+                                discussPrompt: activeStarter.discussPrompt,
+                              }
+                            : null,
+                        fallbackPrompt:
+                          form.title.trim() || form.detail.trim()
+                            ? pcopy.starterDiscussTemplate
+                            : (activeStarter?.discussPrompt ?? pcopy.starterDiscussNeutral),
+                      });
                       if (session.draft?.(prompt) !== false) onClose();
                     }}
                   />

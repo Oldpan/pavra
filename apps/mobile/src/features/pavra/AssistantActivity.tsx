@@ -523,7 +523,11 @@ export function AssistantActivitySheet({
             >
               {(["activity", "approvals", "upcoming"] as const).map((item) => {
                 const selected = tab === item;
-                const approvalsCount = allProposals.length + routineProposals.length;
+                const waitingTasksCount = data.attention.filter(
+                  (task) => task.status === "waiting",
+                ).length;
+                const approvalsCount =
+                  allProposals.length + routineProposals.length + waitingTasksCount;
                 const count =
                   item === "approvals"
                     ? approvalsCount

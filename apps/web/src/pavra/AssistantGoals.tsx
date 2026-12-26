@@ -1,4 +1,8 @@
-import { groupCompletedGoalsByMonth } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
+import {
+  collectCompletedGoalsWithContext,
+  groupCompletedGoalsByMonth,
+  sortGoalNodesRecent,
+} from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import {
   applyGoalAction,
   canNestGoal,
@@ -198,15 +202,10 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
   };
 
   const activeGroupsRaw = goalGroups(session.workspace, false);
-  const completedGroups = goalGroups(session.workspace, true);
+  const completedEntries = collectCompletedGoalsWithContext(session.workspace.goals);
+  const goalsById = new Map(session.workspace.goals.map((row) => [row.id, row]));
   const sortActiveGroups = (list: typeof activeGroupsRaw) =>
-    sortMode === "recent"
-      ? [...list].sort(
-          (a, b) =>
-            (Date.parse(b.goal.lastEventAt ?? b.goal.updatedAt) || 0) -
-            (Date.parse(a.goal.lastEventAt ?? a.goal.updatedAt) || 0),
-        )
-      : list;
+    sortMode === "recent" ? sortGoalNodesRecent(list) : list;
   const userGoalGroups = sortActiveGroups(
     activeGroupsRaw.filter(({ goal }) => goal.origin !== "assistant_tracking"),
   );
@@ -214,7 +213,7 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
     activeGroupsRaw.filter(({ goal }) => goal.origin === "assistant_tracking"),
   );
   const completedByMonth = groupCompletedGoalsByMonth(
-    completedGroups,
+    completedEntries,
     ({ goal }) => goal.completedAt ?? goal.updatedAt,
     { locale, undatedLabel: gt`Earlier` },
   );
@@ -222,7 +221,7 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
   const renderSection = (
     key: string,
     title: string,
-    groups: typeof activeGroupsRaw,
+    groups: readonly (typeof activeGroupsRaw)[number][],
     completed: boolean,
     accentClass: string,
   ) => {
@@ -416,7 +415,7 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
 
   return (
     <>
-      {(activeGroupsRaw.length > 1 || completedGroups.length > 0) && (
+      {(activeGroupsRaw.length > 1 || completedEntries.length > 0) && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           {activeGroupsRaw.length > 1 ? (
             <Button
@@ -430,11 +429,13 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
           ) : (
             <span />
           )}
-          {completedGroups.length > 0 && (
+          {completedEntries.length > 0 && (
             <Button size="xs" variant="outline" onClick={() => setCompletedOpen(true)}>
               <CheckCircle2Icon aria-hidden />
               {pcopy.viewCompletedGoals}
-              <span className="tabular-nums text-muted-foreground">({completedGroups.length})</span>
+              <span className="tabular-nums text-muted-foreground">
+                ({completedEntries.length})
+              </span>
             </Button>
           )}
         </div>
@@ -472,29 +473,26 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
                         {bucket.label}
                       </h4>
                       <div className="divide-y divide-border/60">
-                        {bucket.items.map(({ goal, subgoals, locked }) => (
-                          <div key={goal.id}>
-                            <GoalRow
-                              session={session}
-                              goal={goal}
-                              locked={locked}
-                              progress={null}
-                            />
-                            {subgoals.length > 0 && (
-                              <div className="mb-2 ml-6 border-l border-border pl-2">
-                                {subgoals.map((child) => (
-                                  <GoalRow
-                                    key={child.id}
-                                    session={session}
-                                    goal={child}
-                                    locked
-                                    progress={null}
-                                  />
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        ))}
+                        {bucket.items.map(({ goal, parentTitle }) => {
+                          const locked = goal.parentId
+                            ? Boolean(goalsById.get(goal.parentId)?.completed)
+                            : false;
+                          return (
+                            <div key={goal.id} className="py-0.5">
+                              {parentTitle && (
+                                <div className="px-2 pt-1 text-2xs text-muted-foreground truncate">
+                                  {parentTitle}
+                                </div>
+                              )}
+                              <GoalRow
+                                session={session}
+                                goal={goal}
+                                locked={locked}
+                                progress={null}
+                              />
+                            </div>
+                          );
+                        })}
                       </div>
                     </section>
                   ))}

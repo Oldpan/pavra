@@ -4,6 +4,7 @@ import {
   goalStarterCategories,
 } from "@t3tools/client-runtime/pavra/goalStarters";
 import {
+  buildStarterDiscussPrompt,
   canScheduleGoal,
   createdChatId,
   partitionedSidebarChats,
@@ -227,7 +228,9 @@ function AssistantNavigationInterior({
   };
 
   const confirmDeleteChat = async () => {
-    if (!deletingChat || chatActionBusy || !session.museSupported) return;
+    if (!deletingChat || deletingChat.pageEditor || chatActionBusy || !session.museSupported) {
+      return;
+    }
     const target = deletingChat;
     setChatActionBusy(true);
     const ok = await session.save({
@@ -335,11 +338,15 @@ function AssistantNavigationInterior({
               <ArchiveIcon aria-hidden />
               {chat.archived ? copy.unarchive : copy.archive}
             </MenuItem>
-            <MenuSeparator />
-            <MenuItem variant="destructive" onClick={() => setDeletingChat(chat)}>
-              <Trash2Icon aria-hidden />
-              {pcopy.deleteChat}
-            </MenuItem>
+            {!chat.pageEditor && (
+              <>
+                <MenuSeparator />
+                <MenuItem variant="destructive" onClick={() => setDeletingChat(chat)}>
+                  <Trash2Icon aria-hidden />
+                  {pcopy.deleteChat}
+                </MenuItem>
+              </>
+            )}
           </MenuPopup>
         </Menu>
       ) : (
@@ -908,30 +915,31 @@ export function AssistantEditor({
   };
   const submit = async (archive = false) => {
     if (busy || conflict) return;
+    const goalMeta =
+      editor.type === "goal" &&
+      !goal &&
+      !removing &&
+      !archive &&
+      session.museSupported === true &&
+      selectedStarterId &&
+      selectedStarterId !== "custom"
+        ? { origin: "user_goal" as const, category: selectedStarterId }
+        : undefined;
     const change = removing
       ? workspaceEditAction(editor, "remove")
       : archive
         ? workspaceEditAction(editor, "archive")
-        : formChange(editor, form, id, schedule);
+        : formChange(editor, form, id, schedule, goalMeta);
     if (!change) return;
     setBusy(true);
     setFailed(false);
     if (await session.save(change)) {
       if (
-        editor.type === "goal" &&
-        !goal &&
         !removing &&
         !archive &&
-        session.museSupported &&
-        selectedStarterId &&
-        selectedStarterId !== "custom"
+        ((editor.type === "goal" && !goal) || (editor.type === "space" && !space))
       ) {
-        void session.save({
-          action: "setGoalMeta",
-          id,
-          origin: "user_goal",
-          category: selectedStarterId,
-        });
+        void editor.onSaved?.();
       }
       onClose();
       const chatId = createdChatId(change);
@@ -1011,18 +1019,22 @@ export function AssistantEditor({
                         size="xs"
                         variant="ghost-muted"
                         onClick={() => {
-                          const typedTitle = form.title.trim();
-                          const typedDetail = form.detail.trim();
-                          const hasCustomEdits =
-                            (typedTitle.length > 0 &&
-                              typedTitle !== (appliedTemplate?.title ?? "")) ||
-                            (typedDetail.length > 0 &&
-                              typedDetail !== (appliedTemplate?.detail ?? ""));
-                          const prompt = hasCustomEdits
-                            ? `${pcopy.starterDiscussTemplate} ${typedTitle || activeStarter?.label || pcopy.starterCustom}${typedDetail ? `\n\n${typedDetail}` : ""}`
-                            : activeStarter
-                              ? activeStarter.discussPrompt
-                              : `${pcopy.starterDiscussTemplate} ${typedTitle || pcopy.starterCustom}`;
+                          const prompt = buildStarterDiscussPrompt({
+                            title: form.title,
+                            detail: form.detail,
+                            starter:
+                              appliedTemplate && activeStarter
+                                ? {
+                                    title: appliedTemplate.title,
+                                    detail: appliedTemplate.detail,
+                                    discussPrompt: activeStarter.discussPrompt,
+                                  }
+                                : null,
+                            fallbackPrompt:
+                              form.title.trim() || form.detail.trim()
+                                ? pcopy.starterDiscussTemplate
+                                : (activeStarter?.discussPrompt ?? pcopy.starterDiscussNeutral),
+                          });
                           if (session.draft?.(prompt) !== false) {
                             onClose();
                           }

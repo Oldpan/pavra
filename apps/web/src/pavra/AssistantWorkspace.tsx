@@ -60,6 +60,7 @@ import { useNowMinute } from "~/hooks/useNowMinute";
 import { toastManager } from "~/components/ui/toast";
 import { cn } from "~/lib/utils";
 import { useEnvironments } from "~/state/environments";
+import { useQuietThreadShell } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useNavigate } from "@tanstack/react-router";
@@ -217,11 +218,15 @@ function PersonalWorkspace({
     progress._tag === "Success" && workspaceMatchesThread(progress.value, threadRef.threadId)
       ? progress.value
       : null;
+  const threadShell = useQuietThreadShell(threadRef);
   const lastMarkedSeenRef = useRef<string | null>(null);
   const markSeenInFlightRef = useRef<string | null>(null);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadRef.threadId);
   const isViewingMainChat =
     tab === "chat" && workspace !== null && threadRef.threadId === workspace.mainThreadId;
+  const mainActivityToken = threadShell
+    ? `${threadShell.latestRun?.runId ?? "none"}:${threadShell.visibleItemCount}:${threadShell.itemCount}:${threadShell.updatedAt}`
+    : "init";
   const currentSideChatSeenMarker =
     tab === "chat" &&
     hostCaps.proactive &&
@@ -229,8 +234,8 @@ function PersonalWorkspace({
     !currentSideChat.archived &&
     currentSideChat.unread === true
       ? `${threadRef.threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
-      : isViewingMainChat && hostCaps.proactive && workspace.mainUnreadCount
-        ? `${workspace.mainThreadId}:main:${workspace.revision}:${workspace.mainUnreadCount}`
+      : isViewingMainChat && hostCaps.proactive
+        ? `${workspace.mainThreadId}:main:${mainActivityToken}:${workspace.mainUnreadCount ?? 0}`
         : null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread chat seen on server ONLY when tab === "chat" and document is visible, committing marker after RPC succeeds.
   useEffect(() => {
@@ -411,6 +416,7 @@ function PersonalWorkspace({
         memorySupported: hostCaps.memory,
         museSupported: hostCaps.muse,
         openQuickSearch: () => setQuickSearchOpen(true),
+        openLibrary: () => showTab("library"),
         ...(hasTracking ? { openGoal } : {}),
         save,
         edit,

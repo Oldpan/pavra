@@ -199,6 +199,40 @@ export function pavraProactiveCopy(resolve: M) {
     reindexMemory: resolve(msg("Rebuild semantic index")),
     reindexingMemory: resolve(msg("Reindexing…")),
     indexStatsLabel: resolve(msg("Semantic index")),
+    indexNotBuiltLabel: resolve(msg("Not indexed yet")),
+
+    // Built-in Getting Started seeds & default Feed/Ideas kickers (localized EN/ZH)
+    starterIdeaDailyBriefTitle: resolve(msg("Shape your daily Feed instructions")),
+    starterIdeaDailyBriefDetail: resolve(
+      msg("Tell Pavra the topics, tone, and quiet hours you want for concise daily editions."),
+    ),
+    starterIdeaDailyBriefWhy: resolve(
+      msg("Starter suggestion for setting up your personal Feed and routines."),
+    ),
+    starterIdeaFirstGoalTitle: resolve(msg("Pick one goal to track steadily")),
+    starterIdeaFirstGoalDetail: resolve(
+      msg("Choose a focus area like Health, Career, or Interests and set a light check-in."),
+    ),
+    starterIdeaFirstGoalWhy: resolve(
+      msg("Starter suggestion to help you try structured goal tracking."),
+    ),
+    starterIdeaLivingSpaceTitle: resolve(msg("Build a living Space for an ongoing project")),
+    starterIdeaLivingSpaceDetail: resolve(
+      msg(
+        "Organize plans, checklists, and notes into a calm page you can refine section by section.",
+      ),
+    ),
+    starterIdeaLivingSpaceWhy: resolve(
+      msg("Starter suggestion introducing Spaces for long-running projects."),
+    ),
+    kickerNeedsInput: resolve(msg("Needs input")),
+    kickerTaskIssue: resolve(msg("Task issue")),
+    kickerTaskReport: resolve(msg("Task report")),
+    kickerSaved: resolve(msg("Saved")),
+    kickerDecision: resolve(msg("Decision")),
+    kickerNextStep: resolve(msg("Next step")),
+    kickerTopic: resolve(msg("Topic")),
+    kickerHighlight: resolve(msg("Highlight")),
 
     // Muse 16.1 Library & Spaces Stage copy
     libraryRecent: resolve(msg("Recent")),

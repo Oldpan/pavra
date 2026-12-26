@@ -6,9 +6,30 @@ import {
   type PavraJournalItem,
 } from "@t3tools/contracts/pavraJournal";
 import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import * as DateTime from "effect/DateTime";
+import { mSource } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
-import { briefingForChat, journalEntries, searchLibrary, visibleReminder } from "./journal.ts";
+import {
+  briefingForChat,
+  journalEntries,
+  journalGoal,
+  mergeFilteredFeedReorder,
+  resolveJournalItemPresentation,
+  searchLibrary,
+  visibleReminder,
+} from "./journal.ts";
+import {
+  collectCompletedGoalsWithContext,
+  groupCompletedGoalsByMonth,
+  sortGoalNodesRecent,
+} from "./pavraDateGrouping.ts";
+import {
+  buildStarterDiscussPrompt,
+  formChange,
+  initialWorkspaceForm,
+  saveWorkspaceChange,
+} from "./workspace.ts";
 
 const MAIN = ThreadId.make("pavra-assistant-main");
 const SIDE = ThreadId.make("pavra-assistant-side-00000000-0000-4000-8000-000000000001");
@@ -456,5 +477,203 @@ describe("client-runtime briefingForChat and journal compatibility", () => {
 
     const view = briefingForChat(journal, Date.parse(T2), SIDE);
     expect(view.feed.map((item) => item.id)).toEqual([itemFresh.id, itemB.id, itemA.id]);
+  });
+
+  it("UI Round 1 regressions: filtered reorder, idea goal prefill, starter discuss edits, completed subgoal context, recursive recent sort, seed/kicker localization, and setGoalMeta conflict guard", async () => {
+    // P2 #9: Filtered reorder preserves non-filtered slots exactly ([A,B,C,D] + unread [A,C] move C before A -> [C,B,A,D])
+    expect(mergeFilteredFeedReorder(["A", "B", "C", "D"], ["A", "C"], 1, 0)).toEqual([
+      "C",
+      "B",
+      "A",
+      "D",
+    ]);
+
+    // P2 #8: Unsaved message-backed idea prefills title/detail when prefillIdea: true, while legacy journalGoal stays empty
+    const ideaItem: PavraJournalItem = {
+      id: hexId("9"),
+      title: "Draft quarterly plan",
+      detail: "Break into three weekly milestones.",
+      updatedAt: T2,
+      reason: "followUp",
+      source: { kind: "message", threadId: SIDE, messageId: "m-idea" },
+    };
+    const ws = makeWorkspace(SIDE);
+    expect(initialWorkspaceForm(ws, journalGoal(ideaItem, false))).toMatchObject({
+      title: "",
+      detail: "",
+    });
+    expect(
+      initialWorkspaceForm(ws, journalGoal(ideaItem, false, { prefillIdea: true })),
+    ).toMatchObject({
+      title: "Draft quarterly plan",
+      detail: "Break into three weekly milestones.",
+    });
+
+    // P2 #10: Starter discuss prompt respects deliberate detail deletion and custom detail with empty title
+    const starter = {
+      title: "Advance a key work milestone",
+      detail: "Milestone outcome and target date.",
+      discussPrompt: "Default career discuss prompt",
+    };
+    expect(
+      buildStarterDiscussPrompt({
+        title: starter.title,
+        detail: starter.detail,
+        starter,
+        fallbackPrompt: "Help me shape:",
+      }),
+    ).toBe(starter.discussPrompt);
+    expect(
+      buildStarterDiscussPrompt({
+        title: starter.title,
+        detail: "",
+        starter,
+        fallbackPrompt: "Help me shape:",
+      }),
+    ).toBe(`Help me shape:\n\n> ${starter.title}`);
+    expect(
+      buildStarterDiscussPrompt({
+        title: "",
+        detail: "Only custom details here",
+        starter,
+        fallbackPrompt: "Help me shape:",
+      }),
+    ).toBe("Help me shape:\n\n> Only custom details here");
+
+    // P2 #11: Atomic category + origin on scheduled planGoal creation
+    const planChange = formChange(
+      { type: "goal" },
+      { title: "Run 5k", detail: "3x/week", projectId: null, spaceId: null },
+      "goal-sched-1",
+      { startAt: T2, repeat: "weekly", timeZone: "UTC" },
+      { category: "health", origin: "user_goal" },
+    );
+    expect(planChange).toMatchObject({
+      action: "planGoal",
+      category: "health",
+      origin: "user_goal",
+    });
+
+    // P2 #12: Completed subgoal under active parent is collected with ancestor context and sorted newest-first in month
+    const goals: PavraWorkspace["goals"] = [
+      {
+        id: "parent-active",
+        title: "Active Parent",
+        spaceId: null,
+        completed: false,
+        detail: "",
+        source: null,
+        updatedAt: T0,
+      },
+      {
+        id: "child-done-early",
+        parentId: "parent-active",
+        title: "Completed Child Early",
+        spaceId: null,
+        completed: true,
+        detail: "",
+        source: null,
+        updatedAt: T0,
+        completedAt: T0,
+      },
+      {
+        id: "child-done-late",
+        parentId: "parent-active",
+        title: "Completed Child Late",
+        spaceId: null,
+        completed: true,
+        detail: "",
+        source: null,
+        updatedAt: T2,
+        completedAt: T2,
+      },
+    ];
+    const completed = collectCompletedGoalsWithContext(goals);
+    expect(completed.map((entry) => entry.goal.id)).toEqual([
+      "child-done-early",
+      "child-done-late",
+    ]);
+    expect(completed[0]?.parentTitle).toBe("Active Parent");
+    const byMonth = groupCompletedGoalsByMonth(
+      completed,
+      ({ goal }) => goal.completedAt ?? goal.updatedAt,
+      { locale: "en-US", timeZone: "UTC", undatedLabel: "Earlier" },
+    );
+    expect(byMonth[0]?.items.map((e) => e.goal.id)).toEqual([
+      "child-done-late",
+      "child-done-early",
+    ]);
+    const sortedRecent = sortGoalNodesRecent([
+      {
+        goal: { id: "g1", updatedAt: T0 },
+        subgoals: [
+          { id: "s1", updatedAt: T0 },
+          { id: "s2", updatedAt: T2 },
+        ],
+      },
+      {
+        goal: { id: "g2", updatedAt: T1 },
+        subgoals: [],
+      },
+    ]);
+    expect(sortedRecent[0]?.goal.id).toBe("g1");
+    expect(sortedRecent[0]?.subgoals.map((s) => s.id)).toEqual(["s2", "s1"]);
+
+    // P2 #22: Built-in onboarding seed and default kicker/why localization
+    const pcopy = pavraProactiveCopy(mSource);
+    const seedPres = resolveJournalItemPresentation(
+      {
+        id: hexId("7"),
+        title: "Shape your daily Feed instructions",
+        detail: "Old English",
+        updatedAt: T0,
+        reason: "followUp",
+        origin: "onboarding",
+        kicker: "Next step",
+        whyDidISeeThis: "Created as a concrete next step from recent activity.",
+        source: { kind: "message", threadId: MAIN, messageId: "pavra-starter:daily-brief" },
+      },
+      { pcopy, fallbackWhy: "Localized fallback why" },
+    );
+    expect(seedPres.syntheticSource).toBe(true);
+    expect(seedPres.title).toBe(pcopy.starterIdeaDailyBriefTitle);
+    expect(seedPres.kicker).toBe(pcopy.kickerNextStep);
+
+    const customPres = resolveJournalItemPresentation(
+      {
+        id: hexId("8"),
+        title: "Custom headline",
+        detail: "Custom detail",
+        updatedAt: T0,
+        reason: "conversation",
+        kicker: "Highlight",
+        whyDidISeeThis: "Created from a recent highlight in this conversation.",
+        source: { kind: "message", threadId: SIDE, messageId: "m-real" },
+      },
+      { pcopy, fallbackWhy: "Localized fallback why" },
+    );
+    expect(customPres.syntheticSource).toBe(false);
+    expect(customPres.whyText).toBe("Localized fallback why");
+    expect(customPres.kicker).toBe(pcopy.kickerHighlight);
+
+    // Backend R3 P2 #8: setGoalMeta does not blindly replay on same-goal conflict
+    const beforeWs = { ...ws, goals: [goals[0]!] };
+    const afterWs = {
+      ...ws,
+      revision: 3,
+      goals: [{ ...goals[0]!, category: "career", updatedAt: T2 }],
+    };
+    const writeAttempts: number[] = [];
+    const replayed = await saveWorkspaceChange(
+      beforeWs,
+      { action: "setGoalMeta", id: "parent-active", category: "health" },
+      () => afterWs,
+      async (rev) => {
+        writeAttempts.push(rev);
+        return false;
+      },
+    );
+    expect(replayed).toBe(false);
+    expect(writeAttempts).toEqual([2]);
   });
 });

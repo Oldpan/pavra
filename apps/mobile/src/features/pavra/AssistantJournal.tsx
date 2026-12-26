@@ -8,6 +8,7 @@ import {
   journalDraft,
   journalItemToActivity,
   journalGoal,
+  mergeFilteredFeedReorder,
   topicRefreshState,
   journalEntries,
 } from "@t3tools/client-runtime/pavra/journal";
@@ -72,7 +73,6 @@ import {
   buildBriefSummary,
   canRetryJournalAction,
   hasActiveLaterFeedback,
-  ideaSpaceDraftTitle,
   isBriefingEnabled,
   safeNewsExternalUrl,
   type BriefFilter,
@@ -297,7 +297,11 @@ function JournalStreamInner({
   const nowMs = useNowMinuteMs(hasActiveLaterFeedback(journal));
   const showSavedOnly = tab === "feed" && saved;
 
-  const submitStreamAction = async (key: string, revision: string, change: PavraJournalChange) => {
+  const submitStreamAction = async (
+    key: string,
+    revision: string,
+    change: PavraJournalChange,
+  ): Promise<"ok" | "failed" | "aborted"> => {
     setFailedAction(null);
     const status = await mutation.run(key, revision, change);
     if (status === "failed") {
@@ -308,6 +312,7 @@ function JournalStreamInner({
         change,
       });
     }
+    return status;
   };
 
   const dismissItem = (itemId: string, revision: string) =>
@@ -352,18 +357,20 @@ function JournalStreamInner({
   };
 
   const moveFeedItem = (itemId: string, direction: "up" | "down") => {
-    if (!journal || !activeBriefItems) return;
-    const ids = activeBriefItems.map((entry) => entry.id);
-    const index = ids.indexOf(itemId);
+    if (!journal || !activeBriefItems || !buckets || !museSupported) return;
+    const visibleIds = activeBriefItems.map((entry) => entry.id);
+    const index = visibleIds.indexOf(itemId);
     const swapIndex = direction === "up" ? index - 1 : index + 1;
-    if (index === -1 || swapIndex < 0 || swapIndex >= ids.length) return;
-    const nextOrder = [...ids];
-    const [moved] = nextOrder.splice(index, 1);
-    if (!moved) return;
-    nextOrder.splice(swapIndex, 0, moved);
+    if (index === -1 || swapIndex < 0 || swapIndex >= visibleIds.length) return;
+    const nextOrder = mergeFilteredFeedReorder(
+      buckets.all.map((entry) => entry.id),
+      visibleIds,
+      index,
+      swapIndex,
+    );
     void submitStreamAction(`reorderFeed:${itemId}:${direction}`, journal.revision, {
       action: "reorderFeed",
-      itemIds: nextOrder,
+      itemIds: nextOrder.slice(0, 24),
     });
   };
 
@@ -373,8 +380,8 @@ function JournalStreamInner({
       action: "ideaFeedback",
       itemId: item.id,
       reason: "just_hide",
-    }).then(() => {
-      setDismissedIdeaBanner(item);
+    }).then((status) => {
+      if (status === "ok") setDismissedIdeaBanner(item);
     });
   };
 
@@ -420,25 +427,12 @@ function JournalStreamInner({
   };
 
   const activateIdea = (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
-    if (!journal) return;
-    const savedItem = item.source.kind !== "news" && savedKeys.has(sourceKey(item.source));
+    if (!journal || !museSupported) return;
     void submitStreamAction(`activateIdea:${item.id}:${target}`, journal.revision, {
       action: "activateIdea",
       itemId: item.id,
       target,
     });
-    if (target === "chat") {
-      if (session.draft) {
-        session.draft(journalDraft(copy.discussPrompt, item));
-      } else {
-        const activity = journalItemToActivity(item, savedItem);
-        if (activity) session.discuss(activity);
-      }
-    } else if (target === "goal") {
-      session.edit(journalGoal(item, savedItem));
-    } else {
-      session.edit({ type: "space", draftTitle: ideaSpaceDraftTitle(item) });
-    }
   };
 
   const toggleWhy = (itemId: string) => {
@@ -767,7 +761,7 @@ function JournalStreamInner({
                   </Text>
                   <AppTextInput
                     multiline
-                    maxLength={280}
+                    maxLength={500}
                     editable={!mutation.busy}
                     accessibilityLabel={pCopy.ideaWriteSomething}
                     placeholder={pCopy.ideaNotePlaceholder}

@@ -149,6 +149,9 @@ function AuthorizedMemoryPanel({
   const inFlightRef = useRef(false);
   const pauseInFlightRef = useRef(false);
   const testInFlightRef = useRef(false);
+  const retrievalDraftGenRef = useRef(0);
+  const explainReqGenRef = useRef(0);
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
 
   const [forgetQuery, setForgetQuery] = useState("");
   const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
@@ -165,6 +168,9 @@ function AuthorizedMemoryPanel({
   const [editingIndex, setEditingIndex] = useState<{
     readonly baseRevision: string;
     readonly draft: string;
+    readonly conflict?: boolean;
+    readonly latestRevision?: string;
+    readonly latestContent?: string;
   } | null>(null);
   const [retrievalDraft, setRetrievalDraft] = useState<RetrievalConfigDraft | null>(null);
   const [retrievalTest, setRetrievalTest] = useState<PavraRetrievalTestResult | null>(null);
@@ -192,7 +198,7 @@ function AuthorizedMemoryPanel({
   };
 
   const handleTogglePaused = async (paused: boolean) => {
-    if (pauseInFlightRef.current || pauseBusy) return;
+    if (!isMainChat || pauseInFlightRef.current || pauseBusy) return;
     pauseInFlightRef.current = true;
     setPauseBusy(true);
     const outcome = await runCommand({
@@ -212,6 +218,7 @@ function AuthorizedMemoryPanel({
   };
 
   const handleRunDreaming = async () => {
+    if (!isMainChat) return;
     const res = await send({ action: "runDreaming", threadId: session.threadRef.threadId });
     if (res?.kind !== "dreaming") return;
     const message =
@@ -229,6 +236,7 @@ function AuthorizedMemoryPanel({
     conflict: PavraMemoryConflict,
     decision: "keep_current" | "accept_candidate" | "dismiss",
   ) => {
+    if (!isMainChat) return;
     await send({
       action: "resolveConflict",
       threadId: session.threadRef.threadId,
@@ -296,7 +304,7 @@ function AuthorizedMemoryPanel({
   };
 
   const handleSaveIndex = async () => {
-    if (!editingIndex) return;
+    if (!isMainChat || !editingIndex || editingIndex.conflict) return;
     const res = await send({
       action: "saveMemory",
       threadId: session.threadRef.threadId,
@@ -305,7 +313,12 @@ function AuthorizedMemoryPanel({
     });
     if (res?.kind === "save") {
       if (res.conflict) {
-        toastManager.add({ type: "error", title: wcopy.saveError });
+        setEditingIndex({
+          ...editingIndex,
+          conflict: true,
+          latestRevision: res.snapshot.revision,
+          latestContent: res.snapshot.content,
+        });
       } else {
         setEditingIndex(null);
         toastManager.add({ type: "success", title: gt`Memory saved` });
@@ -313,10 +326,36 @@ function AuthorizedMemoryPanel({
     }
   };
 
+  const handleReloadIndexConflict = () => {
+    if (!editingIndex) return;
+    const latestRev =
+      snapshot && snapshot.revision !== editingIndex.baseRevision
+        ? snapshot.revision
+        : (editingIndex.latestRevision ?? editingIndex.baseRevision);
+    const latestText =
+      snapshot && snapshot.revision !== editingIndex.baseRevision
+        ? snapshot.content
+        : (editingIndex.latestContent ?? editingIndex.draft);
+    setEditingIndex({
+      baseRevision: latestRev,
+      draft: latestText,
+      conflict: false,
+    });
+    retry();
+  };
+
   const activeRetrievalDraft =
     retrievalDraft ?? (snapshot ? buildRetrievalDraft(snapshot.retrieval) : null);
 
+  const closeExplainedClaim = () => {
+    explainReqGenRef.current += 1;
+    setExplainedClaim(null);
+    setExplainedPredecessors([]);
+  };
+
   const handleExplainClaim = async (claim: PavraMemoryClaim) => {
+    const gen = ++explainReqGenRef.current;
+    const reqThreadId = session.threadRef.threadId;
     setExplainedClaim(claim);
     setExplainedPredecessors([]);
     if (!session.museSupported) return;
@@ -324,10 +363,11 @@ function AuthorizedMemoryPanel({
       environmentId: session.threadRef.environmentId,
       input: {
         action: "explainClaim",
-        threadId: session.threadRef.threadId,
+        threadId: reqThreadId,
         claimId: claim.claimId,
       },
     });
+    if (explainReqGenRef.current !== gen || session.threadRef.threadId !== reqThreadId) return;
     if (outcome._tag === "Success" && outcome.value.kind === "claimDetail") {
       if (outcome.value.claim) setExplainedClaim(outcome.value.claim);
       setExplainedPredecessors(outcome.value.predecessorChain ?? []);
@@ -335,7 +375,7 @@ function AuthorizedMemoryPanel({
   };
 
   const handleReindexMemory = async () => {
-    if (reindexing || busy || !session.museSupported) return;
+    if (!isMainChat || reindexing || busy || snapshot?.paused || !session.museSupported) return;
     setReindexing(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -356,7 +396,8 @@ function AuthorizedMemoryPanel({
   };
 
   const handleSaveRetrieval = async () => {
-    if (!activeRetrievalDraft) return;
+    if (!isMainChat || !activeRetrievalDraft) return;
+    retrievalDraftGenRef.current += 1;
     const res = await send({
       action: "updateRetrievalConfig",
       threadId: session.threadRef.threadId,
@@ -364,12 +405,14 @@ function AuthorizedMemoryPanel({
     });
     if (res?.kind === "state") {
       setRetrievalDraft(null);
+      setRetrievalTest(null);
       toastManager.add({ type: "success", title: copy.retrievalSavedToast });
     }
   };
 
   const handleTestRetrieval = async () => {
-    if (!activeRetrievalDraft || testInFlightRef.current || testingRetrieval) return;
+    if (!isMainChat || !activeRetrievalDraft || testInFlightRef.current || testingRetrieval) return;
+    const gen = retrievalDraftGenRef.current;
     testInFlightRef.current = true;
     setTestingRetrieval(true);
     const embActive =
@@ -390,6 +433,7 @@ function AuthorizedMemoryPanel({
     });
     testInFlightRef.current = false;
     setTestingRetrieval(false);
+    if (retrievalDraftGenRef.current !== gen) return;
     if (outcome._tag !== "Success") {
       toastManager.add({ type: "error", title: wcopy.saveError });
       return;
@@ -401,7 +445,8 @@ function AuthorizedMemoryPanel({
 
   const panelId = `${idPrefix}-memory-panel`;
   const pauseSwitchId = `${idPrefix}-memory-pause`;
-  const pendingConflictsCount = snapshot?.conflicts.length ?? 0;
+  const isMainScope = isMainChat && snapshot?.scope !== "side";
+  const pendingConflictsCount = isMainScope ? (snapshot?.conflicts.length ?? 0) : 0;
   const activeClaims = snapshot ? snapshot.claims.filter((c) => c.status === "active") : [];
 
   return (
@@ -455,27 +500,29 @@ function AuthorizedMemoryPanel({
               <div className="py-3">
                 <p className="text-xs leading-relaxed text-muted-foreground">{copy.subtitle}</p>
 
-                {/* Pause Memory Control */}
-                <div className="mt-3 flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <label
-                      htmlFor={pauseSwitchId}
-                      className="flex cursor-pointer items-center gap-1.5 text-sm font-medium text-foreground"
-                    >
-                      <PauseCircleIcon aria-hidden className="size-4 text-muted-foreground" />
-                      {copy.pauseMemory}
-                    </label>
-                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                      {copy.pauseHint}
-                    </p>
+                {/* Pause Memory Control (main chat only) */}
+                {isMainScope && (
+                  <div className="mt-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <label
+                        htmlFor={pauseSwitchId}
+                        className="flex cursor-pointer items-center gap-1.5 text-sm font-medium text-foreground"
+                      >
+                        <PauseCircleIcon aria-hidden className="size-4 text-muted-foreground" />
+                        {copy.pauseMemory}
+                      </label>
+                      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                        {copy.pauseHint}
+                      </p>
+                    </div>
+                    <Switch
+                      id={pauseSwitchId}
+                      checked={snapshot.paused}
+                      disabled={pauseBusy}
+                      onCheckedChange={(checked) => void handleTogglePaused(checked)}
+                    />
                   </div>
-                  <Switch
-                    id={pauseSwitchId}
-                    checked={snapshot.paused}
-                    disabled={pauseBusy}
-                    onCheckedChange={(checked) => void handleTogglePaused(checked)}
-                  />
-                </div>
+                )}
                 {snapshot.paused && (
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning/8 px-3 py-2 text-xs text-warning-foreground">
                     <span className="min-w-0 flex-1">{copy.pausedBanner}</span>
@@ -489,137 +536,142 @@ function AuthorizedMemoryPanel({
                     </Button>
                   </div>
                 )}
-                {snapshot.scope === "side" && (
+                {!isMainScope && (
                   <p className="mt-2 text-xs text-muted-foreground">{copy.sideChatMemoryNote}</p>
                 )}
               </div>
 
-              {/* Dreaming Consolidation Panel */}
-              <div className="py-3">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-                      <RefreshCwIcon aria-hidden className="size-4 text-muted-foreground" />
-                      {copy.dreamingTitle}
+              {/* Dreaming Consolidation Panel (main chat only) */}
+              {isMainScope && (
+                <div className="py-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                        <RefreshCwIcon aria-hidden className="size-4 text-muted-foreground" />
+                        {copy.dreamingTitle}
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                        {copy.dreamingHint}
+                      </p>
                     </div>
-                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                      {copy.dreamingHint}
-                    </p>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy || snapshot.paused || snapshot.dreaming.running}
+                      onClick={() => void handleRunDreaming()}
+                    >
+                      {snapshot.dreaming.running ? copy.dreamingRunning : copy.runDreamingNow}
+                    </Button>
                   </div>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={busy || snapshot.paused || snapshot.dreaming.running}
-                    onClick={() => void handleRunDreaming()}
-                  >
-                    {snapshot.dreaming.running ? copy.dreamingRunning : copy.runDreamingNow}
-                  </Button>
-                </div>
-                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                  <span>{copy.lastDreamRun}:</span>
-                  {snapshot.dreaming.lastRunSummary ? (
-                    <>
-                      <Badge size="sm" variant="secondary">
-                        {memoryDreamOutcomeLabel(snapshot.dreaming.lastRunSummary.outcome, copy)}
-                      </Badge>
-                      <TimelineRowTimestamp
-                        alwaysVisible
-                        createdAt={snapshot.dreaming.lastRunSummary.finishedAt}
-                        timestampFormat={timestampFormat}
-                      />
-                      <span className="wrap-anywhere">
-                        {snapshot.dreaming.lastRunSummary.summary}
-                      </span>
-                    </>
-                  ) : (
-                    <span>{copy.neverRun}</span>
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span>{copy.lastDreamRun}:</span>
+                    {snapshot.dreaming.lastRunSummary ? (
+                      <>
+                        <Badge size="sm" variant="secondary">
+                          {memoryDreamOutcomeLabel(snapshot.dreaming.lastRunSummary.outcome, copy)}
+                        </Badge>
+                        <TimelineRowTimestamp
+                          alwaysVisible
+                          createdAt={snapshot.dreaming.lastRunSummary.finishedAt}
+                          timestampFormat={timestampFormat}
+                        />
+                        <span className="wrap-anywhere">
+                          {snapshot.dreaming.lastRunSummary.summary}
+                        </span>
+                      </>
+                    ) : (
+                      <span>{copy.neverRun}</span>
+                    )}
+                  </div>
+
+                  {/* Pending Conflicts */}
+                  {snapshot.conflicts.length > 0 && (
+                    <div className="mt-3 border-t border-border/60 pt-3">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                        <AlertTriangleIcon
+                          aria-hidden
+                          className="size-3.5 text-warning-foreground"
+                        />
+                        {copy.conflictsTitle} ({snapshot.conflicts.length})
+                      </div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">{copy.conflictsHint}</p>
+                      <ul className="mt-2 m-0 flex list-none flex-col gap-2 p-0">
+                        {snapshot.conflicts.map((conflict) => (
+                          <li
+                            key={conflict.conflictId}
+                            className="rounded-lg border border-warning/35 bg-warning/6 p-2.5 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <Badge size="sm" variant="warning">
+                                {conflict.reason === "concurrent_edit"
+                                  ? copy.conflictConcurrentEdit
+                                  : copy.conflictContradiction}
+                              </Badge>
+                              <TimelineRowTimestamp
+                                alwaysVisible
+                                createdAt={conflict.observedAt}
+                                timestampFormat={timestampFormat}
+                              />
+                            </div>
+                            <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                              <div className="rounded-md bg-background/80 p-2">
+                                <div className="mb-0.5 text-2xs font-medium text-muted-foreground">
+                                  {copy.currentVersionLabel}
+                                </div>
+                                <p
+                                  dir="auto"
+                                  className="line-clamp-4 whitespace-pre-wrap wrap-anywhere"
+                                >
+                                  {conflict.currentText || copy.emptyValue}
+                                </p>
+                              </div>
+                              <div className="rounded-md bg-info/8 p-2">
+                                <div className="mb-0.5 text-2xs font-medium text-info-foreground">
+                                  {copy.candidateVersionLabel}
+                                </div>
+                                <p
+                                  dir="auto"
+                                  className="line-clamp-4 whitespace-pre-wrap wrap-anywhere"
+                                >
+                                  {conflict.candidateText}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() => void handleResolveConflict(conflict, "keep_current")}
+                              >
+                                {copy.keepCurrent}
+                              </Button>
+                              <Button
+                                size="xs"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleResolveConflict(conflict, "accept_candidate")
+                                }
+                              >
+                                <CheckIcon aria-hidden />
+                                {copy.acceptCandidate}
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                disabled={busy}
+                                onClick={() => void handleResolveConflict(conflict, "dismiss")}
+                              >
+                                {copy.dismissConflict}
+                              </Button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
                 </div>
-
-                {/* Pending Conflicts */}
-                {snapshot.conflicts.length > 0 && (
-                  <div className="mt-3 border-t border-border/60 pt-3">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                      <AlertTriangleIcon aria-hidden className="size-3.5 text-warning-foreground" />
-                      {copy.conflictsTitle} ({snapshot.conflicts.length})
-                    </div>
-                    <p className="mt-0.5 text-xs text-muted-foreground">{copy.conflictsHint}</p>
-                    <ul className="mt-2 m-0 flex list-none flex-col gap-2 p-0">
-                      {snapshot.conflicts.map((conflict) => (
-                        <li
-                          key={conflict.conflictId}
-                          className="rounded-lg border border-warning/35 bg-warning/6 p-2.5 text-xs"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <Badge size="sm" variant="warning">
-                              {conflict.reason === "concurrent_edit"
-                                ? copy.conflictConcurrentEdit
-                                : copy.conflictContradiction}
-                            </Badge>
-                            <TimelineRowTimestamp
-                              alwaysVisible
-                              createdAt={conflict.observedAt}
-                              timestampFormat={timestampFormat}
-                            />
-                          </div>
-                          <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
-                            <div className="rounded-md bg-background/80 p-2">
-                              <div className="mb-0.5 text-2xs font-medium text-muted-foreground">
-                                {copy.currentVersionLabel}
-                              </div>
-                              <p
-                                dir="auto"
-                                className="line-clamp-4 whitespace-pre-wrap wrap-anywhere"
-                              >
-                                {conflict.currentText || copy.emptyValue}
-                              </p>
-                            </div>
-                            <div className="rounded-md bg-info/8 p-2">
-                              <div className="mb-0.5 text-2xs font-medium text-info-foreground">
-                                {copy.candidateVersionLabel}
-                              </div>
-                              <p
-                                dir="auto"
-                                className="line-clamp-4 whitespace-pre-wrap wrap-anywhere"
-                              >
-                                {conflict.candidateText}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={busy}
-                              onClick={() => void handleResolveConflict(conflict, "keep_current")}
-                            >
-                              {copy.keepCurrent}
-                            </Button>
-                            <Button
-                              size="xs"
-                              disabled={busy}
-                              onClick={() =>
-                                void handleResolveConflict(conflict, "accept_candidate")
-                              }
-                            >
-                              <CheckIcon aria-hidden />
-                              {copy.acceptCandidate}
-                            </Button>
-                            <Button
-                              size="xs"
-                              variant="ghost-muted"
-                              disabled={busy}
-                              onClick={() => void handleResolveConflict(conflict, "dismiss")}
-                            >
-                              {copy.dismissConflict}
-                            </Button>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
+              )}
 
               {/* Forget Search + Structured Learned Claims */}
               <div className="py-3">
@@ -729,319 +781,334 @@ function AuthorizedMemoryPanel({
                 )}
               </div>
 
-              {/* Version History & Rollback */}
-              <div className="py-1.5">
-                <button
-                  type="button"
-                  aria-expanded={versionsOpen}
-                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
-                  onClick={() => setVersionsOpen(!versionsOpen)}
-                >
-                  <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
-                  <span className="flex-1">{copy.versionsTitle}</span>
-                  <span className="tabular-nums text-muted-foreground">
-                    {snapshot.versions.length}
-                  </span>
-                  <ChevronDownIcon
-                    aria-hidden
-                    className={cn(
-                      "size-3.5 text-muted-foreground transition-transform",
-                      !versionsOpen && "-rotate-90",
-                    )}
-                  />
-                </button>
-                {versionsOpen && (
-                  <div className="px-1.5 pt-1 pb-2">
-                    {snapshot.versions.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">{copy.noVersions}</p>
-                    ) : (
-                      <ul className="m-0 list-none divide-y divide-border/60 p-0">
-                        {snapshot.versions.map((ver, idx) => (
-                          <li key={ver.versionId} className="py-2 first:pt-0 last:pb-0 text-xs">
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge size="sm" variant={idx === 0 ? "info" : "secondary"}>
-                                  {memoryActorLabel(ver.actor, copy)}
-                                </Badge>
-                                <TimelineRowTimestamp
-                                  alwaysVisible
-                                  createdAt={ver.createdAt}
-                                  timestampFormat={timestampFormat}
-                                />
+              {/* Version History & Rollback (main chat only) */}
+              {isMainScope && (
+                <div className="py-1.5">
+                  <button
+                    type="button"
+                    aria-expanded={versionsOpen}
+                    className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
+                    onClick={() => setVersionsOpen(!versionsOpen)}
+                  >
+                    <HistoryIcon aria-hidden className="size-4 text-muted-foreground" />
+                    <span className="flex-1">{copy.versionsTitle}</span>
+                    <span className="tabular-nums text-muted-foreground">
+                      {snapshot.versions.length}
+                    </span>
+                    <ChevronDownIcon
+                      aria-hidden
+                      className={cn(
+                        "size-3.5 text-muted-foreground transition-transform",
+                        !versionsOpen && "-rotate-90",
+                      )}
+                    />
+                  </button>
+                  {versionsOpen && (
+                    <div className="px-1.5 pt-1 pb-2">
+                      {snapshot.versions.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">{copy.noVersions}</p>
+                      ) : (
+                        <ul className="m-0 list-none divide-y divide-border/60 p-0">
+                          {snapshot.versions.map((ver, idx) => (
+                            <li key={ver.versionId} className="py-2 first:pt-0 last:pb-0 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <Badge size="sm" variant={idx === 0 ? "info" : "secondary"}>
+                                    {memoryActorLabel(ver.actor, copy)}
+                                  </Badge>
+                                  <TimelineRowTimestamp
+                                    alwaysVisible
+                                    createdAt={ver.createdAt}
+                                    timestampFormat={timestampFormat}
+                                  />
+                                </div>
+                                <span className="tabular-nums text-muted-foreground">
+                                  {memoryVersionStatsLabel(ver.lineCount, ver.charCount, copy)}
+                                </span>
                               </div>
-                              <span className="tabular-nums text-muted-foreground">
-                                {memoryVersionStatsLabel(ver.lineCount, ver.charCount, copy)}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-foreground/90 wrap-anywhere">{ver.summary}</p>
-                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                disabled={busy}
-                                onClick={() => void handlePreviewVersion(ver.versionId)}
-                              >
-                                <EyeIcon aria-hidden />
-                                {copy.previewVersion}
-                              </Button>
-                              {idx > 0 && (
+                              <p className="mt-1 text-foreground/90 wrap-anywhere">{ver.summary}</p>
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                                 <Button
                                   size="xs"
-                                  variant="outline"
+                                  variant="ghost-muted"
                                   disabled={busy}
-                                  onClick={() => setRollbackTarget(ver.versionId)}
+                                  onClick={() => void handlePreviewVersion(ver.versionId)}
                                 >
-                                  <RotateCcwIcon aria-hidden />
-                                  {copy.rollbackAction}
+                                  <EyeIcon aria-hidden />
+                                  {copy.previewVersion}
                                 </Button>
-                              )}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-              </div>
+                                {idx > 0 && (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    disabled={busy}
+                                    onClick={() => setRollbackTarget(ver.versionId)}
+                                  >
+                                    <RotateCcwIcon aria-hidden />
+                                    {copy.rollbackAction}
+                                  </Button>
+                                )}
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
-              {/* Advanced: Raw memory notes editor (collapsed by default) */}
-              <div className="py-1.5">
-                <button
-                  type="button"
-                  aria-expanded={advancedOpen}
-                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
-                  onClick={() => setAdvancedOpen(!advancedOpen)}
-                >
-                  <FileTextIcon aria-hidden className="size-4 text-muted-foreground" />
-                  <span className="flex-1">{copy.advancedTitle}</span>
-                  <ChevronDownIcon
-                    aria-hidden
-                    className={cn(
-                      "size-3.5 text-muted-foreground transition-transform",
-                      !advancedOpen && "-rotate-90",
-                    )}
-                  />
-                </button>
-                {advancedOpen && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-1 pb-2 text-xs">
-                    <span className="min-w-0 flex-1 text-muted-foreground">
-                      {copy.editIndexTitle}
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() =>
-                        setEditingIndex({
-                          baseRevision: snapshot.revision,
-                          draft: snapshot.content,
-                        })
-                      }
-                    >
-                      <FileTextIcon aria-hidden />
-                      {copy.editIndexAction}
-                    </Button>
-                  </div>
-                )}
-              </div>
-
-              {/* Optional Retrieval Settings (collapsed by default) */}
-              <div className="py-1.5">
-                <button
-                  type="button"
-                  aria-expanded={retrievalOpen}
-                  className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
-                  onClick={() => setRetrievalOpen(!retrievalOpen)}
-                >
-                  <Settings2Icon aria-hidden className="size-4 text-muted-foreground" />
-                  <span className="flex-1 truncate">{copy.retrievalTitle}</span>
-                  <Badge
-                    size="sm"
-                    variant={
-                      snapshot.retrieval.healthStatus === "partial_degraded" ||
-                      snapshot.retrieval.degradedToLexical
-                        ? "warning"
-                        : snapshot.retrieval.activeMode === "hybrid"
-                          ? "info"
-                          : "secondary"
-                    }
+              {/* Advanced: Raw memory notes editor (main chat only, collapsed by default) */}
+              {isMainScope && (
+                <div className="py-1.5">
+                  <button
+                    type="button"
+                    aria-expanded={advancedOpen}
+                    className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
+                    onClick={() => setAdvancedOpen(!advancedOpen)}
                   >
-                    {snapshot.retrieval.activeMode === "hybrid"
-                      ? copy.retrievalHybridActive
-                      : copy.retrievalLexicalActive}
-                  </Badge>
-                  <ChevronDownIcon
-                    aria-hidden
-                    className={cn(
-                      "size-3.5 text-muted-foreground transition-transform",
-                      !retrievalOpen && "-rotate-90",
-                    )}
-                  />
-                </button>
-                {retrievalOpen && activeRetrievalDraft && (
-                  <div className="flex flex-col gap-3 px-1.5 pt-1.5 pb-2 text-xs">
-                    <p className="leading-relaxed text-muted-foreground">{copy.retrievalHint}</p>
-                    {snapshot.retrieval.healthStatus === "partial_degraded" ? (
-                      <p role="status" className="text-warning-foreground">
-                        {copy.retrievalPartialDegraded}
-                        {snapshot.retrieval.lastError ? `: ${snapshot.retrieval.lastError}` : ""}
-                      </p>
-                    ) : snapshot.retrieval.degradedToLexical ? (
-                      <p role="status" className="text-warning-foreground">
-                        {copy.retrievalDegraded}
-                        {snapshot.retrieval.lastError ? `: ${snapshot.retrieval.lastError}` : ""}
-                      </p>
-                    ) : null}
-
-                    {(["embedding", "rerank"] as const).map((kind) => {
-                      const ep = activeRetrievalDraft[kind];
-                      const patch = (next: Partial<typeof ep>) => {
-                        setRetrievalTest(null);
-                        setRetrievalDraft({
-                          ...activeRetrievalDraft,
-                          [kind]: { ...ep, ...next },
-                        });
-                      };
-                      return (
-                        <div
-                          key={kind}
-                          className="flex flex-col gap-2 border-t border-border/50 pt-2.5 first:border-t-0 first:pt-0"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-foreground">
-                              {kind === "embedding" ? copy.embeddingSection : copy.rerankSection}
-                            </span>
-                            <Switch
-                              checked={ep.enabled}
-                              disabled={busy}
-                              aria-label={
-                                (kind === "embedding"
-                                  ? copy.embeddingSection
-                                  : copy.rerankSection) +
-                                " · " +
-                                copy.enableEndpoint
-                              }
-                              onCheckedChange={(checked) => patch({ enabled: checked })}
-                            />
-                          </div>
-                          <Input
-                            size="sm"
-                            placeholder="http://127.0.0.1:8080/v1"
-                            aria-label={copy.baseUrlLabel}
-                            disabled={busy}
-                            value={ep.baseUrl}
-                            onChange={(e) => patch({ baseUrl: e.target.value })}
-                          />
-                          <Input
-                            size="sm"
-                            placeholder={copy.modelLabel}
-                            aria-label={copy.modelLabel}
-                            disabled={busy}
-                            value={ep.model}
-                            onChange={(e) => patch({ model: e.target.value })}
-                          />
-                          <div className="flex items-center gap-1.5">
-                            <Input
-                              size="sm"
-                              type="password"
-                              autoComplete="new-password"
-                              data-1p-ignore="true"
-                              spellCheck={false}
-                              placeholder={
-                                ep.hasApiKey && !ep.clearApiKey
-                                  ? copy.apiKeySavedPlaceholder
-                                  : copy.apiKeyLabel
-                              }
-                              aria-label={copy.apiKeyLabel}
-                              disabled={busy}
-                              value={ep.apiKey}
-                              onChange={(e) =>
-                                patch({ apiKey: e.target.value, clearApiKey: false })
-                              }
-                            />
-                            {ep.hasApiKey && !ep.clearApiKey && (
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                disabled={busy}
-                                onClick={() => patch({ apiKey: "", clearApiKey: true })}
-                              >
-                                {copy.clearApiKey}
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-
-                    {retrievalTest && (
-                      <div className="rounded-lg bg-muted/40 p-2 text-xs">
-                        {retrievalTest.embedding && (
-                          <div>
-                            {copy.embeddingSection}:{" "}
-                            {retrievalTest.embedding.ok
-                              ? copy.retrievalTestOk
-                              : copy.retrievalTestError}{" "}
-                            ({gt`${retrievalTest.embedding.latencyMs} ms`}):{" "}
-                            {retrievalTest.embedding.message}
-                          </div>
-                        )}
-                        {retrievalTest.rerank && (
-                          <div>
-                            {copy.rerankSection}:{" "}
-                            {retrievalTest.rerank.ok
-                              ? copy.retrievalTestOk
-                              : copy.retrievalTestError}{" "}
-                            ({gt`${retrievalTest.rerank.latencyMs} ms`}):{" "}
-                            {retrievalTest.rerank.message}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {snapshot.retrieval.indexStats && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2 text-xs">
-                        <span className="text-muted-foreground tabular-nums">
-                          {pcopy.indexStatsLabel}: {snapshot.retrieval.indexStats.indexedEntries}/
-                          {snapshot.retrieval.indexStats.totalEntries}
-                          {snapshot.retrieval.indexStats.embeddingModel
-                            ? ` · ${snapshot.retrieval.indexStats.embeddingModel}`
-                            : ""}
-                        </span>
-                        {session.museSupported && (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={busy || reindexing || !snapshot.retrieval.embedding.enabled}
-                            onClick={() => void handleReindexMemory()}
-                          >
-                            <RefreshCwIcon aria-hidden />
-                            {reindexing ? pcopy.reindexingMemory : pcopy.reindexMemory}
-                          </Button>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <FileTextIcon aria-hidden className="size-4 text-muted-foreground" />
+                    <span className="flex-1">{copy.advancedTitle}</span>
+                    <ChevronDownIcon
+                      aria-hidden
+                      className={cn(
+                        "size-3.5 text-muted-foreground transition-transform",
+                        !advancedOpen && "-rotate-90",
+                      )}
+                    />
+                  </button>
+                  {advancedOpen && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 pt-1 pb-2 text-xs">
+                      <span className="min-w-0 flex-1 text-muted-foreground">
+                        {copy.editIndexTitle}
+                      </span>
                       <Button
                         size="xs"
                         variant="outline"
-                        disabled={busy || testingRetrieval}
-                        onClick={() => void handleTestRetrieval()}
+                        disabled={busy}
+                        onClick={() =>
+                          setEditingIndex({
+                            baseRevision: snapshot.revision,
+                            draft: snapshot.content,
+                            conflict: false,
+                          })
+                        }
                       >
-                        {testingRetrieval ? copy.testingConnection : copy.testConnection}
-                      </Button>
-                      <Button
-                        size="xs"
-                        disabled={busy || retrievalDraft === null}
-                        onClick={() => void handleSaveRetrieval()}
-                      >
-                        {copy.saveRetrieval}
+                        <FileTextIcon aria-hidden />
+                        {copy.editIndexAction}
                       </Button>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
+
+              {/* Optional Retrieval Settings (main chat only, collapsed by default) */}
+              {isMainScope && (
+                <div className="py-1.5">
+                  <button
+                    type="button"
+                    aria-expanded={retrievalOpen}
+                    className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1.5 text-start text-xs font-medium hover:bg-accent/50"
+                    onClick={() => setRetrievalOpen(!retrievalOpen)}
+                  >
+                    <Settings2Icon aria-hidden className="size-4 text-muted-foreground" />
+                    <span className="flex-1 truncate">{copy.retrievalTitle}</span>
+                    <Badge
+                      size="sm"
+                      variant={
+                        snapshot.retrieval.healthStatus === "partial_degraded" ||
+                        snapshot.retrieval.degradedToLexical
+                          ? "warning"
+                          : snapshot.retrieval.activeMode === "hybrid"
+                            ? "info"
+                            : "secondary"
+                      }
+                    >
+                      {snapshot.retrieval.activeMode === "hybrid"
+                        ? copy.retrievalHybridActive
+                        : copy.retrievalLexicalActive}
+                    </Badge>
+                    <ChevronDownIcon
+                      aria-hidden
+                      className={cn(
+                        "size-3.5 text-muted-foreground transition-transform",
+                        !retrievalOpen && "-rotate-90",
+                      )}
+                    />
+                  </button>
+                  {retrievalOpen && activeRetrievalDraft && (
+                    <div className="flex flex-col gap-3 px-1.5 pt-1.5 pb-2 text-xs">
+                      <p className="leading-relaxed text-muted-foreground">{copy.retrievalHint}</p>
+                      {snapshot.retrieval.healthStatus === "partial_degraded" ? (
+                        <p role="status" className="text-warning-foreground">
+                          {copy.retrievalPartialDegraded}
+                          {snapshot.retrieval.lastError ? `: ${snapshot.retrieval.lastError}` : ""}
+                        </p>
+                      ) : snapshot.retrieval.degradedToLexical ? (
+                        <p role="status" className="text-warning-foreground">
+                          {copy.retrievalDegraded}
+                          {snapshot.retrieval.lastError ? `: ${snapshot.retrieval.lastError}` : ""}
+                        </p>
+                      ) : null}
+
+                      {(["embedding", "rerank"] as const).map((kind) => {
+                        const ep = activeRetrievalDraft[kind];
+                        const patch = (next: Partial<typeof ep>) => {
+                          retrievalDraftGenRef.current += 1;
+                          setRetrievalTest(null);
+                          setRetrievalDraft({
+                            ...activeRetrievalDraft,
+                            [kind]: { ...ep, ...next },
+                          });
+                        };
+                        return (
+                          <div
+                            key={kind}
+                            className="flex flex-col gap-2 border-t border-border/50 pt-2.5 first:border-t-0 first:pt-0"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-foreground">
+                                {kind === "embedding" ? copy.embeddingSection : copy.rerankSection}
+                              </span>
+                              <Switch
+                                checked={ep.enabled}
+                                disabled={busy}
+                                aria-label={
+                                  (kind === "embedding"
+                                    ? copy.embeddingSection
+                                    : copy.rerankSection) +
+                                  " · " +
+                                  copy.enableEndpoint
+                                }
+                                onCheckedChange={(checked) => patch({ enabled: checked })}
+                              />
+                            </div>
+                            <Input
+                              size="sm"
+                              placeholder="http://127.0.0.1:8080/v1"
+                              aria-label={copy.baseUrlLabel}
+                              disabled={busy}
+                              value={ep.baseUrl}
+                              onChange={(e) => patch({ baseUrl: e.target.value })}
+                            />
+                            <Input
+                              size="sm"
+                              placeholder={copy.modelLabel}
+                              aria-label={copy.modelLabel}
+                              disabled={busy}
+                              value={ep.model}
+                              onChange={(e) => patch({ model: e.target.value })}
+                            />
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                size="sm"
+                                type="password"
+                                autoComplete="new-password"
+                                data-1p-ignore="true"
+                                spellCheck={false}
+                                placeholder={
+                                  ep.hasApiKey && !ep.clearApiKey
+                                    ? copy.apiKeySavedPlaceholder
+                                    : copy.apiKeyLabel
+                                }
+                                aria-label={copy.apiKeyLabel}
+                                disabled={busy}
+                                value={ep.apiKey}
+                                onChange={(e) =>
+                                  patch({ apiKey: e.target.value, clearApiKey: false })
+                                }
+                              />
+                              {ep.hasApiKey && !ep.clearApiKey && (
+                                <Button
+                                  size="xs"
+                                  variant="ghost-muted"
+                                  disabled={busy}
+                                  onClick={() => patch({ apiKey: "", clearApiKey: true })}
+                                >
+                                  {copy.clearApiKey}
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {retrievalTest && (
+                        <div className="rounded-lg bg-muted/40 p-2 text-xs">
+                          {retrievalTest.embedding && (
+                            <div>
+                              {copy.embeddingSection}:{" "}
+                              {retrievalTest.embedding.ok
+                                ? copy.retrievalTestOk
+                                : copy.retrievalTestError}{" "}
+                              ({gt`${retrievalTest.embedding.latencyMs} ms`}):{" "}
+                              {retrievalTest.embedding.message}
+                            </div>
+                          )}
+                          {retrievalTest.rerank && (
+                            <div>
+                              {copy.rerankSection}:{" "}
+                              {retrievalTest.rerank.ok
+                                ? copy.retrievalTestOk
+                                : copy.retrievalTestError}{" "}
+                              ({gt`${retrievalTest.rerank.latencyMs} ms`}):{" "}
+                              {retrievalTest.rerank.message}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {(snapshot.retrieval.indexStats || session.museSupported === true) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2 text-xs">
+                          <span className="text-muted-foreground tabular-nums">
+                            {snapshot.retrieval.indexStats
+                              ? `${pcopy.indexStatsLabel}: ${snapshot.retrieval.indexStats.indexedEntries}/${snapshot.retrieval.indexStats.totalEntries}${
+                                  snapshot.retrieval.indexStats.embeddingModel
+                                    ? ` · ${snapshot.retrieval.indexStats.embeddingModel}`
+                                    : ""
+                                }`
+                              : `${pcopy.indexStatsLabel}: ${pcopy.indexNotBuiltLabel}`}
+                          </span>
+                          {session.museSupported === true && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={
+                                busy ||
+                                reindexing ||
+                                snapshot.paused ||
+                                !snapshot.retrieval.embedding.enabled
+                              }
+                              onClick={() => void handleReindexMemory()}
+                            >
+                              <RefreshCwIcon aria-hidden />
+                              {reindexing ? pcopy.reindexingMemory : pcopy.reindexMemory}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={busy || testingRetrieval}
+                          onClick={() => void handleTestRetrieval()}
+                        >
+                          {testingRetrieval ? copy.testingConnection : copy.testConnection}
+                        </Button>
+                        <Button
+                          size="xs"
+                          disabled={busy || retrievalDraft === null}
+                          onClick={() => void handleSaveRetrieval()}
+                        >
+                          {copy.saveRetrieval}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1049,7 +1116,7 @@ function AuthorizedMemoryPanel({
 
       {/* Claim Provenance Dialog */}
       {explainedClaim && (
-        <Dialog open onOpenChange={(open) => !open && setExplainedClaim(null)}>
+        <Dialog open onOpenChange={(open) => !open && closeExplainedClaim()}>
           <DialogPopup className="sm:max-w-lg">
             <DialogHeader>
               <DialogTitle>{copy.provenanceTitle}</DialogTitle>
@@ -1121,7 +1188,7 @@ function AuthorizedMemoryPanel({
                             size="xs"
                             variant="outline"
                             onClick={() => {
-                              setExplainedClaim(null);
+                              closeExplainedClaim();
                               session.openSource(source, explainedClaim.text);
                             }}
                           >
@@ -1135,7 +1202,7 @@ function AuthorizedMemoryPanel({
               </div>
             </DialogPanel>
             <DialogFooter>
-              <Button variant="outline" onClick={() => setExplainedClaim(null)}>
+              <Button variant="outline" onClick={closeExplainedClaim}>
                 {wcopy.close}
               </Button>
             </DialogFooter>
@@ -1274,6 +1341,22 @@ function AuthorizedMemoryPanel({
               <DialogTitle>{copy.editIndexTitle}</DialogTitle>
             </DialogHeader>
             <DialogPanel>
+              {editingIndex.conflict && (
+                <div
+                  role="alert"
+                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  <span className="min-w-0 flex-1">{pcopy.identityConflictWarning}</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={handleReloadIndexConflict}
+                  >
+                    {gt`Reload latest`}
+                  </Button>
+                </div>
+              )}
               <Textarea
                 rows={10}
                 maxLength={PAVRA_MEMORY_CHARS}
@@ -1300,6 +1383,7 @@ function AuthorizedMemoryPanel({
               <Button
                 disabled={
                   busy ||
+                  editingIndex.conflict === true ||
                   editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
                 }
                 onClick={() => void handleSaveIndex()}

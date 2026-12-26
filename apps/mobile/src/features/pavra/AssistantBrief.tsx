@@ -3,9 +3,11 @@ import type { MenuAction } from "@react-native-menu/menu";
 import IconBulb from "@tabler/icons-react-native/IconBulb";
 import IconHeart from "@tabler/icons-react-native/IconHeart";
 import {
+  isSyntheticJournalMessageSource,
   journalDraft,
   journalGoal,
   journalItemToActivity,
+  resolveJournalItemPresentation,
   type BriefingView,
 } from "@t3tools/client-runtime/pavra/journal";
 import { saveChange, type AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
@@ -84,6 +86,7 @@ export function openBriefItemSource(
   session: AssistantSession,
   unavailableLabel: string,
 ) {
+  if (item.origin === "onboarding" || isSyntheticJournalMessageSource(item.source)) return;
   const { source } = item;
   if (source.kind === "news") {
     const safeUrl = safeNewsExternalUrl(source);
@@ -512,15 +515,35 @@ export function BriefItemRow({
 
   const { source } = item;
   const isNews = source.kind === "news";
-  const trustedNews = !isNews || safeNewsExternalUrl(source) !== null;
-  const activity = journalItemToActivity(item, saved);
-  const canSave = activity !== null;
+  const why = briefWhySignals(journal, view, item, nowMs);
+  const fallbackWhy = briefExplanation(
+    item,
+    {
+      machine:
+        source.kind === "task"
+          ? tasks.find((task) => task.id === source.taskId)?.machineName
+          : undefined,
+      topic: why.topicQuery,
+      focusTerms: why.focused ? why.matchedFocusTerms : [],
+      reduced: why.reduced,
+    },
+    messages,
+  );
+  const presentation = resolveJournalItemPresentation(item, { pcopy: pCopy, fallbackWhy });
+  const displayItem: PavraJournalItem =
+    presentation.title === item.title && presentation.detail === item.detail
+      ? item
+      : { ...item, title: presentation.title, detail: presentation.detail };
+  const canOpenSource =
+    !presentation.syntheticSource && (!isNews || safeNewsExternalUrl(source) !== null);
+  const activity = journalItemToActivity(displayItem, saved);
+  const canSave = activity !== null && !presentation.syntheticSource;
   const canLove = !ideas && onToggleLove !== undefined;
   const isLoved = item.loved === true;
   const canDiscuss = Boolean(session.draft || activity);
   const label = briefSourceDisplayLabel(source, session, tasks, messages);
   const editionBadge =
-    item.kicker?.trim() ||
+    presentation.kicker ||
     (item.editionKind === "morning"
       ? pCopy.editionMorning
       : item.editionKind === "midday"
@@ -533,31 +556,51 @@ export function BriefItemRow({
 
   const isUnread = isBriefItemUnread(journal, view, item.id);
   const activeFeedback = activeItemFeedback(journal.briefing, item.id, nowMs);
-  const why = briefWhySignals(journal, view, item, nowMs);
   const inRecoveryView = filter === "later" || filter === "hidden";
-  const workDraft = ideas && session.openWork ? ideaMachineWorkDraft(item) : null;
+  const workDraft = ideas && session.openWork ? ideaMachineWorkDraft(displayItem) : null;
   const canReviewWork =
     ideas &&
     Boolean(session.openWork) &&
     ((item.reason === "followUp" && source.kind === "task") || workDraft !== null);
 
-  const openSource = () => openBriefItemSource(item, session, copy.unavailable);
+  const openSource = () => {
+    if (!canOpenSource) return;
+    openBriefItemSource(displayItem, session, copy.unavailable);
+  };
 
   const toggleSave = () => {
     void Haptics.selectionAsync();
-    if (activity) void session.save(saveChange(activity.source, activity.text, saved));
+    if (activity && !presentation.syntheticSource) {
+      void session.save(saveChange(activity.source, activity.text, saved));
+    }
   };
 
   const discuss = () => {
     if (session.draft) {
-      session.draft(journalDraft(copy.discussPrompt, item));
+      if (session.draft(journalDraft(copy.discussPrompt, displayItem)) !== false) {
+        if (ideas && onActivateIdea) onActivateIdea("chat");
+      }
       return;
     }
-    if (activity) session.discuss(activity);
+    if (activity) {
+      session.discuss(activity);
+      if (ideas && onActivateIdea) onActivateIdea("chat");
+    }
   };
 
-  const createGoal = () => session.edit(journalGoal(item, saved));
-  const createSpace = () => session.edit({ type: "space", draftTitle: ideaSpaceDraftTitle(item) });
+  const createGoal = () =>
+    session.edit(
+      journalGoal(displayItem, saved, {
+        prefillIdea: ideas,
+        ...(ideas && onActivateIdea ? { onSaved: () => onActivateIdea("goal") } : {}),
+      }),
+    );
+  const createSpace = () =>
+    session.edit({
+      type: "space",
+      draftTitle: ideaSpaceDraftTitle(displayItem),
+      ...(ideas && onActivateIdea ? { onSaved: () => onActivateIdea("space") } : {}),
+    });
   const sendToMachine = () => {
     if (!session.openWork) return;
     if (item.reason === "followUp" && source.kind === "task") {
@@ -582,7 +625,7 @@ export function BriefItemRow({
       newGoal: copy.newGoal,
       createSpace: bCopy.createSpace,
       sendToMachine: bCopy.sendToMachine,
-      saveExcerpt: saved ? copy.unlike : copy.like,
+      saveExcerpt: saved ? copy.unlike : copy.saveExcerpt,
       why: pCopy.whyCreatedMenu,
       markRead: bCopy.markRead,
       markUnread: bCopy.markUnread,
@@ -676,26 +719,9 @@ export function BriefItemRow({
           ? { text: bCopy.reduced, tone: "text-foreground-muted" }
           : null;
 
-  const whyDetails: { readonly key: string; readonly text: string }[] = [];
-  if (item.whyDidISeeThis?.trim()) {
-    whyDetails.push({ key: "museWhy", text: item.whyDidISeeThis.trim() });
-  }
-  whyDetails.push({
-    key: "source",
-    text: briefExplanation(
-      item,
-      {
-        machine:
-          source.kind === "task"
-            ? tasks.find((task) => task.id === source.taskId)?.machineName
-            : undefined,
-        topic: why.topicQuery,
-        focusTerms: why.focused ? why.matchedFocusTerms : [],
-        reduced: why.reduced,
-      },
-      messages,
-    ),
-  });
+  const whyDetails: { readonly key: string; readonly text: string }[] = [
+    { key: "why", text: presentation.whyText },
+  ];
   if (why.feedbackKind) {
     const fbText = feedbackKindLabel(why.feedbackKind, bCopy);
     const untilText = why.feedbackUntil ? formatTime(why.feedbackUntil) : null;
@@ -739,27 +765,27 @@ export function BriefItemRow({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={isUnread ? `${item.title} · ${bCopy.unread}` : item.title}
-        accessibilityHint={copy.source}
-        disabled={!trustedNews}
+        accessibilityLabel={isUnread ? `${displayItem.title} · ${bCopy.unread}` : displayItem.title}
+        accessibilityHint={canOpenSource ? copy.source : undefined}
+        disabled={!canOpenSource}
         onPress={openSource}
         className="flex-row items-start gap-2 active:opacity-60"
       >
-        {isUnread && !inRecoveryView ? (
+        {isUnread && !inRecoveryView && !presentation.syntheticSource ? (
           <View className="mt-2 h-2 w-2 shrink-0 rounded-full bg-primary" />
         ) : null}
         <Text
           className={cn(
             "min-w-0 flex-1 leading-snug",
             ideas ? "text-lg" : "text-base",
-            isUnread && !inRecoveryView
+            isUnread && !inRecoveryView && !presentation.syntheticSource
               ? "font-t3-semibold text-foreground"
               : "font-t3-medium text-foreground",
           )}
           numberOfLines={3}
           textBreakStrategy="balanced"
         >
-          {item.emoji ? `${item.emoji} ${item.title}` : item.title}
+          {item.emoji ? `${item.emoji} ${displayItem.title}` : displayItem.title}
         </Text>
       </Pressable>
 
@@ -818,7 +844,7 @@ export function BriefItemRow({
               {entry.text}
             </Text>
           ))}
-          {trustedNews ? (
+          {canOpenSource ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={copy.source}
@@ -837,11 +863,11 @@ export function BriefItemRow({
         </View>
       ) : null}
 
-      {item.detail.trim() ? (
+      {displayItem.detail.trim() ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityHint={copy.source}
-          disabled={!trustedNews}
+          accessibilityHint={canOpenSource ? copy.source : undefined}
+          disabled={!canOpenSource}
           onPress={openSource}
           className="mt-1.5 active:opacity-60"
         >
@@ -849,7 +875,7 @@ export function BriefItemRow({
             className="text-base leading-relaxed text-foreground-secondary"
             numberOfLines={ideas ? 4 : 6}
           >
-            {item.detail}
+            {displayItem.detail}
           </Text>
         </Pressable>
       ) : null}
@@ -943,19 +969,19 @@ export function BriefItemRow({
                     icon="bubble.left"
                     label={pCopy.activateChat}
                     disabled={busy || !canDiscuss}
-                    onPress={() => onActivateIdea("chat")}
+                    onPress={discuss}
                   />
                   <BriefActionPill
                     icon="plus"
                     label={pCopy.activateGoal}
                     disabled={busy}
-                    onPress={() => onActivateIdea("goal")}
+                    onPress={createGoal}
                   />
                   <BriefActionPill
                     icon="folder.badge.plus"
                     label={pCopy.activateSpace}
                     disabled={busy}
-                    onPress={() => onActivateIdea("space")}
+                    onPress={createSpace}
                   />
                 </>
               ) : (
@@ -1020,14 +1046,14 @@ export function BriefItemRow({
               gap: 12,
             }}
           >
-            <Text className="font-t3-semibold text-base text-foreground">{item.title}</Text>
+            <Text className="font-t3-semibold text-base text-foreground">{displayItem.title}</Text>
             {whyDetails.map((entry) => (
               <Text key={entry.key} className="text-sm leading-relaxed text-foreground-secondary">
                 {entry.text}
               </Text>
             ))}
             <View className="flex-row flex-wrap justify-end gap-2 pt-2">
-              {trustedNews ? (
+              {canOpenSource ? (
                 <Button
                   size="compact"
                   tone="secondary"

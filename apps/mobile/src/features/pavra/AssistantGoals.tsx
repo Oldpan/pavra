@@ -3,7 +3,11 @@ import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
-import { groupCompletedGoalsByMonth } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
+import {
+  collectCompletedGoalsWithContext,
+  groupCompletedGoalsByMonth,
+  sortGoalNodesRecent,
+} from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
 import {
   goalTrackingFor,
@@ -307,15 +311,10 @@ export function AssistantGoals({
   };
 
   const activeGroupsRaw = goalGroups(session.workspace, false);
-  const completedGroups = goalGroups(session.workspace, true);
+  const completedEntries = collectCompletedGoalsWithContext(session.workspace.goals);
+  const goalsById = new Map(session.workspace.goals.map((row) => [row.id, row]));
   const sortActiveGroups = (list: typeof activeGroupsRaw) =>
-    sortMode === "recent"
-      ? [...list].sort(
-          (a, b) =>
-            (Date.parse(b.goal.lastEventAt ?? b.goal.updatedAt) || 0) -
-            (Date.parse(a.goal.lastEventAt ?? a.goal.updatedAt) || 0),
-        )
-      : list;
+    sortMode === "recent" ? sortGoalNodesRecent(list) : list;
   const userGoalGroups = sortActiveGroups(
     activeGroupsRaw.filter(({ goal }) => goal.origin !== "assistant_tracking"),
   );
@@ -323,7 +322,7 @@ export function AssistantGoals({
     activeGroupsRaw.filter(({ goal }) => goal.origin === "assistant_tracking"),
   );
   const completedByMonth = groupCompletedGoalsByMonth(
-    completedGroups,
+    completedEntries,
     ({ goal }) => goal.completedAt ?? goal.updatedAt,
     { locale, undatedLabel: gt`Earlier` },
   );
@@ -331,7 +330,7 @@ export function AssistantGoals({
   const renderSection = (
     groupKey: string,
     title: string,
-    groups: typeof activeGroupsRaw,
+    groups: readonly (typeof activeGroupsRaw)[number][],
     completed: boolean,
     dotClass: string,
     textClass: string,
@@ -659,10 +658,10 @@ export function AssistantGoals({
         "text-primary-text",
       )}
 
-      {completedGroups.length > 0 ? (
+      {completedEntries.length > 0 ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${pCopy.completedGoalsTitle} (${completedGroups.length})`}
+          accessibilityLabel={`${pCopy.completedGoalsTitle} (${completedEntries.length})`}
           onPress={() => {
             void Haptics.selectionAsync();
             setCompletedOpen(true);
@@ -680,7 +679,7 @@ export function AssistantGoals({
               {pCopy.completedGoalsTitle}
             </Text>
             <Text className="text-xs text-foreground-muted tabular-nums">
-              {completedGroups.length}
+              {completedEntries.length}
             </Text>
           </View>
           <View className="flex-row items-center gap-1">
@@ -696,7 +695,7 @@ export function AssistantGoals({
 
       {completedOpen ? (
         <Sheet
-          title={`${pCopy.completedGoalsTitle} (${completedGroups.length})`}
+          title={`${pCopy.completedGoalsTitle} (${completedEntries.length})`}
           onClose={() => setCompletedOpen(false)}
           androidInitiallyExpanded
         >
@@ -708,7 +707,7 @@ export function AssistantGoals({
               gap: 16,
             }}
           >
-            {completedGroups.length === 0 ? (
+            {completedEntries.length === 0 ? (
               <Text className="py-6 text-center text-sm text-foreground-muted">
                 {pCopy.noCompletedGoals}
               </Text>
@@ -721,37 +720,33 @@ export function AssistantGoals({
                   >
                     {`${monthGroup.label} · ${monthGroup.items.length}`}
                   </Text>
-                  {monthGroup.items.map(({ goal, subgoals, locked }) => (
-                    <View key={goal.id} className="mb-1">
-                      <GoalRow
-                        session={session}
-                        goal={goal}
-                        locked={locked}
-                        progress={null}
-                        canLinkTasks={canLinkTasks}
-                        archived={archived}
-                        links={links}
-                        tasks={visibleTasks}
-                      />
-                      {subgoals.length > 0 ? (
-                        <View className="ml-6 border-l border-border-subtle pl-3">
-                          {subgoals.map((child) => (
-                            <GoalRow
-                              key={child.id}
-                              session={session}
-                              goal={child}
-                              locked={true}
-                              progress={null}
-                              canLinkTasks={canLinkTasks}
-                              archived={archived}
-                              links={links}
-                              tasks={visibleTasks}
-                            />
-                          ))}
-                        </View>
-                      ) : null}
-                    </View>
-                  ))}
+                  {monthGroup.items.map(({ goal, parentTitle }) => {
+                    const locked = goal.parentId
+                      ? Boolean(goalsById.get(goal.parentId)?.completed)
+                      : false;
+                    return (
+                      <View key={goal.id} className="mb-1">
+                        {parentTitle ? (
+                          <Text
+                            numberOfLines={1}
+                            className="mb-0.5 px-1 text-2xs text-foreground-muted"
+                          >
+                            {parentTitle}
+                          </Text>
+                        ) : null}
+                        <GoalRow
+                          session={session}
+                          goal={goal}
+                          locked={locked}
+                          progress={null}
+                          canLinkTasks={canLinkTasks}
+                          archived={archived}
+                          links={links}
+                          tasks={visibleTasks}
+                        />
+                      </View>
+                    );
+                  })}
                 </View>
               ))
             )}

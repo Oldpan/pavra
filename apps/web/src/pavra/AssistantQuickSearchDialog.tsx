@@ -1,11 +1,17 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraChatSearchHit } from "@t3tools/contracts/pavraMemory";
+import type { PavraChatSearchHit, PavraLibraryFileEntry } from "@t3tools/contracts/pavraMemory";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
-import { FolderIcon, MessageCircleIcon, SearchIcon, SquareCheckBigIcon } from "lucide-react";
+import {
+  FileTextIcon,
+  FolderIcon,
+  MessageCircleIcon,
+  SearchIcon,
+  SquareCheckBigIcon,
+} from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
@@ -40,16 +46,24 @@ export function AssistantQuickSearchDialog({
   const hasMemoryPermission = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
-  const canSearchChats = session.memorySupported === true && hasMemoryPermission;
+  // Gate Muse-only searchChats/listLibraryFiles RPCs strictly on session.museSupported === true
+  // so 2.16.0 servers safely use local search fallback without RPC errors.
+  const canSearchChats =
+    session.museSupported === true && session.memorySupported === true && hasMemoryPermission;
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
   const [query, setQuery] = useState("");
   const [searchState, setSearchState] = useState<{
     readonly query: string;
     readonly hits: readonly PavraChatSearchHit[];
+    readonly files: readonly PavraLibraryFileEntry[];
+    readonly failed: boolean;
     readonly hasMore: boolean;
     readonly nextCursor: string | null;
   }>({
     query: "",
     hits: [],
+    files: [],
+    failed: false,
     hasMore: false,
     nextCursor: null,
   });
@@ -77,9 +91,10 @@ export function AssistantQuickSearchDialog({
       environmentId: typeof session.threadRef.environmentId,
       threadId: typeof session.threadRef.threadId,
       searchTerm: string,
+      includeFiles: boolean,
       seq: number,
     ) => {
-      void runMemory({
+      const chatsPromise = runMemory({
         environmentId,
         input: {
           action: "searchChats",
@@ -88,14 +103,32 @@ export function AssistantQuickSearchDialog({
           limit: 15,
           includeArchived: true,
         },
-      }).then((outcome) => {
+      });
+      const filesPromise = includeFiles
+        ? runMemory({
+            environmentId,
+            input: {
+              action: "listLibraryFiles",
+              threadId,
+              query: searchTerm.slice(0, 120),
+              limit: 8,
+            },
+          })
+        : Promise.resolve(null);
+      void Promise.all([chatsPromise, filesPromise]).then(([chatOutcome, fileOutcome]) => {
         if (seq !== reqSeqRef.current) return;
-        if (outcome._tag === "Success") {
-          const value = outcome.value;
+        const matchedFiles =
+          fileOutcome && fileOutcome._tag === "Success" && fileOutcome.value.kind === "libraryFiles"
+            ? fileOutcome.value.entries
+            : [];
+        if (chatOutcome._tag === "Success") {
+          const value = chatOutcome.value;
           if (value.kind === "chatSearch") {
             setSearchState({
               query: searchTerm,
               hits: value.hits,
+              files: matchedFiles,
+              failed: false,
               hasMore: value.hasMore,
               nextCursor: value.nextCursor,
             });
@@ -105,6 +138,8 @@ export function AssistantQuickSearchDialog({
         setSearchState({
           query: searchTerm,
           hits: [],
+          files: matchedFiles,
+          failed: true,
           hasMore: false,
           nextCursor: null,
         });
@@ -121,14 +156,16 @@ export function AssistantQuickSearchDialog({
     const seq = ++reqSeqRef.current;
     const { environmentId, threadId } = session.threadRef;
     const timer = window.setTimeout(() => {
-      runSearchQuery(environmentId, threadId, trimmed, seq);
+      runSearchQuery(environmentId, threadId, trimmed, isMainChat, seq);
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [canSearchChats, session.threadRef, trimmed]);
+  }, [canSearchChats, isMainChat, session.threadRef, trimmed]);
 
   const activeSearch =
     canSearchChats && trimmed.length >= 2 && searchState.query === trimmed ? searchState : null;
   const hits = activeSearch?.hits ?? [];
+  const matchingFiles = activeSearch?.files ?? [];
+  const searchFailed = activeSearch?.failed ?? false;
   const hasMore = activeSearch?.hasMore ?? false;
   const nextCursor = activeSearch?.nextCursor ?? null;
   const loading =
@@ -155,8 +192,10 @@ export function AssistantQuickSearchDialog({
         setSearchState((prev) =>
           prev.query === trimmed
             ? {
+                ...prev,
                 query: trimmed,
                 hits: [...prev.hits, ...value.hits],
+                failed: false,
                 hasMore: value.hasMore,
                 nextCursor: value.nextCursor,
               }
@@ -271,6 +310,30 @@ export function AssistantQuickSearchDialog({
               </section>
             )}
 
+            {trimmed.length >= 2 && canSearchChats && matchingFiles.length > 0 && (
+              <section className="flex flex-col gap-1">
+                <h3 className="text-xs font-medium text-muted-foreground">{copy.library}</h3>
+                {matchingFiles.map((entry) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    className="flex min-h-9 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-sm hover:bg-accent"
+                    onClick={() => {
+                      onClose();
+                      session.openLibrary?.();
+                    }}
+                  >
+                    {entry.kind === "directory" ? (
+                      <FolderIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <FileTextIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                    )}
+                    <span className="min-w-0 flex-1 truncate">{entry.path}</span>
+                  </button>
+                ))}
+              </section>
+            )}
+
             {trimmed.length >= 2 && canSearchChats && (
               <section className="flex flex-col gap-1.5">
                 <h3 className="text-xs font-medium text-muted-foreground">
@@ -305,7 +368,12 @@ export function AssistantQuickSearchDialog({
                     </p>
                   </button>
                 ))}
-                {!loading && hits.length === 0 && (
+                {!loading && searchFailed && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {copy.loadError}
+                  </p>
+                )}
+                {!loading && !searchFailed && hits.length === 0 && (
                   <p className="text-xs text-muted-foreground">{copy.emptySearch}</p>
                 )}
                 {hasMore && (

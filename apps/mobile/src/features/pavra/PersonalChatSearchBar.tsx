@@ -79,11 +79,12 @@ export function PersonalChatSearchBar({
     localMessages: messages,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Jump and highlight when the resolved active match changes, and clear highlight on close/unmount.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Jump and highlight when the resolved active match changes, and clear highlight whenever the match disappears.
   useEffect(() => {
     const targetId = searchState.activeMessageId;
     if (!trimmed || !targetId) {
       lastJumpedKeyRef.current = null;
+      clearThreadMessageHighlight(threadKey);
       return;
     }
     const jumpKey = `${trimmed}:${searchState.activeIndex}:${targetId}`;

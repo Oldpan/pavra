@@ -9,13 +9,19 @@ import { isPavraSideChat, type PavraWorkspace } from "@t3tools/contracts/pavraWo
 import { clipped, sourceKey, type AssistantActivity, type WorkspaceEditor } from "./workspace.ts";
 import * as DateTime from "effect/DateTime";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
-import { briefingForChat } from "./briefing.ts";
+import { briefingForChat, isSyntheticJournalMessageSource } from "./briefing.ts";
 import {
   searchLibrary as searchLibraryBase,
   type LibraryHit,
   type LibrarySearchInput,
 } from "./librarySearch.ts";
-export { briefingForChat, type BriefingView } from "./briefing.ts";
+export {
+  briefingForChat,
+  isSyntheticJournalMessageSource,
+  mergeFilteredFeedReorder,
+  resolveJournalItemPresentation,
+  type BriefingView,
+} from "./briefing.ts";
 export { openLibraryHit, type LibraryHit, type LibrarySearchInput } from "./librarySearch.ts";
 
 export function searchLibrary(
@@ -154,16 +160,38 @@ export function journalItemToActivity(
 // News is local to a chat and may disappear when the topic is switched off.
 // Offer a draft with public attribution. Never synthesize a message/task source
 // or copy a truncated URL into a cross-device workspace goal.
-export function journalGoal(item: PavraJournalItem, saved: boolean): WorkspaceEditor {
+export function journalGoal(
+  item: PavraJournalItem,
+  saved: boolean,
+  options?: {
+    readonly prefillIdea?: boolean;
+    readonly onSaved?: () => void | Promise<void>;
+  },
+): WorkspaceEditor {
+  const onSavedField = options?.onSaved ? { onSaved: options.onSaved } : {};
   if (item.source.kind !== "news") {
-    const activity = journalItemToActivity(item, saved);
-    return activity ? { type: "goal", activity } : { type: "goal" };
+    const synthetic = item.origin === "onboarding" || isSyntheticJournalMessageSource(item.source);
+    const activity = synthetic ? null : journalItemToActivity(item, saved);
+    if (options?.prefillIdea) {
+      return {
+        type: "goal",
+        ...(activity ? { activity } : {}),
+        ideaDraft: {
+          title: clipped(item.title, 120),
+          detail: clipped(item.detail, 500),
+        },
+        ...onSavedField,
+      };
+    }
+    return activity
+      ? { type: "goal", activity, ...onSavedField }
+      : { type: "goal", ...onSavedField };
   }
   const { publisher, publishedAt } = item.source;
   const credit = publisher + " · " + publishedAt.slice(0, 10);
   const url = pavraNewsUrl(item.source.url);
   const detail = url && credit.length + 1 + url.length <= 500 ? credit + "\n" + url : credit;
-  return { type: "goal", newsDraft: { title: item.title, detail } };
+  return { type: "goal", newsDraft: { title: item.title, detail }, ...onSavedField };
 }
 
 // A mutation result may bridge the delay before a live update, but cannot

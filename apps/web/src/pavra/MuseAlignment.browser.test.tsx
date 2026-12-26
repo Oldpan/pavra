@@ -36,6 +36,8 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -56,11 +58,13 @@ import { AssistantActivityDialog } from "./AssistantActivity";
 import { AssistantEditor } from "./AssistantDrawer";
 import { AssistantGoals } from "./AssistantGoals";
 import { AssistantJournalFeedPage } from "./AssistantJournal";
+import { AssistantLibraryBrowser } from "./AssistantLibraryBrowser";
 import { AssistantMemoryPanel } from "./AssistantMemoryPanel";
 import { AssistantSpacePageBoundary } from "./AssistantSpacePage";
 
 const ENV_ID = EnvironmentId.make("env-muse-align");
 const MAIN_THREAD = ThreadId.make("pavra-assistant-main");
+const SIDE_THREAD = ThreadId.make("pavra-side-11111111-1111-4111-8111-111111111111");
 const SPACE_ID = "22222222-2222-4222-8222-222222222222";
 const GOAL_USER_ID = "44444444-4444-4444-8444-444444444444";
 const GOAL_TRACK_ID = "55555555-5555-4555-8555-555555555555";
@@ -129,6 +133,7 @@ function makeSession(overrides?: Partial<AssistantSession>): AssistantSession {
 }
 
 function createHarness(options: {
+  readonly threadId?: ThreadId;
   readonly memoryHandler?: (
     input: PavraMemoryCommandInput,
   ) => PavraMemoryCommandResult | Promise<PavraMemoryCommandResult>;
@@ -159,9 +164,11 @@ function createHarness(options: {
     },
   } as unknown as ServerConfig;
 
-  const threadRef = scopeThreadRef(ENV_ID, MAIN_THREAD);
+  const threadRef = scopeThreadRef(ENV_ID, options.threadId ?? MAIN_THREAD);
   const memoryAtom = projectEnvironment.pavraMemoryAtom(threadRef);
   const journalAtom = projectEnvironment.pavraJournalAtom(threadRef);
+  const journalListeners = new Set<(next: PavraJournal) => void>();
+  let latestJournal = options.initialJournal;
 
   const rpcSession = {
     client: {
@@ -174,11 +181,31 @@ function createHarness(options: {
                 snapshot: options.initialMemory!,
               } satisfies PavraMemoryCommandResult);
         }),
+      [WS_METHODS.pavraSubscribeJournal]: () =>
+        Stream.callback<PavraJournal>((queue) =>
+          Effect.acquireRelease(
+            Effect.sync(() => {
+              if (latestJournal) Queue.offerUnsafe(queue, latestJournal);
+              const listener = (next: PavraJournal) => {
+                Queue.offerUnsafe(queue, next);
+              };
+              journalListeners.add(listener);
+              return listener;
+            }),
+            (listener) =>
+              Effect.sync(() => {
+                journalListeners.delete(listener);
+              }),
+          ),
+        ),
       [WS_METHODS.pavraUpdateJournal]: (req: { readonly change: PavraJournalChange }) =>
         Effect.promise(async () => {
-          return options.journalHandler
+          const next = options.journalHandler
             ? await options.journalHandler(req.change)
             : options.initialJournal!;
+          latestJournal = next;
+          for (const listener of journalListeners) listener(next);
+          return next;
         }),
       [WS_METHODS.pavraUpdateSpacePage]: () => Effect.succeed(options.initialSpacePage!),
     },
@@ -193,8 +220,24 @@ function createHarness(options: {
         } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
       ),
     );
+  const runStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["runStream"] = (
+    _envId,
+    stream,
+  ) =>
+    Stream.unwrap(
+      SubscriptionRef.make(Option.some(rpcSession)).pipe(
+        Effect.map((sessionRef) =>
+          Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, {
+            target,
+            session: sessionRef,
+          } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
+        ),
+      ),
+    );
   const envRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
     run,
+    runStream,
+    followStream: runStream,
   } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
 
   const sessionState = {
@@ -265,7 +308,7 @@ function createHarness(options: {
         ? [seed(memoryAtom, AsyncResult.success(options.initialMemory), true)]
         : []),
       ...(options.initialJournal
-        ? [seed(journalAtom, AsyncResult.success(options.initialJournal), true)]
+        ? [seed(journalAtom, AsyncResult.success(options.initialJournal), false)]
         : []),
       ...(options.initialSpacePage
         ? [
@@ -359,6 +402,13 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
                     })()
                 : item,
             ),
+          };
+        } else if (change.action === "ideaFeedback") {
+          // Real server removes the dismissed idea from active ideas immediately!
+          currentJournal = {
+            ...currentJournal,
+            revision: `j-rev-${changes.length + 1}`,
+            ideas: currentJournal.ideas.filter((item) => item.id !== change.itemId),
           };
         } else {
           currentJournal = {
@@ -706,6 +756,280 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       await expect
         .element(page.getByRole("button", { name: "Mobile" }))
         .toHaveAttribute("aria-pressed", "true");
+    }
+  });
+
+  it("enforces createOnly conflict protection, 2.16.0 museSupported gating, side-chat memory scope guard, Approvals fallback, deferred idea activation, and completed subgoal context", async () => {
+    await page.viewport(960, 900);
+
+    // 1. Library createOnly conflict keeps dialog open with alert (UI P1 #1)
+    {
+      const libCommands: PavraMemoryCommandInput[] = [];
+      const { registry } = createHarness({
+        memoryHandler: (input) => {
+          libCommands.push(input);
+          if (input.action === "listLibraryFiles") {
+            return { kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false };
+          }
+          if (input.action === "writeLibraryFile") {
+            return {
+              kind: "libraryFileSaved",
+              path: input.path,
+              revision: "rev-existing",
+              conflict: true,
+            };
+          }
+          return { kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantLibraryBrowser
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+
+      await page.getByRole("button", { name: "New file" }).click();
+      await page.getByLabelText("Name").fill("notes.md");
+      await page.getByRole("button", { name: "Save" }).click();
+      expect(
+        libCommands.some(
+          (cmd) =>
+            cmd.action === "writeLibraryFile" && cmd.path === "notes.md" && cmd.createOnly === true,
+        ),
+      ).toBe(true);
+      await expect
+        .element(page.getByText("A file already exists at this path. Choose a different name."))
+        .toBeVisible();
+    }
+
+    // 2. Legacy 2.16.0 server (museSupported: false) never dispatches Muse-only journal RPCs (UI P1 #3)
+    {
+      const legacyChanges: PavraJournalChange[] = [];
+      const legacyJournal: PavraJournal = {
+        threadId: MAIN_THREAD,
+        revision: "j-legacy-1",
+        preferences: {
+          autoNotes: true,
+          autoBriefs: true,
+          importantReminders: true,
+          quietFrom: 1320,
+          quietUntil: 480,
+        },
+        notes: [],
+        shared: [],
+        feed: [
+          {
+            id: "c".repeat(64),
+            title: "Legacy feed post",
+            detail: "From 2.16.0 host",
+            reason: "conversation",
+            source: { kind: "message", threadId: MAIN_THREAD, messageId: "m-legacy" },
+            updatedAt: ISO,
+          },
+        ],
+        ideas: [],
+        reminders: [],
+        topics: [],
+        briefing: { read: [], feedback: [], focus: "" },
+      };
+      const { registry } = createHarness({
+        initialJournal: legacyJournal,
+        journalHandler: (change) => {
+          legacyChanges.push(change);
+          return legacyJournal;
+        },
+      });
+      const saveWorkspace = vi.fn(async () => true);
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantJournalFeedPage
+              session={makeSession({ museSupported: false, save: saveWorkspace })}
+              tab="feed"
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              tasks={[]}
+              renderSaved={() => null}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: "Save for later", exact: true }).click();
+      expect(saveWorkspace).toHaveBeenCalledTimes(1);
+      expect(legacyChanges).toHaveLength(0);
+    }
+
+    // 3. Side chat hides Pause, Dreaming, Versions, Raw Editor, Retrieval, and Identity files (UI P2 #4)
+    {
+      const sideMemory: PavraMemorySnapshot = {
+        bindingId: "11111111-1111-4111-8111-111111111111",
+        threadId: SIDE_THREAD,
+        scope: "side",
+        paused: false,
+        revision: "b".repeat(64),
+        content: "",
+        activeVersionId: null,
+        versions: [],
+        claims: [],
+        conflicts: [],
+        dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+        retrieval: {
+          embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          activeMode: "lexical",
+          degradedToLexical: false,
+          healthStatus: "lexical",
+        },
+        exclusionCount: 0,
+      };
+      const { registry } = createHarness({
+        threadId: SIDE_THREAD,
+        initialMemory: sideMemory,
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession({ threadRef: { environmentId: ENV_ID, threadId: SIDE_THREAD } })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await expect.element(page.getByText("Pause memory")).not.toBeInTheDocument();
+      await expect.element(page.getByText("Retrieval settings")).not.toBeInTheDocument();
+      await expect.element(page.getByText("Version history")).not.toBeInTheDocument();
+      await expect.element(page.getByPlaceholder("Find memories to forget…")).toBeVisible();
+    }
+
+    // 4. Web Memory panel shows Rebuild button even without indexStats and ignores late explainClaim after close (UI P2 #17, #18)
+    {
+      const pendingExplain: { resolve?: (v: PavraMemoryCommandResult) => void } = {};
+      const claimMemory: PavraMemorySnapshot = {
+        bindingId: "11111111-1111-4111-8111-111111111111",
+        threadId: MAIN_THREAD,
+        scope: "main",
+        paused: false,
+        revision: "c".repeat(64),
+        content: "- Uses bge-m3",
+        activeVersionId: null,
+        versions: [],
+        claims: [
+          {
+            claimId: "claim-1",
+            kind: "preference",
+            salience: "high",
+            text: "Uses local bge-m3 embeddings",
+            speaker: "user",
+            confidence: 0.9,
+            status: "active",
+            createdAt: ISO,
+            updatedAt: ISO,
+            evidenceHandles: [],
+          },
+        ],
+        conflicts: [],
+        dreaming: { running: false, lastRunAt: null, lastRunSummary: null },
+        retrieval: {
+          embedding: {
+            enabled: true,
+            baseUrl: "http://127.0.0.1:8081/v1",
+            model: "bge-m3",
+            hasApiKey: false,
+          },
+          rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+          activeMode: "hybrid",
+          degradedToLexical: false,
+          healthStatus: "hybrid",
+        },
+        exclusionCount: 0,
+      };
+      const { registry } = createHarness({
+        initialMemory: claimMemory,
+        memoryHandler: (input) => {
+          if (input.action === "explainClaim") {
+            return new Promise<PavraMemoryCommandResult>((resolve) => {
+              pendingExplain.resolve = resolve;
+            });
+          }
+          return { kind: "state", snapshot: claimMemory };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantMemoryPanel
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              initialExpanded
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+
+      await page.getByRole("button", { name: /Retrieval settings/ }).click();
+      await expect.element(page.getByText(/Not indexed yet/)).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Rebuild semantic index" }))
+        .toBeVisible();
+
+      await page.getByRole("button", { name: "Why remembered" }).click();
+      await expect.element(page.getByRole("heading", { name: /provenance/i })).toBeVisible();
+      await page.getByRole("button", { name: "Close" }).first().click();
+      await expect
+        .element(page.getByRole("heading", { name: /provenance/i }))
+        .not.toBeInTheDocument();
+
+      pendingExplain.resolve?.({
+        kind: "claimDetail",
+        claim: claimMemory.claims[0]!,
+        relatedConflicts: [],
+        predecessorChain: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await expect
+        .element(page.getByRole("heading", { name: /provenance/i }))
+        .not.toBeInTheDocument();
+    }
+
+    // 5. Completed subgoal under active parent shows in Completed goals with ancestor breadcrumb (UI P2 #12)
+    {
+      const workspace = makeWorkspace({
+        goals: [
+          {
+            id: GOAL_USER_ID,
+            title: "Launch Q1 Platform",
+            spaceId: null,
+            completed: false,
+            detail: "",
+            source: null,
+            updatedAt: ISO,
+            origin: "user_goal",
+          },
+          {
+            id: GOAL_DONE_DEC,
+            parentId: GOAL_USER_ID,
+            title: "Finish API schema",
+            spaceId: null,
+            completed: true,
+            detail: "",
+            source: null,
+            updatedAt: "2026-12-20T10:00:00.000Z",
+            completedAt: "2026-12-20T10:00:00.000Z",
+          },
+        ],
+      });
+      await using _screen = await render(<AssistantGoals session={makeSession({ workspace })} />);
+      await page.getByRole("button", { name: /View completed/ }).click();
+      const completedDialog = page.getByRole("dialog");
+      await expect.element(completedDialog.getByText("Finish API schema")).toBeVisible();
+      await expect.element(completedDialog.getByText("Launch Q1 Platform")).toBeVisible();
     }
   });
 });

@@ -201,12 +201,11 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const markSeenInFlightRef = useRef<string | null>(null);
   const isMainChat = workspace !== null && threadId === workspace.mainThreadId;
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
+  const mainActivityToken = `${selectedThread.latestRun?.runId ?? "none"}:${selectedThread.visibleItemCount}:${selectedThread.itemCount}:${selectedThread.updatedAt}`;
   const currentChatSeenMarker =
     hostCaps.proactive && focused && tab === "chat" && workspace
       ? isMainChat
-        ? (workspace.mainUnreadCount ?? 0) > 0
-          ? `${threadId}:main:${workspace.mainUnreadCount ?? 0}:${workspace.revision}`
-          : null
+        ? `${threadId}:main:${mainActivityToken}:${workspace.mainUnreadCount ?? 0}`
         : currentSideChat && !currentSideChat.archived && currentSideChat.unread === true
           ? `${threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
           : null
@@ -448,6 +447,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         museSupported,
         tasksSupported,
         openQuickSearch,
+        openLibrary: () => setTab("library"),
         ...(hasTracking
           ? {
               openGoal: (id: string) => {

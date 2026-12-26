@@ -76,11 +76,12 @@ export function AssistantIdentityView({
   const jcopy = pavraJournalCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const pcopy = pavraProactiveCopy(m);
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
   const canInspectIdentityFiles =
-    allowed && session.museSupported === true && session.memorySupported === true;
+    isMainChat && allowed && session.museSupported === true && session.memorySupported === true;
 
   const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
     reportFailure: false,
@@ -192,7 +193,7 @@ export function AssistantIdentityView({
             type="button"
             disabled={busy}
             onClick={() => void openIdentityFile("SOUL.md")}
-            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-destructive/35 bg-destructive/8 p-3.5 text-start outline-none transition-colors hover:bg-destructive/12 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-destructive/35 bg-linear-to-br from-destructive/16 via-destructive/8 to-transparent p-3.5 text-start outline-none transition-colors hover:from-destructive/22 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-destructive-foreground">
@@ -218,7 +219,7 @@ export function AssistantIdentityView({
             type="button"
             disabled={busy}
             onClick={() => void openIdentityFile("MEMORY.md")}
-            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-info/35 bg-info/8 p-3.5 text-start outline-none transition-colors hover:bg-info/12 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-info/35 bg-linear-to-br from-info/16 via-info/8 to-transparent p-3.5 text-start outline-none transition-colors hover:from-info/22 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-info-foreground">

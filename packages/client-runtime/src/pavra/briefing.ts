@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts/pavraJournal";
 import * as DateTime from "effect/DateTime";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+import type { PavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 
 export interface BriefingView {
   readonly feed: readonly PavraJournalItem[];
@@ -74,6 +75,153 @@ function applyCustomFeedOrder(
   ordered.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
   // Newer arrivals not yet in the custom order stay above the user-ordered block.
   return [...fresh, ...ordered];
+}
+
+const BUILTIN_DEFAULT_WHY_CREATED = new Set([
+  "Created because a background task is waiting on your input.",
+  "Created because a background task hit an error and may need review.",
+  "Created from a completed task report in this conversation.",
+  "Created from an excerpt you saved across chats.",
+  "Created from a decision or open question in your recent chat.",
+  "Created as a concrete next step from recent activity.",
+  "Created from a topic you chose to follow.",
+  "Created from a recent highlight in this conversation.",
+]);
+
+export function isSyntheticJournalMessageSource(source: PavraJournalItem["source"]): boolean {
+  return (
+    source.kind === "message" &&
+    (source.messageId.startsWith("pavra-starter:") || source.messageId.startsWith("pavra-edition:"))
+  );
+}
+
+export function resolveJournalItemPresentation(
+  item: PavraJournalItem,
+  options: {
+    readonly pcopy: PavraProactiveCopy;
+    readonly fallbackWhy: string;
+  },
+): {
+  readonly title: string;
+  readonly detail: string;
+  readonly kicker: string | null;
+  readonly whyText: string;
+  readonly syntheticSource: boolean;
+} {
+  const { pcopy, fallbackWhy } = options;
+  const syntheticSource =
+    item.origin === "onboarding" || isSyntheticJournalMessageSource(item.source);
+
+  const rawKicker = item.kicker?.trim() ?? null;
+  const localizedKicker = (() => {
+    if (!rawKicker) return null;
+    switch (rawKicker) {
+      case "Needs input":
+        return pcopy.kickerNeedsInput;
+      case "Task issue":
+        return pcopy.kickerTaskIssue;
+      case "Task report":
+        return pcopy.kickerTaskReport;
+      case "Saved":
+        return pcopy.kickerSaved;
+      case "Decision":
+        return pcopy.kickerDecision;
+      case "Next step":
+        return pcopy.kickerNextStep;
+      case "Topic":
+        return pcopy.kickerTopic;
+      case "Highlight":
+        return pcopy.kickerHighlight;
+      default:
+        return rawKicker;
+    }
+  })();
+
+  if (item.origin === "onboarding" && item.source.kind === "message") {
+    if (item.source.messageId === "pavra-starter:daily-brief") {
+      return {
+        title: pcopy.starterIdeaDailyBriefTitle,
+        detail: pcopy.starterIdeaDailyBriefDetail,
+        kicker: localizedKicker,
+        whyText: pcopy.starterIdeaDailyBriefWhy,
+        syntheticSource: true,
+      };
+    }
+    if (item.source.messageId === "pavra-starter:first-goal") {
+      return {
+        title: pcopy.starterIdeaFirstGoalTitle,
+        detail: pcopy.starterIdeaFirstGoalDetail,
+        kicker: localizedKicker,
+        whyText: pcopy.starterIdeaFirstGoalWhy,
+        syntheticSource: true,
+      };
+    }
+    if (item.source.messageId === "pavra-starter:living-space") {
+      return {
+        title: pcopy.starterIdeaLivingSpaceTitle,
+        detail: pcopy.starterIdeaLivingSpaceDetail,
+        kicker: localizedKicker,
+        whyText: pcopy.starterIdeaLivingSpaceWhy,
+        syntheticSource: true,
+      };
+    }
+  }
+
+  const rawWhy = item.whyDidISeeThis?.trim() ?? "";
+  const isBuiltinDefaultWhy =
+    rawWhy.length === 0 ||
+    BUILTIN_DEFAULT_WHY_CREATED.has(rawWhy) ||
+    /^Created from your followed topic via .+\.$/u.test(rawWhy);
+
+  return {
+    title: item.title,
+    detail: item.detail,
+    kicker: localizedKicker,
+    whyText: isBuiltinDefaultWhy ? fallbackWhy : rawWhy,
+    syntheticSource,
+  };
+}
+
+/**
+ * Reorders one item within a (potentially filtered) visible feed list while preserving the exact
+ * relative slots of all non-filtered posts in `fullOrderedIds`.
+ * Example: full `[A, B, C, D]`, visible unread `[A, C]`, move `C` before `A` -> `[C, B, A, D]`.
+ */
+export function mergeFilteredFeedReorder(
+  fullOrderedIds: readonly string[],
+  visibleIds: readonly string[],
+  fromVisibleIndex: number,
+  toVisibleIndex: number,
+): readonly string[] {
+  if (
+    fromVisibleIndex < 0 ||
+    toVisibleIndex < 0 ||
+    fromVisibleIndex >= visibleIds.length ||
+    toVisibleIndex >= visibleIds.length ||
+    fromVisibleIndex === toVisibleIndex
+  ) {
+    return fullOrderedIds;
+  }
+  const reorderedVisible = [...visibleIds];
+  const [moved] = reorderedVisible.splice(fromVisibleIndex, 1);
+  if (!moved) return fullOrderedIds;
+  reorderedVisible.splice(toVisibleIndex, 0, moved);
+
+  const visibleSet = new Set(visibleIds);
+  const full = [...fullOrderedIds];
+  const slots: number[] = [];
+  for (let i = 0; i < full.length; i += 1) {
+    if (visibleSet.has(full[i]!)) slots.push(i);
+  }
+  if (slots.length !== reorderedVisible.length) {
+    // Fallback: ensure every id from fullOrderedIds stays present.
+    const rest = full.filter((id) => !visibleSet.has(id));
+    return [...reorderedVisible, ...rest];
+  }
+  for (let i = 0; i < slots.length; i += 1) {
+    full[slots[i]!] = reorderedVisible[i]!;
+  }
+  return full;
 }
 
 export function briefingForChat(

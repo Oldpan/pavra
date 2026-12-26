@@ -125,7 +125,14 @@ function Pages({
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const { workspace, edit, openSource } = session;
+  const openMemory = tab === "library" && pageFocus?.target === "library-memory";
+  const memoryFocusToken = openMemory ? (pageFocus?.token ?? 0) : 0;
   const [section, setSection] = useState<LibrarySection>("files");
+  const [prevMemoryFocusToken, setPrevMemoryFocusToken] = useState(memoryFocusToken);
+  if (prevMemoryFocusToken !== memoryFocusToken) {
+    setPrevMemoryFocusToken(memoryFocusToken);
+    if (memoryFocusToken > 0) setSection("files");
+  }
   const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [limit, setLimit] = useState(12);
   const [savedOnly, setSavedOnly] = useState(false);
@@ -133,8 +140,10 @@ function Pages({
   const rows = useThreadVisibleTurnItems(tab === "goals" ? null : session.threadRef);
   const messages = assistantMessages(rows);
   const content = workspaceContent(session.threadRef.threadId, workspace, messages, tasks);
+  const isMainChat = session.threadRef.threadId === workspace.mainThreadId;
   const hasResults = workspace.results?.threadId === session.threadRef.threadId;
-  const hasAllFiles = session.museSupported === true && session.memorySupported === true;
+  const hasAllFiles =
+    isMainChat && session.museSupported === true && session.memorySupported === true;
   const activeSection: LibrarySection =
     section === "results" && !hasResults
       ? "files"
@@ -155,7 +164,6 @@ function Pages({
     results: tcopy.results,
     allFiles: pcopy.libraryAllFiles,
   } as const;
-  const openMemory = tab === "library" && pageFocus?.target === "library-memory";
   const entries =
     tab === "ideas"
       ? content.ideas

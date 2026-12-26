@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
-import type { PavraChatSearchHit } from "@t3tools/contracts/pavraMemory";
+import type { PavraChatSearchHit, PavraLibraryFileEntry } from "@t3tools/contracts/pavraMemory";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react-native";
@@ -36,17 +36,24 @@ export function AssistantQuickSearchSheet({
   const hasMemoryPermission = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
   );
-  const canSearchChats = session.memorySupported === true && hasMemoryPermission;
+  // Gate Muse-only searchChats/listLibraryFiles RPCs strictly on session.museSupported === true.
+  const canSearchChats =
+    session.museSupported === true && session.memorySupported === true && hasMemoryPermission;
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
 
   const [query, setQuery] = useState("");
   const [searchState, setSearchState] = useState<{
     readonly query: string;
     readonly hits: readonly PavraChatSearchHit[];
+    readonly files: readonly PavraLibraryFileEntry[];
+    readonly failed: boolean;
     readonly hasMore: boolean;
     readonly nextCursor: string | null;
   }>({
     query: "",
     hits: [],
+    files: [],
+    failed: false,
     hasMore: false,
     nextCursor: null,
   });
@@ -74,9 +81,10 @@ export function AssistantQuickSearchSheet({
       environmentId: typeof session.threadRef.environmentId,
       threadId: typeof session.threadRef.threadId,
       searchTerm: string,
+      includeFiles: boolean,
       seq: number,
     ) => {
-      void runMemory({
+      const chatsPromise = runMemory({
         environmentId,
         input: {
           action: "searchChats",
@@ -85,14 +93,32 @@ export function AssistantQuickSearchSheet({
           limit: 15,
           includeArchived: true,
         },
-      }).then((outcome) => {
+      });
+      const filesPromise = includeFiles
+        ? runMemory({
+            environmentId,
+            input: {
+              action: "listLibraryFiles",
+              threadId,
+              query: searchTerm.slice(0, 120),
+              limit: 8,
+            },
+          })
+        : Promise.resolve(null);
+      void Promise.all([chatsPromise, filesPromise]).then(([chatOutcome, fileOutcome]) => {
         if (seq !== reqSeqRef.current) return;
-        if (outcome._tag === "Success") {
-          const value = outcome.value;
+        const matchedFiles =
+          fileOutcome && fileOutcome._tag === "Success" && fileOutcome.value.kind === "libraryFiles"
+            ? fileOutcome.value.entries
+            : [];
+        if (chatOutcome._tag === "Success") {
+          const value = chatOutcome.value;
           if (value.kind === "chatSearch") {
             setSearchState({
               query: searchTerm,
               hits: value.hits,
+              files: matchedFiles,
+              failed: false,
               hasMore: value.hasMore,
               nextCursor: value.nextCursor,
             });
@@ -102,6 +128,8 @@ export function AssistantQuickSearchSheet({
         setSearchState({
           query: searchTerm,
           hits: [],
+          files: matchedFiles,
+          failed: true,
           hasMore: false,
           nextCursor: null,
         });
@@ -118,14 +146,16 @@ export function AssistantQuickSearchSheet({
     const seq = ++reqSeqRef.current;
     const { environmentId, threadId } = session.threadRef;
     const timer = setTimeout(() => {
-      runSearchQuery(environmentId, threadId, trimmed, seq);
+      runSearchQuery(environmentId, threadId, trimmed, isMainChat, seq);
     }, 220);
     return () => clearTimeout(timer);
-  }, [canSearchChats, session.threadRef, trimmed]);
+  }, [canSearchChats, isMainChat, session.threadRef, trimmed]);
 
   const activeSearch =
     canSearchChats && trimmed.length >= 2 && searchState.query === trimmed ? searchState : null;
   const hits = activeSearch?.hits ?? [];
+  const matchingFiles = activeSearch?.files ?? [];
+  const searchFailed = activeSearch?.failed ?? false;
   const hasMore = activeSearch?.hasMore ?? false;
   const nextCursor = activeSearch?.nextCursor ?? null;
   const loading =
@@ -152,8 +182,10 @@ export function AssistantQuickSearchSheet({
         setSearchState((prev) =>
           prev.query === trimmed
             ? {
+                ...prev,
                 query: trimmed,
                 hits: [...prev.hits, ...value.hits],
+                failed: false,
                 hasMore: value.hasMore,
                 nextCursor: value.nextCursor,
               }
@@ -300,6 +332,33 @@ export function AssistantQuickSearchSheet({
           </View>
         ) : null}
 
+        {trimmed.length >= 2 && canSearchChats && matchingFiles.length > 0 ? (
+          <View className="gap-1">
+            <Text className="font-t3-semibold text-xs text-foreground-muted">{copy.library}</Text>
+            {matchingFiles.map((entry) => (
+              <Pressable
+                key={entry.path}
+                accessibilityRole="button"
+                className="min-h-11 flex-row items-center gap-2.5 rounded-xl px-2.5 py-2 active:opacity-70"
+                onPress={() => {
+                  Keyboard.dismiss();
+                  onClose();
+                  session.openLibrary?.();
+                }}
+              >
+                <SymbolView
+                  name={entry.kind === "directory" ? "folder" : "doc.text"}
+                  size={18}
+                  tintColorClassName="accent-foreground-muted"
+                />
+                <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-foreground">
+                  {entry.path}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+
         {trimmed.length >= 2 && canSearchChats ? (
           <View className="gap-2">
             <Text className="font-t3-semibold text-xs text-foreground-muted">
@@ -340,7 +399,12 @@ export function AssistantQuickSearchSheet({
                 </Text>
               </Pressable>
             ))}
-            {!loading && hits.length === 0 ? (
+            {!loading && searchFailed ? (
+              <Text accessibilityRole="alert" className="py-2 text-xs text-destructive">
+                {copy.loadError}
+              </Text>
+            ) : null}
+            {!loading && !searchFailed && hits.length === 0 ? (
               <Text className="py-2 text-xs text-foreground-muted">{copy.emptySearch}</Text>
             ) : null}
             {hasMore ? (

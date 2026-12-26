@@ -28,6 +28,7 @@ const EXTENSION_BY_MIME_TYPE: Readonly<Record<string, string>> = {
   "image/heic": ".heic",
   "image/heif": ".heif",
   "application/pdf": ".pdf",
+  "text/html": ".html",
 };
 
 function downloadFileName(name: string, mimeType?: string): string {
@@ -456,7 +457,7 @@ export async function shareGeneratedAttachment(input: {
   const cached = await createCachedAttachmentFile(input.attachment);
   try {
     if (input.signal.aborted) return false;
-    cached.file.write(input.bytes);
+    await cached.file.write(input.bytes);
     await cached.preview.share(input.signal);
     return true;
   } finally {

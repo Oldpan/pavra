@@ -857,6 +857,42 @@ function ActivityDialogView({
               aria-labelledby={approvalsTabId}
               className="flex min-w-0 flex-col gap-5"
             >
+              {!activeProposal && proposals.length > 0 && (
+                <section aria-label={tcopy.pending} className="flex min-w-0 flex-col gap-2">
+                  <h3 className="text-xs font-medium text-muted-foreground" aria-live="polite">
+                    {tcopy.pending} · {proposals.length}
+                  </h3>
+                  {proposals.map((proposal) => (
+                    <button
+                      key={proposal.id}
+                      type="button"
+                      aria-label={
+                        acopy.review +
+                        " · " +
+                        acopy.actions[proposal.action] +
+                        " · " +
+                        proposal.title
+                      }
+                      disabled={submittingProposal}
+                      onClick={() => setSelectedProposalId(proposal.id)}
+                      className="flex min-h-11 min-w-0 cursor-pointer items-center gap-2 rounded-2xl border border-border p-3 text-start hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs text-muted-foreground">
+                          {acopy.actions[proposal.action]}
+                        </span>
+                        <span className="block truncate text-sm font-medium" dir="auto">
+                          {proposal.title}
+                        </span>
+                      </span>
+                      <ChevronRightIcon
+                        aria-hidden
+                        className="size-4 shrink-0 text-muted-foreground"
+                      />
+                    </button>
+                  ))}
+                </section>
+              )}
               {activeProposal && (
                 <section aria-label={tcopy.pending} className="flex min-w-0 flex-col gap-2">
                   <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">

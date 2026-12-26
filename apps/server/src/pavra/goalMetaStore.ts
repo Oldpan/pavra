@@ -10,6 +10,7 @@ import {
   isMissingFileError,
   readPrivateFile,
   replacePrivateFile,
+  workspacePaths,
 } from "./assistantHome.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -45,6 +46,9 @@ const PendingGoalMetaPatchSchema = Schema.Struct({
   category: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(40)))),
   completedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   lastEventAt: Schema.optionalKey(IsoDateTime),
+  previousGoalUpdatedAt: Schema.optionalKey(IsoDateTime),
+  expectedGoalUpdatedAt: Schema.optionalKey(IsoDateTime),
+  expectCreated: Schema.optionalKey(Schema.Boolean),
 });
 
 const codec = Schema.fromJsonString(StoredGoalMetaSchema);
@@ -143,9 +147,39 @@ export function goalMetaStore(stateDir: string) {
     await replacePrivateFile(fileFor(next.bindingId), raw, { syncDir: true });
   };
 
+  const readWorkspaceGoalSnapshot = async (
+    bindingId: string,
+    goalId: string,
+  ): Promise<{
+    readonly available: boolean;
+    readonly exists: boolean;
+    readonly updatedAt?: string;
+  }> => {
+    try {
+      const raw = await readPrivateFile(workspacePaths(stateDir, bindingId).file, {
+        maxBytes: 2 * 1024 * 1024,
+      });
+      const parsed = JSON.parse(raw) as {
+        readonly goals?: ReadonlyArray<{ readonly id?: unknown; readonly updatedAt?: unknown }>;
+      };
+      if (!Array.isArray(parsed.goals)) {
+        return { available: false, exists: false };
+      }
+      const match = parsed.goals.find((g) => g?.id === goalId);
+      return {
+        available: true,
+        exists: match !== undefined,
+        ...(typeof match?.updatedAt === "string" ? { updatedAt: match.updatedAt } : {}),
+      };
+    } catch {
+      return { available: false, exists: false };
+    }
+  };
+
   const read = async (bindingId: string, workspaceRevision?: number): Promise<StoredGoalMeta> => {
     // Recover any staged goal-meta mutation left behind by a partial write after workspace commit.
-    // Never discard the pending file on transient I/O errors!
+    // Verify the target goal itself actually changed (or was created/removed) in workspaces/<id>.json
+    // so an unrelated 2.16.0 save advancing workspaceRevision NEVER promotes an uncommitted patch!
     if (workspaceRevision !== undefined) {
       let pendingRaw: string | null = null;
       try {
@@ -170,6 +204,33 @@ export function goalMetaStore(stateDir: string) {
           return readRaw(bindingId);
         }
         if (workspaceRevision >= pending.expectedWorkspaceRevision) {
+          const liveGoal = await readWorkspaceGoalSnapshot(bindingId, pending.goalId);
+          if (liveGoal.available) {
+            let committed = false;
+            if (pending.action === "remove") {
+              committed = !liveGoal.exists;
+            } else if (liveGoal.exists) {
+              if (pending.expectedGoalUpdatedAt !== undefined) {
+                const liveMs = liveGoal.updatedAt ? Date.parse(liveGoal.updatedAt) : Number.NaN;
+                const expMs = Date.parse(pending.expectedGoalUpdatedAt);
+                committed =
+                  liveGoal.updatedAt === pending.expectedGoalUpdatedAt ||
+                  (Number.isFinite(liveMs) && Number.isFinite(expMs) && liveMs >= expMs);
+              } else if (pending.expectCreated === true) {
+                committed = true;
+              } else if (pending.previousGoalUpdatedAt !== undefined) {
+                committed =
+                  liveGoal.updatedAt !== undefined &&
+                  liveGoal.updatedAt !== pending.previousGoalUpdatedAt;
+              } else {
+                committed = true;
+              }
+            }
+            if (!committed) {
+              await clearPending(bindingId);
+              return readRaw(bindingId);
+            }
+          }
           const current = await readRaw(bindingId);
           const promoted =
             pending.action === "remove"
@@ -202,6 +263,10 @@ export function goalMetaStore(stateDir: string) {
       goalId: string,
       patch?: GoalMetaPatch,
       currentWorkspaceRevision?: number,
+      options?: {
+        readonly previousGoalUpdatedAt?: string;
+        readonly expectedGoalUpdatedAt?: string;
+      },
     ): Promise<void> {
       if (currentWorkspaceRevision !== undefined) {
         // Reconcile any previously committed pending patch BEFORE staging a replacement,
@@ -217,6 +282,18 @@ export function goalMetaStore(stateDir: string) {
           await read(bindingId, currentWorkspaceRevision);
         }
       }
+      let previousGoalUpdatedAt = options?.previousGoalUpdatedAt;
+      let expectCreated = false;
+      if (action === "upsert" && previousGoalUpdatedAt === undefined) {
+        const snap = await readWorkspaceGoalSnapshot(bindingId, goalId);
+        if (snap.available) {
+          if (snap.exists && snap.updatedAt) {
+            previousGoalUpdatedAt = snap.updatedAt;
+          } else if (!snap.exists) {
+            expectCreated = true;
+          }
+        }
+      }
       const raw = encodePending({
         version: 1,
         bindingId,
@@ -228,6 +305,11 @@ export function goalMetaStore(stateDir: string) {
         ...(patch?.category !== undefined ? { category: patch.category } : {}),
         ...(patch?.completedAt !== undefined ? { completedAt: patch.completedAt } : {}),
         ...(patch?.lastEventAt !== undefined ? { lastEventAt: patch.lastEventAt } : {}),
+        ...(previousGoalUpdatedAt !== undefined ? { previousGoalUpdatedAt } : {}),
+        ...(options?.expectedGoalUpdatedAt !== undefined
+          ? { expectedGoalUpdatedAt: options.expectedGoalUpdatedAt }
+          : {}),
+        ...(expectCreated ? { expectCreated: true } : {}),
       });
       await ensureDirs(true);
       await replacePrivateFile(pendingFileFor(bindingId), raw, { syncDir: true });

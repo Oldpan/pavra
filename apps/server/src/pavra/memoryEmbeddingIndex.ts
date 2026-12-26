@@ -27,6 +27,7 @@ const IndexedVectorEntrySchema = Schema.Struct({
   sourceHandles: Schema.optionalKey(
     Schema.Array(Schema.String.check(Schema.isMaxLength(320))).check(Schema.isMaxLength(32)),
   ),
+  active: Schema.optionalKey(Schema.Boolean),
 });
 
 const StoredEmbeddingIndexSchema = Schema.Struct({
@@ -159,12 +160,15 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
         return { written: false, persistedCount: 0 };
       }
       const filePath = await ensureIndexDirs(stateDir, index.bindingId, true);
-      const boundedEntries = index.entries.slice(0, MAX_INDEX_ENTRIES);
+      const boundedEntries = index.entries
+        .slice(0, MAX_INDEX_ENTRIES)
+        .map((entry) =>
+          activeHashes !== undefined
+            ? { ...entry, active: activeHashes.has(entry.contentHash) }
+            : entry,
+        );
       const actualActivePersisted = activeHashes
-        ? boundedEntries.reduce(
-            (acc, entry) => acc + (activeHashes.has(entry.contentHash) ? 1 : 0),
-            0,
-          )
+        ? boundedEntries.reduce((acc, entry) => acc + (entry.active === true ? 1 : 0), 0)
         : index.activeIndexedEntries !== undefined
           ? Math.min(index.activeIndexedEntries, boundedEntries.length)
           : boundedEntries.length;
@@ -249,11 +253,15 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
       });
       const removed = current.entries.length - kept.length;
       if (removed === 0) return 0;
+      const trackedActive = current.entries.some((entry) => entry.active !== undefined);
+      const nextActiveIndexed = trackedActive
+        ? kept.filter((entry) => entry.active === true).length
+        : current.activeIndexedEntries !== undefined
+          ? Math.min(current.activeIndexedEntries, kept.length)
+          : undefined;
       const next: StoredEmbeddingIndex = {
         ...current,
-        ...(current.activeIndexedEntries !== undefined
-          ? { activeIndexedEntries: Math.min(current.activeIndexedEntries, kept.length) }
-          : {}),
+        ...(nextActiveIndexed !== undefined ? { activeIndexedEntries: nextActiveIndexed } : {}),
         entries: kept,
       };
       await replacePrivateFile(filePath, encodeIndex(next) + "\n", { syncDir: true });

@@ -355,15 +355,23 @@ async function personalSections(
       }
     }
     if (exclusions) {
-      const [synthesis, claimsStore, relationshipHead] = await Promise.all([
+      const [synthesis, claimsStore, claimMetaEntries, relationshipHead] = await Promise.all([
         readAlignmentSynthesis({ stateDir, binding, exclusions }).catch(() => ""),
         versionStore.readClaims(binding.id).catch(() => null),
+        versionStore.readClaimMetaEntries(binding.id).catch(() => null),
         readRelationshipIndexHead({ stateDir, binding, exclusions }).catch(() => ""),
       ]);
+      // Fail closed on ALIGNMENT_SYNTHESIS.md if claims or claim-meta.json cannot be verified
+      // so corrupt expiry metadata can NEVER leak expired synthesis facts into turn context!
       const filteredSynthesis =
-        synthesis && claimsStore
-          ? filterExpiredClaimLines(synthesis, claimsStore.claims, options.nowMs).content.trim()
-          : synthesis;
+        synthesis && claimsStore && claimMetaEntries
+          ? filterExpiredClaimLines(
+              synthesis,
+              claimsStore.claims,
+              options.nowMs,
+              claimMetaEntries,
+            ).content.trim()
+          : "";
       const redactedSynthesis = filteredSynthesis
         ? redactMemorySecrets(filteredSynthesis).text.trim()
         : "";

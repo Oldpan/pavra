@@ -242,7 +242,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
       environmentId,
       input: {
         threadId,
-        revision: "0",
+        revision: "0".repeat(64),
         change: { action: "visitFeed" },
       },
     });

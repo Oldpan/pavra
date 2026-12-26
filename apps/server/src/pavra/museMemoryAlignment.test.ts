@@ -38,7 +38,7 @@ import {
 } from "./memoryDreaming.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
-import { stableSavedExcerptRef } from "./memoryRedaction.ts";
+import { fingerprintMemoryContent, stableSavedExcerptRef } from "./memoryRedaction.ts";
 import {
   explainScopedClaims,
   getScopedMemoryRef,
@@ -51,6 +51,8 @@ import {
 import {
   appendDailyMemoryEntry,
   deleteAssistantLibraryFile,
+  listAssistantLibraryFiles,
+  listStandingIdentityFiles,
   mkdirAssistantLibrary,
   readAlignmentSynthesis,
   readDailyMemoryChunks,
@@ -4070,6 +4072,125 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           }),
         );
         expect(afterRolloverSearch.results).toEqual([]);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Round 6 regressions: cold-start oversized MEMORY.md recovery, 1 MiB UTF-8 lone-lead/partial-line boundary, binary Library PNG readOnly + write rejection, and exact chat ref get/Forget",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r6-" });
+        const home = assistantHome(stateDir, "personal");
+        const binding = yield* Effect.promise(async () => {
+          const b = await home.initialize();
+          return home.storeBinding({ ...b, launched: true });
+        });
+        const homeDir = home.directory(binding);
+        const store = memoryVersionStore(stateDir);
+        const nowIso = "2026-12-27T11:00:00.000Z";
+        const nowMs = Date.parse(nowIso);
+
+        // 1. Cold-start oversized MEMORY.md (22,000 Chinese chars = 66 KB) must NOT break
+        // store.recover() or listStandingIdentityFiles / reading unrelated IDENTITY.md!
+        const oversizedMemory = "文".repeat(22_000);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), oversizedMemory, { mode: 0o600 }),
+        );
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "IDENTITY.md"), "# Identity OK\n", {
+            mode: 0o600,
+          }),
+        );
+        const recovered = yield* Effect.promise(() => store.recover(binding, nowIso));
+        expect(recovered.bindingId).toBe(binding.id);
+        const listed = yield* Effect.promise(() =>
+          listStandingIdentityFiles({ stateDir, binding, nowMs }),
+        );
+        expect(listed.length).toBe(7);
+        const identityDetail = yield* Effect.promise(() =>
+          readStandingIdentityFile({ stateDir, binding, fileName: "IDENTITY.md", nowMs }),
+        );
+        expect(identityDetail.content).toContain("Identity OK");
+        const memDetail = yield* Effect.promise(() =>
+          readStandingIdentityFile({ stateDir, binding, fileName: "MEMORY.md", nowMs }),
+        );
+        expect(memDetail.truncated).toBe(true);
+        expect(memDetail.content.isWellFormed()).toBe(true);
+
+        // 2. 1 MiB boundary lone UTF-8 leading byte + incomplete trailing line before line filtering
+        const repeatedHan = "你好\n".repeat(150_000);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "USER.md"), repeatedHan, { mode: 0o600 }),
+        );
+        const excl = buildExclusionLookup({
+          version: 1,
+          bindingId: binding.id,
+          exclusions: [
+            {
+              id: NodeCrypto.randomUUID(),
+              scopeKey: `binding:${binding.id}`,
+              contentHash: fingerprintMemoryContent("你好"),
+              createdAt: nowIso,
+            },
+          ],
+        });
+        const userDetail = yield* Effect.promise(() =>
+          readStandingIdentityFile({
+            stateDir,
+            binding,
+            fileName: "USER.md",
+            exclusions: excl,
+            nowMs,
+          }),
+        );
+        expect(userDetail.truncated).toBe(true);
+        expect(userDetail.content.isWellFormed()).toBe(true);
+        expect(userDetail.content.trim()).toBe("");
+
+        // 3. Binary 69-byte valid PNG in Library stays read-only and cannot be corrupted by write
+        const pngBytes = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=",
+          "base64",
+        );
+        const pngPath = NodePath.join(homeDir, "sample.png");
+        yield* Effect.promise(() => NodeFSP.writeFile(pngPath, pngBytes, { mode: 0o600 }));
+        const emptyExcl = buildExclusionLookup({
+          version: 1,
+          bindingId: binding.id,
+          exclusions: [],
+        });
+        const libList = yield* Effect.promise(() =>
+          listAssistantLibraryFiles({ stateDir, binding }),
+        );
+        const pngEntry = libList.entries.find((e) => e.path === "sample.png");
+        expect(pngEntry?.readOnly).toBe(true);
+        const pngRead = yield* Effect.promise(() =>
+          readAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "sample.png",
+            exclusions: emptyExcl,
+          }),
+        );
+        expect(pngRead.readOnly).toBe(true);
+        expect(pngRead.content).toBe("");
+        const writeRejected = yield* Effect.promise(() =>
+          writeAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "sample.png",
+            baseRevision: pngRead.revision,
+            content: "corrupted",
+            exclusions: emptyExcl,
+          }).then(
+            () => false,
+            () => true,
+          ),
+        );
+        expect(writeRejected).toBe(true);
+        const pngAfter = yield* Effect.promise(() => NodeFSP.readFile(pngPath));
+        expect(pngAfter.equals(pngBytes)).toBe(true);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

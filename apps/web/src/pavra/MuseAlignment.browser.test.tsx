@@ -20,10 +20,11 @@ import {
   type AuthSessionState,
 } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type {
-  PavraJournal,
-  PavraJournalChange,
-  PavraSpacePage,
+import {
+  PavraJournalUpdate,
+  type PavraJournal,
+  type PavraJournalChange,
+  type PavraSpacePage,
 } from "@t3tools/contracts/pavraJournal";
 import type {
   PavraMemoryCommandInput,
@@ -38,6 +39,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
@@ -47,7 +49,7 @@ import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
-import { ToastProvider } from "~/components/ui/toast";
+import { ToastProvider, toastManager } from "~/components/ui/toast";
 import { environmentCatalog } from "~/connection/catalog";
 import { connectionAtomRuntime } from "~/connection/runtime";
 import "~/index.css";
@@ -135,6 +137,8 @@ function makeSession(overrides?: Partial<AssistantSession>): AssistantSession {
     ...overrides,
   };
 }
+
+const isValidJournalUpdate = Schema.is(PavraJournalUpdate);
 
 function createHarness(options: {
   readonly threadId?: ThreadId;
@@ -241,8 +245,17 @@ function createHarness(options: {
               }),
           ),
         ),
-      [WS_METHODS.pavraUpdateJournal]: (req: { readonly change: PavraJournalChange }) =>
+      [WS_METHODS.pavraUpdateJournal]: (req: {
+        readonly threadId: ThreadId;
+        readonly revision: string;
+        readonly change: PavraJournalChange;
+      }) =>
         Effect.promise(async () => {
+          // Validate against the real PavraJournalUpdate schema (including 64-hex revision!)
+          // so invalid client payloads like revision:"0" always fail in tests just like on server.
+          if (req.change.action === "visitFeed" && !isValidJournalUpdate(req)) {
+            throw new Error("Invalid PavraJournalUpdate payload for visitFeed");
+          }
           const next = options.journalHandler
             ? await options.journalHandler(req.change)
             : options.initialJournal!;
@@ -2223,6 +2236,7 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         },
       });
       const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      const toastSpy = vi.spyOn(toastManager, "add");
       try {
         await using _wsScreen = await render(
           <RegistryContext value={registry}>
@@ -2247,7 +2261,7 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         // Opening Chat must NOT send visitFeed
         expect(journalChanges.some((c) => c.action === "visitFeed")).toBe(false);
 
-        // Switching to Feed sends explicit visitFeed ONCE and renders synthetic starter without clickable source button
+        // Switching to Feed sends explicit visitFeed ONCE (with valid 64-hex revision!) and renders synthetic starter without clickable source button
         await page.getByRole("button", { name: "Activity feed" }).click();
         await expect
           .element(page.getByText("Shape your daily Feed instructions").last())
@@ -2260,21 +2274,43 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         );
         expect(cardTitleButtons).toHaveLength(0);
 
-        // Start chat on an Idea -> activateIdea starts -> downgrade pavraMuse -> reject activation -> NO error toast
+        // Start chat on an Idea -> activateIdea starts -> downgrade pavraMuse -> reject activation -> ZERO error toasts emitted
+        toastSpy.mockClear();
         await page.getByRole("button", { name: "Ideas" }).click();
         await expect.element(page.getByText("Build a garden sensor")).toBeVisible();
         await page.getByRole("button", { name: "Start chat" }).first().click();
         await expect.poll(() => journalChanges.some((c) => c.action === "activateIdea")).toBe(true);
         setMuseSupported(false);
         rejectActivation?.();
+        await activationGate.catch(() => {});
         await Promise.resolve();
         await Promise.resolve();
+        await Promise.resolve();
+        expect(toastSpy.mock.calls.filter(([payload]) => payload?.type === "error")).toHaveLength(
+          0,
+        );
+
+        // Positive control: with pavraMuse still enabled, rejecting activateIdea DOES record an error toast
+        setMuseSupported(true);
+        const controlGate = Promise.reject(new Error("ordinary activation error"));
+        void controlGate.catch(() => {});
+        rejectActivation = undefined;
+        await page.getByRole("button", { name: "Ideas" }).click();
+        await expect.element(page.getByText("Build a garden sensor")).toBeVisible();
+        await page.getByRole("button", { name: "Start chat" }).first().click();
         await expect
-          .element(
-            page.getByText("Could not save. Check for changes on another device and try again."),
+          .poll(
+            () =>
+              toastSpy.mock.calls.filter(
+                ([payload]) =>
+                  payload?.type === "error" &&
+                  payload?.title ===
+                    "Could not save. Check for changes on another device and try again.",
+              ).length,
           )
-          .not.toBeInTheDocument();
+          .toBe(1);
       } finally {
+        toastSpy.mockRestore();
         focusSpy.mockRestore();
       }
     }
@@ -2607,6 +2643,66 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       } finally {
         focusSpy.mockRestore();
       }
+    }
+
+    // 5. Round 6 P2-3: Binary Library files (e.g. PNG returning readOnly:true) must open read-only with NO Edit button
+    {
+      let writeCount = 0;
+      const { registry } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        liveServerConfig: true,
+        memoryHandler: (input) => {
+          if (input.action === "listLibraryFiles") {
+            return {
+              kind: "libraryFiles",
+              dir: "",
+              entries: [
+                {
+                  path: "photo.png",
+                  name: "photo.png",
+                  kind: "file",
+                  sizeBytes: 69,
+                  updatedAt: ISO,
+                  extension: "png",
+                  readOnly: true,
+                },
+              ],
+              total: 1,
+              truncated: false,
+            };
+          }
+          if (input.action === "readLibraryFile") {
+            return {
+              kind: "libraryFileContent",
+              path: input.path,
+              content: "",
+              revision: "c".repeat(64),
+              sizeBytes: 69,
+              updatedAt: ISO,
+              truncated: false,
+              readOnly: true,
+            };
+          }
+          if (input.action === "writeLibraryFile") {
+            writeCount += 1;
+          }
+          return { kind: "libraryFiles", dir: "", entries: [], total: 0, truncated: false };
+        },
+      });
+      await using _binScreen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantLibraryBrowser
+              session={makeSession()}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /photo\.png/ }).click();
+      await expect.element(page.getByRole("button", { name: "Close" }).first()).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+      expect(writeCount).toBe(0);
     }
   });
 });

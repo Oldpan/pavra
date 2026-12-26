@@ -21,6 +21,7 @@ import {
   StoredEditorialProvenanceSchema,
   type StoredEditorialProvenance,
 } from "./feedTasteStore.ts";
+import { conversationFile } from "./journalStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -273,6 +274,29 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           return readRaw();
         }
         if (convSequence >= pending.expectedConvSequence) {
+          const addedFeedIds = pending.addedFeedIds ?? [];
+          const addedIdeaIds = pending.addedIdeaIds ?? [];
+          const stagedIds = [...addedFeedIds, ...addedIdeaIds];
+          if (stagedIds.length > 0) {
+            // Verify at least one staged item actually persisted into the live conversation
+            // (feed, ideas, or ignored if user already dismissed it) so a pre-commit crash
+            // followed by an unrelated preference edit NEVER charges a phantom edition or
+            // records phantom taste metadata!
+            const liveConv = await conversationFile(
+              stateDir,
+              binding,
+              threadId ?? binding.threadId,
+            ).read();
+            const liveIds = new Set<string>([
+              ...liveConv.feed.map((item) => item.id),
+              ...liveConv.ideas.map((item) => item.id),
+              ...liveConv.ignored,
+            ]);
+            if (!stagedIds.some((id) => liveIds.has(id))) {
+              await clearPendingEdition();
+              return readRaw();
+            }
+          }
           const current = await readRaw();
           const alreadyRecorded = current.editions.some(
             (e) =>
@@ -297,8 +321,6 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           // Also recover staged edition kinds & editorial provenance into feed-taste sidecar
           // BEFORE clearing the pending marker so a crash between conversation save and taste write
           // NEVER permanently drops Forget provenance links!
-          const addedFeedIds = pending.addedFeedIds ?? [];
-          const addedIdeaIds = pending.addedIdeaIds ?? [];
           const incomingLinks = pending.editorialLinks ?? [];
           if (addedFeedIds.length > 0 || addedIdeaIds.length > 0 || incomingLinks.length > 0) {
             const tasteStore = feedTasteFile(stateDir, binding, threadId ?? binding.threadId);

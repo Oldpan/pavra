@@ -235,6 +235,7 @@ function AuthorizedLibraryBrowser({
           revision: outcome.value.revision,
           readOnly:
             target.readOnly === true ||
+            outcome.value.readOnly === true ||
             isReservedStandingLibraryPath(outcome.value.path) ||
             outcome.value.truncated,
           truncated: outcome.value.truncated,
@@ -281,7 +282,8 @@ function AuthorizedLibraryBrowser({
         content: outcome.value.content,
         draft: outcome.value.content,
         revision: outcome.value.revision,
-        readOnly: entry.readOnly === true || outcome.value.truncated,
+        readOnly:
+          entry.readOnly === true || outcome.value.readOnly === true || outcome.value.truncated,
         truncated: outcome.value.truncated,
         editing: false,
         conflict: false,
@@ -337,7 +339,8 @@ function AuthorizedLibraryBrowser({
     });
     setBusy(false);
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
-      const nextReadOnly = openedFile.readOnly || outcome.value.truncated;
+      const nextReadOnly =
+        openedFile.readOnly || outcome.value.readOnly === true || outcome.value.truncated;
       setOpenedFile({
         ...openedFile,
         content: outcome.value.content,

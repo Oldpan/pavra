@@ -148,6 +148,27 @@ export function sideChatProjectId(binding: Pick<Binding, "id">, threadId: Thread
   );
 }
 
+const sideChatHomeLocks = new Map<string, Promise<void>>();
+
+async function withSideChatOwnerLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = sideChatHomeLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  sideChatHomeLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (sideChatHomeLocks.get(key) === chained) {
+      sideChatHomeLocks.delete(key);
+    }
+  }
+}
+
 export async function sideChatHome(
   stateDir: string,
   binding: Pick<Binding, "id">,
@@ -161,9 +182,75 @@ export async function sideChatHome(
   const root = NodePath.join(stateDir, "pavra");
   const chats = NodePath.join(root, "side-chats");
   const owner = NodePath.join(chats, binding.id);
-  const directory = NodePath.join(owner, id);
-  for (const path of [root, chats, owner, directory]) await ensureLocalDirectory(path, create);
-  return directory;
+
+  return withSideChatOwnerLock(owner, async () => {
+    const legacyDirectory = NodePath.join(owner, id);
+    const isolatedSuffix = NodeCrypto.createHash("sha256")
+      .update(threadId)
+      .digest("hex")
+      .slice(0, 12);
+    const isolatedDirectory = NodePath.join(owner, `${id}-${isolatedSuffix}`);
+
+    // 1. If an isolated collision-proof directory already exists for this exact threadId, keep using it.
+    let useIsolated = false;
+    try {
+      const isoStat = await NodeFSP.lstat(isolatedDirectory);
+      if (isoStat.isDirectory()) {
+        useIsolated = true;
+      }
+    } catch (cause) {
+      if (!isMissingFileError(cause)) throw cause;
+    }
+
+    // 2. Check existing directory entries under `owner` for a case-colliding sibling with different casing.
+    let exactLegacyExists = false;
+    if (!useIsolated) {
+      try {
+        const entries = await NodeFSP.readdir(owner, { encoding: "utf8" });
+        const lowerId = id.toLowerCase();
+        for (const entry of entries) {
+          if (entry === id) {
+            exactLegacyExists = true;
+          } else if (entry.toLowerCase() === lowerId) {
+            useIsolated = true;
+          }
+        }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
+    }
+
+    // 3. Also inspect registered workspace chats (best-effort) so if two legacy case variants exist
+    // in `workspaces/<bindingId>.json`, any later sibling deterministically gets its own isolated
+    // directory even if called before the first sibling creates its directory.
+    if (!useIsolated && !exactLegacyExists) {
+      try {
+        const rawWs = await readPrivateFile(workspacePaths(stateDir, binding.id).file, {
+          maxBytes: 2 * 1024 * 1024,
+        });
+        const parsed = JSON.parse(rawWs) as {
+          readonly chats?: ReadonlyArray<{ readonly threadId?: unknown }>;
+        };
+        if (Array.isArray(parsed.chats)) {
+          const lowerTid = threadId.toLowerCase();
+          for (const chat of parsed.chats) {
+            if (typeof chat?.threadId !== "string") continue;
+            if (chat.threadId === threadId) break;
+            if (chat.threadId.toLowerCase() === lowerTid) {
+              useIsolated = true;
+              break;
+            }
+          }
+        }
+      } catch {
+        // Ignore missing/unreadable workspace file; disk-entry collision check still governs.
+      }
+    }
+
+    const directory = useIsolated ? isolatedDirectory : legacyDirectory;
+    for (const path of [root, chats, owner, directory]) await ensureLocalDirectory(path, create);
+    return directory;
+  });
 }
 
 const HEX_64 = /^[a-f0-9]{64}$/;

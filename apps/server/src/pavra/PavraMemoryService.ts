@@ -403,23 +403,32 @@ export const make = Effect.gen(function* () {
     // Reconcile disk sequentially BEFORE reading MEMORY.md so external edits and exclusion
     // scrubbing complete prior to snapshot reads (zero parallel read/write race).
     const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
-    const [disk, claimsStore, exclusionsStore, retrievalLoaded, retrievalHealth, indexStats] =
-      yield* files(() =>
-        Promise.all([
-          store.readDiskMemory(binding),
-          store.readClaims(binding.id),
-          store.readExclusions(binding.id),
-          store.readRetrievalConfigSafe(binding.id),
-          store.readRetrievalHealth(binding.id),
-          memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
-        ]),
-      );
+    const [
+      disk,
+      claimsStore,
+      claimMetaEntries,
+      exclusionsStore,
+      retrievalLoaded,
+      retrievalHealth,
+      indexStats,
+    ] = yield* files(() =>
+      Promise.all([
+        store.readDiskMemory(binding),
+        store.readClaims(binding.id),
+        store.readClaimMetaEntries(binding.id),
+        store.readExclusions(binding.id),
+        store.readRetrievalConfigSafe(binding.id),
+        store.readRetrievalHealth(binding.id),
+        memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
+      ]),
+    );
     const exclusions = buildExclusionLookup(exclusionsStore);
     const exclusionFilteredContent = filterExcludedMemoryLines(disk.content, exclusions).content;
     const filteredContent = filterExpiredClaimLines(
       exclusionFilteredContent,
       claimsStore.claims,
       nowMs,
+      claimMetaEntries,
     ).content;
     const projectedClaims = claimsStore.claims
       .filter((c) => c.status !== "forgotten" && !isClaimExcluded(c, exclusions))
@@ -959,10 +968,10 @@ export const make = Effect.gen(function* () {
           chatPinStore(stateDir).read(binding.id),
         ]),
       );
-      const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+      const deletedSet = new Set(pinState.deletedThreadIds);
       const authorizedSideThreadIds: ThreadId[] = [];
       for (const chat of workspace.chats) {
-        if (chat.archived || deletedLower.has(chat.threadId.toLowerCase())) continue;
+        if (chat.archived || deletedSet.has(chat.threadId)) continue;
         const owned = yield* assistant
           .resolvePersonalConversation(chat.threadId)
           .pipe(Effect.orElseSucceed(() => null));
@@ -1177,13 +1186,12 @@ export const make = Effect.gen(function* () {
 
       // Final live check after unlocked I/O: reauthorize against current binding, live tombstones,
       // live shell/project ownership, registered chats, archive policy, AND per-origin-thread
-      // Forget exclusions (propagating run-level & boundary-provenance exclusion across both halves!).
+      // Forget exclusions — ALWAYS reading live exclusions AFTER async side ownership resolves!
       const { binding: liveBinding } = yield* resolvePersonal(input.threadId);
-      const [liveWorkspace, livePinState, liveExclusionsStore] = yield* files(() =>
+      const [liveWorkspace, livePinState] = yield* files(() =>
         Promise.all([
           assistantWorkspaceStore(stateDir).read(liveBinding),
           chatPinStore(stateDir).read(liveBinding.id),
-          store.readExclusions(liveBinding.id),
         ]),
       );
       const liveDeletedSet = new Set(livePinState.deletedThreadIds);
@@ -1208,6 +1216,9 @@ export const make = Effect.gen(function* () {
           liveSideVerified.set(tid, { ok: true, archived: owned.archived });
         }
       }
+      // Read exclusions AFTER all async ownership verifications complete so any Forget completed
+      // during side authorization immediately suppresses both halves before hits are emitted!
+      const liveExclusionsStore = yield* files(() => store.readExclusions(liveBinding.id));
 
       const lookupByOrigin = new Map<string, ReturnType<typeof buildExclusionLookup>>();
       const getOriginLookup = (tid: ThreadId) => {
@@ -1552,6 +1563,69 @@ export const make = Effect.gen(function* () {
             if (!input.query?.trim() && !input.claimId && !input.sourceHandle?.trim()) {
               return yield* failed("Provide a search term, memory item, or source to forget.");
             }
+            const services = yield* Effect.context<never>();
+            const runWithServices = Effect.runPromiseWith(services);
+            const verifyChatMessage = (targetThreadId: ThreadId, targetMessageId: string) =>
+              runWithServices(
+                Effect.gen(function* () {
+                  let beforePosition = Number.POSITIVE_INFINITY;
+                  let scannedCount = 0;
+                  const maxScan = 2_000;
+                  const pageLimit = 200;
+                  type MsgEntry = { readonly messageId: string; readonly runId: string | null };
+                  const allRows: MsgEntry[] = [];
+                  let matched: MsgEntry | null = null;
+                  while (scannedCount < maxScan) {
+                    const pageResult = yield* threads
+                      .getTimelinePage(targetThreadId, {
+                        beforePosition,
+                        limit: pageLimit,
+                        view: "messages",
+                      })
+                      .pipe(Effect.result);
+                    if (pageResult._tag === "Failure") break;
+                    const page = pageResult.success;
+                    if (page.items.length === 0) break;
+                    for (const row of page.items) {
+                      const item = row.item;
+                      if (item.type !== "user_message" && item.type !== "assistant_message") {
+                        continue;
+                      }
+                      const entry: MsgEntry = {
+                        messageId: item.messageId,
+                        runId: item.runId ?? null,
+                      };
+                      allRows.push(entry);
+                      if (item.messageId === targetMessageId) {
+                        matched = entry;
+                      }
+                    }
+                    scannedCount += page.items.length;
+                    if (matched && (!matched.runId || !page.hasEarlier)) break;
+                    if (!page.hasEarlier) break;
+                    const minPos = page.items.reduce(
+                      (min, row) => (row.position < min ? row.position : min),
+                      Number.POSITIVE_INFINITY,
+                    );
+                    if (!Number.isFinite(minPos) || minPos === beforePosition) break;
+                    beforePosition = minPos;
+                  }
+                  if (!matched) return { exists: false } as const;
+                  const pairedHandles = new Set<string>([
+                    `message:${targetThreadId}:${matched.messageId}`,
+                    `chat:${targetThreadId}:${matched.messageId}`,
+                  ]);
+                  if (matched.runId) {
+                    for (const row of allRows) {
+                      if (row.runId === matched.runId) {
+                        pairedHandles.add(`message:${targetThreadId}:${row.messageId}`);
+                        pairedHandles.add(`chat:${targetThreadId}:${row.messageId}`);
+                      }
+                    }
+                  }
+                  return { exists: true, pairedHandles: Array.from(pairedHandles) } as const;
+                }),
+              );
             const storedPlan = yield* files(() =>
               buildForgetPlan({
                 stateDir,
@@ -1560,6 +1634,7 @@ export const make = Effect.gen(function* () {
                 ...(input.query ? { query: input.query } : {}),
                 ...(input.claimId ? { claimId: input.claimId } : {}),
                 ...(input.sourceHandle ? { sourceHandle: input.sourceHandle } : {}),
+                verifyChatMessage,
                 nowIso,
               }),
             );
@@ -1672,8 +1747,12 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "listIdentityFiles": {
-            const [exclusionsStore, claimsStore] = yield* files(() =>
-              Promise.all([store.readExclusions(binding.id), store.readClaims(binding.id)]),
+            const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
+              Promise.all([
+                store.readExclusions(binding.id),
+                store.readClaims(binding.id),
+                store.readClaimMetaEntries(binding.id),
+              ]),
             );
             const exclusions = buildExclusionLookup(exclusionsStore);
             const list = yield* files(() =>
@@ -1682,14 +1761,19 @@ export const make = Effect.gen(function* () {
                 binding,
                 exclusions,
                 claims: claimsStore.claims,
+                claimMetaEntries,
                 nowMs,
               }),
             );
             return { kind: "identityFiles" as const, files: list };
           }
           case "readIdentityFile": {
-            const [exclusionsStore, claimsStore] = yield* files(() =>
-              Promise.all([store.readExclusions(binding.id), store.readClaims(binding.id)]),
+            const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
+              Promise.all([
+                store.readExclusions(binding.id),
+                store.readClaims(binding.id),
+                store.readClaimMetaEntries(binding.id),
+              ]),
             );
             const exclusions = buildExclusionLookup(exclusionsStore);
             const detail = yield* files(() =>
@@ -1699,17 +1783,45 @@ export const make = Effect.gen(function* () {
                 fileName: input.fileName,
                 exclusions,
                 claims: claimsStore.claims,
+                claimMetaEntries,
                 nowMs,
               }),
             );
             return { kind: "identityFile" as const, file: detail };
           }
           case "saveIdentityFile": {
-            const [exclusionsStore, claimsStore] = yield* files(() =>
-              Promise.all([store.readExclusions(binding.id), store.readClaims(binding.id)]),
+            const [exclusionsStore, claimsStore, claimMetaEntries] = yield* files(() =>
+              Promise.all([
+                store.readExclusions(binding.id),
+                store.readClaims(binding.id),
+                store.readClaimMetaEntries(binding.id),
+              ]),
             );
             const exclusions = buildExclusionLookup(exclusionsStore);
             if (input.fileName === "MEMORY.md") {
+              const currentDetail = yield* files(() =>
+                readStandingIdentityFile({
+                  stateDir,
+                  binding,
+                  fileName: "MEMORY.md",
+                  exclusions,
+                  claims: claimsStore.claims,
+                  claimMetaEntries,
+                  nowMs,
+                }),
+              );
+              if (input.baseRevision !== currentDetail.revision) {
+                return {
+                  kind: "identityFileSaved" as const,
+                  file: currentDetail,
+                  conflict: true,
+                };
+              }
+              if (currentDetail.truncated === true) {
+                return yield* failed(
+                  "MEMORY.md exceeds the safe in-place edit limit and is read-only.",
+                );
+              }
               const outcome = yield* files(() =>
                 store.commitMemoryWrite({
                   binding,
@@ -1730,6 +1842,7 @@ export const make = Effect.gen(function* () {
                   fileName: "MEMORY.md",
                   exclusions,
                   claims: claimsStore.claims,
+                  claimMetaEntries,
                   nowMs,
                 }),
               );
@@ -1913,9 +2026,9 @@ export const make = Effect.gen(function* () {
           ]),
         ).pipe(Effect.orElseSucceed(() => [null, null] as const));
         if (workspace && pinState) {
-          const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+          const deletedSet = new Set(pinState.deletedThreadIds);
           for (const chat of workspace.chats) {
-            if (chat.archived || deletedLower.has(chat.threadId.toLowerCase())) continue;
+            if (chat.archived || deletedSet.has(chat.threadId)) continue;
             const owned = yield* assistant
               .resolvePersonalConversation(chat.threadId)
               .pipe(Effect.orElseSucceed(() => null));
@@ -2051,9 +2164,9 @@ export const make = Effect.gen(function* () {
           ]),
         ).pipe(Effect.orElseSucceed(() => [null, null] as const));
         if (workspace && pinState) {
-          const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+          const deletedSet = new Set(pinState.deletedThreadIds);
           for (const chat of workspace.chats) {
-            if (chat.archived || deletedLower.has(chat.threadId.toLowerCase())) continue;
+            if (chat.archived || deletedSet.has(chat.threadId)) continue;
             const owned = yield* assistant
               .resolvePersonalConversation(chat.threadId)
               .pipe(Effect.orElseSucceed(() => null));
@@ -2198,9 +2311,9 @@ export const make = Effect.gen(function* () {
       ]),
     ).pipe(Effect.orElseSucceed(() => [null, null, null] as const));
     if (!workspace || !pinState || !exclusionsStore) return;
-    const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+    const deletedSet = new Set(pinState.deletedThreadIds);
     const activeSides = workspace.chats.filter(
-      (chat) => !chat.archived && !deletedLower.has(chat.threadId.toLowerCase()),
+      (chat) => !chat.archived && !deletedSet.has(chat.threadId),
     );
     if (activeSides.length === 0) return;
 
@@ -2278,9 +2391,8 @@ export const make = Effect.gen(function* () {
               conversationFile(stateDir, binding, chat.threadId).read(),
               store.readExclusions(binding.id),
             ]);
-            const lower = chat.threadId.toLowerCase();
-            if (livePin.deletedThreadIds.some((id) => id.toLowerCase() === lower)) return false;
-            const liveChat = liveWs.chats.find((c) => c.threadId.toLowerCase() === lower);
+            if (livePin.deletedThreadIds.includes(chat.threadId)) return false;
+            const liveChat = liveWs.chats.find((c) => c.threadId === chat.threadId);
             if (!liveChat || liveChat.archived) return false;
             if (!liveConv.preferences.autoNotes) return false;
             const liveAfterMs = liveConv.notesAfter

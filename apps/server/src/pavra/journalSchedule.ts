@@ -24,6 +24,7 @@ import {
   digestBatch,
   eligibleExchanges,
   regenerateDigestBatch,
+  sanitizeSavedExcerptForEditorial,
   topicBatch,
   type Exchange,
 } from "./journalDigest.ts";
@@ -417,8 +418,14 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             })
           : [];
         const activeGoalTitles = activeGoals
-          .map((g) => filterExcludedMemoryLines(g.title, initialExclusions).content.trim())
-          .filter(Boolean)
+          .map((g) => {
+            const exclusionClean = filterExcludedMemoryLines(
+              g.title,
+              initialExclusions,
+            ).content.trim();
+            return sanitizeSavedExcerptForEditorial(exclusionClean);
+          })
+          .filter((title): title is string => title !== null)
           .slice(0, 6);
         const guidance = buildFeedGuidanceBlock({
           feedBriefText: storedBrief.text,
@@ -530,42 +537,53 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           (manualRegenerate || visitEditionStale || scheduledSlotDue
             ? before.preferences.autoBriefs && !!shell.latestRunId
             : (before.preferences.autoNotes ||
-                (before.preferences.autoBriefs && feedDeliveryAllowed)) &&
+                (before.preferences.autoBriefs && (feedDeliveryAllowed || urgentOnlyMode))) &&
               !shell.activeRunId &&
               nowMs >= eligibleAt &&
               !!shell.latestRunId &&
               (!before.processedAt || idleSince(shell) > Date.parse(before.processedAt)));
         const pairs = readMessages ? yield* input.recent(id) : [];
+        // Re-read pause and exclusions AFTER collecting recent messages so any Forget or Pause
+        // completed during `recent()` NEVER reaches private-note or editorial writer prompts!
+        const postRecentPaused = yield* file(() => readMemoryPaused(stateDir, binding.id));
+        const postRecentExclusionsStore = yield* file(() =>
+          versionStore.readExclusions(binding.id),
+        );
+        const postRecentExclusions = buildExclusionLookup(postRecentExclusionsStore, id);
         const through = pairs.at(-1)?.answer.updatedAt;
         const process =
+          !postRecentPaused &&
           !!through &&
           (!before.processedAt || Date.parse(through) > Date.parse(before.processedAt));
         const fresh = process
-          ? eligibleExchanges(before, pairs, pausedRanges, initialExclusions)
+          ? eligibleExchanges(before, pairs, pausedRanges, postRecentExclusions)
           : [];
         // Muse 04 §4 strict separation:
         // Stage 1 extracts private notes only (never emits Feed/Ideas from raw transcripts);
         // Stage 2 generates editorial Feed & Ideas solely from anonymized taste themes + guidance.
         const notesBatch =
-          before.preferences.autoNotes && fresh.length > 0
+          !postRecentPaused && before.preferences.autoNotes && fresh.length > 0
             ? digestBatch(before, fresh, started - idleMs, null, {
                 notesOnly: true,
-                exclusions: initialExclusions,
+                exclusions: postRecentExclusions,
               })
             : null;
         const editorialBatch =
+          !postRecentPaused &&
           (feedDeliveryAllowed || urgentOnlyMode) &&
           before.preferences.autoBriefs &&
           fresh.length > 0
             ? digestBatch(before, fresh, started - idleMs, guidance, {
                 feedOnly: true,
                 activeGoalTitles,
-                exclusions: initialExclusions,
+                exclusions: postRecentExclusions,
               })
             : null;
         const regenBatch =
-          (manualRegenerate || visitEditionStale || scheduledSlotDue) && !editorialBatch
-            ? regenerateDigestBatch(before, pairs, guidance, pausedRanges, initialExclusions, {
+          !postRecentPaused &&
+          (manualRegenerate || visitEditionStale || scheduledSlotDue) &&
+          !editorialBatch
+            ? regenerateDigestBatch(before, pairs, guidance, pausedRanges, postRecentExclusions, {
                 activeGoalTitles,
               })
             : null;
@@ -675,36 +693,52 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   return { next: latest, feedChanged: false, blockedByCadence: true } as const;
                 }
               }
-              const next = apply(latest, liveExclusions, livePolicy);
-              const feedChanged = didFeedOrIdeasChange(latest, next);
-              if (next === latest) {
+              const rawNext = apply(latest, liveExclusions, livePolicy);
+              if (rawNext === latest) {
                 return { next: latest, feedChanged: false, blockedByCadence: false } as const;
               }
 
               const priorFeedIds = new Set(latest.feed.map((item) => item.id));
               const priorIdeaIds = new Set(latest.ideas.map((item) => item.id));
-              const addedFeedItems = next.feed.filter((item) => !priorFeedIds.has(item.id));
-              const addedIdeaItems = next.ideas.filter((item) => !priorIdeaIds.has(item.id));
-              const addedFeedIds = addedFeedItems.map((item) => item.id);
-              const addedIdeaIds = addedIdeaItems.map((item) => item.id);
-              const deliveredCount = addedFeedIds.length + addedIdeaIds.length;
-              // When regular edition budget is exhausted, reject publication unless the newly
-              // added items genuinely address an urgent signal (never spend an urgent slot on an
-              // unrelated space/news/routine brief)!
+              let next = rawNext;
+              let addedFeedItems = next.feed.filter((item) => !priorFeedIds.has(item.id));
+              let addedIdeaItems = next.ideas.filter((item) => !priorIdeaIds.has(item.id));
+              // When regular edition budget is exhausted, allow ONLY newly added Feed items that
+              // genuinely address an urgent signal (dropping unrelated cards even in a mixed batch,
+              // and never publishing non-urgent Ideas on an urgent-only slot)!
               if (
                 options.proactivePublish &&
                 !manualRegenerate &&
-                deliveredCount > 0 &&
                 urgentOnlyMode &&
-                !addedFeedItems.some(itemMatchesUrgentSignal)
+                addedFeedItems.length + addedIdeaItems.length > 0
               ) {
-                return { next: latest, feedChanged: false, blockedByCadence: true } as const;
+                const urgentAddedFeed = addedFeedItems.filter(itemMatchesUrgentSignal);
+                if (urgentAddedFeed.length === 0) {
+                  return { next: latest, feedChanged: false, blockedByCadence: true } as const;
+                }
+                const urgentIds = new Set(urgentAddedFeed.map((item) => item.id));
+                next = {
+                  ...rawNext,
+                  feed: rawNext.feed.filter(
+                    (item) => priorFeedIds.has(item.id) || urgentIds.has(item.id),
+                  ),
+                  ideas: latest.ideas,
+                };
+                addedFeedItems = urgentAddedFeed;
+                addedIdeaItems = [];
               }
+              const feedChanged = didFeedOrIdeasChange(latest, next);
+              const addedFeedIds = addedFeedItems.map((item) => item.id);
+              const addedIdeaIds = addedIdeaItems.map((item) => item.id);
+              const deliveredCount = addedFeedIds.length + addedIdeaIds.length;
               const editionKind =
                 manualRegenerate || visitEditionStale
                   ? ("adhoc" as const)
                   : editionKindForDate(commitNowIso);
-              const incomingLinks = options.editorialLinks ?? [];
+              const keptDeliveredIds = new Set([...addedFeedIds, ...addedIdeaIds]);
+              const incomingLinks = (options.editorialLinks ?? []).filter((link) =>
+                keptDeliveredIds.has(link.itemId),
+              );
 
               if (options.proactivePublish && deliveredCount > 0) {
                 // Stage crash-recoverable edition accounting + editorial provenance BEFORE
@@ -834,12 +868,36 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               pausedMidFlight = true;
             } else {
               // Stage 1: Private note extraction (never produces Feed/Ideas from raw chat text).
+              // Re-check live exclusions immediately before invoking writer so any Forget right
+              // before dispatch discards or rebuilds stale batches!
               let noteDigests: ReturnType<NonNullable<typeof notesBatch>["match"]> | undefined;
               if (notesBatch) {
-                if (writerBudget > 0) writerBudget--;
-                const rawNotes = yield* input.writer.write(binding.projectId, notesBatch.prompt);
-                if (rawNotes === null) modelUnavailable = true;
-                noteDigests = notesBatch.match(rawNotes);
+                const preNotesExcl = buildExclusionLookup(
+                  yield* file(() => versionStore.readExclusions(binding.id)),
+                  id,
+                );
+                const liveFreshForNotes = eligibleExchanges(
+                  before,
+                  fresh,
+                  pausedRanges,
+                  preNotesExcl,
+                );
+                const liveNotesBatch =
+                  liveFreshForNotes.length > 0
+                    ? digestBatch(before, liveFreshForNotes, started - idleMs, null, {
+                        notesOnly: true,
+                        exclusions: preNotesExcl,
+                      })
+                    : null;
+                if (liveNotesBatch) {
+                  if (writerBudget > 0) writerBudget--;
+                  const rawNotes = yield* input.writer.write(
+                    binding.projectId,
+                    liveNotesBatch.prompt,
+                  );
+                  if (rawNotes === null) modelUnavailable = true;
+                  noteDigests = liveNotesBatch.match(rawNotes);
+                }
               }
               const notesFinishedAt = DateTime.formatIso(yield* DateTime.now);
               const notesCommitted = yield* commit(
@@ -858,50 +916,96 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               }
 
               // Stage 2: Editorial Feed & Ideas synthesis from anonymized taste summary ONLY.
-              if (!notesOnlyDueToCadence && editorialBatch && !pausedMidFlight) {
+              if (
+                (!notesOnlyDueToCadence || urgentOnlyMode) &&
+                editorialBatch &&
+                !pausedMidFlight
+              ) {
                 if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
                   pausedMidFlight = true;
                 } else {
-                  const rawEditorial = yield* input.writer.write(
-                    binding.projectId,
-                    editorialBatch.prompt,
+                  const preEditExcl = buildExclusionLookup(
+                    yield* file(() => versionStore.readExclusions(binding.id)),
+                    id,
                   );
-                  if (rawEditorial === null) modelUnavailable = true;
-                  const editorialDigests = editorialBatch.match(rawEditorial);
-                  const editorialFinishedAt = DateTime.formatIso(yield* DateTime.now);
-                  const collectedLinks: StoredEditorialProvenance[] = [];
-                  const editorialCommitted = yield* commit(
-                    {
-                      checkPaused: true,
-                      proactivePublish: true,
-                      urgent: hasUrgentSignal,
-                      editorialLinks: collectedLinks,
-                    },
-                    (local, liveExclusions, livePolicy) => {
-                      collectedLinks.length = 0;
-                      return appendDigests(
-                        local,
-                        fresh,
-                        editorialDigests,
-                        through,
-                        editorialFinishedAt,
-                        {
+                  const liveFreshForEdit = eligibleExchanges(
+                    before,
+                    fresh,
+                    pausedRanges,
+                    preEditExcl,
+                  );
+                  const liveEditorialBatch =
+                    liveFreshForEdit.length > 0
+                      ? digestBatch(before, liveFreshForEdit, started - idleMs, guidance, {
                           feedOnly: true,
-                          editorialBoundary: true,
-                          exclusions: liveExclusions,
-                          maxTotalItems: livePolicy.maxItemsPerEdition,
-                          onEditorialLink: (link) => collectedLinks.push(link),
-                        },
-                      );
-                    },
-                  );
-                  if (!editorialCommitted) {
-                    if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
-                      pausedMidFlight = true;
+                          activeGoalTitles,
+                          exclusions: preEditExcl,
+                        })
+                      : null;
+                  if (liveEditorialBatch) {
+                    const rawEditorial = yield* input.writer.write(
+                      binding.projectId,
+                      liveEditorialBatch.prompt,
+                    );
+                    if (rawEditorial === null) modelUnavailable = true;
+                    const editorialDigests = liveEditorialBatch.match(rawEditorial);
+                    const editorialFinishedAt = DateTime.formatIso(yield* DateTime.now);
+                    const collectedLinks: StoredEditorialProvenance[] = [];
+                    const editorialCommitted = yield* commit(
+                      {
+                        checkPaused: true,
+                        proactivePublish: true,
+                        urgent: hasUrgentSignal,
+                        editorialLinks: collectedLinks,
+                      },
+                      (local, liveExclusions, livePolicy) => {
+                        collectedLinks.length = 0;
+                        return appendDigests(
+                          local,
+                          liveFreshForEdit,
+                          editorialDigests,
+                          through,
+                          editorialFinishedAt,
+                          {
+                            feedOnly: true,
+                            editorialBoundary: true,
+                            exclusions: liveExclusions,
+                            maxTotalItems: livePolicy.maxItemsPerEdition,
+                            onEditorialLink: (link) => collectedLinks.push(link),
+                          },
+                        );
+                      },
+                    );
+                    if (!editorialCommitted) {
+                      if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+                        pausedMidFlight = true;
+                      }
+                      return;
                     }
-                    return;
+                    if (editorialCommitted.feedChanged) updatedAnything = true;
+                    if (
+                      !manualRegenerate &&
+                      !pausedMidFlight &&
+                      storedBrief.text.trim().length > 0 &&
+                      isWakingEditionSlot(nowIso)
+                    ) {
+                      yield* lock(
+                        Effect.gen(function* () {
+                          const latestBrief = yield* file(briefStore.read);
+                          yield* file(() =>
+                            briefStore.write({
+                              ...latestBrief,
+                              lastScheduledSlot: currentSlotKey,
+                              lastAttemptAt: editorialFinishedAt,
+                              ...(editorialCommitted.feedChanged
+                                ? { lastGeneratedAt: editorialFinishedAt }
+                                : {}),
+                            }),
+                          );
+                        }),
+                      ).pipe(Effect.ignore);
+                    }
                   }
-                  if (editorialCommitted.feedChanged) updatedAnything = true;
                 }
               }
             }
@@ -913,63 +1017,89 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
               pausedMidFlight = true;
             } else {
-              const rawEntries = yield* input.writer.write(binding.projectId, regenBatch.prompt);
-              if (rawEntries === null) modelUnavailable = true;
-              const finishedAt = DateTime.formatIso(yield* DateTime.now);
-              const collectedLinks: StoredEditorialProvenance[] = [];
-              const committed = yield* commit(
-                {
-                  checkPaused: true,
-                  proactivePublish: true,
-                  urgent: false,
-                  editorialLinks: collectedLinks,
-                },
-                (local, liveExclusions, livePolicy) => {
-                  collectedLinks.length = 0;
-                  if (regenBatch.instructionOnly) {
-                    return appendInstructionDigests(
+              const preRegenExcl = buildExclusionLookup(
+                yield* file(() => versionStore.readExclusions(binding.id)),
+                id,
+              );
+              const liveRegenBatch = regenerateDigestBatch(
+                before,
+                pairs,
+                guidance,
+                pausedRanges,
+                preRegenExcl,
+                { activeGoalTitles },
+              );
+              if (liveRegenBatch) {
+                const rawEntries = yield* input.writer.write(
+                  binding.projectId,
+                  liveRegenBatch.prompt,
+                );
+                if (rawEntries === null) modelUnavailable = true;
+                const finishedAt = DateTime.formatIso(yield* DateTime.now);
+                const collectedLinks: StoredEditorialProvenance[] = [];
+                const committed = yield* commit(
+                  {
+                    checkPaused: true,
+                    proactivePublish: true,
+                    urgent: false,
+                    editorialLinks: collectedLinks,
+                  },
+                  (local, liveExclusions, livePolicy) => {
+                    collectedLinks.length = 0;
+                    if (liveRegenBatch.instructionOnly) {
+                      return appendInstructionDigests(
+                        local,
+                        liveRegenBatch.match(rawEntries),
+                        finishedAt,
+                        {
+                          maxTotalItems: livePolicy.maxItemsPerEdition,
+                          exclusions: liveExclusions,
+                        },
+                      );
+                    }
+                    const digests = liveRegenBatch.match(rawEntries);
+                    const regenThrough =
+                      before.processedAt ??
+                      liveRegenBatch.batch.at(-1)?.answer.updatedAt ??
+                      finishedAt;
+                    return appendDigests(
                       local,
-                      regenBatch.match(rawEntries),
+                      liveRegenBatch.batch,
+                      digests,
+                      regenThrough,
                       finishedAt,
                       {
-                        maxTotalItems: livePolicy.maxItemsPerEdition,
+                        feedOnly: true,
+                        editorialBoundary: true,
                         exclusions: liveExclusions,
+                        maxTotalItems: livePolicy.maxItemsPerEdition,
+                        onEditorialLink: (link) => collectedLinks.push(link),
                       },
                     );
-                  }
-                  const digests = regenBatch.match(rawEntries);
-                  const regenThrough =
-                    before.processedAt ?? regenBatch.batch.at(-1)?.answer.updatedAt ?? finishedAt;
-                  return appendDigests(local, regenBatch.batch, digests, regenThrough, finishedAt, {
-                    feedOnly: true,
-                    editorialBoundary: true,
-                    exclusions: liveExclusions,
-                    maxTotalItems: livePolicy.maxItemsPerEdition,
-                    onEditorialLink: (link) => collectedLinks.push(link),
-                  });
-                },
-              );
-              if (committed) {
-                if (committed.feedChanged) updatedAnything = true;
-              } else if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
-                pausedMidFlight = true;
-              }
-              if (scheduledSlotDue && !pausedMidFlight) {
-                yield* lock(
-                  Effect.gen(function* () {
-                    const latestBrief = yield* file(briefStore.read);
-                    yield* file(() =>
-                      briefStore.write({
-                        ...latestBrief,
-                        lastScheduledSlot: currentSlotKey,
-                        lastAttemptAt: finishedAt,
-                        ...(committed && committed.feedChanged
-                          ? { lastGeneratedAt: finishedAt }
-                          : {}),
-                      }),
-                    );
-                  }),
-                ).pipe(Effect.ignore);
+                  },
+                );
+                if (committed) {
+                  if (committed.feedChanged) updatedAnything = true;
+                } else if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+                  pausedMidFlight = true;
+                }
+                if (scheduledSlotDue && !pausedMidFlight) {
+                  yield* lock(
+                    Effect.gen(function* () {
+                      const latestBrief = yield* file(briefStore.read);
+                      yield* file(() =>
+                        briefStore.write({
+                          ...latestBrief,
+                          lastScheduledSlot: currentSlotKey,
+                          lastAttemptAt: finishedAt,
+                          ...(committed && committed.feedChanged
+                            ? { lastGeneratedAt: finishedAt }
+                            : {}),
+                        }),
+                      );
+                    }),
+                  ).pipe(Effect.ignore);
+                }
               }
             }
           }

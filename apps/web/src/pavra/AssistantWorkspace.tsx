@@ -253,7 +253,7 @@ function PersonalWorkspace({
         environmentId: threadRef.environmentId,
         input: {
           threadId: threadRef.threadId,
-          revision: "0",
+          revision: "0".repeat(64),
           change: { action: "visitFeed" },
         },
       });

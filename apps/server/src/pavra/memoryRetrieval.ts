@@ -101,7 +101,50 @@ export interface RetrievalDocument {
   readonly originThreadId?: ThreadId;
   readonly claimKind?: PavraMemoryClaimKind;
   readonly canonicalHandles?: readonly string[];
+  readonly exclusionHandles?: readonly string[];
   readonly excludedTextVariants?: readonly string[];
+}
+
+const MAX_VERIFIED_CHAT_REFS = 2_048;
+const verifiedChatRetrievalRefs = new Map<string, { readonly pairedHandles: readonly string[] }>();
+
+function verifiedChatRefKey(
+  stateDir: string,
+  bindingId: string,
+  threadId: string,
+  messageId: string,
+): string {
+  return `${stateDir}\0${bindingId}\0${threadId}\0${messageId}`;
+}
+
+function recordVerifiedChatRetrievalRef(
+  stateDir: string,
+  bindingId: string,
+  threadId: string,
+  messageId: string,
+  pairedHandles: readonly string[],
+): void {
+  const key = verifiedChatRefKey(stateDir, bindingId, threadId, messageId);
+  if (verifiedChatRetrievalRefs.has(key)) {
+    verifiedChatRetrievalRefs.delete(key);
+  }
+  verifiedChatRetrievalRefs.set(key, { pairedHandles });
+  if (verifiedChatRetrievalRefs.size > MAX_VERIFIED_CHAT_REFS) {
+    const oldest = verifiedChatRetrievalRefs.keys().next().value;
+    if (oldest !== undefined) verifiedChatRetrievalRefs.delete(oldest);
+  }
+}
+
+export function lookupVerifiedChatRetrievalRef(
+  stateDir: string,
+  bindingId: string,
+  threadId: string,
+  messageId: string,
+): { readonly pairedHandles: readonly string[] } | null {
+  return (
+    verifiedChatRetrievalRefs.get(verifiedChatRefKey(stateDir, bindingId, threadId, messageId)) ??
+    null
+  );
 }
 
 export interface RetrievalHit {
@@ -763,6 +806,12 @@ function isDocumentExcluded(doc: RetrievalDocument, exclusions: ExclusionLookup)
       if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle))) return true;
     }
   }
+  if (doc.exclusionHandles) {
+    for (const handle of doc.exclusionHandles) {
+      if (/^memory:L\d+$/u.test(handle)) continue;
+      if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle))) return true;
+    }
+  }
   if (doc.excludedTextVariants) {
     for (const variant of doc.excludedTextVariants) {
       if (exclusions.contentHashes.has(fingerprintMemoryContent(variant))) return true;
@@ -808,7 +857,46 @@ async function filterLiveAuthorizedDocs(input: {
     return { paused: true, invalidated: true, docs: [] };
   }
   try {
-    const liveBinding = await assistantHome(input.stateDir, "personal").readBinding();
+    const isSideCaller =
+      isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
+
+    // 1. Run ALL async binding & side-chat ownership callbacks FIRST so any pause, Forget,
+    // config revocation, or side deletion completed during authorization is ALWAYS observed
+    // by the subsequent authoritative disk reads!
+    if (input.isBindingLive && !(await input.isBindingLive())) {
+      return { paused: false, invalidated: true, docs: [] };
+    }
+    const candidateSideIds = new Set<ThreadId>();
+    if (isSideCaller) candidateSideIds.add(input.callerThreadId);
+    for (const doc of input.docs) {
+      if (
+        doc.originThreadId &&
+        isPavraSideChat(doc.originThreadId) &&
+        doc.originThreadId !== input.binding.threadId
+      ) {
+        candidateSideIds.add(doc.originThreadId);
+      }
+    }
+    const sideLiveOk = new Map<string, boolean>();
+    if (input.isSideThreadLive) {
+      for (const tid of candidateSideIds) {
+        const ok = await input.isSideThreadLive(tid).catch(() => false);
+        sideLiveOk.set(tid, ok);
+      }
+    }
+
+    // 2. AFTER all async ownership callbacks resolve, read pause, live binding, workspace,
+    // tombstones, and exclusions together so no concurrent Pause or Forget can ever slip past!
+    const [pausedNow, liveBinding, workspace, pinState, exclusionsStore] = await Promise.all([
+      readMemoryPaused(input.stateDir, input.binding.id),
+      assistantHome(input.stateDir, "personal").readBinding(),
+      assistantWorkspaceStore(input.stateDir).read(input.binding),
+      chatPinStore(input.stateDir).read(input.binding.id),
+      memoryVersionStore(input.stateDir).readExclusions(input.binding.id),
+    ]);
+    if (pausedNow) {
+      return { paused: true, invalidated: true, docs: [] };
+    }
     if (
       !liveBinding ||
       liveBinding.id !== input.binding.id ||
@@ -816,39 +904,19 @@ async function filterLiveAuthorizedDocs(input: {
     ) {
       return { paused: false, invalidated: true, docs: [] };
     }
-    if (input.isBindingLive && !(await input.isBindingLive())) {
-      return { paused: false, invalidated: true, docs: [] };
-    }
-    // Re-check pause AFTER awaiting isBindingLive so pausing memory during binding authorization
-    // NEVER dispatches an outbound query or returns stale results!
-    if (await readMemoryPaused(input.stateDir, input.binding.id)) {
-      return { paused: true, invalidated: true, docs: [] };
-    }
-    const [workspace, pinState, exclusionsStore] = await Promise.all([
-      assistantWorkspaceStore(input.stateDir).read(input.binding),
-      chatPinStore(input.stateDir).read(input.binding.id),
-      memoryVersionStore(input.stateDir).readExclusions(input.binding.id),
-    ]);
     // Match legacy side chats by exact threadId casing so uppercase/lowercase UUID siblings
     // never collide in isolation or deletion checks.
     const deletedSet = new Set(pinState.deletedThreadIds);
     const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
-    const isSideCaller =
-      isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
-    const sideLiveCache = new Map<string, boolean>();
-    const checkSideLive = async (tid: ThreadId): Promise<boolean> => {
+    const isSideAuthorized = (tid: ThreadId): boolean => {
       if (deletedSet.has(tid)) return false;
       const entry = chatById.get(tid);
       if (!entry) return false;
       if (!isSideCaller && entry.archived) return false;
-      if (!input.isSideThreadLive) return true;
-      const cached = sideLiveCache.get(tid);
-      if (cached !== undefined) return cached;
-      const ok = await input.isSideThreadLive(tid).catch(() => false);
-      sideLiveCache.set(tid, ok);
-      return ok;
+      if (input.isSideThreadLive && sideLiveOk.get(tid) !== true) return false;
+      return true;
     };
-    if (isSideCaller && !(await checkSideLive(input.callerThreadId))) {
+    if (isSideCaller && !isSideAuthorized(input.callerThreadId)) {
       return { paused: false, invalidated: true, docs: [] };
     }
     const lookupCache = new Map<string, ExclusionLookup>();
@@ -868,7 +936,7 @@ async function filterLiveAuthorizedDocs(input: {
         isPavraSideChat(doc.originThreadId) &&
         doc.originThreadId !== input.binding.threadId
       ) {
-        if (!(await checkSideLive(doc.originThreadId))) continue;
+        if (!isSideAuthorized(doc.originThreadId)) continue;
       }
       if (isDocumentExcluded(doc, lookupForOrigin(doc.originThreadId))) continue;
       kept.push(doc);
@@ -1002,7 +1070,8 @@ async function loadScopedMemoryDocuments(input: {
         const rawSynthesis = await readAlignmentSynthesis({ stateDir, binding, exclusions });
         const synthesis = rawSynthesis
           ? redactSafe(
-              filterExpiredClaimLines(rawSynthesis, claimsForStatus.claims, nowMs).content,
+              filterExpiredClaimLines(rawSynthesis, claimsForStatus.claims, nowMs, claimMetaEntries)
+                .content,
             ).trim()
           : "";
         if (synthesis) {
@@ -1353,6 +1422,17 @@ async function loadScopedMemoryDocuments(input: {
       if (anyHalfExcluded) {
         continue;
       }
+      const ownHandles = [
+        `chat:${snippet.threadId}:${snippet.messageId}`,
+        `message:${snippet.threadId}:${snippet.messageId}`,
+      ];
+      recordVerifiedChatRetrievalRef(
+        stateDir,
+        binding.id,
+        snippet.threadId,
+        snippet.messageId,
+        pairedHandles,
+      );
       docs.push({
         ref: `chat:${snippet.threadId}:${snippet.messageId}`,
         sourceKind: "chat_history",
@@ -1361,7 +1441,8 @@ async function loadScopedMemoryDocuments(input: {
         speaker: snippet.role === "user" ? "user" : "observed",
         salience: "low",
         originThreadId: snippet.threadId,
-        canonicalHandles: pairedHandles,
+        canonicalHandles: ownHandles,
+        exclusionHandles: pairedHandles,
         excludedTextVariants: pairedTextVariants,
       });
     }
@@ -1401,13 +1482,31 @@ async function ensureIndexedEmbeddings(input: {
   const indexStore = memoryEmbeddingIndexStore(input.stateDir);
   const modelKey = buildEmbeddingModelKey(input.endpoint.baseUrl, input.endpoint.model);
 
+  const sideOriginIds = new Set<ThreadId>(
+    input.docs
+      .map((d) => d.originThreadId)
+      .filter(
+        (tid): tid is ThreadId =>
+          tid !== undefined && isPavraSideChat(tid) && tid !== input.binding.threadId,
+      ),
+  );
+
   const isFenceValid = async (): Promise<boolean> => {
-    if (await readMemoryPaused(input.stateDir, bindingId)) return false;
-    const epoch = await readExclusionEpoch(input.stateDir, bindingId);
+    // Always await async binding authorization FIRST so any pause, Forget, disable, or side
+    // deletion completed during `isBindingLive` is observed immediately by the state checks below!
+    if (input.isBindingLive && !(await input.isBindingLive())) return false;
+    const [pausedNow, epoch, sideEpochs, { config, corrupted }, pinState] = await Promise.all([
+      readMemoryPaused(input.stateDir, bindingId),
+      readExclusionEpoch(input.stateDir, bindingId),
+      readSideExclusionEpochsMap(input.stateDir, bindingId),
+      store.readRetrievalConfigSafe(bindingId),
+      chatPinStore(input.stateDir)
+        .read(bindingId)
+        .catch(() => null),
+    ]);
+    if (pausedNow) return false;
     if (epoch !== input.expectedExclusionEpoch) return false;
-    const sideEpochs = await readSideExclusionEpochsMap(input.stateDir, bindingId);
     if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return false;
-    const { config, corrupted } = await store.readRetrievalConfigSafe(bindingId);
     if (
       corrupted ||
       (config.configRevision ?? 0) !== input.expectedConfigRevision ||
@@ -1415,7 +1514,13 @@ async function ensureIndexedEmbeddings(input: {
     ) {
       return false;
     }
-    if (input.isBindingLive && !(await input.isBindingLive())) return false;
+    if (sideOriginIds.size > 0) {
+      if (!pinState) return false;
+      const deletedSet = new Set(pinState.deletedThreadIds);
+      for (const tid of sideOriginIds) {
+        if (deletedSet.has(tid)) return false;
+      }
+    }
     return true;
   };
 
@@ -2309,7 +2414,26 @@ export async function getScopedMemoryRef(input: {
       };
     }
     try {
-      const liveBinding = await assistantHome(input.stateDir, "personal").readBinding();
+      const checkOrigin = originThreadId ?? input.threadId;
+      const isSideOrigin = isPavraSideChat(checkOrigin) && checkOrigin !== input.binding.threadId;
+
+      // Always await async ownership callbacks FIRST so pausing memory, forgetting, or deleting
+      // the side chat during authorization is immediately reflected in the final reads below!
+      if (input.isBindingLive && !(await input.isBindingLive())) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
+      if (isSideOrigin && input.isSideThreadLive && !(await input.isSideThreadLive(checkOrigin))) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
+
+      const [pausedNow, liveBinding, liveExclusionsStore] = await Promise.all([
+        readMemoryPaused(input.stateDir, input.binding.id),
+        assistantHome(input.stateDir, "personal").readBinding(),
+        store.readExclusions(input.binding.id),
+      ]);
+      if (pausedNow) {
+        return { paused: true, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
       if (
         !liveBinding ||
         liveBinding.id !== input.binding.id ||
@@ -2317,31 +2441,20 @@ export async function getScopedMemoryRef(input: {
       ) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
-      if (input.isBindingLive && !(await input.isBindingLive())) {
-        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
-      }
-      const checkOrigin = originThreadId ?? input.threadId;
-      if (isPavraSideChat(checkOrigin) && checkOrigin !== input.binding.threadId) {
+      if (isSideOrigin) {
         const [workspace, pinState] = await Promise.all([
           assistantWorkspaceStore(input.stateDir).read(input.binding),
           chatPinStore(input.stateDir).read(input.binding.id),
         ]);
-        const lower = checkOrigin.toLowerCase();
-        if (pinState.deletedThreadIds.some((id) => id.toLowerCase() === lower)) {
+        if (pinState.deletedThreadIds.includes(checkOrigin)) {
           return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
         }
-        const entry = workspace.chats.find((c) => c.threadId.toLowerCase() === lower);
+        const entry = workspace.chats.find((c) => c.threadId === checkOrigin);
         if (!entry || (!isSide && entry.archived)) {
           return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
         }
-        if (input.isSideThreadLive && !(await input.isSideThreadLive(checkOrigin))) {
-          return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
-        }
       }
-      const liveExclusions = buildExclusionLookup(
-        await store.readExclusions(input.binding.id),
-        checkOrigin,
-      );
+      const liveExclusions = buildExclusionLookup(liveExclusionsStore, checkOrigin);
       if (recheckTyped && !(await recheckTyped(liveExclusions))) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
@@ -2360,9 +2473,10 @@ export async function getScopedMemoryRef(input: {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
     const home = assistantHome(input.stateDir, "personal");
-    const [{ content: rawContent }, claimsStore] = await Promise.all([
+    const [{ content: rawContent }, claimsStore, claimMetaEntries] = await Promise.all([
       home.readMemory(input.binding),
       store.readClaims(input.binding.id),
+      store.readClaimMetaEntries(input.binding.id),
     ]);
     // Redact complete MEMORY.md BEFORE splitting lines so multiline PEM private keys are redacted
     // cleanly while preserving exact 1-based line numbers for `memory:L<n>`!
@@ -2372,7 +2486,8 @@ export async function getScopedMemoryRef(input: {
     const isLineSuppressed = (line: string, lookup: ExclusionLookup) =>
       line.trim().length > 0 &&
       (lookup.contentHashes.has(fingerprintMemoryContent(line)) ||
-        filterExpiredClaimLines(line, claimsStore.claims, nowMs).removedCount > 0);
+        filterExpiredClaimLines(line, claimsStore.claims, nowMs, claimMetaEntries).removedCount >
+          0);
     if (lineMatch) {
       const targetIdx = Number(lineMatch[1]) - 1;
       const targetLine = rawLines[targetIdx];
@@ -2542,9 +2657,9 @@ export async function getScopedMemoryRef(input: {
       ? { authorizedSideThreadIds: input.authorizedSideThreadIds }
       : {}),
   });
-  const doc = docs.find(
-    (entry) => entry.ref === ref || entry.canonicalHandles?.includes(ref) === true,
-  );
+  const doc =
+    docs.find((entry) => entry.ref === ref) ??
+    docs.find((entry) => entry.canonicalHandles?.includes(ref) === true);
   if (!doc) {
     return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
   }

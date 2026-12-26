@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Controlled Muse standing files (SOUL/USER/IDENTITY/AGENTS/PROACTIVE_PREFERENCES/HEARTBEAT), daily memory logs (memory/YYYY-MM-DD.md), nightly dreams, and safe assistant Library file operations.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -18,6 +19,7 @@ import {
   assistantHome,
   type Binding,
   ensureLocalDirectory,
+  isAssistantFileError,
   isMissingFileError,
   readPrivateFile,
   replacePrivateFile,
@@ -167,19 +169,34 @@ async function readBoundedStandingPrivateFile(path: string): Promise<{
       offset += bytesRead;
     }
     const slice = buf.subarray(0, offset);
-    // Drop any trailing incomplete multi-byte UTF-8 sequence at the read boundary.
+    // Drop any trailing incomplete multi-byte UTF-8 sequence (including a lone leading byte!)
+    // at the read boundary before decoding so no replacement character is ever produced.
     let end = slice.length;
-    while (end > 0 && (slice[end - 1]! & 0xc0) === 0x80) end -= 1;
-    if (end > 0 && end < slice.length) {
+    let continuations = 0;
+    while (end > 0 && (slice[end - 1]! & 0xc0) === 0x80) {
+      end -= 1;
+      continuations += 1;
+    }
+    if (end > 0 && (slice[end - 1]! & 0x80) !== 0) {
       const lead = slice[end - 1]!;
       const expectedLen =
         (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
-      if (slice.length - (end - 1) < expectedLen) end -= 1;
-      else end = slice.length;
+      if (1 + continuations < expectedLen) {
+        end -= 1;
+      } else {
+        end = slice.length;
+      }
     }
     const validPrefix = slice.subarray(0, end);
+    let decoded = validPrefix.toString("utf8");
+    // Drop an incomplete trailing line at the 1 MiB cut boundary before line-based filtering so
+    // an excluded repeated line split mid-line never survives as a partial fragment.
+    const lastNewline = decoded.lastIndexOf("\n");
+    if (lastNewline >= 0) {
+      decoded = decoded.slice(0, lastNewline + 1);
+    }
     return {
-      raw: validPrefix.toString("utf8"),
+      raw: decoded,
       revision: sha256Hex(
         `oversized:${info.size}:${Math.trunc(info.mtimeMs)}:${sha256Hex(validPrefix.toString("hex"))}`,
       ),
@@ -895,6 +912,101 @@ function isReservedStandingLibraryPath(parts: readonly string[]): boolean {
   return STANDING_RESERVED_LOWER.has(parts[0]!.toLowerCase());
 }
 
+const KNOWN_BINARY_EXTENSIONS = new Set<string>([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "heic",
+  "heif",
+  "avif",
+  "tiff",
+  "tif",
+  "pdf",
+  "zip",
+  "gz",
+  "tgz",
+  "tar",
+  "7z",
+  "rar",
+  "xz",
+  "bz2",
+  "mp3",
+  "wav",
+  "m4a",
+  "ogg",
+  "opus",
+  "flac",
+  "aac",
+  "mp4",
+  "mov",
+  "webm",
+  "avi",
+  "mkv",
+  "wasm",
+  "exe",
+  "dll",
+  "so",
+  "dylib",
+  "bin",
+  "apk",
+  "ipa",
+  "dmg",
+  "sqlite",
+  "sqlite3",
+  "db",
+  "ttf",
+  "otf",
+  "woff",
+  "woff2",
+  "doc",
+  "docx",
+  "xls",
+  "xlsx",
+  "ppt",
+  "pptx",
+]);
+
+function isBinaryLibraryExtension(name: string): boolean {
+  const ext = NodePath.extname(name).slice(1).toLowerCase();
+  return ext.length > 0 && KNOWN_BINARY_EXTENSIONS.has(ext);
+}
+
+function isLikelyBinaryBuffer(buf: Buffer): boolean {
+  if (buf.includes(0)) return true;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+async function readPrivateFileBuffer(path: string, maxBytes: number): Promise<Buffer> {
+  const file = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+  );
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.size > maxBytes) {
+      throw new AssistantFileError({
+        message: "The assistant file must be a small, private file within its home.",
+      });
+    }
+    return await file.readFile();
+  } finally {
+    await file.close();
+  }
+}
+
+function sha256BufferHex(buf: Buffer): string {
+  return NodeCrypto.createHash("sha256").update(buf).digest("hex");
+}
+
 function isReservedMemoryFile(parts: readonly string[]): boolean {
   return parts.length > 0 && parts[0]!.toLowerCase() === "memory.md";
 }
@@ -957,7 +1069,10 @@ export async function listAssistantLibraryFiles(input: {
             sizeBytes: isFile ? Math.max(0, stat.size) : 0,
             updatedAt: stat.mtime.toISOString(),
             ...(ext ? { extension: ext.slice(0, 32) } : {}),
-            ...(isReservedStandingLibraryPath(rel.split("/")) ? { readOnly: true } : {}),
+            ...(isReservedStandingLibraryPath(rel.split("/")) ||
+            (isFile && isBinaryLibraryExtension(dirent.name))
+              ? { readOnly: true }
+              : {}),
           });
         }
       }
@@ -996,6 +1111,7 @@ export async function readAssistantLibraryFile(input: {
   readonly sizeBytes: number;
   readonly updatedAt: string;
   readonly truncated: boolean;
+  readonly readOnly?: boolean;
 }> {
   const parts = normalizeAssistantLibraryPath(input.path);
   if (parts.length === 0) {
@@ -1004,12 +1120,27 @@ export async function readAssistantLibraryFile(input: {
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
   const parentDir =
     parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), false) : homeDir;
-  const filePath = NodePath.join(parentDir, parts[parts.length - 1]!);
+  const fileName = parts[parts.length - 1]!;
+  const filePath = NodePath.join(parentDir, fileName);
   const stat = await NodeFSP.lstat(filePath);
   if (!stat.isFile() || stat.isSymbolicLink()) {
     throw new AssistantFileError({ message: "That item cannot be opened as a file." });
   }
-  const raw = await readPrivateFile(filePath, { maxBytes: MAX_LIBRARY_FILE_BYTES * 2 });
+  const rawBuf = await readPrivateFileBuffer(filePath, MAX_LIBRARY_FILE_BYTES * 2);
+  const revision = sha256BufferHex(rawBuf);
+  const isBinary = isBinaryLibraryExtension(fileName) || isLikelyBinaryBuffer(rawBuf);
+  if (isBinary) {
+    return {
+      path: parts.join("/"),
+      content: "",
+      revision,
+      sizeBytes: Math.max(0, stat.size),
+      updatedAt: stat.mtime.toISOString(),
+      truncated: false,
+      readOnly: true,
+    };
+  }
+  const raw = new TextDecoder("utf-8", { fatal: true }).decode(rawBuf);
   const redacted = redactMemorySecretsPreservingLines(raw).text;
   const filtered = filterExcludedMemoryLines(redacted, input.exclusions).content;
   const truncated = Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES;
@@ -1033,10 +1164,11 @@ export async function readAssistantLibraryFile(input: {
   return {
     path: parts.join("/"),
     content,
-    revision: sha256Hex(raw),
+    revision,
     sizeBytes: Math.max(0, stat.size),
     updatedAt: stat.mtime.toISOString(),
     truncated,
+    ...(isReservedStandingLibraryPath(parts) ? { readOnly: true } : {}),
   };
 }
 
@@ -1061,10 +1193,30 @@ export async function writeAssistantLibraryFile(input: {
         : "System identity files must be saved via the Identity editor.",
     });
   }
+  const fileName = parts[parts.length - 1]!;
+  if (isBinaryLibraryExtension(fileName)) {
+    throw new AssistantFileError({
+      message: "Binary files cannot be edited as text.",
+    });
+  }
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
   const parentDir =
     parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), true) : homeDir;
-  const filePath = NodePath.join(parentDir, parts[parts.length - 1]!);
+  const filePath = NodePath.join(parentDir, fileName);
+  // Protect existing binary files (even without a binary extension) from lossy UTF-8 overwrites.
+  try {
+    const existingBuf = await readPrivateFileBuffer(filePath, MAX_LIBRARY_FILE_BYTES * 2);
+    if (isLikelyBinaryBuffer(existingBuf)) {
+      throw new AssistantFileError({
+        message: "Binary files cannot be edited as text.",
+      });
+    }
+  } catch (cause) {
+    if (isAssistantFileError(cause) && cause.message.includes("Binary files")) {
+      throw cause;
+    }
+    // Missing or oversized files are handled by the createOnly/baseRevision checks below.
+  }
   const redacted = redactMemorySecrets(input.content).text;
   const cleaned = input.exclusions
     ? filterExcludedMemoryLines(redacted, input.exclusions).content

@@ -412,10 +412,10 @@ const THEME_STOPWORDS = new Set([
 ]);
 
 const SENSITIVE_PERSONAL_CLAUSE_RE =
-  /(?:患有|患(?:有|了|上)?|确诊|病史|哮喘|抑郁|焦虑症|癌症|白血病|肿瘤|化疗|放疗|糖尿病|胰岛素|尿毒症|透析|肾衰|痴呆|阿尔茨海默|红斑狼疮|帕金森|高血压|心脏病|艾滋|乙肝|肝炎|肺结核|癫痫|中风|怀孕|妊娠|产检|流产|手术|住院|门诊|用药|服药|吃药|打针|处方|过敏|体检|病历|复查|阳性|身份证|手机号|银行卡|工资|薪资|存款|负债|离婚|家庭住址|\b(?:asthma|cancer|leukemia|lymphoma|tumor|chemo(?:therapy)?|radiation\s+therapy|hiv|aids|hepatitis|tuberculosis|diabetes|insulin|dialysis|dementia|alzheimer(?:['’]s)?|lupus|parkinson(?:['’]s)?|arthritis|multiple\s+sclerosis|renal\s+failure|kidney\s+failure|hypertension|depression|bipolar|schizophrenia|anxiety\s+disorder|epilepsy|seizure|stroke|pregnan(?:t|cy)|miscarriage|abortion|diagnos(?:ed|is)|prescription|medication|dosage|medical\s+history|symptom|clinic|hospital|surgery|biopsy|illness|disease|infection|syndrome|disorder|therapy|hiv\s+positive|tested\s+positive|salary|bank\s+account|ssn|social\s+security|divorce|credit\s+card)\b|\b\d{1,5}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Lane|Ln\.?|Drive|Dr\.?|Boulevard|Blvd\.?|Court|Ct\.?|Way|Place|Pl\.?)\b)/iu;
+  /(?:患有|患(?:有|了|上)?|确诊|病史|哮喘|抑郁|焦虑症|癌症|白血病|肿瘤|化疗|放疗|糖尿病|胰岛素|尿毒症|透析|肾衰|痴呆|阿尔茨海默|红斑狼疮|帕金森|高血压|心脏病|艾滋|乙肝|肝炎|肺结核|癫痫|中风|怀孕|妊娠|产检|流产|试管婴儿|人工授精|二甲双胍|降糖药|降压药|抗抑郁|安眠药|每天吃|每日吃|吃.{0,4}药|服.{0,4}药|去做.{0,8}(?:检查|治疗|手术|透析|试管|复查|穿刺|活检)|手术|住院|门诊|用药|服药|吃药|打针|处方|开药|拿药|取药|过敏|体检|病历|复查|阳性|身份证|手机号|银行卡|工资|薪资|存款|负债|离婚|家庭住址|\b(?:asthma|cancer|leukemia|lymphoma|tumor|chemo(?:therapy)?|radiation\s+therapy|hiv|aids|hepatitis|tuberculosis|diabetes|insulin|metformin|ivf|iui|fertility|prozac|zoloft|lexapro|xanax|adderall|ozempic|wegovy|ssri|antidepressant|dialysis|dementia|alzheimer(?:['’]s)?|lupus|parkinson(?:['’]s)?|arthritis|multiple\s+sclerosis|renal\s+failure|kidney\s+failure|hypertension|depression|bipolar|schizophrenia|anxiety\s+disorder|epilepsy|seizure|stroke|pregnan(?:t|cy)|miscarriage|abortion|diagnos(?:ed|is)|prescription|medication|dosage|pharmacy|refill|started\s+taking|pick\s+up\s+(?:my|his|her|their)\s+\w+|medical\s+history|symptom|clinic|hospital|surgery|biopsy|illness|disease|infection|syndrome|disorder|therapy|hiv\s+positive|tested\s+positive|salary|bank\s+account|ssn|social\s+security|divorce|credit\s+card)\b|\b\d{1,5}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Lane|Ln\.?|Drive|Dr\.?|Boulevard|Blvd\.?|Court|Ct\.?|Way|Place|Pl\.?)\b)/iu;
 
 const THIRD_PARTY_PERSONAL_CLAUSE_RE =
-  /(?:^\s*(?:(?:my|our|his|her|their)\s+(?:friend|sister|brother|mom|mother|dad|father|wife|husband|partner|colleague|coworker|boss|neighbor|uncle|aunt|cousin|grandma|grandpa|son|daughter|child|kid)\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,1}\s+(?:has|had|is|was|got|tested|takes?|took|taking|needs?|needed|suffers?\s+from|struggles?\s+with|underwent|receiving|lives?\s+at|resides?\s+at)\b|^\s*\p{Script=Han}{2,3}[,，、:\s]+)/u;
+  /(?:(?:^|\b(?:yesterday|today|tomorrow|remind|told|asked|for|about|with)\s+)(?:(?:my|our|his|her|their)\s+(?:friend|sister|brother|mom|mother|dad|father|wife|husband|partner|colleague|coworker|boss|neighbor|uncle|aunt|cousin|grandma|grandpa|son|daughter|child|kid)\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,1}\s+(?:has|had|is|was|got|tested|takes?|took|taking|started\s+taking|will\s+start|starts?|to\s+pick\s+up|needs?|needed|suffers?\s+from|struggles?\s+with|underwent|receiving|lives?\s+at|resides?\s+at)\b|^\s*\p{Script=Han}{2,3}(?:[,，、:\s]+|(?:今天|明天|昨天|每天|每日|每周|下周|下个月|正在|要去|去做|去吃|去医院)))/u;
 
 function isSensitivePersonalClause(text: string): boolean {
   return SENSITIVE_PERSONAL_CLAUSE_RE.test(text) || THIRD_PARTY_PERSONAL_CLAUSE_RE.test(text);
@@ -541,8 +541,8 @@ function feedEditorialPrompt(
     .filter(Boolean)
     .slice(0, 6);
   const goalContext = (options?.activeGoalTitles ?? [])
-    .map((g) => stripSensitiveInput(g).trim().slice(0, 80))
-    .filter(Boolean)
+    .map((g) => sanitizeSavedExcerptForEditorial(g))
+    .filter((g): g is string => g !== null)
     .slice(0, 6);
   return {
     eligibleIndices,
@@ -575,8 +575,8 @@ function feedInstructionOnlyPrompt(
     .filter(Boolean)
     .slice(0, 6);
   const goalContext = (options?.activeGoalTitles ?? [])
-    .map((g) => stripSensitiveInput(g).trim().slice(0, 80))
-    .filter(Boolean)
+    .map((g) => sanitizeSavedExcerptForEditorial(g))
+    .filter((g): g is string => g !== null)
     .slice(0, 6);
   return [
     "Write standalone proactive Feed editorial briefs and Ideas strictly from the user's Feed instructions and active goals. Never use tools, search, read files or send messages.",

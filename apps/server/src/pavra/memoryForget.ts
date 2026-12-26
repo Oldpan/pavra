@@ -35,9 +35,11 @@ import {
   fingerprintMemoryContent,
   fingerprintSourceHandle,
   redactMemorySecrets,
+  redactMemorySecretsPreservingLines,
   sha256Hex,
   stableSavedExcerptRef,
 } from "./memoryRedaction.ts";
+import { lookupVerifiedChatRetrievalRef } from "./memoryRetrieval.ts";
 import {
   ensureSubdirChain,
   isSafeLibrarySegment,
@@ -90,8 +92,9 @@ function normalizeCanonicalForgetHandles(
     out.add(`daily_note:${defaultThreadId}:${shortDaily[1]}:${shortDaily[2]}`);
   }
   // Resolve retrieval `chat:<threadId>:<messageId>` and `message:<threadId>:<messageId>` handles
-  // interchangeably ONLY when the referenced thread is authorized for the caller's scope!
-  const chatOrMsg = /^(chat|message):([^:\s]+):([^:\s]+)$/u.exec(trimmed);
+  // interchangeably (including opaque MessageIds containing colons, e.g. `message:reply:27`) ONLY
+  // when the referenced thread is authorized for the caller's scope!
+  const chatOrMsg = /^(chat|message):([^:\s]+):(\S+)$/u.exec(trimmed);
   if (chatOrMsg) {
     const refThreadId = chatOrMsg[2]! as ThreadId;
     const refMessageId = chatOrMsg[3]!;
@@ -240,6 +243,10 @@ export async function buildForgetPlan(input: {
   readonly query?: string;
   readonly claimId?: string;
   readonly sourceHandle?: string;
+  readonly verifyChatMessage?: (
+    targetThreadId: ThreadId,
+    messageId: string,
+  ) => Promise<{ readonly exists: boolean; readonly pairedHandles?: readonly string[] } | null>;
   readonly nowIso: string;
 }): Promise<StoredForgetPlan> {
   const { stateDir, binding, threadId, nowIso } = input;
@@ -312,11 +319,16 @@ export async function buildForgetPlan(input: {
       ? fingerprintMemoryContent(targetClaim.memoryLine)
       : null;
     // 1. Scan MEMORY.md lines (supports query, targetClaim text + linked memoryLine, AND direct `memory:L<n>` handle!)
+    // Always extract public excerpts from whole-document redacted lines so secrets/PEM bodies never appear in previews!
     const memLines = diskMemory.content.split(/\r\n?|\n/u);
+    const redactedMemLines = redactMemorySecretsPreservingLines(diskMemory.content).text.split(
+      /\r\n?|\n/u,
+    );
     for (let i = 0; i < memLines.length; i += 1) {
       const rawLine = memLines[i]!;
       const line = rawLine.trim();
       if (!line) continue;
+      const safeExcerpt = (redactedMemLines[i] ?? "").trim() || "[REDACTED]";
       const lineHandle = `memory:L${i + 1}`;
       const lineHash = fingerprintMemoryContent(line);
       const hit =
@@ -330,7 +342,7 @@ export async function buildForgetPlan(input: {
           targetId: `memory_line:${i + 1}`,
           locationKind: "memory_line",
           label: `MEMORY.md:${i + 1}`,
-          excerpt: line.slice(0, 400),
+          excerpt: safeExcerpt.slice(0, 400),
           sourceHandle: lineHandle,
           contentHash: lineHash,
           memoryLineIndex: i,
@@ -347,9 +359,13 @@ export async function buildForgetPlan(input: {
     );
     for (const ver of rawVersions) {
       const vLines = ver.content.split(/\r\n?|\n/u);
+      const redactedVLines = redactMemorySecretsPreservingLines(ver.content).text.split(
+        /\r\n?|\n/u,
+      );
       for (let i = 0; i < vLines.length; i += 1) {
         const line = vLines[i]!.trim();
         if (!line) continue;
+        const safeExcerpt = (redactedVLines[i] ?? "").trim() || "[REDACTED]";
         const hash = fingerprintMemoryContent(line);
         if (seenVersionHashes.has(hash)) continue;
         const hit =
@@ -363,7 +379,7 @@ export async function buildForgetPlan(input: {
             targetId: `memory_version:${ver.versionId}:${i + 1}`,
             locationKind: "memory_line",
             label: `Version history (${ver.versionId.slice(0, 8)})`,
-            excerpt: line.slice(0, 400),
+            excerpt: safeExcerpt.slice(0, 400),
             sourceHandle: `version:${ver.versionId}:L${i + 1}`,
             contentHash: hash,
             historicalVersionId: ver.versionId,
@@ -438,10 +454,12 @@ export async function buildForgetPlan(input: {
         const fileHash = sha256Hex(text);
         const revKey = `standing/${standingName}`;
         const lines = text.split(/\r\n?|\n/u);
+        const redactedLines = redactMemorySecretsPreservingLines(text).text.split(/\r\n?|\n/u);
         for (let i = 0; i < lines.length; i += 1) {
           const rawLine = lines[i]!;
           const line = rawLine.trim();
           if (!line) continue;
+          const safeExcerpt = (redactedLines[i] ?? "").trim() || "[REDACTED]";
           const handleA = `standing:${standingName}:L${i + 1}`;
           const handleB = `standing:${standingName}`;
           const handleRel = `relationship:${standingName}`;
@@ -456,7 +474,7 @@ export async function buildForgetPlan(input: {
               targetId: `standing:${standingName}:${i + 1}`,
               locationKind: "home_note",
               label: `${standingName}:${i + 1}`,
-              excerpt: line.slice(0, 400),
+              excerpt: safeExcerpt.slice(0, 400),
               sourceHandle: handleA,
               contentHash: fingerprintMemoryContent(line),
               homeNoteFile: standingName,
@@ -484,6 +502,7 @@ export async function buildForgetPlan(input: {
           const fileHash = sha256Hex(text);
           const revKey = `${subdir}/${relPath}`;
           const lines = text.split(/\r\n?|\n/u);
+          const redactedLines = redactMemorySecretsPreservingLines(text).text.split(/\r\n?|\n/u);
           for (let i = 0; i < lines.length; i += 1) {
             const rawLine = lines[i]!;
             const line = rawLine.trim();
@@ -491,6 +510,9 @@ export async function buildForgetPlan(input: {
             // Scan Markdown headings too! Only skip auto-generated `# YYYY-MM-DD` date headers in daily logs.
             if (subdir === "memory" && /^#\s+\d{4}-\d{2}-\d{2}$/u.test(line)) continue;
             const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+            const safeLine = (redactedLines[i] ?? "").trim();
+            const safeCleaned = safeLine.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+            const safeExcerpt = safeCleaned || safeLine || "[REDACTED]";
             const meta = subdir === "memory" ? parseDailyEntryMeta(line) : {};
             const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
             const handleA =
@@ -517,7 +539,7 @@ export async function buildForgetPlan(input: {
                 targetId: `home_note:${subdir}:${relPath}:${i + 1}`,
                 locationKind: "home_note",
                 label: `${subdir}/${relPath}:${i + 1}`,
-                excerpt: (cleaned || line).slice(0, 400),
+                excerpt: safeExcerpt.slice(0, 400),
                 sourceHandle: handleA,
                 contentHash: fingerprintMemoryContent(cleaned || line),
                 homeNoteFile: NodePath.basename(relPath),
@@ -550,11 +572,15 @@ export async function buildForgetPlan(input: {
         const fileHash = sha256Hex(text);
         const revKey = `side_memory/${sideTid}/${relPath}`;
         const lines = text.split(/\r\n?|\n/u);
+        const redactedLines = redactMemorySecretsPreservingLines(text).text.split(/\r\n?|\n/u);
         for (let i = 0; i < lines.length; i += 1) {
           const rawLine = lines[i]!;
           const line = rawLine.trim();
           if (!line || /^#\s+\d{4}-\d{2}-\d{2}$/u.test(line)) continue;
           const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+          const safeLine = (redactedLines[i] ?? "").trim();
+          const safeCleaned = safeLine.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+          const safeExcerpt = safeCleaned || safeLine || "[REDACTED]";
           const meta = parseDailyEntryMeta(line);
           const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
           const handleA = `daily_note:${sideTid}:${relPath}:${entryId}`;
@@ -569,7 +595,7 @@ export async function buildForgetPlan(input: {
               targetId: `side_memory:${sideTid}:${relPath}:${i + 1}`,
               locationKind: "home_note",
               label: `memory/${relPath}:${i + 1}`,
-              excerpt: (cleaned || line).slice(0, 400),
+              excerpt: safeExcerpt.slice(0, 400),
               sourceHandle: handleA,
               contentHash: fingerprintMemoryContent(cleaned || line),
               homeNoteFile: NodePath.basename(relPath),
@@ -810,18 +836,46 @@ export async function buildForgetPlan(input: {
   }
 
   // 7. If an explicit authorized `chat:<thread>:<msg>` or `message:<thread>:<msg>` handle was
-  // supplied and no derived record matched yet, emit a recall-suppression target so raw chat hits
-  // round-trip cleanly through Forget without deleting conversation transcripts.
+  // supplied and no derived record matched yet, verify message existence against the authorized
+  // timeline or a recent verified retrieval ref before emitting a recall-suppression target.
+  // Also propagate sibling run handles so forgetting either half suppresses the full exchange!
   if (authorizedChatRef && targets.length === 0) {
-    push({
-      targetId: `chat_exclusion:${authorizedChatRef.threadId}:${authorizedChatRef.messageId}`,
-      locationKind: "private_note",
-      label: "Chat recall exclusion",
-      excerpt: "Exclude chat message from memory recall",
-      sourceHandle: authorizedChatRef.messageHandle,
-      contentHash: fingerprintSourceHandle(authorizedChatRef.messageHandle),
-      extraSourceHandles: [authorizedChatRef.messageHandle, authorizedChatRef.chatHandle],
-    });
+    let verified: { readonly exists: boolean; readonly pairedHandles?: readonly string[] } | null =
+      null;
+    if (input.verifyChatMessage) {
+      verified = await input
+        .verifyChatMessage(authorizedChatRef.threadId, authorizedChatRef.messageId)
+        .catch(() => null);
+    }
+    if (!verified) {
+      const cached = lookupVerifiedChatRetrievalRef(
+        stateDir,
+        binding.id,
+        authorizedChatRef.threadId,
+        authorizedChatRef.messageId,
+      );
+      if (cached) {
+        verified = { exists: true, pairedHandles: cached.pairedHandles };
+      }
+    }
+    if (verified?.exists) {
+      const allHandles = Array.from(
+        new Set([
+          authorizedChatRef.messageHandle,
+          authorizedChatRef.chatHandle,
+          ...(verified.pairedHandles ?? []),
+        ]),
+      );
+      push({
+        targetId: `chat_exclusion:${authorizedChatRef.threadId}:${authorizedChatRef.messageId}`,
+        locationKind: "private_note",
+        label: "Chat recall exclusion",
+        excerpt: "Exclude chat message from memory recall",
+        sourceHandle: authorizedChatRef.messageHandle,
+        contentHash: fingerprintSourceHandle(authorizedChatRef.messageHandle),
+        extraSourceHandles: allHandles,
+      });
+    }
   }
 
   const nowMs = Date.parse(nowIso);
@@ -836,7 +890,7 @@ export async function buildForgetPlan(input: {
         targetId,
         locationKind,
         label,
-        excerpt,
+        excerpt: redactMemorySecrets(excerpt).text.slice(0, 400),
         ...(sourceHandle ? { sourceHandle } : {}),
         contentHash,
       }),
@@ -961,16 +1015,93 @@ export async function executeForgetSweep(input: {
       storedPlan.scope === "main",
   );
 
-  // Read-only pre-flight validation of ALL memory/claim/note/journal/exclusion targets BEFORE
-  // mutating workspace items, so a stale MEMORY.md / note / claim preview NEVER removes saved
-  // excerpts or goals before rejecting (while still preserving strict global lock order
-  // `PavraAssistant.serial -> withBindingMemoryLock`)!
+  const buildProposedExclusions = (
+    exclusionsStore: Awaited<ReturnType<ReturnType<typeof memoryVersionStore>["readExclusions"]>>,
+    claimsStore: Awaited<ReturnType<ReturnType<typeof memoryVersionStore>["readClaims"]>>,
+    exclusionScopeKey: string,
+  ): MemoryExclusionEntry[] => {
+    const newExclusions: MemoryExclusionEntry[] = [];
+    const seenContent = new Set(
+      exclusionsStore.exclusions
+        .filter((e) => e.contentHash && e.scopeKey === exclusionScopeKey)
+        .map((e) => e.contentHash!),
+    );
+    const seenHandles = new Set(
+      exclusionsStore.exclusions
+        .filter((e) => e.sourceHandleHash && e.scopeKey === exclusionScopeKey)
+        .map((e) => e.sourceHandleHash!),
+    );
+    for (const target of selected) {
+      const handles = new Set<string>();
+      if (target.sourceHandle && !/^memory:L\d+$/u.test(target.sourceHandle)) {
+        handles.add(target.sourceHandle);
+      }
+      for (const h of target.extraSourceHandles ?? []) {
+        if (!/^memory:L\d+$/u.test(h)) handles.add(h);
+      }
+      if (!seenContent.has(target.contentHash)) {
+        seenContent.add(target.contentHash);
+        newExclusions.push({
+          id: NodeCrypto.randomUUID(),
+          scopeKey: exclusionScopeKey,
+          contentHash: target.contentHash,
+          createdAt: nowIso,
+        });
+      }
+      if (target.claimId) {
+        const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
+        if (matchedClaim?.memoryLine) {
+          const lineHash = fingerprintMemoryContent(matchedClaim.memoryLine);
+          if (!seenContent.has(lineHash)) {
+            seenContent.add(lineHash);
+            newExclusions.push({
+              id: NodeCrypto.randomUUID(),
+              scopeKey: exclusionScopeKey,
+              contentHash: lineHash,
+              createdAt: nowIso,
+            });
+          }
+        }
+      }
+      for (const rawHandle of handles) {
+        const hash = fingerprintSourceHandle(rawHandle);
+        if (seenHandles.has(hash)) continue;
+        seenHandles.add(hash);
+        newExclusions.push({
+          id: NodeCrypto.randomUUID(),
+          scopeKey: exclusionScopeKey,
+          sourceHandleHash: hash,
+          createdAt: nowIso,
+        });
+      }
+    }
+    return newExclusions;
+  };
+
+  // Read-only pre-flight validation of ALL memory/claim/note/journal/exclusion targets (including
+  // exclusion capacity!) BEFORE mutating workspace items, so a stale preview or full exclusion
+  // table NEVER removes saved excerpts or goals before rejecting (while preserving strict global
+  // lock order `PavraAssistant.serial -> withBindingMemoryLock`)!
   if (hasWorkspaceTargets) {
     await withBindingMemoryLock(stateDir, binding.id, async () => {
       const store = memoryVersionStore(stateDir);
       const disk = await store.readDiskMemory(binding);
       const manifest = await store.reconcileWithDisk(binding, nowIso);
       const claimsStore = await store.readClaims(binding.id);
+      const exclusionsStore = await store.readExclusions(binding.id);
+      const exclusionScopeKey =
+        storedPlan.scope === "side" ? `thread:${storedPlan.threadId}` : `binding:${binding.id}`;
+      const proposedExclusions = buildProposedExclusions(
+        exclusionsStore,
+        claimsStore,
+        exclusionScopeKey,
+      );
+      if (proposedExclusions.length > 0) {
+        await store.validateExclusionsCapacity({
+          ...exclusionsStore,
+          exclusions: [...proposedExclusions, ...exclusionsStore.exclusions],
+        });
+      }
       if (memoryLineTargets.length > 0) {
         if (disk.revision !== storedPlan.memoryBaseRevision) {
           throw stalePreviewError("MEMORY.md changed since this forget preview was created.");
@@ -1066,11 +1197,21 @@ export async function executeForgetSweep(input: {
     });
   }
 
-  // Execute workspace mutations BEFORE acquiring `withBindingMemoryLock` so the global lock
-  // ordering is strictly `PavraAssistant.serial -> withBindingMemoryLock` (eliminating lock
-  // inversion deadlocks with concurrent `deleteChat` / recovery!).
+  // Mutate workspace before `withBindingMemoryLock` to preserve `serial -> withBindingMemoryLock`
+  // lock order. Snapshot removed items so pre-mutation validation failures compensate cleanly.
   let workspaceRemovedShared = 0;
   let workspaceRemovedPrivate = 0;
+  let workspaceRollbackState: {
+    readonly removedSaved: readonly Awaited<
+      ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>
+    >["saved"][number][];
+    readonly removedGoals: readonly Awaited<
+      ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>
+    >["goals"][number][];
+    readonly removedResults: readonly NonNullable<
+      Awaited<ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>>["results"]
+    >[number][];
+  } | null = null;
   if (hasWorkspaceTargets) {
     const wsStore = assistantWorkspaceStore(stateDir);
     const liveWorkspace = await wsStore.read(binding);
@@ -1119,6 +1260,14 @@ export async function executeForgetSweep(input: {
       }
     }
 
+    const snapRemovedSaved = liveWorkspace.saved.filter((item) =>
+      savedRefsToRemove.has(stableSavedExcerptRef(item.source, item.text)),
+    );
+    const snapRemovedGoals = liveWorkspace.goals.filter((g) => goalIdsToRemove.has(g.id));
+    const snapRemovedResults = (liveWorkspace.results ?? []).filter(
+      (item) => resultIdsByThread.get(item.threadId)?.has(item.id) ?? false,
+    );
+
     if (input.removeWorkspaceTargets) {
       const wsRes = await input.removeWorkspaceTargets({
         savedRefs: savedRefsToRemove,
@@ -1128,6 +1277,13 @@ export async function executeForgetSweep(input: {
       });
       workspaceRemovedShared = wsRes.removedSaved + wsRes.removedGoals;
       workspaceRemovedPrivate = wsRes.removedResults;
+      if (wsRes.removedSaved > 0 || wsRes.removedGoals > 0 || wsRes.removedResults > 0) {
+        workspaceRollbackState = {
+          removedSaved: snapRemovedSaved,
+          removedGoals: snapRemovedGoals,
+          removedResults: snapRemovedResults,
+        };
+      }
     } else {
       const keptSaved = liveWorkspace.saved.filter(
         (item) => !savedRefsToRemove.has(stableSavedExcerptRef(item.source, item.text)),
@@ -1173,584 +1329,583 @@ export async function executeForgetSweep(input: {
         }
         workspaceRemovedShared = removedSaved + removedGoals;
         workspaceRemovedPrivate = removedResults;
+        workspaceRollbackState = {
+          removedSaved: snapRemovedSaved,
+          removedGoals: snapRemovedGoals,
+          removedResults: snapRemovedResults,
+        };
       }
     }
   }
 
-  return withBindingMemoryLock(stateDir, binding.id, async () => {
-    const store = memoryVersionStore(stateDir);
+  let memoryMutationsStarted = false;
+  try {
+    return await withBindingMemoryLock(stateDir, binding.id, async () => {
+      const store = memoryVersionStore(stateDir);
 
-    // 0. Revalidate EVERY selected target under the shared write lock BEFORE writing exclusions
-    // or mutating ANY file. A stale preview fails cleanly with zero side effects.
-    const disk = await store.readDiskMemory(binding);
-    const manifest = await store.reconcileWithDisk(binding, nowIso);
-    const claimsStore = await store.readClaims(binding.id);
+      // 0. Revalidate EVERY selected target under the shared write lock BEFORE writing exclusions
+      // or mutating ANY file. A stale preview fails cleanly with zero side effects.
+      const disk = await store.readDiskMemory(binding);
+      const manifest = await store.reconcileWithDisk(binding, nowIso);
+      const claimsStore = await store.readClaims(binding.id);
 
-    if (memoryLineTargets.length > 0) {
-      if (disk.revision !== storedPlan.memoryBaseRevision) {
-        throw stalePreviewError("MEMORY.md changed since this forget preview was created.");
-      }
-      const currentLines = disk.content.split(/\r\n?|\n/u);
-      for (const target of memoryLineTargets) {
-        const currentLine = currentLines[target.memoryLineIndex!];
-        if (
-          currentLine === undefined ||
-          (target.expectedLineText !== undefined && currentLine !== target.expectedLineText) ||
-          fingerprintMemoryContent(currentLine) !== target.contentHash
-        ) {
-          throw stalePreviewError("A selected MEMORY.md line changed since preview.");
+      if (memoryLineTargets.length > 0) {
+        if (disk.revision !== storedPlan.memoryBaseRevision) {
+          throw stalePreviewError("MEMORY.md changed since this forget preview was created.");
         }
-      }
-    }
-
-    if (claimTargets.length > 0) {
-      const claimMap = new Map(claimsStore.claims.map((c) => [c.claimId, c]));
-      for (const target of claimTargets) {
-        const current = claimMap.get(target.claimId!);
-        if (
-          !current ||
-          current.status === "forgotten" ||
-          (target.expectedClaimHash !== undefined &&
-            claimFingerprint(current.text, current.updatedAt) !== target.expectedClaimHash)
-        ) {
-          throw stalePreviewError("A selected memory item changed since preview.");
-        }
-      }
-    }
-
-    if (conflictTargets.length > 0) {
-      const conflictIds = new Set(manifest.pendingConflicts.map((c) => c.conflictId));
-      for (const target of conflictTargets) {
-        if (!conflictIds.has(target.conflictId!)) {
-          throw stalePreviewError("A selected pending conflict was already resolved.");
-        }
-      }
-    }
-
-    const homeNoteFiles = new Map<
-      string,
-      {
-        readonly subdir: "notes" | "memory" | "dreams" | "standing" | "side_memory";
-        readonly relPath: string;
-        readonly filePath: string;
-        readonly text: string;
-        readonly indices: Set<number>;
-      }
-    >();
-    if (homeNoteTargets.length > 0) {
-      const homeDir = assistantHome(stateDir, "personal").directory(binding);
-      const byFile = new Map<string, InternalForgetTarget[]>();
-      for (const target of homeNoteTargets) {
-        const subdir = target.homeNoteSubdir ?? "notes";
-        const relPath = target.homeNoteRelPath ?? target.homeNoteFile!;
-        const key =
-          subdir === "side_memory"
-            ? `side_memory/${target.homeNoteThreadId!}/${relPath}`
-            : `${subdir}/${relPath}`;
-        const list = byFile.get(key) ?? [];
-        list.push(target);
-        byFile.set(key, list);
-      }
-      for (const [revKey, fileTargets] of byFile) {
-        const first = fileTargets[0]!;
-        const subdir = first.homeNoteSubdir ?? "notes";
-        const relPath = first.homeNoteRelPath ?? first.homeNoteFile!;
-        let filePath: string;
-        if (subdir === "standing") {
-          await ensureLocalDirectory(homeDir, false);
-          filePath = NodePath.join(homeDir, relPath);
-        } else if (subdir === "side_memory") {
-          const memDir = await sideChatDailyMemoryDir(
-            stateDir,
-            binding,
-            first.homeNoteThreadId!,
-            false,
-          );
-          await ensureLocalDirectory(memDir, false);
-          filePath = NodePath.join(memDir, relPath);
-        } else {
-          const targetDir =
-            subdir === "notes"
-              ? await ensureHomeNotesDirChain(stateDir, binding)
-              : NodePath.join(homeDir, subdir);
-          if (subdir !== "notes") {
-            await ensureLocalDirectory(targetDir, false);
-          }
-          const relParts = relPath.split("/");
-          const parentDir =
-            relParts.length > 1
-              ? await ensureSubdirChain(targetDir, relParts.slice(0, -1), false)
-              : targetDir;
-          filePath = NodePath.join(parentDir, relParts[relParts.length - 1]!);
-        }
-        let text: string;
-        try {
-          text = await readPrivateFile(filePath, { maxBytes: 128 * 1024 });
-        } catch (cause) {
-          if (isMissingFileError(cause)) {
-            throw stalePreviewError(`${revKey} changed since preview.`);
-          }
-          throw cause;
-        }
-        const expectedFileHash =
-          storedPlan.homeNoteRevisions[revKey] ?? storedPlan.homeNoteRevisions[first.homeNoteFile!];
-        if (!expectedFileHash || sha256Hex(text) !== expectedFileHash) {
-          throw stalePreviewError(`${revKey} changed since preview.`);
-        }
-        const lines = text.split(/\r\n?|\n/u);
-        const indices = new Set<number>();
-        for (const target of fileTargets) {
-          const currentLine = lines[target.homeNoteLineIndex!];
+        const currentLines = disk.content.split(/\r\n?|\n/u);
+        for (const target of memoryLineTargets) {
+          const currentLine = currentLines[target.memoryLineIndex!];
           if (
             currentLine === undefined ||
-            (target.expectedLineText !== undefined && currentLine !== target.expectedLineText)
+            (target.expectedLineText !== undefined && currentLine !== target.expectedLineText) ||
+            fingerprintMemoryContent(currentLine) !== target.contentHash
           ) {
-            throw stalePreviewError(`A selected line in ${revKey} changed since preview.`);
+            throw stalePreviewError("A selected MEMORY.md line changed since preview.");
           }
-          const cleaned = currentLine
-            .trim()
-            .replace(/\s*<!--[^>]*-->\s*$/u, "")
-            .trim();
+        }
+      }
+
+      if (claimTargets.length > 0) {
+        const claimMap = new Map(claimsStore.claims.map((c) => [c.claimId, c]));
+        for (const target of claimTargets) {
+          const current = claimMap.get(target.claimId!);
           if (
-            fingerprintMemoryContent(currentLine) !== target.contentHash &&
-            fingerprintMemoryContent(cleaned) !== target.contentHash
+            !current ||
+            current.status === "forgotten" ||
+            (target.expectedClaimHash !== undefined &&
+              claimFingerprint(current.text, current.updatedAt) !== target.expectedClaimHash)
           ) {
-            throw stalePreviewError(`A selected line in ${revKey} changed since preview.`);
-          }
-          indices.add(target.homeNoteLineIndex!);
-        }
-        homeNoteFiles.set(revKey, { subdir, relPath, filePath, text, indices });
-      }
-    }
-
-    const privateByThread = new Map<ThreadId, Set<string>>();
-    const feedByThread = new Map<ThreadId, Set<string>>();
-    const ideaByThread = new Map<ThreadId, Set<string>>();
-    for (const target of privateNoteTargets) {
-      let set = privateByThread.get(target.privateNoteThreadId!);
-      if (!set) {
-        set = new Set();
-        privateByThread.set(target.privateNoteThreadId!, set);
-      }
-      set.add(target.privateNoteId!);
-    }
-    for (const target of feedItemTargets) {
-      let set = feedByThread.get(target.privateNoteThreadId!);
-      if (!set) {
-        set = new Set();
-        feedByThread.set(target.privateNoteThreadId!, set);
-      }
-      set.add(target.journalFeedItemId!);
-    }
-    for (const target of ideaItemTargets) {
-      let set = ideaByThread.get(target.privateNoteThreadId!);
-      if (!set) {
-        set = new Set();
-        ideaByThread.set(target.privateNoteThreadId!, set);
-      }
-      set.add(target.journalIdeaItemId!);
-    }
-    const allJournalThreads = new Set<ThreadId>([
-      ...privateByThread.keys(),
-      ...feedByThread.keys(),
-      ...ideaByThread.keys(),
-    ]);
-    for (const convThreadId of allJournalThreads) {
-      const conv = await conversationFile(stateDir, binding, convThreadId).read();
-      const expectedSeq = storedPlan.journalSequences[convThreadId];
-      if (expectedSeq === undefined || conv.sequence !== expectedSeq) {
-        throw stalePreviewError("Private notes changed since preview.");
-      }
-      const existingNoteIds = new Set(conv.notes.map((n) => n.id));
-      for (const noteId of privateByThread.get(convThreadId) ?? []) {
-        if (!existingNoteIds.has(noteId)) {
-          throw stalePreviewError("A selected private note was already removed.");
-        }
-      }
-      const existingFeedIds = new Set(conv.feed.map((f) => f.id));
-      for (const feedId of feedByThread.get(convThreadId) ?? []) {
-        if (!existingFeedIds.has(feedId)) {
-          throw stalePreviewError("A selected feed item was already removed.");
-        }
-      }
-      const existingIdeaIds = new Set(conv.ideas.map((i) => i.id));
-      for (const ideaId of ideaByThread.get(convThreadId) ?? []) {
-        if (!existingIdeaIds.has(ideaId)) {
-          throw stalePreviewError("A selected idea was already removed.");
-        }
-      }
-    }
-
-    const sharedIds = new Set(sharedSummaryTargets.map((t) => t.sharedSummaryId!));
-    if (sharedIds.size > 0) {
-      const common = await sharedFile(stateDir, binding).read();
-      if (common.sequence !== storedPlan.sharedSequence) {
-        throw stalePreviewError("Shared summaries changed since preview.");
-      }
-      const existingShared = new Set(common.shared.map((row) => row.id));
-      for (const id of sharedIds) {
-        if (!existingShared.has(id)) {
-          throw stalePreviewError("A selected shared summary was already removed.");
-        }
-      }
-    }
-
-    // Pre-compute scoped exclusion tombstones and validate capacity BEFORE mutating files.
-    // Side-chat Forget creates conversation-scoped tombstones (`thread:<sideId>`) so it never
-    // alters main memory; main Forget uses binding-wide tombstones (`binding:<id>`).
-    const exclusionScopeKey =
-      storedPlan.scope === "side" ? `thread:${storedPlan.threadId}` : `binding:${binding.id}`;
-    const exclusionsStore = await store.readExclusions(binding.id);
-    const newExclusions: MemoryExclusionEntry[] = [];
-    const seenContent = new Set(
-      exclusionsStore.exclusions
-        .filter((e) => e.contentHash && e.scopeKey === exclusionScopeKey)
-        .map((e) => e.contentHash!),
-    );
-    const seenHandles = new Set(
-      exclusionsStore.exclusions
-        .filter((e) => e.sourceHandleHash && e.scopeKey === exclusionScopeKey)
-        .map((e) => e.sourceHandleHash!),
-    );
-
-    for (const target of selected) {
-      const handles = new Set<string>();
-      // Never persist mutable positional handles like `memory:L1` into exclusions.json because
-      // deleting line 1 shifts surviving line 2 into L1; rely on exact contentHash for MEMORY.md!
-      if (target.sourceHandle && !/^memory:L\d+$/u.test(target.sourceHandle)) {
-        handles.add(target.sourceHandle);
-      }
-      for (const h of target.extraSourceHandles ?? []) {
-        if (!/^memory:L\d+$/u.test(h)) handles.add(h);
-      }
-
-      if (!seenContent.has(target.contentHash)) {
-        seenContent.add(target.contentHash);
-        newExclusions.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: exclusionScopeKey,
-          contentHash: target.contentHash,
-          createdAt: nowIso,
-        });
-      }
-      // If forgetting a claim that has a linked `memoryLine`, also tombstone the linked bullet
-      // content hash so deleting the claim record can NEVER resurrect an expired or active bullet!
-      if (target.claimId) {
-        const matchedClaim = claimsStore.claims.find((c) => c.claimId === target.claimId);
-        if (matchedClaim?.memoryLine) {
-          const lineHash = fingerprintMemoryContent(matchedClaim.memoryLine);
-          if (!seenContent.has(lineHash)) {
-            seenContent.add(lineHash);
-            newExclusions.push({
-              id: NodeCrypto.randomUUID(),
-              scopeKey: exclusionScopeKey,
-              contentHash: lineHash,
-              createdAt: nowIso,
-            });
+            throw stalePreviewError("A selected memory item changed since preview.");
           }
         }
       }
-      for (const rawHandle of handles) {
-        const hash = fingerprintSourceHandle(rawHandle);
-        if (seenHandles.has(hash)) continue;
-        seenHandles.add(hash);
-        newExclusions.push({
-          id: NodeCrypto.randomUUID(),
-          scopeKey: exclusionScopeKey,
-          sourceHandleHash: hash,
-          createdAt: nowIso,
-        });
-      }
-    }
 
-    if (newExclusions.length > 0) {
-      await store.validateExclusionsCapacity({
-        ...exclusionsStore,
-        exclusions: [...newExclusions, ...exclusionsStore.exclusions],
-      });
-    }
-
-    // 1. Execute journal/shared-summary mutation via PavraJournalService (when supplied) before
-    // recording exclusions if it can still fail on sequence conflict under the journal lock.
-    let removedPrivateNotes = workspaceRemovedPrivate;
-    let removedSharedSummaries = workspaceRemovedShared;
-    if (allJournalThreads.size > 0 || sharedIds.size > 0) {
-      if (input.removeJournalTargets) {
-        const journalRes = await input.removeJournalTargets({
-          privateNotesByThread: privateByThread,
-          ...(feedByThread.size > 0 ? { feedItemsByThread: feedByThread } : {}),
-          ...(ideaByThread.size > 0 ? { ideaItemsByThread: ideaByThread } : {}),
-          expectedJournalSequences: storedPlan.journalSequences,
-          sharedSummaryIds: sharedIds,
-          expectedSharedSequence: storedPlan.sharedSequence,
-        });
-        removedPrivateNotes = journalRes.removedPrivateNotes;
-        removedSharedSummaries = journalRes.removedSharedSummaries;
-      } else {
-        for (const convThreadId of allJournalThreads) {
-          const noteIds = privateByThread.get(convThreadId) ?? new Set<string>();
-          const feedIds = feedByThread.get(convThreadId) ?? new Set<string>();
-          const ideaIds = ideaByThread.get(convThreadId) ?? new Set<string>();
-          const file = conversationFile(stateDir, binding, convThreadId);
-          const conv = await file.read();
-          const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
-          const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
-          const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
-          const dropped =
-            conv.notes.length -
-            keptNotes.length +
-            (conv.feed.length - keptFeed.length) +
-            (conv.ideas.length - keptIdeas.length);
-          if (dropped > 0) {
-            removedPrivateNotes += dropped;
-            const removedIds = [...noteIds, ...feedIds, ...ideaIds];
-            const ignored = [
-              ...removedIds,
-              ...conv.ignored.filter((id) => !removedIds.includes(id)),
-            ].slice(0, 256);
-            await file.write({
-              ...conv,
-              sequence: conv.sequence + 1,
-              notes: keptNotes,
-              feed: keptFeed,
-              ideas: keptIdeas,
-              reminders: conv.reminders.filter((id) => !feedIds.has(id)),
-              ignored,
-            });
-          }
-        }
-        if (sharedIds.size > 0) {
-          const file = sharedFile(stateDir, binding);
-          const common = await file.read();
-          const kept = common.shared.filter((row) => !sharedIds.has(row.id));
-          removedSharedSummaries = common.shared.length - kept.length;
-          if (removedSharedSummaries > 0) {
-            await file.write({
-              ...common,
-              sequence: common.sequence + 1,
-              shared: kept,
-            });
+      if (conflictTargets.length > 0) {
+        const conflictIds = new Set(manifest.pendingConflicts.map((c) => c.conflictId));
+        for (const target of conflictTargets) {
+          if (!conflictIds.has(target.conflictId!)) {
+            throw stalePreviewError("A selected pending conflict was already resolved.");
           }
         }
       }
-      // Clean up editorialProvenance / reaction entries for removed Feed/Idea cards in taste sidecar.
+
+      const homeNoteFiles = new Map<
+        string,
+        {
+          readonly subdir: "notes" | "memory" | "dreams" | "standing" | "side_memory";
+          readonly relPath: string;
+          readonly filePath: string;
+          readonly text: string;
+          readonly indices: Set<number>;
+        }
+      >();
+      if (homeNoteTargets.length > 0) {
+        const homeDir = assistantHome(stateDir, "personal").directory(binding);
+        const byFile = new Map<string, InternalForgetTarget[]>();
+        for (const target of homeNoteTargets) {
+          const subdir = target.homeNoteSubdir ?? "notes";
+          const relPath = target.homeNoteRelPath ?? target.homeNoteFile!;
+          const key =
+            subdir === "side_memory"
+              ? `side_memory/${target.homeNoteThreadId!}/${relPath}`
+              : `${subdir}/${relPath}`;
+          const list = byFile.get(key) ?? [];
+          list.push(target);
+          byFile.set(key, list);
+        }
+        for (const [revKey, fileTargets] of byFile) {
+          const first = fileTargets[0]!;
+          const subdir = first.homeNoteSubdir ?? "notes";
+          const relPath = first.homeNoteRelPath ?? first.homeNoteFile!;
+          let filePath: string;
+          if (subdir === "standing") {
+            await ensureLocalDirectory(homeDir, false);
+            filePath = NodePath.join(homeDir, relPath);
+          } else if (subdir === "side_memory") {
+            const memDir = await sideChatDailyMemoryDir(
+              stateDir,
+              binding,
+              first.homeNoteThreadId!,
+              false,
+            );
+            await ensureLocalDirectory(memDir, false);
+            filePath = NodePath.join(memDir, relPath);
+          } else {
+            const targetDir =
+              subdir === "notes"
+                ? await ensureHomeNotesDirChain(stateDir, binding)
+                : NodePath.join(homeDir, subdir);
+            if (subdir !== "notes") {
+              await ensureLocalDirectory(targetDir, false);
+            }
+            const relParts = relPath.split("/");
+            const parentDir =
+              relParts.length > 1
+                ? await ensureSubdirChain(targetDir, relParts.slice(0, -1), false)
+                : targetDir;
+            filePath = NodePath.join(parentDir, relParts[relParts.length - 1]!);
+          }
+          let text: string;
+          try {
+            text = await readPrivateFile(filePath, { maxBytes: 128 * 1024 });
+          } catch (cause) {
+            if (isMissingFileError(cause)) {
+              throw stalePreviewError(`${revKey} changed since preview.`);
+            }
+            throw cause;
+          }
+          const expectedFileHash =
+            storedPlan.homeNoteRevisions[revKey] ??
+            storedPlan.homeNoteRevisions[first.homeNoteFile!];
+          if (!expectedFileHash || sha256Hex(text) !== expectedFileHash) {
+            throw stalePreviewError(`${revKey} changed since preview.`);
+          }
+          const lines = text.split(/\r\n?|\n/u);
+          const indices = new Set<number>();
+          for (const target of fileTargets) {
+            const currentLine = lines[target.homeNoteLineIndex!];
+            if (
+              currentLine === undefined ||
+              (target.expectedLineText !== undefined && currentLine !== target.expectedLineText)
+            ) {
+              throw stalePreviewError(`A selected line in ${revKey} changed since preview.`);
+            }
+            const cleaned = currentLine
+              .trim()
+              .replace(/\s*<!--[^>]*-->\s*$/u, "")
+              .trim();
+            if (
+              fingerprintMemoryContent(currentLine) !== target.contentHash &&
+              fingerprintMemoryContent(cleaned) !== target.contentHash
+            ) {
+              throw stalePreviewError(`A selected line in ${revKey} changed since preview.`);
+            }
+            indices.add(target.homeNoteLineIndex!);
+          }
+          homeNoteFiles.set(revKey, { subdir, relPath, filePath, text, indices });
+        }
+      }
+
+      const privateByThread = new Map<ThreadId, Set<string>>();
+      const feedByThread = new Map<ThreadId, Set<string>>();
+      const ideaByThread = new Map<ThreadId, Set<string>>();
+      for (const target of privateNoteTargets) {
+        let set = privateByThread.get(target.privateNoteThreadId!);
+        if (!set) {
+          set = new Set();
+          privateByThread.set(target.privateNoteThreadId!, set);
+        }
+        set.add(target.privateNoteId!);
+      }
+      for (const target of feedItemTargets) {
+        let set = feedByThread.get(target.privateNoteThreadId!);
+        if (!set) {
+          set = new Set();
+          feedByThread.set(target.privateNoteThreadId!, set);
+        }
+        set.add(target.journalFeedItemId!);
+      }
+      for (const target of ideaItemTargets) {
+        let set = ideaByThread.get(target.privateNoteThreadId!);
+        if (!set) {
+          set = new Set();
+          ideaByThread.set(target.privateNoteThreadId!, set);
+        }
+        set.add(target.journalIdeaItemId!);
+      }
+      const allJournalThreads = new Set<ThreadId>([
+        ...privateByThread.keys(),
+        ...feedByThread.keys(),
+        ...ideaByThread.keys(),
+      ]);
       for (const convThreadId of allJournalThreads) {
-        const removedItemIds = new Set<string>([
-          ...(feedByThread.get(convThreadId) ?? []),
-          ...(ideaByThread.get(convThreadId) ?? []),
-        ]);
-        if (removedItemIds.size === 0) continue;
-        const tasteStore = feedTasteFile(stateDir, binding, convThreadId);
-        const taste = await tasteStore.read();
-        const nextProv = taste.editorialProvenance?.filter(
-          (row) => !removedItemIds.has(row.itemId),
-        );
-        const nextLoved = taste.lovedIds.filter((id) => !removedItemIds.has(id));
-        const nextOrder = taste.customOrderIds.filter((id) => !removedItemIds.has(id));
-        const nextFb = taste.ideaFeedback.filter((row) => !removedItemIds.has(row.itemId));
-        if (
-          (nextProv?.length ?? 0) !== (taste.editorialProvenance?.length ?? 0) ||
-          nextLoved.length !== taste.lovedIds.length ||
-          nextOrder.length !== taste.customOrderIds.length ||
-          nextFb.length !== taste.ideaFeedback.length
-        ) {
-          await tasteStore.write({
-            ...taste,
-            sequence: taste.sequence + 1,
-            lovedIds: nextLoved,
-            customOrderIds: nextOrder,
-            ideaFeedback: nextFb,
-            ...(nextProv !== undefined ? { editorialProvenance: nextProv } : {}),
-            updatedAt: nowIso,
+        const conv = await conversationFile(stateDir, binding, convThreadId).read();
+        const expectedSeq = storedPlan.journalSequences[convThreadId];
+        if (expectedSeq === undefined || conv.sequence !== expectedSeq) {
+          throw stalePreviewError("Private notes changed since preview.");
+        }
+        const existingNoteIds = new Set(conv.notes.map((n) => n.id));
+        for (const noteId of privateByThread.get(convThreadId) ?? []) {
+          if (!existingNoteIds.has(noteId)) {
+            throw stalePreviewError("A selected private note was already removed.");
+          }
+        }
+        const existingFeedIds = new Set(conv.feed.map((f) => f.id));
+        for (const feedId of feedByThread.get(convThreadId) ?? []) {
+          if (!existingFeedIds.has(feedId)) {
+            throw stalePreviewError("A selected feed item was already removed.");
+          }
+        }
+        const existingIdeaIds = new Set(conv.ideas.map((i) => i.id));
+        for (const ideaId of ideaByThread.get(convThreadId) ?? []) {
+          if (!existingIdeaIds.has(ideaId)) {
+            throw stalePreviewError("A selected idea was already removed.");
+          }
+        }
+      }
+
+      const sharedIds = new Set(sharedSummaryTargets.map((t) => t.sharedSummaryId!));
+      if (sharedIds.size > 0) {
+        const common = await sharedFile(stateDir, binding).read();
+        if (common.sequence !== storedPlan.sharedSequence) {
+          throw stalePreviewError("Shared summaries changed since preview.");
+        }
+        const existingShared = new Set(common.shared.map((row) => row.id));
+        for (const id of sharedIds) {
+          if (!existingShared.has(id)) {
+            throw stalePreviewError("A selected shared summary was already removed.");
+          }
+        }
+      }
+
+      // Pre-compute scoped exclusion tombstones and validate capacity BEFORE mutating files.
+      // Side-chat Forget creates conversation-scoped tombstones (`thread:<sideId>`) so it never
+      // alters main memory; main Forget uses binding-wide tombstones (`binding:<id>`).
+      const exclusionScopeKey =
+        storedPlan.scope === "side" ? `thread:${storedPlan.threadId}` : `binding:${binding.id}`;
+      const exclusionsStore = await store.readExclusions(binding.id);
+      const newExclusions = buildProposedExclusions(
+        exclusionsStore,
+        claimsStore,
+        exclusionScopeKey,
+      );
+
+      if (newExclusions.length > 0) {
+        await store.validateExclusionsCapacity({
+          ...exclusionsStore,
+          exclusions: [...newExclusions, ...exclusionsStore.exclusions],
+        });
+      }
+
+      // All pre-mutation validations (including exclusion capacity & disk revisions) succeeded.
+      memoryMutationsStarted = true;
+
+      // 1. Execute journal/shared-summary mutation via PavraJournalService (when supplied) before
+      // recording exclusions if it can still fail on sequence conflict under the journal lock.
+      let removedPrivateNotes = workspaceRemovedPrivate;
+      let removedSharedSummaries = workspaceRemovedShared;
+      if (allJournalThreads.size > 0 || sharedIds.size > 0) {
+        if (input.removeJournalTargets) {
+          const journalRes = await input.removeJournalTargets({
+            privateNotesByThread: privateByThread,
+            ...(feedByThread.size > 0 ? { feedItemsByThread: feedByThread } : {}),
+            ...(ideaByThread.size > 0 ? { ideaItemsByThread: ideaByThread } : {}),
+            expectedJournalSequences: storedPlan.journalSequences,
+            sharedSummaryIds: sharedIds,
+            expectedSharedSequence: storedPlan.sharedSequence,
+          });
+          removedPrivateNotes = journalRes.removedPrivateNotes;
+          removedSharedSummaries = journalRes.removedSharedSummaries;
+        } else {
+          for (const convThreadId of allJournalThreads) {
+            const noteIds = privateByThread.get(convThreadId) ?? new Set<string>();
+            const feedIds = feedByThread.get(convThreadId) ?? new Set<string>();
+            const ideaIds = ideaByThread.get(convThreadId) ?? new Set<string>();
+            const file = conversationFile(stateDir, binding, convThreadId);
+            const conv = await file.read();
+            const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
+            const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
+            const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
+            const dropped =
+              conv.notes.length -
+              keptNotes.length +
+              (conv.feed.length - keptFeed.length) +
+              (conv.ideas.length - keptIdeas.length);
+            if (dropped > 0) {
+              removedPrivateNotes += dropped;
+              const removedIds = [...noteIds, ...feedIds, ...ideaIds];
+              const ignored = [
+                ...removedIds,
+                ...conv.ignored.filter((id) => !removedIds.includes(id)),
+              ].slice(0, 256);
+              await file.write({
+                ...conv,
+                sequence: conv.sequence + 1,
+                notes: keptNotes,
+                feed: keptFeed,
+                ideas: keptIdeas,
+                reminders: conv.reminders.filter((id) => !feedIds.has(id)),
+                ignored,
+              });
+            }
+          }
+          if (sharedIds.size > 0) {
+            const file = sharedFile(stateDir, binding);
+            const common = await file.read();
+            const kept = common.shared.filter((row) => !sharedIds.has(row.id));
+            removedSharedSummaries = common.shared.length - kept.length;
+            if (removedSharedSummaries > 0) {
+              await file.write({
+                ...common,
+                sequence: common.sequence + 1,
+                shared: kept,
+              });
+            }
+          }
+        }
+        // Clean up editorialProvenance / reaction entries for removed Feed/Idea cards in taste sidecar.
+        for (const convThreadId of allJournalThreads) {
+          const removedItemIds = new Set<string>([
+            ...(feedByThread.get(convThreadId) ?? []),
+            ...(ideaByThread.get(convThreadId) ?? []),
+          ]);
+          if (removedItemIds.size === 0) continue;
+          const tasteStore = feedTasteFile(stateDir, binding, convThreadId);
+          const taste = await tasteStore.read();
+          const nextProv = taste.editorialProvenance?.filter(
+            (row) => !removedItemIds.has(row.itemId),
+          );
+          const nextLoved = taste.lovedIds.filter((id) => !removedItemIds.has(id));
+          const nextOrder = taste.customOrderIds.filter((id) => !removedItemIds.has(id));
+          const nextFb = taste.ideaFeedback.filter((row) => !removedItemIds.has(row.itemId));
+          if (
+            (nextProv?.length ?? 0) !== (taste.editorialProvenance?.length ?? 0) ||
+            nextLoved.length !== taste.lovedIds.length ||
+            nextOrder.length !== taste.customOrderIds.length ||
+            nextFb.length !== taste.ideaFeedback.length
+          ) {
+            await tasteStore.write({
+              ...taste,
+              sequence: taste.sequence + 1,
+              lovedIds: nextLoved,
+              customOrderIds: nextOrder,
+              ideaFeedback: nextFb,
+              ...(nextProv !== undefined ? { editorialProvenance: nextProv } : {}),
+              updatedAt: nowIso,
+            });
+          }
+        }
+      }
+
+      // 2. Persist opaque exclusion tombstones (never storing forgotten plaintext!).
+      const updatedExclusionsStore =
+        newExclusions.length > 0
+          ? {
+              ...exclusionsStore,
+              exclusions: [...newExclusions, ...exclusionsStore.exclusions],
+            }
+          : exclusionsStore;
+      if (newExclusions.length > 0) {
+        await store.writeExclusions(updatedExclusionsStore);
+      }
+
+      // 3. Remove selected MEMORY.md lines & bump exclusionEpoch atomically.
+      const lineIndices = new Set(memoryLineTargets.map((t) => t.memoryLineIndex!));
+      const conflictIdsToRemove = new Set(conflictTargets.map((t) => t.conflictId!));
+      let removedMemoryLines = 0;
+      let removedConflicts = 0;
+      let latestManifest = manifest;
+
+      if (lineIndices.size > 0) {
+        const lines = disk.content.split(/\r\n?|\n/u);
+        const expandedMemoryIndices = expandPemBlockLineIndices(lines, lineIndices);
+        const keptLines = lines.filter((_, idx) => {
+          if (expandedMemoryIndices.has(idx)) {
+            removedMemoryLines += 1;
+            return false;
+          }
+          return true;
+        });
+        const nextContent = keptLines
+          .join("\n")
+          .replace(/\n{3,}/gu, "\n\n")
+          .trimEnd();
+        const committed = await store.commitMemoryWrite({
+          binding,
+          baseRevision: disk.revision,
+          content: nextContent,
+          actor: "forget",
+          operator: "owner",
+          summary: `Forgot ${removedMemoryLines} memory line(s)`,
+          nowIso,
+          enforceExclusions: true,
+          manifestTransform: (currentManifest) => {
+            const keptConflicts =
+              conflictIdsToRemove.size > 0
+                ? currentManifest.pendingConflicts.filter(
+                    (c) => !conflictIdsToRemove.has(c.conflictId),
+                  )
+                : currentManifest.pendingConflicts;
+            removedConflicts = currentManifest.pendingConflicts.length - keptConflicts.length;
+            return {
+              ...currentManifest,
+              exclusionEpoch: (currentManifest.exclusionEpoch ?? 0) + 1,
+              pendingConflicts: keptConflicts,
+            };
+          },
+        });
+        if (committed.conflict) {
+          throw stalePreviewError("MEMORY.md changed concurrently during forget sweep.");
+        }
+        latestManifest = committed.manifest;
+      } else if (selected.length > 0 && storedPlan.scope === "main") {
+        const keptConflicts =
+          conflictIdsToRemove.size > 0
+            ? manifest.pendingConflicts.filter((c) => !conflictIdsToRemove.has(c.conflictId))
+            : manifest.pendingConflicts;
+        removedConflicts = manifest.pendingConflicts.length - keptConflicts.length;
+        latestManifest = {
+          ...manifest,
+          exclusionEpoch: (manifest.exclusionEpoch ?? 0) + 1,
+          pendingConflicts: keptConflicts,
+        };
+        await store.writeManifest(latestManifest);
+      } else if (selected.length > 0 && storedPlan.scope === "side") {
+        // Side-only Forget bumps ONLY the side chat's isolated epoch in `side-exclusions.json`
+        // so unrelated main Dreaming runs are never cancelled or paused!
+        await store.bumpSideExclusionEpochUnlocked(binding.id, storedPlan.threadId);
+      }
+
+      // 3b. Physically scrub ALL retained historical MEMORY.md version snapshots & manifest summaries
+      // so neither current readers nor 2.16.0 downgrade readers can recover forgotten plaintext!
+      if (storedPlan.scope === "main" && selected.length > 0) {
+        const scrubRes = await store.scrubHistoricalVersionsUnlocked({
+          bindingId: binding.id,
+          manifest: latestManifest,
+          exclusions: buildExclusionLookup(updatedExclusionsStore),
+          scrubSummaryTerms: [
+            ...(storedPlan.plan.query ? [storedPlan.plan.query] : []),
+            ...historicalVersionTargets.map((t) => t.excerpt.slice(0, 60)),
+          ],
+        });
+        latestManifest = scrubRes.manifest;
+        if (historicalVersionTargets.length > 0 && removedMemoryLines === 0) {
+          removedMemoryLines = scrubRes.scrubbedVersions;
+        }
+      }
+
+      // 4. Remove forgotten claims completely (zero forgotten plaintext remains in claims.json)
+      // and rebuild ALIGNMENT_SYNTHESIS.md from remaining effective durable claims.
+      const claimIds = new Set(claimTargets.map((t) => t.claimId!));
+      let removedClaims = 0;
+      if (claimIds.size > 0) {
+        const kept = claimsStore.claims.filter((c) => !claimIds.has(c.claimId));
+        removedClaims = claimsStore.claims.length - kept.length;
+        if (removedClaims > 0) {
+          await store.writeClaims(
+            { ...claimsStore, claims: kept },
+            { purgeClaimMetaIds: claimIds },
+          );
+          const nowMs = Date.parse(nowIso);
+          const fallbackNowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
+          const durableLines = kept
+            .filter(
+              (c) =>
+                isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : fallbackNowMs) &&
+                (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+            )
+            .slice(0, 24)
+            .map((c) => `- ${c.text}`);
+          await rebuildAlignmentSynthesis({
+            stateDir,
+            binding,
+            nowIso,
+            synthesisLines: durableLines,
+          }).catch(() => {});
+        }
+      }
+
+      // 5. Remove lines from standing files, nested notes/memory/dreams, and side daily logs.
+      // Expand any selection touching a PEM private key delimiter to remove the ENTIRE PEM block
+      // so Forget can never strip delimiters and leave an unredacted key body exposed!
+      let removedHomeNotes = 0;
+      if (homeNoteFiles.size > 0) {
+        for (const [, { subdir, filePath, text, indices }] of homeNoteFiles) {
+          const lines = text.split(/\r\n?|\n/u);
+          const expandedIndices = expandPemBlockLineIndices(lines, indices);
+          const kept = lines.filter((_, idx) => !expandedIndices.has(idx));
+          removedHomeNotes += lines.length - kept.length;
+          const nextText = kept.join("\n").trim();
+          if (!nextText && subdir !== "standing") {
+            await NodeFSP.rm(filePath, { force: true });
+          } else {
+            await replacePrivateFile(filePath, nextText ? nextText + "\n" : "", { syncDir: true });
+          }
+        }
+      }
+
+      // 6. On main-scope Forget, clear the disposable embedding index sidecar completely;
+      // on side-scope Forget, scrub forgotten side content hashes, source handles, AND all vectors
+      // owned by that side chat origin so raw message/exchange vectors never linger!
+      if (selected.length > 0) {
+        if (storedPlan.scope === "main") {
+          await memoryEmbeddingIndexStore(stateDir).clear(binding.id);
+        } else {
+          const hashesToScrub = new Set<string>();
+          const handlesToScrub = new Set<string>();
+          for (const target of selected) {
+            hashesToScrub.add(target.contentHash);
+            hashesToScrub.add(fingerprintMemoryContent(target.excerpt));
+            const redactedExcerpt = redactMemorySecrets(target.excerpt).text.trim();
+            if (redactedExcerpt) hashesToScrub.add(fingerprintMemoryContent(redactedExcerpt));
+            if (target.expectedLineText) {
+              hashesToScrub.add(fingerprintMemoryContent(target.expectedLineText));
+              const redactedRaw = redactMemorySecrets(target.expectedLineText).text.trim();
+              if (redactedRaw) hashesToScrub.add(fingerprintMemoryContent(redactedRaw));
+            }
+            if (target.sourceHandle) handlesToScrub.add(target.sourceHandle);
+            for (const h of target.extraSourceHandles ?? []) handlesToScrub.add(h);
+          }
+          await memoryEmbeddingIndexStore(stateDir).scrubContentHashes(binding.id, hashesToScrub, {
+            sourceHandles: handlesToScrub,
+            originThreadId: storedPlan.threadId,
           });
         }
       }
-    }
 
-    // 2. Persist opaque exclusion tombstones (never storing forgotten plaintext!).
-    const updatedExclusionsStore =
-      newExclusions.length > 0
-        ? {
-            ...exclusionsStore,
-            exclusions: [...newExclusions, ...exclusionsStore.exclusions],
-          }
-        : exclusionsStore;
-    if (newExclusions.length > 0) {
-      await store.writeExclusions(updatedExclusionsStore);
-    }
-
-    // 3. Remove selected MEMORY.md lines & bump exclusionEpoch atomically.
-    const lineIndices = new Set(memoryLineTargets.map((t) => t.memoryLineIndex!));
-    const conflictIdsToRemove = new Set(conflictTargets.map((t) => t.conflictId!));
-    let removedMemoryLines = 0;
-    let removedConflicts = 0;
-    let latestManifest = manifest;
-
-    if (lineIndices.size > 0) {
-      const lines = disk.content.split(/\r\n?|\n/u);
-      const expandedMemoryIndices = expandPemBlockLineIndices(lines, lineIndices);
-      const keptLines = lines.filter((_, idx) => {
-        if (expandedMemoryIndices.has(idx)) {
-          removedMemoryLines += 1;
-          return false;
-        }
-        return true;
-      });
-      const nextContent = keptLines
-        .join("\n")
-        .replace(/\n{3,}/gu, "\n\n")
-        .trimEnd();
-      const committed = await store.commitMemoryWrite({
-        binding,
-        baseRevision: disk.revision,
-        content: nextContent,
-        actor: "forget",
-        operator: "owner",
-        summary: `Forgot ${removedMemoryLines} memory line(s)`,
-        nowIso,
-        enforceExclusions: true,
-        manifestTransform: (currentManifest) => {
-          const keptConflicts =
-            conflictIdsToRemove.size > 0
-              ? currentManifest.pendingConflicts.filter(
-                  (c) => !conflictIdsToRemove.has(c.conflictId),
-                )
-              : currentManifest.pendingConflicts;
-          removedConflicts = currentManifest.pendingConflicts.length - keptConflicts.length;
-          return {
-            ...currentManifest,
-            exclusionEpoch: (currentManifest.exclusionEpoch ?? 0) + 1,
-            pendingConflicts: keptConflicts,
-          };
-        },
-      });
-      if (committed.conflict) {
-        throw stalePreviewError("MEMORY.md changed concurrently during forget sweep.");
-      }
-      latestManifest = committed.manifest;
-    } else if (selected.length > 0 && storedPlan.scope === "main") {
-      const keptConflicts =
-        conflictIdsToRemove.size > 0
-          ? manifest.pendingConflicts.filter((c) => !conflictIdsToRemove.has(c.conflictId))
-          : manifest.pendingConflicts;
-      removedConflicts = manifest.pendingConflicts.length - keptConflicts.length;
-      latestManifest = {
-        ...manifest,
-        exclusionEpoch: (manifest.exclusionEpoch ?? 0) + 1,
-        pendingConflicts: keptConflicts,
+      return {
+        planId: storedPlan.plan.planId,
+        executedAt: nowIso,
+        removedMemoryLines,
+        removedClaims,
+        removedPrivateNotes,
+        removedHomeNotes,
+        removedSharedSummaries,
+        removedConflicts,
+        exclusionsRecorded: newExclusions.length,
+        providerRetentionNotice: true,
       };
-      await store.writeManifest(latestManifest);
-    } else if (selected.length > 0 && storedPlan.scope === "side") {
-      // Side-only Forget bumps ONLY the side chat's isolated epoch in `side-exclusions.json`
-      // so unrelated main Dreaming runs are never cancelled or paused!
-      await store.bumpSideExclusionEpochUnlocked(binding.id, storedPlan.threadId);
-    }
-
-    // 3b. Physically scrub ALL retained historical MEMORY.md version snapshots & manifest summaries
-    // so neither current readers nor 2.16.0 downgrade readers can recover forgotten plaintext!
-    if (storedPlan.scope === "main" && selected.length > 0) {
-      const scrubRes = await store.scrubHistoricalVersionsUnlocked({
-        bindingId: binding.id,
-        manifest: latestManifest,
-        exclusions: buildExclusionLookup(updatedExclusionsStore),
-        scrubSummaryTerms: [
-          ...(storedPlan.plan.query ? [storedPlan.plan.query] : []),
-          ...historicalVersionTargets.map((t) => t.excerpt.slice(0, 60)),
-        ],
-      });
-      latestManifest = scrubRes.manifest;
-      if (historicalVersionTargets.length > 0 && removedMemoryLines === 0) {
-        removedMemoryLines = scrubRes.scrubbedVersions;
-      }
-    }
-
-    // 4. Remove forgotten claims completely (zero forgotten plaintext remains in claims.json)
-    // and rebuild ALIGNMENT_SYNTHESIS.md from remaining effective durable claims.
-    const claimIds = new Set(claimTargets.map((t) => t.claimId!));
-    let removedClaims = 0;
-    if (claimIds.size > 0) {
-      const kept = claimsStore.claims.filter((c) => !claimIds.has(c.claimId));
-      removedClaims = claimsStore.claims.length - kept.length;
-      if (removedClaims > 0) {
-        await store.writeClaims({ ...claimsStore, claims: kept }, { purgeClaimMetaIds: claimIds });
-        const nowMs = Date.parse(nowIso);
-        const fallbackNowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
-        const durableLines = kept
-          .filter(
-            (c) =>
-              isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : fallbackNowMs) &&
-              (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-          )
-          .slice(0, 24)
-          .map((c) => `- ${c.text}`);
-        await rebuildAlignmentSynthesis({
-          stateDir,
-          binding,
-          nowIso,
-          synthesisLines: durableLines,
-        }).catch(() => {});
-      }
-    }
-
-    // 5. Remove lines from standing files, nested notes/memory/dreams, and side daily logs.
-    // Expand any selection touching a PEM private key delimiter to remove the ENTIRE PEM block
-    // so Forget can never strip delimiters and leave an unredacted key body exposed!
-    let removedHomeNotes = 0;
-    if (homeNoteFiles.size > 0) {
-      for (const [, { subdir, filePath, text, indices }] of homeNoteFiles) {
-        const lines = text.split(/\r\n?|\n/u);
-        const expandedIndices = expandPemBlockLineIndices(lines, indices);
-        const kept = lines.filter((_, idx) => !expandedIndices.has(idx));
-        removedHomeNotes += lines.length - kept.length;
-        const nextText = kept.join("\n").trim();
-        if (!nextText && subdir !== "standing") {
-          await NodeFSP.rm(filePath, { force: true });
-        } else {
-          await replacePrivateFile(filePath, nextText ? nextText + "\n" : "", { syncDir: true });
-        }
-      }
-    }
-
-    // 6. On main-scope Forget, clear the disposable embedding index sidecar completely;
-    // on side-scope Forget, scrub forgotten side content hashes, source handles, AND all vectors
-    // owned by that side chat origin so raw message/exchange vectors never linger!
-    if (selected.length > 0) {
-      if (storedPlan.scope === "main") {
-        await memoryEmbeddingIndexStore(stateDir).clear(binding.id);
-      } else {
-        const hashesToScrub = new Set<string>();
-        const handlesToScrub = new Set<string>();
-        for (const target of selected) {
-          hashesToScrub.add(target.contentHash);
-          hashesToScrub.add(fingerprintMemoryContent(target.excerpt));
-          const redactedExcerpt = redactMemorySecrets(target.excerpt).text.trim();
-          if (redactedExcerpt) hashesToScrub.add(fingerprintMemoryContent(redactedExcerpt));
-          if (target.expectedLineText) {
-            hashesToScrub.add(fingerprintMemoryContent(target.expectedLineText));
-            const redactedRaw = redactMemorySecrets(target.expectedLineText).text.trim();
-            if (redactedRaw) hashesToScrub.add(fingerprintMemoryContent(redactedRaw));
-          }
-          if (target.sourceHandle) handlesToScrub.add(target.sourceHandle);
-          for (const h of target.extraSourceHandles ?? []) handlesToScrub.add(h);
-        }
-        await memoryEmbeddingIndexStore(stateDir).scrubContentHashes(binding.id, hashesToScrub, {
-          sourceHandles: handlesToScrub,
-          originThreadId: storedPlan.threadId,
+    });
+  } catch (err) {
+    if (!memoryMutationsStarted && workspaceRollbackState) {
+      try {
+        const wsStore = assistantWorkspaceStore(stateDir);
+        const liveWs = await wsStore.read(binding);
+        const existingSaved = new Set(
+          liveWs.saved.map((item) => stableSavedExcerptRef(item.source, item.text)),
+        );
+        const restoredSaved = [
+          ...workspaceRollbackState.removedSaved.filter(
+            (item) => !existingSaved.has(stableSavedExcerptRef(item.source, item.text)),
+          ),
+          ...liveWs.saved,
+        ];
+        const existingGoalIds = new Set(liveWs.goals.map((g) => g.id));
+        const restoredGoals = [
+          ...workspaceRollbackState.removedGoals.filter((g) => !existingGoalIds.has(g.id)),
+          ...liveWs.goals,
+        ];
+        const existingResKeys = new Set((liveWs.results ?? []).map((r) => `${r.threadId}:${r.id}`));
+        const restoredResults = [
+          ...workspaceRollbackState.removedResults.filter(
+            (r) => !existingResKeys.has(`${r.threadId}:${r.id}`),
+          ),
+          ...(liveWs.results ?? []),
+        ];
+        await wsStore.write(binding, {
+          ...liveWs,
+          revision: liveWs.revision + 1,
+          saved: restoredSaved,
+          goals: restoredGoals,
+          ...(liveWs.results !== undefined || restoredResults.length > 0
+            ? { results: restoredResults }
+            : {}),
         });
+      } catch {
+        // Best-effort workspace compensation; always propagate the original validation error.
       }
     }
-
-    return {
-      planId: storedPlan.plan.planId,
-      executedAt: nowIso,
-      removedMemoryLines,
-      removedClaims,
-      removedPrivateNotes,
-      removedHomeNotes,
-      removedSharedSummaries,
-      removedConflicts,
-      exclusionsRecorded: newExclusions.length,
-      providerRetentionNotice: true,
-    };
-  });
+    throw err;
+  }
 }

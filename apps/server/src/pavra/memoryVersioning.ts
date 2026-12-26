@@ -27,6 +27,7 @@ import {
   assistantHome,
   type Binding,
   ensureLocalDirectory,
+  isAssistantFileError,
   isMissingFileError,
   readPrivateFile,
   replacePrivateFile,
@@ -761,9 +762,7 @@ export async function readSideExclusionEpochsMap(
     });
     const parsed = decodeSideExclusions(raw);
     if (parsed.bindingId !== bindingId) return null;
-    return new Map(
-      (parsed.sideEpochs ?? []).map((entry) => [entry.threadId.toLowerCase(), entry.epoch]),
-    );
+    return new Map((parsed.sideEpochs ?? []).map((entry) => [entry.threadId, entry.epoch]));
   } catch (cause) {
     if (isMissingFileError(cause)) return new Map();
     return null;
@@ -1144,6 +1143,22 @@ export function memoryVersionStore(stateDir: string) {
     await NodeFSP.rm(paths.pendingTxFile, { force: true });
   }
 
+  async function isOversizedRegularMemoryFile(binding: Binding): Promise<boolean> {
+    try {
+      const memPath = NodePath.join(home.directory(binding), "MEMORY.md");
+      const stat = await NodeFSP.lstat(memPath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return false;
+      if (stat.size > PAVRA_MEMORY_CHARS) return true;
+      const raw = await readPrivateFile(memPath, { maxBytes: PAVRA_MEMORY_CHARS * 4 });
+      return (
+        raw.length > PAVRA_MEMORY_CHARS ||
+        raw.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async function recover(binding: Binding, nowIso: string): Promise<MemoryManifest> {
     return withBindingMemoryLock(stateDir, binding.id, async () => {
       try {
@@ -1154,7 +1169,16 @@ export function memoryVersionStore(stateDir: string) {
       } catch (cause) {
         if (!isMissingFileError(cause)) throw cause;
       }
-      return reconcileWithDiskUnlocked(binding, nowIso);
+      try {
+        return await reconcileWithDiskUnlocked(binding, nowIso);
+      } catch (cause) {
+        // An externally overgrown regular MEMORY.md must stay read-only rather than breaking
+        // cold-start Identity listing or unrelated standing-file inspection!
+        if (isAssistantFileError(cause) && (await isOversizedRegularMemoryFile(binding))) {
+          return (await readManifestRaw(binding.id)) ?? defaultManifest(binding.id, sha256Hex(""));
+        }
+        throw cause;
+      }
     });
   }
 
@@ -1378,7 +1402,71 @@ export function memoryVersionStore(stateDir: string) {
         nextMetaMap.set(claimId, meta);
       }
     }
-    const metaEntries = Array.from(nextMetaMap.values()).slice(0, MAX_CLAIM_META_ENTRIES);
+    const allMetaEntries = Array.from(nextMetaMap.values());
+    let metaEntries = allMetaEntries;
+    if (allMetaEntries.length > MAX_CLAIM_META_ENTRIES) {
+      // Protect EVERY expired/timed claim whose linked copy still exists on disk in MEMORY.md,
+      // ALIGNMENT_SYNTHESIS.md, or daily memory logs so 2,048+ claim rollovers NEVER resurrect
+      // expired facts!
+      const liveDiskHashes = new Set<string>();
+      const liveDiskClaimIds = new Set<string>();
+      const scanDiskText = (text: string) => {
+        for (const rawLine of text.split(/\r\n?|\n/u)) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) continue;
+          liveDiskHashes.add(fingerprintMemoryContent(trimmed));
+          const stripped = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+          if (stripped && stripped !== trimmed) {
+            liveDiskHashes.add(fingerprintMemoryContent(stripped));
+          }
+          for (const match of trimmed.matchAll(/claim:([0-9a-f-]{36})/giu)) {
+            liveDiskClaimIds.add(match[1]!.toLowerCase());
+          }
+        }
+      };
+      const assistantDir = NodePath.join(stateDir, "pavra", "assistants", store.bindingId);
+      const diskFilesToScan = [
+        NodePath.join(assistantDir, "MEMORY.md"),
+        NodePath.join(assistantDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md"),
+      ];
+      try {
+        const memEntries = await NodeFSP.readdir(NodePath.join(assistantDir, "memory"), {
+          withFileTypes: true,
+        });
+        for (const ent of memEntries) {
+          if (ent.isFile() && ent.name.endsWith(".md")) {
+            diskFilesToScan.push(NodePath.join(assistantDir, "memory", ent.name));
+          }
+        }
+      } catch {
+        // Ignore missing memory/ directory safely.
+      }
+      for (const filePath of diskFilesToScan) {
+        try {
+          const text = await readPrivateFile(filePath, { maxBytes: 256 * 1024 });
+          scanDiskText(text);
+        } catch {
+          // Ignore missing or oversized file safely.
+        }
+      }
+      const activeClaimIds = new Set(boundedClaims.map((c) => c.claimId));
+      const pinned: ClaimMetaEntry[] = [];
+      const rest: ClaimMetaEntry[] = [];
+      for (const entry of allMetaEntries) {
+        const isDiskBacked =
+          liveDiskClaimIds.has(entry.claimId.toLowerCase()) ||
+          (entry.memoryLine !== undefined &&
+            liveDiskHashes.has(fingerprintMemoryContent(entry.memoryLine))) ||
+          (entry.textHash !== undefined && liveDiskHashes.has(entry.textHash));
+        if (activeClaimIds.has(entry.claimId) || isDiskBacked) {
+          pinned.push(entry);
+        } else {
+          rest.push(entry);
+        }
+      }
+      const remainingCap = Math.max(0, MAX_CLAIM_META_ENTRIES - pinned.length);
+      metaEntries = [...pinned, ...rest.slice(0, remainingCap)];
+    }
     if (metaEntries.length > 0) {
       const encodedMeta =
         encodeClaimMeta({
@@ -1616,12 +1704,11 @@ export function memoryVersionStore(stateDir: string) {
   ): Promise<number> {
     const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
     const current = await readSideExclusionsRaw(bindingId);
-    const targetLower = sideThreadId.toLowerCase();
     const nextEpochs = [...(current.sideEpochs ?? [])];
-    const idx = nextEpochs.findIndex((entry) => entry.threadId.toLowerCase() === targetLower);
+    const idx = nextEpochs.findIndex((entry) => entry.threadId === sideThreadId);
     const nextEpoch = idx >= 0 ? nextEpochs[idx]!.epoch + 1 : 1;
     if (idx >= 0) {
-      nextEpochs[idx] = { threadId: nextEpochs[idx]!.threadId, epoch: nextEpoch };
+      nextEpochs[idx] = { threadId: sideThreadId, epoch: nextEpoch };
     } else {
       nextEpochs.unshift({ threadId: sideThreadId, epoch: nextEpoch });
     }
@@ -1637,36 +1724,34 @@ export function memoryVersionStore(stateDir: string) {
 
   async function removeSideExclusions(bindingId: string, sideThreadId: string): Promise<void> {
     return withBindingMemoryLock(stateDir, bindingId, async () => {
-      const targetScopeLower = `thread:${sideThreadId.toLowerCase()}`;
-      const targetTidLower = sideThreadId.toLowerCase();
+      const targetScope = `thread:${sideThreadId}`;
       const paths = memoryStatePaths(stateDir, bindingId);
       const side = await readSideExclusionsRaw(bindingId);
-      const keptSide = side.exclusions.filter(
-        (entry) => entry.scopeKey.toLowerCase() !== targetScopeLower,
-      );
-      const keptEpochs = (side.sideEpochs ?? []).filter(
-        (entry) => entry.threadId.toLowerCase() !== targetTidLower,
-      );
-      if (
-        keptSide.length !== side.exclusions.length ||
-        keptEpochs.length !== (side.sideEpochs?.length ?? 0)
-      ) {
-        await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
-        const nextSide: SideMemoryExclusionsStore = {
-          version: 1,
-          bindingId,
-          ...(keptEpochs.length > 0 ? { sideEpochs: keptEpochs } : {}),
-          exclusions: keptSide,
-        };
-        await replacePrivateFile(paths.sideExclusionsFile, encodeSideExclusions(nextSide) + "\n", {
-          syncDir: true,
-        });
+      const keptSide = side.exclusions.filter((entry) => entry.scopeKey !== targetScope);
+      // Always advance and retain a durable per-thread epoch on side-chat deletion (even if the
+      // side chat had 0 prior exclusions) so any in-flight semantic reindex/search immediately
+      // detects the deletion inside `writeIfFenced` and never restores deleted-side vectors!
+      const nextEpochs = [...(side.sideEpochs ?? [])];
+      const existingIdx = nextEpochs.findIndex((entry) => entry.threadId === sideThreadId);
+      const bumpedEpoch = existingIdx >= 0 ? nextEpochs[existingIdx]!.epoch + 1 : 1;
+      if (existingIdx >= 0) {
+        nextEpochs[existingIdx] = { threadId: sideThreadId, epoch: bumpedEpoch };
+      } else {
+        nextEpochs.unshift({ threadId: sideThreadId, epoch: bumpedEpoch });
       }
-      // Also strip any legacy thread-scoped entries if present in exclusions.json.
+      await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
+      const nextSide: SideMemoryExclusionsStore = {
+        version: 1,
+        bindingId,
+        sideEpochs: nextEpochs.slice(0, 1024),
+        exclusions: keptSide,
+      };
+      await replacePrivateFile(paths.sideExclusionsFile, encodeSideExclusions(nextSide) + "\n", {
+        syncDir: true,
+      });
+      // Also strip any legacy thread-scoped entries matching this exact side thread in exclusions.json.
       const main = await readMainExclusionsRaw(bindingId);
-      const keptMain = main.exclusions.filter(
-        (entry) => entry.scopeKey.toLowerCase() !== targetScopeLower,
-      );
+      const keptMain = main.exclusions.filter((entry) => entry.scopeKey !== targetScope);
       if (keptMain.length !== main.exclusions.length) {
         await ensureMemoryDirectoryChain(stateDir, bindingId, true, ["versions"]);
         await replacePrivateFile(

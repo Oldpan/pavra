@@ -625,6 +625,95 @@ function supportedIanaRegionTokens(
   return allowed;
 }
 
+const EVIDENCE_CLAUSE_SPLIT_RE = /\b(?:and|but|while|whereas)\b|[;,，；]/iu;
+const THIRD_PARTY_CLAUSE_SUBJECT_RE =
+  /^\s*(?:(?:my|our)\s+(?:friend|partner|wife|husband|sister|brother|mom|mother|dad|father|colleague|coworker|boss|roommate|neighbor|son|daughter|uncle|aunt|cousin|team|manager)\b|(?:he|she|they)\b)/iu;
+const COMPARATIVE_PREF_RE =
+  /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)\s+(?:over|to|rather\s+than|instead\s+of|more\s+than)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:and|but|while|for|in|on|at|every|during|when)\b)/giu;
+const FROM_TO_DIRECTION_RE =
+  /\bfrom\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+
+function filterSourceClausesForActor(sourceText: string, claimText: string): string {
+  const claimMentionsThirdParty =
+    /\b(?:my|our)\s+(?:friend|partner|wife|husband|sister|brother|mom|mother|dad|father|colleague|coworker|boss|roommate|neighbor|son|daughter|uncle|aunt|cousin|team|manager)\b|\b(?:he|she|they)\b/iu.test(
+      claimText,
+    );
+  if (claimMentionsThirdParty) return sourceText;
+  const clauses = sourceText
+    .split(EVIDENCE_CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (clauses.length <= 1) {
+    return THIRD_PARTY_CLAUSE_SUBJECT_RE.test(sourceText) ? "" : sourceText;
+  }
+  return clauses.filter((clause) => !THIRD_PARTY_CLAUSE_SUBJECT_RE.test(clause)).join(" ; ");
+}
+
+function extractDirectedPairs(
+  text: string,
+  regex: RegExp,
+): readonly { readonly left: Set<string>; readonly right: Set<string> }[] {
+  const pairs: { readonly left: Set<string>; readonly right: Set<string> }[] = [];
+  for (const match of text.matchAll(regex)) {
+    const left = tokenSet(match[1] ?? "");
+    const right = tokenSet(match[2] ?? "");
+    if (left.size > 0 && right.size > 0) {
+      pairs.push({ left, right });
+    }
+  }
+  return pairs;
+}
+
+function setsOverlapStemmed(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  const bStems = new Set(Array.from(b, stemEnglishToken));
+  for (const tok of a) {
+    if (b.has(tok) || bStems.has(stemEnglishToken(tok))) return true;
+  }
+  return false;
+}
+
+function directedPairsSupported(
+  claimPairs: readonly { readonly left: Set<string>; readonly right: Set<string> }[],
+  sourcePairs: readonly { readonly left: Set<string>; readonly right: Set<string> }[],
+): boolean {
+  for (const cp of claimPairs) {
+    const ok = sourcePairs.some(
+      (sp) => setsOverlapStemmed(cp.left, sp.left) && setsOverlapStemmed(cp.right, sp.right),
+    );
+    if (!ok) return false;
+  }
+  return true;
+}
+
+function numericClausesSupported(claimText: string, sourceText: string): boolean {
+  const claimClauses = claimText
+    .split(EVIDENCE_CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter((c) => /\d/u.test(c));
+  if (claimClauses.length === 0) return true;
+  const sourceClauses = sourceText
+    .split(EVIDENCE_CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (sourceClauses.length <= 1) return true;
+  const sourceClauseSets = sourceClauses.map((clause) => {
+    const toks = tokenSet(clause);
+    const stems = new Set(Array.from(toks, stemEnglishToken));
+    return { toks, stems };
+  });
+  for (const clause of claimClauses) {
+    const clauseTokens = Array.from(tokenSet(clause)).filter(
+      (tok) => !GENERIC_CLAIM_FRAMING_TOKENS.has(tok),
+    );
+    if (clauseTokens.length === 0) continue;
+    const supportedBySingleClause = sourceClauseSets.some(({ toks, stems }) =>
+      clauseTokens.every((tok) => toks.has(tok) || stems.has(stemEnglishToken(tok))),
+    );
+    if (!supportedBySingleClause) return false;
+  }
+  return true;
+}
+
 function overlapsSource(
   claimText: string,
   sourceText: string,
@@ -633,9 +722,12 @@ function overlapsSource(
     readonly assistantText?: string;
   },
 ): boolean {
-  const effectiveSource = options?.strictUserEvidence
+  const declarativeSource = options?.strictUserEvidence
     ? extractDeclarativeUserText(sourceText)
     : sourceText;
+  const effectiveSource = options?.strictUserEvidence
+    ? filterSourceClausesForActor(declarativeSource, claimText)
+    : declarativeSource;
   const normSource = normalizeMemoryMatchText(effectiveSource);
   const normClaim = normalizeMemoryMatchText(claimText);
   if (!normSource || !normClaim) return false;
@@ -649,6 +741,19 @@ function overlapsSource(
     for (const tok of claimPol.neg) {
       if (srcPol.pos.has(tok) && !srcPol.neg.has(tok)) return false;
     }
+    // Preserve comparative preference direction (`prefer A over B`), directional movement
+    // (`from A to B`), and clause-local numeric assignments (`5 miles on Monday` vs `9 on Friday`).
+    const claimComps = extractDirectedPairs(claimText, COMPARATIVE_PREF_RE);
+    if (claimComps.length > 0) {
+      const sourceComps = extractDirectedPairs(effectiveSource, COMPARATIVE_PREF_RE);
+      if (!directedPairsSupported(claimComps, sourceComps)) return false;
+    }
+    const claimMoves = extractDirectedPairs(claimText, FROM_TO_DIRECTION_RE);
+    if (claimMoves.length > 0) {
+      const sourceMoves = extractDirectedPairs(effectiveSource, FROM_TO_DIRECTION_RE);
+      if (!directedPairsSupported(claimMoves, sourceMoves)) return false;
+    }
+    if (!numericClausesSupported(claimText, effectiveSource)) return false;
   }
   const claimTokens = tokenSet(claimText);
   const sourceTokens = tokenSet(effectiveSource);

@@ -144,13 +144,25 @@ export const make = Effect.gen(function* () {
   const readGoalLinks = Effect.fnUntraced(function* (
     binding: Pick<Binding, "id">,
     stored?: StoredRoutines,
+    options?: { readonly forProjection?: boolean },
   ) {
     const links = yield* files(() => goalLinks.read(binding, stored));
     if (links.routines.length === 0 && links.proposals.length === 0) return links;
     const workspace = yield* files(() => workspaceStore.read(binding)).pipe(
       Effect.orElseSucceed(() => null),
     );
-    if (!workspace) return links;
+    if (!workspace) {
+      if (options?.forProjection) {
+        const empty: StoredRoutineGoalLinks = {
+          version: 1,
+          bindingId: binding.id,
+          routines: [],
+          proposals: [],
+        };
+        return empty;
+      }
+      return links;
+    }
     const liveGoalIds = new Set(workspace.goals.map((g) => g.id));
     const validRoutines = links.routines.filter((r) => liveGoalIds.has(r.goalId));
     const validProposals = links.proposals.filter((p) => liveGoalIds.has(p.goalId));
@@ -211,7 +223,6 @@ export const make = Effect.gen(function* () {
   ) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
-        const links = linksOverride ?? (yield* readGoalLinks(binding, next));
         if (linksOverride !== undefined) {
           // Two-phase crash-recoverable commit: stage pending links -> write routine ledger ->
           // promote links -> clear pending marker. A failed ledger write never mutates goal-links.
@@ -232,7 +243,8 @@ export const make = Effect.gen(function* () {
         } else {
           yield* writeStoreOnly(binding, next);
         }
-        yield* publish(binding, next, links, nowMs);
+        const projectedLinks = yield* readGoalLinks(binding, next, { forProjection: true });
+        yield* publish(binding, next, projectedLinks, nowMs);
       }),
     );
 
@@ -349,7 +361,7 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const { binding } = yield* resolve(validatedThreadId);
             const stored = yield* loadStore(binding);
-            const links = yield* readGoalLinks(binding, stored);
+            const links = yield* readGoalLinks(binding, stored, { forProjection: true });
             return {
               seq: broadcastSeq,
               snapshot: projectSnapshot(
@@ -376,7 +388,7 @@ export const make = Effect.gen(function* () {
                   const links =
                     event.bindingId === binding.id
                       ? event.goalLinks
-                      : yield* readGoalLinks(binding, stored);
+                      : yield* readGoalLinks(binding, stored, { forProjection: true });
                   return projectSnapshot(
                     stored,
                     validatedThreadId,
@@ -687,7 +699,7 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      yield* commitStore(caller.binding, next, nowMs, nextLinks);
+      yield* commitStore(caller.binding, next, nowMs, nextLinks !== links ? nextLinks : undefined);
       // Explicitly retire any orphaned pending manual run intent when a routine is removed!
       if (change.action === "remove") {
         const curManual = yield* files(() => manualRuns.read(caller.binding)).pipe(
@@ -705,7 +717,8 @@ export const make = Effect.gen(function* () {
         }
       }
     }
-    return projectSnapshot(next, input.threadId, machines, nextLinks);
+    const projectedLinks = yield* readGoalLinks(caller.binding, next, { forProjection: true });
+    return projectSnapshot(next, input.threadId, machines, projectedLinks);
   }, lock);
 
   const propose = Effect.fn("PavraRoutines.propose")(function* (

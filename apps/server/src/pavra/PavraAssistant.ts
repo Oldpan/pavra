@@ -655,6 +655,13 @@ export const make = Effect.gen(function* () {
       );
     if (!threadRetired) allSucceeded = false;
 
+    // Advance side deletion epoch & remove exclusions BEFORE scrubbing embedding cache so any
+    // concurrent semantic reindex immediately sees the bumped deletion epoch inside writeIfFenced!
+    const exclCleanup = yield* files(() =>
+      memoryVersionStore(config.stateDir).removeSideExclusions(binding.id, targetThreadId),
+    ).pipe(Effect.result);
+    if (Result.isFailure(exclCleanup)) allSucceeded = false;
+
     const cleanupSteps = yield* Effect.all([
       files(() => conversationFile(config.stateDir, binding, targetThreadId).remove()).pipe(
         Effect.result,
@@ -672,9 +679,6 @@ export const make = Effect.gen(function* () {
       files(() => removeSideChatMemoryDir(config.stateDir, binding, targetThreadId)).pipe(
         Effect.result,
       ),
-      files(() =>
-        memoryVersionStore(config.stateDir).removeSideExclusions(binding.id, targetThreadId),
-      ).pipe(Effect.result),
       files(() =>
         memoryEmbeddingIndexStore(config.stateDir).scrubContentHashes(binding.id, new Set(), {
           originThreadId: targetThreadId,
@@ -989,12 +993,8 @@ export const make = Effect.gen(function* () {
       threads.getThreadShell(binding.threadId).pipe(Effect.orElseSucceed(() => null)),
     ]);
     const seenMap = seenState ? buildChatSeenMap(seenState) : new Map<ThreadId, string>();
-    const deletedLowerSet = new Set(
-      (pinState?.deletedThreadIds ?? []).map((id) => id.toLowerCase()),
-    );
-    const pinIndex = new Map(
-      (pinState?.pinnedThreadIds ?? []).map((id, idx) => [id.toLowerCase(), idx]),
-    );
+    const deletedSet = new Set(pinState?.deletedThreadIds ?? []);
+    const pinIndex = new Map((pinState?.pinnedThreadIds ?? []).map((id, idx) => [id, idx]));
     const metaByGoalId = new Map((goalMetaState?.entries ?? []).map((e) => [e.goalId, e]));
     const editors = new Map(
       stored.spaces.map((space) => [space.id, sideChatThreadId(editorId(binding, space))]),
@@ -1038,7 +1038,7 @@ export const make = Effect.gen(function* () {
 
     const projectedChats: Array<PavraWorkspace["chats"][number]> = [];
     for (const chat of stored.chats) {
-      if (!visible.has(chat.threadId) || deletedLowerSet.has(chat.threadId.toLowerCase())) continue;
+      if (!visible.has(chat.threadId) || deletedSet.has(chat.threadId)) continue;
       const { threadId, spaceId, title, archived, updatedAt } = chat;
       const shell = shells.get(threadId);
       const runCompletedAt = shell?.latestRunCompletedAt
@@ -1074,7 +1074,7 @@ export const make = Effect.gen(function* () {
           )
         : 0;
       const hasUnread = unreadState.unread && counted > 0;
-      const pOrder = pinIndex.get(threadId.toLowerCase());
+      const pOrder = pinIndex.get(threadId);
       projectedChats.push({
         threadId,
         spaceId,
@@ -1447,9 +1447,21 @@ export const make = Effect.gen(function* () {
           return yield* failed("Choose an existing goal.");
         }
         const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const targetPrevMs = Date.parse(target.updatedAt);
+        const nowMs = Date.parse(nowIso);
+        const goalUpdatedAt =
+          Number.isFinite(targetPrevMs) && Number.isFinite(nowMs) && nowMs <= targetPrevMs
+            ? DateTime.formatIso(DateTime.makeUnsafe(targetPrevMs + 1))
+            : nowIso;
         const wantsCompleted =
           change.status === "completed" ? true : change.status !== undefined ? false : undefined;
-        let nextWorkspace: StoredWorkspace = { ...current, revision: current.revision + 1 };
+        let nextWorkspace: StoredWorkspace = {
+          ...current,
+          revision: current.revision + 1,
+          goals: current.goals.map((row) =>
+            row.id === target.id ? { ...row, updatedAt: goalUpdatedAt } : row,
+          ),
+        };
         if (wantsCompleted !== undefined && wantsCompleted !== target.completed) {
           const goalOutcome = applyWorkspaceChange(
             current,
@@ -1463,7 +1475,7 @@ export const make = Effect.gen(function* () {
               source: target.source,
               ...(target.parentId ? { parentId: target.parentId } : {}),
             },
-            nowIso,
+            goalUpdatedAt,
             input.threadId,
           );
           if (!goalOutcome.ok) return yield* failed(goalOutcome.message);
@@ -1473,13 +1485,16 @@ export const make = Effect.gen(function* () {
           ...(change.origin !== undefined ? { origin: change.origin } : {}),
           ...(change.status !== undefined ? { status: change.status } : {}),
           ...(change.category !== undefined ? { category: change.category } : {}),
-          ...(wantsCompleted !== undefined ? { completedAt: wantsCompleted ? nowIso : null } : {}),
-          lastEventAt: nowIso,
+          ...(wantsCompleted !== undefined
+            ? { completedAt: wantsCompleted ? goalUpdatedAt : null }
+            : {}),
+          lastEventAt: goalUpdatedAt,
         };
         return yield* Effect.uninterruptible(
           Effect.gen(function* () {
             // Reconcile any previously committed pending goal metadata and stage the new pending
-            // patch BEFORE writing workspace so a second goal edit never clobbers a committed one!
+            // patch BEFORE writing workspace so a second goal edit never clobbers a committed one,
+            // recording the exact expected goal updatedAt timestamp as 2.16.0-safe commit proof!
             yield* files(() =>
               goalMeta.stagePending(
                 binding.id,
@@ -1488,6 +1503,10 @@ export const make = Effect.gen(function* () {
                 change.id,
                 metaPatch,
                 current.revision,
+                {
+                  previousGoalUpdatedAt: target.updatedAt,
+                  expectedGoalUpdatedAt: goalUpdatedAt,
+                },
               ),
             );
             yield* files(() => workspaceStore.write(binding, nextWorkspace));

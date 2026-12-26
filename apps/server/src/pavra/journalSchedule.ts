@@ -40,7 +40,13 @@ import {
   type StoredEditorialProvenance,
 } from "./feedTasteStore.ts";
 import { conversationFile, pageForEditor, type Conversation } from "./journalStore.ts";
-import { filterExcludedMemoryLines, type ExclusionLookup } from "./memoryRedaction.ts";
+import {
+  filterExcludedMemoryLines,
+  fingerprintMemoryContent,
+  fingerprintSourceHandle,
+  stableSavedExcerptRef,
+  type ExclusionLookup,
+} from "./memoryRedaction.ts";
 import {
   buildExclusionLookup,
   memoryVersionStore,
@@ -396,9 +402,95 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           }
         }
 
-        const safeSavedExcerpts = workspace.saved
-          .map((entry) => filterExcludedMemoryLines(entry.text, initialExclusions).content.trim())
-          .filter(Boolean);
+        const buildEditorialContextFromState = (
+          ws: typeof workspace,
+          goalMetaAvailableFlag: boolean,
+          metaMap: ReadonlyMap<string, { readonly status?: string | undefined }>,
+          briefState: typeof storedBrief,
+          tasteState: typeof storedTaste,
+          exclusions: ExclusionLookup,
+        ) => {
+          const isSavedEntryExcluded = (entry: (typeof ws.saved)[number]): boolean => {
+            const ref = stableSavedExcerptRef(entry.source, entry.text);
+            if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(ref))) return true;
+            if (entry.source.kind === "message") {
+              const msgHandle = `message:${entry.source.threadId}:${entry.source.messageId}`;
+              const chatHandle = `chat:${entry.source.threadId}:${entry.source.messageId}`;
+              if (
+                exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+                exclusions.sourceHandleHashes.has(fingerprintSourceHandle(chatHandle))
+              ) {
+                return true;
+              }
+            }
+            if (exclusions.contentHashes.has(fingerprintMemoryContent(entry.text))) return true;
+            return filterExcludedMemoryLines(entry.text, exclusions).removedCount > 0;
+          };
+          const safeSavedExcerpts = ws.saved
+            .filter((entry) => !isSavedEntryExcluded(entry))
+            .map((entry) => sanitizeSavedExcerptForEditorial(entry.text))
+            .filter((text): text is string => text !== null);
+          const liveActiveGoals = goalMetaAvailableFlag
+            ? ws.goals.filter((g) => {
+                if (g.completed) return false;
+                if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`goal:${g.id}`))) {
+                  return false;
+                }
+                const fullGoalText = g.detail ? `${g.title}: ${g.detail}` : g.title;
+                if (
+                  exclusions.contentHashes.has(fingerprintMemoryContent(fullGoalText)) ||
+                  exclusions.contentHashes.has(fingerprintMemoryContent(g.title)) ||
+                  filterExcludedMemoryLines(fullGoalText, exclusions).removedCount > 0
+                ) {
+                  return false;
+                }
+                const status = metaMap.get(g.id)?.status;
+                return status !== "paused" && status !== "archived" && status !== "completed";
+              })
+            : [];
+          const liveActiveGoalTitles = liveActiveGoals
+            .map((g) => sanitizeSavedExcerptForEditorial(g.title))
+            .filter((title): title is string => title !== null)
+            .slice(0, 6);
+          const liveGuidance = buildFeedGuidanceBlock({
+            feedBriefText: briefState.text,
+            briefing: before.briefing,
+            savedExcerpts: safeSavedExcerpts,
+            tasteSignals: id === binding.threadId ? buildTasteSignalsBlock(tasteState) : null,
+          });
+          return {
+            activeGoals: liveActiveGoals,
+            activeGoalTitles: liveActiveGoalTitles,
+            guidance: liveGuidance,
+          };
+        };
+
+        // Untraced: shares the enclosing journal tick span.
+        const loadLiveEditorialContext = Effect.fnUntraced(function* (exclusions: ExclusionLookup) {
+          const [liveWs, liveBrief, liveTaste] = yield* Effect.all([
+            file(() => assistantWorkspaceStore(stateDir).read(binding)),
+            file(briefStore.read),
+            file(() => feedTasteFile(stateDir, binding, id).read()),
+          ]);
+          const liveMetaOutcome = yield* file(() =>
+            goalMetaStore(stateDir).read(binding.id, liveWs.revision),
+          ).pipe(Effect.result);
+          const liveMetaAvailable = Result.isSuccess(liveMetaOutcome);
+          const liveMetaMap = new Map(
+            liveMetaAvailable
+              ? liveMetaOutcome.success.entries.map((entry) => [entry.goalId, entry] as const)
+              : [],
+          );
+          return buildEditorialContextFromState(
+            liveWs,
+            liveMetaAvailable,
+            liveMetaMap,
+            liveBrief,
+            liveTaste,
+            exclusions,
+          );
+        });
+
         const goalMetaOutcome = yield* file(() =>
           goalMetaStore(stateDir).read(binding.id, workspace.revision),
         ).pipe(Effect.result);
@@ -410,29 +502,14 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         );
         // Fail closed when goal metadata is unreadable so paused/archived goals can neither
         // re-enter editorial prompts nor bypass Feed cadence via urgent slots!
-        const activeGoals = goalMetaAvailable
-          ? workspace.goals.filter((g) => {
-              if (g.completed) return false;
-              const status = metaById.get(g.id)?.status;
-              return status !== "paused" && status !== "archived" && status !== "completed";
-            })
-          : [];
-        const activeGoalTitles = activeGoals
-          .map((g) => {
-            const exclusionClean = filterExcludedMemoryLines(
-              g.title,
-              initialExclusions,
-            ).content.trim();
-            return sanitizeSavedExcerptForEditorial(exclusionClean);
-          })
-          .filter((title): title is string => title !== null)
-          .slice(0, 6);
-        const guidance = buildFeedGuidanceBlock({
-          feedBriefText: storedBrief.text,
-          briefing: before.briefing,
-          savedExcerpts: safeSavedExcerpts,
-          tasteSignals: id === binding.threadId ? buildTasteSignalsBlock(storedTaste) : null,
-        });
+        const { activeGoals, activeGoalTitles, guidance } = buildEditorialContextFromState(
+          workspace,
+          goalMetaAvailable,
+          metaById,
+          storedBrief,
+          storedTaste,
+          initialExclusions,
+        );
         const newsGuidance = buildNewsBriefGuidance(storedBrief.text);
         const dueActiveGoals = activeGoals.filter(
           (g) => g.followUp?.threadId === id && g.followUp.state === "due",
@@ -466,6 +543,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         // for an unrelated routine brief or topic card!
         const urgentOnlyMode =
           !manualRegenerate && !regularEditionCheck.allowed && editionCheck.allowed;
+        const URGENT_STOPWORDS = new Set(["the", "and", "for", "with", "from", "this", "that"]);
         const itemMatchesUrgentSignal = (item: {
           readonly reason: string;
           readonly title: string;
@@ -475,11 +553,27 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           if (dueActiveGoals.length === 0) return false;
           const hay = `${item.title} ${item.detail}`.toLowerCase();
           return dueActiveGoals.some((g) => {
-            const words = g.title
-              .toLowerCase()
-              .split(/\s+/u)
-              .filter((w) => w.length >= 4);
-            return words.length > 0 && words.every((w) => hay.includes(w));
+            const normTitle = g.title.trim().toLowerCase();
+            if (normTitle.length < 2) return false;
+            if (/^[a-z0-9\s]+$/u.test(normTitle)) {
+              const escaped = normTitle
+                .split(/\s+/u)
+                .map((w) => w.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))
+                .join("\\s+");
+              if (new RegExp(`\\b${escaped}\\b`, "u").test(hay)) return true;
+            } else if (hay.includes(normTitle)) {
+              return true;
+            }
+            const tokens = Array.from(
+              normTitle.matchAll(/\p{Script=Han}{2,}|[a-z0-9]{3,}/gu),
+              (m) => m[0],
+            ).filter((tok) => !URGENT_STOPWORDS.has(tok));
+            if (tokens.length === 0) return false;
+            return tokens.every((tok) =>
+              /^\p{Script=Han}+$/u.test(tok)
+                ? hay.includes(tok)
+                : new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\\b`, "u").test(hay),
+            );
           });
         };
 
@@ -928,6 +1022,9 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     yield* file(() => versionStore.readExclusions(binding.id)),
                     id,
                   );
+                  // Reload live workspace saved excerpts, goals, brief, and taste AFTER recent()
+                  // and Stage 1 so any Forget completed mid-tick NEVER leaks into Stage 2 prompts!
+                  const liveEditCtx = yield* loadLiveEditorialContext(preEditExcl);
                   const liveFreshForEdit = eligibleExchanges(
                     before,
                     fresh,
@@ -936,11 +1033,17 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   );
                   const liveEditorialBatch =
                     liveFreshForEdit.length > 0
-                      ? digestBatch(before, liveFreshForEdit, started - idleMs, guidance, {
-                          feedOnly: true,
-                          activeGoalTitles,
-                          exclusions: preEditExcl,
-                        })
+                      ? digestBatch(
+                          before,
+                          liveFreshForEdit,
+                          started - idleMs,
+                          liveEditCtx.guidance,
+                          {
+                            feedOnly: true,
+                            activeGoalTitles: liveEditCtx.activeGoalTitles,
+                            exclusions: preEditExcl,
+                          },
+                        )
                       : null;
                   if (liveEditorialBatch) {
                     const rawEditorial = yield* input.writer.write(
@@ -1021,13 +1124,14 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 yield* file(() => versionStore.readExclusions(binding.id)),
                 id,
               );
+              const liveRegenCtx = yield* loadLiveEditorialContext(preRegenExcl);
               const liveRegenBatch = regenerateDigestBatch(
                 before,
                 pairs,
-                guidance,
+                liveRegenCtx.guidance,
                 pausedRanges,
                 preRegenExcl,
-                { activeGoalTitles },
+                { activeGoalTitles: liveRegenCtx.activeGoalTitles },
               );
               if (liveRegenBatch) {
                 const rawEntries = yield* input.writer.write(

@@ -24,7 +24,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { isAssistantFileError, type Binding } from "./assistantHome.ts";
+import { assistantHome, isAssistantFileError, type Binding } from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { completedExchanges, suitableForDigest } from "./journalDigest.ts";
@@ -1184,18 +1184,11 @@ export const make = Effect.gen(function* () {
         }
       }
 
-      // Final live check after unlocked I/O: reauthorize against current binding, live tombstones,
-      // live shell/project ownership, registered chats, archive policy, AND per-origin-thread
-      // Forget exclusions — ALWAYS reading live exclusions AFTER async side ownership resolves!
+      // Final live check after unlocked I/O: verify live shell/project ownership FIRST, then read
+      // live binding, workspace chats, deletion tombstones, AND per-origin Forget exclusions
+      // together AFTER all async ownership callbacks resolve so a delete/archive/Forget on chat A
+      // during chat B's check is ALWAYS observed before any hits are emitted!
       const { binding: liveBinding } = yield* resolvePersonal(input.threadId);
-      const [liveWorkspace, livePinState] = yield* files(() =>
-        Promise.all([
-          assistantWorkspaceStore(stateDir).read(liveBinding),
-          chatPinStore(stateDir).read(liveBinding.id),
-        ]),
-      );
-      const liveDeletedSet = new Set(livePinState.deletedThreadIds);
-      const liveChatMap = new Map(liveWorkspace.chats.map((c) => [c.threadId, c] as const));
       const liveSideVerified = new Map<
         string,
         { readonly ok: boolean; readonly archived: boolean }
@@ -1203,10 +1196,6 @@ export const make = Effect.gen(function* () {
       for (const chat of candidateChats) {
         if (chat.isMain) continue;
         const tid = chat.threadId;
-        if (liveDeletedSet.has(tid) || !liveChatMap.has(tid)) {
-          liveSideVerified.set(tid, { ok: false, archived: true });
-          continue;
-        }
         const owned = yield* assistant
           .resolvePersonalConversation(chat.threadId)
           .pipe(Effect.orElseSucceed(() => null));
@@ -1216,9 +1205,30 @@ export const make = Effect.gen(function* () {
           liveSideVerified.set(tid, { ok: true, archived: owned.archived });
         }
       }
-      // Read exclusions AFTER all async ownership verifications complete so any Forget completed
-      // during side authorization immediately suppresses both halves before hits are emitted!
-      const liveExclusionsStore = yield* files(() => store.readExclusions(liveBinding.id));
+      const [liveBindingDisk, liveWorkspace, livePinState, liveExclusionsStore] = yield* files(() =>
+        Promise.all([
+          assistantHome(stateDir, "personal").readBinding(),
+          assistantWorkspaceStore(stateDir).read(liveBinding),
+          chatPinStore(stateDir).read(liveBinding.id),
+          store.readExclusions(liveBinding.id),
+        ]),
+      );
+      if (
+        !liveBindingDisk ||
+        liveBindingDisk.id !== liveBinding.id ||
+        (liveBinding.launched && !liveBindingDisk.launched)
+      ) {
+        return {
+          kind: "chatSearch" as const,
+          query: input.query.trim(),
+          hits: [],
+          total: 0,
+          hasMore: false,
+          nextCursor: null,
+        };
+      }
+      const liveDeletedSet = new Set(livePinState.deletedThreadIds);
+      const liveChatMap = new Map(liveWorkspace.chats.map((c) => [c.threadId, c] as const));
 
       const lookupByOrigin = new Map<string, ReturnType<typeof buildExclusionLookup>>();
       const getOriginLookup = (tid: ThreadId) => {
@@ -1276,12 +1286,15 @@ export const make = Effect.gen(function* () {
       for (const { chat, snippet } of scanned) {
         const tid = chat.threadId;
         if (liveDeletedSet.has(tid)) continue;
+        let effectiveArchived = false;
         if (chat.isMain) {
           if (liveBinding.threadId !== tid) continue;
         } else {
           const verified = liveSideVerified.get(tid);
-          if (!verified?.ok) continue;
-          if (!input.includeArchived && verified.archived) continue;
+          const liveChat = liveChatMap.get(tid);
+          if (!verified?.ok || !liveChat) continue;
+          effectiveArchived = verified.archived || liveChat.archived;
+          if (!input.includeArchived && effectiveArchived) continue;
         }
         if (snippet.runId && blockedRunsByThread.get(tid)?.has(snippet.runId)) {
           continue;
@@ -1304,7 +1317,7 @@ export const make = Effect.gen(function* () {
             : (liveChatMap.get(tid)?.title ?? chat.title)
           ).slice(0, 160),
           isMain: chat.isMain,
-          archived: chat.isMain ? false : (liveSideVerified.get(tid)?.archived ?? chat.archived),
+          archived: chat.isMain ? false : effectiveArchived,
           messageId: snippet.messageId,
           role: snippet.role,
           excerpt: excerpt.slice(0, 400),
@@ -1822,18 +1835,36 @@ export const make = Effect.gen(function* () {
                   "MEMORY.md exceeds the safe in-place edit limit and is read-only.",
                 );
               }
-              const outcome = yield* files(() =>
-                store.commitMemoryWrite({
-                  binding,
-                  baseRevision: input.baseRevision,
-                  content: input.content.slice(0, PAVRA_MEMORY_CHARS),
-                  actor: "user",
-                  operator: "owner",
-                  summary: "Manual MEMORY.md edit via Identity",
-                  nowIso,
-                  enforceExclusions: true,
-                }),
-              );
+              const outcome = yield* files(async () => {
+                try {
+                  return await store.commitMemoryWrite({
+                    binding,
+                    baseRevision: input.baseRevision,
+                    content: input.content.slice(0, PAVRA_MEMORY_CHARS),
+                    actor: "user",
+                    operator: "owner",
+                    summary: "Manual MEMORY.md edit via Identity",
+                    nowIso,
+                    enforceExclusions: true,
+                  });
+                } catch (cause) {
+                  // If MEMORY.md grew beyond safe limits concurrently between the pre-read and
+                  // the write lock, report a read-only conflict instead of a generic error.
+                  const refreshed = await readStandingIdentityFile({
+                    stateDir,
+                    binding,
+                    fileName: "MEMORY.md",
+                    exclusions,
+                    claims: claimsStore.claims,
+                    claimMetaEntries,
+                    nowMs,
+                  }).catch(() => null);
+                  if (refreshed && refreshed.revision !== input.baseRevision) {
+                    return { conflict: true };
+                  }
+                  throw cause;
+                }
+              });
               if (!outcome.conflict) yield* notify;
               const detail = yield* files(() =>
                 readStandingIdentityFile({

@@ -18,7 +18,7 @@ import {
   AssistantFileError,
   type Binding,
   isAssistantFileError,
-  sideChatHome,
+  sideChatAllowedRoots,
   sideChatProjectId,
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore, type StoredWorkspace } from "./assistantWorkspace.ts";
@@ -544,17 +544,21 @@ export function assistantTurnContextDelivery(
             assistantWorkspaceStore(stateDir).read(binding),
             chatPinStore(stateDir).read(binding.id),
           ]);
-          const normalizedTid = thread.id.toLowerCase();
-          if (pinState.deletedThreadIds.some((id) => id.toLowerCase() === normalizedTid)) {
+          if (pinState.deletedThreadIds.includes(thread.id)) {
             throw unavailable;
           }
-          const chat = workspace.chats.find(
-            (entry) => entry.threadId.toLowerCase() === normalizedTid,
-          );
+          const chat = workspace.chats.find((entry) => entry.threadId === thread.id);
           if (!chat) throw unavailable;
-          const expected = await sideChatHome(stateDir, binding, thread.id);
-          if ((await NodeFSP.realpath(cwd)) !== (await NodeFSP.realpath(expected)))
-            throw unavailable;
+          const allowedRoots = await sideChatAllowedRoots(stateDir, binding, thread.id);
+          const realCwd = await NodeFSP.realpath(cwd);
+          let cwdAllowed = false;
+          for (const rootPath of allowedRoots) {
+            if ((await NodeFSP.realpath(rootPath)) === realCwd) {
+              cwdAllowed = true;
+              break;
+            }
+          }
+          if (!cwdAllowed) throw unavailable;
           if (validateOnly || (nativeRestart && !replacement)) {
             return { kind: "empty" as const, text: "" };
           }
@@ -596,13 +600,11 @@ export function assistantTurnContextDelivery(
         const memoryPaused = supervisor ? false : await readMemoryPaused(stateDir, binding.id);
         let rawMemoryContent: string | null = null;
         if (!memoryPaused) {
-          const diskMem = (await home.readMemory(binding)).content;
           if (supervisor) {
-            rawMemoryContent = diskMem;
+            rawMemoryContent = (await home.readMemory(binding)).content;
           } else {
-            // ALWAYS filter active Forget exclusions AND expired claims before injecting MEMORY.md;
-            // fail closed if exclusions.json OR claims/claim-meta metadata is corrupt/unreadable
-            // so forgotten or expired lines can NEVER leak into turn context!
+            // Filter Forget exclusions and expired claims before injecting MEMORY.md; fail closed
+            // on corrupt metadata, and fall back to bounded standing reads if externally oversized.
             const versionStore = memoryVersionStore(stateDir);
             const [exclusionsStore, claimsAndMeta] = await Promise.all([
               versionStore.readExclusions(binding.id),
@@ -615,17 +617,32 @@ export function assistantTurnContextDelivery(
               rawMemoryContent = null;
             } else {
               const [claimsStore, claimMetaEntries] = claimsAndMeta;
-              const exclusionFiltered = filterExcludedMemoryLines(
-                diskMem,
-                buildExclusionLookup(exclusionsStore, binding.threadId),
-              ).content;
-              const expiryFiltered = filterExpiredClaimLines(
-                exclusionFiltered,
-                claimsStore.claims,
-                nowMs,
-                claimMetaEntries,
-              ).content;
-              rawMemoryContent = redactMemorySecrets(expiryFiltered).text;
+              const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
+              let safeMemoryText: string;
+              try {
+                const diskMem = (await home.readMemory(binding)).content;
+                const exclusionFiltered = filterExcludedMemoryLines(diskMem, exclusions).content;
+                safeMemoryText = filterExpiredClaimLines(
+                  exclusionFiltered,
+                  claimsStore.claims,
+                  nowMs,
+                  claimMetaEntries,
+                ).content;
+              } catch (cause) {
+                if (!isAssistantFileError(cause)) throw cause;
+                const detail = await readStandingIdentityFile({
+                  stateDir,
+                  binding,
+                  fileName: "MEMORY.md",
+                  exclusions,
+                  claims: claimsStore.claims,
+                  claimMetaEntries,
+                  nowMs,
+                });
+                if (detail.truncated !== true) throw cause;
+                safeMemoryText = detail.content;
+              }
+              rawMemoryContent = redactMemorySecrets(safeMemoryText).text;
             }
           }
         }

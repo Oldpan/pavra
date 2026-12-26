@@ -253,6 +253,43 @@ export async function sideChatHome(
   });
 }
 
+/**
+ * Returns existing validated side-chat root directories for `threadId` (isolated and/or legacy
+ * `<owner>/<id>`) so upgraded v2.16.0 side chats stay resolvable after sibling isolation.
+ */
+export async function sideChatAllowedRoots(
+  stateDir: string,
+  binding: Pick<Binding, "id">,
+  threadId: ThreadId,
+): Promise<readonly string[]> {
+  const id = threadId.slice(PAVRA_SIDE_CHAT_PREFIX.length);
+  if (!threadId.startsWith(PAVRA_SIDE_CHAT_PREFIX) || !isUuid(id) || !isUuid(binding.id)) {
+    throw new AssistantFileError({ message: "Invalid side chat identifier." });
+  }
+  const root = NodePath.join(stateDir, "pavra");
+  const chats = NodePath.join(root, "side-chats");
+  const owner = NodePath.join(chats, binding.id);
+  for (const path of [root, chats, owner]) await ensureLocalDirectory(path, false);
+
+  const legacyDirectory = NodePath.join(owner, id);
+  const isolatedSuffix = NodeCrypto.createHash("sha256")
+    .update(threadId)
+    .digest("hex")
+    .slice(0, 12);
+  const isolatedDirectory = NodePath.join(owner, `${id}-${isolatedSuffix}`);
+
+  const allowed: string[] = [];
+  for (const candidate of [isolatedDirectory, legacyDirectory]) {
+    try {
+      await ensureLocalDirectory(candidate, false);
+      allowed.push(candidate);
+    } catch (cause) {
+      if (!isMissingFileError(cause)) throw cause;
+    }
+  }
+  return allowed;
+}
+
 const HEX_64 = /^[a-f0-9]{64}$/;
 
 export function workerProjectId(workerId: string): ProjectId {

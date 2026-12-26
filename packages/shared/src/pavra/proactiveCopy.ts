@@ -199,6 +199,7 @@ export function pavraProactiveCopy(resolve: M) {
     identityTruncatedReadOnly: resolve(
       msg("This file exceeds the safe edit limit and is opened read-only."),
     ),
+    binaryPreviewUnavailable: resolve(msg("Binary file: text preview is unavailable.")),
     reindexMemory: resolve(msg("Rebuild semantic index")),
     reindexingMemory: resolve(msg("Reindexing…")),
     indexStatsLabel: resolve(msg("Semantic index")),

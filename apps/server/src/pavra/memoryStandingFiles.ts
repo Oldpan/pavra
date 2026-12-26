@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
 import {
   PAVRA_IDENTITY_FILE_MAX_CHARS,
   type PavraIdentityFileDetail,
@@ -65,6 +66,7 @@ const MAX_DAILY_LOG_BYTES = 128 * 1024;
 const MAX_DREAM_REFLECTION_BYTES = 48 * 1024;
 const MAX_DREAM_REFLECTION_RECOVERY_READ_BYTES = 256 * 1024;
 const MAX_LIBRARY_FILE_BYTES = 64 * 1024;
+const MAX_LIBRARY_PATH_CHARS = 320;
 const MAX_LIBRARY_WALK_ENTRIES = 200;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._\-\u4E00-\u9FFF][A-Za-z0-9 ._\-\u4E00-\u9FFF]{0,119}$/u;
 const TEXT_NOTE_EXT_RE = /\.(?:md|txt)$/iu;
@@ -189,12 +191,11 @@ async function readBoundedStandingPrivateFile(path: string): Promise<{
     }
     const validPrefix = slice.subarray(0, end);
     let decoded = validPrefix.toString("utf8");
-    // Drop an incomplete trailing line at the 1 MiB cut boundary before line-based filtering so
-    // an excluded repeated line split mid-line never survives as a partial fragment.
-    const lastNewline = decoded.lastIndexOf("\n");
-    if (lastNewline >= 0) {
-      decoded = decoded.slice(0, lastNewline + 1);
-    }
+    // Drop an incomplete trailing line at the 1 MiB cut boundary (handling LF, CRLF, and CR-only!)
+    // before line-based exclusion filtering; discard completely if no line break exists so an
+    // oversized excluded single line never leaks a partial prefix.
+    const lastBreak = Math.max(decoded.lastIndexOf("\n"), decoded.lastIndexOf("\r"));
+    decoded = lastBreak >= 0 ? decoded.slice(0, lastBreak + 1) : "";
     return {
       raw: decoded,
       revision: sha256Hex(
@@ -260,7 +261,10 @@ export async function readStandingIdentityFile(input: {
       }
     }
     const exceedsChars = filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS;
-    const truncated = oversized || exceedsChars;
+    const rawMemoryLinesExceeded =
+      input.fileName === "MEMORY.md" &&
+      raw.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES;
+    const truncated = oversized || exceedsChars || rawMemoryLinesExceeded;
     let bounded = filtered;
     if (exceedsChars) {
       let cut = PAVRA_IDENTITY_FILE_MAX_CHARS;
@@ -875,6 +879,9 @@ function normalizeAssistantLibraryPath(rawPath: string): readonly string[] {
   }
   const trimmed = raw.replace(/\/+$/u, "");
   if (!trimmed) return [];
+  if (trimmed.length > MAX_LIBRARY_PATH_CHARS) {
+    throw new AssistantFileError({ message: "Library file path exceeds maximum length." });
+  }
   const parts = trimmed.split("/");
   if (parts.length > 6) {
     throw new AssistantFileError({ message: "Library directory depth limit exceeded." });
@@ -978,7 +985,7 @@ function isBinaryLibraryExtension(name: string): boolean {
 function isLikelyBinaryBuffer(buf: Buffer): boolean {
   if (buf.includes(0)) return true;
   try {
-    new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf);
     return false;
   } catch {
     return true;
@@ -1057,6 +1064,7 @@ export async function listAssistantLibraryFiles(input: {
       const isFile = stat.isFile();
       if (!isDir && !isFile) continue;
 
+      if (rel.length > MAX_LIBRARY_PATH_CHARS) continue;
       const matches = !normalizedQuery || rel.toLowerCase().includes(normalizedQuery);
       if (matches) {
         total += 1;
@@ -1069,10 +1077,9 @@ export async function listAssistantLibraryFiles(input: {
             sizeBytes: isFile ? Math.max(0, stat.size) : 0,
             updatedAt: stat.mtime.toISOString(),
             ...(ext ? { extension: ext.slice(0, 32) } : {}),
-            ...(isReservedStandingLibraryPath(rel.split("/")) ||
-            (isFile && isBinaryLibraryExtension(dirent.name))
-              ? { readOnly: true }
-              : {}),
+            // List-level readOnly governs file management (Rename/Delete) and applies ONLY to
+            // reserved standing files; binary text-edit protection is enforced by read/write APIs.
+            ...(isReservedStandingLibraryPath(rel.split("/")) ? { readOnly: true } : {}),
           });
         }
       }
@@ -1140,9 +1147,31 @@ export async function readAssistantLibraryFile(input: {
       readOnly: true,
     };
   }
-  const raw = new TextDecoder("utf-8", { fatal: true }).decode(rawBuf);
+  const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBuf);
   const redacted = redactMemorySecretsPreservingLines(raw).text;
-  const filtered = filterExcludedMemoryLines(redacted, input.exclusions).content;
+  let filtered = filterExcludedMemoryLines(redacted, input.exclusions).content;
+  const lowerRel = parts.join("/").toLowerCase();
+  const isClaimBackedMemoryPath =
+    lowerRel === "memory.md" ||
+    lowerRel === "dreams/alignment/derived/alignment_synthesis.md" ||
+    (parts.length === 2 &&
+      parts[0]!.toLowerCase() === "memory" &&
+      parts[1]!.toLowerCase().endsWith(".md"));
+  if (isClaimBackedMemoryPath) {
+    const versionStore = memoryVersionStore(input.stateDir);
+    const [claimsStore, claimMetaEntries] = await Promise.all([
+      versionStore.readClaims(input.binding.id),
+      versionStore.readClaimMetaEntries(input.binding.id),
+    ]);
+    if (claimsStore.claims.length > 0 || claimMetaEntries.length > 0) {
+      filtered = filterExpiredClaimLines(
+        filtered,
+        claimsStore.claims,
+        DateTime.toEpochMillis(DateTime.nowUnsafe()),
+        claimMetaEntries,
+      ).content;
+    }
+  }
   const truncated = Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES;
   let content = filtered;
   if (truncated) {
@@ -1288,6 +1317,9 @@ export async function renameAssistantLibraryFile(input: {
   }
   const fromRel = fromParts.join("/");
   const toRel = toParts.join("/");
+  if (fromRel === toRel || toRel.startsWith(`${fromRel}/`)) {
+    throw new AssistantFileError({ message: "Choose a different destination path." });
+  }
   if (isReservedStandingLibraryPath(fromParts) || isReservedStandingLibraryPath(toParts)) {
     throw new AssistantFileError({ message: "System identity files cannot be renamed." });
   }
@@ -1296,14 +1328,38 @@ export async function renameAssistantLibraryFile(input: {
     fromParts.length > 1
       ? await ensureSubdirChain(homeDir, fromParts.slice(0, -1), false)
       : homeDir;
-  const toParent =
-    toParts.length > 1 ? await ensureSubdirChain(homeDir, toParts.slice(0, -1), true) : homeDir;
   const sourceFull = NodePath.join(fromParent, fromParts[fromParts.length - 1]!);
-  const destFull = NodePath.join(toParent, toParts[toParts.length - 1]!);
   const stat = await NodeFSP.lstat(sourceFull);
   if (stat.isSymbolicLink()) {
     throw new AssistantFileError({ message: "Links cannot be renamed." });
   }
+  if (stat.isDirectory()) {
+    // Reject folder renames that would push any descendant beyond the 320-char path contract
+    // or the 6-segment Library depth limit so listing/search can never fail schema encoding!
+    const validateMovedDescendants = async (
+      dirPath: string,
+      relPrefix: string,
+      depth: number,
+    ): Promise<void> => {
+      const dirents = await NodeFSP.readdir(dirPath, { withFileTypes: true, encoding: "utf8" });
+      for (const dirent of dirents) {
+        if (dirent.name.startsWith(".") || dirent.isSymbolicLink()) continue;
+        const nextRel = `${relPrefix}/${dirent.name}`;
+        if (nextRel.length > MAX_LIBRARY_PATH_CHARS || depth > 6) {
+          throw new AssistantFileError({
+            message: "Renaming this folder would make a nested file path too long.",
+          });
+        }
+        if (dirent.isDirectory()) {
+          await validateMovedDescendants(NodePath.join(dirPath, dirent.name), nextRel, depth + 1);
+        }
+      }
+    };
+    await validateMovedDescendants(sourceFull, toRel, toParts.length + 1);
+  }
+  const toParent =
+    toParts.length > 1 ? await ensureSubdirChain(homeDir, toParts.slice(0, -1), true) : homeDir;
+  const destFull = NodePath.join(toParent, toParts[toParts.length - 1]!);
   try {
     await NodeFSP.lstat(destFull);
     throw new AssistantFileError({ message: "An item with that name already exists." });

@@ -25,7 +25,7 @@ const IndexedVectorEntrySchema = Schema.Struct({
     Schema.Array(Schema.String.check(Schema.isMaxLength(160))).check(Schema.isMaxLength(16)),
   ),
   sourceHandles: Schema.optionalKey(
-    Schema.Array(Schema.String.check(Schema.isMaxLength(320))).check(Schema.isMaxLength(32)),
+    Schema.Array(Schema.String.check(Schema.isMaxLength(512))).check(Schema.isMaxLength(32)),
   ),
   active: Schema.optionalKey(Schema.Boolean),
 });
@@ -257,7 +257,7 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
       const nextActiveIndexed = trackedActive
         ? kept.filter((entry) => entry.active === true).length
         : current.activeIndexedEntries !== undefined
-          ? Math.min(current.activeIndexedEntries, kept.length)
+          ? Math.max(0, Math.min(current.activeIndexedEntries - removed, kept.length))
           : undefined;
       const next: StoredEmbeddingIndex = {
         ...current,

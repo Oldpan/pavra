@@ -4,7 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { PAVRA_ASSISTANT_PROJECT_PREFIX } from "@t3tools/contracts/pavraAssistant";
-import { PavraMemoryForgetPlan } from "@t3tools/contracts/pavraMemory";
+import { PavraMemoryCommandInput, PavraMemoryForgetPlan } from "@t3tools/contracts/pavraMemory";
 import { PAVRA_SIDE_CHAT_PREFIX } from "@t3tools/contracts/pavraWorkspace";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -19,13 +19,14 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 import { assistantHome, sideChatHome, sideChatProjectId } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
-import { feedTasteFile } from "./feedTasteStore.ts";
+import { feedTasteFile, projectMuseFeedAndIdeas } from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
 import {
   appendDigests,
   digestBatch,
   eligibleExchanges,
   regenerateDigestBatch,
+  sanitizeSavedExcerptForEditorial,
 } from "./journalDigest.ts";
 import { conversationFile, pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
@@ -58,6 +59,7 @@ import {
   readDailyMemoryChunks,
   readRelationshipIndexHead,
   readAssistantLibraryFile,
+  renameAssistantLibraryFile,
   readStandingIdentityFile,
   saveStandingIdentityFile,
   writeAssistantLibraryFile,
@@ -78,6 +80,7 @@ import { taskKey } from "./taskLedger.ts";
 import { assistantTurnContext } from "./turnContext.ts";
 
 const decodeForgetPlan = Schema.decodeUnknownSync(PavraMemoryForgetPlan);
+const isValidMemoryCommandInput = Schema.is(PavraMemoryCommandInput);
 
 describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Files", () => {
   it.effect(
@@ -4148,7 +4151,8 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         expect(userDetail.content.isWellFormed()).toBe(true);
         expect(userDetail.content.trim()).toBe("");
 
-        // 3. Binary 69-byte valid PNG in Library stays read-only and cannot be corrupted by write
+        // 3. Binary 69-byte valid PNG in Library stays manageable (Rename/Delete allowed in list)
+        // while text editing stays read-only and cannot corrupt bytes.
         const pngBytes = Buffer.from(
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=",
           "base64",
@@ -4164,7 +4168,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           listAssistantLibraryFiles({ stateDir, binding }),
         );
         const pngEntry = libList.entries.find((e) => e.path === "sample.png");
-        expect(pngEntry?.readOnly).toBe(true);
+        expect(pngEntry?.readOnly).toBeUndefined();
         const pngRead = yield* Effect.promise(() =>
           readAssistantLibraryFile({
             stateDir,
@@ -4174,6 +4178,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           }),
         );
         expect(pngRead.readOnly).toBe(true);
+        expect(pngRead.sizeBytes).toBe(pngBytes.length);
         expect(pngRead.content).toBe("");
         const writeRejected = yield* Effect.promise(() =>
           writeAssistantLibraryFile({
@@ -4191,6 +4196,313 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         expect(writeRejected).toBe(true);
         const pngAfter = yield* Effect.promise(() => NodeFSP.readFile(pngPath));
         expect(pngAfter.equals(pngBytes)).toBe(true);
+
+        // 4. 201-line short MEMORY.md (603 chars) MUST report truncated: true so Identity never enables Save
+        const lines201 = Array.from({ length: 201 }, () => "ab").join("\n");
+        expect(lines201.length).toBeLessThan(1_000);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), lines201, { mode: 0o600 }),
+        );
+        const mem201 = yield* Effect.promise(() =>
+          readStandingIdentityFile({ stateDir, binding, fileName: "MEMORY.md", nowMs }),
+        );
+        expect(mem201.truncated).toBe(true);
+
+        // 5. CR-only and single-line >1 MiB standing files drop incomplete trailing lines before exclusion
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "USER.md"), "你好\r".repeat(150_000), {
+            mode: 0o600,
+          }),
+        );
+        const userCr = yield* Effect.promise(() =>
+          readStandingIdentityFile({
+            stateDir,
+            binding,
+            fileName: "USER.md",
+            exclusions: excl,
+            nowMs,
+          }),
+        );
+        expect(userCr.truncated).toBe(true);
+        expect(userCr.content.trim()).toBe("");
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "SOUL.md"), "secret ".repeat(200_000), {
+            mode: 0o600,
+          }),
+        );
+        const soulSingleLine = yield* Effect.promise(() =>
+          readStandingIdentityFile({
+            stateDir,
+            binding,
+            fileName: "SOUL.md",
+            exclusions: excl,
+            nowMs,
+          }),
+        );
+        expect(soulSingleLine.truncated).toBe(true);
+        expect(soulSingleLine.content).toBe("");
+
+        // 6. UTF-8 BOM CSV preserves leading EF BB BF across read + unchanged save round trip
+        const bomCsvBytes = Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from("姓名,城市\n张三,北京\n", "utf8"),
+        ]);
+        const bomCsvPath = NodePath.join(homeDir, "bom.csv");
+        yield* Effect.promise(() => NodeFSP.writeFile(bomCsvPath, bomCsvBytes, { mode: 0o600 }));
+        const bomRead = yield* Effect.promise(() =>
+          readAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "bom.csv",
+            exclusions: emptyExcl,
+          }),
+        );
+        expect(bomRead.readOnly).toBeUndefined();
+        expect(bomRead.content.startsWith("\uFEFF")).toBe(true);
+        const bomWrite = yield* Effect.promise(() =>
+          writeAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "bom.csv",
+            baseRevision: bomRead.revision,
+            content: bomRead.content,
+            exclusions: emptyExcl,
+          }),
+        );
+        expect(bomWrite.conflict).toBe(false);
+        const bomAfter = yield* Effect.promise(() => NodeFSP.readFile(bomCsvPath));
+        expect(bomAfter.equals(bomCsvBytes)).toBe(true);
+
+        // 7. Folder rename pushing a descendant past the 320-char path schema limit MUST be rejected
+        const deepDir = NodePath.join(homeDir, "a", "b".repeat(100), "c".repeat(100));
+        yield* Effect.promise(() => NodeFSP.mkdir(deepDir, { recursive: true, mode: 0o700 }));
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(deepDir, `${"d".repeat(100)}.txt`), "ok\n", {
+            mode: 0o600,
+          }),
+        );
+        const longRenameRejected = yield* Effect.promise(() =>
+          renameAssistantLibraryFile({
+            stateDir,
+            binding,
+            fromPath: "a",
+            toPath: "x".repeat(40),
+          }).then(
+            () => false,
+            () => true,
+          ),
+        );
+        expect(longRenameRejected).toBe(true);
+        // Renaming text -> .bin -> .txt remains recoverable (not trapped)
+        const notePath = NodePath.join(homeDir, "notes.txt");
+        yield* Effect.promise(() => NodeFSP.writeFile(notePath, "hello\n", { mode: 0o600 }));
+        yield* Effect.promise(() =>
+          renameAssistantLibraryFile({
+            stateDir,
+            binding,
+            fromPath: "notes.txt",
+            toPath: "notes.bin",
+          }),
+        );
+        const binListed = yield* Effect.promise(() =>
+          listAssistantLibraryFiles({ stateDir, binding }),
+        );
+        expect(binListed.entries.find((e) => e.path === "notes.bin")?.readOnly).toBeUndefined();
+        yield* Effect.promise(() =>
+          renameAssistantLibraryFile({
+            stateDir,
+            binding,
+            fromPath: "notes.bin",
+            toPath: "notes-restored.txt",
+          }),
+        );
+        const restoredRead = yield* Effect.promise(() =>
+          readAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "notes-restored.txt",
+            exclusions: emptyExcl,
+          }),
+        );
+        expect(restoredRead.readOnly).toBeUndefined();
+        expect(restoredRead.content).toBe("hello\n");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Round 7 backend regressions: Dreaming direction/sentence swaps, editorial fertility/medication scrubbing, exact goalMeta commit check, derivative paired Forget + 358-char ref, Library expired-claim filtering, and entertainment taxonomy",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-muse-r7-be-" });
+        const home = assistantHome(stateDir, "personal");
+        const binding = yield* Effect.promise(home.initialize);
+        const homeDir = home.directory(binding);
+        const store = memoryVersionStore(stateDir);
+        const ws = assistantWorkspaceStore(stateDir);
+        const nowIso = "2026-12-27T11:30:00.000Z";
+
+        // 1. Dreaming evidence rejects reversed multi-word preferences, origin/dest moves, and period-separated swaps
+        const adversarialDreamCases: ReadonlyArray<readonly [string, string]> = [
+          ["I prefer green tea over black tea", "I prefer black tea over green tea"],
+          ["I moved from New York to New Jersey", "I moved from New Jersey to New York"],
+          ["I moved from New York to New Jersey", "I moved to New York"],
+          ["I live in Paris. My sister lives in Madrid.", "I live in Madrid"],
+          ["I run 5 miles on Monday. I run 9 miles on Friday.", "I run 9 miles on Monday"],
+          ["I prefer coffee over tea", "I prefer tea"],
+        ];
+        for (const [idx, [userText, note]] of adversarialDreamCases.entries()) {
+          const snap = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding,
+              mainThreadId: binding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: `r7-u-${idx}`,
+                    text: userText,
+                    updatedAt: nowIso,
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: `r7-a-${idx}`,
+                    text: "Noted.",
+                    updatedAt: nowIso,
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          expect(snap).not.toBeNull();
+          const parsed = parseDreamCandidates(snap!, [
+            {
+              index: 0,
+              headline: "fact|high|0.9|user",
+              note,
+              reason: "",
+              update: note,
+              idea: "",
+            },
+          ]);
+          expect(parsed[0]?.speaker).toBe("observed");
+          expect(parsed[0]?.requiresHumanReview).toBe(true);
+        }
+
+        // 2. Editorial sanitization drops fertility/medication/third-party clauses while preserving benign Chinese/English goals
+        expect(sanitizeSavedExcerptForEditorial("Schedule my egg freezing appointment")).toBeNull();
+        expect(sanitizeSavedExcerptForEditorial("提醒我周三去冻卵")).toBeNull();
+        expect(
+          sanitizeSavedExcerptForEditorial("Remind me that Alice takes warfarin daily"),
+        ).toBeNull();
+        expect(sanitizeSavedExcerptForEditorial("报税 today")).toBe("报税 today");
+
+        // 3. Staged uncommitted pause is NOT promoted when v2.16.0 renames the same goal at a later timestamp
+        const goalId = NodeCrypto.randomUUID();
+        const goalObj = {
+          id: goalId,
+          title: "Initial title",
+          spaceId: null,
+          detail: "",
+          source: null,
+          completed: false,
+          updatedAt: "2026-12-27T04:00:00.000Z",
+        };
+        const baseWs = yield* Effect.promise(() => ws.read(binding));
+        yield* Effect.promise(() =>
+          ws.write(binding, { ...baseWs, revision: 1, goals: [goalObj] }),
+        );
+        const meta = goalMetaStore(stateDir);
+        yield* Effect.promise(() =>
+          meta.stagePending(binding.id, 2, "upsert", goalId, { status: "paused" }, 1, {
+            previousGoalUpdatedAt: goalObj.updatedAt,
+            expectedGoalUpdatedAt: "2026-12-27T05:00:00.000Z",
+          }),
+        );
+        yield* Effect.promise(() =>
+          ws.write(binding, {
+            ...baseWs,
+            revision: 2,
+            goals: [
+              { ...goalObj, title: "Renamed by v2.16.0", updatedAt: "2026-12-27T06:00:00.000Z" },
+            ],
+          }),
+        );
+        const recoveredMeta = yield* Effect.promise(() => meta.read(binding.id, 2));
+        expect(recoveredMeta.entries).toHaveLength(0);
+
+        // 4. Library read of MEMORY.md filters expired rolled-off claims beyond 200-claim cap
+        const expiredLine = "OrchidPastEvent rolled off";
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), `- ${expiredLine}\n`, {
+            mode: 0o600,
+          }),
+        );
+        const rolledClaims = Array.from({ length: 201 }, (_, i) => ({
+          claimId: NodeCrypto.randomUUID(),
+          text: i === 200 ? expiredLine : `Active fact ${i}`,
+          kind: "fact" as const,
+          salience: "high" as const,
+          speaker: "user" as const,
+          status: i === 200 ? ("expired" as const) : ("active" as const),
+          confidence: 0.9 as const,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+          ...(i === 200 ? { memoryLine: expiredLine, validUntil: "2025-01-01T00:00:00.000Z" } : {}),
+        }));
+        yield* Effect.promise(() =>
+          store.writeClaims({ version: 1, bindingId: binding.id, claims: rolledClaims }),
+        );
+        const libMem = yield* Effect.promise(() =>
+          readAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "MEMORY.md",
+            exclusions: buildExclusionLookup({ version: 1, bindingId: binding.id, exclusions: [] }),
+          }),
+        );
+        expect(libMem.content).not.toContain(expiredLine);
+
+        // 5. Long 300-char messageId handle (358 chars) passes PavraMemoryCommandInput planForget schema
+        const longHandle = `chat:${binding.threadId}:${"x".repeat(300)}`;
+        expect(longHandle.length).toBeGreaterThan(320);
+        expect(
+          isValidMemoryCommandInput({
+            action: "planForget",
+            threadId: binding.threadId,
+            sourceHandle: longHandle,
+          }),
+        ).toBe(true);
+
+        // 6. Entertainment taxonomy classifies plural movies and music festivals accurately
+        const taste = yield* Effect.promise(() =>
+          feedTasteFile(stateDir, binding, binding.threadId).read(),
+        );
+        const projected = projectMuseFeedAndIdeas({
+          bindingId: binding.id,
+          threadId: binding.threadId,
+          feed: [],
+          ideas: ["Watch movies", "Attend a music festival", "一起看电影"].map((title, idx) => ({
+            id: `idea-${idx}`,
+            title,
+            detail: "",
+            reason: "saved" as const,
+            source: { kind: "message" as const, threadId: binding.threadId, messageId: `m-${idx}` },
+            updatedAt: nowIso,
+          })),
+          taste,
+          ignored: [],
+          isMainChat: true,
+          nowIso,
+        });
+        expect(projected.ideas.map((i) => i.domain)).toEqual([
+          "entertainment",
+          "entertainment",
+          "entertainment",
+        ]);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

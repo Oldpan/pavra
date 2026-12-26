@@ -56,6 +56,7 @@ interface OpenedLibraryFile {
   readonly content: string;
   readonly draft: string;
   readonly revision: string;
+  readonly sizeBytes: number;
   readonly readOnly: boolean;
   readonly truncated: boolean;
   readonly editing: boolean;
@@ -214,6 +215,7 @@ function AuthorizedMobileLibraryBrowser({
           content: outcome.value.content,
           draft: outcome.value.content,
           revision: outcome.value.revision,
+          sizeBytes: outcome.value.sizeBytes,
           readOnly:
             target.readOnly === true ||
             outcome.value.readOnly === true ||
@@ -263,6 +265,7 @@ function AuthorizedMobileLibraryBrowser({
         content: outcome.value.content,
         draft: outcome.value.content,
         revision: outcome.value.revision,
+        sizeBytes: outcome.value.sizeBytes,
         readOnly:
           entry.readOnly === true || outcome.value.readOnly === true || outcome.value.truncated,
         truncated: outcome.value.truncated,
@@ -326,6 +329,7 @@ function AuthorizedMobileLibraryBrowser({
         content: outcome.value.content,
         draft: outcome.value.content,
         revision: outcome.value.revision,
+        sizeBytes: outcome.value.sizeBytes,
         truncated: outcome.value.truncated,
         readOnly: nextReadOnly,
         editing: nextReadOnly ? false : openedFile.editing,
@@ -722,7 +726,13 @@ function AuthorizedMobileLibraryBrowser({
                 style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
               >
                 <Text selectable className="text-xs leading-relaxed text-foreground">
-                  {openedFile.content || gt`(Empty file)`}
+                  {openedFile.content ||
+                    (openedFile.readOnly &&
+                    !openedFile.truncated &&
+                    openedFile.sizeBytes > 0 &&
+                    !isReservedStandingLibraryPath(openedFile.path)
+                      ? pcopy.binaryPreviewUnavailable
+                      : gt`(Empty file)`)}
                 </Text>
               </View>
             )}

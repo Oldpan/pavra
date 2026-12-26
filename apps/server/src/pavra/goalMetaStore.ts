@@ -211,11 +211,7 @@ export function goalMetaStore(stateDir: string) {
               committed = !liveGoal.exists;
             } else if (liveGoal.exists) {
               if (pending.expectedGoalUpdatedAt !== undefined) {
-                const liveMs = liveGoal.updatedAt ? Date.parse(liveGoal.updatedAt) : Number.NaN;
-                const expMs = Date.parse(pending.expectedGoalUpdatedAt);
-                committed =
-                  liveGoal.updatedAt === pending.expectedGoalUpdatedAt ||
-                  (Number.isFinite(liveMs) && Number.isFinite(expMs) && liveMs >= expMs);
+                committed = liveGoal.updatedAt === pending.expectedGoalUpdatedAt;
               } else if (pending.expectCreated === true) {
                 committed = true;
               } else if (pending.previousGoalUpdatedAt !== undefined) {

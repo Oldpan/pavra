@@ -71,6 +71,7 @@ interface OpenedLibraryFile {
   readonly content: string;
   readonly draft: string;
   readonly revision: string;
+  readonly sizeBytes: number;
   readonly readOnly: boolean;
   readonly truncated: boolean;
   readonly editing: boolean;
@@ -233,6 +234,7 @@ function AuthorizedLibraryBrowser({
           content: outcome.value.content,
           draft: outcome.value.content,
           revision: outcome.value.revision,
+          sizeBytes: outcome.value.sizeBytes,
           readOnly:
             target.readOnly === true ||
             outcome.value.readOnly === true ||
@@ -282,6 +284,7 @@ function AuthorizedLibraryBrowser({
         content: outcome.value.content,
         draft: outcome.value.content,
         revision: outcome.value.revision,
+        sizeBytes: outcome.value.sizeBytes,
         readOnly:
           entry.readOnly === true || outcome.value.readOnly === true || outcome.value.truncated,
         truncated: outcome.value.truncated,
@@ -346,6 +349,7 @@ function AuthorizedLibraryBrowser({
         content: outcome.value.content,
         draft: outcome.value.content,
         revision: outcome.value.revision,
+        sizeBytes: outcome.value.sizeBytes,
         truncated: outcome.value.truncated,
         readOnly: nextReadOnly,
         editing: nextReadOnly ? false : openedFile.editing,
@@ -666,7 +670,13 @@ function AuthorizedLibraryBrowser({
                 />
               ) : (
                 <pre className="max-h-96 overflow-auto rounded-xl bg-muted/40 p-3 text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere">
-                  {openedFile.content || gt`(Empty file)`}
+                  {openedFile.content ||
+                    (openedFile.readOnly &&
+                    !openedFile.truncated &&
+                    openedFile.sizeBytes > 0 &&
+                    !isReservedStandingLibraryPath(openedFile.path)
+                      ? pcopy.binaryPreviewUnavailable
+                      : gt`(Empty file)`)}
                 </pre>
               )}
             </DialogPanel>

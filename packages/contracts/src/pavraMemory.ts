@@ -392,7 +392,7 @@ export const PavraMemoryCommandInput = Schema.Union([
     threadId: ThreadId,
     query: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
     claimId: Schema.optionalKey(uuid),
-    sourceHandle: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
+    sourceHandle: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(512))),
   }),
   Schema.Struct({
     action: Schema.Literal("executeForget"),

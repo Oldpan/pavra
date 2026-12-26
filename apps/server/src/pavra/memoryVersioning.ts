@@ -54,6 +54,7 @@ const uuid = Schema.String.check(Schema.isUUID());
 
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_CLAIMS_BYTES = 2 * 1024 * 1024;
+const MAX_CLAIM_META_BYTES = 8 * 1024 * 1024;
 const MAX_EXCLUSIONS_BYTES = 4 * 1024 * 1024;
 const MAX_CONFLICT_PAYLOAD_BYTES = PAVRA_MEMORY_CHARS * 12 + 8192;
 const MAX_PENDING_TX_BYTES = 3 * 1024 * 1024;
@@ -228,13 +229,13 @@ const PendingDailyEntrySchema = Schema.Struct({
   kind: Schema.String.check(Schema.isMaxLength(40)),
   text: Schema.String.check(Schema.isMaxLength(500)),
   quote: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(280))),
-  handleKey: Schema.String.check(Schema.isMaxLength(320)),
+  handleKey: Schema.String.check(Schema.isMaxLength(512)),
   claimId: Schema.optionalKey(uuid),
   entryId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
 });
 export type PendingDailyEntry = typeof PendingDailyEntrySchema.Type;
 
-const MAX_CLAIM_META_ENTRIES = 2048;
+const MAX_CLAIM_META_ENTRIES = 16_384;
 
 const ClaimMetaEntrySchema = Schema.Struct({
   claimId: uuid,
@@ -1148,7 +1149,7 @@ export function memoryVersionStore(stateDir: string) {
       const memPath = NodePath.join(home.directory(binding), "MEMORY.md");
       const stat = await NodeFSP.lstat(memPath);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return false;
-      if (stat.size > PAVRA_MEMORY_CHARS) return true;
+      if (stat.size > PAVRA_MEMORY_CHARS * 4) return true;
       const raw = await readPrivateFile(memPath, { maxBytes: PAVRA_MEMORY_CHARS * 4 });
       return (
         raw.length > PAVRA_MEMORY_CHARS ||
@@ -1275,7 +1276,7 @@ export function memoryVersionStore(stateDir: string) {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
       const raw = await readPrivateFile(paths.claimMetaFile, {
-        maxBytes: MAX_CLAIMS_BYTES,
+        maxBytes: MAX_CLAIM_META_BYTES,
         privateMode: true,
       });
       const parsed = decodeClaimMeta(raw);
@@ -1350,10 +1351,8 @@ export function memoryVersionStore(stateDir: string) {
     if (Buffer.byteLength(encoded, "utf8") > MAX_CLAIMS_BYTES) {
       throw new AssistantFileError({ message: "Memory claims store exceeds size limit." });
     }
-    await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
-    // Persist rollback-safe claim-to-MEMORY-bullet provenance & expiry suppression in a dedicated
-    // sidecar so neither a v2.16.0 claims.json round-trip NOR 200-claim ledger rollover can strip
-    // `memoryLine` or resurrect expired bullets/daily entries!
+    // Prepare and validate `claim-meta.json` BEFORE writing `claims.json` so a metadata failure
+    // can NEVER leave `claims.json` and `claim-meta.json` out of sync!
     const existingMeta = await readClaimMetaRaw(store.bindingId).catch((cause) => {
       if (isMissingFileError(cause)) return new Map<string, ClaimMetaEntry>();
       throw cause;
@@ -1406,78 +1405,112 @@ export function memoryVersionStore(stateDir: string) {
     let metaEntries = allMetaEntries;
     if (allMetaEntries.length > MAX_CLAIM_META_ENTRIES) {
       // Protect EVERY expired/timed claim whose linked copy still exists on disk in MEMORY.md,
-      // ALIGNMENT_SYNTHESIS.md, or daily memory logs so 2,048+ claim rollovers NEVER resurrect
-      // expired facts!
-      const liveDiskHashes = new Set<string>();
-      const liveDiskClaimIds = new Set<string>();
-      const scanDiskText = (text: string) => {
+      // ALIGNMENT_SYNTHESIS.md, or daily memory logs; prioritize active + standing-file entries
+      // first and bound strictly to MAX_CLAIM_META_ENTRIES so encoding never fails.
+      const standingDiskHashes = new Set<string>();
+      const standingDiskClaimIds = new Set<string>();
+      const dailyDiskHashes = new Set<string>();
+      const dailyDiskClaimIds = new Set<string>();
+      const scanDiskText = (text: string, hashTarget: Set<string>, idTarget: Set<string>) => {
         for (const rawLine of text.split(/\r\n?|\n/u)) {
           const trimmed = rawLine.trim();
           if (!trimmed) continue;
-          liveDiskHashes.add(fingerprintMemoryContent(trimmed));
+          hashTarget.add(fingerprintMemoryContent(trimmed));
           const stripped = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
           if (stripped && stripped !== trimmed) {
-            liveDiskHashes.add(fingerprintMemoryContent(stripped));
+            hashTarget.add(fingerprintMemoryContent(stripped));
+          }
+          const bulletStripped = stripped
+            .replace(/^[-*]\s+(?:\[[^\]]+\]\s+)?(?:\([^)]+\)\s+)?/u, "")
+            .trim();
+          if (bulletStripped && bulletStripped !== stripped) {
+            hashTarget.add(fingerprintMemoryContent(bulletStripped));
           }
           for (const match of trimmed.matchAll(/claim:([0-9a-f-]{36})/giu)) {
-            liveDiskClaimIds.add(match[1]!.toLowerCase());
+            idTarget.add(match[1]!.toLowerCase());
           }
         }
       };
       const assistantDir = NodePath.join(stateDir, "pavra", "assistants", store.bindingId);
-      const diskFilesToScan = [
+      const standingFilesToScan = [
         NodePath.join(assistantDir, "MEMORY.md"),
         NodePath.join(assistantDir, "dreams", "alignment", "derived", "ALIGNMENT_SYNTHESIS.md"),
       ];
+      for (const filePath of standingFilesToScan) {
+        try {
+          const text = await readPrivateFile(filePath, { maxBytes: 256 * 1024 });
+          scanDiskText(text, standingDiskHashes, standingDiskClaimIds);
+        } catch {
+          // Ignore missing or oversized file safely.
+        }
+      }
+      const dailyFilesToScan: string[] = [];
       try {
         const memEntries = await NodeFSP.readdir(NodePath.join(assistantDir, "memory"), {
           withFileTypes: true,
         });
         for (const ent of memEntries) {
           if (ent.isFile() && ent.name.endsWith(".md")) {
-            diskFilesToScan.push(NodePath.join(assistantDir, "memory", ent.name));
+            dailyFilesToScan.push(NodePath.join(assistantDir, "memory", ent.name));
           }
         }
       } catch {
         // Ignore missing memory/ directory safely.
       }
-      for (const filePath of diskFilesToScan) {
+      for (const filePath of dailyFilesToScan) {
         try {
           const text = await readPrivateFile(filePath, { maxBytes: 256 * 1024 });
-          scanDiskText(text);
+          scanDiskText(text, dailyDiskHashes, dailyDiskClaimIds);
         } catch {
           // Ignore missing or oversized file safely.
         }
       }
       const activeClaimIds = new Set(boundedClaims.map((c) => c.claimId));
-      const pinned: ClaimMetaEntry[] = [];
-      const rest: ClaimMetaEntry[] = [];
+      const tier1Standing: ClaimMetaEntry[] = [];
+      const tier2Daily: ClaimMetaEntry[] = [];
+      const tier3Rest: ClaimMetaEntry[] = [];
       for (const entry of allMetaEntries) {
-        const isDiskBacked =
-          liveDiskClaimIds.has(entry.claimId.toLowerCase()) ||
-          (entry.memoryLine !== undefined &&
-            liveDiskHashes.has(fingerprintMemoryContent(entry.memoryLine))) ||
-          (entry.textHash !== undefined && liveDiskHashes.has(entry.textHash));
-        if (activeClaimIds.has(entry.claimId) || isDiskBacked) {
-          pinned.push(entry);
+        const idLower = entry.claimId.toLowerCase();
+        const lineHash =
+          entry.memoryLine !== undefined ? fingerprintMemoryContent(entry.memoryLine) : null;
+        const isStandingBacked =
+          standingDiskClaimIds.has(idLower) ||
+          (lineHash !== null && standingDiskHashes.has(lineHash)) ||
+          (entry.textHash !== undefined && standingDiskHashes.has(entry.textHash));
+        const isDailyBacked =
+          dailyDiskClaimIds.has(idLower) ||
+          (lineHash !== null && dailyDiskHashes.has(lineHash)) ||
+          (entry.textHash !== undefined && dailyDiskHashes.has(entry.textHash));
+        if (activeClaimIds.has(entry.claimId) || isStandingBacked) {
+          tier1Standing.push(entry);
+        } else if (isDailyBacked) {
+          tier2Daily.push(entry);
         } else {
-          rest.push(entry);
+          tier3Rest.push(entry);
         }
       }
-      const remainingCap = Math.max(0, MAX_CLAIM_META_ENTRIES - pinned.length);
-      metaEntries = [...pinned, ...rest.slice(0, remainingCap)];
+      metaEntries = [...tier1Standing, ...tier2Daily, ...tier3Rest].slice(
+        0,
+        MAX_CLAIM_META_ENTRIES,
+      );
     }
-    if (metaEntries.length > 0) {
-      const encodedMeta =
-        encodeClaimMeta({
-          version: 1,
-          bindingId: store.bindingId,
-          entries: metaEntries,
-        }) + "\n";
+    const encodedMeta =
+      metaEntries.length > 0
+        ? encodeClaimMeta({
+            version: 1,
+            bindingId: store.bindingId,
+            entries: metaEntries,
+          }) + "\n"
+        : null;
+    if (encodedMeta !== null && Buffer.byteLength(encodedMeta, "utf8") > MAX_CLAIM_META_BYTES) {
+      throw new AssistantFileError({ message: "Claim metadata store exceeds size limit." });
+    }
+    if (encodedMeta !== null) {
       await replacePrivateFile(paths.claimMetaFile, encodedMeta, { syncDir: true });
     } else {
       await NodeFSP.rm(paths.claimMetaFile, { force: true }).catch(() => {});
     }
+    await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
   }
 
   async function writeClaims(

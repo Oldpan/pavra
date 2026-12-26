@@ -58,6 +58,7 @@ import {
   type AgentRole,
   type Binding,
   newBinding,
+  sideChatAllowedRoots,
   sideChatHome,
   sideChatProjectId,
 } from "./assistantHome.ts";
@@ -103,6 +104,7 @@ import { feedBriefFile } from "./feedBriefStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
 import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
+import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
 import type { WorkspaceForgetRequest, WorkspaceForgetResult } from "./memoryForget.ts";
 import { routineGoalLinksStore } from "./routinesStore.ts";
 import { filterExcludedMemoryLines, stableSavedExcerptRef } from "./memoryRedaction.ts";
@@ -787,12 +789,14 @@ export const make = Effect.gen(function* () {
       if (!isValidSideChatShell(binding, shell)) {
         return yield* failed("That side chat is no longer available.");
       }
-      const expectedRoot = yield* files(() => sideChatHome(config.stateDir, binding, threadId));
+      const allowedRoots = yield* files(() =>
+        sideChatAllowedRoots(config.stateDir, binding, threadId),
+      );
       const sideProject = yield* projects.getById(shell.projectId);
       if (
         Option.isNone(sideProject) ||
         sideProject.value.deletedAt !== null ||
-        sideProject.value.workspaceRoot !== expectedRoot
+        !allowedRoots.includes(sideProject.value.workspaceRoot)
       ) {
         return yield* failed("That side chat is no longer available.");
       }
@@ -1948,25 +1952,50 @@ export const make = Effect.gen(function* () {
         if (role !== "personal") {
           return home.readMemory(binding);
         }
-        // Reconcile disk and filter active Forget exclusions + expired claims on legacy read path;
-        // preserve required `conflict: false` to satisfy PavraAssistantSnapshot contract!
+        // Reconcile disk and filter active Forget exclusions + expired claims (including rolled-off
+        // claim-meta sidecar entries!) on legacy read path; preserve required `conflict: false` to
+        // satisfy PavraAssistantSnapshot contract! Also support externally overgrown MEMORY.md via
+        // bounded read-only standing-file preview so legacy reads do not crash.
         const memStore = memoryVersionStore(config.stateDir);
-        await memStore.reconcileWithDisk(binding, nowIso);
-        const [disk, exclusionsStore, claimsStore] = await Promise.all([
-          home.readMemory(binding),
+        const [exclusionsStore, claimsStore, claimMetaEntries] = await Promise.all([
           memStore.readExclusions(binding.id),
-          memStore.readClaims(binding.id).catch(() => null),
+          memStore.readClaims(binding.id),
+          memStore.readClaimMetaEntries(binding.id),
         ]);
         const exclusions = buildExclusionLookup(exclusionsStore, binding.threadId);
-        const exclusionFiltered = filterExcludedMemoryLines(disk.content, exclusions).content;
-        const content = claimsStore
-          ? filterExpiredClaimLines(exclusionFiltered, claimsStore.claims, nowMs).content
-          : exclusionFiltered;
-        return {
-          content,
-          revision: disk.revision,
-          conflict: false,
-        };
+        try {
+          await memStore.reconcileWithDisk(binding, nowIso);
+          const disk = await home.readMemory(binding);
+          const exclusionFiltered = filterExcludedMemoryLines(disk.content, exclusions).content;
+          const content = filterExpiredClaimLines(
+            exclusionFiltered,
+            claimsStore.claims,
+            nowMs,
+            claimMetaEntries,
+          ).content;
+          return {
+            content,
+            revision: disk.revision,
+            conflict: false,
+          };
+        } catch (cause) {
+          if (!isAssistantFileError(cause)) throw cause;
+          const detail = await readStandingIdentityFile({
+            stateDir: config.stateDir,
+            binding,
+            fileName: "MEMORY.md",
+            exclusions,
+            claims: claimsStore.claims,
+            claimMetaEntries,
+            nowMs,
+          });
+          if (detail.truncated !== true) throw cause;
+          return {
+            content: detail.content,
+            revision: detail.revision,
+            conflict: false,
+          };
+        }
       });
       return {
         id: binding.id,

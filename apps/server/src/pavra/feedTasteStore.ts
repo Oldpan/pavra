@@ -556,17 +556,17 @@ function classifyIdeaTaxonomy(item: PavraJournalItem): {
     ) {
       domain = "relationships";
     } else if (
+      /(?:\b(?:movies?|films?|cinemas?|theaters?|theatres?|shows?|concerts?|comed(?:y|ies)|festivals?|music\s+festivals?|live\s+music|series|anime|gaming|games?|albums?)\b|电影|影院|演唱会|音乐节|剧集|综艺|动漫|游戏)/u.test(
+        hay,
+      )
+    ) {
+      domain = "entertainment";
+    } else if (
       /(?:\b(?:write|video|podcast|design|music|photo|draw|create|blog)\b|写作|创作|视频|设计)/u.test(
         hay,
       )
     ) {
       domain = "creation_media";
-    } else if (
-      /(?:\b(?:movie|film|cinema|theater|theatre|show|concert|comedy|festival|series|anime|gaming|game|album)\b|电影|影院|演唱会|剧集|综艺|动漫|游戏)/u.test(
-        hay,
-      )
-    ) {
-      domain = "entertainment";
     } else if (
       /(?:\b(?:weekend|trip|travel|stargaz|astronomy|telescope|learn|study|course|book|hobby|read)\b|学习|观星|天文|阅读|旅行|兴趣)/u.test(
         hay,

@@ -291,6 +291,52 @@ export async function buildForgetPlan(input: {
   const { handles: canonicalInputHandles, chatRef: authorizedChatRef } =
     normalizeCanonicalForgetHandles(input.sourceHandle, threadId, scope, authorizedThreads);
   const effectiveHandles = new Set<string>(canonicalInputHandles);
+  // ALWAYS verify explicit chat/message handles UP FRONT (even when derivative records exist!)
+  // so sibling paired run handles are expanded into `effectiveHandles` BEFORE scanning notes,
+  // daily logs, saved excerpts, and claims — forgetting either half removes BOTH halves!
+  let verifiedAuthorizedChat: {
+    readonly exists: boolean;
+    readonly pairedHandles?: readonly string[];
+  } | null = null;
+  let verifiedChatAllHandles: readonly string[] = [];
+  if (authorizedChatRef) {
+    if (input.verifyChatMessage) {
+      verifiedAuthorizedChat = await input
+        .verifyChatMessage(authorizedChatRef.threadId, authorizedChatRef.messageId)
+        .catch(() => null);
+    }
+    if (!verifiedAuthorizedChat) {
+      const cached = lookupVerifiedChatRetrievalRef(
+        stateDir,
+        binding.id,
+        authorizedChatRef.threadId,
+        authorizedChatRef.messageId,
+      );
+      if (cached) {
+        verifiedAuthorizedChat = { exists: true, pairedHandles: cached.pairedHandles };
+      }
+    }
+    if (verifiedAuthorizedChat?.exists) {
+      const expanded = new Set<string>([
+        authorizedChatRef.messageHandle,
+        authorizedChatRef.chatHandle,
+      ]);
+      for (const rawPaired of verifiedAuthorizedChat.pairedHandles ?? []) {
+        const paired = rawPaired.trim();
+        if (!paired) continue;
+        expanded.add(paired);
+        if (paired.startsWith("chat:")) {
+          expanded.add(`message:${paired.slice("chat:".length)}`);
+        } else if (paired.startsWith("message:")) {
+          expanded.add(`chat:${paired.slice("message:".length)}`);
+        }
+      }
+      verifiedChatAllHandles = Array.from(expanded);
+      for (const h of verifiedChatAllHandles) {
+        effectiveHandles.add(h);
+      }
+    }
+  }
   if (targetClaim) {
     effectiveHandles.add(`claim:${targetClaim.claimId}`);
     for (const h of targetClaim.evidenceHandles) {
@@ -836,36 +882,11 @@ export async function buildForgetPlan(input: {
   }
 
   // 7. If an explicit authorized `chat:<thread>:<msg>` or `message:<thread>:<msg>` handle was
-  // supplied and no derived record matched yet, verify message existence against the authorized
-  // timeline or a recent verified retrieval ref before emitting a recall-suppression target.
-  // Also propagate sibling run handles so forgetting either half suppresses the full exchange!
-  if (authorizedChatRef && targets.length === 0) {
-    let verified: { readonly exists: boolean; readonly pairedHandles?: readonly string[] } | null =
-      null;
-    if (input.verifyChatMessage) {
-      verified = await input
-        .verifyChatMessage(authorizedChatRef.threadId, authorizedChatRef.messageId)
-        .catch(() => null);
-    }
-    if (!verified) {
-      const cached = lookupVerifiedChatRetrievalRef(
-        stateDir,
-        binding.id,
-        authorizedChatRef.threadId,
-        authorizedChatRef.messageId,
-      );
-      if (cached) {
-        verified = { exists: true, pairedHandles: cached.pairedHandles };
-      }
-    }
-    if (verified?.exists) {
-      const allHandles = Array.from(
-        new Set([
-          authorizedChatRef.messageHandle,
-          authorizedChatRef.chatHandle,
-          ...(verified.pairedHandles ?? []),
-        ]),
-      );
+  // verified above, ALWAYS propagate all paired exchange handles onto targets (or emit a
+  // recall-suppression target if no derived records matched) so forgetting either half
+  // suppresses the full exchange even when derivative targets already exist!
+  if (authorizedChatRef && verifiedAuthorizedChat?.exists) {
+    if (targets.length === 0) {
       push({
         targetId: `chat_exclusion:${authorizedChatRef.threadId}:${authorizedChatRef.messageId}`,
         locationKind: "private_note",
@@ -873,8 +894,16 @@ export async function buildForgetPlan(input: {
         excerpt: "Exclude chat message from memory recall",
         sourceHandle: authorizedChatRef.messageHandle,
         contentHash: fingerprintSourceHandle(authorizedChatRef.messageHandle),
-        extraSourceHandles: allHandles,
+        extraSourceHandles: verifiedChatAllHandles,
       });
+    } else if (verifiedChatAllHandles.length > 0) {
+      const firstTarget = targets[0]!;
+      targets[0] = {
+        ...firstTarget,
+        extraSourceHandles: Array.from(
+          new Set([...(firstTarget.extraSourceHandles ?? []), ...verifiedChatAllHandles]),
+        ),
+      };
     }
   }
 
@@ -1211,6 +1240,28 @@ export async function executeForgetSweep(input: {
     readonly removedResults: readonly NonNullable<
       Awaited<ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>>["results"]
     >[number][];
+    readonly detachedChildParents: ReadonlyArray<{
+      readonly id: string;
+      readonly parentId: string;
+      readonly updatedAt: string;
+    }>;
+    readonly unlinkedResultGoals: ReadonlyArray<{
+      readonly threadId: ThreadId;
+      readonly id: string;
+      readonly goalId: string;
+    }>;
+    readonly removedGoalMeta: readonly Awaited<
+      ReturnType<ReturnType<typeof goalMetaStore>["read"]>
+    >["entries"][number][];
+    readonly removedRoutineLinks: readonly Awaited<
+      ReturnType<ReturnType<typeof routineGoalLinksStore>["read"]>
+    >["routines"][number][];
+    readonly removedProposalLinks: readonly Awaited<
+      ReturnType<ReturnType<typeof routineGoalLinksStore>["read"]>
+    >["proposals"][number][];
+    readonly previousTracking: Awaited<
+      ReturnType<ReturnType<typeof assistantWorkspaceStore>["read"]>
+    >["tracking"];
   } | null = null;
   if (hasWorkspaceTargets) {
     const wsStore = assistantWorkspaceStore(stateDir);
@@ -1267,6 +1318,38 @@ export async function executeForgetSweep(input: {
     const snapRemovedResults = (liveWorkspace.results ?? []).filter(
       (item) => resultIdsByThread.get(item.threadId)?.has(item.id) ?? false,
     );
+    const snapDetachedChildParents = liveWorkspace.goals
+      .filter((g) => !goalIdsToRemove.has(g.id) && g.parentId && goalIdsToRemove.has(g.parentId))
+      .map((g) => ({ id: g.id, parentId: g.parentId!, updatedAt: g.updatedAt }));
+    const snapUnlinkedResultGoals = (liveWorkspace.results ?? [])
+      .filter(
+        (r) =>
+          !(resultIdsByThread.get(r.threadId)?.has(r.id) ?? false) &&
+          r.goalId &&
+          goalIdsToRemove.has(r.goalId),
+      )
+      .map((r) => ({ threadId: r.threadId, id: r.id, goalId: r.goalId! }));
+    const preGoalMeta =
+      goalIdsToRemove.size > 0
+        ? await goalMetaStore(stateDir)
+            .read(binding.id, liveWorkspace.revision)
+            .catch(() => null)
+        : null;
+    const snapRemovedGoalMeta = preGoalMeta
+      ? preGoalMeta.entries.filter((e) => goalIdsToRemove.has(e.goalId))
+      : [];
+    const preRoutineLinks =
+      goalIdsToRemove.size > 0
+        ? await routineGoalLinksStore(stateDir)
+            .read(binding)
+            .catch(() => null)
+        : null;
+    const snapRemovedRoutineLinks = preRoutineLinks
+      ? preRoutineLinks.routines.filter((r) => goalIdsToRemove.has(r.goalId))
+      : [];
+    const snapRemovedProposalLinks = preRoutineLinks
+      ? preRoutineLinks.proposals.filter((p) => goalIdsToRemove.has(p.goalId))
+      : [];
 
     if (input.removeWorkspaceTargets) {
       const wsRes = await input.removeWorkspaceTargets({
@@ -1282,6 +1365,12 @@ export async function executeForgetSweep(input: {
           removedSaved: snapRemovedSaved,
           removedGoals: snapRemovedGoals,
           removedResults: snapRemovedResults,
+          detachedChildParents: snapDetachedChildParents,
+          unlinkedResultGoals: snapUnlinkedResultGoals,
+          removedGoalMeta: snapRemovedGoalMeta,
+          removedRoutineLinks: snapRemovedRoutineLinks,
+          removedProposalLinks: snapRemovedProposalLinks,
+          previousTracking: liveWorkspace.tracking,
         };
       }
     } else {
@@ -1333,6 +1422,12 @@ export async function executeForgetSweep(input: {
           removedSaved: snapRemovedSaved,
           removedGoals: snapRemovedGoals,
           removedResults: snapRemovedResults,
+          detachedChildParents: snapDetachedChildParents,
+          unlinkedResultGoals: snapUnlinkedResultGoals,
+          removedGoalMeta: snapRemovedGoalMeta,
+          removedRoutineLinks: snapRemovedRoutineLinks,
+          removedProposalLinks: snapRemovedProposalLinks,
+          previousTracking: liveWorkspace.tracking,
         };
       }
     }
@@ -1578,11 +1673,10 @@ export async function executeForgetSweep(input: {
         });
       }
 
-      // All pre-mutation validations (including exclusion capacity & disk revisions) succeeded.
-      memoryMutationsStarted = true;
-
-      // 1. Execute journal/shared-summary mutation via PavraJournalService (when supplied) before
-      // recording exclusions if it can still fail on sequence conflict under the journal lock.
+      // 1. Execute journal/shared-summary mutation via PavraJournalService BEFORE setting
+      // `memoryMutationsStarted = true`: `removeForgottenItems` validates ALL sequences atomically
+      // under the journal lock before writing, so if it fails on conflict we still compensate
+      // any workspace removals cleanly without losing goals or leaving zero exclusions!
       let removedPrivateNotes = workspaceRemovedPrivate;
       let removedSharedSummaries = workspaceRemovedShared;
       if (allJournalThreads.size > 0 || sharedIds.size > 0) {
@@ -1595,9 +1689,11 @@ export async function executeForgetSweep(input: {
             sharedSummaryIds: sharedIds,
             expectedSharedSequence: storedPlan.sharedSequence,
           });
+          memoryMutationsStarted = true;
           removedPrivateNotes = journalRes.removedPrivateNotes;
           removedSharedSummaries = journalRes.removedSharedSummaries;
         } else {
+          memoryMutationsStarted = true;
           for (const convThreadId of allJournalThreads) {
             const noteIds = privateByThread.get(convThreadId) ?? new Set<string>();
             const feedIds = feedByThread.get(convThreadId) ?? new Set<string>();
@@ -1679,6 +1775,7 @@ export async function executeForgetSweep(input: {
       }
 
       // 2. Persist opaque exclusion tombstones (never storing forgotten plaintext!).
+      memoryMutationsStarted = true;
       const updatedExclusionsStore =
         newExclusions.length > 0
           ? {
@@ -1882,16 +1979,34 @@ export async function executeForgetSweep(input: {
           ...liveWs.saved,
         ];
         const existingGoalIds = new Set(liveWs.goals.map((g) => g.id));
+        const detachedParentById = new Map(
+          workspaceRollbackState.detachedChildParents.map((entry) => [entry.id, entry] as const),
+        );
+        const reattachedLiveGoals = liveWs.goals.map((g) => {
+          const detached = detachedParentById.get(g.id);
+          if (!detached || g.parentId) return g;
+          return { ...g, parentId: detached.parentId, updatedAt: detached.updatedAt };
+        });
         const restoredGoals = [
           ...workspaceRollbackState.removedGoals.filter((g) => !existingGoalIds.has(g.id)),
-          ...liveWs.goals,
+          ...reattachedLiveGoals,
         ];
         const existingResKeys = new Set((liveWs.results ?? []).map((r) => `${r.threadId}:${r.id}`));
+        const unlinkedResultByKey = new Map(
+          workspaceRollbackState.unlinkedResultGoals.map(
+            (entry) => [`${entry.threadId}:${entry.id}`, entry.goalId] as const,
+          ),
+        );
+        const relinkedLiveResults = (liveWs.results ?? []).map((r) => {
+          const prevGoalId = unlinkedResultByKey.get(`${r.threadId}:${r.id}`);
+          if (!prevGoalId || r.goalId !== null) return r;
+          return { ...r, goalId: prevGoalId };
+        });
         const restoredResults = [
           ...workspaceRollbackState.removedResults.filter(
             (r) => !existingResKeys.has(`${r.threadId}:${r.id}`),
           ),
-          ...(liveWs.results ?? []),
+          ...relinkedLiveResults,
         ];
         await wsStore.write(binding, {
           ...liveWs,
@@ -1901,7 +2016,50 @@ export async function executeForgetSweep(input: {
           ...(liveWs.results !== undefined || restoredResults.length > 0
             ? { results: restoredResults }
             : {}),
+          ...(workspaceRollbackState.previousTracking !== undefined
+            ? { tracking: workspaceRollbackState.previousTracking }
+            : {}),
         });
+        if (workspaceRollbackState.removedGoalMeta.length > 0) {
+          const meta = goalMetaStore(stateDir);
+          for (const entry of workspaceRollbackState.removedGoalMeta) {
+            await meta.upsert(binding.id, entry.goalId, {
+              origin: entry.origin,
+              status: entry.status,
+              category: entry.category,
+              completedAt: entry.completedAt,
+              lastEventAt: entry.lastEventAt,
+            });
+          }
+        }
+        if (
+          workspaceRollbackState.removedRoutineLinks.length > 0 ||
+          workspaceRollbackState.removedProposalLinks.length > 0
+        ) {
+          const linksStore = routineGoalLinksStore(stateDir);
+          const curLinks = await linksStore.read(binding);
+          const existingRoutineKeys = new Set(
+            curLinks.routines.map((r) => `${r.threadId}:${r.id}`),
+          );
+          const existingProposalKeys = new Set(
+            curLinks.proposals.map((p) => `${p.threadId}:${p.id}`),
+          );
+          await linksStore.write(binding, {
+            ...curLinks,
+            routines: [
+              ...workspaceRollbackState.removedRoutineLinks.filter(
+                (r) => !existingRoutineKeys.has(`${r.threadId}:${r.id}`),
+              ),
+              ...curLinks.routines,
+            ],
+            proposals: [
+              ...workspaceRollbackState.removedProposalLinks.filter(
+                (p) => !existingProposalKeys.has(`${p.threadId}:${p.id}`),
+              ),
+              ...curLinks.proposals,
+            ],
+          });
+        }
       } catch {
         // Best-effort workspace compensation; always propagate the original validation error.
       }

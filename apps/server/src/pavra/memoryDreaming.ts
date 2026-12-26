@@ -625,13 +625,18 @@ function supportedIanaRegionTokens(
   return allowed;
 }
 
-const EVIDENCE_CLAUSE_SPLIT_RE = /\b(?:and|but|while|whereas)\b|[;,，；]/iu;
+const EVIDENCE_CLAUSE_SPLIT_RE =
+  /(?:\b(?:and|but|while|whereas)\b|[;,，；!?！？。]|(?<!\d)\.(?!\d))/iu;
 const THIRD_PARTY_CLAUSE_SUBJECT_RE =
   /^\s*(?:(?:my|our)\s+(?:friend|partner|wife|husband|sister|brother|mom|mother|dad|father|colleague|coworker|boss|roommate|neighbor|son|daughter|uncle|aunt|cousin|team|manager)\b|(?:he|she|they)\b)/iu;
 const COMPARATIVE_PREF_RE =
   /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)\s+(?:over|to|rather\s+than|instead\s+of|more\s+than)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:and|but|while|for|in|on|at|every|during|when)\b)/giu;
+const SIMPLE_PREF_RE =
+  /\b(?:prefer|prefers|preferred|choose|chooses|chose|favor|favors|favored|like|likes)\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,36}?)(?=$|[.,;!?]|\s+(?:over|to|rather\s+than|instead\s+of|more\s+than|and|but|while|for|in|on|at|every|during|when)\b)/giu;
 const FROM_TO_DIRECTION_RE =
   /\bfrom\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
+const SIMPLE_TO_DEST_RE =
+  /\b(?:moved|relocated|moving|relocating|headed|heading|traveling|travelling|going)\s+to\s+([a-z0-9\p{Script=Han}][a-z0-9\p{Script=Han}\s-]{0,24}?)(?=$|[.,;!?]|\s+(?:and|but|next|this|last|on|in|at|for|with|by)\b)/giu;
 
 function filterSourceClausesForActor(sourceText: string, claimText: string): string {
   const claimMentionsThirdParty =
@@ -664,12 +669,16 @@ function extractDirectedPairs(
   return pairs;
 }
 
-function setsOverlapStemmed(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  const bStems = new Set(Array.from(b, stemEnglishToken));
-  for (const tok of a) {
-    if (b.has(tok) || bStems.has(stemEnglishToken(tok))) return true;
-  }
-  return false;
+function setSupportedByStemmed(
+  claimSide: ReadonlySet<string>,
+  sourceSide: ReadonlySet<string>,
+): boolean {
+  const claimContent = Array.from(claimSide).filter(
+    (tok) => !GENERIC_CLAIM_FRAMING_TOKENS.has(tok),
+  );
+  if (claimContent.length === 0) return false;
+  const sourceStems = new Set(Array.from(sourceSide, stemEnglishToken));
+  return claimContent.every((tok) => sourceSide.has(tok) || sourceStems.has(stemEnglishToken(tok)));
 }
 
 function directedPairsSupported(
@@ -678,9 +687,43 @@ function directedPairsSupported(
 ): boolean {
   for (const cp of claimPairs) {
     const ok = sourcePairs.some(
-      (sp) => setsOverlapStemmed(cp.left, sp.left) && setsOverlapStemmed(cp.right, sp.right),
+      (sp) => setSupportedByStemmed(cp.left, sp.left) && setSupportedByStemmed(cp.right, sp.right),
     );
     if (!ok) return false;
+  }
+  return true;
+}
+
+function simplePrefsRespectComparativeSource(
+  claimText: string,
+  sourceComps: readonly { readonly left: Set<string>; readonly right: Set<string> }[],
+): boolean {
+  if (sourceComps.length === 0) return true;
+  for (const match of claimText.matchAll(SIMPLE_PREF_RE)) {
+    const prefTokens = tokenSet(match[1] ?? "");
+    if (prefTokens.size === 0) continue;
+    const onlyDisfavored = sourceComps.some(
+      (sp) =>
+        setSupportedByStemmed(prefTokens, sp.right) && !setSupportedByStemmed(prefTokens, sp.left),
+    );
+    if (onlyDisfavored) return false;
+  }
+  return true;
+}
+
+function simpleMovesRespectDirectionSource(
+  claimText: string,
+  sourceMoves: readonly { readonly left: Set<string>; readonly right: Set<string> }[],
+): boolean {
+  if (sourceMoves.length === 0) return true;
+  for (const match of claimText.matchAll(SIMPLE_TO_DEST_RE)) {
+    const destTokens = tokenSet(match[1] ?? "");
+    if (destTokens.size === 0) continue;
+    const onlyOrigin = sourceMoves.some(
+      (sm) =>
+        setSupportedByStemmed(destTokens, sm.left) && !setSupportedByStemmed(destTokens, sm.right),
+    );
+    if (onlyOrigin) return false;
   }
   return true;
 }
@@ -743,15 +786,19 @@ function overlapsSource(
     }
     // Preserve comparative preference direction (`prefer A over B`), directional movement
     // (`from A to B`), and clause-local numeric assignments (`5 miles on Monday` vs `9 on Friday`).
+    const sourceComps = extractDirectedPairs(effectiveSource, COMPARATIVE_PREF_RE);
     const claimComps = extractDirectedPairs(claimText, COMPARATIVE_PREF_RE);
     if (claimComps.length > 0) {
-      const sourceComps = extractDirectedPairs(effectiveSource, COMPARATIVE_PREF_RE);
       if (!directedPairsSupported(claimComps, sourceComps)) return false;
+    } else if (sourceComps.length > 0) {
+      if (!simplePrefsRespectComparativeSource(claimText, sourceComps)) return false;
     }
+    const sourceMoves = extractDirectedPairs(effectiveSource, FROM_TO_DIRECTION_RE);
     const claimMoves = extractDirectedPairs(claimText, FROM_TO_DIRECTION_RE);
     if (claimMoves.length > 0) {
-      const sourceMoves = extractDirectedPairs(effectiveSource, FROM_TO_DIRECTION_RE);
       if (!directedPairsSupported(claimMoves, sourceMoves)) return false;
+    } else if (sourceMoves.length > 0) {
+      if (!simpleMovesRespectDirectionSource(claimText, sourceMoves)) return false;
     }
     if (!numericClausesSupported(claimText, effectiveSource)) return false;
   }

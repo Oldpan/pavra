@@ -449,7 +449,10 @@ export const make = Effect.gen(function* () {
         );
       }
       if (reconciledManual.reconciledKeys.has(targetKey)) {
-        return projectSnapshot(stored, input.threadId, machines, links);
+        const projectedLinks = yield* readGoalLinks(caller.binding, stored, {
+          forProjection: true,
+        });
+        return projectSnapshot(stored, input.threadId, machines, projectedLinks);
       }
       const target = stored.routines.find(
         (row) => row.threadId === input.threadId && row.id === input.change.id,
@@ -586,7 +589,10 @@ export const make = Effect.gen(function* () {
           ),
         }),
       ).pipe(Effect.ignore);
-      return projectSnapshot(updated, input.threadId, machines, links);
+      const projectedLinks = yield* readGoalLinks(caller.binding, updated, {
+        forProjection: true,
+      });
+      return projectSnapshot(updated, input.threadId, machines, projectedLinks);
     }
     if (
       input.change.action === "save" ||

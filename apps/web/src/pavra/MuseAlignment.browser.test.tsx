@@ -2645,7 +2645,8 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
       }
     }
 
-    // 5. Round 6 P2-3: Binary Library files (e.g. PNG returning readOnly:true) must open read-only with NO Edit button
+    // 5. Round 6/7 P2-3 + P3-3: Binary Library files stay manageable (Rename/Delete visible),
+    // open read-only with NO Edit button, and show binary-preview-unavailable instead of "(Empty file)"
     {
       let writeCount = 0;
       const { registry } = createHarness({
@@ -2664,7 +2665,6 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
                   sizeBytes: 69,
                   updatedAt: ISO,
                   extension: "png",
-                  readOnly: true,
                 },
               ],
               total: 1,
@@ -2699,7 +2699,13 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
           </ToastProvider>
         </RegistryContext>,
       );
-      await page.getByRole("button", { name: /photo\.png/ }).click();
+      await expect.element(page.getByRole("button", { name: /Rename · photo\.png/ })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: /Delete · photo\.png/ })).toBeVisible();
+      await page.getByRole("button", { name: /^photo\.png/ }).click();
+      await expect
+        .element(page.getByText("Binary file: text preview is unavailable."))
+        .toBeVisible();
+      await expect.element(page.getByText("(Empty file)")).not.toBeInTheDocument();
       await expect.element(page.getByRole("button", { name: "Close" }).first()).toBeVisible();
       await expect.element(page.getByRole("button", { name: "Edit" })).not.toBeInTheDocument();
       expect(writeCount).toBe(0);

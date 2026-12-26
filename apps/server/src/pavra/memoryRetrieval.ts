@@ -1491,19 +1491,27 @@ async function ensureIndexedEmbeddings(input: {
       ),
   );
 
+  const isSideCaller =
+    isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
+
   const isFenceValid = async (): Promise<boolean> => {
-    // Always await async binding authorization FIRST so any pause, Forget, disable, or side
-    // deletion completed during `isBindingLive` is observed immediately by the state checks below!
+    // Always await async binding authorization FIRST so any pause, Forget, disable, side
+    // deletion, or side archiving completed during `isBindingLive` is observed immediately
+    // by the authoritative state checks below!
     if (input.isBindingLive && !(await input.isBindingLive())) return false;
-    const [pausedNow, epoch, sideEpochs, { config, corrupted }, pinState] = await Promise.all([
-      readMemoryPaused(input.stateDir, bindingId),
-      readExclusionEpoch(input.stateDir, bindingId),
-      readSideExclusionEpochsMap(input.stateDir, bindingId),
-      store.readRetrievalConfigSafe(bindingId),
-      chatPinStore(input.stateDir)
-        .read(bindingId)
-        .catch(() => null),
-    ]);
+    const [pausedNow, epoch, sideEpochs, { config, corrupted }, pinState, workspace] =
+      await Promise.all([
+        readMemoryPaused(input.stateDir, bindingId),
+        readExclusionEpoch(input.stateDir, bindingId),
+        readSideExclusionEpochsMap(input.stateDir, bindingId),
+        store.readRetrievalConfigSafe(bindingId),
+        chatPinStore(input.stateDir)
+          .read(bindingId)
+          .catch(() => null),
+        assistantWorkspaceStore(input.stateDir)
+          .read(input.binding)
+          .catch(() => null),
+      ]);
     if (pausedNow) return false;
     if (epoch !== input.expectedExclusionEpoch) return false;
     if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return false;
@@ -1514,11 +1522,20 @@ async function ensureIndexedEmbeddings(input: {
     ) {
       return false;
     }
-    if (sideOriginIds.size > 0) {
-      if (!pinState) return false;
+    if (sideOriginIds.size > 0 || isSideCaller) {
+      if (!pinState || !workspace) return false;
       const deletedSet = new Set(pinState.deletedThreadIds);
+      const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
+      if (isSideCaller) {
+        if (deletedSet.has(input.callerThreadId) || !chatById.has(input.callerThreadId)) {
+          return false;
+        }
+      }
       for (const tid of sideOriginIds) {
         if (deletedSet.has(tid)) return false;
+        const entry = chatById.get(tid);
+        if (!entry) return false;
+        if (!isSideCaller && entry.archived) return false;
       }
     }
     return true;
@@ -1697,9 +1714,14 @@ async function ensureIndexedEmbeddings(input: {
     !existing ||
     existing.totalEntries !== allActiveHashes.size ||
     existing.activeIndexedEntries !== activeIndexedHashes.size;
+  const activeSetChanged =
+    !existing ||
+    existing.entries.some(
+      (entry) => Boolean(entry.active) !== allActiveHashes.has(entry.contentHash),
+    );
 
   let persistedCount = activeEntries.length;
-  if (dirty || statsChanged) {
+  if (dirty || statsChanged || activeSetChanged) {
     const nextIndex: StoredEmbeddingIndex = {
       version: 1,
       bindingId,

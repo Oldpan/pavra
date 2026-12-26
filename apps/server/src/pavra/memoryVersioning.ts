@@ -20,6 +20,7 @@ import {
   type PavraRetrievalHealthStatus,
   type PavraRetrievalIndexStats,
 } from "@t3tools/contracts/pavraMemory";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,
@@ -158,6 +159,7 @@ export const StoredRetrievalConfigSchema = Schema.Struct({
   version: Schema.Literal(1),
   bindingId: uuid,
   configRevision: Schema.optionalKey(NonNegativeInt),
+  configEpoch: Schema.optionalKey(uuid),
   embedding: StoredRetrievalEndpointSchema,
   rerank: StoredRetrievalEndpointSchema,
   degradedToLexical: Schema.Boolean,
@@ -169,6 +171,8 @@ export const StoredRetrievalHealthSchema = Schema.Struct({
   version: Schema.Literal(1),
   bindingId: uuid,
   configRevision: NonNegativeInt,
+  configEpoch: Schema.optionalKey(uuid),
+  configFingerprint: Schema.optionalKey(hex64),
   degradedToLexical: Schema.Boolean,
   embeddingStatus: Schema.Literals(["idle", "ok", "degraded"]),
   rerankStatus: Schema.Literals(["idle", "ok", "degraded"]),
@@ -177,6 +181,30 @@ export const StoredRetrievalHealthSchema = Schema.Struct({
   updatedAt: IsoDateTime,
 });
 export type StoredRetrievalHealth = typeof StoredRetrievalHealthSchema.Type;
+
+export function retrievalConfigFingerprint(config: StoredRetrievalConfig): string {
+  return sha256Hex(
+    JSON.stringify({
+      bindingId: config.bindingId,
+      configRevision: config.configRevision ?? 0,
+      configEpoch: config.configEpoch ?? "",
+      embedding: {
+        enabled: config.embedding.enabled,
+        baseUrl: config.embedding.baseUrl,
+        model: config.embedding.model,
+        apiKeyHash: config.embedding.apiKey ? sha256Hex(config.embedding.apiKey) : "",
+        apiKeyOrigin: config.embedding.apiKeyOrigin ?? "",
+      },
+      rerank: {
+        enabled: config.rerank.enabled,
+        baseUrl: config.rerank.baseUrl,
+        model: config.rerank.model,
+        apiKeyHash: config.rerank.apiKey ? sha256Hex(config.rerank.apiKey) : "",
+        apiKeyOrigin: config.rerank.apiKeyOrigin ?? "",
+      },
+    }),
+  );
+}
 
 const PendingDailyEntrySchema = Schema.Struct({
   observedAt: IsoDateTime,
@@ -410,14 +438,64 @@ function validateMemoryLimits(content: string): string {
   return content;
 }
 
-export function buildExclusionLookup(store: MemoryExclusionsStore): ExclusionLookup {
+export function buildExclusionLookup(
+  store: MemoryExclusionsStore,
+  scopeThreadId?: string,
+): ExclusionLookup {
   const contentHashes = new Set<string>();
   const sourceHandleHashes = new Set<string>();
+  const bindingScope = `binding:${store.bindingId}`;
+  const threadScope = scopeThreadId ? `thread:${scopeThreadId}` : null;
   for (const entry of store.exclusions) {
+    // Enforce scope isolation: binding-wide exclusions apply everywhere; side-chat-scoped
+    // exclusions (`thread:<sideId>`) apply ONLY inside that specific side chat and NEVER alter
+    // main memory visibility or unrelated side chats!
+    if (entry.scopeKey !== bindingScope && (!threadScope || entry.scopeKey !== threadScope)) {
+      continue;
+    }
     if (entry.contentHash) contentHashes.add(entry.contentHash);
     if (entry.sourceHandleHash) sourceHandleHashes.add(entry.sourceHandleHash);
   }
   return { contentHashes, sourceHandleHashes };
+}
+
+export function filterExpiredClaimLines(
+  content: string,
+  claims: readonly PavraMemoryClaim[],
+  nowMs: number,
+): { readonly content: string; readonly removedCount: number } {
+  const expiredNorms = new Set<string>();
+  for (const claim of claims) {
+    if (!claim.validUntil) continue;
+    const expiresAt = Date.parse(claim.validUntil);
+    if (Number.isFinite(expiresAt) && expiresAt <= nowMs) {
+      const norm = fingerprintMemoryContent(claim.text);
+      if (norm) expiredNorms.add(norm);
+    }
+  }
+  if (expiredNorms.size === 0 || !content.trim()) {
+    return { content, removedCount: 0 };
+  }
+  const lines = content.split(/\r\n?|\n/u);
+  const kept: string[] = [];
+  let removedCount = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      kept.push(line);
+      continue;
+    }
+    const strippedBullet = trimmed.replace(/^[-*•]\s+/u, "").trim();
+    if (
+      expiredNorms.has(fingerprintMemoryContent(trimmed)) ||
+      (strippedBullet && expiredNorms.has(fingerprintMemoryContent(strippedBullet)))
+    ) {
+      removedCount += 1;
+      continue;
+    }
+    kept.push(line);
+  }
+  return { content: kept.join("\n"), removedCount };
 }
 
 export function isClaimExcluded(claim: PavraMemoryClaim, lookup: ExclusionLookup): boolean {
@@ -921,7 +999,8 @@ export function memoryVersionStore(stateDir: string) {
         await writeDreamReflectionFiles({
           stateDir,
           binding,
-          nowIso: tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? new Date().toISOString(),
+          nowIso:
+            tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? DateTime.formatIso(DateTime.nowUnsafe()),
           reflectionLines: tx.reflectionLines,
           synthesisLines: [],
         });
@@ -930,7 +1009,8 @@ export function memoryVersionStore(stateDir: string) {
         await rebuildAlignmentSynthesis({
           stateDir,
           binding,
-          nowIso: tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? new Date().toISOString(),
+          nowIso:
+            tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? DateTime.formatIso(DateTime.nowUnsafe()),
           synthesisLines: tx.synthesisLines,
         });
       }
@@ -1267,6 +1347,7 @@ export function memoryVersionStore(stateDir: string) {
       const nextConfig: StoredRetrievalConfig = {
         ...config,
         configRevision: nextRev,
+        configEpoch: NodeCrypto.randomUUID(),
         degradedToLexical: false,
       };
       await replacePrivateFile(paths.retrievalConfigFile, encodeRetrieval(nextConfig) + "\n", {
@@ -1303,9 +1384,10 @@ export function memoryVersionStore(stateDir: string) {
     readonly exclusions: ExclusionLookup;
     readonly scrubSummaryTerms?: readonly string[];
   }): Promise<{ readonly manifest: MemoryManifest; readonly scrubbedVersions: number }> {
+    const CJK_RE = /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/u;
     const lowerTerms = (input.scrubSummaryTerms ?? [])
       .map((t) => t.trim().toLowerCase())
-      .filter((t) => t.length >= 3);
+      .filter((t) => (CJK_RE.test(t) ? t.length >= 2 : t.length >= 3));
     let scrubbedVersions = 0;
     const nextVersions: PavraMemoryVersionSummary[] = [];
     for (const summary of input.manifest.versions) {
@@ -1363,6 +1445,15 @@ export function memoryVersionStore(stateDir: string) {
     return withBindingMemoryLock(stateDir, health.bindingId, async () => {
       const currentConfig = await readRetrievalConfig(health.bindingId);
       if ((currentConfig.configRevision ?? 0) !== health.configRevision) {
+        return false;
+      }
+      if (health.configEpoch !== undefined && currentConfig.configEpoch !== health.configEpoch) {
+        return false;
+      }
+      if (
+        health.configFingerprint !== undefined &&
+        retrievalConfigFingerprint(currentConfig) !== health.configFingerprint
+      ) {
         return false;
       }
       const paths = await ensureMemoryDirectoryChain(stateDir, health.bindingId, true, [
@@ -1665,7 +1756,7 @@ export function memoryVersionStore(stateDir: string) {
         await writeDreamReflectionFiles({
           stateDir,
           binding: input.binding,
-          nowIso: nowIso || new Date().toISOString(),
+          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
           reflectionLines: input.reflectionLines,
           synthesisLines: [],
         });
@@ -1674,7 +1765,7 @@ export function memoryVersionStore(stateDir: string) {
         await rebuildAlignmentSynthesis({
           stateDir,
           binding: input.binding,
-          nowIso: nowIso || new Date().toISOString(),
+          nowIso: nowIso || DateTime.formatIso(DateTime.nowUnsafe()),
           synthesisLines: input.synthesisLines,
         });
       }

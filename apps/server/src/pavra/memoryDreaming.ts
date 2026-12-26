@@ -278,8 +278,10 @@ export async function buildDreamingSnapshot(input: {
     signals,
     activeClaims: claimsStore.claims.filter(
       (c) =>
-        isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : Date.now()) &&
-        !isClaimExcluded(c, exclusions),
+        isClaimEffective(
+          c,
+          Number.isFinite(nowMs) ? nowMs : DateTime.toEpochMillis(DateTime.nowUnsafe()),
+        ) && !isClaimExcluded(c, exclusions),
     ),
     exclusions,
     rejectedFingerprints: new Set(manifest.dreaming.rejectedCandidates.map((r) => r.fingerprint)),
@@ -503,7 +505,13 @@ export function parseDreamCandidates(
     const groundedInAssistant = signal.assistantText
       ? overlapsSource(rawText, signal.assistantText)
       : false;
-    const isGrounded = groundedInUser || groundedInAssistant;
+    const isPersonalDurableKind =
+      kind === "preference" || kind === "boundary" || kind === "correction" || kind === "fact";
+    // Durable personal preferences, boundaries, identity facts, and corrections MUST be grounded
+    // in the user's own message — assistant-only speculation can NEVER be silently promoted!
+    const isGrounded = isPersonalDurableKind
+      ? groundedInUser
+      : groundedInUser || groundedInAssistant;
 
     // Server-side speaker derivation/clamping based on the actual referenced signal role.
     let speaker: PavraMemoryClaimSpeaker;
@@ -521,15 +529,12 @@ export function parseDreamCandidates(
       : undefined;
     if (cleanedLine && isForbiddenDreamMutation(cleanedLine)) continue;
 
-    // Independently verify any proposed MEMORY.md bullet against the source signal so an
-    // unrelated `update` line can never ride in on a grounded `note`.
-    const lineGrounded =
-      cleanedLine === undefined ||
-      overlapsSource(cleanedLine, signal.userText) ||
-      (signal.assistantText ? overlapsSource(cleanedLine, signal.assistantText) : false);
+    // Independently verify any proposed MEMORY.md bullet against the user's own source message so
+    // assistant-invented speculation or unrelated bullets never silently enter durable MEMORY.md!
+    const lineGrounded = cleanedLine === undefined || overlapsSource(cleanedLine, signal.userText);
 
-    // Route sensitive behavior/authority proposals AND ungrounded claims/bullets to human
-    // conflict review so Dreaming never silently commits hallucinated facts or bullets!
+    // Route sensitive behavior/authority proposals AND ungrounded/assistant-only claims/bullets
+    // to human conflict review so Dreaming never silently commits hallucinated facts or bullets!
     const requiresHumanReview =
       !isGrounded ||
       !lineGrounded ||
@@ -600,7 +605,9 @@ export function consolidateDreamCandidates(
   nowIso: string,
 ): ConsolidatedDreamPlan {
   const nowMs = Date.parse(nowIso);
-  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const effectiveNowMs = Number.isFinite(nowMs)
+    ? nowMs
+    : DateTime.toEpochMillis(DateTime.nowUnsafe());
   const existingByNorm = new Map<string, PavraMemoryClaim>();
   const claimsList: PavraMemoryClaim[] = [...snapshot.activeClaims];
   for (const claim of claimsList) {
@@ -956,7 +963,9 @@ export async function commitDreamingPlan(input: {
     // crash-recovered atomically (never published before staging, never silently swallowed!).
     let nextClaimsStore: Awaited<ReturnType<typeof store.readClaims>> | undefined;
     const nowMs = Date.parse(input.nowIso);
-    const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const effectiveNowMs = Number.isFinite(nowMs)
+      ? nowMs
+      : DateTime.toEpochMillis(DateTime.nowUnsafe());
     const currentClaimsStore = await store.readClaims(input.binding.id);
     const hasExpiredExisting = currentClaimsStore.claims.some(
       (c) => c.status === "active" && !isClaimEffective(c, effectiveNowMs),

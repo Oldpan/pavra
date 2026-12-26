@@ -448,6 +448,7 @@ export const PavraMemoryCommandInput = Schema.Union([
     threadId: ThreadId,
     path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
     baseRevision: Schema.optionalKey(hex64),
+    createOnly: Schema.optionalKey(Schema.Boolean),
     content: Schema.String.check(Schema.isMaxLength(64 * 1024)),
   }),
   Schema.Struct({

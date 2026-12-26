@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Controlled Muse standing files (SOUL/USER/IDENTITY/AGENTS/PROACTIVE_PREFERENCES/HEARTBEAT), daily memory logs (memory/YYYY-MM-DD.md), nightly dreams, and safe assistant Library file operations.
+import type * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -38,7 +39,7 @@ export const STANDING_IDENTITY_FILES: readonly Exclude<PavraIdentityFileName, "M
   "HEARTBEAT.md",
 ];
 
-export const ALL_IDENTITY_FILES: readonly PavraIdentityFileName[] = [
+const ALL_IDENTITY_FILES: readonly PavraIdentityFileName[] = [
   "SOUL.md",
   "MEMORY.md",
   "USER.md",
@@ -50,9 +51,26 @@ export const ALL_IDENTITY_FILES: readonly PavraIdentityFileName[] = [
 
 const DAILY_LOG_FILE_RE = /^\d{4}-\d{2}-\d{2}\.md$/u;
 const MAX_DAILY_LOG_BYTES = 128 * 1024;
+const MAX_DREAM_REFLECTION_BYTES = 48 * 1024;
+const MAX_DREAM_REFLECTION_RECOVERY_READ_BYTES = 256 * 1024;
 const MAX_LIBRARY_FILE_BYTES = 64 * 1024;
 const MAX_LIBRARY_WALK_ENTRIES = 200;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._\-\u4E00-\u9FFF][A-Za-z0-9 ._\-\u4E00-\u9FFF]{0,119}$/u;
+const TEXT_NOTE_EXT_RE = /\.(?:md|txt)$/iu;
+
+export function isSafeLibrarySegment(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name !== "." &&
+    name !== ".." &&
+    !name.startsWith(".") &&
+    SAFE_SEGMENT_RE.test(name)
+  );
+}
+
+export function isSafeTextNoteFilename(name: string): boolean {
+  return isSafeLibrarySegment(name) && TEXT_NOTE_EXT_RE.test(name);
+}
 
 const EMPTY_REVISION = sha256Hex("");
 
@@ -87,7 +105,7 @@ async function ensureSubdirChain(
   return current;
 }
 
-export function localDateSlug(isoTimestamp: string): string {
+function localDateSlug(isoTimestamp: string): string {
   const match = /^(\d{4}-\d{2}-\d{2})/u.exec(isoTimestamp.trim());
   if (match) return match[1]!;
   return DateTime.formatIso(DateTime.nowUnsafe()).slice(0, 10);
@@ -276,7 +294,7 @@ export async function appendDailyMemoryEntry(input: {
     ? `<!-- entry:${entryId} | claim:${input.claimId} | ${input.handleKey} -->`
     : `<!-- entry:${entryId} | ${input.handleKey} -->`;
   const line = sanitizedQuote
-    ? `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} — "${sanitizedQuote}" ${metaTag}`
+    ? `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText}: "${sanitizedQuote}" ${metaTag}`
     : `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} ${metaTag}`;
 
   const existingLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# ${dateSlug}`];
@@ -358,10 +376,10 @@ export async function readDailyMemoryChunks(input: {
     throw cause;
   }
   const memoryDir = NodePath.join(rootDir, "memory");
-  let entries: Awaited<ReturnType<typeof NodeFSP.readdir>>;
+  let entries: NodeFS.Dirent<string>[];
   try {
     await ensureLocalDirectory(memoryDir, false);
-    entries = await NodeFSP.readdir(memoryDir, { withFileTypes: true });
+    entries = await NodeFSP.readdir(memoryDir, { withFileTypes: true, encoding: "utf8" });
   } catch (cause) {
     if (isMissingFileError(cause)) return [];
     throw cause;
@@ -479,16 +497,41 @@ export async function writeDreamReflectionFiles(input: {
     const reflectionPath = NodePath.join(dreamsDir, `${dateSlug}.md`);
     let existing = "";
     try {
-      existing = await readPrivateFile(reflectionPath, { maxBytes: 64 * 1024 });
+      existing = await readPrivateFile(reflectionPath, {
+        maxBytes: MAX_DREAM_REFLECTION_RECOVERY_READ_BYTES,
+      });
     } catch (cause) {
-      if (!isMissingFileError(cause)) throw cause;
+      if (!isMissingFileError(cause)) {
+        // Recover cleanly from any previously oversized reflection file instead of wedging Dreaming tx recovery.
+        const msg = cause instanceof Error ? cause.message : "";
+        if (!msg.includes("size limit")) throw cause;
+      }
     }
-    const baseLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# Dreaming ${dateSlug}`];
+    const rawBaseLines = existing
+      ? existing.trimEnd().split(/\r\n?|\n/u)
+      : [`# Dreaming ${dateSlug}`];
+    const heading = rawBaseLines[0]?.startsWith("# ") ? rawBaseLines[0]! : `# Dreaming ${dateSlug}`;
+    const existingBody = rawBaseLines[0]?.startsWith("# ") ? rawBaseLines.slice(1) : rawBaseLines;
+    const seen = new Set(existingBody);
     const additions = input.reflectionLines
       .map((line) => redactMemorySecrets(line.trim()).text)
-      .filter((line) => line.length > 0 && !baseLines.includes(line));
-    if (additions.length > 0) {
-      const merged = [...baseLines, ...additions].slice(-120).join("\n") + "\n";
+      .filter((line) => line.length > 0 && !seen.has(line));
+    if (additions.length > 0 || Buffer.byteLength(existing, "utf8") > MAX_DREAM_REFLECTION_BYTES) {
+      const mergedBody = [...existingBody, ...additions].slice(-120);
+      // Enforce strict UTF-8 byte bound (<= 48 KiB, well under 64 KiB read limit) so large CJK
+      // reflections never wedge transaction recovery!
+      const headingBytes = Buffer.byteLength(heading + "\n", "utf8");
+      const keptFromNewest: string[] = [];
+      let usedBytes = headingBytes;
+      for (let idx = mergedBody.length - 1; idx >= 0; idx -= 1) {
+        const line = mergedBody[idx]!;
+        const lineBytes = Buffer.byteLength(line + "\n", "utf8");
+        if (usedBytes + lineBytes > MAX_DREAM_REFLECTION_BYTES) break;
+        keptFromNewest.push(line);
+        usedBytes += lineBytes;
+      }
+      keptFromNewest.reverse();
+      const merged = [heading, ...keptFromNewest].join("\n") + "\n";
       await replacePrivateFile(reflectionPath, merged, { syncDir: true });
     }
   }
@@ -532,12 +575,77 @@ export async function readAlignmentSynthesis(input: {
   }
 }
 
+export async function readRelationshipIndexHead(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly exclusions?: ExclusionLookup;
+}): Promise<string> {
+  let homeDir: string;
+  try {
+    homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return "";
+    throw cause;
+  }
+  const candidateRelPaths = [
+    ["people.md"],
+    ["relationships.md"],
+    ["notes", "people.md"],
+    ["notes", "groups.md"],
+    ["notes", "relationships.md"],
+  ] as const;
+  const sections: string[] = [];
+  let totalChars = 0;
+  const MAX_CHARS = 1_500;
+
+  const appendFile = async (label: string, fullPath: string) => {
+    if (totalChars >= MAX_CHARS) return;
+    try {
+      const raw = await readPrivateFile(fullPath, { maxBytes: 32 * 1024 });
+      const filtered = input.exclusions
+        ? filterExcludedMemoryLines(raw, input.exclusions).content
+        : raw;
+      const redacted = redactMemorySecrets(filtered).text.trim();
+      if (!redacted) return;
+      const remaining = MAX_CHARS - totalChars;
+      const snippet = redacted.slice(0, Math.min(600, remaining)).trim();
+      if (!snippet) return;
+      const block = `## ${label}\n${snippet}`;
+      sections.push(block);
+      totalChars += block.length + 2;
+    } catch {
+      // Ignore missing or unreadable relationship files safely.
+    }
+  };
+
+  for (const rel of candidateRelPaths) {
+    await appendFile(rel.join("/"), NodePath.join(homeDir, ...rel));
+  }
+  for (const sub of ["people", "groups"] as const) {
+    if (totalChars >= MAX_CHARS) break;
+    const subDir = NodePath.join(homeDir, "notes", sub);
+    try {
+      await ensureLocalDirectory(subDir, false);
+      const dirents = await NodeFSP.readdir(subDir, { withFileTypes: true, encoding: "utf8" });
+      for (const entry of dirents.slice(0, 8)) {
+        if (!entry.isFile() || entry.isSymbolicLink() || !isSafeTextNoteFilename(entry.name)) {
+          continue;
+        }
+        await appendFile(`notes/${sub}/${entry.name}`, NodePath.join(subDir, entry.name));
+      }
+    } catch {
+      // Ignore missing notes/people or notes/groups directory.
+    }
+  }
+  return sections.join("\n\n").slice(0, MAX_CHARS).trim();
+}
+
 /**
  * Validates and normalizes a relative path strictly inside `<assistantHome>/`.
  * Rejects absolute paths BEFORE normalization, path traversal, NUL bytes, hidden dotfiles,
  * and unsafe segments.
  */
-export function normalizeAssistantLibraryPath(rawPath: string): readonly string[] {
+function normalizeAssistantLibraryPath(rawPath: string): readonly string[] {
   const raw = rawPath.trim();
   if (!raw) return [];
   if (
@@ -584,7 +692,7 @@ const STANDING_RESERVED_LOWER = new Set<string>([
  * Case-folded reservation check protecting standing identity files on case-insensitive
  * filesystems (macOS APFS/HFS+, Windows) — blocks both exact root names AND prefixes.
  */
-export function isReservedStandingLibraryPath(parts: readonly string[]): boolean {
+function isReservedStandingLibraryPath(parts: readonly string[]): boolean {
   if (parts.length === 0) return false;
   return STANDING_RESERVED_LOWER.has(parts[0]!.toLowerCase());
 }
@@ -616,9 +724,9 @@ export async function listAssistantLibraryFiles(input: {
 
   const visit = async (dirPath: string, relPrefix: string, recursive: boolean, depth: number) => {
     if (depth > 5) return;
-    let dirents: Awaited<ReturnType<typeof NodeFSP.readdir>>;
+    let dirents: NodeFS.Dirent<string>[];
     try {
-      dirents = await NodeFSP.readdir(dirPath, { withFileTypes: true });
+      dirents = await NodeFSP.readdir(dirPath, { withFileTypes: true, encoding: "utf8" });
     } catch (cause) {
       if (isMissingFileError(cause)) return;
       throw cause;
@@ -722,6 +830,7 @@ export async function writeAssistantLibraryFile(input: {
   readonly binding: Binding;
   readonly path: string;
   readonly baseRevision?: string;
+  readonly createOnly?: boolean;
   readonly content: string;
   readonly exclusions: ExclusionLookup;
 }): Promise<{ readonly path: string; readonly revision: string; readonly conflict: boolean }> {
@@ -741,6 +850,33 @@ export async function writeAssistantLibraryFile(input: {
   const parentDir =
     parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), true) : homeDir;
   const filePath = NodePath.join(parentDir, parts[parts.length - 1]!);
+  const redacted = redactMemorySecrets(input.content).text;
+  const cleaned = input.exclusions
+    ? filterExcludedMemoryLines(redacted, input.exclusions).content
+    : redacted;
+  if (Buffer.byteLength(cleaned, "utf8") > MAX_LIBRARY_FILE_BYTES) {
+    throw new AssistantFileError({ message: "File exceeds maximum size limit." });
+  }
+  if (input.createOnly === true) {
+    try {
+      await NodeFSP.writeFile(filePath, cleaned, { mode: 0o600, flag: "wx", flush: true });
+      return { path: normalizedPath, revision: sha256Hex(cleaned), conflict: false };
+    } catch (cause) {
+      if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") {
+        let existingRev = EMPTY_REVISION;
+        try {
+          const existing = await readPrivateFile(filePath, {
+            maxBytes: MAX_LIBRARY_FILE_BYTES * 2,
+          });
+          existingRev = sha256Hex(existing);
+        } catch {
+          // Existing destination may be a directory or oversized file; still report conflict.
+        }
+        return { path: normalizedPath, revision: existingRev, conflict: true };
+      }
+      throw cause;
+    }
+  }
   let currentRev = EMPTY_REVISION;
   try {
     const existing = await readPrivateFile(filePath, { maxBytes: MAX_LIBRARY_FILE_BYTES * 2 });
@@ -750,13 +886,6 @@ export async function writeAssistantLibraryFile(input: {
   }
   if (input.baseRevision !== undefined && input.baseRevision !== currentRev) {
     return { path: normalizedPath, revision: currentRev, conflict: true };
-  }
-  const redacted = redactMemorySecrets(input.content).text;
-  const cleaned = input.exclusions
-    ? filterExcludedMemoryLines(redacted, input.exclusions).content
-    : redacted;
-  if (Buffer.byteLength(cleaned, "utf8") > MAX_LIBRARY_FILE_BYTES) {
-    throw new AssistantFileError({ message: "File exceeds maximum size limit." });
   }
   await replacePrivateFile(filePath, cleaned, { syncDir: true });
   return { path: normalizedPath, revision: sha256Hex(cleaned), conflict: false };

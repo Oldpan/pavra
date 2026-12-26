@@ -110,10 +110,10 @@ export function goalMetaStore(stateDir: string) {
         ...(nextCompletedAt !== undefined ? { completedAt: nextCompletedAt } : {}),
         ...(nextLastEventAt !== undefined ? { lastEventAt: nextLastEventAt } : {}),
       };
-      const entries = [
-        merged,
-        ...current.entries.filter((e) => e.goalId !== goalId),
-      ].slice(0, MAX_ENTRIES);
+      const entries = [merged, ...current.entries.filter((e) => e.goalId !== goalId)].slice(
+        0,
+        MAX_ENTRIES,
+      );
       await write({ ...current, entries });
       return true;
     },

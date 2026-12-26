@@ -9,6 +9,7 @@ import {
   PavraSpacePage,
 } from "@t3tools/contracts/pavraJournal";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,
@@ -294,7 +295,7 @@ export function journalView(
         taste: options.taste,
         ignored: local.ignored,
         isMainChat: options.isMainChat ?? false,
-        nowIso: options.nowIso ?? new Date().toISOString(),
+        nowIso: options.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
       })
     : { feed: local.feed, ideas: local.ideas };
   return {
@@ -319,7 +320,10 @@ export function journalView(
       ? { feedOrder: options.taste.customOrderIds }
       : {}),
     reminders: local.reminders.filter((id) => projected.feed.some((item) => item.id === id)),
-    briefing: projectBriefing(local),
+    briefing: projectBriefing(
+      local,
+      new Set([...projected.feed, ...projected.ideas].map((item) => item.id)),
+    ),
     ...(feedBrief ? { feedBrief } : {}),
     ...(options?.proactiveBudget ? { proactiveBudget: options.proactiveBudget } : {}),
   };

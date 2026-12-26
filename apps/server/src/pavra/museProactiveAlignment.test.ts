@@ -25,9 +25,12 @@ import {
   projectMuseFeedAndIdeas,
 } from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
+import { regenerateDigestBatch } from "./journalDigest.ts";
 import { conversationFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
+import { buildForgetPlan, executeForgetSweep } from "./memoryForget.ts";
 import { saveStandingIdentityFile } from "./memoryStandingFiles.ts";
+import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraJournalService from "./PavraJournalService.ts";
 import * as PavraRoutines from "./PavraRoutines.ts";
@@ -40,6 +43,47 @@ import {
 import { applyRoutineChange, completeRoutineRun, projectSnapshot } from "./routinesLogic.ts";
 import { routineGoalLinksStore, routinesPaths, routinesStore } from "./routinesStore.ts";
 import { taskKey } from "./taskLedger.ts";
+
+const Base2160RoutineSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: Schema.String,
+  revisions: Schema.Record(Schema.String, Schema.Number),
+  routines: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      threadId: Schema.String,
+      machineName: Schema.String,
+      machineId: Schema.String,
+      text: Schema.String,
+      schedule: Schema.Struct({
+        startAt: Schema.String,
+        timeZone: Schema.String,
+        repeat: Schema.Literals(["daily", "weekly"]),
+      }),
+      projectId: Schema.optionalKey(Schema.String),
+      workerName: Schema.optionalKey(Schema.String),
+      nextAt: Schema.String,
+      paused: Schema.Boolean,
+      runs: Schema.Array(Schema.Unknown),
+      activeTaskId: Schema.optionalKey(Schema.String),
+      lastDispatchedRequestId: Schema.optionalKey(Schema.String),
+      pendingDispatch: Schema.optionalKey(Schema.Unknown),
+    }),
+  ),
+  proposals: Schema.Array(Schema.Unknown),
+  receipts: Schema.Array(Schema.Unknown),
+});
+const decodeBase2160Routines = Schema.decodeSync(Schema.fromJsonString(Base2160RoutineSchema), {
+  onExcessProperty: "error",
+});
+
+function localIsoAt(hour: number, minute: number): string {
+  const zoned = DateTime.makeZonedUnsafe(
+    { year: 2026, month: 12, day: 26, hour, minute, second: 0 },
+    { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+  );
+  return DateTime.formatIso(zoned);
+}
 
 describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat Lifecycle & Goal Meta", () => {
   it.effect(
@@ -284,9 +328,9 @@ describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat
           expect(parsed.quietUntilMinute).toBe(8 * 60);
 
           // Edition 1 allowed at midday local time; after recording 1, normal edition 2 is blocked (max=1) while urgent edition (cap=2) & manual still allowed!
-          const midday1 = new Date(2026, 11, 26, 12, 0, 0).toISOString();
-          const midday2 = new Date(2026, 11, 26, 14, 0, 0).toISOString();
-          const quietNight = new Date(2026, 11, 26, 23, 30, 0).toISOString();
+          const midday1 = localIsoAt(12, 0);
+          const midday2 = localIsoAt(14, 0);
+          const quietNight = localIsoAt(23, 30);
           const check1 = yield* Effect.promise(() =>
             proStore.canEmitEdition({
               nowIso: midday1,
@@ -314,7 +358,7 @@ describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat
           yield* Effect.promise(() =>
             proStore.recordEdition({
               at: midday1,
-              kind: editionKindForDate(new Date(midday1)),
+              kind: editionKindForDate(midday1),
               urgent: false,
               itemCount: 3,
               summary: "midday edition",
@@ -659,10 +703,13 @@ describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat
           yield* Effect.promise(() => pins.markDeleted(launchedBinding.id, sideTid));
           const pinPath = `${stateDir}/pavra/chat-pins/${launchedBinding.id}.json`;
           yield* Effect.promise(() => NodeFSP.writeFile(pinPath, "{corrupt-pins", { mode: 0o600 }));
-          const corruptPinExit = yield* Effect.exit(
-            Effect.tryPromise(() => pins.read(launchedBinding.id)),
+          const corruptPinRejected = yield* Effect.promise(() =>
+            pins.read(launchedBinding.id).then(
+              () => false,
+              () => true,
+            ),
           );
-          expect(corruptPinExit._tag).toBe("Failure");
+          expect(corruptPinRejected).toBe(true);
 
           // #20, #21, #22: Custom Feed ordering preserved by briefingForChat with fresh arrivals
           // ABOVE custom-ordered block; unloving removes tasteTerms; onboarding seeds have fixed
@@ -742,43 +789,10 @@ describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat
           expect(seeds1[0]?.updatedAt).toBe(seeds2[0]?.updatedAt);
 
           // #2: Verify actual 2.16.0 strict schema decode (onExcessProperty: "error", NO goalId key!)
-          const Base2160RoutineSchema = Schema.Struct({
-            version: Schema.Literal(1),
-            bindingId: Schema.String,
-            revisions: Schema.Record(Schema.String, Schema.Number),
-            routines: Schema.Array(
-              Schema.Struct({
-                id: Schema.String,
-                threadId: Schema.String,
-                machineName: Schema.String,
-                machineId: Schema.String,
-                text: Schema.String,
-                schedule: Schema.Struct({
-                  startAt: Schema.String,
-                  timeZone: Schema.String,
-                  repeat: Schema.Literals(["daily", "weekly"]),
-                }),
-                projectId: Schema.optionalKey(Schema.String),
-                workerName: Schema.optionalKey(Schema.String),
-                nextAt: Schema.String,
-                paused: Schema.Boolean,
-                runs: Schema.Array(Schema.Unknown),
-                activeTaskId: Schema.optionalKey(Schema.String),
-                lastDispatchedRequestId: Schema.optionalKey(Schema.String),
-                pendingDispatch: Schema.optionalKey(Schema.Unknown),
-              }),
-            ),
-            proposals: Schema.Array(Schema.Unknown),
-            receipts: Schema.Array(Schema.Unknown),
-          });
           const rawDiskFinal = yield* Effect.promise(() =>
             NodeFSP.readFile(routinesPaths(stateDir, launchedBinding.id).file, "utf8"),
           );
-          expect(() =>
-            Schema.decodeUnknownSync(Schema.fromJsonString(Base2160RoutineSchema), {
-              onExcessProperty: "error",
-            })(rawDiskFinal),
-          ).not.toThrow();
+          expect(() => decodeBase2160Routines(rawDiskFinal)).not.toThrow();
 
           // #6: Simulate a crash/failed ledger commit after engine.run succeeded on manual runNow
           // by seeding the manual-runs sidecar matching revision -> retry at SAME revision MUST
@@ -1123,6 +1137,364 @@ describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat
           }).pipe(Effect.provide(jLayer));
           expect(writerCalls).toBeGreaterThanOrEqual(1);
           void DateTime;
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra R2 P1-D, P1-E, P1-F, P2-E, P2-F, P2-G & Gap 1: mid-synthesis cadence abort, Ideas-only edition accounting, legacy onboarding later/undo/briefRead/final-delete, Forget blocks Feed regen & scrubs derived Feed, mirrored signal purge, short CJK setFeedBrief, and legacy routine save preserves goalId",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2-pro-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+          const nowIso = "2026-12-26T12:00:00.000Z";
+
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws0 = yield* Effect.promise(() => wsStore.read(launchedBinding));
+          const seeds = buildGettingStartedIdeas(launchedBinding.id, launchedBinding.threadId);
+          const seed0 = seeds[0]!;
+          const seed1 = seeds[1]!;
+
+          const svcLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launchedBinding),
+                resolvePersonalConversation: () =>
+                  Effect.succeed({
+                    binding: launchedBinding,
+                    projectId: launchedBinding.projectId,
+                    archived: false,
+                  }),
+                subscribeWorkspace: () =>
+                  Stream.make({
+                    version: 1,
+                    revision: 1,
+                    mainThreadId: launchedBinding.threadId,
+                    displayName: "Pavra",
+                    preferences: "",
+                    reactions: [],
+                    spaces: [],
+                    chats: [],
+                    goals: [],
+                    saved: ws0.saved,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getShellSnapshot: () => Effect.succeed({ threads: [], archivedThreads: [] }),
+                getThreadShell: () => Effect.succeed(null),
+                getTimelinePage: () => Effect.succeed({ items: [], hasMore: false }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed([]),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(SecureRandom.SecureRandom, {
+                uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+              } as unknown as SecureRandom.SecureRandom["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* PavraJournalService.PavraJournalService;
+            const getSnap = () =>
+              Stream.runHead(service.subscribe(launchedBinding.threadId)).pipe(
+                Effect.map((opt) => {
+                  if (opt._tag !== "Some") throw new Error("Missing journal snapshot");
+                  return opt.value;
+                }),
+              );
+
+            // P1-E: Legacy `briefRead`, `later`, `irrelevant` & `undo` on onboarding seeds!
+            const s0 = yield* getSnap();
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: s0.revision,
+              change: { action: "briefRead", itemIds: [seed0.id], read: true },
+            });
+            const sRead = yield* getSnap();
+            expect(sRead.briefing?.read).toContain(seed0.id);
+
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: sRead.revision,
+              change: { action: "briefFeedback", itemId: seed0.id, kind: "later" },
+            });
+            const sLater = yield* getSnap();
+            expect(
+              sLater.briefing?.feedback.some((f) => f.itemId === seed0.id && f.kind === "later"),
+            ).toBe(true);
+
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: sLater.revision,
+              change: { action: "briefFeedback", itemId: seed1.id, kind: "irrelevant" },
+            });
+            const sIrr = yield* getSnap();
+            expect(sIrr.ideas.some((i) => i.id === seed1.id)).toBe(false);
+
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: sIrr.revision,
+              change: { action: "briefFeedback", itemId: seed1.id, kind: "undo" },
+            });
+            const sUndone = yield* getSnap();
+            expect(sUndone.ideas.some((i) => i.id === seed1.id)).toBe(true);
+
+            // P2-F: Short CJK `setFeedBrief` ("只看金融新闻" -> "只看科技新闻") triggers regen!
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: sUndone.revision,
+              change: { action: "setFeedBrief", text: "只看金融新闻" },
+            });
+            const sBrief1 = yield* getSnap();
+            expect(sBrief1.feedBrief?.generating).toBe(true);
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: sBrief1.revision,
+              change: { action: "setFeedBrief", text: "只看科技新闻" },
+            });
+            const sBrief2 = yield* getSnap();
+            expect(sBrief2.feedBrief?.text).toBe("只看科技新闻");
+            expect(sBrief2.feedBrief?.generating).toBe(true);
+
+            // P1-E + P2-E: Seed a real Idea, give negative feedback, delete it ->
+            // (a) deleting the final real Idea NEVER resurrects onboarding seeds;
+            // (b) mirrored signal is removed on delete AND aged-out mirrored signals are purged on resetIdeas!
+            const realIdeaId = taskKey("real-idea-final");
+            const convFile = conversationFile(stateDir, launchedBinding, launchedBinding.threadId);
+            const curConv = yield* Effect.promise(() => convFile.read());
+            yield* Effect.promise(() =>
+              convFile.write({
+                ...curConv,
+                sequence: curConv.sequence + 1,
+                ideas: [
+                  {
+                    id: realIdeaId,
+                    title: "Automate release notes",
+                    detail: "Draft changelog from commits",
+                    reason: "followUp",
+                    source: {
+                      kind: "message",
+                      threadId: launchedBinding.threadId,
+                      messageId: "pavra-edition:r1",
+                    },
+                    updatedAt: nowIso,
+                  },
+                ],
+              }),
+            );
+            const sReal = yield* getSnap();
+            expect(sReal.ideas.map((i) => i.id)).toEqual([realIdeaId]);
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: sReal.revision,
+              change: { action: "ideaFeedback", itemId: realIdeaId, reason: "not_relevant" },
+            });
+            const sAfterFb = yield* getSnap();
+            yield* service.update({
+              threadId: launchedBinding.threadId,
+              revision: sAfterFb.revision,
+              change: { action: "deleteFeedItem", itemId: realIdeaId },
+            });
+            const sAfterDel = yield* getSnap();
+            expect(sAfterDel.ideas).toEqual([]);
+            expect(
+              (sAfterDel.briefing?.signals ?? []).some((sig) => sig.itemId === realIdeaId),
+            ).toBe(false);
+          }).pipe(Effect.provide(svcLayer));
+
+          // P1-F + Gap 1: Forget of a claim with a user-message handle blocks BOTH halves of the
+          // originating exchange from Feed regeneration, AND Feed editorial prompt excludes raw prose!
+          const mStore = memoryVersionStore(stateDir);
+          const forgottenClaimId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            mStore.writeClaims({
+              version: 1,
+              bindingId: launchedBinding.id,
+              claims: [
+                {
+                  claimId: forgottenClaimId,
+                  kind: "fact",
+                  text: "Private surgery appointment next Tuesday",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: launchedBinding.threadId,
+                      messageId: "m-forget-u",
+                      observedAt: nowIso,
+                    },
+                  ],
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const forgetPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              claimId: forgottenClaimId,
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: forgetPlan,
+              targetIds: forgetPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const exclusions = buildExclusionLookup(
+            yield* Effect.promise(() => mStore.readExclusions(launchedBinding.id)),
+            launchedBinding.threadId,
+          );
+          const convNow = yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).read(),
+          );
+          const blockedRegen = regenerateDigestBatch(
+            convNow,
+            [
+              {
+                request: {
+                  threadId: launchedBinding.threadId,
+                  messageId: "m-forget-u",
+                  text: "I have a private surgery appointment next Tuesday",
+                  updatedAt: "2026-12-26T10:00:00.000Z",
+                },
+                answer: {
+                  threadId: launchedBinding.threadId,
+                  messageId: "m-forget-a",
+                  text: "Wishing you a smooth recovery from the procedure.",
+                  updatedAt: "2026-12-26T10:00:10.000Z",
+                },
+              },
+            ],
+            null,
+            undefined,
+            exclusions,
+          );
+          expect(blockedRegen).toBeNull();
+
+          // Gap 1: Non-excluded exchange editorial prompt NEVER contains raw verbatim chat sentences!
+          const allowedRegen = regenerateDigestBatch(
+            convNow,
+            [
+              {
+                request: {
+                  threadId: launchedBinding.threadId,
+                  messageId: "m-ok-u",
+                  text: "Let us design a brand new distributed consensus simulator in Rust",
+                  updatedAt: "2026-12-26T11:00:00.000Z",
+                },
+                answer: {
+                  threadId: launchedBinding.threadId,
+                  messageId: "m-ok-a",
+                  text: "VerbatimSecretAssistantSentenceXYZ should never reach Feed writer.",
+                  updatedAt: "2026-12-26T11:00:10.000Z",
+                },
+              },
+            ],
+            null,
+            undefined,
+            exclusions,
+          );
+          expect(allowedRegen).not.toBeNull();
+          expect(allowedRegen!.prompt).not.toContain("VerbatimSecretAssistantSentenceXYZ");
+          expect(allowedRegen!.prompt).not.toContain("Let us design a brand new");
+
+          // P2-G: Legacy routine `save` omitting `goalId` preserves existing linked goalId!
+          const linkedGoalId = NodeCrypto.randomUUID();
+          const routineId = NodeCrypto.randomUUID();
+          const machineId = "machine-a";
+          const machines = new Map([[machineId, { id: machineId, name: "Spark" }]]);
+          const initRoutines = yield* Effect.promise(() =>
+            routinesStore(stateDir).read(launchedBinding),
+          );
+          const linksWithGoal = {
+            version: 1 as const,
+            bindingId: launchedBinding.id,
+            routines: [{ threadId: launchedBinding.threadId, id: routineId, goalId: linkedGoalId }],
+            proposals: [],
+          };
+          const created = applyRoutineChange(
+            initRoutines,
+            launchedBinding.threadId,
+            {
+              action: "save",
+              id: routineId,
+              machineId,
+              text: "Check builds",
+              schedule: {
+                startAt: "2026-12-27T09:00:00.000Z",
+                timeZone: "UTC",
+                repeat: "daily",
+              },
+              goalId: linkedGoalId,
+              confirmed: true,
+            },
+            false,
+            machines,
+            nowIso,
+            linksWithGoal,
+          );
+          expect(created.ok).toBe(true);
+          if (created.ok) {
+            // Re-saving identically while OMITTING `goalId` (2.16.0 client) MUST be unchanged (no unlink)!
+            const legacyNoop = applyRoutineChange(
+              created.next,
+              launchedBinding.threadId,
+              {
+                action: "save",
+                id: routineId,
+                machineId,
+                text: "Check builds",
+                schedule: {
+                  startAt: "2026-12-27T09:00:00.000Z",
+                  timeZone: "UTC",
+                  repeat: "daily",
+                },
+                confirmed: true,
+              },
+              false,
+              machines,
+              nowIso,
+              linksWithGoal,
+            );
+            expect(legacyNoop.ok).toBe(true);
+            if (legacyNoop.ok) expect(legacyNoop.changed).toBe(false);
+          }
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

@@ -65,6 +65,7 @@ import {
   type ScopedChatHistorySnippet,
 } from "./memoryRetrieval.ts";
 import {
+  appendDailyMemoryEntry,
   deleteAssistantLibraryFile,
   listAssistantLibraryFiles,
   listStandingIdentityFiles,
@@ -448,6 +449,7 @@ export const make = Effect.gen(function* () {
       readonly maxMessages: number;
       readonly pausedRanges?: readonly PausedRange[] | undefined;
       readonly filterSensitive: boolean;
+      readonly exclusions?: ReturnType<typeof buildExclusionLookup> | undefined;
     },
   ): Effect.fn.Return<readonly ScopedChatHistorySnippet[]> {
     const rawRows: Array<
@@ -455,6 +457,7 @@ export const make = Effect.gen(function* () {
     > = [];
     let beforePosition = Number.POSITIVE_INFINITY;
     const pageBudget = Math.max(1, Math.ceil(options.maxMessages / TIMELINE_PAGE_SIZE) + 1);
+    let hasEarlierAfterWindow = false;
     for (
       let pageIdx = 0;
       pageIdx < pageBudget && rawRows.length < options.maxMessages;
@@ -468,8 +471,12 @@ export const make = Effect.gen(function* () {
           beforePosition,
         })
         .pipe(Effect.orElseSucceed(() => null));
-      if (!page || page.items.length === 0) break;
+      if (!page || page.items.length === 0) {
+        hasEarlierAfterWindow = false;
+        break;
+      }
       rawRows.push(...page.items);
+      hasEarlierAfterWindow = page.hasEarlier;
       if (!page.hasEarlier) break;
       const oldestPos = page.items[0]!.position;
       if (
@@ -483,11 +490,52 @@ export const make = Effect.gen(function* () {
     }
     if (rawRows.length === 0) return [];
 
-    // Sort chronologically so user-turn provenance/sensitivity/pause gates propagate cleanly to
-    // assistant replies sharing the same runId.
+    // Fetch up to 1 extra older provenance page when an assistant reply at the top of the window
+    // lacks its originating user prompt inside the window, so boundary runs can be positively proven.
+    if (options.filterSensitive && hasEarlierAfterWindow && Number.isFinite(beforePosition)) {
+      const observedUserRuns = new Set<string>();
+      let needsBoundaryRun = false;
+      for (const row of rawRows) {
+        if (row.item.type === "user_message" && row.item.runId) {
+          observedUserRuns.add(row.item.runId);
+        }
+      }
+      for (const row of rawRows) {
+        if (
+          row.item.type === "assistant_message" &&
+          row.item.runId &&
+          !observedUserRuns.has(row.item.runId)
+        ) {
+          needsBoundaryRun = true;
+          break;
+        }
+      }
+      if (needsBoundaryRun) {
+        const boundaryPage = yield* threads
+          .getTimelinePage(threadId, {
+            view: "messages",
+            limit: TIMELINE_PAGE_SIZE,
+            beforePosition,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (boundaryPage && boundaryPage.items.length > 0) {
+          // Include only user_message provenance rows from the boundary page to avoid expanding the
+          // returned snippet count while positively proving or blocking boundary assistant replies!
+          for (const extraRow of boundaryPage.items) {
+            if (extraRow.item.type === "user_message") {
+              rawRows.push(extraRow);
+            }
+          }
+        }
+      }
+    }
+
+    // Sort chronologically so user-turn provenance/sensitivity/pause/exclusion gates propagate cleanly.
     rawRows.sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
     const pausedRanges = options.pausedRanges;
+    const exclusions = options.exclusions;
     const blockedRuns = new Set<string>();
+    const eligibleUserRuns = new Set<string>();
     const eligibleRows: Array<{
       readonly runId: string | null;
       readonly messageId: string;
@@ -513,6 +561,12 @@ export const make = Effect.gen(function* () {
         pausedRanges &&
         pausedRanges.length > 0 &&
         isTimestampInPausedRange(observedMs, pausedRanges);
+      const msgHandle = `message:${threadId}:${item.messageId}`;
+      const isExcludedMessage =
+        exclusions !== undefined &&
+        (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+          exclusions.contentHashes.has(fingerprintMemoryContent(item.text)) ||
+          filterExcludedMemoryLines(item.text, exclusions).removedCount > 0);
 
       if (item.type === "user_message") {
         const syntheticOrDisallowed =
@@ -526,7 +580,7 @@ export const make = Effect.gen(function* () {
           item.creationSource === "server" ||
           item.creationSource === "mcp" ||
           item.creationSource === "provider";
-        if (syntheticOrDisallowed || inPausedRange) {
+        if (syntheticOrDisallowed || inPausedRange || isExcludedMessage) {
           if (runId) blockedRuns.add(runId);
           continue;
         }
@@ -535,7 +589,11 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const trimmed = item.text.trim();
-        if (!trimmed) continue;
+        if (!trimmed) {
+          if (runId) blockedRuns.add(runId);
+          continue;
+        }
+        if (runId) eligibleUserRuns.add(runId);
         eligibleRows.push({
           runId,
           messageId: item.messageId,
@@ -555,7 +613,13 @@ export const make = Effect.gen(function* () {
       ) {
         continue;
       }
-      if (inPausedRange || (runId && blockedRuns.has(runId))) {
+      if (inPausedRange || isExcludedMessage || (runId && blockedRuns.has(runId))) {
+        continue;
+      }
+      // Positive confirmation: when filtering sensitive history for retrieval, EVERY assistant reply
+      // MUST belong to a positively observed, eligible originating user turn (fail closed on
+      // orphaned/unproven runs so `never remember` or paused prompts outside the window never leak!).
+      if (options.filterSensitive && (!runId || !eligibleUserRuns.has(runId))) {
         continue;
       }
       if (options.filterSensitive && !suitableForDigest(item.text)) {
@@ -575,6 +639,13 @@ export const make = Effect.gen(function* () {
     const snippets: ScopedChatHistorySnippet[] = [];
     for (const row of eligibleRows) {
       if (row.runId && blockedRuns.has(row.runId)) continue;
+      if (
+        options.filterSensitive &&
+        row.role === "assistant" &&
+        (!row.runId || !eligibleUserRuns.has(row.runId))
+      ) {
+        continue;
+      }
       const text = options.filterSensitive
         ? redactMemorySecrets(row.rawText).text.trim()
         : row.rawText;
@@ -587,7 +658,7 @@ export const make = Effect.gen(function* () {
         observedAt: row.observedAt,
       });
     }
-    return snippets;
+    return snippets.slice(-options.maxMessages);
   });
 
   const subscribe = (threadId: ThreadId): Stream.Stream<PavraMemorySnapshot, Failure> =>
@@ -937,7 +1008,7 @@ export const make = Effect.gen(function* () {
           chatPinStore(stateDir).read(binding.id),
         ]),
       );
-      const deletedSet = new Set(pinState.deletedThreadIds);
+      const deletedSet = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
       const candidateChats: Array<{
         readonly threadId: ThreadId;
         readonly title: string;
@@ -945,7 +1016,11 @@ export const make = Effect.gen(function* () {
         readonly archived: boolean;
       }> = isSide
         ? workspace.chats
-            .filter((chat) => chat.threadId === input.threadId && !deletedSet.has(chat.threadId))
+            .filter(
+              (chat) =>
+                chat.threadId.toLowerCase() === input.threadId.toLowerCase() &&
+                !deletedSet.has(chat.threadId.toLowerCase()),
+            )
             .map((chat) => ({
               threadId: chat.threadId,
               title: chat.title,
@@ -962,7 +1037,8 @@ export const make = Effect.gen(function* () {
             ...workspace.chats
               .filter(
                 (chat) =>
-                  !deletedSet.has(chat.threadId) && (input.includeArchived || !chat.archived),
+                  !deletedSet.has(chat.threadId.toLowerCase()) &&
+                  (input.includeArchived || !chat.archived),
               )
               .map((chat) => ({
                 threadId: chat.threadId,
@@ -986,23 +1062,33 @@ export const make = Effect.gen(function* () {
         }
       }
 
-      // Final live check after unlocked I/O: ensure caller is still authorized and apply latest
-      // Forget exclusions so mid-scan Forget or chat deletion can never leak.
-      yield* resolvePersonal(input.threadId);
-      const [liveWorkspace, exclusionsStore] = yield* files(() =>
+      // Final live check after unlocked I/O: reauthorize against current binding, live tombstones,
+      // registered chats, archive policy, AND scoped Forget exclusions so mid-scan Forget or
+      // concurrent chat deletion/archiving can NEVER disclose content!
+      const { binding: liveBinding } = yield* resolvePersonal(input.threadId);
+      const [liveWorkspace, livePinState, exclusionsStore] = yield* files(() =>
         Promise.all([
-          assistantWorkspaceStore(stateDir).read(binding),
-          store.readExclusions(binding.id),
+          assistantWorkspaceStore(stateDir).read(liveBinding),
+          chatPinStore(stateDir).read(liveBinding.id),
+          store.readExclusions(liveBinding.id),
         ]),
       );
-      const liveChatIds = new Set<string>([
-        binding.threadId,
-        ...liveWorkspace.chats.map((c) => c.threadId),
-      ]);
-      const exclusions = buildExclusionLookup(exclusionsStore);
+      const liveDeletedSet = new Set(livePinState.deletedThreadIds.map((id) => id.toLowerCase()));
+      const liveChatMap = new Map(
+        liveWorkspace.chats.map((c) => [c.threadId.toLowerCase(), c] as const),
+      );
+      const exclusions = buildExclusionLookup(exclusionsStore, input.threadId);
       const allHits: PavraChatSearchHit[] = [];
       for (const { chat, snippet } of scanned) {
-        if (!liveChatIds.has(chat.threadId)) continue;
+        const lowerTid = chat.threadId.toLowerCase();
+        if (liveDeletedSet.has(lowerTid)) continue;
+        if (chat.isMain) {
+          if (liveBinding.threadId.toLowerCase() !== lowerTid) continue;
+        } else {
+          const liveChat = liveChatMap.get(lowerTid);
+          if (!liveChat) continue;
+          if (!input.includeArchived && liveChat.archived) continue;
+        }
         const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
         if (
           exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
@@ -1019,9 +1105,12 @@ export const make = Effect.gen(function* () {
         const excerpt = `${start > 0 ? "…" : ""}${cleaned.slice(start, end).replace(/\s+/gu, " ").trim()}${end < cleaned.length ? "…" : ""}`;
         allHits.push({
           threadId: chat.threadId,
-          threadTitle: chat.title.slice(0, 160),
+          threadTitle: (chat.isMain
+            ? liveWorkspace.displayName?.trim() || "Pavra"
+            : (liveChatMap.get(lowerTid)?.title ?? chat.title)
+          ).slice(0, 160),
           isMain: chat.isMain,
-          archived: chat.archived,
+          archived: chat.isMain ? false : (liveChatMap.get(lowerTid)?.archived ?? chat.archived),
           messageId: snippet.messageId,
           role: snippet.role,
           excerpt: excerpt.slice(0, 400),
@@ -1304,9 +1393,11 @@ export const make = Effect.gen(function* () {
             ) {
               return yield* failed("This forget preview expired. Run a new preview first.");
             }
-            // Invalidate any in-flight Dreaming job immediately so forgotten content can never be
-            // restored from an earlier Dreaming snapshot.
-            yield* cancelActiveDreamJob(binding.id);
+            // Invalidate any in-flight Dreaming job ONLY on main-scope Forget so side-chat Forget
+            // never disrupts or cancels unrelated main Dreaming jobs!
+            if (storedPlan.scope === "main") {
+              yield* cancelActiveDreamJob(binding.id);
+            }
 
             const services = yield* Effect.context<never>();
             const runWithServices = Effect.runPromiseWith(services);
@@ -1444,11 +1535,12 @@ export const make = Effect.gen(function* () {
                 conflict: outcome.conflict,
               };
             }
+            const standingFileName = input.fileName;
             const saved = yield* files(() =>
               saveStandingIdentityFile({
                 stateDir,
                 binding,
-                fileName: input.fileName,
+                fileName: standingFileName,
                 baseRevision: input.baseRevision,
                 content: input.content,
                 exclusions,
@@ -1495,6 +1587,7 @@ export const make = Effect.gen(function* () {
                 binding,
                 path: input.path,
                 ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}),
+                ...(input.createOnly !== undefined ? { createOnly: input.createOnly } : {}),
                 content: input.content,
                 exclusions,
               }),
@@ -1534,7 +1627,7 @@ export const make = Effect.gen(function* () {
             if (!space) return yield* failed("That space could not be found.");
             const page = yield* files(() => pageFile(stateDir, binding, space).read());
             const latest = page.versions[0];
-            const content = latest?.content ?? space.note ?? "";
+            const content = latest?.content ?? "";
             const html = renderSpacePageHtml(
               space.title,
               content,
@@ -1574,6 +1667,9 @@ export const make = Effect.gen(function* () {
       }
       const now = yield* DateTime.now;
       const manifest = yield* files(() => store.readManifestRaw(binding.id)).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("PavraMemoryService.search manifest read failed", { cause }),
+        ),
         Effect.mapError(
           () =>
             new OrchestratorMcpFailure({
@@ -1591,15 +1687,58 @@ export const make = Effect.gen(function* () {
           }),
         };
       }
+      const isSideCaller = isSideConversation(binding, callerThreadId);
+      const exclusionsStore = yield* files(() => store.readExclusions(binding.id)).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("PavraMemoryService.search exclusions read failed", { cause }),
+        ),
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not read memory exclusions.",
+            }),
+        ),
+      );
+      let authorizedSideThreadIds: ThreadId[] = [];
+      if (!isSideCaller) {
+        const [workspace, pinState] = yield* files(() =>
+          Promise.all([
+            assistantWorkspaceStore(stateDir).read(binding),
+            chatPinStore(stateDir).read(binding.id),
+          ]),
+        ).pipe(Effect.orElseSucceed(() => [null, null] as const));
+        if (workspace && pinState) {
+          const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+          authorizedSideThreadIds = workspace.chats
+            .filter((c) => !c.archived && !deletedLower.has(c.threadId.toLowerCase()))
+            .map((c) => c.threadId)
+            .slice(0, 16);
+        }
+      }
       const wantsChatHistory =
         !input.kinds || input.kinds.length === 0 || input.kinds.includes("chat_history");
-      const chatHistory = wantsChatHistory
-        ? yield* loadEligibleChatHistory(callerThreadId, {
-            maxMessages: MAX_RETRIEVAL_MESSAGES,
-            pausedRanges: manifest?.pausedRanges,
-            filterSensitive: true,
-          })
-        : [];
+      const chatHistory: ScopedChatHistorySnippet[] = [];
+      if (wantsChatHistory) {
+        const callerHistory = yield* loadEligibleChatHistory(callerThreadId, {
+          maxMessages: MAX_RETRIEVAL_MESSAGES,
+          pausedRanges: manifest?.pausedRanges,
+          filterSensitive: true,
+          exclusions: buildExclusionLookup(exclusionsStore, callerThreadId),
+        });
+        chatHistory.push(...callerHistory);
+        if (!isSideCaller) {
+          for (const sideTid of authorizedSideThreadIds.slice(0, 8)) {
+            const sideHistory = yield* loadEligibleChatHistory(sideTid, {
+              maxMessages: 40,
+              pausedRanges: manifest?.pausedRanges,
+              filterSensitive: true,
+              exclusions: buildExclusionLookup(exclusionsStore, sideTid),
+            });
+            chatHistory.push(...sideHistory);
+          }
+        }
+      }
       const response = yield* Effect.tryPromise({
         try: () =>
           searchScopedMemory({
@@ -1612,6 +1751,7 @@ export const make = Effect.gen(function* () {
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
             ...(input.kinds !== undefined ? { kinds: input.kinds } : {}),
             ...(chatHistory.length > 0 ? { chatHistory } : {}),
+            ...(authorizedSideThreadIds.length > 0 ? { authorizedSideThreadIds } : {}),
           }),
         catch: () =>
           new OrchestratorMcpFailure({
@@ -1639,6 +1779,9 @@ export const make = Effect.gen(function* () {
       }
       const now = yield* DateTime.now;
       const manifest = yield* files(() => store.readManifestRaw(binding.id)).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("PavraMemoryService.search manifest read failed", { cause }),
+        ),
         Effect.mapError(
           () =>
             new OrchestratorMcpFailure({
@@ -1659,13 +1802,57 @@ export const make = Effect.gen(function* () {
           }),
         };
       }
-      const chatHistory = ref.startsWith("chat:")
-        ? yield* loadEligibleChatHistory(callerThreadId, {
-            maxMessages: MAX_RETRIEVAL_MESSAGES,
-            pausedRanges: manifest?.pausedRanges,
-            filterSensitive: true,
-          })
-        : [];
+      const isSideCaller = isSideConversation(binding, callerThreadId);
+      const exclusionsStore = yield* files(() => store.readExclusions(binding.id)).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("PavraMemoryService.search exclusions read failed", { cause }),
+        ),
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not read memory exclusions.",
+            }),
+        ),
+      );
+      let authorizedSideThreadIds: ThreadId[] = [];
+      if (!isSideCaller && (ref.startsWith("daily_note:") || ref.startsWith("chat:"))) {
+        const [workspace, pinState] = yield* files(() =>
+          Promise.all([
+            assistantWorkspaceStore(stateDir).read(binding),
+            chatPinStore(stateDir).read(binding.id),
+          ]),
+        ).pipe(Effect.orElseSucceed(() => [null, null] as const));
+        if (workspace && pinState) {
+          const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+          authorizedSideThreadIds = workspace.chats
+            .filter((c) => !c.archived && !deletedLower.has(c.threadId.toLowerCase()))
+            .map((c) => c.threadId)
+            .slice(0, 16);
+        }
+      }
+      const chatHistory: ScopedChatHistorySnippet[] = [];
+      if (ref.startsWith("chat:")) {
+        const callerHistory = yield* loadEligibleChatHistory(callerThreadId, {
+          maxMessages: MAX_RETRIEVAL_MESSAGES,
+          pausedRanges: manifest?.pausedRanges,
+          filterSensitive: true,
+          exclusions: buildExclusionLookup(exclusionsStore, callerThreadId),
+        });
+        chatHistory.push(...callerHistory);
+        if (!isSideCaller) {
+          for (const sideTid of authorizedSideThreadIds.slice(0, 8)) {
+            if (!ref.startsWith(`chat:${sideTid}:`)) continue;
+            const sideHistory = yield* loadEligibleChatHistory(sideTid, {
+              maxMessages: 40,
+              pausedRanges: manifest?.pausedRanges,
+              filterSensitive: true,
+              exclusions: buildExclusionLookup(exclusionsStore, sideTid),
+            });
+            chatHistory.push(...sideHistory);
+          }
+        }
+      }
       const response = yield* Effect.tryPromise({
         try: () =>
           getScopedMemoryRef({
@@ -1677,6 +1864,7 @@ export const make = Effect.gen(function* () {
             ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
             ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
             ...(chatHistory.length > 0 ? { chatHistory } : {}),
+            ...(authorizedSideThreadIds.length > 0 ? { authorizedSideThreadIds } : {}),
           }),
         catch: () =>
           new OrchestratorMcpFailure({
@@ -1740,6 +1928,65 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  const sideCaptureSeen = new Map<string, string>();
+
+  const captureSideDailyLogsForBinding = Effect.fnUntraced(function* (binding: Binding) {
+    const manifest = yield* files(() => store.readManifestRaw(binding.id)).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (manifest?.memoryPaused) return;
+    const [workspace, pinState, exclusionsStore] = yield* files(() =>
+      Promise.all([
+        assistantWorkspaceStore(stateDir).read(binding),
+        chatPinStore(stateDir).read(binding.id),
+        store.readExclusions(binding.id),
+      ]),
+    ).pipe(Effect.orElseSucceed(() => [null, null, null] as const));
+    if (!workspace || !pinState || !exclusionsStore) return;
+    const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+    const activeSides = workspace.chats.filter(
+      (chat) => !chat.archived && !deletedLower.has(chat.threadId.toLowerCase()),
+    );
+    for (const chat of activeSides.slice(0, 12)) {
+      const sideExclusions = buildExclusionLookup(exclusionsStore, chat.threadId);
+      const history = yield* loadEligibleChatHistory(chat.threadId, {
+        maxMessages: 24,
+        pausedRanges: manifest?.pausedRanges,
+        filterSensitive: true,
+        exclusions: sideExclusions,
+      });
+      const userSnippets = history.filter((entry) => entry.role === "user");
+      if (userSnippets.length === 0) continue;
+      const lastCapturedId = sideCaptureSeen.get(chat.threadId);
+      const startIndex = lastCapturedId
+        ? userSnippets.findIndex((entry) => entry.messageId === lastCapturedId) + 1
+        : Math.max(0, userSnippets.length - 3);
+      const fresh = userSnippets.slice(Math.max(0, startIndex));
+      for (const snippet of fresh) {
+        const msgHandle = `message:${chat.threadId}:${snippet.messageId}`;
+        if (
+          sideExclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+          sideExclusions.contentHashes.has(fingerprintMemoryContent(snippet.text))
+        ) {
+          continue;
+        }
+        yield* files(() =>
+          appendDailyMemoryEntry({
+            stateDir,
+            binding,
+            threadId: chat.threadId,
+            observedAt: snippet.observedAt,
+            speaker: "user",
+            kind: "fact",
+            text: snippet.text.slice(0, 320),
+            handleKey: msgHandle,
+          }),
+        ).pipe(Effect.ignore);
+      }
+      sideCaptureSeen.set(chat.threadId, userSnippets[userSnippets.length - 1]!.messageId);
+    }
+  });
+
   const tick = Effect.gen(function* () {
     if (assistant.network?.role === "member") return;
     const binding = yield* assistant.resolve("personal").pipe(Effect.option);
@@ -1747,6 +1994,7 @@ export const make = Effect.gen(function* () {
     yield* runDreamingForBinding({ threadId: binding.value.threadId, manual: false }).pipe(
       Effect.ignore,
     );
+    yield* captureSideDailyLogsForBinding(binding.value).pipe(Effect.ignore);
   });
 
   const run: Effect.Effect<never> = tick.pipe(

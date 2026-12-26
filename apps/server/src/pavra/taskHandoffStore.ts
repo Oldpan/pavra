@@ -86,7 +86,7 @@ const encode = Schema.encodeSync(codec);
 const isUuid = Schema.is(uuid);
 const invalid = () => new AssistantFileError({ message: "Invalid worker handoff preferences." });
 
-export function defaultTaskHandoffState(bindingId: string): StoredTaskHandoffState {
+function defaultTaskHandoffState(bindingId: string): StoredTaskHandoffState {
   return {
     version: 1,
     bindingId,

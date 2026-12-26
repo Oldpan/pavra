@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Atomic Forget Plan & Sweep across MEMORY.md, claims, notes, summaries, and conflicts.
 import * as NodeCrypto from "node:crypto";
+import type * as NodeFS from "node:fs";
 import * as DateTime from "effect/DateTime";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -32,6 +33,8 @@ import {
   sha256Hex,
 } from "./memoryRedaction.ts";
 import {
+  isSafeLibrarySegment,
+  isSafeTextNoteFilename,
   parseDailyEntryMeta,
   rebuildAlignmentSynthesis,
   STANDING_IDENTITY_FILES,
@@ -45,8 +48,32 @@ import {
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 const FORGET_PLAN_TTL_MS = 15 * 60_000;
-const SAFE_NOTE_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:md|txt)$/u;
-const SAFE_SUBDIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/u;
+
+function makeOpaqueTargetId(rawKey: string): string {
+  return `t_${sha256Hex(rawKey).slice(0, 24)}`;
+}
+
+function normalizeCanonicalForgetHandles(
+  rawHandle: string | undefined,
+  defaultThreadId: ThreadId,
+): readonly string[] {
+  const trimmed = rawHandle?.trim();
+  if (!trimmed) return [];
+  const out = new Set<string>([trimmed]);
+  // Interoperate seamlessly with `daily_note:<fileName>:<entryId>` returned by search/get
+  // AND `daily_note:<threadId>:<fileName>:<entryId>` stored as canonical handle!
+  const shortDaily = /^daily_note:(\d{4}-\d{2}-\d{2}\.md):([A-Za-z0-9_-]{4,64})$/u.exec(trimmed);
+  if (shortDaily) {
+    out.add(`daily_note:${defaultThreadId}:${shortDaily[1]}:${shortDaily[2]}`);
+  }
+  const scopedDaily = /^daily_note:([^:]+):(\d{4}-\d{2}-\d{2}\.md):([A-Za-z0-9_-]{4,64})$/u.exec(
+    trimmed,
+  );
+  if (scopedDaily) {
+    out.add(`daily_note:${scopedDaily[2]}:${scopedDaily[3]}`);
+  }
+  return Array.from(out);
+}
 
 export interface InternalForgetTarget extends PavraMemoryForgetTarget {
   readonly memoryLineIndex?: number;
@@ -56,6 +83,8 @@ export interface InternalForgetTarget extends PavraMemoryForgetTarget {
   readonly expectedClaimHash?: string;
   readonly privateNoteId?: string;
   readonly privateNoteThreadId?: ThreadId;
+  readonly journalFeedItemId?: string;
+  readonly journalIdeaItemId?: string;
   readonly expectedNoteSummary?: string;
   readonly homeNoteFile?: string;
   readonly homeNoteSubdir?: "notes" | "memory" | "dreams" | "standing" | "side_memory";
@@ -82,6 +111,8 @@ export interface StoredForgetPlan {
 
 export interface JournalForgetRequest {
   readonly privateNotesByThread: ReadonlyMap<ThreadId, ReadonlySet<string>>;
+  readonly feedItemsByThread?: ReadonlyMap<ThreadId, ReadonlySet<string>>;
+  readonly ideaItemsByThread?: ReadonlyMap<ThreadId, ReadonlySet<string>>;
   readonly expectedJournalSequences: Readonly<Record<string, number>>;
   readonly sharedSummaryIds: ReadonlySet<string>;
   readonly expectedSharedSequence: number;
@@ -125,10 +156,10 @@ async function walkPrivateMarkdownFiles(
   const out: { readonly relPath: string; readonly fullPath: string }[] = [];
   const visit = async (currentDir: string, relPrefix: string, depth: number) => {
     if (depth > maxDepth) return;
-    let dirents: Awaited<ReturnType<typeof NodeFSP.readdir>>;
+    let dirents: NodeFS.Dirent<string>[];
     try {
       await ensureLocalDirectory(currentDir, false);
-      dirents = await NodeFSP.readdir(currentDir, { withFileTypes: true });
+      dirents = await NodeFSP.readdir(currentDir, { withFileTypes: true, encoding: "utf8" });
     } catch (cause) {
       if (isMissingFileError(cause)) return;
       throw cause;
@@ -138,9 +169,9 @@ async function walkPrivateMarkdownFiles(
       const fullPath = NodePath.join(currentDir, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       if (dirent.isDirectory()) {
-        if (!SAFE_SUBDIR_RE.test(dirent.name)) continue;
+        if (!isSafeLibrarySegment(dirent.name)) continue;
         await visit(fullPath, relPath, depth + 1);
-      } else if (dirent.isFile() && SAFE_NOTE_FILENAME_RE.test(dirent.name)) {
+      } else if (dirent.isFile() && isSafeTextNoteFilename(dirent.name)) {
         out.push({ relPath, fullPath });
       }
     }
@@ -193,8 +224,9 @@ export async function buildForgetPlan(input: {
       ? claimsStore.claims.find((c) => c.claimId === input.claimId && c.status !== "forgotten")
       : undefined;
   const effectiveQuery = input.query?.trim() || targetClaim?.text || "";
-  const effectiveHandles = new Set<string>();
-  if (input.sourceHandle?.trim()) effectiveHandles.add(input.sourceHandle.trim());
+  const effectiveHandles = new Set<string>(
+    normalizeCanonicalForgetHandles(input.sourceHandle, threadId),
+  );
   if (targetClaim) {
     effectiveHandles.add(`claim:${targetClaim.claimId}`);
     for (const h of targetClaim.evidenceHandles) {
@@ -206,7 +238,14 @@ export async function buildForgetPlan(input: {
   let totalMatched = 0;
   const push = (target: InternalForgetTarget) => {
     totalMatched += 1;
-    if (targets.length < PAVRA_MEMORY_FORGET_TARGETS_MAX) targets.push(target);
+    if (targets.length < PAVRA_MEMORY_FORGET_TARGETS_MAX) {
+      targets.push({
+        ...target,
+        targetId: makeOpaqueTargetId(target.targetId),
+        label: target.label.slice(0, 120),
+        ...(target.sourceHandle ? { sourceHandle: target.sourceHandle.slice(0, 240) } : {}),
+      });
+    }
   };
 
   const homeNoteRevisions: Record<string, string> = {};
@@ -267,11 +306,7 @@ export async function buildForgetPlan(input: {
           });
         }
       }
-      if (
-        effectiveQuery &&
-        matchesQuery(ver.summary, effectiveQuery) &&
-        !targets.some((t) => t.locationKind === "memory_line")
-      ) {
+      if (effectiveQuery && matchesQuery(ver.summary, effectiveQuery)) {
         const hash = fingerprintMemoryContent(ver.summary);
         if (!seenVersionHashes.has(hash)) {
           seenVersionHashes.add(hash);
@@ -374,56 +409,58 @@ export async function buildForgetPlan(input: {
             : NodePath.join(homeDir, subdir);
         const walked = await walkPrivateMarkdownFiles(targetDir, 4);
         for (const { relPath, fullPath } of walked) {
-          try {
-            const text = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 });
-            const fileHash = sha256Hex(text);
-            const revKey = `${subdir}/${relPath}`;
-            const lines = text.split(/\r\n?|\n/u);
-            for (let i = 0; i < lines.length; i += 1) {
-              const rawLine = lines[i]!;
-              const line = rawLine.trim();
-              if (!line || line.startsWith("# ")) continue;
-              const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
-              const meta = subdir === "memory" ? parseDailyEntryMeta(line) : {};
-              const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
-              const handleA =
-                subdir === "notes"
-                  ? `home_note:${relPath}:L${i + 1}`
-                  : subdir === "memory"
-                    ? `daily_note:${binding.threadId}:${relPath}:${entryId}`
-                    : `dream:${relPath}:L${i + 1}`;
-              const handleB = subdir === "notes" ? `home_note:${relPath}` : `${subdir}/${relPath}`;
-              const hit =
-                effectiveHandles.has(handleA) ||
-                effectiveHandles.has(handleB) ||
-                (meta.claimId !== undefined && meta.claimId === input.claimId) ||
-                (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
-                (effectiveQuery &&
-                  (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
-              if (hit) {
-                homeNoteRevisions[revKey] = fileHash;
-                const extraHandles = [
-                  ...(meta.handleKey ? [meta.handleKey] : []),
-                  ...(meta.claimId ? [`claim:${meta.claimId}`] : []),
-                ];
-                push({
-                  targetId: `home_note:${subdir}:${relPath}:${i + 1}`,
-                  locationKind: "home_note",
-                  label: `${subdir}/${relPath}:${i + 1}`,
-                  excerpt: (cleaned || line).slice(0, 400),
-                  sourceHandle: handleA,
-                  contentHash: fingerprintMemoryContent(cleaned || line),
-                  homeNoteFile: NodePath.basename(relPath),
-                  homeNoteSubdir: subdir,
-                  homeNoteRelPath: relPath,
-                  homeNoteLineIndex: i,
-                  expectedLineText: rawLine,
-                  ...(extraHandles.length > 0 ? { extraSourceHandles: extraHandles } : {}),
-                });
-              }
+          const text = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 });
+          const fileHash = sha256Hex(text);
+          const revKey = `${subdir}/${relPath}`;
+          const lines = text.split(/\r\n?|\n/u);
+          for (let i = 0; i < lines.length; i += 1) {
+            const rawLine = lines[i]!;
+            const line = rawLine.trim();
+            if (!line) continue;
+            // Scan Markdown headings too! Only skip auto-generated `# YYYY-MM-DD` date headers in daily logs.
+            if (subdir === "memory" && /^#\s+\d{4}-\d{2}-\d{2}$/u.test(line)) continue;
+            const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+            const meta = subdir === "memory" ? parseDailyEntryMeta(line) : {};
+            const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
+            const handleA =
+              subdir === "notes"
+                ? `home_note:${relPath}:L${i + 1}`
+                : subdir === "memory"
+                  ? `daily_note:${binding.threadId}:${relPath}:${entryId}`
+                  : `dream:${relPath}:L${i + 1}`;
+            const handleShortDaily =
+              subdir === "memory" ? `daily_note:${relPath}:${entryId}` : undefined;
+            const handleB = subdir === "notes" ? `home_note:${relPath}` : `${subdir}/${relPath}`;
+            const hit =
+              effectiveHandles.has(handleA) ||
+              (handleShortDaily !== undefined && effectiveHandles.has(handleShortDaily)) ||
+              effectiveHandles.has(handleB) ||
+              (meta.claimId !== undefined && meta.claimId === input.claimId) ||
+              (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
+              (effectiveQuery &&
+                (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
+            if (hit) {
+              homeNoteRevisions[revKey] = fileHash;
+              const extraHandles = [
+                ...(handleShortDaily ? [handleShortDaily] : []),
+                ...(meta.handleKey ? [meta.handleKey] : []),
+                ...(meta.claimId ? [`claim:${meta.claimId}`] : []),
+              ];
+              push({
+                targetId: `home_note:${subdir}:${relPath}:${i + 1}`,
+                locationKind: "home_note",
+                label: `${subdir}/${relPath}:${i + 1}`,
+                excerpt: (cleaned || line).slice(0, 400),
+                sourceHandle: handleA,
+                contentHash: fingerprintMemoryContent(cleaned || line),
+                homeNoteFile: NodePath.basename(relPath),
+                homeNoteSubdir: subdir,
+                homeNoteRelPath: relPath,
+                homeNoteLineIndex: i,
+                expectedLineText: rawLine,
+                ...(extraHandles.length > 0 ? { extraSourceHandles: extraHandles } : {}),
+              });
             }
-          } catch {
-            // Ignore unreadable or linked files during preview scan.
           }
         }
       } catch (cause) {
@@ -451,13 +488,15 @@ export async function buildForgetPlan(input: {
           for (let i = 0; i < lines.length; i += 1) {
             const rawLine = lines[i]!;
             const line = rawLine.trim();
-            if (!line || line.startsWith("# ")) continue;
+            if (!line || /^#\s+\d{4}-\d{2}-\d{2}$/u.test(line)) continue;
             const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
             const meta = parseDailyEntryMeta(line);
             const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
             const handleA = `daily_note:${sideTid}:${relPath}:${entryId}`;
+            const handleShort = `daily_note:${relPath}:${entryId}`;
             const hit =
               effectiveHandles.has(handleA) ||
+              effectiveHandles.has(handleShort) ||
               (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
               (effectiveQuery &&
                 (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
@@ -476,7 +515,7 @@ export async function buildForgetPlan(input: {
                 homeNoteThreadId: sideTid,
                 homeNoteLineIndex: i,
                 expectedLineText: rawLine,
-                ...(meta.handleKey ? { extraSourceHandles: [meta.handleKey] } : {}),
+                extraSourceHandles: [handleShort, ...(meta.handleKey ? [meta.handleKey] : [])],
               });
             }
           }
@@ -517,6 +556,61 @@ export async function buildForgetPlan(input: {
           privateNoteThreadId: conv.threadId,
           expectedNoteSummary: note.summary,
           extraSourceHandles: [noteHandle, msgHandle],
+        });
+      }
+    }
+    // 4b. Scan derived Feed briefs & Ideas in scoped conversations so Forget removes derived copies too.
+    for (const item of conv.feed) {
+      const feedHandle = `brief:${conv.threadId}:${item.id}`;
+      const srcHandle =
+        item.source.kind === "message"
+          ? `message:${item.source.threadId}:${item.source.messageId}`
+          : item.source.kind === "task"
+            ? `task:${item.source.taskId}`
+            : `news:${item.source.topicId}`;
+      const combined = item.detail ? `${item.title} ${item.detail}` : item.title;
+      const hit =
+        (effectiveQuery && matchesQuery(combined, effectiveQuery)) ||
+        effectiveHandles.has(feedHandle) ||
+        effectiveHandles.has(srcHandle);
+      if (hit) {
+        push({
+          targetId: `feed_item:${conv.threadId}:${item.id}`,
+          locationKind: "private_note",
+          label: "Feed brief",
+          excerpt: combined.slice(0, 400),
+          sourceHandle: feedHandle,
+          contentHash: fingerprintMemoryContent(combined),
+          journalFeedItemId: item.id,
+          privateNoteThreadId: conv.threadId,
+          extraSourceHandles: [feedHandle, srcHandle],
+        });
+      }
+    }
+    for (const item of conv.ideas) {
+      const ideaHandle = `idea:${conv.threadId}:${item.id}`;
+      const srcHandle =
+        item.source.kind === "message"
+          ? `message:${item.source.threadId}:${item.source.messageId}`
+          : item.source.kind === "task"
+            ? `task:${item.source.taskId}`
+            : `news:${item.source.topicId}`;
+      const combined = item.detail ? `${item.title} ${item.detail}` : item.title;
+      const hit =
+        (effectiveQuery && matchesQuery(combined, effectiveQuery)) ||
+        effectiveHandles.has(ideaHandle) ||
+        effectiveHandles.has(srcHandle);
+      if (hit) {
+        push({
+          targetId: `idea_item:${conv.threadId}:${item.id}`,
+          locationKind: "private_note",
+          label: "Suggested idea",
+          excerpt: combined.slice(0, 400),
+          sourceHandle: ideaHandle,
+          contentHash: fingerprintMemoryContent(combined),
+          journalIdeaItemId: item.id,
+          privateNoteThreadId: conv.threadId,
+          extraSourceHandles: [ideaHandle, srcHandle],
         });
       }
     }
@@ -641,7 +735,7 @@ export async function executeForgetSweep(input: {
         t.locationKind === "home_note" &&
         t.homeNoteFile !== undefined &&
         t.homeNoteLineIndex !== undefined &&
-        SAFE_NOTE_FILENAME_RE.test(t.homeNoteFile) &&
+        isSafeTextNoteFilename(NodePath.basename(t.homeNoteFile)) &&
         (storedPlan.scope === "main" ||
           (t.homeNoteSubdir === "side_memory" && t.homeNoteThreadId === storedPlan.threadId)),
     );
@@ -649,6 +743,20 @@ export async function executeForgetSweep(input: {
       (t) =>
         t.locationKind === "private_note" &&
         t.privateNoteId !== undefined &&
+        t.privateNoteThreadId !== undefined &&
+        (storedPlan.scope === "main" || t.privateNoteThreadId === storedPlan.threadId),
+    );
+    const feedItemTargets = selected.filter(
+      (t) =>
+        t.locationKind === "private_note" &&
+        t.journalFeedItemId !== undefined &&
+        t.privateNoteThreadId !== undefined &&
+        (storedPlan.scope === "main" || t.privateNoteThreadId === storedPlan.threadId),
+    );
+    const ideaItemTargets = selected.filter(
+      (t) =>
+        t.locationKind === "private_note" &&
+        t.journalIdeaItemId !== undefined &&
         t.privateNoteThreadId !== undefined &&
         (storedPlan.scope === "main" || t.privateNoteThreadId === storedPlan.threadId),
     );
@@ -800,6 +908,8 @@ export async function executeForgetSweep(input: {
     }
 
     const privateByThread = new Map<ThreadId, Set<string>>();
+    const feedByThread = new Map<ThreadId, Set<string>>();
+    const ideaByThread = new Map<ThreadId, Set<string>>();
     for (const target of privateNoteTargets) {
       let set = privateByThread.get(target.privateNoteThreadId!);
       if (!set) {
@@ -808,16 +918,49 @@ export async function executeForgetSweep(input: {
       }
       set.add(target.privateNoteId!);
     }
-    for (const [convThreadId, noteIds] of privateByThread) {
+    for (const target of feedItemTargets) {
+      let set = feedByThread.get(target.privateNoteThreadId!);
+      if (!set) {
+        set = new Set();
+        feedByThread.set(target.privateNoteThreadId!, set);
+      }
+      set.add(target.journalFeedItemId!);
+    }
+    for (const target of ideaItemTargets) {
+      let set = ideaByThread.get(target.privateNoteThreadId!);
+      if (!set) {
+        set = new Set();
+        ideaByThread.set(target.privateNoteThreadId!, set);
+      }
+      set.add(target.journalIdeaItemId!);
+    }
+    const allJournalThreads = new Set<ThreadId>([
+      ...privateByThread.keys(),
+      ...feedByThread.keys(),
+      ...ideaByThread.keys(),
+    ]);
+    for (const convThreadId of allJournalThreads) {
       const conv = await conversationFile(stateDir, binding, convThreadId).read();
       const expectedSeq = storedPlan.journalSequences[convThreadId];
       if (expectedSeq === undefined || conv.sequence !== expectedSeq) {
         throw stalePreviewError("Private notes changed since preview.");
       }
-      const existingIds = new Set(conv.notes.map((n) => n.id));
-      for (const noteId of noteIds) {
-        if (!existingIds.has(noteId)) {
+      const existingNoteIds = new Set(conv.notes.map((n) => n.id));
+      for (const noteId of privateByThread.get(convThreadId) ?? []) {
+        if (!existingNoteIds.has(noteId)) {
           throw stalePreviewError("A selected private note was already removed.");
+        }
+      }
+      const existingFeedIds = new Set(conv.feed.map((f) => f.id));
+      for (const feedId of feedByThread.get(convThreadId) ?? []) {
+        if (!existingFeedIds.has(feedId)) {
+          throw stalePreviewError("A selected feed item was already removed.");
+        }
+      }
+      const existingIdeaIds = new Set(conv.ideas.map((i) => i.id));
+      for (const ideaId of ideaByThread.get(convThreadId) ?? []) {
+        if (!existingIdeaIds.has(ideaId)) {
+          throw stalePreviewError("A selected idea was already removed.");
         }
       }
     }
@@ -836,15 +979,22 @@ export async function executeForgetSweep(input: {
       }
     }
 
-    // 0b. Pre-compute opaque exclusion tombstones and validate storage capacity BEFORE mutating
-    // journal/shared summaries so hitting MAX_EXCLUSIONS fails closed with zero partial removals.
+    // Pre-compute scoped exclusion tombstones and validate capacity BEFORE mutating files.
+    // Side-chat Forget creates conversation-scoped tombstones (`thread:<sideId>`) so it never
+    // alters main memory; main Forget uses binding-wide tombstones (`binding:<id>`).
+    const exclusionScopeKey =
+      storedPlan.scope === "side" ? `thread:${storedPlan.threadId}` : `binding:${binding.id}`;
     const exclusionsStore = await store.readExclusions(binding.id);
     const newExclusions: MemoryExclusionEntry[] = [];
     const seenContent = new Set(
-      exclusionsStore.exclusions.map((e) => e.contentHash).filter(Boolean),
+      exclusionsStore.exclusions
+        .filter((e) => e.contentHash && e.scopeKey === exclusionScopeKey)
+        .map((e) => e.contentHash!),
     );
     const seenHandles = new Set(
-      exclusionsStore.exclusions.map((e) => e.sourceHandleHash).filter(Boolean),
+      exclusionsStore.exclusions
+        .filter((e) => e.sourceHandleHash && e.scopeKey === exclusionScopeKey)
+        .map((e) => e.sourceHandleHash!),
     );
 
     for (const target of selected) {
@@ -856,7 +1006,7 @@ export async function executeForgetSweep(input: {
         seenContent.add(target.contentHash);
         newExclusions.push({
           id: NodeCrypto.randomUUID(),
-          scopeKey: `binding:${binding.id}`,
+          scopeKey: exclusionScopeKey,
           contentHash: target.contentHash,
           createdAt: nowIso,
         });
@@ -867,7 +1017,7 @@ export async function executeForgetSweep(input: {
         seenHandles.add(hash);
         newExclusions.push({
           id: NodeCrypto.randomUUID(),
-          scopeKey: `binding:${binding.id}`,
+          scopeKey: exclusionScopeKey,
           sourceHandleHash: hash,
           createdAt: nowIso,
         });
@@ -885,10 +1035,12 @@ export async function executeForgetSweep(input: {
     // recording exclusions if it can still fail on sequence conflict under the journal lock.
     let removedPrivateNotes = 0;
     let removedSharedSummaries = 0;
-    if (privateByThread.size > 0 || sharedIds.size > 0) {
+    if (allJournalThreads.size > 0 || sharedIds.size > 0) {
       if (input.removeJournalTargets) {
         const journalRes = await input.removeJournalTargets({
           privateNotesByThread: privateByThread,
+          ...(feedByThread.size > 0 ? { feedItemsByThread: feedByThread } : {}),
+          ...(ideaByThread.size > 0 ? { ideaItemsByThread: ideaByThread } : {}),
           expectedJournalSequences: storedPlan.journalSequences,
           sharedSummaryIds: sharedIds,
           expectedSharedSequence: storedPlan.sharedSequence,
@@ -896,21 +1048,34 @@ export async function executeForgetSweep(input: {
         removedPrivateNotes = journalRes.removedPrivateNotes;
         removedSharedSummaries = journalRes.removedSharedSummaries;
       } else {
-        for (const [convThreadId, noteIds] of privateByThread) {
+        for (const convThreadId of allJournalThreads) {
+          const noteIds = privateByThread.get(convThreadId) ?? new Set<string>();
+          const feedIds = feedByThread.get(convThreadId) ?? new Set<string>();
+          const ideaIds = ideaByThread.get(convThreadId) ?? new Set<string>();
           const file = conversationFile(stateDir, binding, convThreadId);
           const conv = await file.read();
-          const kept = conv.notes.filter((n) => !noteIds.has(n.id));
-          const dropped = conv.notes.length - kept.length;
+          const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
+          const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
+          const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
+          const dropped =
+            conv.notes.length -
+            keptNotes.length +
+            (conv.feed.length - keptFeed.length) +
+            (conv.ideas.length - keptIdeas.length);
           if (dropped > 0) {
             removedPrivateNotes += dropped;
+            const removedIds = [...noteIds, ...feedIds, ...ideaIds];
             const ignored = [
-              ...Array.from(noteIds),
-              ...conv.ignored.filter((id) => !noteIds.has(id)),
+              ...removedIds,
+              ...conv.ignored.filter((id) => !removedIds.includes(id)),
             ].slice(0, 256);
             await file.write({
               ...conv,
               sequence: conv.sequence + 1,
-              notes: kept,
+              notes: keptNotes,
+              feed: keptFeed,
+              ideas: keptIdeas,
+              reminders: conv.reminders.filter((id) => !feedIds.has(id)),
               ignored,
             });
           }
@@ -1033,10 +1198,11 @@ export async function executeForgetSweep(input: {
       if (removedClaims > 0) {
         await store.writeClaims({ ...claimsStore, claims: kept });
         const nowMs = Date.parse(nowIso);
+        const fallbackNowMs = DateTime.toEpochMillis(DateTime.nowUnsafe());
         const durableLines = kept
           .filter(
             (c) =>
-              isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : Date.now()) &&
+              isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : fallbackNowMs) &&
               (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
           )
           .slice(0, 24)
@@ -1066,9 +1232,9 @@ export async function executeForgetSweep(input: {
       }
     }
 
-    // 6. Completely invalidate the disposable embedding index sidecar on Forget so zero stale
-    // vectors, chunk variants, or concurrent in-flight results can survive.
-    if (selected.length > 0) {
+    // 6. Completely invalidate the disposable embedding index sidecar ONLY on main-scope Forget
+    // so side-chat Forget never invalidates unrelated main semantic index state.
+    if (storedPlan.scope === "main" && selected.length > 0) {
       await memoryEmbeddingIndexStore(stateDir).clear(binding.id);
     }
 

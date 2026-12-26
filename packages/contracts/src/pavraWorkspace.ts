@@ -323,7 +323,12 @@ export const PavraWorkspaceChange = Schema.Union([
   }),
   Schema.Struct({ action: Schema.Literal("space"), ...space }),
   Schema.Struct({ action: Schema.Literal("removeSpace"), id }),
-  Schema.Struct({ action: Schema.Literal("goal"), ...goal }),
+  Schema.Struct({
+    action: Schema.Literal("goal"),
+    ...goal,
+    origin: Schema.optionalKey(PavraGoalOrigin),
+    category: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(40)))),
+  }),
   // Keep the legacy edit intact. An older server must reject a new plan rather than
   // silently saving a flat goal without the requested reminder.
   Schema.Struct({
@@ -331,6 +336,8 @@ export const PavraWorkspaceChange = Schema.Union([
     ...goal,
     parentId: Schema.optionalKey(id),
     schedule: Schema.optionalKey(PavraGoalSchedule),
+    origin: Schema.optionalKey(PavraGoalOrigin),
+    category: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(40)))),
   }),
   Schema.Struct({
     action: Schema.Literal("goalReminder"),

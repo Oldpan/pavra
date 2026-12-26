@@ -102,9 +102,10 @@ export function normalizeQueryVector(vector: readonly number[]): Float32Array {
   return f32;
 }
 
-export function embeddingIndexPath(stateDir: string, bindingId: string): string {
+function embeddingIndexPath(stateDir: string, bindingId: string): string {
   return NodePath.join(memoryStatePaths(stateDir, bindingId).dir, "embeddings-index.json");
 }
+void embeddingIndexPath;
 
 async function ensureIndexDirs(stateDir: string, bindingId: string, create: boolean) {
   const paths = memoryStatePaths(stateDir, bindingId);

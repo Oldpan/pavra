@@ -1,6 +1,10 @@
 import { ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
-import { PavraTaskId, isPavraTaskSettled } from "@t3tools/contracts/pavraAssistant";
+import {
+  PavraTaskId,
+  type PavraTaskStatus,
+  isPavraTaskSettled,
+} from "@t3tools/contracts/pavraAssistant";
 import {
   type PavraRoutineProposal,
   PavraRoutineSpec,
@@ -133,7 +137,8 @@ export const make = Effect.gen(function* () {
   });
 
   const readStore = (binding: Pick<Binding, "id">) => files(() => store.read(binding));
-  const readGoalLinks = (binding: Pick<Binding, "id">) => files(() => goalLinks.read(binding));
+  const readGoalLinks = (binding: Pick<Binding, "id">, stored?: StoredRoutines) =>
+    files(() => goalLinks.read(binding, stored));
   const writeGoalLinks = (binding: Pick<Binding, "id">, next: StoredRoutineGoalLinks) =>
     Effect.uninterruptible(files(() => goalLinks.write(binding, next)));
   const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) =>
@@ -141,9 +146,9 @@ export const make = Effect.gen(function* () {
 
   const validateGoalExists = Effect.fnUntraced(function* (
     binding: Pick<Binding, "id">,
-    goalId: string | undefined,
+    goalId: string | null | undefined,
   ) {
-    if (goalId === undefined) return;
+    if (goalId === undefined || goalId === null) return;
     const workspace = yield* files(() => workspaceStore.read(binding));
     if (!workspace.goals.some((goal) => goal.id === goalId)) {
       return yield* failed("Choose an existing goal for this routine.");
@@ -173,17 +178,127 @@ export const make = Effect.gen(function* () {
     next: StoredRoutines,
     nowMs: number,
     linksOverride?: StoredRoutineGoalLinks,
+    removedThreadIds?: readonly ThreadId[],
   ) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
-        const links = linksOverride ?? (yield* readGoalLinks(binding));
+        const links = linksOverride ?? (yield* readGoalLinks(binding, next));
         if (linksOverride !== undefined) {
+          // Two-phase crash-recoverable commit: stage pending links -> write routine ledger ->
+          // promote links -> clear pending marker. A failed ledger write never mutates goal-links.
+          yield* files(() =>
+            goalLinks.stagePending(binding, {
+              expectedRevisions: next.revisions,
+              ...(removedThreadIds?.length ? { removedThreadIds } : {}),
+              links: linksOverride,
+            }),
+          );
+          const ledgerResult = yield* writeStoreOnly(binding, next).pipe(Effect.result);
+          if (Result.isFailure(ledgerResult)) {
+            yield* files(() => goalLinks.clearPending(binding)).pipe(Effect.ignore);
+            return yield* ledgerResult.failure;
+          }
           yield* writeGoalLinks(binding, linksOverride);
+          yield* files(() => goalLinks.clearPending(binding)).pipe(Effect.ignore);
+        } else {
+          yield* writeStoreOnly(binding, next);
         }
-        yield* writeStoreOnly(binding, next);
         yield* publish(binding, next, links, nowMs);
       }),
     );
+
+  // Reconcile pending manual run intents by (threadId, routineId) regardless of revision so
+  // restarts, intervening edits, and scheduled ticks never dispatch overlapping work.
+  const reconcilePendingManualRuns = Effect.fnUntraced(function* (
+    binding: Pick<Binding, "id">,
+    stored: StoredRoutines,
+    machines: ReadonlyMap<string, { readonly id: string; readonly name: string }>,
+    nowMs: number,
+    links: StoredRoutineGoalLinks,
+    options?: {
+      readonly only?: { readonly threadId: ThreadId; readonly routineId: string };
+      readonly retainUnfoundFor?: { readonly threadId: ThreadId; readonly routineId: string };
+    },
+  ) {
+    const manualState = yield* files(() => manualRuns.read(binding));
+    if (manualState.pending.length === 0) {
+      return {
+        stored,
+        manualState,
+        unresolvedKeys: new Set<string>(),
+        reconciledKeys: new Set<string>(),
+      };
+    }
+    let current = stored;
+    const remaining: (typeof manualState.pending)[number][] = [];
+    const unresolvedKeys = new Set<string>();
+    const reconciledKeys = new Set<string>();
+    let pendingChanged = false;
+
+    for (const entry of manualState.pending) {
+      const key = `${entry.threadId}\0${entry.routineId}`;
+      if (
+        options?.only &&
+        (entry.threadId !== options.only.threadId || entry.routineId !== options.only.routineId)
+      ) {
+        remaining.push(entry);
+        continue;
+      }
+      const lookup = yield* engine
+        .findRoutineTask(entry.threadId, entry.requestId)
+        .pipe(Effect.result);
+      if (Result.isFailure(lookup)) {
+        // Fail closed when prior task status cannot be verified.
+        unresolvedKeys.add(key);
+        remaining.push(entry);
+        continue;
+      }
+      const existingTask = lookup.success;
+      const target = current.routines.find(
+        (row) => row.threadId === entry.threadId && row.id === entry.routineId,
+      );
+      if (existingTask) {
+        if (target) {
+          const machineName = machines.get(target.machineId)?.name ?? target.machineName;
+          const alreadyRecorded = target.runs.some((r) => r.taskId === existingTask.id);
+          if (!alreadyRecorded) {
+            current = completeRoutineRun(current, target.threadId, target.id, {
+              run: { at: entry.startedAt, taskId: existingTask.id, outcome: "submitted" },
+              nextAt: target.nextAt,
+              machineName,
+              activeTaskId: existingTask.id,
+              lastDispatchedRequestId: entry.requestId,
+              preservePendingDispatch: true,
+            });
+            yield* commitStore(binding, current, nowMs, links);
+          }
+          reconciledKeys.add(key);
+        }
+        pendingChanged = true;
+        continue;
+      }
+      if (
+        options?.retainUnfoundFor &&
+        entry.threadId === options.retainUnfoundFor.threadId &&
+        entry.routineId === options.retainUnfoundFor.routineId
+      ) {
+        remaining.push(entry);
+      } else {
+        pendingChanged = true;
+      }
+    }
+
+    const nextManualState = pendingChanged ? { ...manualState, pending: remaining } : manualState;
+    if (pendingChanged) {
+      yield* files(() => manualRuns.write(binding, nextManualState)).pipe(Effect.ignore);
+    }
+    return {
+      stored: current,
+      manualState: nextManualState,
+      unresolvedKeys,
+      reconciledKeys,
+    };
+  });
 
   // Untraced: shares the enclosing subscribe, update, propose, or scheduler span.
   const loadStore = Effect.fnUntraced(function* (binding: Pick<Binding, "id">, _nowMs?: number) {
@@ -205,7 +320,7 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const { binding } = yield* resolve(validatedThreadId);
             const stored = yield* loadStore(binding);
-            const links = yield* readGoalLinks(binding);
+            const links = yield* readGoalLinks(binding, stored);
             return {
               seq: broadcastSeq,
               snapshot: projectSnapshot(
@@ -232,7 +347,7 @@ export const make = Effect.gen(function* () {
                   const links =
                     event.bindingId === binding.id
                       ? event.goalLinks
-                      : yield* readGoalLinks(binding);
+                      : yield* readGoalLinks(binding, stored);
                   return projectSnapshot(
                     stored,
                     validatedThreadId,
@@ -264,8 +379,8 @@ export const make = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
-    const stored = yield* loadStore(caller.binding, nowMs);
-    const links = yield* readGoalLinks(caller.binding);
+    let stored = yield* loadStore(caller.binding, nowMs);
+    const links = yield* readGoalLinks(caller.binding, stored);
     if (input.revision !== chatRevision(stored, input.threadId)) {
       return yield* conflict();
     }
@@ -273,6 +388,27 @@ export const make = Effect.gen(function* () {
     if (input.change.action === "runNow") {
       if (caller.archived) {
         return yield* failed("Restore this conversation before running a routine.");
+      }
+      const targetKey = `${input.threadId}\0${input.change.id}`;
+      const reconciledManual = yield* reconcilePendingManualRuns(
+        caller.binding,
+        stored,
+        machines,
+        nowMs,
+        links,
+        {
+          only: { threadId: input.threadId, routineId: input.change.id },
+          retainUnfoundFor: { threadId: input.threadId, routineId: input.change.id },
+        },
+      );
+      stored = reconciledManual.stored;
+      if (reconciledManual.unresolvedKeys.has(targetKey)) {
+        return yield* failed(
+          "Could not verify whether an earlier manual run succeeded. Try again shortly.",
+        );
+      }
+      if (reconciledManual.reconciledKeys.has(targetKey)) {
+        return projectSnapshot(stored, input.threadId, machines, links);
       }
       const target = stored.routines.find(
         (row) => row.threadId === input.threadId && row.id === input.change.id,
@@ -288,52 +424,39 @@ export const make = Effect.gen(function* () {
       if (target.pendingDispatch !== undefined) {
         return yield* failed("A scheduled run is already in progress for this routine.");
       }
-      // Reconcile any prior active task or interrupted manual run at this revision BEFORE dispatching!
-      const manualState = yield* files(() => manualRuns.read(caller.binding));
-      const pendingManual = manualState.pending.find(
-        (entry) =>
-          entry.threadId === target.threadId &&
-          entry.routineId === target.id &&
-          entry.revision === input.revision,
-      );
-      if (pendingManual) {
-        const existingTask = yield* engine
-          .findRoutineTask(target.threadId, pendingManual.requestId)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (existingTask) {
-          const reconciled = completeRoutineRun(stored, target.threadId, target.id, {
-            run: { at: pendingManual.startedAt, taskId: existingTask.id, outcome: "submitted" },
-            nextAt: target.nextAt,
-            machineName: machine.name,
-            activeTaskId: existingTask.id,
-            preservePendingDispatch: true,
-          });
-          yield* commitStore(caller.binding, reconciled, nowMs, links);
-          yield* files(() =>
-            manualRuns.write(caller.binding, {
-              ...manualState,
-              pending: manualState.pending.filter((e) => e !== pendingManual),
-            }),
-          ).pipe(Effect.ignore);
-          return projectSnapshot(reconciled, input.threadId, machines, links);
-        }
-      }
-      const priorCheck =
+      const priorCheck: Result.Result<
+        { readonly id: string; readonly status: PavraTaskStatus | undefined } | null,
+        unknown
+      > | null =
         target.activeTaskId !== undefined
-          ? yield* Effect.result(engine.details(target.threadId, target.activeTaskId))
+          ? yield* engine.details(target.threadId, target.activeTaskId).pipe(
+              Effect.map((task) => ({ id: task.id, status: task.status })),
+              Effect.result,
+            )
           : target.lastDispatchedRequestId !== undefined
-            ? yield* Effect.result(
-                engine.findRoutineTask(target.threadId, target.lastDispatchedRequestId),
+            ? yield* engine.findRoutineTask(target.threadId, target.lastDispatchedRequestId).pipe(
+                Effect.map((task) => (task ? { id: task.id, status: task.status } : null)),
+                Effect.result,
               )
             : null;
-      if (priorCheck && Result.isSuccess(priorCheck) && priorCheck.success) {
+      if (priorCheck !== null) {
+        if (Result.isFailure(priorCheck)) {
+          // Fail closed whenever prior active task status cannot be verified!
+          return yield* failed(
+            "Could not verify whether a previous routine run is still active. Try again shortly.",
+          );
+        }
         if (
-          priorCheck.success.status === undefined ||
-          !isPavraTaskSettled(priorCheck.success.status)
+          priorCheck.success &&
+          (priorCheck.success.status === undefined ||
+            !isPavraTaskSettled(priorCheck.success.status))
         ) {
           return yield* failed("This routine already has an active run in progress.");
         }
       }
+      const pendingManual = reconciledManual.manualState.pending.find(
+        (entry) => entry.threadId === target.threadId && entry.routineId === target.id,
+      );
       const manualRequestId =
         pendingManual?.requestId ??
         routineManualDispatchRequestId(
@@ -342,10 +465,10 @@ export const make = Effect.gen(function* () {
           target.id,
           input.revision,
         );
-      // Persist deterministic manual run intent BEFORE dispatching so a crash or failed ledger
-      // commit reconciles via findRoutineTask instead of dispatching a duplicate task!
+      // Persist deterministic manual run intent BEFORE dispatching so a crash or ambiguous
+      // failure reconciles via findRoutineTask instead of dispatching a duplicate task!
       const nextManualState = {
-        ...manualState,
+        ...reconciledManual.manualState,
         pending: [
           {
             threadId: target.threadId,
@@ -355,7 +478,7 @@ export const make = Effect.gen(function* () {
             machineId: target.machineId,
             startedAt: pendingManual?.startedAt ?? nowIso,
           },
-          ...manualState.pending.filter(
+          ...reconciledManual.manualState.pending.filter(
             (e) => !(e.threadId === target.threadId && e.routineId === target.id),
           ),
         ],
@@ -373,26 +496,46 @@ export const make = Effect.gen(function* () {
           routine: true,
         })
         .pipe(Effect.result);
-      const decodedTaskId = Result.isSuccess(runResult)
-        ? yield* decodeNotifyReply(runResult.success.message).pipe(
-            Effect.map((reply) => reply.taskId),
-            Effect.option,
-          )
-        : Option.none<string>();
-      const updated = Option.isSome(decodedTaskId)
-        ? completeRoutineRun(stored, target.threadId, target.id, {
-            run: { at: nowIso, taskId: decodedTaskId.value, outcome: "submitted" },
-            nextAt: target.nextAt,
-            machineName: machine.name,
-            activeTaskId: decodedTaskId.value,
-            preservePendingDispatch: true,
-          })
-        : completeRoutineRun(stored, target.threadId, target.id, {
-            run: { at: nowIso, taskId: null, outcome: "failed" },
-            nextAt: target.nextAt,
-            machineName: machine.name,
-            preservePendingDispatch: true,
-          });
+      let resolvedTaskId: string | null = null;
+      if (Result.isSuccess(runResult)) {
+        const decoded = yield* decodeNotifyReply(runResult.success.message).pipe(
+          Effect.map((reply) => reply.taskId),
+          Effect.option,
+        );
+        if (Option.isSome(decoded)) resolvedTaskId = decoded.value;
+      }
+      if (resolvedTaskId === null) {
+        // Confirm whether the engine actually accepted the request before clearing the intent!
+        const verifyResult = yield* engine
+          .findRoutineTask(target.threadId, manualRequestId)
+          .pipe(Effect.result);
+        if (Result.isFailure(verifyResult)) {
+          // Ambiguous failure: retain the original requestId in manual-runs.json for recovery.
+          return yield* failed(
+            "Routine submission status could not be confirmed. Try again shortly.",
+          );
+        }
+        if (verifyResult.success) {
+          resolvedTaskId = verifyResult.success.id;
+        }
+      }
+      const updated =
+        resolvedTaskId !== null
+          ? completeRoutineRun(stored, target.threadId, target.id, {
+              run: { at: nowIso, taskId: resolvedTaskId, outcome: "submitted" },
+              nextAt: target.nextAt,
+              machineName: machine.name,
+              activeTaskId: resolvedTaskId,
+              lastDispatchedRequestId: manualRequestId,
+              preservePendingDispatch: true,
+            })
+          : completeRoutineRun(stored, target.threadId, target.id, {
+              run: { at: nowIso, taskId: null, outcome: "failed" },
+              nextAt: target.nextAt,
+              machineName: machine.name,
+              lastDispatchedRequestId: manualRequestId,
+              preservePendingDispatch: true,
+            });
       yield* commitStore(caller.binding, updated, nowMs, links);
       yield* files(() =>
         manualRuns.write(caller.binding, {
@@ -403,6 +546,21 @@ export const make = Effect.gen(function* () {
         }),
       ).pipe(Effect.ignore);
       return projectSnapshot(updated, input.threadId, machines, links);
+    }
+    if (
+      input.change.action === "save" ||
+      input.change.action === "pause" ||
+      input.change.action === "remove"
+    ) {
+      const reconciledEdit = yield* reconcilePendingManualRuns(
+        caller.binding,
+        stored,
+        machines,
+        nowMs,
+        links,
+        { only: { threadId: input.threadId, routineId: input.change.id } },
+      );
+      stored = reconciledEdit.stored;
     }
     if (input.change.action === "save") {
       yield* validateGoalExists(caller.binding, input.change.goalId);
@@ -424,16 +582,19 @@ export const make = Effect.gen(function* () {
     if (outcome.changed) {
       const { change, threadId } = input;
       if (change.action === "save") {
-        const filtered = links.routines.filter(
-          (r) => !(r.threadId === threadId && r.id === change.id),
-        );
-        nextLinks = {
-          ...links,
-          routines:
-            change.goalId !== undefined
-              ? [{ threadId, id: change.id, goalId: change.goalId }, ...filtered]
-              : filtered,
-        };
+        // Omitted `goalId` (legacy 2.16.0 save) preserves any existing link; `null` unlinks explicitly.
+        if (change.goalId !== undefined) {
+          const filtered = links.routines.filter(
+            (r) => !(r.threadId === threadId && r.id === change.id),
+          );
+          nextLinks = {
+            ...links,
+            routines:
+              change.goalId !== null
+                ? [{ threadId, id: change.id, goalId: change.goalId }, ...filtered]
+                : filtered,
+          };
+        }
       } else if (change.action === "remove") {
         nextLinks = {
           ...links,
@@ -516,7 +677,7 @@ export const make = Effect.gen(function* () {
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
     const stored = yield* loadStore(caller.binding, nowMs);
-    const links = yield* readGoalLinks(caller.binding);
+    const links = yield* readGoalLinks(caller.binding, stored);
     const machines = boundMachinesOf(assistant.network);
     const outcome = proposeRoutine(stored, threadId, input, machines, nowIso);
     if (!outcome.ok) {
@@ -585,15 +746,15 @@ export const make = Effect.gen(function* () {
         if (Option.isSome(retired) && retired.value.size > 0) {
           const pruned = pruneRetiredRoutines(current, retired.value);
           if (pruned !== current) {
-            const curLinks = yield* readGoalLinks(binding.value);
+            const curLinks = yield* readGoalLinks(binding.value, current);
             const prunedLinks: StoredRoutineGoalLinks = {
               ...curLinks,
               routines: curLinks.routines.filter((r) => !retired.value.has(r.threadId)),
               proposals: curLinks.proposals.filter((p) => !retired.value.has(p.threadId)),
             };
-            const committed = yield* commitStore(binding.value, pruned, nowMs, prunedLinks).pipe(
-              Effect.result,
-            );
+            const committed = yield* commitStore(binding.value, pruned, nowMs, prunedLinks, [
+              ...retired.value,
+            ]).pipe(Effect.result);
             if (Result.isFailure(committed)) {
               yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
               return;
@@ -603,6 +764,24 @@ export const make = Effect.gen(function* () {
         }
 
         const machines = boundMachinesOf(assistant.network);
+        // Reconcile any interrupted manual run intents BEFORE evaluating due scheduled slots so
+        // an accepted manual run blocks overlapping scheduled work after restart!
+        const liveLinks = yield* readGoalLinks(binding.value, current);
+        const manualReconciled = yield* reconcilePendingManualRuns(
+          binding.value,
+          current,
+          machines,
+          nowMs,
+          liveLinks,
+        ).pipe(Effect.result);
+        let unresolvedManualKeys = new Set<string>();
+        if (Result.isFailure(manualReconciled)) {
+          yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
+          return;
+        }
+        current = manualReconciled.success.stored;
+        unresolvedManualKeys = manualReconciled.success.unresolvedKeys;
+
         const dueRoutines = current.routines.filter(
           (row) => !row.paused && (row.pendingDispatch !== undefined || row.nextAt <= nowIso),
         );
@@ -613,6 +792,10 @@ export const make = Effect.gen(function* () {
 
         let writeFailed = false;
         for (const candidate of candidates) {
+          if (unresolvedManualKeys.has(`${candidate.threadId}\0${candidate.id}`)) {
+            // Fail closed: pending manual run status could not be verified this tick.
+            continue;
+          }
           const live = current.routines.find(
             (row) => row.threadId === candidate.threadId && row.id === candidate.id,
           );

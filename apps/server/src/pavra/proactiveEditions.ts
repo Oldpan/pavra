@@ -3,6 +3,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { IsoDateTime, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { PavraProactiveBudget } from "@t3tools/contracts/pavraJournal";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,
@@ -19,15 +21,23 @@ import { taskKey } from "./taskLedger.ts";
 const uuid = Schema.String.check(Schema.isUUID());
 const MAX_BYTES = 64 * 1024;
 
-export const DEFAULT_DAILY_EDITIONS_MAX = 2;
-export const DEFAULT_URGENT_EDITIONS_MAX = 3;
-export const MAX_ITEMS_PER_EDITION = 8;
+const DEFAULT_DAILY_EDITIONS_MAX = 2;
+const DEFAULT_URGENT_EDITIONS_MAX = 3;
+const MAX_ITEMS_PER_EDITION = 8;
 
 const EditionRecordSchema = Schema.Struct({
   at: IsoDateTime,
   kind: Schema.Literals(["morning", "midday", "evening", "adhoc"]),
   urgent: Schema.Boolean,
   itemCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+const PendingEditionRecordSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  expectedConvSequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  entry: EditionRecordSchema,
+  summary: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
 });
 
 const ProactivityChangeSchema = Schema.Struct({
@@ -46,6 +56,9 @@ export type StoredProactiveEditions = typeof StoredProactiveEditionsSchema.Type;
 const codec = Schema.fromJsonString(StoredProactiveEditionsSchema);
 const decode = Schema.decodeUnknownSync(codec);
 const encode = Schema.encodeSync(codec);
+const pendingCodec = Schema.fromJsonString(PendingEditionRecordSchema);
+const decodePending = Schema.decodeUnknownSync(pendingCodec);
+const encodePending = Schema.encodeSync(pendingCodec);
 const invalid = () => new AssistantFileError({ message: "Invalid proactive edition ledger." });
 
 export interface ParsedProactivePolicy {
@@ -100,23 +113,30 @@ export function parseProactivePreferencesMarkdown(markdown: string): ParsedProac
   };
 }
 
-export function editionKindForDate(date: Date): "morning" | "midday" | "evening" {
-  const hour = date.getHours();
+function localPartsForIso(iso: string) {
+  const parsed = DateTime.make(iso);
+  if (Option.isNone(parsed)) return null;
+  const zoned = DateTime.setZone(parsed.value, DateTime.zoneMakeLocal());
+  return DateTime.toParts(zoned);
+}
+
+export function editionKindForDate(input: Date | string): "morning" | "midday" | "evening" {
+  const hour = typeof input === "string" ? (localPartsForIso(input)?.hour ?? 12) : input.getHours();
   if (hour < 12) return "morning";
   if (hour < 17) return "midday";
   return "evening";
 }
 
-export function localEditionDateSlug(iso: string): string {
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return iso.slice(0, 10);
-  const year = String(date.getFullYear()).padStart(4, "0");
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
+function localEditionDateSlug(iso: string): string {
+  const parts = localPartsForIso(iso);
+  if (!parts) return iso.slice(0, 10);
+  const year = String(parts.year).padStart(4, "0");
+  const month = String(parts.month).padStart(2, "0");
+  const day = String(parts.day).padStart(2, "0");
   return `${year}-${month}-${day}`;
 }
 
-export function isMinuteInQuietWindow(
+function isMinuteInQuietWindow(
   minuteOfDay: number,
   quietFrom: number,
   quietUntil: number,
@@ -136,6 +156,12 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
     ownerDir,
     isSide ? `proactive-editions-${taskKey(threadId)}.json` : "proactive-editions.json",
   );
+  const pendingPath = NodePath.join(
+    ownerDir,
+    isSide
+      ? `proactive-editions-${taskKey(threadId)}.pending.json`
+      : "proactive-editions.pending.json",
+  );
   const initial: StoredProactiveEditions = {
     version: 1,
     bindingId: binding.id,
@@ -149,7 +175,11 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
     }
   };
 
-  const read = async (): Promise<StoredProactiveEditions> => {
+  const clearPendingEdition = async (): Promise<void> => {
+    await NodeFSP.rm(pendingPath, { force: true }).catch(() => {});
+  };
+
+  const readRaw = async (): Promise<StoredProactiveEditions> => {
     try {
       await ensureDirs(false);
       const raw = await readPrivateFile(filePath, { maxBytes: MAX_BYTES, privateMode: true });
@@ -158,7 +188,8 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       return parsed;
     } catch (cause) {
       if (isMissingFileError(cause)) return initial;
-      return initial;
+      // Fail closed on corrupt edition ledger so cadence caps cannot reset to zero.
+      throw invalid();
     }
   };
 
@@ -170,10 +201,83 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
     await replacePrivateFile(filePath, raw, { syncDir: true });
   };
 
+  const read = async (convSequence?: number): Promise<StoredProactiveEditions> => {
+    // Reconcile any staged pending edition from an interrupted publication commit.
+    if (convSequence !== undefined) {
+      try {
+        await ensureDirs(false);
+        const pendingRaw = await readPrivateFile(pendingPath, {
+          maxBytes: 16 * 1024,
+          privateMode: true,
+        });
+        const pending = decodePending(pendingRaw);
+        if (pending.bindingId === binding.id) {
+          if (convSequence >= pending.expectedConvSequence) {
+            const current = await readRaw();
+            const alreadyRecorded = current.editions.some(
+              (e) =>
+                e.at === pending.entry.at &&
+                e.kind === pending.entry.kind &&
+                e.itemCount === pending.entry.itemCount,
+            );
+            if (!alreadyRecorded) {
+              const promoted: StoredProactiveEditions = {
+                ...current,
+                editions: [pending.entry, ...current.editions].slice(0, 64),
+                changes: pending.summary
+                  ? [{ at: pending.entry.at, summary: pending.summary }, ...current.changes].slice(
+                      0,
+                      64,
+                    )
+                  : current.changes,
+              };
+              await write(promoted);
+              await clearPendingEdition();
+              return promoted;
+            }
+            await clearPendingEdition();
+            return current;
+          }
+          await clearPendingEdition();
+        }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) {
+          await clearPendingEdition();
+        }
+      }
+    }
+    return readRaw();
+  };
+
   return {
     read,
+    clearPendingEdition,
+    async stagePendingEdition(input: {
+      readonly expectedConvSequence: number;
+      readonly at: string;
+      readonly kind: "morning" | "midday" | "evening" | "adhoc";
+      readonly urgent: boolean;
+      readonly itemCount: number;
+      readonly summary?: string;
+    }): Promise<void> {
+      const raw = encodePending({
+        version: 1,
+        bindingId: binding.id,
+        expectedConvSequence: input.expectedConvSequence,
+        entry: {
+          at: input.at,
+          kind: input.kind,
+          urgent: input.urgent,
+          itemCount: Math.max(0, input.itemCount),
+        },
+        ...(input.summary ? { summary: input.summary.slice(0, 200) } : {}),
+      });
+      await ensureDirs(true);
+      await replacePrivateFile(pendingPath, raw, { syncDir: true });
+    },
     async remove(): Promise<void> {
       await NodeFSP.rm(filePath, { force: true }).catch(() => {});
+      await NodeFSP.rm(pendingPath, { force: true }).catch(() => {});
     },
     async loadPolicy(): Promise<ParsedProactivePolicy> {
       const file = await readStandingIdentityFile({
@@ -187,6 +291,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly nowIso: string;
       readonly urgent: boolean;
       readonly manual: boolean;
+      readonly convSequence?: number | undefined;
       readonly fallbackQuietFrom?: number | undefined;
       readonly fallbackQuietUntil?: number | undefined;
     }): Promise<{
@@ -194,10 +299,10 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly reason?: string;
       readonly policy: ParsedProactivePolicy;
     }> {
-      const [ledger, policy] = await Promise.all([read(), this.loadPolicy()]);
+      const [ledger, policy] = await Promise.all([read(input.convSequence), this.loadPolicy()]);
       if (input.manual) return { allowed: true, policy };
-      const nowDate = new Date(input.nowIso);
-      const minuteOfDay = nowDate.getHours() * 60 + nowDate.getMinutes();
+      const parts = localPartsForIso(input.nowIso);
+      const minuteOfDay = parts ? parts.hour * 60 + parts.minute : 12 * 60;
       const qFrom = policy.quietFromMinute ?? input.fallbackQuietFrom ?? null;
       const qUntil = policy.quietUntilMinute ?? input.fallbackQuietUntil ?? null;
       if (
@@ -225,7 +330,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly itemCount: number;
       readonly summary?: string;
     }): Promise<void> {
-      const ledger = await read();
+      const ledger = await readRaw();
       const next: StoredProactiveEditions = {
         ...ledger,
         editions: [
@@ -242,9 +347,13 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           : ledger.changes,
       };
       await write(next);
+      await clearPendingEdition();
     },
-    async projectBudget(nowIso: string): Promise<PavraProactiveBudget> {
-      const [ledger, policy] = await Promise.all([read(), this.loadPolicy()]);
+    async projectBudget(nowIso: string, convSequence?: number): Promise<PavraProactiveBudget> {
+      const [ledger, policy] = await Promise.all([
+        read(convSequence).catch(() => initial),
+        this.loadPolicy(),
+      ]);
       const todaySlug = localEditionDateSlug(nowIso);
       const todayCount = ledger.editions.filter(
         (e) => localEditionDateSlug(e.at) === todaySlug,

@@ -91,6 +91,8 @@ export const PavraRoutineChange = Schema.Union([
     action: Schema.Literal("save"),
     id: routineId,
     ...PavraRoutineSpec.fields,
+    // `undefined` (omitted by 2.16.0 clients) preserves an existing link; `null` explicitly unlinks.
+    goalId: Schema.optionalKey(Schema.NullOr(routineId)),
     confirmed: Schema.Literal(true),
   }),
   Schema.Struct({

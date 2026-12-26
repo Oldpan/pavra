@@ -32,8 +32,18 @@ import {
 } from "./feedBriefStore.ts";
 import { buildTasteSignalsBlock, feedTasteFile } from "./feedTasteStore.ts";
 import { conversationFile, pageForEditor, type Conversation } from "./journalStore.ts";
-import { readMemoryPaused, readPausedRanges } from "./memoryVersioning.ts";
-import { editionKindForDate, proactiveEditionsStore } from "./proactiveEditions.ts";
+import { filterExcludedMemoryLines, type ExclusionLookup } from "./memoryRedaction.ts";
+import {
+  buildExclusionLookup,
+  memoryVersionStore,
+  readMemoryPaused,
+  readPausedRanges,
+} from "./memoryVersioning.ts";
+import {
+  editionKindForDate,
+  proactiveEditionsStore,
+  type ParsedProactivePolicy,
+} from "./proactiveEditions.ts";
 import { fetchTopicNews } from "./topicNews.ts";
 import type { JournalWriter } from "./JournalWriter.ts";
 import type { PavraAssistant } from "./PavraAssistant.ts";
@@ -106,11 +116,28 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
   const scheduled = new Map<ThreadId, { key: string; at: number }>();
   const active = new Map<ThreadId, Deferred.Deferred<void>>();
   const regenerateRequested = new Set<ThreadId>();
+  const pendingFollowUpRegenerate = new Set<ThreadId>();
+  const briefChangedRegen = new Set<ThreadId>();
   const generating = new Set<ThreadId>();
   const requests = yield* Queue.sliding<void>(1);
-  const isGenerating = (id: ThreadId) => generating.has(id) || regenerateRequested.has(id);
-  const requestRegenerate = Effect.fnUntraced(function* (id: ThreadId) {
-    if (generating.has(id) || regenerateRequested.has(id)) return false;
+  const isGenerating = (id: ThreadId) =>
+    generating.has(id) || regenerateRequested.has(id) || pendingFollowUpRegenerate.has(id);
+  const requestRegenerate = Effect.fnUntraced(function* (
+    id: ThreadId,
+    options?: { readonly queueIfBusy?: boolean; readonly bypassCooldown?: boolean },
+  ) {
+    if (options?.bypassCooldown) {
+      briefChangedRegen.add(id);
+    }
+    if (generating.has(id)) {
+      if (options?.queueIfBusy) {
+        pendingFollowUpRegenerate.add(id);
+        yield* input.notify;
+        return true;
+      }
+      return false;
+    }
+    if (regenerateRequested.has(id)) return false;
     regenerateRequested.add(id);
     dirty.add(id);
     yield* input.notify;
@@ -235,12 +262,15 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
 
       // Atomically claim any pending manual regenerate request (install generating BEFORE clearing
       // regenerateRequested so there is zero gap in single-flight isGenerating(id) visibility).
-      const manualRegenerate = yield* lock(
+      const { manualRegenerate, bypassBriefCooldown } = yield* lock(
         Effect.sync(() => {
-          if (!regenerateRequested.has(id)) return false;
+          if (!regenerateRequested.has(id)) {
+            return { manualRegenerate: false, bypassBriefCooldown: false };
+          }
           generating.add(id);
           regenerateRequested.delete(id);
-          return true;
+          const bypass = briefChangedRegen.delete(id);
+          return { manualRegenerate: true, bypassBriefCooldown: bypass };
         }),
       );
       if (manualRegenerate) yield* input.notify;
@@ -273,8 +303,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         const tasteStore = feedTasteFile(stateDir, binding, id);
         const storedTaste = yield* file(tasteStore.read);
         const proactiveStore = proactiveEditionsStore(stateDir, binding, id);
+        const versionStore = memoryVersionStore(stateDir);
         const memoryPaused = yield* file(() => readMemoryPaused(stateDir, binding.id));
         const pausedRanges = yield* file(() => readPausedRanges(stateDir, binding.id));
+        // Fail closed on corrupt exclusions.json so forgotten exchanges never enter digest/Feed!
+        const initialExclusionsStore = yield* file(() => versionStore.readExclusions(binding.id));
+        const initialExclusions = buildExclusionLookup(initialExclusionsStore, id);
         const nowUtc = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(nowUtc);
         const nowIso = DateTime.formatIso(nowUtc);
@@ -298,6 +332,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             ? Date.parse(storedBrief.lastAttemptAt)
             : Number.NaN;
           if (
+            !bypassBriefCooldown &&
             Number.isFinite(lastAttemptMs) &&
             nowMs - lastAttemptMs < FEED_REGENERATE_COOLDOWN_MS
           ) {
@@ -312,10 +347,18 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           }
         }
 
+        const safeSavedExcerpts = workspace.saved
+          .map((entry) => filterExcludedMemoryLines(entry.text, initialExclusions).content.trim())
+          .filter(Boolean);
+        const activeGoalTitles = workspace.goals
+          .filter((g) => !g.completed)
+          .map((g) => filterExcludedMemoryLines(g.title, initialExclusions).content.trim())
+          .filter(Boolean)
+          .slice(0, 6);
         const guidance = buildFeedGuidanceBlock({
           feedBriefText: storedBrief.text,
           briefing: before.briefing,
-          savedExcerpts: workspace.saved.map((entry) => entry.text),
+          savedExcerpts: safeSavedExcerpts,
           tasteSignals: id === binding.threadId ? buildTasteSignalsBlock(storedTaste) : null,
         });
         const newsGuidance = buildNewsBriefGuidance(storedBrief.text);
@@ -324,6 +367,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             nowIso,
             urgent: false,
             manual: manualRegenerate,
+            convSequence: before.sequence,
           }),
         );
 
@@ -361,18 +405,37 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         const process =
           !!through &&
           (!before.processedAt || Date.parse(through) > Date.parse(before.processedAt));
-        const fresh = process ? eligibleExchanges(before, pairs, pausedRanges) : [];
-        const batch =
-          feedDeliveryAllowed || before.preferences.autoNotes
+        const fresh = process
+          ? eligibleExchanges(before, pairs, pausedRanges, initialExclusions)
+          : [];
+        // Muse 04 §4 strict separation:
+        // Stage 1 extracts private notes only (never emits Feed/Ideas from raw transcripts);
+        // Stage 2 generates editorial Feed & Ideas solely from anonymized taste themes + guidance.
+        const notesBatch =
+          before.preferences.autoNotes && fresh.length > 0
+            ? digestBatch(before, fresh, started - idleMs, null, {
+                notesOnly: true,
+                exclusions: initialExclusions,
+              })
+            : null;
+        const editorialBatch =
+          feedDeliveryAllowed && before.preferences.autoBriefs && fresh.length > 0
             ? digestBatch(before, fresh, started - idleMs, guidance, {
-                notesOnly: notesOnlyDueToCadence,
+                feedOnly: true,
+                activeGoalTitles,
+                exclusions: initialExclusions,
               })
             : null;
         const regenBatch =
-          manualRegenerate && !batch
-            ? regenerateDigestBatch(before, pairs, guidance, pausedRanges)
+          manualRegenerate && !editorialBatch
+            ? regenerateDigestBatch(before, pairs, guidance, pausedRanges, initialExclusions, {
+                activeGoalTitles,
+              })
             : null;
-        const deferred = !manualRegenerate && batch !== null && writerBudget === 0;
+        const deferred =
+          !manualRegenerate &&
+          (notesBatch !== null || editorialBatch !== null) &&
+          writerBudget === 0;
         const nextWake = Math.min(
           due.length > (topic ? 1 : 0) || deferred ? nowMs : Number.POSITIVE_INFINITY,
           before.topics.some((item) => item.enabled) && before.preferences.autoBriefs
@@ -414,8 +477,16 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         }
 
         const commit = (
-          options: { readonly digest?: boolean; readonly checkPaused?: boolean },
-          apply: (local: Conversation) => Conversation,
+          options: {
+            readonly digest?: boolean;
+            readonly checkPaused?: boolean;
+            readonly proactivePublish?: boolean;
+          },
+          apply: (
+            local: Conversation,
+            liveExclusions: ExclusionLookup,
+            livePolicy: ParsedProactivePolicy,
+          ) => Conversation,
         ) =>
           lock(
             Effect.gen(function* () {
@@ -425,20 +496,106 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 current.archived ||
                 (yield* Deferred.isDone(stop))
               )
-                return false;
+                return false as const;
               const latest = yield* file(localFile.read);
               if (options.digest || options.checkPaused) {
-                if (yield* file(() => readMemoryPaused(stateDir, binding.id))) return false;
+                if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+                  return false as const;
+                }
               }
               if (options.digest) {
                 const live = yield* threads.getThreadShell(id);
                 if (!live || stamp(live) !== key || latest.processedAt !== before.processedAt)
-                  return false;
+                  return false as const;
               }
-              const next = apply(latest);
+              // Re-read live exclusions and live cadence policy INSIDE the journal lock right
+              // before publication so mid-synthesis Forget or cadence tightening is never bypassed!
+              const liveExclusionsStore = yield* file(() =>
+                versionStore.readExclusions(binding.id),
+              );
+              const liveExclusions = buildExclusionLookup(liveExclusionsStore, id);
+              const commitNowIso = DateTime.formatIso(yield* DateTime.now);
+              let livePolicy = editionCheck.policy;
+              if (options.proactivePublish) {
+                const liveCadence = yield* file(() =>
+                  proactiveStore.canEmitEdition({
+                    nowIso: commitNowIso,
+                    urgent: false,
+                    manual: manualRegenerate,
+                    convSequence: latest.sequence,
+                  }),
+                );
+                livePolicy = liveCadence.policy;
+                if (!liveCadence.allowed) {
+                  return { next: latest, feedChanged: false, blockedByCadence: true } as const;
+                }
+              }
+              const next = apply(latest, liveExclusions, livePolicy);
               const feedChanged = didFeedOrIdeasChange(latest, next);
-              if (next !== latest) yield* input.saveLocal(next, localFile.write);
-              return { next, feedChanged } as const;
+              if (next === latest) {
+                return { next: latest, feedChanged: false, blockedByCadence: false } as const;
+              }
+
+              const priorFeedIds = new Set(latest.feed.map((item) => item.id));
+              const priorIdeaIds = new Set(latest.ideas.map((item) => item.id));
+              const addedFeedIds = next.feed
+                .filter((item) => !priorFeedIds.has(item.id))
+                .map((item) => item.id);
+              const addedIdeaIds = next.ideas
+                .filter((item) => !priorIdeaIds.has(item.id))
+                .map((item) => item.id);
+              const deliveredCount = addedFeedIds.length + addedIdeaIds.length;
+              const editionKind = manualRegenerate
+                ? ("adhoc" as const)
+                : editionKindForDate(commitNowIso);
+
+              if (options.proactivePublish && deliveredCount > 0) {
+                // Stage crash-recoverable edition accounting BEFORE committing conversation file so
+                // an accounting failure aborts publication and a crash after publish self-recovers!
+                yield* file(() =>
+                  proactiveStore.stagePendingEdition({
+                    expectedConvSequence: next.sequence,
+                    at: commitNowIso,
+                    kind: editionKind,
+                    urgent: false,
+                    itemCount: deliveredCount,
+                    summary: `${editionKind} edition (${deliveredCount} items)`,
+                  }),
+                );
+              }
+
+              yield* input.saveLocal(next, localFile.write);
+
+              if (options.proactivePublish && deliveredCount > 0) {
+                yield* file(() =>
+                  proactiveStore.recordEdition({
+                    at: commitNowIso,
+                    kind: editionKind,
+                    urgent: false,
+                    itemCount: deliveredCount,
+                    summary: `${editionKind} edition (${deliveredCount} items)`,
+                  }),
+                );
+                const latestTaste = yield* file(tasteStore.read);
+                const mergedKinds =
+                  addedFeedIds.length > 0
+                    ? [
+                        ...addedFeedIds.map((itemId) => ({ itemId, kind: editionKind })),
+                        ...latestTaste.editionKinds.filter((e) => !addedFeedIds.includes(e.itemId)),
+                      ].slice(0, 64)
+                    : latestTaste.editionKinds;
+                yield* file(() =>
+                  tasteStore.write({
+                    ...latestTaste,
+                    sequence: latestTaste.sequence + 1,
+                    editionKinds: mergedKinds,
+                    ...(addedIdeaIds.length > 0 ? { onboardingSeenRealIdeas: true } : {}),
+                    updatedAt: commitNowIso,
+                  }),
+                );
+                yield* input.notify;
+              }
+              return { next, feedChanged, blockedByCadence: false } as const;
             }),
           );
 
@@ -453,14 +610,19 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               Effect.orElseSucceed(() => null),
             );
             const checked = DateTime.formatIso(yield* DateTime.now);
-            const refreshed = yield* commit({}, (local) =>
+            const refreshed = yield* commit({ proactivePublish: true }, (local) =>
               finishTopic(local, topic.id, articles, checked),
             );
             if (!refreshed) return;
             if (refreshed.feedChanged) updatedAnything = true;
             // Public news synthesis strictly excludes private saved excerpts & chat guidance,
             // and is fenced on live memoryPaused state before model invocation AND commit.
-            if (!batch && (writerBudget > 0 || manualRegenerate) && articles?.length) {
+            if (
+              !refreshed.blockedByCadence &&
+              !editorialBatch &&
+              (writerBudget > 0 || manualRegenerate) &&
+              articles?.length
+            ) {
               const pausedNow = yield* file(() => readMemoryPaused(stateDir, binding.id));
               if (pausedNow) {
                 pausedMidFlight = true;
@@ -494,28 +656,63 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
               pausedMidFlight = true;
             } else {
-              if (batch && writerBudget > 0) writerBudget--;
-              const rawEntries = batch
-                ? yield* input.writer.write(binding.projectId, batch.prompt)
-                : null;
-              if (batch && rawEntries === null) modelUnavailable = true;
-              const digests = batch ? batch.match(rawEntries) : undefined;
-              const finishedAt = DateTime.formatIso(yield* DateTime.now);
-              const digestCommitted = yield* commit({ digest: true, checkPaused: true }, (local) =>
-                appendDigests(local, fresh, digests, through, finishedAt, {
-                  notesOnly: notesOnlyDueToCadence,
-                  ...(!manualRegenerate
-                    ? { maxFeedItems: editionCheck.policy.maxItemsPerEdition }
-                    : {}),
-                }),
+              // Stage 1: Private note extraction (never produces Feed/Ideas from raw chat text).
+              let noteDigests: ReturnType<NonNullable<typeof notesBatch>["match"]> | undefined;
+              if (notesBatch) {
+                if (writerBudget > 0) writerBudget--;
+                const rawNotes = yield* input.writer.write(binding.projectId, notesBatch.prompt);
+                if (rawNotes === null) modelUnavailable = true;
+                noteDigests = notesBatch.match(rawNotes);
+              }
+              const notesFinishedAt = DateTime.formatIso(yield* DateTime.now);
+              const notesCommitted = yield* commit(
+                { digest: true, checkPaused: true },
+                (local, liveExclusions) =>
+                  appendDigests(local, fresh, noteDigests, through, notesFinishedAt, {
+                    notesOnly: true,
+                    exclusions: liveExclusions,
+                  }),
               );
-              if (!digestCommitted) {
+              if (!notesCommitted) {
                 if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
                   pausedMidFlight = true;
                 }
                 return;
               }
-              if (digestCommitted.feedChanged) updatedAnything = true;
+
+              // Stage 2: Editorial Feed & Ideas synthesis from anonymized taste summary ONLY.
+              if (!notesOnlyDueToCadence && editorialBatch && !pausedMidFlight) {
+                if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+                  pausedMidFlight = true;
+                } else {
+                  const rawEditorial = yield* input.writer.write(
+                    binding.projectId,
+                    editorialBatch.prompt,
+                  );
+                  if (rawEditorial === null) modelUnavailable = true;
+                  const editorialDigests = editorialBatch.match(rawEditorial);
+                  const editorialFinishedAt = DateTime.formatIso(yield* DateTime.now);
+                  const editorialCommitted = yield* commit(
+                    { checkPaused: true, proactivePublish: true },
+                    (local, liveExclusions, livePolicy) =>
+                      appendDigests(local, fresh, editorialDigests, through, editorialFinishedAt, {
+                        feedOnly: true,
+                        editorialBoundary: true,
+                        exclusions: liveExclusions,
+                        ...(!manualRegenerate
+                          ? { maxTotalItems: livePolicy.maxItemsPerEdition }
+                          : {}),
+                      }),
+                  );
+                  if (!editorialCommitted) {
+                    if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+                      pausedMidFlight = true;
+                    }
+                    return;
+                  }
+                  if (editorialCommitted.feedChanged) updatedAnything = true;
+                }
+              }
             }
           } else if (!pausedMidFlight && manualRegenerate && regenBatch) {
             if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
@@ -527,10 +724,14 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               const finishedAt = DateTime.formatIso(yield* DateTime.now);
               const regenThrough =
                 before.processedAt ?? regenBatch.batch.at(-1)?.answer.updatedAt ?? finishedAt;
-              const committed = yield* commit({ checkPaused: true }, (local) =>
-                appendDigests(local, regenBatch.batch, digests, regenThrough, finishedAt, {
-                  feedOnly: true,
-                }),
+              const committed = yield* commit(
+                { checkPaused: true, proactivePublish: true },
+                (local, liveExclusions) =>
+                  appendDigests(local, regenBatch.batch, digests, regenThrough, finishedAt, {
+                    feedOnly: true,
+                    editorialBoundary: true,
+                    exclusions: liveExclusions,
+                  }),
               );
               if (committed) {
                 if (committed.feedChanged) updatedAnything = true;
@@ -538,49 +739,6 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 pausedMidFlight = true;
               }
             }
-          }
-
-          if (updatedAnything) {
-            // Serialize edition metadata + proactive budget updates strictly inside the shared
-            // journal lock against the latest tasteStore so user reactions/deletes are never
-            // clobbered, and notify subscribers after committing!
-            yield* lock(
-              Effect.gen(function* () {
-                const finishedAt = DateTime.formatIso(yield* DateTime.now);
-                const editionKind = manualRegenerate
-                  ? ("adhoc" as const)
-                  : editionKindForDate(new Date(finishedAt));
-                const latestConv = yield* file(localFile.read);
-                const priorIds = new Set(before.feed.map((item) => item.id));
-                const addedIds = latestConv.feed
-                  .filter((item) => !priorIds.has(item.id))
-                  .map((item) => item.id);
-                if (addedIds.length === 0) return;
-                const latestTaste = yield* file(tasteStore.read);
-                const mergedKinds = [
-                  ...addedIds.map((itemId) => ({ itemId, kind: editionKind })),
-                  ...latestTaste.editionKinds.filter((e) => !addedIds.includes(e.itemId)),
-                ].slice(0, 64);
-                yield* file(() =>
-                  tasteStore.write({
-                    ...latestTaste,
-                    sequence: latestTaste.sequence + 1,
-                    editionKinds: mergedKinds,
-                    updatedAt: finishedAt,
-                  }),
-                );
-                yield* file(() =>
-                  proactiveStore.recordEdition({
-                    at: finishedAt,
-                    kind: editionKind,
-                    urgent: false,
-                    itemCount: addedIds.length,
-                    summary: `${editionKind} edition (${addedIds.length} items)`,
-                  }),
-                );
-                yield* input.notify;
-              }),
-            ).pipe(Effect.ignore);
           }
 
           if (manualRegenerate) {
@@ -627,6 +785,11 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               }).pipe(Effect.ignore);
             }
             if (generating.delete(id)) {
+              if (pendingFollowUpRegenerate.delete(id)) {
+                regenerateRequested.add(id);
+                dirty.add(id);
+                yield* Queue.offer(requests, undefined);
+              }
               yield* input.notify;
             }
           }),

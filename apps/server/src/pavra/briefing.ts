@@ -90,8 +90,12 @@ export function validStoredBriefing(data: Conversation): boolean {
   return true;
 }
 
-export function projectBriefing(local: Conversation): PavraJournalBriefing {
-  const visibleIds = new Set([...local.feed, ...local.ideas].map((item) => item.id));
+export function projectBriefing(
+  local: Conversation,
+  projectedVisibleIds?: ReadonlySet<string>,
+): PavraJournalBriefing {
+  const visibleIds =
+    projectedVisibleIds ?? new Set([...local.feed, ...local.ideas].map((item) => item.id));
   const enabledTopics = new Set(
     local.topics.filter((topic) => topic.enabled).map((topic) => topic.id),
   );

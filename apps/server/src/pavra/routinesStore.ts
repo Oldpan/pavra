@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Routines live outside the agent's working directory with private atomic files.
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
   IsoDateTime,
@@ -194,8 +195,9 @@ export function routinesPaths(stateDir: string, bindingId: string) {
   const directory = NodePath.join(root, "routines");
   const file = NodePath.join(directory, `${bindingId}.json`);
   const goalLinksFile = NodePath.join(directory, `${bindingId}.goal-links.json`);
+  const goalLinksPendingFile = NodePath.join(directory, `${bindingId}.goal-links.pending.json`);
   const manualRunsFile = NodePath.join(directory, `${bindingId}.manual-runs.json`);
-  return { root, directory, file, goalLinksFile, manualRunsFile };
+  return { root, directory, file, goalLinksFile, goalLinksPendingFile, manualRunsFile };
 }
 
 const RoutineGoalLinkSchema = Schema.Struct({
@@ -212,17 +214,103 @@ const StoredRoutineGoalLinksSchema = Schema.Struct({
 });
 export type StoredRoutineGoalLinks = typeof StoredRoutineGoalLinksSchema.Type;
 
+const PendingRoutineGoalLinksSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  expectedRevisions: Schema.Record(ThreadId, NonNegativeInt),
+  removedThreadIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  links: StoredRoutineGoalLinksSchema,
+});
+
 const goalLinksJson = Schema.fromJsonString(StoredRoutineGoalLinksSchema);
 const decodeGoalLinks = Schema.decodeUnknownSync(goalLinksJson);
 const encodeGoalLinks = Schema.encodeSync(goalLinksJson);
+const pendingGoalLinksJson = Schema.fromJsonString(PendingRoutineGoalLinksSchema);
+const decodePendingGoalLinks = Schema.decodeUnknownSync(pendingGoalLinksJson);
+const encodePendingGoalLinks = Schema.encodeSync(pendingGoalLinksJson);
 
-export function defaultRoutineGoalLinks(bindingId: string): StoredRoutineGoalLinks {
+function defaultRoutineGoalLinks(bindingId: string): StoredRoutineGoalLinks {
   return { version: 1, bindingId, routines: [], proposals: [] };
 }
 
 export function routineGoalLinksStore(stateDir: string) {
-  async function read(binding: Pick<Binding, "id">): Promise<StoredRoutineGoalLinks> {
+  async function clearPending(binding: Pick<Binding, "id">): Promise<void> {
     const paths = routinesPaths(stateDir, binding.id);
+    await NodeFSP.rm(paths.goalLinksPendingFile, { force: true }).catch(() => {});
+  }
+
+  async function stagePending(
+    binding: Pick<Binding, "id">,
+    input: {
+      readonly expectedRevisions: Readonly<Record<ThreadId, number>>;
+      readonly removedThreadIds?: readonly ThreadId[];
+      readonly links: StoredRoutineGoalLinks;
+    },
+  ): Promise<void> {
+    if (input.links.bindingId !== binding.id) throw invalidFile();
+    const raw = encodePendingGoalLinks({
+      version: 1,
+      bindingId: binding.id,
+      expectedRevisions: input.expectedRevisions,
+      ...(input.removedThreadIds?.length ? { removedThreadIds: input.removedThreadIds } : {}),
+      links: input.links,
+    });
+    if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.goalLinksPendingFile, raw, { syncDir: true });
+  }
+
+  async function write(binding: Pick<Binding, "id">, data: StoredRoutineGoalLinks): Promise<void> {
+    if (data.bindingId !== binding.id) throw invalidFile();
+    const raw = encodeGoalLinks(data);
+    if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.goalLinksFile, raw, { syncDir: true });
+  }
+
+  async function read(
+    binding: Pick<Binding, "id">,
+    stored?: StoredRoutines,
+  ): Promise<StoredRoutineGoalLinks> {
+    const paths = routinesPaths(stateDir, binding.id);
+    // Recover any interrupted two-phase goal-links commit against the committed routine ledger.
+    if (stored) {
+      try {
+        await ensureLocalDirectory(paths.root);
+        await ensureLocalDirectory(paths.directory);
+        const pendingRaw = await readPrivateFile(paths.goalLinksPendingFile, {
+          maxBytes: 256 * 1024,
+          privateMode: true,
+        });
+        const pending = decodePendingGoalLinks(pendingRaw);
+        if (pending.bindingId === binding.id) {
+          const revisionsMet = Object.entries(pending.expectedRevisions).every(
+            ([tid, rev]) => (stored.revisions[tid as ThreadId] ?? 0) >= rev,
+          );
+          const removalsMet =
+            !pending.removedThreadIds ||
+            pending.removedThreadIds.every(
+              (tid) =>
+                !stored.routines.some((r) => r.threadId === tid) &&
+                !stored.proposals.some((p) => p.threadId === tid),
+            );
+          if (revisionsMet && removalsMet) {
+            await write(binding, pending.links);
+            await clearPending(binding);
+            return pending.links;
+          }
+          await clearPending(binding);
+        }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) {
+          await clearPending(binding);
+        }
+      }
+    }
     try {
       await ensureLocalDirectory(paths.root);
       await ensureLocalDirectory(paths.directory);
@@ -239,17 +327,7 @@ export function routineGoalLinksStore(stateDir: string) {
     }
   }
 
-  async function write(binding: Pick<Binding, "id">, data: StoredRoutineGoalLinks): Promise<void> {
-    if (data.bindingId !== binding.id) throw invalidFile();
-    const raw = encodeGoalLinks(data);
-    if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
-    const paths = routinesPaths(stateDir, binding.id);
-    await ensureLocalDirectory(paths.root, true);
-    await ensureLocalDirectory(paths.directory, true);
-    await replacePrivateFile(paths.goalLinksFile, raw, { syncDir: true });
-  }
-
-  return { read, write };
+  return { read, write, stagePending, clearPending };
 }
 
 export const PendingManualRunSchema = Schema.Struct({

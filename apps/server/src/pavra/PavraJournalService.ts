@@ -42,6 +42,7 @@ import {
   feedTasteFile,
   isGettingStartedSeedId,
 } from "./feedTasteStore.ts";
+import { pruneBriefing } from "./briefing.ts";
 import { changeJournal } from "./journalChanges.ts";
 import { completedExchanges, reconcileSources } from "./journalDigest.ts";
 import { readMemoryPaused } from "./memoryVersioning.ts";
@@ -155,7 +156,9 @@ export const make = Effect.gen(function* () {
             const now = yield* DateTime.now;
             const nowMs = DateTime.toEpochMillis(now);
             const nowIso = DateTime.formatIso(now);
-            const proactiveBudget = yield* files(() => proactiveStore.projectBudget(nowIso));
+            const proactiveBudget = yield* files(() =>
+              proactiveStore.projectBudget(nowIso, local.sequence),
+            );
             return journalView(
               reconcileSources(local, current, owned, nowMs),
               common,
@@ -197,9 +200,12 @@ export const make = Effect.gen(function* () {
     if (change.action === "setFeedBrief") {
       const normalized = change.text.trim();
       if (normalized === brief.text) return;
-      // Trigger automatic regeneration on any substantive edit (including same-length topic swaps!),
-      // not only length-delta changes.
-      const substantialChange = normalized.length >= 12;
+      // Detect substantive edits across CJK (2+ chars) and Latin/other scripts (4+ alnum chars),
+      // including same-length topic swaps like "只看金融新闻" -> "只看科技新闻".
+      const substantialChange =
+        /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,}/u.test(
+          normalized,
+        ) || normalized.replace(/[^\p{L}\p{N}]+/gu, "").length >= 4;
       yield* Effect.uninterruptible(
         files(() =>
           briefStore.write({
@@ -214,8 +220,12 @@ export const make = Effect.gen(function* () {
         const lastAttemptMs = brief.lastAttemptAt ? Date.parse(brief.lastAttemptAt) : Number.NaN;
         const inCooldown =
           Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < FEED_REGENERATE_COOLDOWN_MS;
-        if (!paused && !inCooldown) {
-          yield* schedule.requestRegenerate(threadId);
+        if (!paused && (!inCooldown || schedule.isGenerating(threadId))) {
+          // Queue a follow-up regen if one is already in-flight so mid-generation edits are never dropped.
+          yield* schedule.requestRegenerate(threadId, {
+            queueIfBusy: true,
+            bypassCooldown: true,
+          });
         }
       }
       return;
@@ -250,16 +260,27 @@ export const make = Effect.gen(function* () {
           nowIso,
         );
       } else if (change.action === "deleteFeedItem") {
+        const deletingRealIdea = local.ideas.some((row) => row.id === change.itemId);
         nextTaste = applyFeedTasteUpdate(
           taste,
           { action: "deleteFeedItem", itemId: change.itemId },
           nowIso,
         );
-        // Also remove from local.feed / local.ideas and mark ignored so deleted items never reappear.
+        if (deletingRealIdea) {
+          nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
+        }
+        // Remove from local.feed/local.ideas, mark ignored, and prune any mirrored briefing signals
+        // so deleted items' negative signals cannot persist in future generation guidance.
         const inLocal =
           local.feed.some((row) => row.id === change.itemId) ||
-          local.ideas.some((row) => row.id === change.itemId);
+          deletingRealIdea ||
+          (local.briefing?.feedback.some((fb) => fb.itemId === change.itemId) ?? false) ||
+          (local.briefing?.signals?.some((sig) => sig.itemId === change.itemId) ?? false);
         if (inLocal) {
+          const prunedBriefing = pruneBriefing(local.briefing, {
+            removeItemIds: new Set([change.itemId]),
+            nowMs,
+          });
           const nextLocal: Conversation = {
             ...local,
             sequence: local.sequence + 1,
@@ -270,6 +291,7 @@ export const make = Effect.gen(function* () {
               0,
               256,
             ),
+            ...(prunedBriefing !== undefined ? { briefing: prunedBriefing } : {}),
           };
           yield* saveLocal(nextLocal, localFile.write);
         }
@@ -306,6 +328,15 @@ export const make = Effect.gen(function* () {
           if (next && next.local !== local) {
             yield* saveLocal(next.local, localFile.write);
           }
+          const prevMirrored = nextTaste.mirroredIdeaFeedbackIds ?? [];
+          nextTaste = {
+            ...nextTaste,
+            onboardingSeenRealIdeas: true,
+            mirroredIdeaFeedbackIds: [
+              change.itemId,
+              ...prevMirrored.filter((id) => id !== change.itemId),
+            ].slice(0, 256),
+          };
         }
       } else if (change.action === "activateIdea") {
         nextTaste = applyFeedTasteUpdate(
@@ -314,20 +345,24 @@ export const make = Effect.gen(function* () {
           nowIso,
         );
       } else if (change.action === "resetIdeas") {
+        // Purge ALL mirrored Idea feedback/signals — including items deleted or aged out of
+        // `local.ideas` — using `mirroredIdeaFeedbackIds` + `taste.ideaFeedback` + `local.ideas`.
+        const allIdeaSignalIds = new Set<string>([
+          ...local.ideas.map((row) => row.id),
+          ...taste.ideaFeedback.map((fb) => fb.itemId),
+          ...(taste.mirroredIdeaFeedbackIds ?? []),
+        ]);
         nextTaste = applyFeedTasteUpdate(taste, { action: "resetIdeas" }, nowIso);
-        // Also clear mirrored idea feedback/signals (`irrelevant`/`repetitive`) in `local.briefing`
-        // so resetting ideas genuinely restores previously hidden real ideas too!
-        const localIdeaIds = new Set(local.ideas.map((row) => row.id));
-        if (local.briefing && localIdeaIds.size > 0) {
+        if (local.briefing && allIdeaSignalIds.size > 0) {
           const nextFeedback = local.briefing.feedback.filter(
             (fb) =>
               !(
-                localIdeaIds.has(fb.itemId) &&
+                allIdeaSignalIds.has(fb.itemId) &&
                 (fb.kind === "irrelevant" || fb.kind === "repetitive")
               ),
           );
           const nextSignals = (local.briefing.signals ?? []).filter(
-            (sig) => !localIdeaIds.has(sig.itemId),
+            (sig) => !allIdeaSignalIds.has(sig.itemId),
           );
           if (
             nextFeedback.length !== local.briefing.feedback.length ||
@@ -352,35 +387,42 @@ export const make = Effect.gen(function* () {
       );
       return;
     }
-    // Support legacy clients issuing `dismiss` or `briefFeedback` against Getting Started seeds.
+    // Support legacy clients issuing `dismiss` or `briefFeedback` (later/undo/irrelevant/repetitive/useful)
+    // against Getting Started seeds while preserving exact legacy briefing semantics!
     if (
       isMainChat &&
-      (change.action === "dismiss" || change.action === "briefFeedback") &&
+      change.action === "dismiss" &&
       isGettingStartedSeedId(caller.binding.id, threadId, change.itemId)
     ) {
-      const nextTaste =
-        change.action === "dismiss"
-          ? applyFeedTasteUpdate(taste, { action: "deleteFeedItem", itemId: change.itemId }, nowIso)
-          : applyFeedTasteUpdate(
-              taste,
-              {
-                action: "ideaFeedback",
-                itemId: change.itemId,
-                reason:
-                  change.kind === "repetitive"
-                    ? "too_repetitive"
-                    : change.kind === "later"
-                      ? "not_right_now"
-                      : "not_relevant",
-              },
-              nowIso,
-            );
+      const nextTaste = applyFeedTasteUpdate(
+        taste,
+        { action: "deleteFeedItem", itemId: change.itemId },
+        nowIso,
+      );
+      const prunedBriefing = pruneBriefing(local.briefing, {
+        removeItemIds: new Set([change.itemId]),
+        nowMs,
+      });
+      if (prunedBriefing !== local.briefing) {
+        yield* saveLocal(
+          {
+            ...local,
+            sequence: local.sequence + 1,
+            ...(prunedBriefing !== undefined ? { briefing: prunedBriefing } : {}),
+          },
+          localFile.write,
+        );
+      }
       yield* Effect.uninterruptible(
         files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
       );
       return;
     }
     let visible = local;
+    const isSeedBriefFeedback =
+      isMainChat &&
+      change.action === "briefFeedback" &&
+      isGettingStartedSeedId(caller.binding.id, threadId, change.itemId);
     if (
       change.action === "acknowledge" ||
       change.action === "dismiss" ||
@@ -395,16 +437,63 @@ export const make = Effect.gen(function* () {
         Option.getOrElse(owned, () => emptyTasks),
         nowMs,
       );
-      if (change.action === "briefRead" && isMainChat && visible.ideas.length === 0) {
+      if (
+        (change.action === "briefRead" || isSeedBriefFeedback) &&
+        isMainChat &&
+        visible.ideas.length === 0
+      ) {
         const seeds = buildGettingStartedIdeas(caller.binding.id, threadId);
         visible = { ...visible, ideas: [...visible.ideas, ...seeds] };
       }
     }
+    const dismissingRealIdea =
+      change.action === "dismiss" && local.ideas.some((row) => row.id === change.itemId);
     const next = changeJournal(local, common, change, nowIso, yield* random.uuidV4(), visible);
     if (!next) return yield* invalid();
     if (local !== next.local) {
       yield* saveLocal(next.local, localFile.write);
       yield* schedule.invalidate(threadId, change);
+    }
+    if (isSeedBriefFeedback) {
+      const seedId = change.itemId;
+      const curDismissed = taste.onboardingDismissedSeedIds ?? [];
+      let nextTaste = taste;
+      if (change.kind === "undo") {
+        nextTaste = {
+          ...taste,
+          sequence: taste.sequence + 1,
+          onboardingDismissedSeedIds: curDismissed.filter((id) => id !== seedId),
+          ideaFeedback: taste.ideaFeedback.filter((fb) => fb.itemId !== seedId),
+          deletedIds: taste.deletedIds.filter((id) => id !== seedId),
+          updatedAt: nowIso,
+        };
+      } else if (change.kind === "irrelevant" || change.kind === "repetitive") {
+        nextTaste = {
+          ...taste,
+          sequence: taste.sequence + 1,
+          onboardingDismissedSeedIds: [seedId, ...curDismissed.filter((id) => id !== seedId)].slice(
+            0,
+            16,
+          ),
+          updatedAt: nowIso,
+        };
+      }
+      if (nextTaste !== taste) {
+        yield* Effect.uninterruptible(
+          files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
+        );
+      }
+    } else if (dismissingRealIdea && !taste.onboardingSeenRealIdeas) {
+      yield* Effect.uninterruptible(
+        files(() =>
+          tasteStore.write({
+            ...taste,
+            sequence: taste.sequence + 1,
+            onboardingSeenRealIdeas: true,
+            updatedAt: nowIso,
+          }),
+        ).pipe(Effect.andThen(notify)),
+      );
     }
     if (common !== next.common) {
       yield* Effect.uninterruptible(
@@ -522,13 +611,24 @@ export const make = Effect.gen(function* () {
     request: JournalForgetRequest,
   ) {
     // Revalidate all expected journal & shared sequences under the shared journal lock BEFORE mutating.
+    const allThreadIds = new Set<ThreadId>([
+      ...request.privateNotesByThread.keys(),
+      ...(request.feedItemsByThread?.keys() ?? []),
+      ...(request.ideaItemsByThread?.keys() ?? []),
+    ]);
     const verifiedConvs: Array<{
+      readonly convThreadId: ThreadId;
       readonly file: ReturnType<typeof conversationFile>;
       readonly conv: Conversation;
       readonly noteIds: ReadonlySet<string>;
+      readonly feedIds: ReadonlySet<string>;
+      readonly ideaIds: ReadonlySet<string>;
     }> = [];
-    for (const [convThreadId, noteIds] of request.privateNotesByThread) {
-      if (noteIds.size === 0) continue;
+    for (const convThreadId of allThreadIds) {
+      const noteIds = request.privateNotesByThread.get(convThreadId) ?? new Set<string>();
+      const feedIds = request.feedItemsByThread?.get(convThreadId) ?? new Set<string>();
+      const ideaIds = request.ideaItemsByThread?.get(convThreadId) ?? new Set<string>();
+      if (noteIds.size === 0 && feedIds.size === 0 && ideaIds.size === 0) continue;
       const convFile = conversationFile(stateDir, binding, convThreadId);
       const conv = yield* files(convFile.read);
       const expectedSeq = request.expectedJournalSequences[convThreadId];
@@ -537,7 +637,7 @@ export const make = Effect.gen(function* () {
           message: "Private notes changed since preview. Refresh the forget preview and try again.",
         });
       }
-      verifiedConvs.push({ file: convFile, conv, noteIds });
+      verifiedConvs.push({ convThreadId, file: convFile, conv, noteIds, feedIds, ideaIds });
     }
 
     let commonToWrite: {
@@ -556,26 +656,58 @@ export const make = Effect.gen(function* () {
       commonToWrite = { file: commonFile, common };
     }
 
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
     let removedPrivateNotes = 0;
-    for (const { file: convFile, conv, noteIds } of verifiedConvs) {
-      const kept = conv.notes.filter((n) => !noteIds.has(n.id));
-      const dropped = conv.notes.length - kept.length;
-      if (dropped > 0) {
-        removedPrivateNotes += dropped;
+    for (const { convThreadId, file: convFile, conv, noteIds, feedIds, ideaIds } of verifiedConvs) {
+      const keptNotes = conv.notes.filter((n) => !noteIds.has(n.id));
+      const keptFeed = conv.feed.filter((f) => !feedIds.has(f.id));
+      const keptIdeas = conv.ideas.filter((i) => !ideaIds.has(i.id));
+      const droppedNotes = conv.notes.length - keptNotes.length;
+      const droppedFeed = conv.feed.length - keptFeed.length;
+      const droppedIdeas = conv.ideas.length - keptIdeas.length;
+      const totalDropped = droppedNotes + droppedFeed + droppedIdeas;
+      if (totalDropped > 0) {
+        removedPrivateNotes += totalDropped;
+        const removedDerivedIds = new Set<string>([...feedIds, ...ideaIds]);
+        const allIgnoredIds = [...noteIds, ...feedIds, ...ideaIds];
         const ignored = [
-          ...Array.from(noteIds),
-          ...conv.ignored.filter((id) => !noteIds.has(id)),
+          ...allIgnoredIds,
+          ...conv.ignored.filter((id) => !allIgnoredIds.includes(id)),
         ].slice(0, 256);
+        const prunedBriefing =
+          removedDerivedIds.size > 0
+            ? pruneBriefing(conv.briefing, { removeItemIds: removedDerivedIds })
+            : conv.briefing;
         yield* Effect.uninterruptible(
           files(() =>
             convFile.write({
               ...conv,
               sequence: conv.sequence + 1,
-              notes: kept,
+              notes: keptNotes,
+              feed: keptFeed,
+              ideas: keptIdeas,
+              reminders: conv.reminders.filter((id) => !feedIds.has(id)),
               ignored,
+              ...(prunedBriefing !== undefined ? { briefing: prunedBriefing } : {}),
             }),
           ),
         );
+        if (removedDerivedIds.size > 0) {
+          const tStore = feedTasteFile(stateDir, binding, convThreadId);
+          const curTaste = yield* files(tStore.read);
+          let nextTaste = curTaste;
+          for (const removedId of removedDerivedIds) {
+            nextTaste = applyFeedTasteUpdate(
+              nextTaste,
+              { action: "deleteFeedItem", itemId: removedId },
+              nowIso,
+            );
+          }
+          if (droppedIdeas > 0) {
+            nextTaste = { ...nextTaste, onboardingSeenRealIdeas: true };
+          }
+          yield* Effect.uninterruptible(files(() => tStore.write(nextTaste)));
+        }
       }
     }
 

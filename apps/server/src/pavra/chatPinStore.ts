@@ -33,6 +33,15 @@ function defaultPins(bindingId: string): StoredChatPins {
   return { version: 1, bindingId, pinnedThreadIds: [], deletedThreadIds: [] };
 }
 
+function canonicalThreadKey(threadId: ThreadId): ThreadId {
+  return ThreadId.make(threadId.toLowerCase());
+}
+
+export function isDeletedSideChat(pins: StoredChatPins, threadId: ThreadId): boolean {
+  const needle = threadId.toLowerCase();
+  return pins.deletedThreadIds.some((id) => id.toLowerCase() === needle);
+}
+
 export function chatPinStore(stateDir: string) {
   const pavraRoot = NodePath.join(stateDir, "pavra");
   const pinsRoot = NodePath.join(pavraRoot, "chat-pins");
@@ -81,22 +90,24 @@ export function chatPinStore(stateDir: string) {
       beforeThreadId?: ThreadId | null,
     ): Promise<boolean> {
       const current = await read(bindingId);
-      const without = current.pinnedThreadIds.filter((id) => id !== targetThreadId);
+      const canonical = canonicalThreadKey(targetThreadId);
+      const without = current.pinnedThreadIds.filter((id) => id.toLowerCase() !== canonical);
       let nextPins: ThreadId[];
       if (!pinned) {
         if (without.length === current.pinnedThreadIds.length) return false;
         nextPins = without;
       } else if (beforeThreadId) {
-        const idx = without.indexOf(beforeThreadId);
+        const beforeCanonical = canonicalThreadKey(beforeThreadId);
+        const idx = without.findIndex((id) => id.toLowerCase() === beforeCanonical);
         if (idx >= 0) {
-          nextPins = [...without.slice(0, idx), targetThreadId, ...without.slice(idx)];
+          nextPins = [...without.slice(0, idx), canonical, ...without.slice(idx)];
         } else {
-          nextPins = [targetThreadId, ...without];
+          nextPins = [canonical, ...without];
         }
       } else if (beforeThreadId === null) {
-        nextPins = [...without, targetThreadId];
+        nextPins = [...without, canonical];
       } else {
-        nextPins = [targetThreadId, ...without];
+        nextPins = [canonical, ...without];
       }
       nextPins = nextPins.slice(0, MAX_PINS);
       if (
@@ -110,18 +121,19 @@ export function chatPinStore(stateDir: string) {
     },
     async markDeleted(bindingId: string, targetThreadId: ThreadId): Promise<void> {
       const current = await read(bindingId);
-      const pinnedThreadIds = current.pinnedThreadIds.filter((id) => id !== targetThreadId);
-      if (
-        !current.deletedThreadIds.includes(targetThreadId) &&
-        current.deletedThreadIds.length >= MAX_DELETED
-      ) {
+      const canonical = canonicalThreadKey(targetThreadId);
+      const pinnedThreadIds = current.pinnedThreadIds.filter(
+        (id) => id.toLowerCase() !== canonical,
+      );
+      const alreadyDeleted = current.deletedThreadIds.some((id) => id.toLowerCase() === canonical);
+      if (!alreadyDeleted && current.deletedThreadIds.length >= MAX_DELETED) {
         throw new AssistantFileError({
           message: "Deleted chat tombstone limit reached.",
         });
       }
       const deletedThreadIds = [
-        targetThreadId,
-        ...current.deletedThreadIds.filter((id) => id !== targetThreadId),
+        canonical,
+        ...current.deletedThreadIds.filter((id) => id.toLowerCase() !== canonical),
       ];
       await write({ ...current, pinnedThreadIds, deletedThreadIds });
     },

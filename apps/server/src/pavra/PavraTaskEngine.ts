@@ -122,7 +122,6 @@ import {
 } from "./taskFencingStore.ts";
 import {
   buildTaskHandoffModeMap,
-  defaultTaskHandoffState,
   formatBatchedHandoffMessage,
   isResultKeyBufferedOrInFlight,
   MAX_PENDING_BATCH,
@@ -1263,27 +1262,19 @@ export const make = Effect.gen(function* () {
     } as const;
   });
 
+  // Returns `null` on transient preference read failure rather than reusing stale cached state or
+  // synthesizing `"silent"`, so delivery defers cleanly without dropping unsettled receipts.
   const readHandoffState = (bindingId: string) =>
     Effect.tryPromise({
       try: () => handoffStorage.read(bindingId),
-      catch: (cause) => cause,
+      catch: () => failed("Handoff preferences unavailable."),
     }).pipe(
-      Effect.catch(() => {
-        // Fail closed on corrupted handoff config: never downgrade a user's `silent` preference
-        // into noisy `immediate` deliveries. Reuse last valid cached state or default to silent.
-        if (cachedHandoffState && cachedHandoffState.bindingId === bindingId) {
-          return Effect.succeed(cachedHandoffState);
-        }
-        return Effect.succeed({
-          ...defaultTaskHandoffState(bindingId),
-          defaultHandoffMode: "silent" as const,
-        });
-      }),
       Effect.tap((state) =>
         Effect.sync(() => {
           cachedHandoffState = state;
         }),
       ),
+      Effect.orElseSucceed(() => null),
     );
 
   const flushPendingBatchesForBinding = Effect.fnUntraced(function* (
@@ -1291,7 +1282,9 @@ export const make = Effect.gen(function* () {
     ledger: Ledger,
     nowMs: number,
   ) {
-    let state = yield* readHandoffState(bindingId);
+    const loadedState = yield* readHandoffState(bindingId);
+    if (!loadedState) return;
+    let state = loadedState;
     const nowIsoStr = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
 
     // 1. Reconcile any un-returned outbox rows that were already durably buffered/in-flight
@@ -1403,6 +1396,11 @@ export const make = Effect.gen(function* () {
     const resultKey = personalTurnDeliveryKey(row.id, row.activeRequestKey, row.turnSeq);
     const binding = yield* assistant.resolve("personal").pipe(Effect.option);
     const handoffState = Option.isSome(binding) ? yield* readHandoffState(binding.value.id) : null;
+    if (Option.isSome(binding) && handoffState === null) {
+      // Transient preference read failure: defer delivery and keep the unsettled receipt intact
+      // rather than dropping it silently or falling back to a stale cached mode.
+      return;
+    }
 
     // Crash recovery guard: if this exact completion was already durably buffered or sealed
     // before a crash prior to marking ledger.returned, reconcile without re-delivering individually.
@@ -1488,6 +1486,8 @@ export const make = Effect.gen(function* () {
           }
           return;
         }
+        // Transient batch storage failure: defer rather than firing an unwanted immediate turn.
+        return;
       }
     }
 

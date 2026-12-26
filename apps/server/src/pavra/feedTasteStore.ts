@@ -60,6 +60,11 @@ const StoredFeedTasteSchema = Schema.Struct({
     ).check(Schema.isMaxLength(128)),
   ),
   gettingStartedDismissed: Schema.Boolean,
+  // Dedicated onboarding lifecycle state independent of the bounded 256-item `deletedIds` list.
+  onboardingDismissedSeedIds: Schema.optionalKey(Schema.Array(key).check(Schema.isMaxLength(16))),
+  onboardingSeenRealIdeas: Schema.optionalKey(Schema.Boolean),
+  // Tracks every Idea itemId mirrored into `local.briefing` so delete/reset purges aged-out signals too.
+  mirroredIdeaFeedbackIds: Schema.optionalKey(Schema.Array(key).check(Schema.isMaxLength(256))),
   editionKinds: Schema.Array(
     Schema.Struct({
       itemId: key,
@@ -132,7 +137,7 @@ export function feedTasteFile(stateDir: string, binding: Binding, threadId: Thre
   };
 }
 
-export function extractPositiveTasteTerms(text: string): readonly string[] {
+function extractPositiveTasteTerms(text: string): readonly string[] {
   const clean = stripSensitiveInput(text).toLowerCase();
   const terms: string[] = [];
   const seen = new Set<string>();
@@ -216,20 +221,33 @@ export function applyFeedTasteUpdate(
       };
     }
     case "deleteFeedItem": {
-      const deletedIds = [
-        update.itemId,
-        ...current.deletedIds.filter((id) => id !== update.itemId),
-      ].slice(0, 256);
+      const isSeed = isGettingStartedSeedId(current.bindingId, current.threadId, update.itemId);
+      const deletedIds = isSeed
+        ? current.deletedIds
+        : [update.itemId, ...current.deletedIds.filter((id) => id !== update.itemId)].slice(0, 256);
+      const onboardingDismissedSeedIds = isSeed
+        ? [
+            update.itemId,
+            ...(current.onboardingDismissedSeedIds ?? []).filter((id) => id !== update.itemId),
+          ].slice(0, 16)
+        : current.onboardingDismissedSeedIds;
       const lovedIds = current.lovedIds.filter((id) => id !== update.itemId);
       const customOrderIds = current.customOrderIds.filter((id) => id !== update.itemId);
+      const ideaFeedback = current.ideaFeedback.filter((row) => row.itemId !== update.itemId);
+      const mirroredIdeaFeedbackIds = (current.mirroredIdeaFeedbackIds ?? []).filter(
+        (id) => id !== update.itemId,
+      );
       const nextLovedTerms = existingLovedTerms.filter((row) => row.itemId !== update.itemId);
       const tasteTerms = recomputeTasteTerms(lovedIds, nextLovedTerms);
       return {
         ...current,
         sequence: current.sequence + 1,
         deletedIds,
+        ...(onboardingDismissedSeedIds !== undefined ? { onboardingDismissedSeedIds } : {}),
         lovedIds,
         customOrderIds,
+        ideaFeedback,
+        ...(current.mirroredIdeaFeedbackIds !== undefined ? { mirroredIdeaFeedbackIds } : {}),
         tasteTerms,
         lovedTermsByItem: nextLovedTerms,
         updatedAt: nowIso,
@@ -291,6 +309,9 @@ export function applyFeedTasteUpdate(
         ideaFeedback: [],
         activatedIdeas: [],
         gettingStartedDismissed: false,
+        onboardingDismissedSeedIds: [],
+        onboardingSeenRealIdeas: false,
+        mirroredIdeaFeedbackIds: [],
         updatedAt: nowIso,
       };
     }
@@ -446,6 +467,7 @@ export function projectMuseFeedAndIdeas(input: {
 } {
   const lovedSet = new Set(input.taste.lovedIds);
   const deletedSet = new Set([...input.taste.deletedIds, ...input.ignored]);
+  const onboardingDismissedSet = new Set(input.taste.onboardingDismissedSeedIds ?? []);
   const hiddenIdeaSet = new Set(input.taste.ideaFeedback.map((fb) => fb.itemId));
   const activatedSet = new Set(input.taste.activatedIdeas.map((a) => a.itemId));
   const editionMap = new Map(input.taste.editionKinds.map((e) => [e.itemId, e.kind]));
@@ -453,13 +475,17 @@ export function projectMuseFeedAndIdeas(input: {
   const enrichItem = (item: PavraJournalItem, isIdea: boolean): PavraJournalItem => {
     const { kicker, emoji } = defaultKicker(item);
     const editionKind = item.editionKind ?? editionMap.get(item.id);
+    const isSyntheticEdition =
+      item.source.kind === "message" && item.source.messageId.startsWith("pavra-edition:");
     const origin =
       item.origin ??
-      (item.source.kind === "news"
-        ? "news"
-        : item.source.kind === "task"
-          ? "task"
-          : "conversation");
+      (isSyntheticEdition
+        ? "edition"
+        : item.source.kind === "news"
+          ? "news"
+          : item.source.kind === "task"
+            ? "task"
+            : "conversation");
     return {
       ...item,
       kicker: item.kicker ?? kicker,
@@ -500,11 +526,19 @@ export function projectMuseFeedAndIdeas(input: {
     (item) => !deletedSet.has(item.id) && !hiddenIdeaSet.has(item.id),
   );
 
-  // Provide zero-user-data Muse Getting Started ideas ONLY when no real ideas exist yet
-  // (never resurrect onboarding cards just because the user dismissed/hid all real ideas!).
-  if (input.isMainChat && input.ideas.length === 0 && !input.taste.gettingStartedDismissed) {
+  // Provide zero-user-data Muse Getting Started ideas ONLY when no real ideas have ever been
+  // generated/deleted in this lifecycle (deleting the final real Idea never resurrects seeds!).
+  if (
+    input.isMainChat &&
+    input.ideas.length === 0 &&
+    !input.taste.gettingStartedDismissed &&
+    !input.taste.onboardingSeenRealIdeas
+  ) {
     const seeds = buildGettingStartedIdeas(input.bindingId, input.threadId).filter(
-      (item) => !deletedSet.has(item.id) && !hiddenIdeaSet.has(item.id),
+      (item) =>
+        !deletedSet.has(item.id) &&
+        !onboardingDismissedSet.has(item.id) &&
+        !hiddenIdeaSet.has(item.id),
     );
     ideasRaw = seeds;
   }

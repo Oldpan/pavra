@@ -3,12 +3,14 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PavraMemoryForgetPlan } from "@t3tools/contracts/pavraMemory";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -30,6 +32,7 @@ import {
   getScopedMemoryRef,
   normalizeRerankScores,
   searchScopedMemory,
+  testRetrievalEndpoints,
   type RetrievalFetch,
 } from "./memoryRetrieval.ts";
 import {
@@ -41,6 +44,7 @@ import {
   readAssistantLibraryFile,
   saveStandingIdentityFile,
   writeAssistantLibraryFile,
+  writeDreamReflectionFiles,
 } from "./memoryStandingFiles.ts";
 import {
   buildExclusionLookup,
@@ -52,6 +56,8 @@ import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraMemoryService from "./PavraMemoryService.ts";
 import { taskKey } from "./taskLedger.ts";
 import { assistantTurnContext } from "./turnContext.ts";
+
+const decodeForgetPlan = Schema.decodeUnknownSync(PavraMemoryForgetPlan);
 
 describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Files", () => {
   it.effect(
@@ -960,7 +966,6 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                   threadId: sideA,
                   title: "Side Chat A",
                   spaceId: null,
-                  createdAt: nowIso,
                   updatedAt: nowIso,
                   archived: false,
                 },
@@ -968,7 +973,6 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                   threadId: sideB,
                   title: "Side Chat B",
                   spaceId: null,
-                  createdAt: nowIso,
                   updatedAt: nowIso,
                   archived: false,
                 },
@@ -1386,7 +1390,6 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                   threadId: sideId,
                   title: "Side Notes",
                   spaceId: null,
-                  createdAt: nowIso,
                   updatedAt: nowIso,
                   archived: false,
                 },
@@ -1401,18 +1404,19 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           });
           // #8: Library rejects macOS case-variant reserved files, absolute paths, and non-empty dir delete!
           for (const badPath of ["MeMoRy.Md", "SoUl.Md", "/etc/passwd", "\\windows\\sys"]) {
-            const exit = yield* Effect.exit(
-              Effect.tryPromise(() =>
-                writeAssistantLibraryFile({
-                  stateDir,
-                  binding: launchedBinding,
-                  path: badPath,
-                  content: "blocked",
-                  exclusions: emptyExclusions,
-                }),
+            const rejected = yield* Effect.promise(() =>
+              writeAssistantLibraryFile({
+                stateDir,
+                binding: launchedBinding,
+                path: badPath,
+                content: "blocked",
+                exclusions: emptyExclusions,
+              }).then(
+                () => false,
+                () => true,
               ),
             );
-            expect(exit._tag).toBe("Failure");
+            expect(rejected).toBe(true);
           }
           yield* Effect.promise(() =>
             mkdirAssistantLibrary({ stateDir, binding: launchedBinding, path: "nested" }),
@@ -1426,12 +1430,17 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               exclusions: emptyExclusions,
             }),
           );
-          const nonEmptyRmExit = yield* Effect.exit(
-            Effect.tryPromise(() =>
-              deleteAssistantLibraryFile({ stateDir, binding: launchedBinding, path: "nested" }),
+          const nonEmptyRejected = yield* Effect.promise(() =>
+            deleteAssistantLibraryFile({
+              stateDir,
+              binding: launchedBinding,
+              path: "nested",
+            }).then(
+              () => false,
+              () => true,
             ),
           );
-          expect(nonEmptyRmExit._tag).toBe("Failure");
+          expect(nonEmptyRejected).toBe(true);
           const readKeep = yield* Effect.promise(() =>
             readAssistantLibraryFile({
               stateDir,
@@ -1613,9 +1622,6 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             memoryEmbeddingIndexStore(stateDir).clear(launchedBinding.id),
           );
           let releaseEmbed!: () => void;
-          const embedStarted = new Promise<void>((r) => {
-            setTimeout(r, 0);
-          });
           let resolveEmbedStarted!: () => void;
           const startedPromise = new Promise<void>((r) => {
             resolveEmbedStarted = r;
@@ -1641,7 +1647,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             query: "RaceForgetTarget555",
             fetchImpl: raceFetch,
           });
-          yield* Effect.promise(() => Promise.all([embedStarted, startedPromise]));
+          yield* Effect.promise(() => startedPromise);
           const racePlan = yield* Effect.promise(() =>
             buildForgetPlan({
               stateDir,
@@ -1839,6 +1845,573 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           );
           expect(synthesis).toContain("Prefers drinking matcha instead of tea");
           expect(synthesis).not.toContain("Tokyo robotics summit");
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra R2 P0-B, P0-C, P0-D, P0-F, P1-B, P1-C, P1-G, P1-H, P2-A..D, UI createOnly & Gap 4: scoped side Forget, pre-rerank/get fence, CJK Forget, outbound redaction, reflection byte cap, assistant speculation block, expired claim filter, configEpoch repair, rerank probe & relationship index",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r2-mem-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+          const store = memoryVersionStore(stateDir);
+          const nowIso = "2026-12-26T12:00:00.000Z";
+          const sideId = sideChatThreadId(NodeCrypto.randomUUID());
+
+          // Register side chat + write side private note with "shared word"
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws0 = yield* Effect.promise(() => wsStore.read(launchedBinding));
+          yield* Effect.promise(() =>
+            wsStore.write(launchedBinding, {
+              ...ws0,
+              revision: 1,
+              chats: [
+                {
+                  threadId: sideId,
+                  title: "Side Scope",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+          const initDisk = yield* Effect.promise(() => store.readDiskMemory(launchedBinding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding: launchedBinding,
+              baseRevision: initDisk.revision,
+              content: "- shared word\n- keep\n- 王明 喜欢咖啡\n",
+              actor: "user",
+              operator: "owner",
+              summary: "关于王明的记录",
+              nowIso,
+            }),
+          );
+          const sideConvFile = conversationFile(stateDir, launchedBinding, sideId);
+          const sideConv0 = yield* Effect.promise(() => sideConvFile.read());
+          yield* Effect.promise(() =>
+            sideConvFile.write({
+              ...sideConv0,
+              sequence: 1,
+              notes: [
+                {
+                  id: taskKey("side-note", "shared"),
+                  summary: "shared word",
+                  source: { kind: "message", threadId: sideId, messageId: "m-side-1" },
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+
+          // P0-B: Side-chat Forget of "shared word" MUST NOT alter main memory visibility!
+          const sidePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: sideId,
+              query: "shared word",
+              nowIso,
+            }),
+          );
+          expect(sidePlan.scope).toBe("side");
+          expect(sidePlan.plan.targets.length).toBeGreaterThan(0);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: sidePlan,
+              targetIds: sidePlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const mainSearchShared = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "shared word",
+              nowMs: Date.parse(nowIso),
+              nowIso,
+            }),
+          );
+          expect(mainSearchShared.results.some((r) => r.excerpt.includes("shared word"))).toBe(
+            true,
+          );
+
+          // P0-D + P2-D: Chinese 2-char "王明" across notes/资料.md, Markdown heading, retained version summary,
+          // AND >160-char nested note path produces bounded opaque targetId passing wire schema!
+          const homeDir = home.directory(launchedBinding);
+          const deepDir = NodePath.join(
+            homeDir,
+            "notes",
+            "a".repeat(55),
+            "b".repeat(55),
+            "c".repeat(55),
+          );
+          yield* Effect.promise(() => NodeFSP.mkdir(deepDir, { recursive: true, mode: 0o700 }));
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(homeDir, "notes", "资料.md"), "- 王明 资料内容\n", {
+              mode: 0o600,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "notes", "heading.md"),
+              "# 王明 计划标题\n普通正文\n",
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(deepDir, "deep-note.md"), "- 王明 深层笔记\n", {
+              mode: 0o600,
+            }),
+          );
+          const wangPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "王明",
+              nowIso,
+            }),
+          );
+          // Every targetId & label passes strict wire schema (<=160 chars)!
+          expect(() => decodeForgetPlan(wangPlan.plan)).not.toThrow();
+          expect(wangPlan.plan.targets.length).toBeGreaterThanOrEqual(4);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: wangPlan,
+              targetIds: wangPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          const ziliaContent = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(homeDir, "notes", "资料.md"), "utf8").catch(() => ""),
+          );
+          const headingContent = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(homeDir, "notes", "heading.md"), "utf8").catch(() => ""),
+          );
+          const manifestAfterWang = yield* Effect.promise(() =>
+            store.readManifestRaw(launchedBinding.id),
+          );
+          expect(ziliaContent).not.toContain("王明");
+          expect(headingContent).not.toContain("王明");
+          expect(JSON.stringify(manifestAfterWang?.versions ?? [])).not.toContain("王明");
+
+          // P2-C: Passing returned `daily_note:<file>:<entryId>` directly to buildForgetPlan works!
+          const dailyEntry = yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "Loves Kyoto matcha latte daily",
+              handleKey: "message:main:daily-1",
+            }),
+          );
+          const dailySearch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "Kyoto matcha",
+              nowMs: Date.parse(nowIso),
+              nowIso,
+            }),
+          );
+          const dailyHit = dailySearch.results.find((r) => r.ref.startsWith("daily_note:"));
+          expect(dailyHit).toBeDefined();
+          expect(dailyEntry.entryId.length).toBeGreaterThan(0);
+          const dailyPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              sourceHandle: dailyHit!.ref,
+              nowIso,
+            }),
+          );
+          expect(dailyPlan.plan.targets.length).toBeGreaterThan(0);
+
+          // P0-F + P1-H + P2-B: External USER.md secret redaction before outbound embedding +
+          // corrupt config repair mints non-reusable configEpoch + partial rerank probe rejected!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "USER.md"),
+              "Preferred timezone: Asia/Shanghai\npassword: SuperSecretPass99\n",
+              { mode: 0o600 },
+            ),
+          );
+          const cfg1 = yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: launchedBinding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8081/v1",
+                model: "bge-m3",
+              },
+              rerank: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8082/v1",
+                model: "bge-reranker-v2-m3",
+              },
+              degradedToLexical: false,
+            }),
+          );
+          const cfg2 = yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: launchedBinding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8081/v1",
+                model: "bge-m3",
+              },
+              rerank: {
+                enabled: false,
+                baseUrl: "",
+                model: "",
+              },
+              degradedToLexical: false,
+            }),
+          );
+          expect(cfg2.configEpoch).not.toBe(cfg1.configEpoch);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              memoryStatePaths(stateDir, launchedBinding.id).retrievalConfigFile,
+              "{corrupt",
+              { mode: 0o600 },
+            ),
+          );
+          const cfgRepaired = yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: launchedBinding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8081/v1",
+                model: "bge-m3",
+              },
+              rerank: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8082/v1",
+                model: "bge-reranker-v2-m3",
+              },
+              degradedToLexical: false,
+            }),
+          );
+          expect(cfgRepaired.configEpoch).not.toBe(cfg1.configEpoch);
+          expect(cfgRepaired.configEpoch).not.toBe(cfg2.configEpoch);
+
+          // P2-B: 2-doc reranker probe returning only 1 score MUST fail!
+          const partialProbe = yield* Effect.promise(() =>
+            testRetrievalEndpoints({
+              target: "rerank",
+              stored: cfgRepaired,
+              fetchImpl: async () =>
+                new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.9 }] }), {
+                  status: 200,
+                }),
+            }),
+          );
+          expect(partialProbe.rerank?.ok).toBe(false);
+
+          // P0-F: Verify outbound embedding payload NEVER contains `SuperSecretPass99`!
+          const sentEmbeddingBodies: string[] = [];
+          const sentRerankBodies: string[] = [];
+          const inspectingFetch: RetrievalFetch = async (url, init) => {
+            const raw = String(init?.body ?? "");
+            if (String(url).endsWith("/embeddings")) {
+              sentEmbeddingBodies.push(raw);
+              const parsed = JSON.parse(raw) as { input: string[] };
+              return new Response(
+                JSON.stringify({
+                  data: parsed.input.map((_, index) => ({ index, embedding: [1, 0, 0] })),
+                }),
+                { status: 200 },
+              );
+            }
+            sentRerankBodies.push(raw);
+            const parsed = JSON.parse(raw) as { documents: string[] };
+            return new Response(
+              JSON.stringify({
+                results: parsed.documents.map((_, index) => ({ index, relevance_score: 0.8 })),
+              }),
+              { status: 200 },
+            );
+          };
+          yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "timezone",
+              nowMs: Date.parse(nowIso),
+              nowIso,
+              fetchImpl: inspectingFetch,
+            }),
+          );
+          expect(sentEmbeddingBodies.join("\n")).not.toContain("SuperSecretPass99");
+          expect(sentRerankBodies.join("\n")).not.toContain("SuperSecretPass99");
+
+          // P0-C: Suspend query embedding -> Forget "keep" -> resume -> reranker MUST NOT see "keep"!
+          let releaseQueryEmbed!: () => void;
+          let resolveQueryStarted!: () => void;
+          const queryStarted = new Promise<void>((r) => {
+            resolveQueryStarted = r;
+          });
+          const queryGate = new Promise<void>((r) => {
+            releaseQueryEmbed = r;
+          });
+          const postForgetRerankDocs: string[] = [];
+          const raceSearch = searchScopedMemory({
+            stateDir,
+            binding: launchedBinding,
+            threadId: launchedBinding.threadId,
+            query: "keep",
+            nowMs: Date.parse(nowIso),
+            nowIso,
+            fetchImpl: async (url, init) => {
+              const raw = String(init?.body ?? "");
+              if (String(url).endsWith("/embeddings")) {
+                const parsed = JSON.parse(raw) as { input: string[] };
+                if (parsed.input.length === 1 && parsed.input[0] === "keep") {
+                  resolveQueryStarted();
+                  await queryGate;
+                }
+                return new Response(
+                  JSON.stringify({
+                    data: parsed.input.map((_, index) => ({ index, embedding: [1, 0, 0] })),
+                  }),
+                  { status: 200 },
+                );
+              }
+              const parsed = JSON.parse(raw) as { documents: string[] };
+              postForgetRerankDocs.push(...parsed.documents);
+              return new Response(
+                JSON.stringify({
+                  results: parsed.documents.map((_, index) => ({ index, relevance_score: 0.9 })),
+                }),
+                { status: 200 },
+              );
+            },
+          });
+          yield* Effect.promise(() => queryStarted);
+          const keepPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "keep",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: keepPlan,
+              targetIds: keepPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          releaseQueryEmbed();
+          const raceSearchRes = yield* Effect.promise(() => raceSearch);
+          expect(postForgetRerankDocs.some((doc) => doc.includes("keep"))).toBe(false);
+          expect(raceSearchRes.results.some((r) => r.excerpt.includes("keep"))).toBe(false);
+
+          // P1-B: Oversized 66 KiB Chinese dream reflection bounded to <= 48 KiB UTF-8 safely!
+          const hugeLines = Array.from(
+            { length: 120 },
+            (_, i) => `- 整理条目${i}：${"中文反射记录内容".repeat(25)}`,
+          );
+          yield* Effect.promise(() =>
+            writeDreamReflectionFiles({
+              stateDir,
+              binding: launchedBinding,
+              nowIso,
+              reflectionLines: hugeLines,
+              synthesisLines: [],
+            }),
+          );
+          const reflectionRaw = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(homeDir, "dreams", "2026-12-26.md"), "utf8"),
+          );
+          expect(Buffer.byteLength(reflectionRaw, "utf8")).toBeLessThanOrEqual(48 * 1024);
+
+          // P1-C: Assistant-only speculated preference MUST NOT auto-commit into durable MEMORY.md!
+          const specSnapshot = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding: launchedBinding,
+              mainThreadId: launchedBinding.threadId,
+              nowIso,
+              exchanges: [
+                {
+                  request: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-spec-u",
+                    text: "What should I eat for dinner tonight?",
+                    updatedAt: "2026-12-26T11:50:00.000Z",
+                  },
+                  answer: {
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-spec-a",
+                    text: "You definitely love eating Italian pasta every single day!",
+                    updatedAt: "2026-12-26T11:50:10.000Z",
+                  },
+                },
+              ],
+            }),
+          );
+          expect(specSnapshot).not.toBeNull();
+          const specCandidates = parseDreamCandidates(specSnapshot!, [
+            {
+              index: 0,
+              note: "User loves eating Italian pasta every single day",
+              headline: "preference|high|0.95|user",
+              update: "User loves eating Italian pasta every single day",
+              idea: "",
+              reason: "eating Italian pasta every single day",
+            },
+          ]);
+          expect(specCandidates[0]?.requiresHumanReview).toBe(true);
+          const specPlan = consolidateDreamCandidates(specSnapshot!, specCandidates, nowIso);
+          expect(specPlan.nextMemoryContent).not.toContain("Italian pasta");
+          expect(specPlan.newClaims.some((c) => c.text.includes("Italian pasta"))).toBe(false);
+
+          // P1-G: Active claim expiring on Dec 21 MUST be filtered out of MEMORY.md & search on Dec 22!
+          const expClaimId = NodeCrypto.randomUUID();
+          const expDisk = yield* Effect.promise(() => store.readDiskMemory(launchedBinding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding: launchedBinding,
+              baseRevision: expDisk.revision,
+              content: "- Visiting Osaka conference\n- Permanent coffee preference\n",
+              actor: "user",
+              operator: "owner",
+              summary: "Add temporary travel",
+              nowIso: "2026-12-20T10:00:00.000Z",
+            }),
+          );
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: launchedBinding.id,
+              claims: [
+                {
+                  claimId: expClaimId,
+                  kind: "preference",
+                  text: "Visiting Osaka conference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "user",
+                  status: "active",
+                  evidenceHandles: [
+                    {
+                      sourceKind: "message",
+                      threadId: launchedBinding.threadId,
+                      messageId: "m-osaka-1",
+                      observedAt: "2026-12-20T10:00:00.000Z",
+                    },
+                  ],
+                  validUntil: "2026-12-21T00:00:00.000Z",
+                  createdAt: "2026-12-20T10:00:00.000Z",
+                  updatedAt: "2026-12-20T10:00:00.000Z",
+                },
+              ],
+            }),
+          );
+          const dec22Search = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "Osaka conference",
+              nowMs: Date.parse("2026-12-22T12:00:00.000Z"),
+              nowIso: "2026-12-22T12:00:00.000Z",
+            }),
+          );
+          expect(dec22Search.results.some((r) => r.excerpt.includes("Osaka conference"))).toBe(
+            false,
+          );
+
+          // UI P1 #1: createOnly atomic check rejects overwriting an existing Library file!
+          const emptyExcl = buildExclusionLookup({
+            version: 1,
+            bindingId: launchedBinding.id,
+            exclusions: [],
+          });
+          const firstCreate = yield* Effect.promise(() =>
+            writeAssistantLibraryFile({
+              stateDir,
+              binding: launchedBinding,
+              path: "notes/atomic.md",
+              content: "original important text",
+              createOnly: true,
+              exclusions: emptyExcl,
+            }),
+          );
+          expect(firstCreate.conflict).toBe(false);
+          const duplicateCreate = yield* Effect.promise(() =>
+            writeAssistantLibraryFile({
+              stateDir,
+              binding: launchedBinding,
+              path: "notes/atomic.md",
+              content: "",
+              createOnly: true,
+              exclusions: emptyExcl,
+            }),
+          );
+          expect(duplicateCreate.conflict).toBe(true);
+          const preservedAtomic = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir,
+              binding: launchedBinding,
+              path: "notes/atomic.md",
+              exclusions: emptyExcl,
+            }),
+          );
+          expect(preservedAtomic.content).toBe("original important text");
+
+          // Gap 4: Relationship index summaries from notes/people/ injected into main turnContext!
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.join(homeDir, "notes", "people"), {
+              recursive: true,
+              mode: 0o700,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(homeDir, "notes", "people", "alice.md"),
+              "# Alice\nDesign lead for Pavra mobile.\n",
+              { mode: 0o600 },
+            ),
+          );
+          const mainTurnCtx = yield* assistantTurnContext({
+            thread: {
+              id: launchedBinding.threadId,
+              projectId: launchedBinding.projectId,
+              worktreePath: null,
+            },
+            cwd: homeDir,
+            stateDir,
+          });
+          expect(mainTurnCtx).toContain("RELATIONSHIPS_INDEX");
+          expect(mainTurnCtx).toContain("Design lead for Pavra mobile");
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

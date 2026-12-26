@@ -412,7 +412,9 @@ describe("Pavra journal presentation", () => {
       threadRef,
       workspace: tracking,
       journalSupported: true,
-      draft: (text) => actions.push(text),
+      draft: (text) => {
+        actions.push(text);
+      },
       edit: (editor) => actions.push(editor.type),
       openSpace: (id) => actions.push(id),
       openChat: (id) => actions.push(id),

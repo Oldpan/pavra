@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Scoped read-only retrieval across MEMORY.md, claims, notes, and optional OpenAI-compatible HTTP endpoints.
+import type * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -44,6 +45,8 @@ import {
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
+  isSafeLibrarySegment,
+  isSafeTextNoteFilename,
   readAlignmentSynthesis,
   readDailyMemoryChunks,
   readStandingIdentityFile,
@@ -51,11 +54,13 @@ import {
 } from "./memoryStandingFiles.ts";
 import {
   buildExclusionLookup,
+  filterExpiredClaimLines,
   isClaimEffective,
   isClaimExcluded,
   memoryVersionStore,
   readExclusionEpoch,
   readMemoryPaused,
+  retrievalConfigFingerprint,
   type StoredRetrievalConfig,
 } from "./memoryVersioning.ts";
 
@@ -160,7 +165,6 @@ const MAX_HOME_NOTE_BYTES = 64 * 1024;
 const MAX_EMBEDDING_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_RERANK_RESPONSE_BYTES = 512 * 1024;
 const MAX_EMBEDDING_DIMENSIONS = 8_192;
-const SAFE_NOTE_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:md|txt)$/u;
 
 function tokenizeBilingual(input: string): string[] {
   const normalized = input
@@ -619,19 +623,29 @@ export async function testRetrievalEndpoints(input: {
           message: `OK (dim=${vectors[0]?.length ?? 0})`,
         };
       }
+      const probeDocs = ["pavra memory retrieval test", "unrelated weather note"];
       const scores = await fetchRerank(
         endpoint,
         "pavra memory",
-        ["pavra memory retrieval test", "unrelated weather note"],
-        2,
+        probeDocs,
+        probeDocs.length,
         fetchImpl,
       );
-      if (scores.size === 0) {
+      const allCovered =
+        scores.size === probeDocs.length &&
+        probeDocs.every((_, idx) => {
+          const score = scores.get(idx);
+          return typeof score === "number" && Number.isFinite(score);
+        });
+      if (!allCovered) {
         return {
           ok: false,
           latencyMs: Math.max(0, Math.round(performance.now() - start)),
           errorCode: "invalid_payload",
-          message: "Endpoint returned no scores.",
+          message:
+            scores.size === 0
+              ? "Endpoint returned no scores."
+              : "Endpoint returned incomplete rerank scores.",
         };
       }
       return {
@@ -772,6 +786,7 @@ async function loadScopedMemoryDocuments(input: {
   readonly nowMs?: number;
   readonly nowIso?: string;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
+  readonly authorizedSideThreadIds?: readonly ThreadId[];
 }): Promise<readonly RetrievalDocument[]> {
   const { stateDir, binding, threadId } = input;
   const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
@@ -788,7 +803,9 @@ async function loadScopedMemoryDocuments(input: {
     sharedFile(stateDir, binding).read(),
     versionStore.readExclusions(binding.id),
   ]);
-  const exclusions = buildExclusionLookup(exclusionsStore);
+  const exclusions = buildExclusionLookup(exclusionsStore, threadId);
+
+  const redactSafe = (raw: string): string => redactMemorySecrets(raw).text;
 
   const inactiveClaimIds = new Set<string>();
   if (!isSide) {
@@ -804,24 +821,31 @@ async function loadScopedMemoryDocuments(input: {
         const lines = mem.content.split(/\r\n?|\n/u);
         const fallbackAt = input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe());
         for (let i = 0; i < lines.length; i += 1) {
-          const line = lines[i]!.trim();
-          if (!line) continue;
-          if (exclusions.contentHashes.has(fingerprintMemoryContent(line))) continue;
+          const rawLine = lines[i]!.trim();
+          if (!rawLine) continue;
+          if (exclusions.contentHashes.has(fingerprintMemoryContent(rawLine))) continue;
+          if (filterExpiredClaimLines(rawLine, claimsForStatus.claims, nowMs).removedCount > 0) {
+            continue;
+          }
+          const safeLine = redactSafe(rawLine).trim();
+          if (!safeLine) continue;
           docs.push({
             ref: `memory:L${i + 1}`,
             sourceKind: "memory",
-            text: line,
+            text: safeLine,
             observedAt: fallbackAt,
             speaker: "user",
             salience: "high",
             canonicalHandles: [`memory:L${i + 1}`],
+            excludedTextVariants: [rawLine],
           });
         }
       } catch {
         // Ignore unreadable memory here; caller validates separately.
       }
 
-      // Include standing identity files & alignment synthesis when non-empty.
+      // Include standing identity files & alignment synthesis when non-empty (always redacted
+      // before outbound retrieval even if edited externally on disk!).
       for (const fileName of STANDING_IDENTITY_FILES) {
         try {
           const standing = await readStandingIdentityFile({
@@ -831,22 +855,30 @@ async function loadScopedMemoryDocuments(input: {
             exclusions,
           });
           if (!standing.exists || !standing.content.trim()) continue;
+          const safeText = redactSafe(standing.content).slice(0, 6_000).trim();
+          if (!safeText) continue;
           docs.push({
             ref: `standing:${fileName}`,
             sourceKind: "memory",
-            text: standing.content.slice(0, 6_000),
+            text: safeText,
             observedAt:
               standing.updatedAt ?? input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
             speaker: "user",
             salience: "high",
             canonicalHandles: [`standing:${fileName}`],
+            excludedTextVariants: [standing.content],
           });
         } catch {
           // Ignore unreadable standing file safely.
         }
       }
       try {
-        const synthesis = await readAlignmentSynthesis({ stateDir, binding, exclusions });
+        const rawSynthesis = await readAlignmentSynthesis({ stateDir, binding, exclusions });
+        const synthesis = rawSynthesis
+          ? redactSafe(
+              filterExpiredClaimLines(rawSynthesis, claimsForStatus.claims, nowMs).content,
+            ).trim()
+          : "";
         if (synthesis) {
           docs.push({
             ref: "dream:ALIGNMENT_SYNTHESIS.md",
@@ -856,6 +888,7 @@ async function loadScopedMemoryDocuments(input: {
             speaker: "observed",
             salience: "medium",
             canonicalHandles: ["dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md"],
+            excludedTextVariants: [rawSynthesis],
           });
         }
       } catch {
@@ -866,10 +899,13 @@ async function loadScopedMemoryDocuments(input: {
     if (wants("claim")) {
       for (const claim of claimsForStatus.claims) {
         if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) continue;
+        const rawCombined = claim.quote ? `${claim.text} (${claim.quote})` : claim.text;
+        const safeText = redactSafe(rawCombined).trim();
+        if (!safeText) continue;
         docs.push({
           ref: `claim:${claim.claimId}`,
           sourceKind: "claim",
-          text: claim.quote ? `${claim.text} (${claim.quote})` : claim.text,
+          text: safeText,
           observedAt: claim.updatedAt,
           speaker: claim.speaker,
           salience: claim.salience,
@@ -886,80 +922,116 @@ async function loadScopedMemoryDocuments(input: {
     if (wants("home_note")) {
       try {
         const notesDir = await ensureHomeNotesDirChain(stateDir, binding);
-        const entries = await NodeFSP.readdir(notesDir, { withFileTypes: true });
         let loaded = 0;
-        for (const entry of entries) {
-          if (loaded >= MAX_HOME_NOTE_FILES) break;
-          if (!entry.isFile() || !SAFE_NOTE_FILENAME_RE.test(entry.name)) continue;
-          if (
-            exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${entry.name}`))
-          ) {
-            continue;
-          }
-          const filePath = NodePath.join(notesDir, entry.name);
+        const walkNotes = async (dirPath: string, relPrefix: string, depth: number) => {
+          if (depth > 4 || loaded >= MAX_HOME_NOTE_FILES) return;
+          let entries: NodeFS.Dirent<string>[];
           try {
-            const rawText = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
-            const text = filterExcludedMemoryLines(rawText, exclusions).content;
-            if (!text.trim()) continue;
-            const stat = await NodeFSP.lstat(filePath);
-            docs.push({
-              ref: `home_note:${entry.name}`,
-              sourceKind: "home_note",
-              text: text.slice(0, 6_000),
-              observedAt: stat.mtime.toISOString(),
-              speaker: "observed",
-              salience: "medium",
-              canonicalHandles: [`home_note:${entry.name}`],
-            });
-            loaded += 1;
-          } catch {
-            // Skip symlinks or oversized files safely.
+            entries = await NodeFSP.readdir(dirPath, { withFileTypes: true, encoding: "utf8" });
+          } catch (cause) {
+            if (isMissingFileError(cause)) return;
+            throw cause;
           }
-        }
+          for (const entry of entries) {
+            if (loaded >= MAX_HOME_NOTE_FILES) break;
+            if (entry.isSymbolicLink() || entry.name.startsWith(".")) continue;
+            const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+            const filePath = NodePath.join(dirPath, entry.name);
+            if (entry.isDirectory()) {
+              if (!isSafeLibrarySegment(entry.name)) continue;
+              await walkNotes(filePath, rel, depth + 1);
+              continue;
+            }
+            if (!entry.isFile() || !isSafeTextNoteFilename(entry.name)) continue;
+            if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${rel}`))) {
+              continue;
+            }
+            try {
+              const rawText = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
+              const filtered = filterExcludedMemoryLines(rawText, exclusions).content;
+              const safeText = redactSafe(filtered).slice(0, 6_000).trim();
+              if (!safeText) continue;
+              const stat = await NodeFSP.lstat(filePath);
+              docs.push({
+                ref: `home_note:${rel}`,
+                sourceKind: "home_note",
+                text: safeText,
+                observedAt: stat.mtime.toISOString(),
+                speaker: "observed",
+                salience: "medium",
+                canonicalHandles: [`home_note:${rel}`],
+                excludedTextVariants: [filtered],
+              });
+              loaded += 1;
+            } catch {
+              // Skip symlinks or oversized files safely.
+            }
+          }
+        };
+        await walkNotes(notesDir, "", 0);
       } catch (cause) {
         if (!isMissingFileError(cause)) throw cause;
       }
     }
   }
 
-  // Daily raw memory logs (strictly scoped to main chat OR this side chat's private memory/ folder).
+  // Daily raw memory logs: scoped to caller thread, plus authorized non-archived/non-deleted side
+  // chats ONLY when called from the main conversation!
   if (wants("daily_note")) {
-    try {
-      const dailyChunks = await readDailyMemoryChunks({
-        stateDir,
-        binding,
-        threadId,
-        exclusions,
-        inactiveClaimIds,
-      });
-      for (const chunk of dailyChunks) {
-        const handle = `daily_note:${threadId}:${chunk.fileName}:${chunk.entryId}`;
-        const legacyHandle = `daily_note:${chunk.fileName}:L${chunk.lineNumber}`;
-        if (
-          exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle)) ||
-          exclusions.sourceHandleHashes.has(fingerprintSourceHandle(legacyHandle)) ||
-          (chunk.sourceHandleKey &&
-            exclusions.sourceHandleHashes.has(fingerprintSourceHandle(chunk.sourceHandleKey)))
-        ) {
-          continue;
-        }
-        docs.push({
-          ref: `daily_note:${chunk.fileName}:${chunk.entryId}`,
-          sourceKind: "daily_note",
-          text: chunk.text,
-          observedAt: chunk.observedAt,
-          speaker: chunk.text.includes("(user/") ? "user" : "observed",
-          salience: "medium",
-          canonicalHandles: [
-            handle,
-            legacyHandle,
-            ...(chunk.claimId ? [`claim:${chunk.claimId}`] : []),
-            ...(chunk.sourceHandleKey ? [chunk.sourceHandleKey] : []),
-          ],
+    const dailyThreads: readonly ThreadId[] = isSide
+      ? [threadId]
+      : [threadId, ...(input.authorizedSideThreadIds ?? []).filter((id) => id !== threadId)];
+    for (const dailyTid of dailyThreads) {
+      const dailyExclusions =
+        dailyTid === threadId ? exclusions : buildExclusionLookup(exclusionsStore, dailyTid);
+      try {
+        const dailyChunks = await readDailyMemoryChunks({
+          stateDir,
+          binding,
+          threadId: dailyTid,
+          exclusions: dailyExclusions,
+          inactiveClaimIds,
         });
+        for (const chunk of dailyChunks) {
+          const handle = `daily_note:${dailyTid}:${chunk.fileName}:${chunk.entryId}`;
+          const shortHandle = `daily_note:${chunk.fileName}:${chunk.entryId}`;
+          const legacyHandle = `daily_note:${chunk.fileName}:L${chunk.lineNumber}`;
+          if (
+            dailyExclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle)) ||
+            dailyExclusions.sourceHandleHashes.has(fingerprintSourceHandle(shortHandle)) ||
+            dailyExclusions.sourceHandleHashes.has(fingerprintSourceHandle(legacyHandle)) ||
+            (chunk.sourceHandleKey &&
+              dailyExclusions.sourceHandleHashes.has(
+                fingerprintSourceHandle(chunk.sourceHandleKey),
+              ))
+          ) {
+            continue;
+          }
+          const safeText = redactSafe(chunk.text).trim();
+          if (!safeText) continue;
+          docs.push({
+            ref:
+              dailyTid === threadId
+                ? `daily_note:${chunk.fileName}:${chunk.entryId}`
+                : `daily_note:${dailyTid}:${chunk.fileName}:${chunk.entryId}`,
+            sourceKind: "daily_note",
+            text: safeText,
+            observedAt: chunk.observedAt,
+            speaker: chunk.text.includes("(user/") ? "user" : "observed",
+            salience: "medium",
+            canonicalHandles: [
+              handle,
+              shortHandle,
+              legacyHandle,
+              ...(chunk.claimId ? [`claim:${chunk.claimId}`] : []),
+              ...(chunk.sourceHandleKey ? [chunk.sourceHandleKey] : []),
+            ],
+            excludedTextVariants: [chunk.text],
+          });
+        }
+      } catch {
+        // Ignore missing daily memory directory safely.
       }
-    } catch {
-      // Ignore missing daily memory directory safely.
     }
   }
 
@@ -972,14 +1044,17 @@ async function loadScopedMemoryDocuments(input: {
       ) {
         continue;
       }
+      const safeText = redactSafe(note.summary).trim();
+      if (!safeText) continue;
       docs.push({
         ref: `private_note:${note.id}`,
         sourceKind: "private_note",
-        text: note.summary,
+        text: safeText,
         observedAt: note.updatedAt,
         speaker: "observed",
         salience: "medium",
         canonicalHandles: [noteHandle],
+        excludedTextVariants: [note.summary],
       });
     }
   }
@@ -992,14 +1067,17 @@ async function loadScopedMemoryDocuments(input: {
       ) {
         continue;
       }
+      const safeText = redactSafe(row.summary).trim();
+      if (!safeText) continue;
       docs.push({
         ref: `shared_summary:${row.id}`,
         sourceKind: "shared_summary",
-        text: row.summary,
+        text: safeText,
         observedAt: row.updatedAt,
         speaker: "user",
         salience: "high",
         canonicalHandles: [`summary:${row.id}`],
+        excludedTextVariants: [row.summary],
       });
     }
   }
@@ -1007,28 +1085,34 @@ async function loadScopedMemoryDocuments(input: {
   if (wants("saved_excerpt")) {
     for (const item of workspace.saved) {
       if (exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) continue;
+      const safeText = redactSafe(item.text).trim();
+      if (!safeText) continue;
       docs.push({
         ref: stableSavedExcerptRef(item.source, item.text),
         sourceKind: "saved_excerpt",
-        text: item.text,
+        text: safeText,
         observedAt: item.updatedAt,
         speaker: "user",
         salience: "medium",
+        excludedTextVariants: [item.text],
       });
     }
   }
 
   if (wants("goal")) {
     for (const goal of workspace.goals) {
-      const text = goal.detail ? `${goal.title}: ${goal.detail}` : goal.title;
-      if (exclusions.contentHashes.has(fingerprintMemoryContent(text))) continue;
+      const rawText = goal.detail ? `${goal.title}: ${goal.detail}` : goal.title;
+      if (exclusions.contentHashes.has(fingerprintMemoryContent(rawText))) continue;
+      const safeText = redactSafe(rawText).trim();
+      if (!safeText) continue;
       docs.push({
         ref: `goal:${goal.id}`,
         sourceKind: "goal",
-        text,
+        text: safeText,
         observedAt: goal.updatedAt,
         speaker: "user",
         salience: goal.completed ? "low" : "high",
+        excludedTextVariants: [rawText],
       });
     }
   }
@@ -1036,15 +1120,18 @@ async function loadScopedMemoryDocuments(input: {
   if (wants("result") && workspace.results) {
     for (const item of workspace.results) {
       if (item.threadId !== threadId) continue;
-      const text = item.preview ? `${item.title}: ${item.preview}` : item.title;
-      if (exclusions.contentHashes.has(fingerprintMemoryContent(text))) continue;
+      const rawText = item.preview ? `${item.title}: ${item.preview}` : item.title;
+      if (exclusions.contentHashes.has(fingerprintMemoryContent(rawText))) continue;
+      const safeText = redactSafe(rawText).trim();
+      if (!safeText) continue;
       docs.push({
         ref: `result:${item.id}`,
         sourceKind: "result",
-        text,
+        text: safeText,
         observedAt: item.updatedAt,
         speaker: "observed",
         salience: "medium",
+        excludedTextVariants: [rawText],
       });
     }
   }
@@ -1053,13 +1140,19 @@ async function loadScopedMemoryDocuments(input: {
     for (const snippet of input.chatHistory) {
       // Enforce strict scope: side chats may ONLY search their own thread history.
       if (isSide && snippet.threadId !== threadId) continue;
-      const redactedText = redactMemorySecrets(snippet.text).text.trim();
+      const snippetExclusions =
+        snippet.threadId === threadId
+          ? exclusions
+          : buildExclusionLookup(exclusionsStore, snippet.threadId);
+      const redactedText = redactSafe(snippet.text).trim();
       if (!redactedText) continue;
       const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
       if (
-        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-        exclusions.contentHashes.has(fingerprintMemoryContent(redactedText)) ||
-        filterExcludedMemoryLines(redactedText, exclusions).removedCount > 0
+        snippetExclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+        snippetExclusions.contentHashes.has(fingerprintMemoryContent(snippet.text)) ||
+        snippetExclusions.contentHashes.has(fingerprintMemoryContent(redactedText)) ||
+        filterExcludedMemoryLines(snippet.text, snippetExclusions).removedCount > 0 ||
+        filterExcludedMemoryLines(redactedText, snippetExclusions).removedCount > 0
       ) {
         continue;
       }
@@ -1071,6 +1164,7 @@ async function loadScopedMemoryDocuments(input: {
         speaker: snippet.role === "user" ? "user" : "observed",
         salience: "low",
         canonicalHandles: [msgHandle],
+        excludedTextVariants: [snippet.text],
       });
     }
   }
@@ -1092,6 +1186,7 @@ async function ensureIndexedEmbeddings(input: {
   readonly fetchImpl: RetrievalFetch;
   readonly expectedExclusionEpoch: number;
   readonly expectedConfigRevision: number;
+  readonly expectedConfigFingerprint: string;
   readonly forceRebuild?: boolean;
 }): Promise<{
   readonly stale: boolean;
@@ -1107,7 +1202,13 @@ async function ensureIndexedEmbeddings(input: {
     const epoch = await readExclusionEpoch(input.stateDir, input.bindingId);
     if (epoch !== input.expectedExclusionEpoch) return false;
     const { config, corrupted } = await store.readRetrievalConfigSafe(input.bindingId);
-    if (corrupted || (config.configRevision ?? 0) !== input.expectedConfigRevision) return false;
+    if (
+      corrupted ||
+      (config.configRevision ?? 0) !== input.expectedConfigRevision ||
+      retrievalConfigFingerprint(config) !== input.expectedConfigFingerprint
+    ) {
+      return false;
+    }
     return true;
   };
 
@@ -1235,6 +1336,9 @@ async function ensureIndexedEmbeddings(input: {
     };
   }
 
+  // Always count active corpus hashes separately from cached entries so replacing a document
+  // never inflates indexedEntries beyond actual valid vectors for the current authorized corpus!
+  const activeIndexedHashes = new Set<string>();
   const vectorMap = new Map<string, readonly Float32Array[]>();
   for (const doc of input.docs) {
     const hashes = docChunkHashes.get(doc.ref) ?? [];
@@ -1243,7 +1347,10 @@ async function ensureIndexedEmbeddings(input: {
       const cached = byHash.get(hash);
       if (!cached || (dim > 0 && cached.dim !== dim)) continue;
       const decoded = decodeFloat32Vector(cached.vectorB64, cached.dim);
-      if (decoded) vecs.push(decoded);
+      if (decoded) {
+        vecs.push(decoded);
+        activeIndexedHashes.add(hash);
+      }
     }
     if (vecs.length > 0) vectorMap.set(doc.ref, vecs);
   }
@@ -1252,7 +1359,7 @@ async function ensureIndexedEmbeddings(input: {
     stale: false,
     vectorMap,
     stats: {
-      indexedEntries: Math.min(persistedCount, allActiveHashes.size),
+      indexedEntries: Math.min(persistedCount, activeIndexedHashes.size),
       totalEntries: allActiveHashes.size,
       ...(input.endpoint.model.trim() ? { embeddingModel: input.endpoint.model.trim() } : {}),
       ...(dim > 0 ? { embeddingDim: dim } : {}),
@@ -1269,6 +1376,7 @@ export async function reindexScopedMemory(input: {
   readonly nowIso?: string;
   readonly fetchImpl?: RetrievalFetch;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
+  readonly authorizedSideThreadIds?: readonly ThreadId[];
 }): Promise<PavraRetrievalIndexStats> {
   const now = DateTime.nowUnsafe();
   const nowMs = input.nowMs ?? DateTime.toEpochMillis(now);
@@ -1289,6 +1397,9 @@ export async function reindexScopedMemory(input: {
     nowMs,
     nowIso,
     ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
+    ...(input.authorizedSideThreadIds
+      ? { authorizedSideThreadIds: input.authorizedSideThreadIds }
+      : {}),
   });
 
   const { config: retrievalConfig, corrupted } = await store.readRetrievalConfigSafe(
@@ -1327,6 +1438,7 @@ export async function reindexScopedMemory(input: {
     fetchImpl: input.fetchImpl ?? globalThis.fetch,
     expectedExclusionEpoch: startExclusionEpoch,
     expectedConfigRevision: retrievalConfig.configRevision ?? 0,
+    expectedConfigFingerprint: retrievalConfigFingerprint(retrievalConfig),
     forceRebuild: true,
   });
   return stats;
@@ -1343,6 +1455,7 @@ export async function searchScopedMemory(input: {
   readonly nowIso?: string;
   readonly fetchImpl?: RetrievalFetch;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
+  readonly authorizedSideThreadIds?: readonly ThreadId[];
 }): Promise<
   RetrievalSearchResponse & { readonly lastError?: string; readonly lastErrorCode?: string }
 > {
@@ -1364,12 +1477,26 @@ export async function searchScopedMemory(input: {
     nowIso,
     ...(input.kinds ? { kinds: input.kinds } : {}),
     ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
+    ...(input.authorizedSideThreadIds
+      ? { authorizedSideThreadIds: input.authorizedSideThreadIds }
+      : {}),
   });
   const lexical = scoreLexicalDocuments(input.query, docs, nowMs);
   const { config: retrievalConfig, corrupted: configCorrupted } =
     await store.readRetrievalConfigSafe(input.binding.id);
   const configRevision = retrievalConfig.configRevision ?? 0;
+  const configEpoch = retrievalConfig.configEpoch;
+  const configFingerprint = retrievalConfigFingerprint(retrievalConfig);
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
+
+  const isSearchConfigStillCurrent = async (): Promise<boolean> => {
+    const { config: current, corrupted } = await store.readRetrievalConfigSafe(input.binding.id);
+    if (corrupted) return false;
+    return (
+      (current.configRevision ?? 0) === configRevision &&
+      retrievalConfigFingerprint(current) === configFingerprint
+    );
+  };
 
   const useEmbedding =
     !configCorrupted &&
@@ -1381,14 +1508,14 @@ export async function searchScopedMemory(input: {
     validateRetrievalBaseUrl(retrievalConfig.rerank.baseUrl) !== null;
 
   if (!useEmbedding && !useRerank) {
-    // Re-check BOTH pause AND exclusion epoch even on lexical-only paths!
+    // Re-check BOTH pause AND scoped exclusion epoch even on lexical-only paths!
     if (await readMemoryPaused(input.stateDir, input.binding.id)) {
       return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
     const endEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
     const liveExclusions =
       endEpoch !== startExclusionEpoch
-        ? buildExclusionLookup(await store.readExclusions(input.binding.id))
+        ? buildExclusionLookup(await store.readExclusions(input.binding.id), input.threadId)
         : null;
     const filteredLexical = liveExclusions
       ? lexical.filter(({ doc }) => !isDocumentExcluded(doc, liveExclusions))
@@ -1450,6 +1577,7 @@ export async function searchScopedMemory(input: {
           fetchImpl,
           expectedExclusionEpoch: startExclusionEpoch,
           expectedConfigRevision: configRevision,
+          expectedConfigFingerprint: configFingerprint,
         }),
         fetchEmbeddings(endpoint, [input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS)], fetchImpl),
       ]);
@@ -1479,9 +1607,14 @@ export async function searchScopedMemory(input: {
         await memoryEmbeddingIndexStore(input.stateDir)
           .clear(input.binding.id)
           .catch(() => {});
+        degradedToLexical = true;
+        embeddingStatus = "degraded";
+        lastErrorCode = "invalid_payload";
+        lastError = "Embedding dimension changed; cache cleared for rebuild.";
+      } else {
+        hybridSucceeded = true;
+        embeddingStatus = "ok";
       }
-      hybridSucceeded = true;
-      embeddingStatus = "ok";
     } catch (cause) {
       const sanitized = sanitizeRetrievalError(cause);
       degradedToLexical = true;
@@ -1538,6 +1671,8 @@ export async function searchScopedMemory(input: {
       version: 1,
       bindingId: input.binding.id,
       configRevision,
+      ...(configEpoch ? { configEpoch } : {}),
+      configFingerprint,
       degradedToLexical,
       embeddingStatus,
       rerankStatus,
@@ -1560,7 +1695,7 @@ export async function searchScopedMemory(input: {
     ...Array.from(candidateMap.values()).map((c) => c.lexicalScore),
   );
   // Pre-rank the fused union and cap rerank batch at MAX_FUSED_RERANK_CANDIDATES (24).
-  const preRanked = Array.from(candidateMap.values())
+  let preRanked = Array.from(candidateMap.values())
     .map((entry) => {
       const normLex = entry.lexicalScore / maxLexical;
       const preScore = denseScores.size > 0 ? 0.65 * entry.denseScore + 0.35 * normLex : normLex;
@@ -1569,69 +1704,80 @@ export async function searchScopedMemory(input: {
     .sort((a, b) => b.preScore - a.preScore)
     .slice(0, MAX_FUSED_RERANK_CANDIDATES);
 
-  const scores = preRanked.map((c) => c.preScore);
+  let scores = preRanked.map((c) => c.preScore);
 
-  if (useRerank) {
-    const bound = resolveOriginBoundApiKey({
-      nextBaseUrl: retrievalConfig.rerank.baseUrl,
-      savedBaseUrl: retrievalConfig.rerank.baseUrl,
-      savedApiKey: retrievalConfig.rerank.apiKey,
-      savedApiKeyOrigin: retrievalConfig.rerank.apiKeyOrigin,
-    });
-    try {
-      const rawReranked = await fetchRerank(
-        {
-          baseUrl: retrievalConfig.rerank.baseUrl,
-          model: retrievalConfig.rerank.model,
-          ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
-        },
-        input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS),
-        preRanked.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
-        preRanked.length,
-        fetchImpl,
+  if (useRerank && preRanked.length > 0) {
+    // Recheck pause, exclusion generation, AND endpoint config IMMEDIATELY BEFORE sending ANY
+    // candidate document to the remote reranker so concurrent Forget/Pause/Config change can NEVER
+    // disclose forgotten plaintext to an outbound HTTP reranker!
+    if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+      return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+    }
+    if (!(await isSearchConfigStillCurrent())) {
+      return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+    }
+    const preRerankEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+    if (preRerankEpoch !== startExclusionEpoch) {
+      const liveBeforeRerank = buildExclusionLookup(
+        await store.readExclusions(input.binding.id),
+        input.threadId,
       );
-      if (rawReranked.size === preRanked.length) {
-        const normalizedRerank = normalizeRerankScores(rawReranked, retrievalConfig.rerank.model);
-        for (let i = 0; i < preRanked.length; i += 1) {
-          const rScore = normalizedRerank.get(i)!;
-          scores[i] = 0.7 * rScore + 0.3 * preRanked[i]!.preScore;
+      preRanked = preRanked.filter((entry) => !isDocumentExcluded(entry.doc, liveBeforeRerank));
+      scores = preRanked.map((c) => c.preScore);
+    }
+    if (preRanked.length > 0) {
+      const bound = resolveOriginBoundApiKey({
+        nextBaseUrl: retrievalConfig.rerank.baseUrl,
+        savedBaseUrl: retrievalConfig.rerank.baseUrl,
+        savedApiKey: retrievalConfig.rerank.apiKey,
+        savedApiKeyOrigin: retrievalConfig.rerank.apiKeyOrigin,
+      });
+      try {
+        const rawReranked = await fetchRerank(
+          {
+            baseUrl: retrievalConfig.rerank.baseUrl,
+            model: retrievalConfig.rerank.model,
+            ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+          },
+          input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS),
+          preRanked.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
+          preRanked.length,
+          fetchImpl,
+        );
+        if (rawReranked.size === preRanked.length) {
+          const normalizedRerank = normalizeRerankScores(rawReranked, retrievalConfig.rerank.model);
+          for (let i = 0; i < preRanked.length; i += 1) {
+            const rScore = normalizedRerank.get(i)!;
+            scores[i] = 0.7 * rScore + 0.3 * preRanked[i]!.preScore;
+          }
+          hybridSucceeded = true;
+          rerankStatus = "ok";
+        } else {
+          degradedToLexical = true;
+          rerankStatus = "degraded";
+          lastErrorCode = "invalid_payload";
+          lastError =
+            rawReranked.size === 0
+              ? "Rerank endpoint returned no scores."
+              : "Rerank endpoint returned incomplete candidate scores.";
         }
-        hybridSucceeded = true;
-        rerankStatus = "ok";
-      } else {
+      } catch (cause) {
+        const sanitized = sanitizeRetrievalError(cause);
         degradedToLexical = true;
         rerankStatus = "degraded";
-        lastErrorCode = "invalid_payload";
-        lastError =
-          rawReranked.size === 0
-            ? "Rerank endpoint returned no scores."
-            : "Rerank endpoint returned incomplete candidate scores.";
+        lastErrorCode = sanitized.code;
+        lastError = sanitized.message;
       }
-    } catch (cause) {
-      const sanitized = sanitizeRetrievalError(cause);
-      degradedToLexical = true;
-      rerankStatus = "degraded";
-      lastErrorCode = sanitized.code;
-      lastError = sanitized.message;
     }
   }
 
-  // Re-check BOTH memoryPaused AND exclusionEpoch after network I/O so an in-flight search
-  // can NEVER leak lines, multiline home notes, claims, or chat messages forgotten mid-flight!
-  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
-    return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
-  }
-  const endExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-  const liveExclusions =
-    endExclusionEpoch !== startExclusionEpoch
-      ? buildExclusionLookup(await store.readExclusions(input.binding.id))
-      : null;
-
-  // Persist mutable health ONLY to retrieval-health.json fenced by configRevision.
+  // Persist mutable health ONLY to retrieval-health.json fenced by configRevision + configEpoch + fingerprint.
   await store.writeRetrievalHealth({
     version: 1,
     bindingId: input.binding.id,
     configRevision,
+    ...(configEpoch ? { configEpoch } : {}),
+    configFingerprint,
     degradedToLexical,
     embeddingStatus,
     rerankStatus,
@@ -1639,6 +1785,17 @@ export async function searchScopedMemory(input: {
     ...(degradedToLexical && lastError ? { lastError } : {}),
     updatedAt: nowIso,
   });
+
+  // Perform the FINAL pause + exclusionEpoch check AFTER ALL awaited bookkeeping (including health write)
+  // so no concurrent Forget or Pause can ever leak through the post-rerank / post-health window!
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+  }
+  const endExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+  const liveExclusions =
+    endExclusionEpoch !== startExclusionEpoch
+      ? buildExclusionLookup(await store.readExclusions(input.binding.id), input.threadId)
+      : null;
 
   const mode: "lexical" | "hybrid" = hybridSucceeded ? "hybrid" : "lexical";
   const ranked = preRanked
@@ -1706,6 +1863,7 @@ export async function getScopedMemoryRef(input: {
   readonly endLine?: number;
   readonly nowMs?: number;
   readonly chatHistory?: readonly ScopedChatHistorySnippet[];
+  readonly authorizedSideThreadIds?: readonly ThreadId[];
 }): Promise<RetrievalGetResponse> {
   const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
   const store = memoryVersionStore(input.stateDir);
@@ -1721,11 +1879,17 @@ export async function getScopedMemoryRef(input: {
   }
 
   const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
-  const exclusions = buildExclusionLookup(await store.readExclusions(input.binding.id));
+  const exclusions = buildExclusionLookup(
+    await store.readExclusions(input.binding.id),
+    input.threadId,
+  );
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
   const ref = input.ref.trim();
 
-  const finalizeGet = async (result: RetrievalGetResponse): Promise<RetrievalGetResponse> => {
+  const finalizeGet = async (
+    result: RetrievalGetResponse,
+    recheckTyped?: (liveExclusions: ExclusionLookup) => Promise<boolean>,
+  ): Promise<RetrievalGetResponse> => {
     if (await readMemoryPaused(input.stateDir, input.binding.id)) {
       return {
         paused: true,
@@ -1738,14 +1902,20 @@ export async function getScopedMemoryRef(input: {
     }
     const endEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
     if (endEpoch !== startExclusionEpoch) {
-      const liveExclusions = buildExclusionLookup(await store.readExclusions(input.binding.id));
+      const liveExclusions = buildExclusionLookup(
+        await store.readExclusions(input.binding.id),
+        input.threadId,
+      );
+      if (recheckTyped && !(await recheckTyped(liveExclusions))) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
       const scrubbed = filterExcludedMemoryLines(result.content, liveExclusions).content;
       if (!scrubbed.trim()) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
-      return { ...result, content: scrubbed };
+      return { ...result, content: redactMemorySecrets(scrubbed).text };
     }
-    return result;
+    return { ...result, content: redactMemorySecrets(result.content).text };
   };
 
   if (ref === "memory" || ref.startsWith("memory:L")) {
@@ -1753,28 +1923,27 @@ export async function getScopedMemoryRef(input: {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
     const home = assistantHome(input.stateDir, "personal");
-    const { content: rawContent } = await home.readMemory(input.binding);
-    // Preserve exact 1-based line numbers when masking excluded lines so `memory:L2` returned
-    // by search ALWAYS maps to original line 2 instead of shifting off by 1!
+    const [{ content: rawContent }, claimsStore] = await Promise.all([
+      home.readMemory(input.binding),
+      store.readClaims(input.binding.id),
+    ]);
+    // Preserve exact 1-based line numbers when masking excluded or expired lines so `memory:L2`
+    // returned by search ALWAYS maps to original line 2 instead of shifting off by 1!
     const rawLines = rawContent.split(/\r\n?|\n/u);
     const lineMatch = /^memory:L(\d+)$/u.exec(ref);
+    const isLineSuppressed = (line: string, lookup: ExclusionLookup) =>
+      line.trim().length > 0 &&
+      (lookup.contentHashes.has(fingerprintMemoryContent(line)) ||
+        filterExpiredClaimLines(line, claimsStore.claims, nowMs).removedCount > 0);
     if (lineMatch) {
       const targetIdx = Number(lineMatch[1]) - 1;
       const targetLine = rawLines[targetIdx];
-      if (
-        targetLine === undefined ||
-        (targetLine.trim().length > 0 &&
-          exclusions.contentHashes.has(fingerprintMemoryContent(targetLine)))
-      ) {
+      if (targetLine === undefined || isLineSuppressed(targetLine, exclusions)) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
     }
     const maskedContent = rawLines
-      .map((line) =>
-        line.trim().length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(line))
-          ? ""
-          : line,
-      )
+      .map((line) => (isLineSuppressed(line, exclusions) ? "" : redactMemorySecrets(line).text))
       .join("\n");
     const defaultStart = lineMatch ? Number(lineMatch[1]) : input.startLine;
     const defaultEnd = lineMatch ? Math.min(defaultStart! + 15, rawLines.length) : input.endLine;
@@ -1783,7 +1952,19 @@ export async function getScopedMemoryRef(input: {
       input.startLine ?? defaultStart,
       input.endLine ?? defaultEnd,
     );
-    return finalizeGet({ paused: false, found: true, ref, sourceKind: "memory", ...bounded });
+    return finalizeGet(
+      { paused: false, found: true, ref, sourceKind: "memory", ...bounded },
+      async (liveExclusions) => {
+        if (lineMatch) {
+          const targetIdx = Number(lineMatch[1]) - 1;
+          const targetLine = rawLines[targetIdx];
+          if (targetLine === undefined || isLineSuppressed(targetLine, liveExclusions)) {
+            return false;
+          }
+        }
+        return true;
+      },
+    );
   }
 
   if (ref.startsWith("claim:")) {
@@ -1804,8 +1985,8 @@ export async function getScopedMemoryRef(input: {
       salience: claim.salience,
       confidence: claim.confidence,
       speaker: claim.speaker,
-      text: claim.text,
-      quote: claim.quote,
+      text: redactMemorySecrets(claim.text).text,
+      ...(claim.quote ? { quote: redactMemorySecrets(claim.quote).text } : {}),
       ...(claim.sourcePath ? { sourcePath: claim.sourcePath } : {}),
       ...(claim.sourceLine ? { sourceLine: claim.sourceLine } : {}),
       ...(claim.validUntil ? { validUntil: claim.validUntil } : {}),
@@ -1813,13 +1994,26 @@ export async function getScopedMemoryRef(input: {
       observedAt: claim.updatedAt,
       evidenceHandles: claim.evidenceHandles,
     });
-    return finalizeGet({
-      paused: false,
-      found: true,
-      ref,
-      sourceKind: "claim",
-      ...sliceLinesBounded(text, input.startLine, input.endLine),
-    });
+    return finalizeGet(
+      {
+        paused: false,
+        found: true,
+        ref,
+        sourceKind: "claim",
+        ...sliceLinesBounded(text, input.startLine, input.endLine),
+      },
+      async (liveExclusions) => {
+        // Re-check original typed claim (NOT serialized JSON!) on any concurrent Forget!
+        if (isClaimExcluded(claim, liveExclusions)) return false;
+        const freshClaims = await store.readClaims(input.binding.id);
+        const liveClaim = freshClaims.claims.find((c) => c.claimId === claimId);
+        return Boolean(
+          liveClaim &&
+          isClaimEffective(liveClaim, nowMs) &&
+          !isClaimExcluded(liveClaim, liveExclusions),
+        );
+      },
+    );
   }
 
   // Legacy numeric `saved_excerpt:<idx>` compatibility fallback
@@ -1830,41 +2024,58 @@ export async function getScopedMemoryRef(input: {
     if (!item || exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    return finalizeGet({
-      paused: false,
-      found: true,
-      ref,
-      sourceKind: "saved_excerpt",
-      ...sliceLinesBounded(item.text, input.startLine, input.endLine),
-    });
+    return finalizeGet(
+      {
+        paused: false,
+        found: true,
+        ref,
+        sourceKind: "saved_excerpt",
+        ...sliceLinesBounded(redactMemorySecrets(item.text).text, input.startLine, input.endLine),
+      },
+      async (liveExclusions) =>
+        !liveExclusions.contentHashes.has(fingerprintMemoryContent(item.text)),
+    );
   }
 
   if (ref.startsWith("home_note:")) {
     if (isSide) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    const fileName = ref.slice("home_note:".length);
+    const relPath = ref.slice("home_note:".length);
+    const parts = relPath.split("/");
+    const validRel =
+      parts.length >= 1 &&
+      parts.length <= 5 &&
+      parts.slice(0, -1).every((seg) => isSafeLibrarySegment(seg)) &&
+      isSafeTextNoteFilename(parts[parts.length - 1]!);
     if (
-      !SAFE_NOTE_FILENAME_RE.test(fileName) ||
-      exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${fileName}`))
+      !validRel ||
+      exclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${relPath}`))
     ) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
     try {
       const notesDir = await ensureHomeNotesDirChain(input.stateDir, input.binding);
-      const filePath = NodePath.join(notesDir, fileName);
+      const filePath = NodePath.join(notesDir, ...parts);
       const rawContent = await readPrivateFile(filePath, { maxBytes: MAX_HOME_NOTE_BYTES });
-      const content = filterExcludedMemoryLines(rawContent, exclusions).content;
+      const content = redactMemorySecrets(
+        filterExcludedMemoryLines(rawContent, exclusions).content,
+      ).text;
       if (!content.trim()) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
-      return finalizeGet({
-        paused: false,
-        found: true,
-        ref,
-        sourceKind: "home_note",
-        ...sliceLinesBounded(content, input.startLine, input.endLine),
-      });
+      return finalizeGet(
+        {
+          paused: false,
+          found: true,
+          ref,
+          sourceKind: "home_note",
+          ...sliceLinesBounded(content, input.startLine, input.endLine),
+        },
+        async (liveExclusions) =>
+          !liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(`home_note:${relPath}`)) &&
+          filterExcludedMemoryLines(rawContent, liveExclusions).content.trim().length > 0,
+      );
     } catch {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
@@ -1876,18 +2087,26 @@ export async function getScopedMemoryRef(input: {
     threadId: input.threadId,
     nowMs,
     ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
+    ...(input.authorizedSideThreadIds
+      ? { authorizedSideThreadIds: input.authorizedSideThreadIds }
+      : {}),
   });
-  const doc = docs.find((entry) => entry.ref === ref);
+  const doc = docs.find(
+    (entry) => entry.ref === ref || entry.canonicalHandles?.includes(ref) === true,
+  );
   if (!doc) {
     return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
   }
-  return finalizeGet({
-    paused: false,
-    found: true,
-    ref,
-    sourceKind: doc.sourceKind,
-    ...sliceLinesBounded(doc.text, input.startLine, input.endLine),
-  });
+  return finalizeGet(
+    {
+      paused: false,
+      found: true,
+      ref,
+      sourceKind: doc.sourceKind,
+      ...sliceLinesBounded(doc.text, input.startLine, input.endLine),
+    },
+    async (liveExclusions) => !isDocumentExcluded(doc, liveExclusions),
+  );
 }
 
 export async function explainScopedClaims(input: {
@@ -1930,7 +2149,7 @@ export async function explainScopedClaims(input: {
     endExclusionEpoch !== startExclusionEpoch
       ? await store.readExclusions(input.binding.id)
       : exclusionsStore;
-  const exclusions = buildExclusionLookup(liveExclusionsStore);
+  const exclusions = buildExclusionLookup(liveExclusionsStore, input.threadId);
   const conflicts = manifest?.pendingConflicts ?? [];
 
   const visibleClaims = claimsStore.claims.filter(

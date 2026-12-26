@@ -72,7 +72,7 @@ export function isValidSideChatId(threadId: ThreadId): boolean {
 }
 
 export function sideChatThreadId(id: string): ThreadId {
-  return ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + id);
+  return ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + id.toLowerCase());
 }
 
 function sameSource(left: PavraSource, right: PavraSource): boolean {
@@ -131,7 +131,8 @@ function validateWorkspaceIntegrity(
   }
   const chatIds = new Set<string>();
   for (const chat of workspace.chats) {
-    if (!isValidSideChatId(chat.threadId) || chatIds.has(chat.threadId)) {
+    const normalized = chat.threadId.toLowerCase();
+    if (!isValidSideChatId(chat.threadId) || chatIds.has(normalized)) {
       throw new AssistantFileError({
         message: "The assistant workspace contains invalid side chats.",
       });
@@ -141,7 +142,7 @@ function validateWorkspaceIntegrity(
         message: "The assistant workspace references an unknown space.",
       });
     }
-    chatIds.add(chat.threadId);
+    chatIds.add(normalized);
   }
   if (!validGoalTree(workspace.goals) || !validTracking(workspace.tracking, workspace.goals)) {
     throw new AssistantFileError({
@@ -441,7 +442,9 @@ export function applyWorkspaceChange(
         return { ok: false, message: "Unknown workspace space." };
       }
       const threadId = sideChatThreadId(change.id);
-      const existing = current.chats.find((entry) => entry.threadId === threadId);
+      const existing = current.chats.find(
+        (entry) => entry.threadId.toLowerCase() === threadId.toLowerCase(),
+      );
       if (existing) {
         if (
           existing.title === change.title &&

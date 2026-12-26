@@ -142,9 +142,9 @@ export function sideChatProjectId(binding: Pick<Binding, "id">, threadId: Thread
   return ProjectId.make(
     PAVRA_ASSISTANT_PROJECT_PREFIX +
       "side-" +
-      binding.id +
+      binding.id.toLowerCase() +
       "-" +
-      threadId.slice(PAVRA_SIDE_CHAT_PREFIX.length),
+      threadId.slice(PAVRA_SIDE_CHAT_PREFIX.length).toLowerCase(),
   );
 }
 
@@ -154,13 +154,14 @@ export async function sideChatHome(
   threadId: ThreadId,
   create = false,
 ) {
-  const id = threadId.slice(PAVRA_SIDE_CHAT_PREFIX.length);
-  if (!threadId.startsWith(PAVRA_SIDE_CHAT_PREFIX) || !isUuid(id) || !isUuid(binding.id)) {
+  const rawId = threadId.slice(PAVRA_SIDE_CHAT_PREFIX.length);
+  if (!threadId.startsWith(PAVRA_SIDE_CHAT_PREFIX) || !isUuid(rawId) || !isUuid(binding.id)) {
     throw new AssistantFileError({ message: "Invalid side chat identifier." });
   }
+  const id = rawId.toLowerCase();
   const root = NodePath.join(stateDir, "pavra");
   const chats = NodePath.join(root, "side-chats");
-  const owner = NodePath.join(chats, binding.id);
+  const owner = NodePath.join(chats, binding.id.toLowerCase());
   const directory = NodePath.join(owner, id);
   for (const path of [root, chats, owner, directory]) await ensureLocalDirectory(path, create);
   return directory;

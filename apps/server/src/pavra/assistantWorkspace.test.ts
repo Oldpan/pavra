@@ -18,7 +18,10 @@ import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
-import { PAVRA_ASSISTANT_PROJECT_PREFIX } from "@t3tools/contracts/pavraAssistant";
+import {
+  PAVRA_ASSISTANT_PROJECT_PREFIX,
+  PavraAssistantSnapshot,
+} from "@t3tools/contracts/pavraAssistant";
 import type { PavraJournal, PavraJournalChange } from "@t3tools/contracts/pavraJournal";
 import {
   PAVRA_SIDE_CHAT_PREFIX,
@@ -2451,7 +2454,9 @@ it.effect(
       yield* TestClock.adjust("5 minutes");
       yield* service.tick;
       yield* service.tick;
-      expect(prompts).toHaveLength(1);
+      // Muse 04 §4 two-stage separation: 1 private-notes prompt + 1 taste-summary Feed editorial prompt.
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).not.toContain("我会在这个对话里保留");
       const privateView = yield* view(side);
       expect(privateView.notes.map((note) => note.summary)).toEqual(["私有整理"]);
       expect(privateView.ideas[0]?.title).toBe("准备验证");
@@ -2488,7 +2493,7 @@ it.effect(
       const restarted = yield* build();
       yield* restarted.tick;
       expect((yield* view(side)).notes).toEqual([]);
-      expect(prompts).toHaveLength(1);
+      expect(prompts).toHaveLength(2);
       expect((yield* Effect.promise(sharedFile(stateDir, binding).read)).shared).toEqual([]);
       expect((yield* Effect.promise(conversationFile(stateDir, binding, side).read)).notes).toEqual(
         [],
@@ -2606,19 +2611,25 @@ it.effect(
       yield* TestClock.adjust("5 minutes");
       yield* service.tick;
       yield* service.tick;
-      expect(prompts).toHaveLength(1);
+      // Stage 1 extracts private notes from raw pairs; Stage 2 generates Feed strictly from taste themes.
+      expect(prompts).toHaveLength(2);
       expect(prompts[0]).toContain("第一次讨论的路线");
       expect(prompts[0]).toContain("第二次讨论的时间");
       expect(prompts[0]).not.toContain(id);
+      expect(prompts[1]).not.toContain("第一次讨论的路线");
+      expect(prompts[1]).not.toContain("第二次讨论的时间");
       const { notes, feed } = yield* view(id);
       expect(notes).toMatchObject([
         { summary: "确定出发时间", source: { messageId: "time-user" } },
         { summary: "私有整理", source: { messageId: "route-user" } },
       ]);
-      expect(feed).toMatchObject([
-        { title: "时间待核对", source: { messageId: "time-response" } },
-        { title: "完成选择", source: { messageId: "route-response" } },
-      ]);
+      expect(feed.map((item) => item.title)).toEqual(["时间待核对", "完成选择"]);
+      expect(
+        feed.every(
+          (item) =>
+            item.source.kind === "message" && item.source.messageId.startsWith("pavra-edition:"),
+        ),
+      ).toBe(true);
       // An invalid duplicate index cannot attach an invented summary to a different turn.
       yield* TestClock.adjust("1 second");
       reply(id, yield* DateTime.now, "第三次讨论的车辆", "train");
@@ -2629,7 +2640,7 @@ it.effect(
       results[1] = { ...results[0]!, note: "来源不确定" };
       yield* TestClock.adjust("5 minutes");
       yield* service.tick;
-      expect(prompts).toHaveLength(2);
+      expect(prompts).toHaveLength(4);
       const next = yield* view(id);
       expect(next.notes.map((note) => note.summary)).not.toContain("来源不确定");
       expect(next.feed.slice(0, 2).map((item) => item.title)).toEqual([
@@ -2664,9 +2675,13 @@ it.effect("does not send turns from a paused period to a writer when a feature i
     yield* service.tick;
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("Leave note empty");
+    expect(prompts[0]).not.toContain("该回复可以生成动态，不能作为笔记保存");
     const next = yield* view(id);
     expect(next.notes).toEqual([]);
-    expect(next.feed[0]?.source).toMatchObject({ messageId: "brief-only-response" });
+    expect(next.feed[0]?.source.kind === "message").toBe(true);
+    if (next.feed[0]?.source.kind === "message") {
+      expect(next.feed[0].source.messageId.startsWith("pavra-edition:")).toBe(true);
+    }
     reply(id, yield* DateTime.now, "用户已明确要求不要记录这次对话", "sensitive");
     yield* TestClock.adjust("5 minutes");
     yield* service.tick;
@@ -2987,7 +3002,8 @@ it.effect(
         source: initial.feed[0]?.source,
       });
       expect(initial.reminders).toEqual([]);
-      // The later idle digest must get the private pair alone.
+      // The later idle editorial Feed writer receives only anonymized taste themes (never raw
+      // private conversation prose) and never mixes public news headlines into private synthesis.
       yield* set(initial, {
         action: "preferences",
         preferences: { ...initial.preferences, autoNotes: false },
@@ -2995,7 +3011,7 @@ it.effect(
       yield* TestClock.adjust("5 minutes");
       yield* tick;
       expect(prompts).toHaveLength(2);
-      expect(prompts[1]).toContain("私人细节");
+      expect(prompts[1]).not.toContain("仅当前会话可见的私人细节");
       expect(prompts[1]).not.toContain("周末高铁调整");
       yield* TestClock.adjust("6 hours");
       yield* tick;
@@ -4238,8 +4254,11 @@ it.effect(
     ),
 );
 
+const encodeAssistantSnapshot = Schema.encodeSync(PavraAssistantSnapshot);
+const decodeAssistantSnapshot = Schema.decodeUnknownSync(PavraAssistantSnapshot);
+
 it.effect(
-  "Astra R1 #7, #13, #23, #24: legacy request filters exclusions & fails closed on corruption, deleteChat permanently blocks UUID reuse, setGoalMeta syncs goal.completed and preserves paused on title edits",
+  "Astra R1 #7, #13, #23, #24 + R2 P0-A, P1-I, P2-H, UI P2 #11: encoded PavraAssistantSnapshot wire contract, APFS case-variant side-chat rejection, authoritative goal.completed, setGoalMeta optimistic concurrency, and atomic starter category on planGoal",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -4248,8 +4267,29 @@ it.effect(
         yield* TestClock.setTime(Date.parse("2026-12-26T10:00:00.000Z"));
         const assistant = yield* harness.buildAssistant();
         const opened = yield* assistant.request({ action: "open" });
+        // P0-A: Actual wire schema encode + decode MUST pass on open, read, save, and conflicting save!
+        expect(() => decodeAssistantSnapshot(encodeAssistantSnapshot(opened))).not.toThrow();
+        const readSnap = yield* assistant.request({ action: "read" });
+        expect(readSnap.conflict).toBe(false);
+        expect(() => decodeAssistantSnapshot(encodeAssistantSnapshot(readSnap))).not.toThrow();
+        const savedSnap = yield* assistant.request({
+          action: "save",
+          id: opened.id,
+          revision: readSnap.revision,
+          content: "- wire verified\n",
+        });
+        expect(savedSnap.conflict).toBe(false);
+        expect(() => decodeAssistantSnapshot(encodeAssistantSnapshot(savedSnap))).not.toThrow();
+        const conflictSnap = yield* assistant.request({
+          action: "save",
+          id: opened.id,
+          revision: readSnap.revision,
+          content: "- stale write\n",
+        });
+        expect(conflictSnap.conflict).toBe(true);
+        expect(() => decodeAssistantSnapshot(encodeAssistantSnapshot(conflictSnap))).not.toThrow();
 
-        // #13: Create side chat, delete it -> cannot reattach same UUID via newChat or resolvePersonalConversation!
+        // #13 + P1-I: Create side chat, delete it -> cannot reattach same OR uppercase UUID on APFS!
         yield* assistant.updateWorkspace({
           threadId: opened.threadId,
           revision: 0,
@@ -4273,20 +4313,35 @@ it.effect(
           }),
         );
         expect(reuseDeletedExit._tag).toBe("Failure");
+        const uppercaseReuseExit = yield* Effect.exit(
+          assistant.updateWorkspace({
+            threadId: opened.threadId,
+            revision: 2,
+            change: {
+              action: "newChat",
+              id: UUID_1.toUpperCase(),
+              title: "Reattach uppercase",
+              spaceId: null,
+            },
+          }),
+        );
+        expect(uppercaseReuseExit._tag).toBe("Failure");
 
-        // #24: Create a goal, pause it via setGoalMeta, edit title -> status MUST stay "paused"!
-        // Then setGoalMeta(status: "completed") -> MUST set goal.completed = true AND bump revision!
+        // #24 + P2-H + UI P2 #11: Atomic category on `goal`/`planGoal`, revision bump on `setGoalMeta`,
+        // stale `setGoalMeta` rejected, and `goal.completed` strictly authoritative!
         yield* assistant.updateWorkspace({
           threadId: opened.threadId,
           revision: 2,
           change: {
-            action: "goal",
+            action: "planGoal",
             id: UUID_2,
             title: "Run 5k",
             detail: "Morning jogs",
             spaceId: null,
             completed: false,
             source: null,
+            category: "Health",
+            origin: "user_goal",
           },
         });
         yield* assistant.updateWorkspace({
@@ -4294,9 +4349,18 @@ it.effect(
           revision: 3,
           change: { action: "setGoalMeta", id: UUID_2, status: "paused", category: "Health" },
         });
+        // P2-H: Stale revision after setGoalMeta MUST be rejected!
+        const staleAfterMetaExit = yield* Effect.exit(
+          assistant.updateWorkspace({
+            threadId: opened.threadId,
+            revision: 3,
+            change: { action: "setGoalMeta", id: UUID_2, category: "Career" },
+          }),
+        );
+        expect(staleAfterMetaExit._tag).toBe("Failure");
         yield* assistant.updateWorkspace({
           threadId: opened.threadId,
-          revision: 3,
+          revision: 4,
           change: {
             action: "goal",
             id: UUID_2,
@@ -4319,13 +4383,13 @@ it.effect(
         // Complete via setGoalMeta -> syncs goal.completed = true & bumps workspace revision!
         yield* assistant.updateWorkspace({
           threadId: opened.threadId,
-          revision: 4,
+          revision: 5,
           change: { action: "setGoalMeta", id: UUID_2, status: "completed" },
         });
         const snap2 = yield* stream.take;
         expect(Result.isSuccess(snap2)).toBe(true);
         if (Result.isSuccess(snap2)) {
-          expect(snap2.success.revision).toBe(5);
+          expect(snap2.success.revision).toBe(6);
           const g = snap2.success.goals.find((row) => row.id === UUID_2);
           expect(g?.completed).toBe(true);
           expect(g?.status).toBe("completed");

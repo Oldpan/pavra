@@ -229,6 +229,7 @@ describe("Pavra Phase 3 Memory System", () => {
             "claim",
             "home_note",
             "memory_line",
+            "memory_line",
             "private_note",
             "shared_summary",
           ]);
@@ -600,7 +601,12 @@ describe("Pavra Phase 3 Memory System", () => {
                   );
                 }
                 return new Response(
-                  JSON.stringify({ results: [{ index: 0, relevance_score: 0.88 }] }),
+                  JSON.stringify({
+                    results: [
+                      { index: 0, relevance_score: 0.88 },
+                      { index: 1, relevance_score: 0.12 },
+                    ],
+                  }),
                   { status: 200 },
                 );
               },
@@ -2164,6 +2170,7 @@ describe("Pavra Phase 3 Memory System", () => {
               storedPlan: {
                 bindingId: launchedBinding.id,
                 threadId: launchedBinding.threadId,
+                scope: "main",
                 memoryBaseRevision: afterReconcile.currentRevision,
                 homeNoteRevisions: {},
                 journalSequences: { [launchedBinding.threadId]: 1 },

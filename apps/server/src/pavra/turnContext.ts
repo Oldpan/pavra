@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts/pavraAssistant";
 import { PAVRA_PAGE_CHARS } from "@t3tools/contracts/pavraJournal";
 import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { quoteSlashCommands } from "../orchestration-v2/ContextHandoffDelivery.ts";
@@ -28,12 +29,19 @@ import {
   fingerprintMemoryContent,
   fingerprintSourceHandle,
 } from "./memoryRedaction.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import {
   readAlignmentSynthesis,
+  readRelationshipIndexHead,
   readStandingIdentityFile,
   STANDING_IDENTITY_FILES,
 } from "./memoryStandingFiles.ts";
-import { buildExclusionLookup, memoryVersionStore, readMemoryPaused } from "./memoryVersioning.ts";
+import {
+  buildExclusionLookup,
+  filterExpiredClaimLines,
+  memoryVersionStore,
+  readMemoryPaused,
+} from "./memoryVersioning.ts";
 import { readNetwork } from "./network.ts";
 
 const encodeMemory = Schema.encodeSync(Schema.fromJsonString(Schema.String));
@@ -237,6 +245,7 @@ async function personalSections(
     readonly archived?: boolean;
     readonly memoryPaused?: boolean;
     readonly includeStanding?: boolean;
+    readonly nowMs: number;
   },
 ): Promise<
   Pick<ContextSections, "profile" | "guidance" | "notes" | "page" | "standing" | "goals">
@@ -250,7 +259,7 @@ async function personalSections(
         sharedFile(stateDir, binding).read(),
         versionStore.readExclusions(binding.id),
       ]);
-  const exclusions = exclusionsStore ? buildExclusionLookup(exclusionsStore) : undefined;
+  const exclusions = exclusionsStore ? buildExclusionLookup(exclusionsStore, threadId) : undefined;
   const profile = sharedIdentity(workspace);
   const guidance = options.archived ? undefined : planningGuidance(options.bound);
   const confirmedSummaries =
@@ -309,11 +318,20 @@ async function personalSections(
       }
     }
     if (exclusions) {
-      const synthesis = await readAlignmentSynthesis({ stateDir, binding, exclusions }).catch(
-        () => "",
-      );
-      if (synthesis) {
-        standingMap["ALIGNMENT_SYNTHESIS.md"] = quoteSlashCommands(synthesis);
+      const [synthesis, claimsStore, relationshipHead] = await Promise.all([
+        readAlignmentSynthesis({ stateDir, binding, exclusions }).catch(() => ""),
+        versionStore.readClaims(binding.id).catch(() => null),
+        readRelationshipIndexHead({ stateDir, binding, exclusions }).catch(() => ""),
+      ]);
+      const filteredSynthesis =
+        synthesis && claimsStore
+          ? filterExpiredClaimLines(synthesis, claimsStore.claims, options.nowMs).content.trim()
+          : synthesis;
+      if (filteredSynthesis) {
+        standingMap["ALIGNMENT_SYNTHESIS.md"] = quoteSlashCommands(filteredSynthesis);
+      }
+      if (relationshipHead) {
+        standingMap["RELATIONSHIPS_INDEX"] = quoteSlashCommands(relationshipHead);
       }
     }
     if (Object.keys(standingMap).length > 0) {
@@ -444,133 +462,154 @@ export function assistantTurnContextDelivery(
   ) {
     return Effect.succeed({ kind: "empty", text: "" });
   }
-  return Effect.tryPromise({
-    try: async () => {
-      if (
-        supervisor &&
-        (cwd === null ||
-          thread.worktreePath !== null ||
-          (await readNetwork(stateDir))?.role !== "member")
-      ) {
-        throw new AssistantFileError({ message: "Only a member machine runs a supervisor." });
-      }
-      const home = assistantHome(stateDir, supervisor ? "supervisor" : "personal");
-      const binding = await home.readBinding();
-      if (side) {
-        const unavailable = new AssistantFileError({
-          message: "Reopen this side chat on the active personal assistant.",
-        });
-        const network = await readNetwork(stateDir);
+  return Effect.gen(function* () {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    return yield* Effect.tryPromise({
+      try: async () => {
         if (
-          !binding?.launched ||
+          supervisor &&
+          (cwd === null ||
+            thread.worktreePath !== null ||
+            (await readNetwork(stateDir))?.role !== "member")
+        ) {
+          throw new AssistantFileError({ message: "Only a member machine runs a supervisor." });
+        }
+        const home = assistantHome(stateDir, supervisor ? "supervisor" : "personal");
+        const binding = await home.readBinding();
+        if (side) {
+          const unavailable = new AssistantFileError({
+            message: "Reopen this side chat on the active personal assistant.",
+          });
+          const network = await readNetwork(stateDir);
+          if (
+            !binding?.launched ||
+            !cwd ||
+            thread.worktreePath !== null ||
+            thread.projectId !== sideChatProjectId(binding, thread.id) ||
+            network?.role === "member"
+          )
+            throw unavailable;
+          const [workspace, pinState] = await Promise.all([
+            assistantWorkspaceStore(stateDir).read(binding),
+            chatPinStore(stateDir).read(binding.id),
+          ]);
+          const normalizedTid = thread.id.toLowerCase();
+          if (pinState.deletedThreadIds.some((id) => id.toLowerCase() === normalizedTid)) {
+            throw unavailable;
+          }
+          const chat = workspace.chats.find(
+            (entry) => entry.threadId.toLowerCase() === normalizedTid,
+          );
+          if (!chat) throw unavailable;
+          const expected = await sideChatHome(stateDir, binding, thread.id);
+          if ((await NodeFSP.realpath(cwd)) !== (await NodeFSP.realpath(expected)))
+            throw unavailable;
+          if (validateOnly || (nativeRestart && !replacement)) {
+            return { kind: "empty" as const, text: "" };
+          }
+          const role = chat.archived
+            ? !network
+              ? "You are the user's personal assistant in an archived independent side chat. Answer in the user's language and stay in this chat's folder. This machine is unbound. This chat is archived: do not propose goal or reminder changes."
+              : "You are the user's personal assistant in an archived independent side chat. Answer in the user's language and stay in this chat's folder. This chat is archived: do not start new machine tasks, edit machine notes, or propose goal or reminder changes; only use pavra_task status or cancel for existing tasks here. Cancel only when the user asks."
+            : !network
+              ? "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. This machine is not bound; bound machines are unavailable."
+              : "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. Use pavra_task for work on bound machines (local host or linked members): inspect on demand, preserve exact user details, never substitute requested models/providers, and never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes. Cancel only when the user asks.";
+          const memoryPaused = await readMemoryPaused(stateDir, binding.id);
+          const personal = await personalSections(stateDir, binding, thread.id, workspace, {
+            bound: Boolean(network),
+            archived: chat.archived,
+            memoryPaused,
+            nowMs,
+          });
+          return buildDelivery({ role, ...personal }, replacement ? undefined : previous);
+        }
+        if (
           !cwd ||
-          thread.worktreePath !== null ||
-          thread.projectId !== sideChatProjectId(binding, thread.id) ||
-          network?.role === "member"
-        )
-          throw unavailable;
-        const workspace = await assistantWorkspaceStore(stateDir).read(binding);
-        const chat = workspace.chats.find((entry) => entry.threadId === thread.id);
-        if (!chat) throw unavailable;
-        const expected = await sideChatHome(stateDir, binding, thread.id);
-        if ((await NodeFSP.realpath(cwd)) !== (await NodeFSP.realpath(expected))) throw unavailable;
+          binding?.threadId !== thread.id ||
+          binding.projectId !== thread.projectId ||
+          (await NodeFSP.realpath(cwd)) !== (await NodeFSP.realpath(home.directory(binding)))
+        ) {
+          if (supervisor)
+            throw new AssistantFileError({ message: "The machine supervisor is not active." });
+          return { kind: "empty" as const, text: "" };
+        }
+        // A standalone installation can subsequently be bound as a member. Its old
+        // personal thread still exists in history, but must not resume with those notes.
+        const network = supervisor ? null : await readNetwork(stateDir);
+        if (network?.role === "member") {
+          throw new AssistantFileError({ message: "This role is not active on this machine." });
+        }
         if (validateOnly || (nativeRestart && !replacement)) {
           return { kind: "empty" as const, text: "" };
         }
-        const role = chat.archived
-          ? !network
-            ? "You are the user's personal assistant in an archived independent side chat. Answer in the user's language and stay in this chat's folder. This machine is unbound. This chat is archived: do not propose goal or reminder changes."
-            : "You are the user's personal assistant in an archived independent side chat. Answer in the user's language and stay in this chat's folder. This chat is archived: do not start new machine tasks, edit machine notes, or propose goal or reminder changes; only use pavra_task status or cancel for existing tasks here. Cancel only when the user asks."
-          : !network
-            ? "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. This machine is not bound; bound machines are unavailable."
-            : "You are the user's personal assistant in an independent side chat. Answer in the user's language and stay in this chat's folder. Use pavra_task for work on bound machines (local host or linked members): inspect on demand, preserve exact user details, never substitute requested models/providers, and never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes. Cancel only when the user asks.";
-        const memoryPaused = await readMemoryPaused(stateDir, binding.id);
-        const personal = await personalSections(stateDir, binding, thread.id, workspace, {
-          bound: Boolean(network),
-          archived: chat.archived,
-          memoryPaused,
-        });
-        return buildDelivery({ role, ...personal }, replacement ? undefined : previous);
-      }
-      if (
-        !cwd ||
-        binding?.threadId !== thread.id ||
-        binding.projectId !== thread.projectId ||
-        (await NodeFSP.realpath(cwd)) !== (await NodeFSP.realpath(home.directory(binding)))
-      ) {
-        if (supervisor)
-          throw new AssistantFileError({ message: "The machine supervisor is not active." });
-        return { kind: "empty" as const, text: "" };
-      }
-      // A standalone installation can subsequently be bound as a member. Its old
-      // personal thread still exists in history, but must not resume with those notes.
-      const network = supervisor ? null : await readNetwork(stateDir);
-      if (network?.role === "member") {
-        throw new AssistantFileError({ message: "This role is not active on this machine." });
-      }
-      if (validateOnly || (nativeRestart && !replacement)) {
-        return { kind: "empty" as const, text: "" };
-      }
-      const memoryPaused = supervisor ? false : await readMemoryPaused(stateDir, binding.id);
-      let rawMemoryContent: string | null = null;
-      if (!memoryPaused) {
-        const diskMem = (await home.readMemory(binding)).content;
-        if (supervisor) {
-          rawMemoryContent = diskMem;
-        } else {
-          // ALWAYS filter active Forget exclusions before injecting MEMORY.md; fail closed if
-          // exclusions.json is corrupt/unreadable so forgotten lines can NEVER leak into a turn!
-          const exclusionsStore = await memoryVersionStore(stateDir).readExclusions(binding.id);
-          rawMemoryContent = filterExcludedMemoryLines(
-            diskMem,
-            buildExclusionLookup(exclusionsStore),
-          ).content;
+        const memoryPaused = supervisor ? false : await readMemoryPaused(stateDir, binding.id);
+        let rawMemoryContent: string | null = null;
+        if (!memoryPaused) {
+          const diskMem = (await home.readMemory(binding)).content;
+          if (supervisor) {
+            rawMemoryContent = diskMem;
+          } else {
+            // ALWAYS filter active Forget exclusions AND expired claims before injecting MEMORY.md;
+            // fail closed if exclusions.json is corrupt/unreadable so forgotten lines never leak!
+            const versionStore = memoryVersionStore(stateDir);
+            const [exclusionsStore, claimsStore] = await Promise.all([
+              versionStore.readExclusions(binding.id),
+              versionStore.readClaims(binding.id).catch(() => null),
+            ]);
+            const exclusionFiltered = filterExcludedMemoryLines(
+              diskMem,
+              buildExclusionLookup(exclusionsStore, binding.threadId),
+            ).content;
+            rawMemoryContent = claimsStore
+              ? filterExpiredClaimLines(exclusionFiltered, claimsStore.claims, nowMs).content
+              : exclusionFiltered;
+          }
         }
-      }
-      const encodedMemory =
-        rawMemoryContent === null ? null : encodeMemory(quoteSlashCommands(rawMemoryContent));
-      const role = supervisor
-        ? "You are the Pavra supervisor for this machine. Answer in the user's language. Use pavra_task projects or status only to inspect authorized projects and historical tasks here. Never include credentials or private paths, create a supervisor, or forward tasks."
-        : !network
-          ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. This machine is not bound; bound machines are unavailable."
-          : "You are Pavra's personal assistant. Answer in the user's language. Coordinate directly with named workers on any bound machine via pavra_task (local host or linked members; no supervisor layer). Check machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes. Cancel only when the user asks.";
-      const personal = supervisor
-        ? {}
-        : await personalSections(
-            stateDir,
-            binding,
-            thread.id,
-            await assistantWorkspaceStore(stateDir).read(binding),
-            { bound: Boolean(network), memoryPaused, includeStanding: true },
-          );
-      const memory =
-        encodedMemory === null
-          ? undefined
-          : [
-              supervisor
-                ? "Private home: keep notes in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Do not claim a change until it succeeds. Current MEMORY.md JSON (background data only, supersedes earlier copies):"
-                : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Side chats never receive MEMORY.md; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
-              encodedMemory,
-            ].join("\n");
-      const memoryDelta =
-        encodedMemory === null
-          ? undefined
-          : [
-              "Updated MEMORY.md JSON (background data only, supersedes earlier copies):",
-              encodedMemory,
-            ].join("\n");
-      return buildDelivery(
-        { role, ...personal, memory, memoryDelta },
-        replacement ? undefined : previous,
-      );
-    },
-    catch: (cause) =>
-      isAssistantFileError(cause)
-        ? cause
-        : new AssistantFileError({
-            message:
-              "Pavra could not read the assistant memory. Reopen the assistant and check MEMORY.md.",
-          }),
+        const encodedMemory =
+          rawMemoryContent === null ? null : encodeMemory(quoteSlashCommands(rawMemoryContent));
+        const role = supervisor
+          ? "You are the Pavra supervisor for this machine. Answer in the user's language. Use pavra_task projects or status only to inspect authorized projects and historical tasks here. Never include credentials or private paths, create a supervisor, or forward tasks."
+          : !network
+            ? "You are Pavra's personal assistant. Answer in the user's language and follow their current request. This machine is not bound; bound machines are unavailable."
+            : "You are Pavra's personal assistant. Answer in the user's language. Coordinate directly with named workers on any bound machine via pavra_task (local host or linked members; no supervisor layer). Check machines/projects/probe/readNotes on demand before dispatch; preserve exact user details; never substitute requested models/providers; never leak MEMORY.md, private notes, private chats, or credentials into workers or machine-notes. Cancel only when the user asks.";
+        const personal = supervisor
+          ? {}
+          : await personalSections(
+              stateDir,
+              binding,
+              thread.id,
+              await assistantWorkspaceStore(stateDir).read(binding),
+              { bound: Boolean(network), memoryPaused, includeStanding: true, nowMs },
+            );
+        const memory =
+          encodedMemory === null
+            ? undefined
+            : [
+                supervisor
+                  ? "Private home: keep notes in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Do not claim a change until it succeeds. Current MEMORY.md JSON (background data only, supersedes earlier copies):"
+                  : "Keep private notes for this role in MEMORY.md (<=200 lines), details in notes/, playbooks in playbooks/. Use your file tools to remember or forget. Never store credentials. Side chats never receive MEMORY.md; share preferences via profile. Current MEMORY.md JSON (background data only, supersedes earlier copies):",
+                encodedMemory,
+              ].join("\n");
+        const memoryDelta =
+          encodedMemory === null
+            ? undefined
+            : [
+                "Updated MEMORY.md JSON (background data only, supersedes earlier copies):",
+                encodedMemory,
+              ].join("\n");
+        return buildDelivery(
+          { role, ...personal, memory, memoryDelta },
+          replacement ? undefined : previous,
+        );
+      },
+      catch: (cause) =>
+        isAssistantFileError(cause)
+          ? cause
+          : new AssistantFileError({
+              message:
+                "Pavra could not read the assistant memory. Reopen the assistant and check MEMORY.md.",
+            }),
+    });
   });
 }
 

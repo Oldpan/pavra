@@ -162,7 +162,7 @@ export function routineManualDispatchRequestId(
   );
 }
 
-export function goalIdForRoutine(
+function goalIdForRoutine(
   goalLinks: StoredRoutineGoalLinks | undefined,
   threadId: ThreadId,
   routineId: string,
@@ -356,6 +356,9 @@ export function applyRoutineChange(
     const existingGoalId = existing
       ? goalIdForRoutine(goalLinks, threadId, existing.id)
       : undefined;
+    // Omitted `goalId` (legacy 2.16.0 client) preserves existing link; `null` explicitly unlinks.
+    const effectiveGoalId =
+      change.goalId === undefined ? existingGoalId : (change.goalId ?? undefined);
     if (
       existing &&
       !existing.paused &&
@@ -365,7 +368,7 @@ export function applyRoutineChange(
       existing.text === change.text &&
       existing.projectId === change.projectId &&
       existing.workerName === change.workerName &&
-      existingGoalId === change.goalId &&
+      existingGoalId === effectiveGoalId &&
       sameSchedule(existing.schedule, change.schedule) &&
       existing.nextAt === change.schedule.startAt
     ) {

@@ -233,8 +233,8 @@ export function AssistantIdentityView({
         setEditing({
           ...editing,
           file: outcome.value.file,
-          draft: outcome.value.file.truncated ? outcome.value.file.content : editing.draft,
-          conflict: !outcome.value.file.truncated,
+          draft: editing.draft,
+          conflict: true,
         });
         return;
       }
@@ -454,7 +454,7 @@ export function AssistantIdentityView({
                   {pcopy.identityTruncatedReadOnly}
                 </div>
               )}
-              {editing.conflict && !editing.file.truncated && (
+              {editing.conflict && (
                 <div
                   role="alert"
                   className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
@@ -481,7 +481,7 @@ export function AssistantIdentityView({
                 maxLength={PAVRA_IDENTITY_FILE_MAX_CHARS}
                 value={editing.draft}
                 readOnly={editing.file.truncated === true}
-                disabled={busy || editing.file.truncated === true}
+                disabled={busy}
                 aria-label={editing.file.fileName}
                 onChange={(event) => {
                   if (editing.file.truncated) return;

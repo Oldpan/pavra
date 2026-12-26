@@ -234,28 +234,39 @@ function PersonalWorkspace({
     hostCaps.muse &&
     journalSupported === true &&
     canUseJournal;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Signal an explicit Feed visit only when the user actually views the main Feed tab, never on generic journal badge subscriptions.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Signal an explicit Feed visit only when the user actually views the main Feed tab while visible and focused, retrying once focus returns and never firing on generic journal badge subscriptions.
   useEffect(() => {
     if (!isViewingMainFeed) {
       feedVisitSignaledRef.current = null;
       return;
     }
     const visitKey = `${threadRef.environmentId}:${threadRef.threadId}`;
-    if (feedVisitSignaledRef.current === visitKey) return;
-    const isVisibleAndFocused =
-      typeof document === "undefined" ||
-      (document.visibilityState === "visible" &&
-        (typeof document.hasFocus !== "function" || document.hasFocus()));
-    if (!isVisibleAndFocused) return;
-    feedVisitSignaledRef.current = visitKey;
-    void updateJournal({
-      environmentId: threadRef.environmentId,
-      input: {
-        threadId: threadRef.threadId,
-        revision: "0",
-        change: { action: "visitFeed" },
-      },
-    });
+    const attemptVisitFeed = () => {
+      if (feedVisitSignaledRef.current === visitKey) return;
+      const isVisibleAndFocused =
+        typeof document === "undefined" ||
+        (document.visibilityState === "visible" &&
+          (typeof document.hasFocus !== "function" || document.hasFocus()));
+      if (!isVisibleAndFocused) return;
+      feedVisitSignaledRef.current = visitKey;
+      void updateJournal({
+        environmentId: threadRef.environmentId,
+        input: {
+          threadId: threadRef.threadId,
+          revision: "0",
+          change: { action: "visitFeed" },
+        },
+      });
+    };
+    attemptVisitFeed();
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    const onFocusOrVisible = () => attemptVisitFeed();
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
   }, [isViewingMainFeed, threadRef.environmentId, threadRef.threadId, updateJournal]);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadRef.threadId);
   const isViewingMainChat =

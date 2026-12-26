@@ -216,8 +216,8 @@ export function AssistantIdentityFilesPanel({
         setEditing({
           ...editing,
           file: outcome.value.file,
-          draft: outcome.value.file.truncated ? outcome.value.file.content : editing.draft,
-          conflict: !outcome.value.file.truncated,
+          draft: editing.draft,
+          conflict: true,
         });
         return;
       }
@@ -459,7 +459,7 @@ export function AssistantIdentityFilesPanel({
               </View>
             ) : null}
 
-            {editing.conflict && !editing.file.truncated ? (
+            {editing.conflict ? (
               <View
                 className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
                 style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}

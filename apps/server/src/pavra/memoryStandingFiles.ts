@@ -1,5 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Controlled Muse standing files (SOUL/USER/IDENTITY/AGENTS/PROACTIVE_PREFERENCES/HEARTBEAT), daily memory logs (memory/YYYY-MM-DD.md), nightly dreams, and safe assistant Library file operations.
-import type * as NodeFS from "node:fs";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -29,7 +29,13 @@ import {
   sha256Hex,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
-import { countMemoryLines, filterExpiredClaimLines, memoryStatePaths } from "./memoryVersioning.ts";
+import {
+  type ClaimMetaEntry,
+  countMemoryLines,
+  filterExpiredClaimLines,
+  memoryStatePaths,
+  memoryVersionStore,
+} from "./memoryVersioning.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 export const STANDING_IDENTITY_FILES: readonly Exclude<PavraIdentityFileName, "MEMORY.md">[] = [
@@ -52,6 +58,7 @@ const ALL_IDENTITY_FILES: readonly PavraIdentityFileName[] = [
 ];
 
 const DAILY_LOG_FILE_RE = /^\d{4}-\d{2}-\d{2}\.md$/u;
+const MAX_STANDING_READ_BYTES = 1024 * 1024;
 const MAX_DAILY_LOG_BYTES = 128 * 1024;
 const MAX_DREAM_REFLECTION_BYTES = 48 * 1024;
 const MAX_DREAM_REFLECTION_RECOVERY_READ_BYTES = 256 * 1024;
@@ -126,6 +133,64 @@ function localDateSlug(isoTimestamp: string): string {
   return DateTime.formatIso(DateTime.nowUnsafe()).slice(0, 10);
 }
 
+async function readBoundedStandingPrivateFile(path: string): Promise<{
+  readonly raw: string;
+  readonly revision: string;
+  readonly updatedAt: string;
+  readonly oversized: boolean;
+}> {
+  const file = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+  );
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.nlink !== 1) {
+      throw new AssistantFileError({
+        message: "The assistant file must be a small, private file within its home.",
+      });
+    }
+    if (info.size <= MAX_STANDING_READ_BYTES) {
+      const raw = await file.readFile("utf8");
+      return {
+        raw,
+        revision: sha256Hex(raw),
+        updatedAt: info.mtime.toISOString(),
+        oversized: false,
+      };
+    }
+    const buf = Buffer.allocUnsafe(MAX_STANDING_READ_BYTES);
+    let offset = 0;
+    while (offset < MAX_STANDING_READ_BYTES) {
+      const { bytesRead } = await file.read(buf, offset, MAX_STANDING_READ_BYTES - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    const slice = buf.subarray(0, offset);
+    // Drop any trailing incomplete multi-byte UTF-8 sequence at the read boundary.
+    let end = slice.length;
+    while (end > 0 && (slice[end - 1]! & 0xc0) === 0x80) end -= 1;
+    if (end > 0 && end < slice.length) {
+      const lead = slice[end - 1]!;
+      const expectedLen =
+        (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+      if (slice.length - (end - 1) < expectedLen) end -= 1;
+      else end = slice.length;
+    }
+    const validPrefix = slice.subarray(0, end);
+    return {
+      raw: validPrefix.toString("utf8"),
+      revision: sha256Hex(
+        `oversized:${info.size}:${Math.trunc(info.mtimeMs)}:${sha256Hex(validPrefix.toString("hex"))}`,
+      ),
+      updatedAt: info.mtime.toISOString(),
+      oversized: true,
+    };
+  } finally {
+    await file.close();
+  }
+}
+
 /**
  * Reads a Muse standing identity file (`SOUL.md`, `USER.md`, `IDENTITY.md`, `AGENTS.md`,
  * `PROACTIVE_PREFERENCES.md`, `HEARTBEAT.md`, or `MEMORY.md`) with exclusion filtering.
@@ -136,6 +201,7 @@ export async function readStandingIdentityFile(input: {
   readonly fileName: PavraIdentityFileName;
   readonly exclusions?: ExclusionLookup;
   readonly claims?: readonly PavraMemoryClaim[];
+  readonly claimMetaEntries?: readonly ClaimMetaEntry[];
   readonly nowMs?: number;
 }): Promise<PavraIdentityFileDetail> {
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false).catch(
@@ -157,28 +223,39 @@ export async function readStandingIdentityFile(input: {
   }
   const filePath = NodePath.join(homeDir, input.fileName);
   try {
-    const raw = await readPrivateFile(filePath, { maxBytes: PAVRA_IDENTITY_FILE_MAX_CHARS * 4 });
-    const stat = await NodeFSP.lstat(filePath);
+    const { raw, revision, updatedAt, oversized } = await readBoundedStandingPrivateFile(filePath);
     const redactedRaw = redactMemorySecretsPreservingLines(raw).text;
     const exclusionFiltered = input.exclusions
       ? filterExcludedMemoryLines(redactedRaw, input.exclusions).content
       : redactedRaw;
-    const filtered =
-      input.fileName === "MEMORY.md" && input.claims && input.claims.length > 0
-        ? filterExpiredClaimLines(
-            exclusionFiltered,
-            input.claims,
-            input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
-          ).content
-        : exclusionFiltered;
-    const truncated = filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS;
-    const bounded = truncated ? filtered.slice(0, PAVRA_IDENTITY_FILE_MAX_CHARS) : filtered;
+    let filtered = exclusionFiltered;
+    if (input.fileName === "MEMORY.md") {
+      const claimMetaEntries =
+        input.claimMetaEntries ??
+        (await memoryVersionStore(input.stateDir).readClaimMetaEntries(input.binding.id));
+      if ((input.claims && input.claims.length > 0) || claimMetaEntries.length > 0) {
+        filtered = filterExpiredClaimLines(
+          exclusionFiltered,
+          input.claims ?? [],
+          input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
+          claimMetaEntries,
+        ).content;
+      }
+    }
+    const exceedsChars = filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS;
+    const truncated = oversized || exceedsChars;
+    let bounded = filtered;
+    if (exceedsChars) {
+      let cut = PAVRA_IDENTITY_FILE_MAX_CHARS;
+      if (cut > 0 && /[\uD800-\uDBFF]/u.test(filtered[cut - 1]!)) cut -= 1;
+      bounded = filtered.slice(0, cut);
+    }
     return {
       fileName: input.fileName,
       exists: true,
       content: bounded,
-      revision: sha256Hex(raw),
-      updatedAt: stat.mtime.toISOString(),
+      revision,
+      updatedAt,
       lineCount: countMemoryLines(bounded),
       charCount: bounded.length,
       ...(truncated ? { truncated: true } : {}),
@@ -204,6 +281,7 @@ export async function listStandingIdentityFiles(input: {
   readonly binding: Binding;
   readonly exclusions?: ExclusionLookup;
   readonly claims?: readonly PavraMemoryClaim[];
+  readonly claimMetaEntries?: readonly ClaimMetaEntry[];
   readonly nowMs?: number;
 }): Promise<readonly PavraIdentityFileSummary[]> {
   const details = await Promise.all(
@@ -214,6 +292,7 @@ export async function listStandingIdentityFiles(input: {
         fileName,
         ...(input.exclusions ? { exclusions: input.exclusions } : {}),
         ...(input.claims ? { claims: input.claims } : {}),
+        ...(input.claimMetaEntries ? { claimMetaEntries: input.claimMetaEntries } : {}),
         ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       }),
     ),
@@ -931,7 +1010,8 @@ export async function readAssistantLibraryFile(input: {
     throw new AssistantFileError({ message: "That item cannot be opened as a file." });
   }
   const raw = await readPrivateFile(filePath, { maxBytes: MAX_LIBRARY_FILE_BYTES * 2 });
-  const filtered = filterExcludedMemoryLines(raw, input.exclusions).content;
+  const redacted = redactMemorySecretsPreservingLines(raw).text;
+  const filtered = filterExcludedMemoryLines(redacted, input.exclusions).content;
   const truncated = Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES;
   let content = filtered;
   if (truncated) {

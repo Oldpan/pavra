@@ -54,6 +54,7 @@ import "~/index.css";
 import { environmentPresentations } from "~/state/presentation";
 import { projectEnvironment } from "~/state/projects";
 import { environmentSession } from "~/state/session";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { render } from "../../test/render";
 import { AssistantActivityDialog } from "./AssistantActivity";
 import { AssistantIdentityView } from "./AssistantIdentityFiles";
@@ -2048,7 +2049,7 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
           .toBeVisible();
         await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
         const soulTextbox = page.getByRole("textbox", { name: "SOUL.md" });
-        await expect.element(soulTextbox).toBeDisabled();
+        await expect.element(soulTextbox).toHaveAttribute("readonly");
 
         // Downgrading memorySupported immediately closes open editor dialog
         await screen.rerender(
@@ -2268,7 +2269,341 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         rejectActivation?.();
         await Promise.resolve();
         await Promise.resolve();
-        await expect.element(page.getByText("Could not save changes.")).not.toBeInTheDocument();
+        await expect
+          .element(
+            page.getByText("Could not save. Check for changes on another device and try again."),
+          )
+          .not.toBeInTheDocument();
+      } finally {
+        focusSpy.mockRestore();
+      }
+    }
+  });
+
+  it("closes Round 5 UI review findings (legacy v2.16.0 Feed controls, queued Muse memory downgrade, truncated Identity conflict draft preservation, and focus-return visitFeed)", async () => {
+    // 1. P2-1: Legacy v2.16.0 host (pavraMuse=false, pavraJournal=true, pavraProactive=true, pavraMemory=true)
+    // must still allow setFeedBrief and regenerateFeed!
+    {
+      const journalChanges: PavraJournalChange[] = [];
+      const legacyJournal: PavraJournal = {
+        threadId: MAIN_THREAD,
+        revision: "j-rev-legacy",
+        preferences: {
+          autoNotes: true,
+          autoBriefs: true,
+          importantReminders: true,
+          quietFrom: 0,
+          quietUntil: 0,
+        },
+        notes: [],
+        shared: [],
+        topics: [],
+        feed: [],
+        ideas: [],
+        reminders: [],
+        briefing: { focus: "", read: [], feedback: [] },
+        feedBrief: {
+          text: "Old instructions",
+          updatedAt: ISO,
+          lastGeneratedAt: null,
+          generating: false,
+        },
+      };
+      const { registry, setMuseSupported } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        initialJournal: legacyJournal,
+        liveServerConfig: true,
+        journalHandler: (change) => {
+          journalChanges.push(change);
+          return legacyJournal;
+        },
+      });
+      setMuseSupported(false);
+      let runJournalCmd:
+        | ((arg: {
+            readonly environmentId: EnvironmentId;
+            readonly input: {
+              readonly threadId: ThreadId;
+              readonly revision: string;
+              readonly change: PavraJournalChange;
+            };
+          }) => Promise<{ readonly _tag: string }>)
+        | null = null;
+      function JournalProbe() {
+        const run = useAtomCommand(projectEnvironment.pavraUpdateJournal);
+        runJournalCmd = (arg) => run(arg);
+        return null;
+      }
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <JournalProbe />
+            <AssistantWorkspace
+              threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
+              tasksSupported={false}
+              journalSupported
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onOpenThread={() => {}}
+              onDraft={() => true}
+              onRevealMessage={() => false}
+              onSettings={() => {}}
+            >
+              <AssistantChatBody>
+                <div>Legacy Chat Body</div>
+              </AssistantChatBody>
+            </AssistantWorkspace>
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: "Activity feed" }).click();
+      await page.getByRole("button", { name: "Generate fresh brief" }).click();
+      await expect.poll(() => journalChanges.some((c) => c.action === "regenerateFeed")).toBe(true);
+      const briefOutcome = await runJournalCmd!({
+        environmentId: ENV_ID,
+        input: {
+          threadId: MAIN_THREAD,
+          revision: legacyJournal.revision,
+          change: { action: "setFeedBrief", text: "Updated legacy instructions" },
+        },
+      });
+      expect(briefOutcome._tag).toBe("Success");
+      expect(journalChanges.some((c) => c.action === "setFeedBrief")).toBe(true);
+      await expect
+        .element(
+          page.getByText("Could not save. Check for changes on another device and try again."),
+        )
+        .not.toBeInTheDocument();
+    }
+
+    // 2. P2-2: Queued searchChats and exportSpaceHtml must be rejected when pavraMuse drops to false
+    {
+      const receivedMemoryActions: string[] = [];
+      let releaseFirst: (() => void) | undefined;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const { registry, setMuseSupported } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        liveServerConfig: true,
+        memoryHandler: async (input) => {
+          receivedMemoryActions.push(input.action);
+          if (input.action === "listIdentityFiles") {
+            await firstGate;
+            return { kind: "identityFiles", files: [] };
+          }
+          if (input.action === "searchChats") {
+            return {
+              kind: "chatSearch",
+              query: input.query,
+              hits: [],
+              hasMore: false,
+              nextCursor: null,
+            };
+          }
+          if (input.action === "exportSpaceHtml") {
+            return {
+              kind: "spaceHtml",
+              spaceId: input.spaceId,
+              filename: "space.html",
+              html: "<html></html>",
+            };
+          }
+          return { kind: "identityFiles", files: [] };
+        },
+      });
+      let runMemoryCmd:
+        | ((arg: {
+            readonly environmentId: EnvironmentId;
+            readonly input: PavraMemoryCommandInput;
+          }) => Promise<{ readonly _tag: string }>)
+        | null = null;
+      function MemoryProbe() {
+        const run = useAtomCommand(projectEnvironment.pavraMemoryCommand);
+        runMemoryCmd = (arg) => run(arg);
+        return null;
+      }
+      await using _probeScreen = await render(
+        <RegistryContext value={registry}>
+          <MemoryProbe />
+        </RegistryContext>,
+      );
+      const listPromise = runMemoryCmd!({
+        environmentId: ENV_ID,
+        input: { action: "listIdentityFiles", threadId: MAIN_THREAD },
+      });
+      await expect.poll(() => receivedMemoryActions.includes("listIdentityFiles")).toBe(true);
+      const searchPromise = runMemoryCmd!({
+        environmentId: ENV_ID,
+        input: { action: "searchChats", threadId: MAIN_THREAD, query: "hello" },
+      });
+      const exportPromise = runMemoryCmd!({
+        environmentId: ENV_ID,
+        input: {
+          action: "exportSpaceHtml",
+          threadId: MAIN_THREAD,
+          spaceId: "11111111-1111-4111-8111-111111111111",
+        },
+      });
+      setMuseSupported(false);
+      releaseFirst?.();
+      const listOutcome = await listPromise;
+      const searchOutcome = await searchPromise;
+      const exportOutcome = await exportPromise;
+      expect(listOutcome._tag).toBe("Success");
+      expect(searchOutcome._tag).toBe("Failure");
+      expect(exportOutcome._tag).toBe("Failure");
+      expect(receivedMemoryActions).toEqual(["listIdentityFiles"]);
+    }
+
+    // 3. P2-3: Truncated Identity conflict preserves the user's unsaved draft in a read-only selectable
+    // textarea, shows both conflict + truncated warnings, and hides Save
+    {
+      const { registry } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        liveServerConfig: true,
+        memoryHandler: (input) => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                { fileName: "SOUL.md", exists: true, lineCount: 3, charCount: 40, updatedAt: ISO },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "SOUL.md") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "SOUL.md",
+                exists: true,
+                content: "# Original Soul",
+                revision: "a".repeat(64),
+                lineCount: 1,
+                charCount: 15,
+                updatedAt: ISO,
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            return {
+              kind: "identityFileSaved",
+              conflict: true,
+              file: {
+                fileName: "SOUL.md",
+                exists: true,
+                content: "# Server Oversized Prefix",
+                revision: "b".repeat(64),
+                lineCount: 400,
+                charCount: 16_000,
+                updatedAt: ISO,
+                truncated: true,
+              },
+            };
+          }
+          return { kind: "identityFiles", files: [] };
+        },
+      });
+      await using _screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      await page.getByRole("button", { name: /SOUL/ }).click();
+      const textbox = page.getByRole("textbox", { name: "SOUL.md" });
+      await textbox.fill("# My Precious Unsaved Draft");
+      await page.getByRole("button", { name: "Save" }).click();
+      // Conflict alert + truncated read-only notice BOTH visible; unsaved draft preserved; Save hidden; textarea readOnly (selectable, not disabled!)
+      await expect.element(page.getByRole("alert")).toBeVisible();
+      await expect
+        .element(page.getByText("This file exceeds the safe edit limit and is opened read-only."))
+        .toBeVisible();
+      await expect.element(textbox).toHaveValue("# My Precious Unsaved Draft");
+      await expect.element(textbox).toHaveAttribute("readonly");
+      await expect.element(textbox).not.toBeDisabled();
+      await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
+      // Clicking Reload explicitly loads the server truncated prefix
+      await page.getByRole("button", { name: "Reload" }).click();
+      await expect.element(textbox).toHaveValue("# Server Oversized Prefix");
+    }
+
+    // 4. P3-1: Entering Feed while unfocused delivers 0 visitFeed; regaining focus delivers 1 visitFeed;
+    // subsequent blur/refocus while still on Feed does not duplicate.
+    {
+      const journalChanges: PavraJournalChange[] = [];
+      let isFocused = false;
+      const focusSpy = vi.spyOn(document, "hasFocus").mockImplementation(() => isFocused);
+      const { registry } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        liveServerConfig: true,
+        journalHandler: (change) => {
+          journalChanges.push(change);
+          return {
+            threadId: MAIN_THREAD,
+            revision: "j-rev-focus",
+            preferences: {
+              autoNotes: true,
+              autoBriefs: true,
+              importantReminders: true,
+              quietFrom: 0,
+              quietUntil: 0,
+            },
+            notes: [],
+            shared: [],
+            topics: [],
+            feed: [],
+            ideas: [],
+            reminders: [],
+          };
+        },
+      });
+      try {
+        await using _screen = await render(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantWorkspace
+                threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
+                tasksSupported={false}
+                journalSupported
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onOpenThread={() => {}}
+                onDraft={() => true}
+                onRevealMessage={() => false}
+                onSettings={() => {}}
+              >
+                <AssistantChatBody>
+                  <div>Focus Chat Body</div>
+                </AssistantChatBody>
+              </AssistantWorkspace>
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: "Activity feed" }).click();
+        await Promise.resolve();
+        expect(journalChanges.filter((c) => c.action === "visitFeed")).toHaveLength(0);
+
+        isFocused = true;
+        window.dispatchEvent(new Event("focus"));
+        await expect
+          .poll(() => journalChanges.filter((c) => c.action === "visitFeed").length)
+          .toBe(1);
+
+        // Blur and refocus while still on Feed must NOT send a duplicate visitFeed
+        isFocused = false;
+        window.dispatchEvent(new Event("blur"));
+        isFocused = true;
+        window.dispatchEvent(new Event("focus"));
+        await Promise.resolve();
+        expect(journalChanges.filter((c) => c.action === "visitFeed")).toHaveLength(1);
       } finally {
         focusSpy.mockRestore();
       }

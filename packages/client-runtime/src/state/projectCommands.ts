@@ -138,8 +138,6 @@ export function createProjectEnvironmentAtoms<R, E>(
     return Effect.void;
   };
   const MUSE_JOURNAL_ACTIONS = new Set([
-    "setFeedBrief",
-    "regenerateFeed",
     "visitFeed",
     "feedReaction",
     "deleteFeedItem",
@@ -165,6 +163,8 @@ export function createProjectEnvironmentAtoms<R, E>(
     "renameLibraryFile",
     "deleteLibraryFile",
     "reindexMemory",
+    "searchChats",
+    "exportSpaceHtml",
   ]);
   const fileMetadata = createFileMetadataAtoms(runtime);
   const projectScheduler = createAtomCommandScheduler();

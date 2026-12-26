@@ -220,20 +220,21 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const inFlightSeenMarkersRef = useRef<Set<string>>(new Set());
   const feedVisitSignaledRef = useRef<string | null>(null);
   const isMainChat = workspace !== null && threadId === workspace.mainThreadId;
-  const isViewingMainFeed =
+  const isOnMainFeedTab =
     tab === "feed" &&
-    appActive &&
-    focused &&
     isMainChat &&
     museSupported &&
     screen.serverConfig?.pavraJournal === true &&
     canUseJournal;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Signal an explicit Feed visit only when the user actually views the main Feed tab, never on generic journal badge subscriptions.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Reset the Feed visit marker only when leaving the main Feed tab or switching conversations, never on transient backgrounding or screen blur.
   useEffect(() => {
-    if (!isViewingMainFeed) {
+    if (!isOnMainFeedTab) {
       feedVisitSignaledRef.current = null;
-      return;
     }
+  }, [isOnMainFeedTab]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Signal an explicit Feed visit only when the user actually views the main Feed tab in the foreground, never on generic journal badge subscriptions or background/resume of the same visit.
+  useEffect(() => {
+    if (!isOnMainFeedTab || !appActive || !focused) return;
     const visitKey = `${environmentId}:${threadId}`;
     if (feedVisitSignaledRef.current === visitKey) return;
     feedVisitSignaledRef.current = visitKey;
@@ -245,7 +246,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         change: { action: "visitFeed" },
       },
     });
-  }, [environmentId, isViewingMainFeed, threadId, updateJournal]);
+  }, [appActive, environmentId, focused, isOnMainFeedTab, threadId, updateJournal]);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
   const mainActivityToken = `${selectedThread.latestRun?.runId ?? "none"}:${selectedThread.visibleItemCount}:${selectedThread.itemCount}:${selectedThread.updatedAt}`;
   const observedMainSeenAt = (() => {

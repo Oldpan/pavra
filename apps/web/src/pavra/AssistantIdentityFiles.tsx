@@ -1,0 +1,419 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  PAVRA_IDENTITY_FILE_MAX_CHARS,
+  type PavraIdentityFileDetail,
+  type PavraIdentityFileName,
+  type PavraIdentityFileSummary,
+} from "@t3tools/contracts/pavraMemory";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useGT, useMessages } from "gt-react";
+import {
+  BrainIcon,
+  ChevronRightIcon,
+  FileTextIcon,
+  FlameIcon,
+  NotebookTextIcon,
+  PencilIcon,
+  ShieldAlertIcon,
+  SlidersHorizontalIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Textarea } from "~/components/ui/textarea";
+import { toastManager } from "~/components/ui/toast";
+import { projectEnvironment } from "~/state/projects";
+import { useAtomCommand } from "~/state/use-atom-command";
+
+interface IdentityEditorState {
+  readonly file: PavraIdentityFileDetail;
+  readonly draft: string;
+  readonly conflict: boolean;
+}
+
+export function AssistantIdentityView({
+  session,
+  timestampFormat,
+  displayName,
+  sideChatTitle,
+  identityLabel,
+  onEditIdentity,
+  onOpenPreferences,
+  onOpenMemory,
+  onCloseDialog,
+}: {
+  readonly session: AssistantSession;
+  readonly timestampFormat: TimestampFormat;
+  readonly displayName: string;
+  readonly sideChatTitle: string | null;
+  readonly identityLabel: string;
+  readonly onEditIdentity: () => void;
+  readonly onOpenPreferences?: () => void;
+  readonly onOpenMemory?: () => void;
+  readonly onCloseDialog: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const jcopy = pavraJournalCopy(m);
+  const tcopy = pavraTrackingCopy(m);
+  const pcopy = pavraProactiveCopy(m);
+  const allowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  const canInspectIdentityFiles =
+    allowed && session.museSupported === true && session.memorySupported === true;
+
+  const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
+  const runCommandRef = useRef(runCommand);
+  runCommandRef.current = runCommand;
+
+  const [files, setFiles] = useState<readonly PavraIdentityFileSummary[]>([]);
+  const [loading, setLoading] = useState(canInspectIdentityFiles);
+  const [busy, setBusy] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [editing, setEditing] = useState<IdentityEditorState | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch standing identity file metadata when Identity view mounts or reloads.
+  useEffect(() => {
+    if (!canInspectIdentityFiles) return;
+    let active = true;
+    setLoading(true);
+    void runCommandRef
+      .current({
+        environmentId: session.threadRef.environmentId,
+        input: {
+          action: "listIdentityFiles",
+          threadId: session.threadRef.threadId,
+        },
+      })
+      .then((outcome) => {
+        if (!active) return;
+        setLoading(false);
+        if (outcome._tag === "Success" && outcome.value.kind === "identityFiles") {
+          setFiles(outcome.value.files);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    canInspectIdentityFiles,
+    reloadTick,
+    session.threadRef.environmentId,
+    session.threadRef.threadId,
+  ]);
+
+  const openIdentityFile = async (fileName: PavraIdentityFileName) => {
+    if (!canInspectIdentityFiles || busy) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "readIdentityFile",
+        threadId: session.threadRef.threadId,
+        fileName,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "identityFile") {
+      setEditing({
+        file: outcome.value.file,
+        draft: outcome.value.file.content,
+        conflict: false,
+      });
+    } else {
+      toastManager.add({ type: "error", title: copy.loadError });
+    }
+  };
+
+  const saveIdentityFile = async () => {
+    if (!editing || busy) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "saveIdentityFile",
+        threadId: session.threadRef.threadId,
+        fileName: editing.file.fileName,
+        baseRevision: editing.file.revision,
+        content: editing.draft,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {
+      if (outcome.value.conflict) {
+        setEditing({ ...editing, file: outcome.value.file, conflict: true });
+        return;
+      }
+      setEditing(null);
+      setReloadTick((n) => n + 1);
+      toastManager.add({ type: "success", title: pcopy.identitySaveSuccess });
+    } else {
+      toastManager.add({ type: "error", title: copy.saveError });
+    }
+  };
+
+  const soulSummary = files.find((item) => item.fileName === "SOUL.md");
+  const memorySummary = files.find((item) => item.fileName === "MEMORY.md");
+  const secondaryFiles = files.filter(
+    (item) => item.fileName !== "SOUL.md" && item.fileName !== "MEMORY.md",
+  );
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      {canInspectIdentityFiles && (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void openIdentityFile("SOUL.md")}
+            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-rose-500/35 bg-rose-500/8 p-3.5 text-start outline-none transition-colors hover:bg-rose-500/12 focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-rose-700 dark:text-rose-300">
+                <FlameIcon aria-hidden className="size-4 shrink-0" />
+                {pcopy.identitySoulTitle}
+              </span>
+              <Badge
+                size="sm"
+                className="border-rose-500/40 bg-rose-500/15 text-2xs font-semibold tracking-wider text-rose-700 dark:text-rose-200"
+              >
+                <ShieldAlertIcon aria-hidden className="size-3" />
+                {pcopy.accessWithCare}
+              </Badge>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {pcopy.identitySoulDesc}
+            </p>
+            <span className="mt-auto text-2xs text-muted-foreground tabular-nums">
+              SOUL.md{soulSummary?.exists ? ` · ${soulSummary.lineCount} lines` : ""}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void openIdentityFile("MEMORY.md")}
+            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-indigo-500/35 bg-indigo-500/8 p-3.5 text-start outline-none transition-colors hover:bg-indigo-500/12 focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-indigo-700 dark:text-indigo-300">
+                <BrainIcon aria-hidden className="size-4 shrink-0" />
+                {pcopy.identityMemoryTitle}
+              </span>
+              <Badge
+                size="sm"
+                className="border-indigo-500/40 bg-indigo-500/15 text-2xs font-semibold tracking-wider text-indigo-700 dark:text-indigo-200"
+              >
+                <ShieldAlertIcon aria-hidden className="size-3" />
+                {pcopy.accessWithCare}
+              </Badge>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {pcopy.identityMemoryDesc}
+            </p>
+            <span className="mt-auto text-2xs text-muted-foreground tabular-nums">
+              MEMORY.md{memorySummary?.exists ? ` · ${memorySummary.lineCount} lines` : ""}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {canInspectIdentityFiles && (
+        <section aria-label={pcopy.identityFilesTitle} className="flex flex-col gap-1.5">
+          <h3 className="text-xs font-medium text-muted-foreground">{pcopy.identityFilesTitle}</h3>
+          {loading && files.length === 0 ? (
+            <p role="status" className="py-2 text-xs text-muted-foreground">
+              {gt`Loading…`}
+            </p>
+          ) : (
+            <ul className="m-0 flex list-none flex-col divide-y divide-border/60 rounded-2xl border border-border/75 bg-muted/15 p-1">
+              {secondaryFiles.map((file) => (
+                <li key={file.fileName}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void openIdentityFile(file.fileName)}
+                    className="flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <FileTextIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium text-foreground">
+                        {file.fileName}
+                      </span>
+                      <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground tabular-nums">
+                        <span>{file.exists ? `${file.lineCount} lines` : gt`Not created yet`}</span>
+                        {file.updatedAt && (
+                          <TimelineRowTimestamp
+                            alwaysVisible
+                            className="me-0"
+                            createdAt={file.updatedAt}
+                            timestampFormat={timestampFormat}
+                          />
+                        )}
+                      </span>
+                    </span>
+                    <ChevronRightIcon
+                      aria-hidden
+                      className="size-4 shrink-0 text-muted-foreground"
+                    />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      <div className="flex min-w-0 flex-col divide-y divide-border rounded-2xl border border-border/70 px-1">
+        <button
+          type="button"
+          className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2 py-2.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onClick={onEditIdentity}
+        >
+          <PencilIcon aria-hidden className="size-4.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium text-foreground">{identityLabel}</span>
+            <span dir="auto" className="mt-0.5 block truncate text-xs text-muted-foreground">
+              {sideChatTitle ?? (session.workspace.preferences.trim() || displayName)}
+            </span>
+          </span>
+          <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        </button>
+
+        {session.journalSupported === true && onOpenPreferences && (
+          <button
+            type="button"
+            className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2 py-2.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            onClick={() => {
+              onCloseDialog();
+              onOpenPreferences();
+            }}
+          >
+            <SlidersHorizontalIcon
+              aria-hidden
+              className="size-4.5 shrink-0 text-muted-foreground"
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium text-foreground">{tcopy.preferences}</span>
+              <span className="mt-0.5 line-clamp-2 block text-xs text-muted-foreground">
+                {jcopy.quietHint}
+              </span>
+            </span>
+            <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          </button>
+        )}
+
+        {session.journalSupported === true && onOpenMemory && (
+          <button
+            type="button"
+            className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2 py-2.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            onClick={() => {
+              onCloseDialog();
+              onOpenMemory();
+            }}
+          >
+            <NotebookTextIcon aria-hidden className="size-4.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium text-foreground">{tcopy.memory}</span>
+              <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                {jcopy.notes} · {jcopy.shared}
+              </span>
+            </span>
+            <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          </button>
+        )}
+      </div>
+
+      {editing && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !busy) setEditing(null);
+          }}
+        >
+          <DialogPopup className="sm:max-w-2xl">
+            <DialogHeader>
+              <div className="flex flex-wrap items-center gap-2">
+                <DialogTitle>{editing.file.fileName}</DialogTitle>
+                {(editing.file.fileName === "SOUL.md" || editing.file.fileName === "MEMORY.md") && (
+                  <Badge size="sm" variant={editing.file.fileName === "SOUL.md" ? "error" : "info"}>
+                    {pcopy.accessWithCare}
+                  </Badge>
+                )}
+              </div>
+              <DialogDescription>
+                {editing.file.fileName === "SOUL.md"
+                  ? pcopy.identitySoulDesc
+                  : editing.file.fileName === "MEMORY.md"
+                    ? pcopy.identityMemoryDesc
+                    : pcopy.identityFilesTitle}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogPanel>
+              {editing.conflict && (
+                <div
+                  role="alert"
+                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  <span className="min-w-0 flex-1">{pcopy.identityConflictWarning}</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      setEditing({
+                        file: editing.file,
+                        draft: editing.file.content,
+                        conflict: false,
+                      })
+                    }
+                  >
+                    {copy.reload}
+                  </Button>
+                </div>
+              )}
+              <Textarea
+                rows={14}
+                maxLength={PAVRA_IDENTITY_FILE_MAX_CHARS}
+                value={editing.draft}
+                disabled={busy}
+                aria-label={editing.file.fileName}
+                onChange={(event) => setEditing({ ...editing, draft: event.target.value })}
+              />
+              <div className="mt-1.5 flex justify-end text-xs text-muted-foreground tabular-nums">
+                {editing.draft.length} / {PAVRA_IDENTITY_FILE_MAX_CHARS}
+              </div>
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setEditing(null)}>
+                {copy.cancel}
+              </Button>
+              <Button disabled={busy || editing.conflict} onClick={() => void saveIdentityFile()}>
+                {copy.save}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+    </div>
+  );
+}

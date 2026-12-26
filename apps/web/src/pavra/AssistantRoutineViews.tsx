@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts/pavraRoutines";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
@@ -32,6 +33,7 @@ import {
   ServerIcon,
   ShieldAlertIcon,
   WifiOffIcon,
+  ZapIcon,
 } from "lucide-react";
 import { useId, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
@@ -214,6 +216,7 @@ export function RoutineManagementListView({
   onSelectRoutine,
   onEditRoutine,
   onPauseResume,
+  onRunNow,
   onStopRoutine,
 }: {
   readonly snapshot: PavraRoutinesSnapshot | null;
@@ -234,11 +237,13 @@ export function RoutineManagementListView({
   readonly onSelectRoutine: (routineId: string) => void;
   readonly onEditRoutine: (routineId: string) => void;
   readonly onPauseResume: (routine: PavraRoutine) => void;
+  readonly onRunNow?: (routine: PavraRoutine) => void;
   readonly onStopRoutine: (routine: PavraRoutine) => Promise<boolean>;
 }) {
   const m = useMessages();
   const gt = useGT();
   const wcopy = pavraWorkCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const [confirmStop, setConfirmStop] = useState<{
     readonly id: string;
     readonly baseSignature: string;
@@ -487,6 +492,17 @@ export function RoutineManagementListView({
                       </Button>
                       {canUpdate && !archived && (
                         <>
+                          {onRunNow && !routine.paused && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => onRunNow(routine)}
+                            >
+                              <ZapIcon aria-hidden />
+                              {pcopy.routineRunNow}
+                            </Button>
+                          )}
                           <Button
                             size="xs"
                             variant="outline"
@@ -734,6 +750,7 @@ export function RoutineDetailView({
   timestampFormat,
   onEdit,
   onPauseResume,
+  onRunNow,
   onStop,
   onOpenTask,
 }: {
@@ -749,12 +766,14 @@ export function RoutineDetailView({
   readonly timestampFormat: TimestampFormat;
   readonly onEdit: () => void;
   readonly onPauseResume: () => void;
+  readonly onRunNow?: () => void;
   readonly onStop: () => Promise<boolean>;
   readonly onOpenTask: (taskId: string, title: string) => void;
 }) {
   const m = useMessages();
   const gt = useGT();
   const wcopy = pavraWorkCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const [confirmStopBase, setConfirmStopBase] = useState<string | null>(null);
 
@@ -866,6 +885,12 @@ export function RoutineDetailView({
         canUpdate &&
         !archived && (
           <div className="flex flex-wrap items-center gap-2">
+            {onRunNow && !routine.paused && (
+              <Button size="sm" variant="default" disabled={busy} onClick={onRunNow}>
+                <ZapIcon aria-hidden />
+                {pcopy.routineRunNow}
+              </Button>
+            )}
             <Button size="sm" variant="outline" disabled={busy} onClick={onEdit}>
               <PencilIcon aria-hidden />
               {wcopy.edit}

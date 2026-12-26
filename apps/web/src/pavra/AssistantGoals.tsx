@@ -1,3 +1,4 @@
+import { groupCompletedGoalsByMonth } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import {
   applyGoalAction,
   canNestGoal,
@@ -22,15 +23,18 @@ import {
 } from "@t3tools/client-runtime/pavra/tracking";
 import type { PavraGoalCheck, PavraGoalSchedule } from "@t3tools/contracts/pavraWorkspace";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
   ActivityIcon,
   ArrowDownIcon,
+  ArrowUpDownIcon,
   ArrowUpIcon,
   BellIcon,
   BotIcon,
+  CheckCircle2Icon,
   CheckSquare2Icon,
   ChevronDownIcon,
   ClockPlusIcon,
@@ -44,6 +48,14 @@ import {
 import { useRef, useState, type DragEvent } from "react";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import {
   Menu,
@@ -84,14 +96,19 @@ interface GoalDropIndicator {
 
 export function AssistantGoals({ session }: { readonly session: AssistantSession }) {
   const gt = useGT();
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
+  const locale = useFormattingLocale();
   const [limit, setLimit] = useState(12);
+  const [sortMode, setSortMode] = useState<"manual" | "recent">("manual");
+  const [completedOpen, setCompletedOpen] = useState(false);
   const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => new Set());
   const [draggedGoalId, setDraggedGoalId] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<GoalDropIndicator | null>(null);
   const [reordering, setReordering] = useState(false);
 
-  const reorderAllowed = canReorderGoals(session) && !reordering;
+  const reorderAllowed = canReorderGoals(session) && !reordering && sortMode === "manual";
 
   const toggleParentCollapsed = (parentId: string) => {
     setCollapsedParents((current) => {
@@ -180,22 +197,44 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
     }
   };
 
-  return [false, true].map((completed) => {
-    const groups = goalGroups(session.workspace, completed);
+  const activeGroupsRaw = goalGroups(session.workspace, false);
+  const completedGroups = goalGroups(session.workspace, true);
+  const sortActiveGroups = (list: typeof activeGroupsRaw) =>
+    sortMode === "recent"
+      ? [...list].sort(
+          (a, b) =>
+            (Date.parse(b.goal.lastEventAt ?? b.goal.updatedAt) || 0) -
+            (Date.parse(a.goal.lastEventAt ?? a.goal.updatedAt) || 0),
+        )
+      : list;
+  const userGoalGroups = sortActiveGroups(
+    activeGroupsRaw.filter(({ goal }) => goal.origin !== "assistant_tracking"),
+  );
+  const trackingGoalGroups = sortActiveGroups(
+    activeGroupsRaw.filter(({ goal }) => goal.origin === "assistant_tracking"),
+  );
+  const completedByMonth = groupCompletedGoalsByMonth(
+    completedGroups,
+    ({ goal }) => goal.completedAt ?? goal.updatedAt,
+    { locale, undatedLabel: gt`Earlier` },
+  );
+
+  const renderSection = (
+    key: string,
+    title: string,
+    groups: typeof activeGroupsRaw,
+    completed: boolean,
+    accentClass: string,
+  ) => {
     if (!groups.length) return null;
     const visibleGroups = groups.slice(0, limit);
     const allTopIds = groups.map(({ goal }) => goal.id);
     const visibleTopIds = visibleGroups.map(({ goal }) => goal.id);
     return (
-      <div key={String(completed)} className="mb-6">
-        <h3
-          className={cn(
-            "mb-2 flex items-center gap-2 text-sm font-medium",
-            completed ? "text-muted-foreground" : "text-success-foreground",
-          )}
-        >
+      <div key={key} className="mb-6">
+        <h3 className={cn("mb-2 flex items-center gap-2 text-sm font-medium", accentClass)}>
           <span className="size-2 rounded-full bg-current" />
-          {completed ? copy.done : copy.tracking}
+          {title}
           <span className="text-xs tabular-nums text-muted-foreground">{groups.length}</span>
         </h3>
         {visibleGroups.map(({ goal, subgoals, done, locked }, index) => {
@@ -373,7 +412,105 @@ export function AssistantGoals({ session }: { readonly session: AssistantSession
         )}
       </div>
     );
-  });
+  };
+
+  return (
+    <>
+      {(activeGroupsRaw.length > 1 || completedGroups.length > 0) && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          {activeGroupsRaw.length > 1 ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              onClick={() => setSortMode((current) => (current === "manual" ? "recent" : "manual"))}
+            >
+              <ArrowUpDownIcon aria-hidden />
+              {sortMode === "manual" ? pcopy.goalOrderManual : pcopy.goalOrderRecent}
+            </Button>
+          ) : (
+            <span />
+          )}
+          {completedGroups.length > 0 && (
+            <Button size="xs" variant="outline" onClick={() => setCompletedOpen(true)}>
+              <CheckCircle2Icon aria-hidden />
+              {pcopy.viewCompletedGoals}
+              <span className="tabular-nums text-muted-foreground">({completedGroups.length})</span>
+            </Button>
+          )}
+        </div>
+      )}
+      {renderSection(
+        "user-goals",
+        pcopy.goalsSectionTitle,
+        userGoalGroups,
+        false,
+        "text-success-foreground",
+      )}
+      {renderSection(
+        "assistant-tracking",
+        pcopy.trackingSectionTitle,
+        trackingGoalGroups,
+        false,
+        "text-info-foreground",
+      )}
+      {completedOpen && (
+        <Dialog open onOpenChange={(open) => !open && setCompletedOpen(false)}>
+          <DialogPopup className="sm:max-w-xl">
+            <DialogHeader>
+              <DialogTitle>{pcopy.completedGoalsTitle}</DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              {completedByMonth.length === 0 ? (
+                <p className="py-6 text-center text-sm text-muted-foreground">
+                  {pcopy.noCompletedGoals}
+                </p>
+              ) : (
+                <div className="flex flex-col gap-5">
+                  {completedByMonth.map((bucket) => (
+                    <section key={bucket.key} className="flex flex-col gap-1">
+                      <h4 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+                        {bucket.label}
+                      </h4>
+                      <div className="divide-y divide-border/60">
+                        {bucket.items.map(({ goal, subgoals, locked }) => (
+                          <div key={goal.id}>
+                            <GoalRow
+                              session={session}
+                              goal={goal}
+                              locked={locked}
+                              progress={null}
+                            />
+                            {subgoals.length > 0 && (
+                              <div className="mb-2 ml-6 border-l border-border pl-2">
+                                {subgoals.map((child) => (
+                                  <GoalRow
+                                    key={child.id}
+                                    session={session}
+                                    goal={child}
+                                    locked
+                                    progress={null}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  ))}
+                </div>
+              )}
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setCompletedOpen(false)}>
+                {copy.close}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+    </>
+  );
 }
 
 function GoalRow({

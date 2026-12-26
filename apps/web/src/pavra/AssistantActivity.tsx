@@ -34,6 +34,7 @@ import type {
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
@@ -84,6 +85,7 @@ import { textDirection } from "~/textDirection";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { GoalProgressBadge } from "./AssistantGoals";
 import { GoalTaskLinkMenu, hasSessionActivity } from "./AssistantGoalTasks";
+import { AssistantIdentityView } from "./AssistantIdentityFiles";
 import { AssistantMachinesView } from "./AssistantMachines";
 import {
   formatRoutineSchedule,
@@ -102,7 +104,7 @@ const noRoutinesAtom: Atom.Atom<AsyncResult.AsyncResult<PavraRoutinesSnapshot, n
 const noRoutines: readonly PavraRoutine[] = [];
 const noRoutineProposals: readonly PavraRoutineProposal[] = [];
 
-type ActivityTab = "activity" | "upcoming";
+type ActivityTab = "activity" | "approvals" | "upcoming" | "identity";
 type ActivityPage = "machines" | "profile";
 
 interface ActivityDialogProps {
@@ -166,6 +168,7 @@ function ActivityDialogView({
   const copy = pavraWorkspaceCopy(m);
   const acopy = pavraActivityCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const wcopy = pavraWorkCopy(m);
@@ -181,7 +184,9 @@ function ActivityDialogView({
   const [failedProposalId, setFailedProposalId] = useState<string | null>(null);
   const proposalInFlightRef = useRef(false);
   const activityTabRef = useRef<HTMLButtonElement>(null);
+  const approvalsTabRef = useRef<HTMLButtonElement>(null);
   const upcomingTabRef = useRef<HTMLButtonElement>(null);
+  const identityTabRef = useRef<HTMLButtonElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   const machinesRef = useRef<HTMLButtonElement>(null);
   const profileRef = useRef<HTMLButtonElement>(null);
@@ -221,6 +226,8 @@ function ActivityDialogView({
     running.length +
     watchAlerts.length +
     Number(!!localStatus);
+  const waitingTasks = attention.filter((task) => task.status === "waiting");
+  const approvalsCount = proposals.length + routineProposals.length + waitingTasks.length;
   const upcomingCount =
     upcoming.length + watches.length + routines.length + routineProposals.length;
   const emptyActivity =
@@ -234,11 +241,26 @@ function ActivityDialogView({
     timeline.length === 0 &&
     !tasksError;
 
-  const visibleTabs: readonly ActivityTab[] = ["activity", "upcoming"];
+  const visibleTabs: readonly ActivityTab[] = session.museSupported
+    ? ["activity", "approvals", "upcoming", "identity"]
+    : ["activity", "upcoming"];
   const activityTabId = `${idPrefix}-tab-activity`;
+  const approvalsTabId = `${idPrefix}-tab-approvals`;
   const upcomingTabId = `${idPrefix}-tab-upcoming`;
+  const identityTabId = `${idPrefix}-tab-identity`;
   const activityPanelId = `${idPrefix}-panel-activity`;
+  const approvalsPanelId = `${idPrefix}-panel-approvals`;
   const upcomingPanelId = `${idPrefix}-panel-upcoming`;
+  const identityPanelId = `${idPrefix}-panel-identity`;
+
+  const tabRefFor = (value: ActivityTab) =>
+    value === "activity"
+      ? activityTabRef
+      : value === "approvals"
+        ? approvalsTabRef
+        : value === "upcoming"
+          ? upcomingTabRef
+          : identityTabRef;
 
   const switchTabByKey = (event: KeyboardEvent<HTMLButtonElement>) => {
     const index = visibleTabs.indexOf(tab);
@@ -255,7 +277,7 @@ function ActivityDialogView({
     if (!next) return;
     event.preventDefault();
     setTab(next);
-    (next === "activity" ? activityTabRef : upcomingTabRef).current?.focus();
+    tabRefFor(next).current?.focus();
   };
 
   const openIdentityEditor = () => {
@@ -400,6 +422,32 @@ function ActivityDialogView({
                     </span>
                   )}
                 </button>
+                {session.museSupported && (
+                  <button
+                    ref={approvalsTabRef}
+                    id={approvalsTabId}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "approvals"}
+                    aria-controls={approvalsPanelId}
+                    tabIndex={activeTab === "approvals" ? 0 : -1}
+                    onClick={() => setTab("approvals")}
+                    onKeyDown={switchTabByKey}
+                    className={cn(
+                      "flex min-h-11 min-w-0 flex-auto cursor-pointer items-center justify-center gap-1 rounded-full px-1 text-sm font-medium @min-[19rem]:flex-1 @min-[19rem]:px-2 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      activeTab === "approvals"
+                        ? "bg-background text-foreground shadow-xs dark:bg-white/12"
+                        : "text-muted-foreground",
+                    )}
+                  >
+                    <span className="truncate">{pcopy.statusApprovalsTab}</span>
+                    {approvalsCount > 0 && (
+                      <span className="text-xs tabular-nums text-warning-foreground">
+                        {approvalsCount}
+                      </span>
+                    )}
+                  </button>
+                )}
                 <button
                   ref={upcomingTabRef}
                   id={upcomingTabId}
@@ -424,6 +472,27 @@ function ActivityDialogView({
                     </span>
                   )}
                 </button>
+                {session.museSupported && (
+                  <button
+                    ref={identityTabRef}
+                    id={identityTabId}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "identity"}
+                    aria-controls={identityPanelId}
+                    tabIndex={activeTab === "identity" ? 0 : -1}
+                    onClick={() => setTab("identity")}
+                    onKeyDown={switchTabByKey}
+                    className={cn(
+                      "flex min-h-11 min-w-0 flex-auto cursor-pointer items-center justify-center gap-1 rounded-full px-1 text-sm font-medium @min-[19rem]:flex-1 @min-[19rem]:px-2 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      activeTab === "identity"
+                        ? "bg-background text-foreground shadow-xs dark:bg-white/12"
+                        : "text-muted-foreground",
+                    )}
+                  >
+                    <span className="truncate">{pcopy.statusIdentityTab}</span>
+                  </button>
+                )}
               </div>
               {hasEnhancedStatus && (
                 <div className="flex flex-wrap items-center gap-1">
@@ -785,6 +854,121 @@ function ActivityDialogView({
                 </p>
               )}
             </div>
+          ) : activeTab === "approvals" ? (
+            <div
+              id={approvalsPanelId}
+              role="tabpanel"
+              aria-labelledby={approvalsTabId}
+              className="flex min-w-0 flex-col gap-5"
+            >
+              {activeProposal && (
+                <section aria-label={tcopy.pending} className="flex min-w-0 flex-col gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-medium text-muted-foreground">{tcopy.pending}</h3>
+                    {proposals.length > 1 && (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          size="icon-sm"
+                          variant="ghost-muted"
+                          disabled={submittingProposal}
+                          aria-label={gt({
+                            context: "button, previous suggestion",
+                          })`Previous suggestion`}
+                          onClick={() => stepProposal(-1)}
+                        >
+                          <ChevronLeftIcon aria-hidden />
+                        </Button>
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          {activeProposalIndex + 1} / {proposals.length}
+                        </span>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost-muted"
+                          disabled={submittingProposal}
+                          aria-label={gt({ context: "button, next suggestion" })`Next suggestion`}
+                          onClick={() => stepProposal(1)}
+                        >
+                          <ChevronRightIcon aria-hidden />
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                  <ProposalReviewCard
+                    key={activeProposal.id}
+                    session={session}
+                    proposal={activeProposal}
+                    tasksSupported={tasksSupported}
+                    archived={archived}
+                    submitting={submittingProposal}
+                    failed={failedProposalId === activeProposal.id}
+                    timestampFormat={timestampFormat}
+                    onDecide={(decision) => void decideProposal(activeProposal.id, decision)}
+                    onManageChat={sideChat ? openIdentityEditor : null}
+                  />
+                </section>
+              )}
+              {routinesEnabled && routineProposals.length > 0 && (
+                <section aria-label={wcopy.proposals} className="flex min-w-0 flex-col gap-2">
+                  <h3 className="text-xs font-medium text-warning-foreground">{wcopy.proposals}</h3>
+                  {routineProposals.map((proposal) => (
+                    <button
+                      key={proposal.id}
+                      type="button"
+                      onClick={() => openWork({ text: "", proposalId: proposal.id })}
+                      className="flex min-h-11 w-full min-w-0 cursor-pointer items-start gap-2 rounded-2xl border border-warning/30 bg-warning/6 p-3 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    >
+                      <CalendarClockIcon
+                        aria-hidden
+                        className="mt-0.5 size-4 shrink-0 text-warning-foreground"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                          <span className="font-medium text-warning-foreground">
+                            {wcopy.waiting}
+                          </span>
+                          <span dir="auto" className="truncate">
+                            {proposal.machineName}
+                          </span>
+                        </span>
+                        <span
+                          dir="auto"
+                          className="mt-0.5 line-clamp-2 block text-sm/5 font-medium text-foreground wrap-anywhere"
+                        >
+                          {proposal.text}
+                        </span>
+                      </span>
+                      <ChevronRightIcon
+                        aria-hidden
+                        className="mt-1 size-4 shrink-0 text-muted-foreground"
+                      />
+                    </button>
+                  ))}
+                </section>
+              )}
+              {waitingTasks.length > 0 && (
+                <section aria-label={tcopy.machineIssues} className="flex min-w-0 flex-col gap-2">
+                  <h3 className="text-xs font-medium text-muted-foreground">
+                    {tcopy.machineIssues}
+                  </h3>
+                  <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                    {waitingTasks.map((task) => (
+                      <ActivityTaskRow
+                        key={task.id}
+                        session={session}
+                        task={task}
+                        timestampFormat={timestampFormat}
+                        onOpen={() => openTask(task.id, task.title)}
+                      />
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {approvalsCount === 0 && (
+                <p className="py-6 text-center text-sm text-muted-foreground">
+                  {acopy.emptyActivity}
+                </p>
+              )}
+            </div>
           ) : activeTab === "upcoming" ? (
             <div
               id={upcomingPanelId}
@@ -1038,75 +1222,22 @@ function ActivityDialogView({
               />
             </div>
           ) : (
-            <div className="flex min-w-0 flex-col divide-y divide-border">
-              <button
-                type="button"
-                className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2 py-2.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                onClick={openIdentityEditor}
-              >
-                <PencilIcon aria-hidden className="size-4.5 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-medium text-foreground">
-                    {sideChat ? acopy.manageChat : tcopy.editIdentity}
-                  </span>
-                  <span dir="auto" className="mt-0.5 block truncate text-xs text-muted-foreground">
-                    {sideChat
-                      ? sideChat.title
-                      : session.workspace.preferences.trim() || displayName}
-                  </span>
-                </span>
-                <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-              </button>
-
-              {session.journalSupported === true && onOpenPreferences && (
-                <button
-                  type="button"
-                  className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2 py-2.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  onClick={() => {
-                    onClose();
-                    onOpenPreferences();
-                  }}
-                >
-                  <SlidersHorizontalIcon
-                    aria-hidden
-                    className="size-4.5 shrink-0 text-muted-foreground"
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium text-foreground">
-                      {tcopy.preferences}
-                    </span>
-                    <span className="mt-0.5 line-clamp-2 block text-xs text-muted-foreground">
-                      {jcopy.quietHint}
-                    </span>
-                  </span>
-                  <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                </button>
-              )}
-
-              {session.journalSupported === true && onOpenMemory && (
-                <button
-                  type="button"
-                  className="flex min-h-14 w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-2 py-2.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  onClick={() => {
-                    onClose();
-                    onOpenMemory();
-                  }}
-                >
-                  <NotebookTextIcon
-                    aria-hidden
-                    className="size-4.5 shrink-0 text-muted-foreground"
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium text-foreground">
-                      {tcopy.memory}
-                    </span>
-                    <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                      {jcopy.notes} · {jcopy.shared}
-                    </span>
-                  </span>
-                  <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                </button>
-              )}
+            <div
+              id={activeTab === "identity" ? identityPanelId : undefined}
+              role={activeTab === "identity" ? "tabpanel" : undefined}
+              aria-labelledby={activeTab === "identity" ? identityTabId : undefined}
+            >
+              <AssistantIdentityView
+                session={session}
+                timestampFormat={timestampFormat}
+                displayName={displayName}
+                sideChatTitle={sideChat?.title ?? null}
+                identityLabel={sideChat ? acopy.manageChat : tcopy.editIdentity}
+                onEditIdentity={openIdentityEditor}
+                {...(onOpenPreferences ? { onOpenPreferences } : {})}
+                {...(onOpenMemory ? { onOpenMemory } : {})}
+                onCloseDialog={onClose}
+              />
             </div>
           )}
         </DialogPanel>

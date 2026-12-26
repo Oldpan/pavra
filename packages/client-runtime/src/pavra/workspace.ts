@@ -74,8 +74,9 @@ export interface AssistantSession {
   /** Open the separate work review. No work is sent from a draft. */
   readonly openWork?: (draft?: WorkDraft) => void;
   readonly openGoal?: (id: string) => void;
-  /** Prefill this conversation without submitting or replacing existing drafts. */
-  readonly draft?: (text: string) => void;
+  /** Prefill this conversation without submitting or replacing existing drafts. Returns false if composer already has a draft. */
+  readonly draft?: (text: string) => boolean | void;
+  readonly openQuickSearch?: () => void;
   readonly workspace: PavraWorkspace;
   readonly save: (change: PavraWorkspaceChange) => Promise<boolean>;
   readonly edit: (editor: WorkspaceEditor) => void;
@@ -95,6 +96,8 @@ export interface AssistantActions {
   readonly activeSpaceTitle?: string | null;
   readonly openActivity?: () => void;
   readonly openDrawer: () => void;
+  readonly showChatTab?: () => void;
+  readonly openQuickSearch?: () => void;
   readonly displayName: string;
   readonly chatTitle: string | null;
   readonly openLibrary: () => void;
@@ -599,7 +602,9 @@ export function partitionedSidebarChats(chats: readonly AssistantChat[]): {
   }
   const activityMs = (chat: AssistantChat) =>
     Date.parse(chat.lastActivityAt ?? chat.updatedAt) || 0;
-  pinned.sort((a, b) => (a.pinOrder ?? 9999) - (b.pinOrder ?? 9999) || activityMs(b) - activityMs(a));
+  pinned.sort(
+    (a, b) => (a.pinOrder ?? 9999) - (b.pinOrder ?? 9999) || activityMs(b) - activityMs(a),
+  );
   active.sort((a, b) => activityMs(b) - activityMs(a));
   archived.sort((a, b) => activityMs(b) - activityMs(a));
   return { pinned, active, archived };

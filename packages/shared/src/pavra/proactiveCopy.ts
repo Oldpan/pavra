@@ -173,7 +173,9 @@ export function pavraProactiveCopy(resolve: M) {
     deleteChat: resolve(msg("Delete chat")),
     deleteChatConfirmTitle: resolve(msg("Delete this side chat?")),
     deleteChatConfirmBody: resolve(
-      msg("This permanently removes the side chat and its local notes from your assistant workspace."),
+      msg(
+        "This permanently removes the side chat and its local notes from your assistant workspace.",
+      ),
     ),
     chatNewMessagesBadge: resolve(msg("Chat, new messages")),
     scrollToLatest: resolve(msg("Jump to latest")),
@@ -183,7 +185,9 @@ export function pavraProactiveCopy(resolve: M) {
     statusApprovalsTab: resolve(msg("Approvals")),
     statusIdentityTab: resolve(msg("Identity")),
     identitySoulTitle: resolve(msg("SOUL")),
-    identitySoulDesc: resolve(msg("Core personality, tone, and principles guiding your assistant.")),
+    identitySoulDesc: resolve(
+      msg("Core personality, tone, and principles guiding your assistant."),
+    ),
     identityMemoryTitle: resolve(msg("MEMORY")),
     identityMemoryDesc: resolve(msg("Durable facts, preferences, and standing context.")),
     accessWithCare: resolve(msg("ACCESS WITH CARE")),

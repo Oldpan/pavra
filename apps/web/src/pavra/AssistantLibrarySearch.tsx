@@ -23,13 +23,24 @@ import { projectEnvironment } from "~/state/projects";
 interface Props extends LibrarySearchInput {
   readonly session: AssistantSession;
   readonly timestampFormat: TimestampFormat;
+  readonly clearSearchToken?: number;
 }
 export function AssistantLibrarySearch({
   children,
+  clearSearchToken,
   ...props
 }: Props & { readonly children: ReactNode }) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [text, setText] = useState("");
+  const [lastClearToken, setLastClearToken] = useState(clearSearchToken ?? 0);
+  if (
+    clearSearchToken !== undefined &&
+    clearSearchToken > 0 &&
+    clearSearchToken !== lastClearToken
+  ) {
+    setLastClearToken(clearSearchToken);
+    if (text) setText("");
+  }
   const query = useDeferredValue(text.trim());
   return (
     <>

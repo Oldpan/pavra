@@ -36,14 +36,19 @@ import type { PavraWorkspaceChange } from "@t3tools/contracts/pavraWorkspace";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { useGT, useMessages } from "gt-react";
 import {
   BlocksIcon,
   BellDotIcon,
+  EllipsisIcon,
+  FolderIcon,
   PanelsTopLeftIcon,
   LightbulbIcon,
   MessageCircleIcon,
   NewspaperIcon,
+  SearchIcon,
+  SettingsIcon,
   SquareCheckBigIcon,
 } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
@@ -79,6 +84,8 @@ import {
   FamilyShareExcerptDialog,
   type FamilyShareTriggerRequest,
 } from "./FamilyShareExcerptDialog";
+import { AssistantQuickSearchDialog } from "./AssistantQuickSearchDialog";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
 import { PavraTaskBody, PavraTaskDialog } from "./PavraTaskProgress";
 import "./assistant.css";
 
@@ -194,6 +201,7 @@ function PersonalWorkspace({
     setDrawer(null);
   };
   const [editor, setEditor] = useState<WorkspaceEditor | null>(null);
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [activityThread, setActivityThread] = useState<string | null>(null);
   const [goalDetail, setGoalDetail] = useState<{
     readonly goalId: string;
@@ -212,16 +220,21 @@ function PersonalWorkspace({
   const lastMarkedSeenRef = useRef<string | null>(null);
   const markSeenInFlightRef = useRef<string | null>(null);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadRef.threadId);
+  const isViewingMainChat =
+    tab === "chat" && workspace !== null && threadRef.threadId === workspace.mainThreadId;
   const currentSideChatSeenMarker =
+    tab === "chat" &&
     hostCaps.proactive &&
     currentSideChat &&
     !currentSideChat.archived &&
     currentSideChat.unread === true
       ? `${threadRef.threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
-      : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server only when tab is visible and commit marker only after RPC succeeds.
+      : isViewingMainChat && hostCaps.proactive && workspace.mainUnreadCount
+        ? `${workspace.mainThreadId}:main:${workspace.revision}:${workspace.mainUnreadCount}`
+        : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread chat seen on server ONLY when tab === "chat" and document is visible, committing marker after RPC succeeds.
   useEffect(() => {
-    if (!workspace || !currentSideChat || !currentSideChatSeenMarker) return;
+    if (!workspace || !currentSideChatSeenMarker) return;
     const attemptMarkSeen = () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       if (
@@ -239,7 +252,7 @@ function PersonalWorkspace({
           change: {
             action: "markChatSeen",
             targetThreadId: threadRef.threadId,
-            ...(currentSideChat.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
+            ...(currentSideChat?.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
           },
         },
       }).then((outcome) => {
@@ -396,6 +409,8 @@ function PersonalWorkspace({
         tasksSupported: tasksSupported && canReadTasks,
         proactiveSupported: hostCaps.proactive,
         memorySupported: hostCaps.memory,
+        museSupported: hostCaps.muse,
+        openQuickSearch: () => setQuickSearchOpen(true),
         ...(hasTracking ? { openGoal } : {}),
         save,
         edit,
@@ -407,7 +422,9 @@ function PersonalWorkspace({
         },
         draft(text) {
           flushSync(() => showTab("chat"));
-          if (!onDraft(text)) toastManager.add({ type: "info", title: copy.draftBusy });
+          const applied = onDraft(text);
+          if (!applied) toastManager.add({ type: "info", title: copy.draftBusy });
+          return applied;
         },
         openSource(source, text) {
           if (source.kind === "task") {
@@ -465,6 +482,8 @@ function PersonalWorkspace({
     ? {
         ...baseActions,
         drawerOpen: drawer !== null,
+        showChatTab: () => flushSync(() => showTab("chat")),
+        openQuickSearch: () => setQuickSearchOpen(true),
         ...(hasActivity ? { openActivity, compactHeader: tab !== "chat" } : {}),
       }
     : null;
@@ -559,6 +578,13 @@ function PersonalWorkspace({
           )}
           {session && editor && (
             <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />
+          )}
+          {session && quickSearchOpen && (
+            <AssistantQuickSearchDialog
+              session={session}
+              timestampFormat={timestampFormat}
+              onClose={() => setQuickSearchOpen(false)}
+            />
           )}
           {session && canShareToFamily && familyShare ? (
             <FamilyShareWorkspaceDialog
@@ -821,7 +847,9 @@ function JournalNotice({ session }: { readonly session: AssistantSession }) {
 export function AssistantChatBody({ children }: { readonly children: ReactNode }) {
   const model = useContext(WorkspaceContext);
   const onBodyElement = useContext(AssistantBodyElementContext);
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const gt = useGT();
   const reading = model !== null && model.tab !== "chat";
   const journalAtom =
@@ -840,11 +868,18 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
         workspace: model.session.workspace,
         journal: badgeJournal,
         threadId: model.session.threadRef.threadId,
+        activeTab: model.tab,
       })
-    : { feed: false, ideas: false, goals: false };
+    : { chat: false, chatUnreadCount: 0, feed: false, ideas: false, goals: false };
   if (!model) {
     return <div className="relative flex min-h-0 min-w-0 flex-1">{children}</div>;
   }
+  const scrollChatToLatest = () => {
+    const scroller = document.querySelector<HTMLElement>(
+      "[data-pavra-assistant-body] [data-messages-scroller], [data-pavra-assistant-body] [role='log']",
+    );
+    if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+  };
   return (
     <div
       ref={onBodyElement}
@@ -889,40 +924,46 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
         )}
         <nav
           aria-label={model.session.workspace.displayName}
-          className="@container mx-auto grid w-full max-w-lg shrink-0 grid-cols-5 items-center gap-1 px-3 pt-1"
+          className="@container mx-auto grid w-full max-w-xl shrink-0 grid-cols-6 items-center gap-1 px-3 pt-1"
           style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
         >
           {assistantTabs.map((tab) => {
             const Icon = icons[tab];
             const active = model.tab === tab;
             const hasUnreadDot =
-              !active &&
-              ((tab === "feed" && tabBadges.feed) ||
-                (tab === "ideas" && tabBadges.ideas) ||
-                (tab === "goals" && tabBadges.goals));
+              (tab === "chat" && tabBadges.chat) ||
+              (!active &&
+                ((tab === "feed" && tabBadges.feed) ||
+                  (tab === "ideas" && tabBadges.ideas) ||
+                  (tab === "goals" && tabBadges.goals)));
             return (
               <button
                 key={tab}
                 type="button"
-                aria-label={copy[tab]}
+                aria-label={
+                  tab === "chat" && tabBadges.chat ? pcopy.chatNewMessagesBadge : copy[tab]
+                }
                 aria-current={active ? "page" : undefined}
                 className={cn(
-                  "flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-2 rounded-2xl text-sm outline-none motion-safe:transition-[background-color,color] motion-safe:duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
+                  "flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-2xl text-sm outline-none motion-safe:transition-[background-color,color] motion-safe:duration-150 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring hover:text-foreground",
                   active
-                    ? "font-medium text-foreground @min-[28rem]:bg-foreground/8"
+                    ? "font-medium text-foreground @min-[30rem]:bg-foreground/8"
                     : "text-muted-foreground",
                 )}
-                onClick={() => model.show(tab)}
+                onClick={() => {
+                  if (tab === "chat" && active) scrollChatToLatest();
+                  else model.show(tab);
+                }}
               >
                 <span
                   className={cn(
-                    "relative inline-flex h-8 w-14 max-w-full items-center justify-center rounded-full motion-safe:transition-colors motion-safe:duration-150 @min-[28rem]:size-auto",
-                    active && "@max-[28rem]:bg-foreground/10",
+                    "relative inline-flex h-8 w-12 max-w-full items-center justify-center rounded-full motion-safe:transition-colors motion-safe:duration-150 @min-[30rem]:size-auto",
+                    active && "@max-[30rem]:bg-foreground/10",
                   )}
                 >
                   <Icon
                     aria-hidden
-                    className="size-5.5 @min-[28rem]:size-4.5"
+                    className="size-5.5 @min-[30rem]:size-4.5"
                     strokeWidth={active ? 2.6 : 1.8}
                     fill={active && (tab === "chat" || tab === "ideas") ? "currentColor" : "none"}
                   />
@@ -930,11 +971,11 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
                     <span
                       aria-hidden="true"
                       data-pavra-tab-badge={tab}
-                      className="absolute right-2.5 top-0.5 size-2 rounded-full bg-primary @min-[28rem]:-right-1 @min-[28rem]:-top-0.5"
+                      className="absolute right-2 top-0.5 size-2 rounded-full bg-primary @min-[30rem]:-right-1 @min-[30rem]:-top-0.5"
                     />
                   )}
                 </span>
-                <span className="hidden @min-[28rem]:inline">
+                <span className="hidden @min-[30rem]:inline">
                   {tab === "feed"
                     ? gt({ context: "short label for the assistant activity feed" })`Feed`
                     : copy[tab]}
@@ -942,6 +983,51 @@ export function AssistantChatBody({ children }: { readonly children: ReactNode }
               </button>
             );
           })}
+          <Menu>
+            <MenuTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={pcopy.moreTab}
+                  className="flex min-h-11 min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-2xl text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                />
+              }
+            >
+              <EllipsisIcon aria-hidden className="size-5.5 @min-[30rem]:size-4.5" />
+              <span className="hidden @min-[30rem]:inline">{pcopy.moreTab}</span>
+            </MenuTrigger>
+            <MenuPopup align="end" side="top">
+              {model.session.openQuickSearch && (
+                <MenuItem onClick={model.session.openQuickSearch}>
+                  <SearchIcon aria-hidden />
+                  {pcopy.searchPavra}
+                </MenuItem>
+              )}
+              {model.session.workspace.spaces.slice(0, 4).map((space) => (
+                <MenuItem key={space.id} onClick={() => model.session.openSpace(space.id)}>
+                  <FolderIcon aria-hidden />
+                  {space.title}
+                </MenuItem>
+              ))}
+              {model.session.workspace.chats
+                .filter((c) => !c.archived)
+                .slice(0, 3)
+                .map((chat) => (
+                  <MenuItem
+                    key={chat.threadId}
+                    onClick={() => model.session.openChat(chat.threadId)}
+                  >
+                    <MessageCircleIcon aria-hidden />
+                    {chat.title}
+                  </MenuItem>
+                ))}
+              <MenuSeparator />
+              <MenuItem onClick={model.onSettings}>
+                <SettingsIcon aria-hidden />
+                {copy.settings}
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
         </nav>
       </div>
     </div>

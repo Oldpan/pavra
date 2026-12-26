@@ -27,10 +27,7 @@ export function computeAssistantTabBadges(input: {
   let chatUnreadCount = 0;
   if (workspace && workspaceMatchesThread(workspace, threadId)) {
     const viewingChat = input.activeTab === undefined || input.activeTab === "chat";
-    if (
-      workspace.mainUnreadCount &&
-      (!viewingChat || threadId !== workspace.mainThreadId)
-    ) {
+    if (workspace.mainUnreadCount && (!viewingChat || threadId !== workspace.mainThreadId)) {
       chatUnreadCount += workspace.mainUnreadCount;
     }
     for (const chat of workspace.chats) {

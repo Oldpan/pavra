@@ -782,7 +782,7 @@ describe("Pavra Phase 3 & Phase 4 Web UI checks (Opus Round 1)", () => {
       await nameInput.fill("My custom marathon plan");
       await page.getByRole("button", { name: "Finance" }).click();
       await expect.element(nameInput).toHaveValue("My custom marathon plan");
-      await page.getByRole("button", { name: "Custom" }).click();
+      await page.getByRole("button", { name: "Something else" }).click();
       await expect.element(nameInput).toHaveValue("My custom marathon plan");
     }
   });

@@ -14,10 +14,14 @@ import type {
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react";
 import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  BookmarkIcon,
   CheckIcon,
   CircleDotIcon,
   ClockIcon,
@@ -35,12 +39,21 @@ import {
   Repeat2Icon,
   RotateCcwIcon,
   ThumbsDownIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { Fragment, useId, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
 import { cn } from "~/lib/utils";
 import { AssistantAvatar } from "./AssistantAvatar";
@@ -71,13 +84,17 @@ export type BriefItemMenuActionId =
   | "newGoal"
   | "createSpace"
   | "sendToMachine"
+  | "saveExcerpt"
   | "why"
   | "markRead"
   | "markUnread"
+  | "moveUp"
+  | "moveDown"
   | "later"
   | "irrelevant"
   | "repetitive"
   | "hide"
+  | "delete"
   | "undo";
 
 export interface BriefItemMenuEntry {
@@ -90,6 +107,10 @@ export interface BriefItemMenuEntry {
 export function buildBriefItemMenuEntries(input: {
   readonly ideas: boolean;
   readonly canReviewWork: boolean;
+  readonly canSaveExcerpt?: boolean;
+  readonly canMoveUp?: boolean;
+  readonly canMoveDown?: boolean;
+  readonly canDelete?: boolean;
   readonly unread: boolean;
   readonly activeFeedback: PavraBriefFeedback | null;
   readonly busy: boolean;
@@ -97,20 +118,43 @@ export function buildBriefItemMenuEntries(input: {
     readonly newGoal: string;
     readonly createSpace: string;
     readonly sendToMachine: string;
+    readonly saveExcerpt?: string;
     readonly why: string;
     readonly markRead: string;
     readonly markUnread: string;
+    readonly moveUp?: string;
+    readonly moveDown?: string;
     readonly later: string;
     readonly irrelevant: string;
     readonly repetitive: string;
     readonly hide: string;
+    readonly delete?: string;
     readonly undo: string;
   };
 }): readonly BriefItemMenuEntry[] {
-  const { ideas, canReviewWork, unread, activeFeedback, busy, labels } = input;
+  const {
+    ideas,
+    canReviewWork,
+    canSaveExcerpt,
+    canMoveUp,
+    canMoveDown,
+    canDelete,
+    unread,
+    activeFeedback,
+    busy,
+    labels,
+  } = input;
   const entries: BriefItemMenuEntry[] = [
     { id: "newGoal", group: "action", label: labels.newGoal, disabled: false },
   ];
+  if (canSaveExcerpt && labels.saveExcerpt) {
+    entries.push({
+      id: "saveExcerpt",
+      group: "action",
+      label: labels.saveExcerpt,
+      disabled: busy,
+    });
+  }
   if (ideas) {
     entries.push({
       id: "createSpace",
@@ -135,6 +179,14 @@ export function buildBriefItemMenuEntries(input: {
       label: unread ? labels.markRead : labels.markUnread,
       disabled: busy,
     },
+  );
+  if (canMoveUp && labels.moveUp) {
+    entries.push({ id: "moveUp", group: "context", label: labels.moveUp, disabled: busy });
+  }
+  if (canMoveDown && labels.moveDown) {
+    entries.push({ id: "moveDown", group: "context", label: labels.moveDown, disabled: busy });
+  }
+  entries.push(
     { id: "later", group: "feedback", label: labels.later, disabled: busy },
     {
       id: "irrelevant",
@@ -155,6 +207,9 @@ export function buildBriefItemMenuEntries(input: {
       disabled: busy || activeFeedback?.kind === "hide",
     },
   );
+  if (canDelete && labels.delete) {
+    entries.push({ id: "delete", group: "feedback", label: labels.delete, disabled: busy });
+  }
   if (activeFeedback) {
     entries.push({ id: "undo", group: "undo", label: labels.undo, disabled: busy });
   }
@@ -169,12 +224,18 @@ function BriefMenuEntryIcon({ id }: { readonly id: BriefItemMenuActionId }) {
       return <FolderPlusIcon aria-hidden />;
     case "sendToMachine":
       return <MonitorIcon aria-hidden />;
+    case "saveExcerpt":
+      return <BookmarkIcon aria-hidden />;
     case "why":
       return <InfoIcon aria-hidden />;
     case "markRead":
       return <CheckIcon aria-hidden />;
     case "markUnread":
       return <CircleDotIcon aria-hidden />;
+    case "moveUp":
+      return <ArrowUpIcon aria-hidden />;
+    case "moveDown":
+      return <ArrowDownIcon aria-hidden />;
     case "later":
       return <ClockIcon aria-hidden />;
     case "irrelevant":
@@ -183,6 +244,8 @@ function BriefMenuEntryIcon({ id }: { readonly id: BriefItemMenuActionId }) {
       return <Repeat2Icon aria-hidden />;
     case "hide":
       return <EyeOffIcon aria-hidden />;
+    case "delete":
+      return <Trash2Icon aria-hidden />;
     case "undo":
       return <RotateCcwIcon aria-hidden />;
   }
@@ -203,8 +266,15 @@ export interface AssistantBriefItemProps {
   readonly tasks: readonly PavraTaskSummary[];
   readonly timestampFormat: TimestampFormat;
   readonly busy: boolean;
+  readonly canMoveUp?: boolean;
+  readonly canMoveDown?: boolean;
   readonly onMarkRead: (itemId: string, read: boolean) => void;
   readonly onFeedback: (itemId: string, kind: PavraBriefFeedbackActionKind) => void;
+  readonly onToggleLove?: (itemId: string, love: boolean) => void;
+  readonly onDeleteItem?: (itemId: string) => void;
+  readonly onMoveItem?: (itemId: string, direction: "up" | "down") => void;
+  readonly onDismissIdea?: (item: PavraJournalItem) => void;
+  readonly onActivateIdea?: (item: PavraJournalItem, target: "chat" | "goal" | "space") => void;
 }
 
 export function AssistantBriefItem({
@@ -222,12 +292,20 @@ export function AssistantBriefItem({
   tasks,
   timestampFormat,
   busy,
+  canMoveUp,
+  canMoveDown,
   onMarkRead,
   onFeedback,
+  onToggleLove,
+  onDeleteItem,
+  onMoveItem,
+  onDismissIdea,
+  onActivateIdea,
 }: AssistantBriefItemProps) {
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const bcopy = pavraBriefingCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const whyPanelId = useId();
   const [whyOpen, setWhyOpen] = useState(false);
@@ -236,6 +314,8 @@ export function AssistantBriefItem({
   const safeNewsUrl = item.source.kind === "news" ? pavraNewsUrl(item.source.url) : null;
   const activity = journalItemToActivity(item, saved);
   const canSave = activity !== null;
+  const canLove = Boolean(onToggleLove) && session.museSupported !== false;
+  const isLoved = item.loved === true;
   const canDiscuss = Boolean(session.draft || activity);
   const canReviewWork =
     ideas &&
@@ -252,16 +332,39 @@ export function AssistantBriefItem({
   const taskId = item.source.kind === "task" ? item.source.taskId : null;
   const matchedTask = taskId ? tasks.find((task) => task.id === taskId) : undefined;
   const focusMatches = focused ? matchedFocusTerms(item, focusText, topicQuery) : [];
-  const showUnreadDot = unread && activeFeedback === null;
+  const showUnreadDot = unread && activeFeedback === null && item.origin !== "onboarding";
   const feedbackBadge = activeFeedback ? feedbackKindLabel(activeFeedback.kind, bcopy) : null;
+  const editionBadge =
+    item.editionKind === "morning"
+      ? pcopy.editionMorning
+      : item.editionKind === "midday"
+        ? pcopy.editionMidday
+        : item.editionKind === "evening"
+          ? pcopy.editionEvening
+          : item.editionKind === "adhoc"
+            ? pcopy.editionAdhoc
+            : null;
+  const whyText =
+    item.whyDidISeeThis?.trim() ||
+    briefExplanation(
+      item,
+      {
+        machine: matchedTask?.machineName,
+        topic: topicQuery,
+        focusTerms: focusMatches,
+        reduced,
+      },
+      m,
+    );
 
   const openSource = () => {
-    if (item.source.kind !== "news") {
+    if (item.source.kind !== "news" && item.origin !== "onboarding") {
       session.openSource(item.source, item.detail || item.title);
     }
   };
 
   const discuss = () => {
+    if (ideas && onActivateIdea) onActivateIdea(item, "chat");
     if (session.draft) {
       session.draft(journalDraft(copy.discussPrompt, item));
     } else if (activity) {
@@ -273,13 +376,18 @@ export function AssistantBriefItem({
     if (activity) void session.save(saveChange(activity.source, activity.text, saved));
   };
 
-  const createGoal = () => session.edit(journalGoal(item, saved));
+  const createGoal = () => {
+    if (ideas && onActivateIdea) onActivateIdea(item, "goal");
+    session.edit(journalGoal(item, saved));
+  };
 
-  const createSpace = () =>
+  const createSpace = () => {
+    if (ideas && onActivateIdea) onActivateIdea(item, "space");
     session.edit({
       type: "space",
       draftTitle: buildIdeaSpaceDraftTitle(item),
     });
+  };
 
   const reviewWork = () => {
     if (!session.openWork) return;
@@ -296,6 +404,10 @@ export function AssistantBriefItem({
   const menuEntries = buildBriefItemMenuEntries({
     ideas,
     canReviewWork,
+    canSaveExcerpt: canSave && canLove,
+    canMoveUp: Boolean(canMoveUp && onMoveItem),
+    canMoveDown: Boolean(canMoveDown && onMoveItem),
+    canDelete: Boolean(onDeleteItem) && !ideas,
     unread,
     activeFeedback,
     busy,
@@ -303,13 +415,17 @@ export function AssistantBriefItem({
       newGoal: copy.newGoal,
       createSpace: bcopy.createSpace,
       sendToMachine: bcopy.sendToMachine,
-      why: bcopy.why,
+      saveExcerpt: saved ? copy.unlike : copy.saveExcerpt,
+      why: pcopy.whyCreatedMenu,
       markRead: bcopy.markRead,
       markUnread: bcopy.markUnread,
+      moveUp: pcopy.moveUp,
+      moveDown: pcopy.moveDown,
       later: bcopy.later,
       irrelevant: bcopy.irrelevant,
       repetitive: bcopy.repetitive,
       hide: bcopy.hide,
+      delete: pcopy.deletePost,
       undo: bcopy.undo,
     },
   });
@@ -319,6 +435,9 @@ export function AssistantBriefItem({
       case "newGoal":
         createGoal();
         return;
+      case "saveExcerpt":
+        toggleSave();
+        return;
       case "createSpace":
         createSpace();
         return;
@@ -326,13 +445,22 @@ export function AssistantBriefItem({
         reviewWork();
         return;
       case "why":
-        setWhyOpen((open) => !open);
+        setWhyOpen(true);
         return;
       case "markRead":
         onMarkRead(item.id, true);
         return;
       case "markUnread":
         onMarkRead(item.id, false);
+        return;
+      case "moveUp":
+        onMoveItem?.(item.id, "up");
+        return;
+      case "moveDown":
+        onMoveItem?.(item.id, "down");
+        return;
+      case "delete":
+        onDeleteItem?.(item.id);
         return;
       case "later":
       case "irrelevant":
@@ -345,6 +473,22 @@ export function AssistantBriefItem({
 
   const body = (
     <>
+      {(item.kicker || (ideas && item.featured)) && (
+        <span className="mb-1 flex flex-wrap items-center gap-1.5 text-2xs font-semibold tracking-wide text-muted-foreground uppercase">
+          {item.emoji && <span aria-hidden>{item.emoji}</span>}
+          {item.kicker && <span>{item.kicker}</span>}
+          {ideas && item.featured && (
+            <Badge size="sm" variant="info">
+              {pcopy.ideasFeatured}
+            </Badge>
+          )}
+          {ideas && item.activationStatus === "activated" && (
+            <Badge size="sm" variant="success">
+              {pcopy.activatedBadge}
+            </Badge>
+          )}
+        </span>
+      )}
       <span
         dir="auto"
         className={cn(
@@ -388,6 +532,11 @@ export function AssistantBriefItem({
             timestampFormat={timestampFormat}
           />
         </span>
+        {editionBadge && (
+          <Badge size="sm" variant="outline">
+            {editionBadge}
+          </Badge>
+        )}
         {important && (
           <Badge size="sm" variant="warning">
             {bcopy.important}
@@ -475,74 +624,82 @@ export function AssistantBriefItem({
         )}
 
         {whyOpen && (
-          <div
-            id={whyPanelId}
-            className="mt-2.5 flex flex-col gap-1 border-s-2 border-border ps-3 text-xs leading-relaxed text-muted-foreground wrap-anywhere"
+          <Dialog
+            open
+            onOpenChange={(open) => {
+              if (!open) setWhyOpen(false);
+            }}
           >
-            <div className="flex items-start justify-between gap-2">
-              <p className="m-0 min-w-0 flex-1">
-                {briefExplanation(
-                  item,
-                  {
-                    machine: matchedTask?.machineName,
-                    topic: topicQuery,
-                    focusTerms: focusMatches,
-                    reduced,
-                  },
-                  m,
-                )}
-              </p>
-              <Button
-                size="icon-xs"
-                variant="ghost-muted"
-                className="shrink-0"
-                aria-label={copy.close}
-                onClick={() => setWhyOpen(false)}
-              >
-                <XIcon aria-hidden />
-              </Button>
-            </div>
-
-            {activeFeedback && (
-              <p className="m-0 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                <span>{feedbackKindLabel(activeFeedback.kind, bcopy)}</span>
-                {activeFeedback.kind === "later" && activeFeedback.until && (
-                  <>
-                    <span aria-hidden>·</span>
-                    <TimelineRowTimestamp
-                      alwaysVisible
-                      createdAt={activeFeedback.until}
-                      timestampFormat={timestampFormat}
-                    />
-                  </>
-                )}
-              </p>
-            )}
-            {isNews ? (
-              safeNewsUrl ? (
-                <div className="pt-0.5">
+            <DialogPopup id={whyPanelId} className="max-w-md">
+              <DialogHeader>
+                <DialogTitle>{pcopy.whyCreatedDialogTitle}</DialogTitle>
+              </DialogHeader>
+              <DialogPanel>
+                <div className="flex flex-col gap-3 text-sm leading-relaxed text-muted-foreground">
+                  <p className="m-0 text-foreground">{whyText}</p>
+                  {activeFeedback && (
+                    <p className="m-0 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+                      <span>{feedbackKindLabel(activeFeedback.kind, bcopy)}</span>
+                      {activeFeedback.kind === "later" && activeFeedback.until && (
+                        <>
+                          <span aria-hidden>·</span>
+                          <TimelineRowTimestamp
+                            alwaysVisible
+                            createdAt={activeFeedback.until}
+                            timestampFormat={timestampFormat}
+                          />
+                        </>
+                      )}
+                    </p>
+                  )}
+                </div>
+              </DialogPanel>
+              <DialogFooter>
+                {isNews ? (
+                  safeNewsUrl ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      render={<a href={safeNewsUrl} target="_blank" rel="noopener noreferrer" />}
+                    >
+                      <ExternalLinkIcon aria-hidden />
+                      {copy.source}
+                    </Button>
+                  ) : null
+                ) : item.origin !== "onboarding" ? (
                   <Button
-                    size="xs-multiline"
-                    variant="ghost-muted"
-                    render={<a href={safeNewsUrl} target="_blank" rel="noopener noreferrer" />}
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setWhyOpen(false);
+                      openSource();
+                    }}
                   >
-                    <ExternalLinkIcon aria-hidden />
                     {copy.source}
                   </Button>
-                </div>
-              ) : null
-            ) : (
-              <div className="pt-0.5">
-                <Button size="xs-multiline" variant="ghost-muted" onClick={openSource}>
-                  {copy.source}
+                ) : null}
+                <Button size="sm" variant="secondary" onClick={() => setWhyOpen(false)}>
+                  {copy.close}
                 </Button>
-              </div>
-            )}
-          </div>
+              </DialogFooter>
+            </DialogPopup>
+          </Dialog>
         )}
 
         <div className="mt-2.5 flex min-w-0 flex-wrap items-center gap-1 *:max-w-full">
-          {canSave && (
+          {!ideas && canLove ? (
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              disabled={busy}
+              aria-pressed={isLoved}
+              aria-label={isLoved ? pcopy.removeLove : pcopy.lovePost}
+              className={cn(isLoved && "text-rose-600 dark:text-rose-400")}
+              onClick={() => onToggleLove?.(item.id, !isLoved)}
+            >
+              <HeartIcon aria-hidden fill={isLoved ? "currentColor" : "none"} />
+            </Button>
+          ) : !ideas && canSave ? (
             <Button
               size="icon-sm"
               variant="ghost"
@@ -552,14 +709,39 @@ export function AssistantBriefItem({
             >
               <HeartIcon aria-hidden fill={saved ? "currentColor" : "none"} />
             </Button>
-          )}
+          ) : null}
 
           <Button size="xs-multiline" variant="ghost" disabled={!canDiscuss} onClick={discuss}>
             <MessageCircleIcon aria-hidden />
-            {copy.discuss}
+            {ideas && onActivateIdea ? pcopy.activateChat : copy.discuss}
           </Button>
 
+          {ideas && onActivateIdea && (
+            <>
+              <Button size="xs-multiline" variant="ghost" onClick={createGoal}>
+                <PlusIcon aria-hidden />
+                {pcopy.activateGoal}
+              </Button>
+              <Button size="xs-multiline" variant="ghost" onClick={createSpace}>
+                <FolderPlusIcon aria-hidden />
+                {pcopy.activateSpace}
+              </Button>
+            </>
+          )}
+
           <span className="flex-1" />
+
+          {ideas && onDismissIdea && (
+            <Button
+              size="icon-sm"
+              variant="ghost-muted"
+              disabled={busy}
+              aria-label={bcopy.hide + " · " + item.title}
+              onClick={() => onDismissIdea(item)}
+            >
+              <XIcon aria-hidden />
+            </Button>
+          )}
 
           {activeFeedback && (
             <Button

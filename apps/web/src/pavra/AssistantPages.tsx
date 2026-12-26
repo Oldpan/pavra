@@ -41,6 +41,7 @@ import { useThreadVisibleTurnItems } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { AssistantGoals } from "./AssistantGoals";
 import { GoalTaskLinkMenu } from "./AssistantGoalTasks";
+import { AssistantLibraryBrowser } from "./AssistantLibraryBrowser";
 import { AssistantLibraryResults } from "./AssistantLibraryResults";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { AssistantMemoryPanel } from "./AssistantMemoryPanel";
@@ -51,7 +52,7 @@ export interface AssistantPageFocus {
   readonly token: number;
 }
 
-type LibrarySection = "files" | "media" | "results";
+type LibrarySection = "files" | "spaces" | "media" | "results" | "allFiles";
 
 interface Props {
   readonly session: AssistantSession;
@@ -133,14 +134,26 @@ function Pages({
   const messages = assistantMessages(rows);
   const content = workspaceContent(session.threadRef.threadId, workspace, messages, tasks);
   const hasResults = workspace.results?.threadId === session.threadRef.threadId;
-  const activeSection: LibrarySection = section === "results" && !hasResults ? "files" : section;
-  const sections: readonly LibrarySection[] = hasResults
-    ? ["files", "media", "results"]
-    : ["files", "media"];
+  const hasAllFiles = session.museSupported === true && session.memorySupported === true;
+  const activeSection: LibrarySection =
+    section === "results" && !hasResults
+      ? "files"
+      : section === "allFiles" && !hasAllFiles
+        ? "files"
+        : section;
+  const sections: readonly LibrarySection[] = [
+    "files",
+    "spaces",
+    "media",
+    ...(hasResults ? (["results"] as const) : []),
+    ...(hasAllFiles ? (["allFiles"] as const) : []),
+  ];
   const sectionLabels = {
     files: copy.files,
+    spaces: pcopy.librarySpaces,
     media: copy.media,
     results: tcopy.results,
+    allFiles: pcopy.libraryAllFiles,
   } as const;
   const openMemory = tab === "library" && pageFocus?.target === "library-memory";
   const entries =
@@ -198,16 +211,7 @@ function Pages({
                       key={starter.id}
                       size="sm"
                       variant="outline"
-                      onClick={() =>
-                        edit(
-                          starter.title
-                            ? {
-                                type: "goal",
-                                newsDraft: { title: starter.title, detail: starter.detail },
-                              }
-                            : { type: "goal" },
-                        )
-                      }
+                      onClick={() => edit({ type: "goal", starterId: starter.id })}
                     >
                       {starter.label}
                     </Button>
@@ -228,6 +232,25 @@ function Pages({
               </div>
             )}
             <AssistantGoals session={session} />
+            {workspace.goals.length > 0 && (
+              <div className="mt-4 flex flex-col gap-2 rounded-2xl border border-border/60 bg-muted/15 p-3">
+                <div className="text-xs font-medium text-muted-foreground">
+                  {pcopy.addAnotherGoal}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {goalCategoryStarters.map((starter) => (
+                    <Button
+                      key={starter.id}
+                      size="xs"
+                      variant="outline"
+                      onClick={() => edit({ type: "goal", starterId: starter.id })}
+                    >
+                      {starter.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
             {tasks.length > 0 && (
               <div className="mt-7 border-t border-border pt-6">
                 <h3 className="mb-2 font-semibold">{taskCopy.tasks}</h3>
@@ -274,9 +297,10 @@ function Pages({
             messages={messages}
             tasks={tasks}
             timestampFormat={timestampFormat}
+            {...(openMemory && pageFocus ? { clearSearchToken: pageFocus.token } : {})}
           >
             <div className="mb-4 flex items-center gap-2">
-              <div className="flex flex-1 rounded-full bg-muted p-1">
+              <div className="flex flex-1 overflow-x-auto rounded-full bg-muted p-1">
                 {sections.map((value) => (
                   <button
                     type="button"
@@ -284,7 +308,7 @@ function Pages({
                     aria-pressed={activeSection === value}
                     onClick={() => setSection(value)}
                     className={cn(
-                      "min-h-10 min-w-0 flex-auto cursor-pointer truncate rounded-full px-1 text-sm font-medium motion-safe:transition-[background-color,color,box-shadow] motion-safe:duration-150",
+                      "min-h-10 min-w-0 flex-auto cursor-pointer truncate rounded-full px-2 text-sm font-medium motion-safe:transition-[background-color,color,box-shadow] motion-safe:duration-150",
                       activeSection === value
                         ? "bg-background shadow-xs"
                         : "text-muted-foreground hover:text-foreground",
@@ -294,20 +318,24 @@ function Pages({
                   </button>
                 ))}
               </div>
-              {activeSection !== "results" && (
-                <Button
-                  size="icon"
-                  variant="outline"
-                  aria-label={layoutMode === "list" ? gt`Grid view` : gt`List view`}
-                  onClick={() => setLayoutMode((current) => (current === "list" ? "grid" : "list"))}
-                >
-                  {layoutMode === "list" ? (
-                    <LayoutGridIcon aria-hidden />
-                  ) : (
-                    <ListIcon aria-hidden />
-                  )}
-                </Button>
-              )}
+              {activeSection !== "results" &&
+                activeSection !== "allFiles" &&
+                activeSection !== "spaces" && (
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    aria-label={layoutMode === "list" ? gt`Grid view` : gt`List view`}
+                    onClick={() =>
+                      setLayoutMode((current) => (current === "list" ? "grid" : "list"))
+                    }
+                  >
+                    {layoutMode === "list" ? (
+                      <LayoutGridIcon aria-hidden />
+                    ) : (
+                      <ListIcon aria-hidden />
+                    )}
+                  </Button>
+                )}
             </div>
             {activeSection === "results" ? (
               <AssistantLibraryResults
@@ -315,6 +343,36 @@ function Pages({
                 messages={messages}
                 timestampFormat={timestampFormat}
               />
+            ) : activeSection === "allFiles" ? (
+              <AssistantLibraryBrowser session={session} timestampFormat={timestampFormat} />
+            ) : activeSection === "spaces" ? (
+              workspace.spaces.length === 0 ? (
+                <p className="mt-6 text-sm text-muted-foreground">{copy.emptyFiles}</p>
+              ) : (
+                workspace.spaces.map((space) => (
+                  <div key={space.id} className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      className="flex min-h-16 min-w-0 flex-1 cursor-pointer items-center gap-4 rounded-xl py-2 text-start hover:bg-accent"
+                      onClick={() => session.openSpace(space.id)}
+                    >
+                      <FolderIcon className="size-6 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{space.title}</span>
+                        <span className="block text-xs text-muted-foreground">{copy.spaces}</span>
+                      </span>
+                    </button>
+                    <Button
+                      size="icon"
+                      variant="ghost-muted"
+                      aria-label={copy.editSpace + " · " + space.title}
+                      onClick={() => edit({ type: "space", space })}
+                    >
+                      <EllipsisIcon />
+                    </Button>
+                  </div>
+                ))
+              )
             ) : (
               <>
                 {activeSection === "files" && (

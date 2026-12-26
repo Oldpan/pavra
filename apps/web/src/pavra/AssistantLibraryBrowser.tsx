@@ -1,0 +1,626 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraLibraryFileEntry } from "@t3tools/contracts/pavraMemory";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useGT, useMessages } from "gt-react";
+import {
+  ArrowLeftIcon,
+  ChevronRightIcon,
+  FilePlus2Icon,
+  FileTextIcon,
+  FolderIcon,
+  FolderPlusIcon,
+  PencilIcon,
+  RefreshCwIcon,
+  Trash2Icon,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Input } from "~/components/ui/input";
+import { Textarea } from "~/components/ui/textarea";
+import { toastManager } from "~/components/ui/toast";
+import { projectEnvironment } from "~/state/projects";
+import { useAtomCommand } from "~/state/use-atom-command";
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function joinLibraryPath(dir: string, name: string): string {
+  const cleanName = name.trim().replace(/^\/+|\/+$/gu, "");
+  return dir ? `${dir}/${cleanName}` : cleanName;
+}
+
+function parentLibraryDir(dir: string): string {
+  const idx = dir.lastIndexOf("/");
+  return idx === -1 ? "" : dir.slice(0, idx);
+}
+
+interface OpenedLibraryFile {
+  readonly path: string;
+  readonly content: string;
+  readonly draft: string;
+  readonly revision: string;
+  readonly readOnly: boolean;
+  readonly truncated: boolean;
+  readonly editing: boolean;
+  readonly conflict: boolean;
+}
+
+export function AssistantLibraryBrowser({
+  session,
+  timestampFormat,
+}: {
+  readonly session: AssistantSession;
+  readonly timestampFormat: TimestampFormat;
+}) {
+  const allowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  if (!allowed || !session.museSupported || !session.memorySupported) {
+    return null;
+  }
+  return <AuthorizedLibraryBrowser session={session} timestampFormat={timestampFormat} />;
+}
+
+function AuthorizedLibraryBrowser({
+  session,
+  timestampFormat,
+}: {
+  readonly session: AssistantSession;
+  readonly timestampFormat: TimestampFormat;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
+  const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
+
+  const [dir, setDir] = useState("");
+  const [entries, setEntries] = useState<readonly PavraLibraryFileEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const [openedFile, setOpenedFile] = useState<OpenedLibraryFile | null>(null);
+  const [creatingKind, setCreatingKind] = useState<"file" | "folder" | null>(null);
+  const [createName, setCreateName] = useState("");
+  const [renamingEntry, setRenamingEntry] = useState<PavraLibraryFileEntry | null>(null);
+  const [renameTarget, setRenameTarget] = useState("");
+  const [deletingEntry, setDeletingEntry] = useState<PavraLibraryFileEntry | null>(null);
+
+  const requestSeqRef = useRef(0);
+  const runCommandRef = useRef(runCommand);
+  runCommandRef.current = runCommand;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch directory contents when navigating directories or refreshing.
+  useEffect(() => {
+    const seq = ++requestSeqRef.current;
+    setLoading(true);
+    setLoadFailed(false);
+    void runCommandRef
+      .current({
+        environmentId: session.threadRef.environmentId,
+        input: {
+          action: "listLibraryFiles",
+          threadId: session.threadRef.threadId,
+          ...(dir ? { subpath: dir } : {}),
+          limit: 200,
+        },
+      })
+      .then((outcome) => {
+        if (requestSeqRef.current !== seq) return;
+        setLoading(false);
+        if (outcome._tag === "Success" && outcome.value.kind === "libraryFiles") {
+          setEntries(outcome.value.entries);
+        } else {
+          setLoadFailed(true);
+        }
+      });
+  }, [dir, reloadTick, session.threadRef.environmentId, session.threadRef.threadId]);
+
+  const refresh = () => setReloadTick((n) => n + 1);
+
+  const openEntry = async (entry: PavraLibraryFileEntry) => {
+    if (busy) return;
+    if (entry.kind === "directory") {
+      setDir(entry.path);
+      return;
+    }
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "readLibraryFile",
+        threadId: session.threadRef.threadId,
+        path: entry.path,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+      setOpenedFile({
+        path: outcome.value.path,
+        content: outcome.value.content,
+        draft: outcome.value.content,
+        revision: outcome.value.revision,
+        readOnly: entry.readOnly === true || outcome.value.truncated,
+        truncated: outcome.value.truncated,
+        editing: false,
+        conflict: false,
+      });
+    } else {
+      toastManager.add({ type: "error", title: copy.loadError });
+    }
+  };
+
+  const handleSaveOpenedFile = async () => {
+    if (!openedFile || busy || openedFile.readOnly) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "writeLibraryFile",
+        threadId: session.threadRef.threadId,
+        path: openedFile.path,
+        baseRevision: openedFile.revision,
+        content: openedFile.draft,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "libraryFileSaved") {
+      if (outcome.value.conflict) {
+        setOpenedFile({ ...openedFile, conflict: true });
+        return;
+      }
+      setOpenedFile({
+        ...openedFile,
+        content: openedFile.draft,
+        revision: outcome.value.revision,
+        editing: false,
+        conflict: false,
+      });
+      toastManager.add({ type: "success", title: gt`Saved file` });
+      refresh();
+    } else {
+      toastManager.add({ type: "error", title: copy.saveError });
+    }
+  };
+
+  const handleCreate = async () => {
+    const trimmed = createName.trim();
+    if (!creatingKind || !trimmed || busy) return;
+    const targetPath = joinLibraryPath(dir, trimmed);
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input:
+        creatingKind === "folder"
+          ? {
+              action: "mkdirLibrary",
+              threadId: session.threadRef.threadId,
+              path: targetPath,
+            }
+          : {
+              action: "writeLibraryFile",
+              threadId: session.threadRef.threadId,
+              path: targetPath,
+              content: "",
+            },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success") {
+      setCreatingKind(null);
+      setCreateName("");
+      refresh();
+    } else {
+      toastManager.add({ type: "error", title: copy.saveError });
+    }
+  };
+
+  const handleRename = async () => {
+    if (!renamingEntry || !renameTarget.trim() || busy) return;
+    const parent = parentLibraryDir(renamingEntry.path);
+    const toPath = joinLibraryPath(parent, renameTarget);
+    if (toPath === renamingEntry.path) {
+      setRenamingEntry(null);
+      return;
+    }
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "renameLibraryFile",
+        threadId: session.threadRef.threadId,
+        fromPath: renamingEntry.path,
+        toPath,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success") {
+      setRenamingEntry(null);
+      setRenameTarget("");
+      refresh();
+    } else {
+      toastManager.add({ type: "error", title: copy.saveError });
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deletingEntry || busy) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "deleteLibraryFile",
+        threadId: session.threadRef.threadId,
+        path: deletingEntry.path,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success") {
+      setDeletingEntry(null);
+      refresh();
+    } else {
+      toastManager.add({ type: "error", title: copy.saveError });
+    }
+  };
+
+  const segments = dir ? dir.split("/") : [];
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground">
+          {dir && (
+            <Button
+              size="icon-xs"
+              variant="ghost-muted"
+              aria-label={gt`Up one folder`}
+              onClick={() => setDir(parentLibraryDir(dir))}
+            >
+              <ArrowLeftIcon aria-hidden />
+            </Button>
+          )}
+          <button
+            type="button"
+            className="cursor-pointer rounded px-1.5 py-0.5 font-medium text-foreground hover:bg-accent"
+            onClick={() => setDir("")}
+          >
+            {pcopy.libraryAllFiles}
+          </button>
+          {segments.map((segment, index) => {
+            const pathUpTo = segments.slice(0, index + 1).join("/");
+            return (
+              <span key={pathUpTo} className="inline-flex items-center gap-1">
+                <ChevronRightIcon aria-hidden className="size-3" />
+                <button
+                  type="button"
+                  className="cursor-pointer rounded px-1.5 py-0.5 hover:bg-accent hover:text-foreground"
+                  onClick={() => setDir(pathUpTo)}
+                >
+                  {segment}
+                </button>
+              </span>
+            );
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              setCreateName("");
+              setCreatingKind("folder");
+            }}
+          >
+            <FolderPlusIcon aria-hidden />
+            {pcopy.newFolder}
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              setCreateName("");
+              setCreatingKind("file");
+            }}
+          >
+            <FilePlus2Icon aria-hidden />
+            {pcopy.newFile}
+          </Button>
+          <Button
+            size="icon-xs"
+            variant="ghost-muted"
+            aria-label={copy.reload}
+            disabled={loading || busy}
+            onClick={refresh}
+          >
+            <RefreshCwIcon aria-hidden />
+          </Button>
+        </div>
+      </div>
+
+      {loadFailed ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/25 px-3 py-2 text-xs"
+        >
+          <span>{copy.loadError}</span>
+          <Button size="xs" variant="outline" onClick={refresh}>
+            {copy.reload}
+          </Button>
+        </div>
+      ) : loading ? (
+        <p role="status" className="py-6 text-center text-xs text-muted-foreground">
+          {gt`Loading…`}
+        </p>
+      ) : entries.length === 0 ? (
+        <p className="py-6 text-center text-sm text-muted-foreground">{copy.emptyFiles}</p>
+      ) : (
+        <ul className="m-0 flex list-none flex-col divide-y divide-border/70 p-0">
+          {entries.map((entry) => (
+            <li key={entry.path} className="flex items-center gap-1.5 py-1.5">
+              <button
+                type="button"
+                disabled={busy}
+                className="flex min-h-12 min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-xl px-2 py-1.5 text-start outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                onClick={() => void openEntry(entry)}
+              >
+                {entry.kind === "directory" ? (
+                  <FolderIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+                ) : (
+                  <FileTextIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+                )}
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5">
+                    <span dir="auto" className="truncate text-sm font-medium text-foreground">
+                      {entry.name}
+                    </span>
+                    {entry.readOnly && (
+                      <Badge size="sm" variant="outline">
+                        {gt`Read-only`}
+                      </Badge>
+                    )}
+                  </span>
+                  <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                    {entry.kind === "file" && (
+                      <span className="tabular-nums">{formatFileSize(entry.sizeBytes)}</span>
+                    )}
+                    <TimelineRowTimestamp
+                      alwaysVisible
+                      className="me-0"
+                      createdAt={entry.updatedAt}
+                      timestampFormat={timestampFormat}
+                    />
+                  </span>
+                </span>
+                <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+              </button>
+              {!entry.readOnly && (
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    size="icon-xs"
+                    variant="ghost-muted"
+                    disabled={busy}
+                    aria-label={`${pcopy.renameItem} · ${entry.name}`}
+                    onClick={() => {
+                      setRenamingEntry(entry);
+                      setRenameTarget(entry.name);
+                    }}
+                  >
+                    <PencilIcon aria-hidden />
+                  </Button>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost-destructive"
+                    disabled={busy}
+                    aria-label={`${pcopy.deleteItem} · ${entry.name}`}
+                    onClick={() => setDeletingEntry(entry)}
+                  >
+                    <Trash2Icon aria-hidden />
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {openedFile && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !busy) setOpenedFile(null);
+          }}
+        >
+          <DialogPopup className="sm:max-w-2xl">
+            <DialogHeader>
+              <DialogTitle className="truncate">{openedFile.path}</DialogTitle>
+              {openedFile.truncated && (
+                <DialogDescription>
+                  {gt`File preview is truncated to the first 64 KB and opened read-only.`}
+                </DialogDescription>
+              )}
+            </DialogHeader>
+            <DialogPanel>
+              {openedFile.conflict && (
+                <p role="alert" className="mb-3 text-xs text-warning-foreground">
+                  {pcopy.identityConflictWarning}
+                </p>
+              )}
+              {openedFile.editing ? (
+                <Textarea
+                  rows={14}
+                  value={openedFile.draft}
+                  disabled={busy}
+                  aria-label={openedFile.path}
+                  onChange={(event) =>
+                    setOpenedFile({ ...openedFile, draft: event.target.value, conflict: false })
+                  }
+                />
+              ) : (
+                <pre className="max-h-96 overflow-auto rounded-xl bg-muted/40 p-3 text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere">
+                  {openedFile.content || gt`(Empty file)`}
+                </pre>
+              )}
+            </DialogPanel>
+            <DialogFooter>
+              {openedFile.editing ? (
+                <>
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      setOpenedFile({
+                        ...openedFile,
+                        draft: openedFile.content,
+                        editing: false,
+                        conflict: false,
+                      })
+                    }
+                  >
+                    {copy.cancel}
+                  </Button>
+                  <Button
+                    disabled={busy || openedFile.conflict}
+                    onClick={() => void handleSaveOpenedFile()}
+                  >
+                    {copy.save}
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button variant="outline" onClick={() => setOpenedFile(null)}>
+                    {copy.close}
+                  </Button>
+                  {!openedFile.readOnly && (
+                    <Button onClick={() => setOpenedFile({ ...openedFile, editing: true })}>
+                      <PencilIcon aria-hidden />
+                      {pcopy.spaceEdit}
+                    </Button>
+                  )}
+                </>
+              )}
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+
+      {creatingKind && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !busy) setCreatingKind(null);
+          }}
+        >
+          <DialogPopup className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>
+                {creatingKind === "folder" ? pcopy.newFolder : pcopy.newFile}
+              </DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <Input
+                autoFocus
+                placeholder={creatingKind === "folder" ? "notes" : "notes.md"}
+                aria-label={copy.name}
+                value={createName}
+                disabled={busy}
+                onChange={(event) => setCreateName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && createName.trim()) void handleCreate();
+                }}
+              />
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setCreatingKind(null)}>
+                {copy.cancel}
+              </Button>
+              <Button disabled={busy || !createName.trim()} onClick={() => void handleCreate()}>
+                {copy.save}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+
+      {renamingEntry && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !busy) setRenamingEntry(null);
+          }}
+        >
+          <DialogPopup className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{pcopy.renameItem}</DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <Input
+                autoFocus
+                aria-label={copy.name}
+                value={renameTarget}
+                disabled={busy}
+                onChange={(event) => setRenameTarget(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && renameTarget.trim()) void handleRename();
+                }}
+              />
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setRenamingEntry(null)}>
+                {copy.cancel}
+              </Button>
+              <Button disabled={busy || !renameTarget.trim()} onClick={() => void handleRename()}>
+                {copy.save}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+
+      {deletingEntry && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !busy) setDeletingEntry(null);
+          }}
+        >
+          <DialogPopup className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{pcopy.deleteFileConfirm}</DialogTitle>
+              <DialogDescription className="truncate">{deletingEntry.path}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setDeletingEntry(null)}>
+                {copy.cancel}
+              </Button>
+              <Button variant="destructive" disabled={busy} onClick={() => void handleDelete()}>
+                {pcopy.deleteItem}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+    </div>
+  );
+}

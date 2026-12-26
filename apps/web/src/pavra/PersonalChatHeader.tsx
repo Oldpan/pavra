@@ -99,7 +99,12 @@ export function PersonalChatHeader({
     <div
       data-pavra-personal-header="true"
       data-pavra-reading={actions.compactHeader || undefined}
-      className="grid min-w-0 flex-1 grid-cols-[3rem_minmax(0,1fr)_3rem] items-center gap-1 sm:h-full sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] sm:gap-2"
+      className={cn(
+        "grid min-w-0 flex-1 items-center gap-1 sm:h-full sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] sm:gap-2",
+        isSideChat
+          ? "grid-cols-[4.75rem_minmax(0,1fr)_4.75rem]"
+          : "grid-cols-[3rem_minmax(0,1fr)_3rem]",
+      )}
       onContextMenu={onHeaderContextMenu}
     >
       <div className="@container/nav-toggle flex min-w-0 items-center justify-start gap-1 sm:h-[var(--pavra-titlebar-rail-height,52px)] sm:self-start">
@@ -153,7 +158,7 @@ export function PersonalChatHeader({
           </SharedTooltipTrigger>
         )}
         {isSideChat && session && (
-          <span className="hidden sm:inline-flex">
+          <span className="inline-flex">
             <SharedTooltipTrigger
               render={
                 <Button
@@ -283,11 +288,18 @@ export function PersonalChatHeader({
                   type="button"
                   size={isDesktop ? "icon-sm" : "icon-sm-pill"}
                   variant="ghost-muted"
-                  aria-label={gt`Find in thread`}
-                  onClick={() => onFindInThread(activeThreadRef)}
+                  aria-label={actions.compactHeader ? pcopy.searchPavra : gt`Find in thread`}
+                  onClick={() => {
+                    if (actions.compactHeader && actions.openQuickSearch) {
+                      actions.openQuickSearch();
+                      return;
+                    }
+                    actions.showChatTab?.();
+                    onFindInThread(activeThreadRef);
+                  }}
                 />
               }
-              label={gt`Find in thread`}
+              label={actions.compactHeader ? pcopy.searchPavra : gt`Find in thread`}
               side="bottom"
             >
               <SearchIcon aria-hidden="true" />

@@ -28,6 +28,7 @@ import type {
 } from "@t3tools/contracts/pavraMemory";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraMemoryCopy } from "@t3tools/shared/pavra/memoryCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -117,6 +118,7 @@ function AuthorizedMemoryPanel({
   const gt = useGT();
   const m = useMessages();
   const copy = pavraMemoryCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const wcopy = pavraWorkspaceCopy(m);
   const idPrefix = useId();
   const threadKey = scopedThreadKey(session.threadRef);
@@ -154,6 +156,10 @@ function AuthorizedMemoryPanel({
   const [forgetReceipt, setForgetReceipt] = useState<PavraMemoryForgetReceipt | null>(null);
 
   const [explainedClaim, setExplainedClaim] = useState<PavraMemoryClaim | null>(null);
+  const [explainedPredecessors, setExplainedPredecessors] = useState<readonly PavraMemoryClaim[]>(
+    [],
+  );
+  const [reindexing, setReindexing] = useState(false);
   const [versionPreview, setVersionPreview] = useState<PavraMemoryVersionDetail | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<string | null>(null);
   const [editingIndex, setEditingIndex] = useState<{
@@ -309,6 +315,45 @@ function AuthorizedMemoryPanel({
 
   const activeRetrievalDraft =
     retrievalDraft ?? (snapshot ? buildRetrievalDraft(snapshot.retrieval) : null);
+
+  const handleExplainClaim = async (claim: PavraMemoryClaim) => {
+    setExplainedClaim(claim);
+    setExplainedPredecessors([]);
+    if (!session.museSupported) return;
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "explainClaim",
+        threadId: session.threadRef.threadId,
+        claimId: claim.claimId,
+      },
+    });
+    if (outcome._tag === "Success" && outcome.value.kind === "claimDetail") {
+      if (outcome.value.claim) setExplainedClaim(outcome.value.claim);
+      setExplainedPredecessors(outcome.value.predecessorChain ?? []);
+    }
+  };
+
+  const handleReindexMemory = async () => {
+    if (reindexing || busy || !session.museSupported) return;
+    setReindexing(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "reindexMemory",
+        threadId: session.threadRef.threadId,
+      },
+    });
+    setReindexing(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "reindex") {
+      toastManager.add({
+        type: "success",
+        title: `${pcopy.indexStatsLabel}: ${outcome.value.stats.indexedEntries}/${outcome.value.stats.totalEntries}`,
+      });
+    } else {
+      toastManager.add({ type: "error", title: wcopy.saveError });
+    }
+  };
 
   const handleSaveRetrieval = async () => {
     if (!activeRetrievalDraft) return;
@@ -651,7 +696,7 @@ function AuthorizedMemoryPanel({
                             <Button
                               size="xs"
                               variant="ghost-muted"
-                              onClick={() => setExplainedClaim(claim)}
+                              onClick={() => void handleExplainClaim(claim)}
                             >
                               <InfoIcon aria-hidden />
                               {copy.whyRemembered}
@@ -850,11 +895,13 @@ function AuthorizedMemoryPanel({
 
                     {(["embedding", "rerank"] as const).map((kind) => {
                       const ep = activeRetrievalDraft[kind];
-                      const patch = (next: Partial<typeof ep>) =>
+                      const patch = (next: Partial<typeof ep>) => {
+                        setRetrievalTest(null);
                         setRetrievalDraft({
                           ...activeRetrievalDraft,
                           [kind]: { ...ep, ...next },
                         });
+                      };
                       return (
                         <div
                           key={kind}
@@ -952,6 +999,29 @@ function AuthorizedMemoryPanel({
                       </div>
                     )}
 
+                    {snapshot.retrieval.indexStats && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2 text-xs">
+                        <span className="text-muted-foreground tabular-nums">
+                          {pcopy.indexStatsLabel}: {snapshot.retrieval.indexStats.indexedEntries}/
+                          {snapshot.retrieval.indexStats.totalEntries}
+                          {snapshot.retrieval.indexStats.embeddingModel
+                            ? ` · ${snapshot.retrieval.indexStats.embeddingModel}`
+                            : ""}
+                        </span>
+                        {session.museSupported && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busy || reindexing || !snapshot.retrieval.embedding.enabled}
+                            onClick={() => void handleReindexMemory()}
+                          >
+                            <RefreshCwIcon aria-hidden />
+                            {reindexing ? pcopy.reindexingMemory : pcopy.reindexMemory}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-end gap-1.5">
                       <Button
                         size="xs"
@@ -1010,6 +1080,22 @@ function AuthorizedMemoryPanel({
                     {explainedClaim.quote}
                   </blockquote>
                 )}
+                {explainedClaim.sourcePath && (
+                  <div className="text-xs text-muted-foreground tabular-nums">
+                    {explainedClaim.sourcePath}
+                    {explainedClaim.sourceLine !== undefined ? `:${explainedClaim.sourceLine}` : ""}
+                  </div>
+                )}
+                {explainedPredecessors.length > 0 && (
+                  <div className="flex flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5 text-xs">
+                    <div className="font-medium text-muted-foreground">{copy.supersedes}</div>
+                    {explainedPredecessors.map((prev) => (
+                      <div key={prev.claimId} className="text-muted-foreground line-through">
+                        {prev.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="flex flex-col gap-1.5">
                   <div className="text-xs font-medium text-muted-foreground">
                     {copy.evidenceCount} ({explainedClaim.evidenceHandles.length})
@@ -1066,6 +1152,14 @@ function AuthorizedMemoryPanel({
               <DialogDescription>{copy.forgetPlanHint}</DialogDescription>
             </DialogHeader>
             <DialogPanel>
+              {forgetPlan.truncated && (
+                <p
+                  role="status"
+                  className="mb-2.5 rounded-lg border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  {gt`Showing the first ${forgetPlan.targets.length} of ${forgetPlan.totalMatched ?? forgetPlan.targets.length} matching records. Run another search after forgetting to remove remaining matches.`}
+                </p>
+              )}
               {forgetPlan.targets.length === 0 ? (
                 <p className="text-sm text-muted-foreground">{copy.forgetNoMatches}</p>
               ) : (

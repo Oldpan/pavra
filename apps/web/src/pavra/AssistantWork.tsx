@@ -250,6 +250,14 @@ function WorkDialogBody({
     });
   };
 
+  const runRoutineNow = async (routine: PavraRoutine) => {
+    if (archived || !canUpdate || routine.paused || !session.museSupported) return;
+    await submitRoutineUpdate({
+      action: "runNow",
+      id: routine.id,
+    });
+  };
+
   const stopRoutine = async (routine: PavraRoutine): Promise<boolean> => {
     if (archived || !canUpdate) return false;
     const next = await submitRoutineUpdate({ action: "remove", id: routine.id });
@@ -463,6 +471,9 @@ function WorkDialogBody({
                     navigate({ kind: "compose", routineId: activeRoutine.id, seed: null })
                   }
                   onPauseResume={() => void togglePauseResume(activeRoutine)}
+                  {...(session.museSupported
+                    ? { onRunNow: () => void runRoutineNow(activeRoutine) }
+                    : {})}
                   onStop={() => stopRoutine(activeRoutine)}
                   onOpenTask={openTask}
                 />
@@ -580,6 +591,9 @@ function WorkDialogBody({
                 onSelectRoutine={(routineId) => navigate({ kind: "routine", routineId })}
                 onEditRoutine={(routineId) => navigate({ kind: "compose", routineId, seed: null })}
                 onPauseResume={(routine) => void togglePauseResume(routine)}
+                {...(session.museSupported
+                  ? { onRunNow: (routine) => void runRoutineNow(routine) }
+                  : {})}
                 onStopRoutine={stopRoutine}
               />
             </DialogPanel>

@@ -1,10 +1,12 @@
 import {
   applyGoalStarterToDraft,
+  findGoalStarter,
   goalStarterCategories,
 } from "@t3tools/client-runtime/pavra/goalStarters";
 import {
   canScheduleGoal,
   createdChatId,
+  partitionedSidebarChats,
   workspaceEditAction,
   workspaceEditConflict,
   workspaceDrawerRows,
@@ -13,6 +15,7 @@ import {
   initialWorkspaceForm,
   projectChoices,
   validGoalTime,
+  type AssistantChat,
   type AssistantSession,
   type WorkspaceEditor,
 } from "@t3tools/client-runtime/pavra/workspace";
@@ -23,17 +26,23 @@ import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import {
   ArchiveIcon,
+  ArrowDownIcon,
   ArrowLeftIcon,
+  ArrowUpIcon,
   ChevronRightIcon,
   EllipsisIcon,
   FolderIcon,
   MessageCircleIcon,
   PanelLeftIcon,
   PencilIcon,
+  PinIcon,
+  PinOffIcon,
   PlusIcon,
+  SearchIcon,
   SettingsIcon,
   Share2Icon,
   SquarePenIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -42,6 +51,7 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
   Dialog,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -49,6 +59,7 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "~/components/ui/select";
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "~/components/ui/sheet";
 import { useMobileSidebarOpener } from "~/components/ui/sidebar";
@@ -164,6 +175,185 @@ function AssistantNavigationInterior({
   } = model;
   const inSideChat = session.threadRef.threadId !== workspace.mainThreadId;
   const desktop = variant === "desktop";
+  const [deletingChat, setDeletingChat] = useState<AssistantChat | null>(null);
+  const [chatActionBusy, setChatActionBusy] = useState(false);
+  const partitionedChats = archived
+    ? { pinned: [] as readonly AssistantChat[], active: chats }
+    : partitionedSidebarChats(chats);
+
+  const togglePinChat = async (chat: AssistantChat) => {
+    if (chatActionBusy || !session.museSupported) return;
+    setChatActionBusy(true);
+    await session.save({
+      action: "pinChat",
+      targetThreadId: chat.threadId,
+      pinned: !chat.pinned,
+    });
+    setChatActionBusy(false);
+  };
+
+  const movePinnedChat = async (index: number, delta: -1 | 1) => {
+    if (chatActionBusy || !session.museSupported) return;
+    const pinnedList = partitionedChats.pinned;
+    const chat = pinnedList[index];
+    const targetIdx = index + delta;
+    if (!chat || targetIdx < 0 || targetIdx >= pinnedList.length) return;
+    const remaining = pinnedList.filter((_, idx) => idx !== index);
+    const beforeThreadId = remaining[targetIdx]?.threadId ?? null;
+    setChatActionBusy(true);
+    await session.save({
+      action: "pinChat",
+      targetThreadId: chat.threadId,
+      pinned: true,
+      beforeThreadId,
+    });
+    setChatActionBusy(false);
+  };
+
+  const toggleArchiveChat = async (chat: AssistantChat) => {
+    if (chatActionBusy) return;
+    setChatActionBusy(true);
+    const ok = await session.save({
+      action: "chat",
+      threadId: chat.threadId,
+      title: chat.title,
+      spaceId: chat.spaceId,
+      archived: !chat.archived,
+    });
+    setChatActionBusy(false);
+    if (ok && !chat.archived && chat.threadId === session.threadRef.threadId) {
+      openChat(workspace.mainThreadId);
+    }
+  };
+
+  const confirmDeleteChat = async () => {
+    if (!deletingChat || chatActionBusy || !session.museSupported) return;
+    const target = deletingChat;
+    setChatActionBusy(true);
+    const ok = await session.save({
+      action: "deleteChat",
+      targetThreadId: target.threadId,
+    });
+    setChatActionBusy(false);
+    if (ok) {
+      setDeletingChat(null);
+      if (target.threadId === session.threadRef.threadId) {
+        openChat(workspace.mainThreadId);
+      }
+    }
+  };
+
+  const renderChatRow = (chat: AssistantChat, pinnedIndex?: number) => (
+    <div key={chat.threadId} className="flex items-center gap-1">
+      <button
+        type="button"
+        className={cn(
+          "flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          rowHeight,
+          rowRadius,
+          session.threadRef.threadId === chat.threadId && "bg-muted font-medium",
+        )}
+        onClick={() => (archived ? edit({ type: "chat", chat }) : openChat(chat.threadId))}
+      >
+        {!archived && chat.unread === true && (
+          <span
+            role="status"
+            aria-label={pcopy.unreadBadgeLabel}
+            className="size-2 shrink-0 rounded-full bg-primary"
+          />
+        )}
+        {!archived && chat.pinned && (
+          <PinIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+        )}
+        <span className="min-w-0 flex-1 truncate">{chat.title}</span>
+        {!archived && chat.unread === true && chat.unreadCount ? (
+          <span
+            role="status"
+            aria-label={`${pcopy.unreadBadgeLabel} (${chat.unreadCount})`}
+            className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold text-primary tabular-nums"
+          >
+            {chat.unreadCount}
+          </span>
+        ) : null}
+      </button>
+      {!archived && openFamilyShare !== null ? (
+        <Button
+          size={actionButtonSize}
+          variant="ghost-muted"
+          aria-label={gt`Share to family topic` + " · " + chat.title}
+          onClick={() =>
+            openFamilyShare({
+              threadId: chat.threadId,
+              initialTitle: chat.title,
+            })
+          }
+        >
+          <Share2Icon />
+        </Button>
+      ) : null}
+      {session.museSupported ? (
+        <Menu>
+          <MenuTrigger
+            render={
+              <Button
+                size={actionButtonSize}
+                variant="ghost-muted"
+                disabled={chatActionBusy}
+                aria-label={copy.editChat + " · " + chat.title}
+              />
+            }
+          >
+            <EllipsisIcon />
+          </MenuTrigger>
+          <MenuPopup align="end">
+            {!archived && (
+              <MenuItem onClick={() => void togglePinChat(chat)}>
+                {chat.pinned ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />}
+                {chat.pinned ? pcopy.unpinChat : pcopy.pinChat}
+              </MenuItem>
+            )}
+            {!archived && chat.pinned && pinnedIndex !== undefined && pinnedIndex > 0 && (
+              <MenuItem onClick={() => void movePinnedChat(pinnedIndex, -1)}>
+                <ArrowUpIcon aria-hidden />
+                {pcopy.moveUp}
+              </MenuItem>
+            )}
+            {!archived &&
+              chat.pinned &&
+              pinnedIndex !== undefined &&
+              pinnedIndex < partitionedChats.pinned.length - 1 && (
+                <MenuItem onClick={() => void movePinnedChat(pinnedIndex, 1)}>
+                  <ArrowDownIcon aria-hidden />
+                  {pcopy.moveDown}
+                </MenuItem>
+              )}
+            <MenuItem onClick={() => edit({ type: "chat", chat })}>
+              <PencilIcon aria-hidden />
+              {pcopy.renameChat}
+            </MenuItem>
+            <MenuItem onClick={() => void toggleArchiveChat(chat)}>
+              <ArchiveIcon aria-hidden />
+              {chat.archived ? copy.unarchive : copy.archive}
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem variant="destructive" onClick={() => setDeletingChat(chat)}>
+              <Trash2Icon aria-hidden />
+              {pcopy.deleteChat}
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      ) : (
+        <Button
+          size={actionButtonSize}
+          variant="ghost-muted"
+          aria-label={copy.editChat + " · " + chat.title}
+          onClick={() => edit({ type: "chat", chat })}
+        >
+          <EllipsisIcon />
+        </Button>
+      )}
+    </div>
+  );
   const linkedProject = space?.projectId
     ? (projects.find((project) => project.id === space.projectId)?.title ?? copy.unavailable)
     : null;
@@ -298,62 +488,47 @@ function AssistantNavigationInterior({
           </Button>
         )}
       </div>
-      {chats.map((chat) => (
-        <div key={chat.threadId} className="flex items-center gap-1">
-          <button
-            type="button"
-            className={cn(
-              "flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-              rowHeight,
-              rowRadius,
-              session.threadRef.threadId === chat.threadId && "bg-muted font-medium",
-            )}
-            onClick={() => (archived ? edit({ type: "chat", chat }) : openChat(chat.threadId))}
-          >
-            {!archived && chat.unread === true && (
-              <span
-                role="status"
-                aria-label={pcopy.unreadBadgeLabel}
-                className="size-2 shrink-0 rounded-full bg-primary"
-              />
-            )}
-            <span className="min-w-0 flex-1 truncate">{chat.title}</span>
-            {!archived && chat.unread === true && chat.unreadCount ? (
-              <span
-                role="status"
-                aria-label={`${pcopy.unreadBadgeLabel} (${chat.unreadCount})`}
-                className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold text-primary tabular-nums"
-              >
-                {chat.unreadCount}
-              </span>
-            ) : null}
-          </button>
-          {!archived && openFamilyShare !== null ? (
-            <Button
-              size={actionButtonSize}
-              variant="ghost-muted"
-              aria-label={gt`Share to family topic` + " · " + chat.title}
-              onClick={() =>
-                openFamilyShare({
-                  threadId: chat.threadId,
-                  initialTitle: chat.title,
-                })
-              }
-            >
-              <Share2Icon />
-            </Button>
-          ) : null}
-          <Button
-            size={actionButtonSize}
-            variant="ghost-muted"
-            aria-label={copy.editChat + " · " + chat.title}
-            onClick={() => edit({ type: "chat", chat })}
-          >
-            <EllipsisIcon />
-          </Button>
+      {!archived && partitionedChats.pinned.length > 0 && (
+        <div className="mb-2 flex flex-col">
+          <div className="px-3 pt-1 pb-0.5 text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+            {pcopy.pinnedSection}
+          </div>
+          {partitionedChats.pinned.map((chat, index) => renderChatRow(chat, index))}
         </div>
-      ))}
+      )}
+      {partitionedChats.active.map((chat) => renderChatRow(chat))}
       {emptySearch ? <p className="p-4 text-sm text-muted-foreground">{copy.emptySearch}</p> : null}
+      {deletingChat && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !chatActionBusy) setDeletingChat(null);
+          }}
+        >
+          <DialogPopup className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{pcopy.deleteChatConfirmTitle}</DialogTitle>
+              <DialogDescription>{pcopy.deleteChatConfirmBody}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button
+                variant="outline"
+                disabled={chatActionBusy}
+                onClick={() => setDeletingChat(null)}
+              >
+                {copy.cancel}
+              </Button>
+              <Button
+                variant="destructive"
+                disabled={chatActionBusy}
+                onClick={() => void confirmDeleteChat()}
+              >
+                {pcopy.deleteChat}
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
     </>
   );
 
@@ -509,6 +684,19 @@ function AssistantNavigationInterior({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
+          {session.openQuickSearch && session.museSupported && (
+            <Button
+              variant="secondary"
+              size={desktop ? "icon-sm" : "icon"}
+              aria-label={pcopy.searchPavra}
+              onClick={() => {
+                onClose();
+                session.openQuickSearch?.();
+              }}
+            >
+              <SearchIcon />
+            </Button>
+          )}
           <Button
             variant="secondary"
             size={desktop ? "icon-sm" : "icon"}
@@ -661,8 +849,32 @@ export function AssistantEditor({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const pcopy = pavraProactiveCopy(m);
+  const starters = goalStarterCategories(pcopy);
   const { workspace } = session;
-  const [form, setForm] = useState(() => initialWorkspaceForm(workspace, editor));
+  const initialStarter =
+    editor.type === "goal" &&
+    !editor.goal &&
+    !editor.parent &&
+    !editor.activity &&
+    !editor.newsDraft
+      ? findGoalStarter(pcopy, editor.starterId)
+      : null;
+  const [selectedStarterId, setSelectedStarterId] = useState<string | null>(
+    initialStarter?.id ?? null,
+  );
+  const [appliedTemplate, setAppliedTemplate] = useState<{
+    readonly title: string;
+    readonly detail: string;
+  } | null>(
+    initialStarter && initialStarter.id !== "custom"
+      ? { title: initialStarter.title, detail: initialStarter.detail }
+      : null,
+  );
+  const [form, setForm] = useState(() => {
+    const base = initialWorkspaceForm(workspace, editor);
+    return initialStarter ? applyGoalStarterToDraft(base, initialStarter, null).nextForm : base;
+  });
   const [schedule, setSchedule] = useState<PavraGoalSchedule | null>(null);
   const canSchedule = editor.type === "goal" && canScheduleGoal(session);
   const invalidTime = !validGoalTime(schedule, Date.parse(useNowMinute() + ":00Z"));
@@ -705,6 +917,22 @@ export function AssistantEditor({
     setBusy(true);
     setFailed(false);
     if (await session.save(change)) {
+      if (
+        editor.type === "goal" &&
+        !goal &&
+        !removing &&
+        !archive &&
+        session.museSupported &&
+        selectedStarterId &&
+        selectedStarterId !== "custom"
+      ) {
+        void session.save({
+          action: "setGoalMeta",
+          id,
+          origin: "user_goal",
+          category: selectedStarterId,
+        });
+      }
       onClose();
       const chatId = createdChatId(change);
       if (chatId) session.openChat(chatId);
@@ -718,15 +946,8 @@ export function AssistantEditor({
   const options = editor.type === "space" ? projects : workspace.spaces;
   const selected = editor.type === "space" ? form.projectId : form.spaceId;
   const empty = editor.type === "space" ? copy.noProject : copy.noSpace;
-  const pcopy = pavraProactiveCopy(m);
-  const starters = goalStarterCategories(pcopy);
   const showGoalStarters =
     editor.type === "goal" && !goal && !parent && !editor.activity && !removing;
-  const [selectedStarterId, setSelectedStarterId] = useState<string | null>(null);
-  const [appliedTemplate, setAppliedTemplate] = useState<{
-    readonly title: string;
-    readonly detail: string;
-  } | null>(null);
   const activeStarter = starters.find((item) => item.id === selectedStarterId) ?? null;
   return (
     <Dialog
@@ -790,11 +1011,21 @@ export function AssistantEditor({
                         size="xs"
                         variant="ghost-muted"
                         onClick={() => {
-                          const prompt = activeStarter
-                            ? activeStarter.discussPrompt
-                            : `${pcopy.starterDiscussTemplate} ${form.title.trim() || pcopy.starterCustom}`;
-                          onClose();
-                          session.draft?.(prompt);
+                          const typedTitle = form.title.trim();
+                          const typedDetail = form.detail.trim();
+                          const hasCustomEdits =
+                            (typedTitle.length > 0 &&
+                              typedTitle !== (appliedTemplate?.title ?? "")) ||
+                            (typedDetail.length > 0 &&
+                              typedDetail !== (appliedTemplate?.detail ?? ""));
+                          const prompt = hasCustomEdits
+                            ? `${pcopy.starterDiscussTemplate} ${typedTitle || activeStarter?.label || pcopy.starterCustom}${typedDetail ? `\n\n${typedDetail}` : ""}`
+                            : activeStarter
+                              ? activeStarter.discussPrompt
+                              : `${pcopy.starterDiscussTemplate} ${typedTitle || pcopy.starterCustom}`;
+                          if (session.draft?.(prompt) !== false) {
+                            onClose();
+                          }
                         }}
                       >
                         <MessageCircleIcon aria-hidden />

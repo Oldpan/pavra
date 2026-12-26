@@ -17,6 +17,7 @@ import {
   PAVRA_BRIEF_READ_BATCH_MAX,
   isUrgentBriefItem,
   type PavraBriefFeedbackActionKind,
+  type PavraIdeaFeedbackReason,
   type PavraJournalChange,
   type PavraJournalItem,
 } from "@t3tools/contracts/pavraJournal";
@@ -45,6 +46,16 @@ import { useContext, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Textarea } from "~/components/ui/textarea";
+import { toastManager } from "~/components/ui/toast";
 import { useNowMinute } from "~/hooks/useNowMinute";
 import { cn } from "~/lib/utils";
 import { projectEnvironment } from "~/state/projects";
@@ -125,6 +136,10 @@ function AuthorizedJournalFeedPage({
   const inFlightRef = useRef(false);
   const sectionRef = useRef<HTMLElement>(null);
   const [actionFailed, setActionFailed] = useState(false);
+  const [ideaFeedbackTarget, setIdeaFeedbackTarget] = useState<PavraJournalItem | null>(null);
+  const [ideaFeedbackReason, setIdeaFeedbackReason] =
+    useState<PavraIdeaFeedbackReason>("not_relevant");
+  const [ideaFeedbackNote, setIdeaFeedbackNote] = useState("");
 
   const journal =
     progress._tag === "Success" && progress.value.threadId === session.threadRef.threadId
@@ -209,6 +224,112 @@ function AuthorizedJournalFeedPage({
       itemId,
       kind,
     });
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const toggleLove = async (itemId: string, love: boolean) => {
+    if (!journal || busy) return;
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "feedReaction",
+      itemId,
+      reaction: love ? "love" : "none",
+    });
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const deleteFeedItem = async (itemId: string) => {
+    if (!journal || busy) return;
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "deleteFeedItem",
+      itemId,
+    });
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const moveFeedItem = async (itemId: string, direction: "up" | "down") => {
+    if (!journal || busy) return;
+    const ids = briefItems.map((row) => row.id);
+    const idx = ids.indexOf(itemId);
+    const targetIdx = direction === "up" ? idx - 1 : idx + 1;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return;
+    const nextIds = [...ids];
+    const [moved] = nextIds.splice(idx, 1);
+    nextIds.splice(targetIdx, 0, moved!);
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "reorderFeed",
+      itemIds: nextIds.slice(0, 24),
+    });
+    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const dismissIdeaImmediate = async (item: PavraJournalItem) => {
+    if (!journal || busy) return;
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "ideaFeedback",
+      itemId: item.id,
+      reason: "just_hide",
+    });
+    if (ok) {
+      toastManager.add({
+        type: "info",
+        title: pcopy.ideaDismissedToast,
+        actionProps: {
+          children: pcopy.giveFeedback,
+          onClick: () => {
+            setIdeaFeedbackReason("not_relevant");
+            setIdeaFeedbackNote("");
+            setIdeaFeedbackTarget(item);
+          },
+        },
+      });
+    } else if (sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const submitDetailedIdeaFeedback = async () => {
+    if (!journal || !ideaFeedbackTarget || busy) return;
+    const note = ideaFeedbackNote.trim();
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, {
+      action: "ideaFeedback",
+      itemId: ideaFeedbackTarget.id,
+      reason: ideaFeedbackReason,
+      ...(note ? { note: note.slice(0, 500) } : {}),
+    });
+    if (ok) {
+      setIdeaFeedbackTarget(null);
+      setIdeaFeedbackNote("");
+    } else if (sectionRef.current?.isConnected && registry.get(permissionAtom)) {
+      setActionFailed(true);
+    }
+  };
+
+  const activateIdea = async (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
+    if (!journal || busy || session.museSupported === false) return;
+    void submitUpdate(journal.revision, {
+      action: "activateIdea",
+      itemId: item.id,
+      target,
+    });
+  };
+
+  const resetIdeas = async () => {
+    if (!journal || busy) return;
+    setActionFailed(false);
+    const ok = await submitUpdate(journal.revision, { action: "resetIdeas" });
     if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
       setActionFailed(true);
     }
@@ -331,6 +452,17 @@ function AuthorizedJournalFeedPage({
       <div className="mx-auto w-full max-w-2xl px-4 pt-5 pb-10 sm:px-8 sm:pt-10">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-2xl font-semibold tracking-tight">{copy[tab]}</h2>
+          {tab === "ideas" && journal && session.museSupported !== false && (
+            <Button
+              size="sm-multiline"
+              variant="ghost-muted"
+              disabled={busy}
+              onClick={() => void resetIdeas()}
+            >
+              <RefreshCwIcon aria-hidden />
+              <span>{pcopy.resetIdeas}</span>
+            </Button>
+          )}
           {tab === "feed" && (
             <div className="flex flex-wrap items-center gap-1.5">
               {!briefingEnabled && (
@@ -386,7 +518,9 @@ function AuthorizedJournalFeedPage({
         {tab === "feed" &&
           session.proactiveSupported !== false &&
           journal?.feedBrief &&
-          (journal.feedBrief.lastResult || journal.feedBrief.lastGeneratedAt) && (
+          (journal.feedBrief.lastResult ||
+            journal.feedBrief.lastGeneratedAt ||
+            journal.proactiveBudget) && (
             <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
               {journal.feedBrief.lastResult && (
                 <span>
@@ -413,6 +547,12 @@ function AuthorizedJournalFeedPage({
                     createdAt={journal.feedBrief.lastGeneratedAt}
                     timestampFormat={timestampFormat}
                   />
+                </span>
+              )}
+              {journal.proactiveBudget && (
+                <span className="tabular-nums">
+                  · {pcopy.proactiveBudgetLabel}: {journal.proactiveBudget.dailyEditionsUsed}/
+                  {journal.proactiveBudget.dailyEditionsMax}
                 </span>
               )}
             </div>
@@ -511,7 +651,7 @@ function AuthorizedJournalFeedPage({
                 ) : (
                   <>
                     <div className="flex flex-col gap-3">
-                      {briefItems.slice(0, limit).map((item) => {
+                      {briefItems.slice(0, limit).map((item, idx, list) => {
                         const activeFeedback = feedbackMap.get(item.id) ?? null;
                         const itemIsIdea =
                           tab === "ideas" || (!feedIds.has(item.id) && ideaIds.has(item.id));
@@ -542,12 +682,93 @@ function AuthorizedJournalFeedPage({
                             tasks={tasks}
                             timestampFormat={timestampFormat}
                             busy={busy}
+                            canMoveUp={!itemIsIdea && idx > 0}
+                            canMoveDown={!itemIsIdea && idx < list.length - 1}
                             onMarkRead={(id, read) => void markRead(id, read)}
                             onFeedback={(id, kind) => void sendFeedback(id, kind)}
+                            onToggleLove={(id, love) => void toggleLove(id, love)}
+                            onDeleteItem={(id) => void deleteFeedItem(id)}
+                            onMoveItem={(id, dir) => void moveFeedItem(id, dir)}
+                            onDismissIdea={(it) => void dismissIdeaImmediate(it)}
+                            onActivateIdea={(it, target) => void activateIdea(it, target)}
                           />
                         );
                       })}
                     </div>
+
+                    {ideaFeedbackTarget && (
+                      <Dialog
+                        open
+                        onOpenChange={(open) => {
+                          if (!open) setIdeaFeedbackTarget(null);
+                        }}
+                      >
+                        <DialogPopup className="max-w-md">
+                          <DialogHeader>
+                            <DialogTitle>{pcopy.ideaFeedbackTitle}</DialogTitle>
+                          </DialogHeader>
+                          <DialogPanel>
+                            <div className="flex flex-col gap-3">
+                              <p className="m-0 text-sm font-medium text-foreground">
+                                {ideaFeedbackTarget.title}
+                              </p>
+                              <div className="flex flex-col gap-1.5">
+                                {(
+                                  [
+                                    ["not_relevant", pcopy.ideaReasonNotRelevant],
+                                    ["too_repetitive", pcopy.ideaReasonTooRepetitive],
+                                    ["too_specific", pcopy.ideaReasonTooSpecific],
+                                    ["dont_like", pcopy.ideaReasonDontLike],
+                                    ["just_hide", pcopy.ideaReasonJustHide],
+                                  ] as const
+                                ).map(([value, label]) => (
+                                  <Button
+                                    key={value}
+                                    type="button"
+                                    size="sm"
+                                    variant={ideaFeedbackReason === value ? "secondary" : "outline"}
+                                    aria-pressed={ideaFeedbackReason === value}
+                                    className="justify-start"
+                                    onClick={() => setIdeaFeedbackReason(value)}
+                                  >
+                                    {label}
+                                  </Button>
+                                ))}
+                              </div>
+                              <div className="flex flex-col gap-1">
+                                <label className="text-xs font-medium text-muted-foreground">
+                                  {pcopy.ideaWriteSomething}
+                                </label>
+                                <Textarea
+                                  rows={2}
+                                  maxLength={500}
+                                  aria-label={pcopy.ideaWriteSomething}
+                                  placeholder={pcopy.ideaNotePlaceholder}
+                                  value={ideaFeedbackNote}
+                                  onChange={(e) => setIdeaFeedbackNote(e.currentTarget.value)}
+                                />
+                              </div>
+                            </div>
+                          </DialogPanel>
+                          <DialogFooter>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setIdeaFeedbackTarget(null)}
+                            >
+                              {copy.cancel}
+                            </Button>
+                            <Button
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => void submitDetailedIdeaFeedback()}
+                            >
+                              {copy.save}
+                            </Button>
+                          </DialogFooter>
+                        </DialogPopup>
+                      </Dialog>
+                    )}
 
                     {briefItems.length > limit && (
                       <Button variant="ghost-muted" onClick={() => setLimit(limit + 12)}>

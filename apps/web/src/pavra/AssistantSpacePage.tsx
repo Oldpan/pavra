@@ -29,13 +29,16 @@ import { useGT, useMessages } from "gt-react";
 import {
   ArrowLeftIcon,
   ChevronDownIcon,
+  DownloadIcon,
   FileDiffIcon,
   FileTextIcon,
   HistoryIcon,
   InfoIcon,
   MessageCircleIcon,
+  MonitorIcon,
   PencilIcon,
   RotateCcwIcon,
+  SmartphoneIcon,
 } from "lucide-react";
 import { useId, useRef, useState, type ReactNode } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
@@ -592,11 +595,41 @@ function SpacePageFullView({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState<RestoreConfirmState | null>(null);
+  const [previewWidth, setPreviewWidth] = useState<"desktop" | "mobile">("desktop");
+  const [exportingHtml, setExportingHtml] = useState(false);
+  const runMemoryCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
   const [pendingSectionDraft, setPendingSectionDraft] = useState<{
     readonly targetThreadId: ThreadId;
     readonly existingPrompt: string;
     readonly nextPrompt: string;
   } | null>(null);
+
+  const handleDownloadHtml = async () => {
+    if (exportingHtml || !session.museSupported) return;
+    setExportingHtml(true);
+    const outcome = await runMemoryCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "exportSpaceHtml",
+        threadId: session.threadRef.threadId,
+        spaceId: space.id,
+      },
+    });
+    setExportingHtml(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "spaceHtml") {
+      const blob = new Blob([outcome.value.html], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = outcome.value.filename;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    }
+  };
 
   const applySectionDraft = (
     targetThreadId: ThreadId,
@@ -733,6 +766,39 @@ function SpacePageFullView({
         </Button>
         {page && (
           <div className="flex flex-wrap items-center gap-1.5">
+            {!editorState && currentVersion && (
+              <div className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
+                <Button
+                  size="icon-xs"
+                  variant={previewWidth === "desktop" ? "secondary" : "ghost-muted"}
+                  aria-pressed={previewWidth === "desktop"}
+                  aria-label={pcopy.spaceDesktopPreview}
+                  onClick={() => setPreviewWidth("desktop")}
+                >
+                  <MonitorIcon aria-hidden />
+                </Button>
+                <Button
+                  size="icon-xs"
+                  variant={previewWidth === "mobile" ? "secondary" : "ghost-muted"}
+                  aria-pressed={previewWidth === "mobile"}
+                  aria-label={pcopy.spaceMobilePreview}
+                  onClick={() => setPreviewWidth("mobile")}
+                >
+                  <SmartphoneIcon aria-hidden />
+                </Button>
+              </div>
+            )}
+            {session.museSupported && currentVersion && !editorState && (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busy || exportingHtml}
+                onClick={() => void handleDownloadHtml()}
+              >
+                <DownloadIcon aria-hidden />
+                {pcopy.spaceDownloadHtml}
+              </Button>
+            )}
             <Button
               size="xs"
               variant="outline"
@@ -740,7 +806,7 @@ function SpacePageFullView({
               onClick={(event) => onOpenChat(event.currentTarget)}
             >
               <MessageCircleIcon aria-hidden />
-              {page.editorArchived ? jcopy.archivedEditor : jcopy.editor}
+              {page.editorArchived ? jcopy.archivedEditor : pcopy.spaceChangeSomething}
             </Button>
             {!editorState && (
               <Button
@@ -788,6 +854,9 @@ function SpacePageFullView({
                 <span className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
                   <FileDiffIcon aria-hidden className="size-4 text-info-foreground" />
                   {jcopy.proposal}
+                  <Badge size="sm" variant="info">
+                    {pcopy.spaceProposalBadge}
+                  </Badge>
                 </span>
                 <span className="text-xs text-muted-foreground">
                   <TimelineRowTimestamp
@@ -962,7 +1031,10 @@ function SpacePageFullView({
               {currentVersion ? (
                 <section
                   aria-label={jcopy.current}
-                  className="rounded-2xl border border-border/80 bg-background p-4"
+                  className={cn(
+                    "rounded-2xl border border-border/80 bg-background p-4",
+                    previewWidth === "mobile" && "mx-auto w-full max-w-[390px]",
+                  )}
                 >
                   <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                     <Badge size="sm" variant="secondary">

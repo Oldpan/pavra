@@ -14,7 +14,11 @@ import { applyGoalStarterToDraft, goalStarterCategories } from "./goalStarters.t
 import { memoryEvidenceSourceLabel, memoryVersionStatsLabel } from "./memory.ts";
 import { groupCompletedGoalsByMonth } from "./pavraDateGrouping.ts";
 import { buildGoalProgressSummary, goalTrackingFor } from "./tracking.ts";
-import { partitionedSidebarChats, workspaceDrawerRows, type AssistantSession } from "./workspace.ts";
+import {
+  partitionedSidebarChats,
+  workspaceDrawerRows,
+  type AssistantSession,
+} from "./workspace.ts";
 
 const identityResolve = ((value: unknown) =>
   typeof value === "string"
@@ -307,9 +311,31 @@ describe("Pavra Phase 4 client helpers", () => {
     const c2 = ThreadId.make("pavra-assistant-side-22222222-2222-4222-8222-222222222222");
     const c3 = ThreadId.make("pavra-assistant-side-33333333-3333-4333-8333-333333333333");
     const parts = partitionedSidebarChats([
-      { threadId: c1, title: "Pin 2", spaceId: null, archived: false, updatedAt: "2026-12-25T00:00:00.000Z", pinned: true, pinOrder: 1 },
-      { threadId: c2, title: "Pin 1", spaceId: null, archived: false, updatedAt: "2026-12-24T00:00:00.000Z", pinned: true, pinOrder: 0 },
-      { threadId: c3, title: "Archived", spaceId: null, archived: true, updatedAt: "2026-12-26T00:00:00.000Z" },
+      {
+        threadId: c1,
+        title: "Pin 2",
+        spaceId: null,
+        archived: false,
+        updatedAt: "2026-12-25T00:00:00.000Z",
+        pinned: true,
+        pinOrder: 1,
+      },
+      {
+        threadId: c2,
+        title: "Pin 1",
+        spaceId: null,
+        archived: false,
+        updatedAt: "2026-12-24T00:00:00.000Z",
+        pinned: true,
+        pinOrder: 0,
+      },
+      {
+        threadId: c3,
+        title: "Archived",
+        spaceId: null,
+        archived: true,
+        updatedAt: "2026-12-26T00:00:00.000Z",
+      },
     ]);
     expect(parts.pinned.map((c) => c.threadId)).toEqual([c2, c1]);
     expect(parts.active.length).toBe(0);

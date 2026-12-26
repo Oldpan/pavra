@@ -463,27 +463,35 @@ export type BriefMenuActionId =
   | "createGoal"
   | "createSpace"
   | "sendToMachine"
+  | "saveExcerpt"
   | "why"
   | "markRead"
   | "markUnread"
+  | "moveUp"
+  | "moveDown"
   | "undo"
   | "later"
   | "irrelevant"
   | "repetitive"
-  | "hide";
+  | "hide"
+  | "delete";
 
 export type BriefMenuActionImage =
   | "plus"
   | "folder.badge.plus"
   | "server.rack"
+  | "star"
   | "info.circle"
   | "checkmark.circle"
   | "circle"
+  | "arrow.up"
+  | "arrow.down"
   | "arrow.uturn.backward"
   | "clock"
   | "minus"
   | "slash.circle"
-  | "eye.slash";
+  | "eye.slash"
+  | "trash";
 
 export interface BriefMenuActionSpec {
   readonly id: BriefMenuActionId;
@@ -497,6 +505,10 @@ export interface BriefMenuActionSpec {
 export function buildBriefMenuActions(input: {
   readonly ideas: boolean;
   readonly canReviewWork: boolean;
+  readonly canSaveExcerpt?: boolean;
+  readonly canMoveUp?: boolean;
+  readonly canMoveDown?: boolean;
+  readonly canDelete?: boolean;
   readonly isUnread: boolean;
   readonly whyExpanded: boolean;
   readonly activeFeedback: ActiveItemFeedback | null;
@@ -505,20 +517,44 @@ export function buildBriefMenuActions(input: {
     readonly newGoal: string;
     readonly createSpace: string;
     readonly sendToMachine: string;
+    readonly saveExcerpt?: string;
     readonly why: string;
     readonly markRead: string;
     readonly markUnread: string;
+    readonly moveUp?: string;
+    readonly moveDown?: string;
     readonly undo: string;
     readonly later: string;
     readonly irrelevant: string;
     readonly repetitive: string;
     readonly hide: string;
+    readonly delete?: string;
   };
 }): readonly BriefMenuActionSpec[] {
-  const { ideas, canReviewWork, isUnread, whyExpanded, activeFeedback, busy, labels } = input;
+  const {
+    ideas,
+    canReviewWork,
+    canSaveExcerpt,
+    canMoveUp,
+    canMoveDown,
+    canDelete,
+    isUnread,
+    whyExpanded,
+    activeFeedback,
+    busy,
+    labels,
+  } = input;
   const actions: BriefMenuActionSpec[] = [
     { id: "createGoal", title: labels.newGoal, image: "plus" },
   ];
+  if (canSaveExcerpt && labels.saveExcerpt) {
+    actions.push({
+      id: "saveExcerpt",
+      title: labels.saveExcerpt,
+      image: "star",
+      ...(busy ? { disabled: true } : {}),
+    });
+  }
   if (ideas) {
     actions.push({ id: "createSpace", title: labels.createSpace, image: "folder.badge.plus" });
     if (canReviewWork) {
@@ -539,6 +575,22 @@ export function buildBriefMenuActions(input: {
       ...(busy ? { disabled: true } : {}),
     },
   );
+  if (canMoveUp && labels.moveUp) {
+    actions.push({
+      id: "moveUp",
+      title: labels.moveUp,
+      image: "arrow.up",
+      ...(busy ? { disabled: true } : {}),
+    });
+  }
+  if (canMoveDown && labels.moveDown) {
+    actions.push({
+      id: "moveDown",
+      title: labels.moveDown,
+      image: "arrow.down",
+      ...(busy ? { disabled: true } : {}),
+    });
+  }
   if (activeFeedback) {
     actions.push({
       id: "undo",
@@ -576,6 +628,15 @@ export function buildBriefMenuActions(input: {
       id: "hide",
       title: labels.hide,
       image: "eye.slash",
+      destructive: true,
+      ...(busy ? { disabled: true } : {}),
+    });
+  }
+  if (canDelete && labels.delete) {
+    actions.push({
+      id: "delete",
+      title: labels.delete,
+      image: "trash",
       destructive: true,
       ...(busy ? { disabled: true } : {}),
     });

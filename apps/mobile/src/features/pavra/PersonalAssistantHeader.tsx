@@ -155,6 +155,13 @@ export function PersonalAssistantHeader(props: {
       image: "magnifyingglass",
     });
   }
+  if (actions.openQuickSearch) {
+    menuActions.push({
+      id: "pavra-header-quick-search",
+      title: pcopy.searchPavra,
+      image: "magnifyingglass",
+    });
+  }
   if (props.memoryTarget) {
     menuActions.push({
       id: "pavra-header-memory",
@@ -221,6 +228,9 @@ export function PersonalAssistantHeader(props: {
         return;
       case "pavra-header-search-chat":
         assistant?.onToggleChatSearch?.();
+        return;
+      case "pavra-header-quick-search":
+        actions.openQuickSearch?.();
         return;
       case "pavra-header-memory":
         if (!props.memoryBusy) void props.onOpenMemory();

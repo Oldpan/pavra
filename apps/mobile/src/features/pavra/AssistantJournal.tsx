@@ -25,6 +25,7 @@ import {
   PAVRA_TOPIC_CHARS,
   PAVRA_TOPICS_MAX,
   type PavraBriefFeedbackActionKind,
+  type PavraIdeaFeedbackReason,
   type PavraJournal,
   type PavraJournalChange,
   type PavraJournalItem,
@@ -71,6 +72,7 @@ import {
   buildBriefSummary,
   canRetryJournalAction,
   hasActiveLaterFeedback,
+  ideaSpaceDraftTitle,
   isBriefingEnabled,
   safeNewsExternalUrl,
   type BriefFilter,
@@ -279,6 +281,13 @@ function JournalStreamInner({
   const [limit, setLimit] = useState(12);
   const [expandedWhyIds, setExpandedWhyIds] = useState<readonly string[]>([]);
   const [failedAction, setFailedAction] = useState<FailedStreamAction | null>(null);
+  const [dismissedIdeaBanner, setDismissedIdeaBanner] = useState<PavraJournalItem | null>(null);
+  const [ideaFeedbackTarget, setIdeaFeedbackTarget] = useState<PavraJournalItem | null>(null);
+  const [ideaFeedbackReason, setIdeaFeedbackReason] =
+    useState<PavraIdeaFeedbackReason>("not_relevant");
+  const [ideaFeedbackNote, setIdeaFeedbackNote] = useState("");
+  const theme = usePersonalChatTheme();
+  const museSupported = session.museSupported === true;
 
   const journal =
     state._tag === "Success"
@@ -323,6 +332,113 @@ function JournalStreamInner({
       journal.revision,
       buildBriefFeedbackChange(itemId, kind),
     );
+  };
+
+  const toggleLove = (itemId: string, love: boolean) => {
+    if (!journal) return;
+    void submitStreamAction(`feedReaction:${itemId}`, journal.revision, {
+      action: "feedReaction",
+      itemId,
+      reaction: love ? "love" : "none",
+    });
+  };
+
+  const deleteFeedItem = (itemId: string) => {
+    if (!journal) return;
+    void submitStreamAction(`deleteFeedItem:${itemId}`, journal.revision, {
+      action: "deleteFeedItem",
+      itemId,
+    });
+  };
+
+  const moveFeedItem = (itemId: string, direction: "up" | "down") => {
+    if (!journal || !activeBriefItems) return;
+    const ids = activeBriefItems.map((entry) => entry.id);
+    const index = ids.indexOf(itemId);
+    const swapIndex = direction === "up" ? index - 1 : index + 1;
+    if (index === -1 || swapIndex < 0 || swapIndex >= ids.length) return;
+    const nextOrder = [...ids];
+    const [moved] = nextOrder.splice(index, 1);
+    if (!moved) return;
+    nextOrder.splice(swapIndex, 0, moved);
+    void submitStreamAction(`reorderFeed:${itemId}:${direction}`, journal.revision, {
+      action: "reorderFeed",
+      itemIds: nextOrder,
+    });
+  };
+
+  const dismissIdeaWithBanner = (item: PavraJournalItem) => {
+    if (!journal) return;
+    void submitStreamAction(`ideaDismiss:${item.id}`, journal.revision, {
+      action: "ideaFeedback",
+      itemId: item.id,
+      reason: "just_hide",
+    }).then(() => {
+      setDismissedIdeaBanner(item);
+    });
+  };
+
+  const openIdeaFeedbackSheet = (item: PavraJournalItem) => {
+    setDismissedIdeaBanner(null);
+    setIdeaFeedbackTarget(item);
+    setIdeaFeedbackReason("not_relevant");
+    setIdeaFeedbackNote("");
+  };
+
+  const submitIdeaFeedback = async () => {
+    if (!journal || !ideaFeedbackTarget) return;
+    const target = ideaFeedbackTarget;
+    const note = ideaFeedbackNote.trim();
+    const status = await mutation.run(`ideaFeedback:${target.id}`, journal.revision, {
+      action: "ideaFeedback",
+      itemId: target.id,
+      reason: ideaFeedbackReason,
+      ...(note ? { note } : {}),
+    });
+    if (status === "ok") {
+      setIdeaFeedbackTarget(null);
+      setIdeaFeedbackNote("");
+    } else if (status === "failed") {
+      setFailedAction({
+        key: `ideaFeedback:${target.id}`,
+        revision: journal.revision,
+        threadId: session.threadRef.threadId,
+        change: {
+          action: "ideaFeedback",
+          itemId: target.id,
+          reason: ideaFeedbackReason,
+          ...(note ? { note } : {}),
+        },
+      });
+    }
+  };
+
+  const resetIdeas = () => {
+    if (!journal) return;
+    setDismissedIdeaBanner(null);
+    void submitStreamAction("resetIdeas", journal.revision, { action: "resetIdeas" });
+  };
+
+  const activateIdea = (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
+    if (!journal) return;
+    const savedItem = item.source.kind !== "news" && savedKeys.has(sourceKey(item.source));
+    void submitStreamAction(`activateIdea:${item.id}:${target}`, journal.revision, {
+      action: "activateIdea",
+      itemId: item.id,
+      target,
+    });
+    if (target === "chat") {
+      if (session.draft) {
+        session.draft(journalDraft(copy.discussPrompt, item));
+      } else {
+        const activity = journalItemToActivity(item, savedItem);
+        if (activity) session.discuss(activity);
+      }
+    } else if (target === "goal") {
+      session.edit(journalGoal(item, savedItem));
+    } else {
+      session.edit({ type: "space", draftTitle: ideaSpaceDraftTitle(item) });
+    }
   };
 
   const toggleWhy = (itemId: string) => {
@@ -383,9 +499,14 @@ function JournalStreamInner({
               })
             }
           />
-          {journal.feedBrief.lastResult || journal.feedBrief.lastGeneratedAt ? (
+          {journal.feedBrief.lastResult ||
+          journal.feedBrief.lastGeneratedAt ||
+          journal.proactiveBudget ? (
             <Text className="text-xs text-foreground-muted">
               {[
+                journal.proactiveBudget
+                  ? `${pCopy.proactiveBudgetLabel}: ${journal.proactiveBudget.dailyEditionsUsed}/${journal.proactiveBudget.dailyEditionsMax}`
+                  : null,
                 journal.feedBrief.lastResult === "updated"
                   ? pCopy.feedUpdatedStatus
                   : journal.feedBrief.lastResult === "paused"
@@ -409,6 +530,42 @@ function JournalStreamInner({
                 .join(" · ")}
             </Text>
           ) : null}
+        </View>
+      ) : null}
+      {tab === "ideas" && museSupported && journal ? (
+        <View className="mb-2 flex-row flex-wrap items-center justify-end gap-2">
+          <Button
+            size="compact"
+            tone="text"
+            icon="arrow.uturn.backward"
+            label={pCopy.resetIdeas}
+            loading={mutation.busyKey === "resetIdeas"}
+            disabled={mutation.busy}
+            onPress={resetIdeas}
+          />
+        </View>
+      ) : null}
+      {tab === "ideas" && dismissedIdeaBanner ? (
+        <View
+          className="mb-3 flex-row flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5"
+          style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+        >
+          <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground">
+            {pCopy.ideaDismissedToast}
+          </Text>
+          <View className="flex-row items-center gap-1.5">
+            <Button
+              size="compact"
+              tone="contrast"
+              label={pCopy.giveFeedback}
+              onPress={() => openIdeaFeedbackSheet(dismissedIdeaBanner)}
+            />
+            <IconAction
+              icon="xmark"
+              label={copy.close}
+              onPress={() => setDismissedIdeaBanner(null)}
+            />
+          </View>
         </View>
       ) : null}
       {tab === "feed" && showPreferences && journal ? (
@@ -497,7 +654,7 @@ function JournalStreamInner({
               ) : null}
             </View>
           ) : null}
-          {activeBriefItems.slice(0, limit).map((item) => (
+          {activeBriefItems.slice(0, limit).map((item, idx) => (
             <BriefItemRow
               key={item.id}
               item={item}
@@ -513,11 +670,132 @@ function JournalStreamInner({
               whyExpanded={expandedWhyIds.includes(item.id)}
               time={format(item.source.kind === "news" ? item.source.publishedAt : item.updatedAt)}
               formatTime={format}
+              canMoveUp={tab === "feed" && museSupported && idx > 0}
+              canMoveDown={
+                tab === "feed" &&
+                museSupported &&
+                idx < Math.min(activeBriefItems.length, limit) - 1
+              }
               onToggleWhy={() => toggleWhy(item.id)}
               onSetRead={(read) => setItemRead(item.id, read)}
               onFeedback={(kind) => sendFeedback(item.id, kind)}
+              onToggleLove={
+                tab === "feed" && museSupported ? (love) => toggleLove(item.id, love) : undefined
+              }
+              onDeleteItem={
+                tab === "feed" && museSupported ? () => deleteFeedItem(item.id) : undefined
+              }
+              onMoveItem={
+                tab === "feed" && museSupported ? (dir) => moveFeedItem(item.id, dir) : undefined
+              }
+              onDismissIdea={
+                tab === "ideas" && museSupported ? () => dismissIdeaWithBanner(item) : undefined
+              }
+              onActivateIdea={
+                tab === "ideas" && museSupported
+                  ? (target) => activateIdea(item, target)
+                  : undefined
+              }
             />
           ))}
+          {ideaFeedbackTarget ? (
+            <Sheet
+              title={pCopy.ideaFeedbackTitle}
+              dismissDisabled={mutation.busy}
+              onClose={() => setIdeaFeedbackTarget(null)}
+            >
+              <SheetScrollView
+                keyboardShouldPersistTaps="handled"
+                automaticallyAdjustKeyboardInsets
+                contentContainerStyle={{
+                  paddingHorizontal: 18,
+                  paddingTop: 14,
+                  paddingBottom: 28,
+                  gap: 14,
+                }}
+              >
+                <Text className="font-t3-medium text-sm text-foreground">
+                  {ideaFeedbackTarget.title}
+                </Text>
+                <View className="gap-2">
+                  {(
+                    [
+                      { id: "not_relevant", label: pCopy.ideaReasonNotRelevant },
+                      { id: "too_repetitive", label: pCopy.ideaReasonTooRepetitive },
+                      { id: "too_specific", label: pCopy.ideaReasonTooSpecific },
+                      { id: "dont_like", label: pCopy.ideaReasonDontLike },
+                      { id: "just_hide", label: pCopy.ideaReasonJustHide },
+                    ] as const
+                  ).map((option) => {
+                    const selected = ideaFeedbackReason === option.id;
+                    return (
+                      <Pressable
+                        key={option.id}
+                        accessibilityRole="radio"
+                        accessibilityState={{ selected }}
+                        onPress={() => setIdeaFeedbackReason(option.id)}
+                        className="min-h-12 flex-row items-center gap-3 rounded-2xl border px-3.5 py-2.5 active:opacity-70"
+                        style={{
+                          backgroundColor: selected ? theme.userBubble : theme.controlFill,
+                          borderColor: selected ? theme.foreground : theme.controlBorder,
+                        }}
+                      >
+                        <SymbolView
+                          name={selected ? "checkmark.circle.fill" : "circle"}
+                          size={18}
+                          tintColorClassName={
+                            selected ? "accent-foreground" : "accent-foreground-muted"
+                          }
+                        />
+                        <Text
+                          className={cn(
+                            "text-sm",
+                            selected
+                              ? "font-t3-semibold text-foreground"
+                              : "text-foreground-secondary",
+                          )}
+                        >
+                          {option.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <View className="gap-1.5">
+                  <Text className="text-xs font-t3-medium text-foreground-secondary">
+                    {pCopy.ideaWriteSomething}
+                  </Text>
+                  <AppTextInput
+                    multiline
+                    maxLength={280}
+                    editable={!mutation.busy}
+                    accessibilityLabel={pCopy.ideaWriteSomething}
+                    placeholder={pCopy.ideaNotePlaceholder}
+                    value={ideaFeedbackNote}
+                    onChangeText={setIdeaFeedbackNote}
+                    textAlignVertical="top"
+                    className="min-h-20 rounded-xl border p-3 text-sm text-foreground"
+                    style={{ borderColor: theme.controlBorder }}
+                  />
+                </View>
+                <View className="flex-row flex-wrap justify-end gap-2">
+                  <Button
+                    tone="secondary"
+                    disabled={mutation.busy}
+                    label={copy.cancel}
+                    onPress={() => setIdeaFeedbackTarget(null)}
+                  />
+                  <Button
+                    tone="contrast"
+                    loading={mutation.busyKey === `ideaFeedback:${ideaFeedbackTarget.id}`}
+                    disabled={mutation.busy}
+                    label={copy.save}
+                    onPress={() => void submitIdeaFeedback()}
+                  />
+                </View>
+              </SheetScrollView>
+            </Sheet>
+          ) : null}
           {activeBriefItems.length > limit ? (
             <Button tone="text" label={copy.more} onPress={() => setLimit(limit + 12)} />
           ) : null}

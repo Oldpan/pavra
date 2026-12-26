@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts/pavraJournal";
 import { briefExplanation, pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
@@ -32,6 +33,8 @@ import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { cn } from "../../lib/cn";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { AssistantAvatar } from "./AssistantAvatar";
@@ -465,9 +468,16 @@ export function BriefItemRow({
   whyExpanded,
   time,
   formatTime,
+  canMoveUp = false,
+  canMoveDown = false,
   onToggleWhy,
   onSetRead,
   onFeedback,
+  onToggleLove,
+  onDeleteItem,
+  onMoveItem,
+  onDismissIdea,
+  onActivateIdea,
 }: {
   readonly item: PavraJournalItem;
   readonly journal: PavraJournal;
@@ -482,22 +492,44 @@ export function BriefItemRow({
   readonly whyExpanded: boolean;
   readonly time: string | null;
   readonly formatTime: (iso: string) => string;
+  readonly canMoveUp?: boolean;
+  readonly canMoveDown?: boolean;
   readonly onToggleWhy: () => void;
   readonly onSetRead: (read: boolean) => void;
   readonly onFeedback: (kind: PavraBriefFeedbackActionKind) => void;
+  readonly onToggleLove?: (love: boolean) => void;
+  readonly onDeleteItem?: () => void;
+  readonly onMoveItem?: (direction: "up" | "down") => void;
+  readonly onDismissIdea?: () => void;
+  readonly onActivateIdea?: (target: "chat" | "goal" | "space") => void;
 }) {
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
   const bCopy = pavraBriefingCopy(messages);
+  const pCopy = pavraProactiveCopy(messages);
   const theme = usePersonalChatTheme();
+  const [whyDialogOpen, setWhyDialogOpen] = useState(false);
 
   const { source } = item;
   const isNews = source.kind === "news";
   const trustedNews = !isNews || safeNewsExternalUrl(source) !== null;
   const activity = journalItemToActivity(item, saved);
   const canSave = activity !== null;
+  const canLove = !ideas && onToggleLove !== undefined;
+  const isLoved = item.loved === true;
   const canDiscuss = Boolean(session.draft || activity);
   const label = briefSourceDisplayLabel(source, session, tasks, messages);
+  const editionBadge =
+    item.kicker?.trim() ||
+    (item.editionKind === "morning"
+      ? pCopy.editionMorning
+      : item.editionKind === "midday"
+        ? pCopy.editionMidday
+        : item.editionKind === "evening"
+          ? pCopy.editionEvening
+          : item.editionKind === "adhoc"
+            ? pCopy.editionAdhoc
+            : null);
 
   const isUnread = isBriefItemUnread(journal, view, item.id);
   const activeFeedback = activeItemFeedback(journal.briefing, item.id, nowMs);
@@ -538,22 +570,30 @@ export function BriefItemRow({
   const menuActions: MenuAction[] = buildBriefMenuActions({
     ideas,
     canReviewWork,
+    canSaveExcerpt: canLove && canSave,
+    canMoveUp: !ideas && !inRecoveryView && canMoveUp && onMoveItem !== undefined,
+    canMoveDown: !ideas && !inRecoveryView && canMoveDown && onMoveItem !== undefined,
+    canDelete: !ideas && onDeleteItem !== undefined,
     isUnread,
-    whyExpanded,
+    whyExpanded: whyDialogOpen || whyExpanded,
     activeFeedback,
     busy,
     labels: {
       newGoal: copy.newGoal,
       createSpace: bCopy.createSpace,
       sendToMachine: bCopy.sendToMachine,
-      why: bCopy.why,
+      saveExcerpt: saved ? copy.unlike : copy.like,
+      why: pCopy.whyCreatedMenu,
       markRead: bCopy.markRead,
       markUnread: bCopy.markUnread,
+      moveUp: pCopy.moveUp,
+      moveDown: pCopy.moveDown,
       undo: bCopy.undo,
       later: bCopy.later,
       irrelevant: bCopy.irrelevant,
       repetitive: bCopy.repetitive,
       hide: bCopy.hide,
+      delete: pCopy.deletePost,
     },
   }).map((spec) => ({
     id: spec.id,
@@ -583,11 +623,27 @@ export function BriefItemRow({
       sendToMachine();
       return;
     }
+    if (event === "saveExcerpt") {
+      toggleSave();
+      return;
+    }
     if (event === "why") {
-      onToggleWhy();
+      setWhyDialogOpen(true);
       return;
     }
     if (busy) return;
+    if (event === "moveUp") {
+      onMoveItem?.("up");
+      return;
+    }
+    if (event === "moveDown") {
+      onMoveItem?.("down");
+      return;
+    }
+    if (event === "delete") {
+      onDeleteItem?.();
+      return;
+    }
     if (event === "markRead") {
       onSetRead(true);
       return;
@@ -621,24 +677,25 @@ export function BriefItemRow({
           : null;
 
   const whyDetails: { readonly key: string; readonly text: string }[] = [];
-  if (whyExpanded) {
-    whyDetails.push({
-      key: "source",
-      text: briefExplanation(
-        item,
-        {
-          machine:
-            source.kind === "task"
-              ? tasks.find((task) => task.id === source.taskId)?.machineName
-              : undefined,
-          topic: why.topicQuery,
-          focusTerms: why.focused ? why.matchedFocusTerms : [],
-          reduced: why.reduced,
-        },
-        messages,
-      ),
-    });
+  if (item.whyDidISeeThis?.trim()) {
+    whyDetails.push({ key: "museWhy", text: item.whyDidISeeThis.trim() });
   }
+  whyDetails.push({
+    key: "source",
+    text: briefExplanation(
+      item,
+      {
+        machine:
+          source.kind === "task"
+            ? tasks.find((task) => task.id === source.taskId)?.machineName
+            : undefined,
+        topic: why.topicQuery,
+        focusTerms: why.focused ? why.matchedFocusTerms : [],
+        reduced: why.reduced,
+      },
+      messages,
+    ),
+  });
   if (why.feedbackKind) {
     const fbText = feedbackKindLabel(why.feedbackKind, bCopy);
     const untilText = why.feedbackUntil ? formatTime(why.feedbackUntil) : null;
@@ -654,6 +711,32 @@ export function BriefItemRow({
         borderColor: theme.assistantBubbleBorder,
       }}
     >
+      {editionBadge || item.featured || item.activationStatus === "activated" ? (
+        <View className="mb-1.5 flex-row flex-wrap items-center gap-1.5">
+          {editionBadge ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                {editionBadge}
+              </Text>
+            </View>
+          ) : null}
+          {ideas && item.featured ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-semibold text-2xs text-primary-text">
+                {pCopy.ideasFeatured}
+              </Text>
+            </View>
+          ) : null}
+          {ideas && item.activationStatus === "activated" ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-medium text-2xs text-adaptive-emerald-600-400">
+                {pCopy.activatedBadge}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={isUnread ? `${item.title} · ${bCopy.unread}` : item.title}
@@ -676,7 +759,7 @@ export function BriefItemRow({
           numberOfLines={3}
           textBreakStrategy="balanced"
         >
-          {item.title}
+          {item.emoji ? `${item.emoji} ${item.title}` : item.title}
         </Text>
       </Pressable>
 
@@ -816,7 +899,29 @@ export function BriefItemRow({
         ) : (
           <>
             <View className="mr-auto flex-row flex-wrap items-center gap-1">
-              {canSave ? (
+              {canLove ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isLoved }}
+                  accessibilityLabel={isLoved ? pCopy.removeLove : pCopy.lovePost}
+                  disabled={busy}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onToggleLove(!isLoved);
+                  }}
+                  hitSlop={4}
+                  className={cn(
+                    "h-11 w-10 items-center justify-center active:opacity-60",
+                    busy && "opacity-40",
+                  )}
+                >
+                  <IconHeart
+                    color={isLoved ? "#e11d48" : theme.foreground}
+                    fill={isLoved ? "#e11d48" : "none"}
+                    size={20}
+                  />
+                </Pressable>
+              ) : canSave ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ selected: saved }}
@@ -832,21 +937,60 @@ export function BriefItemRow({
                   />
                 </Pressable>
               ) : null}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={copy.discuss}
-                disabled={!canDiscuss}
-                onPress={discuss}
-                hitSlop={4}
-                className={cn(
-                  "min-h-11 flex-row items-center gap-1.5 px-1.5 active:opacity-60",
-                  !canDiscuss && "opacity-40",
-                )}
-              >
-                <SymbolView name="bubble.left" size={19} tintColorClassName="accent-foreground" />
-                <Text className="font-t3-medium text-sm text-foreground">{copy.discuss}</Text>
-              </Pressable>
+              {ideas && onActivateIdea ? (
+                <>
+                  <BriefActionPill
+                    icon="bubble.left"
+                    label={pCopy.activateChat}
+                    disabled={busy || !canDiscuss}
+                    onPress={() => onActivateIdea("chat")}
+                  />
+                  <BriefActionPill
+                    icon="plus"
+                    label={pCopy.activateGoal}
+                    disabled={busy}
+                    onPress={() => onActivateIdea("goal")}
+                  />
+                  <BriefActionPill
+                    icon="folder.badge.plus"
+                    label={pCopy.activateSpace}
+                    disabled={busy}
+                    onPress={() => onActivateIdea("space")}
+                  />
+                </>
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={copy.discuss}
+                  disabled={!canDiscuss}
+                  onPress={discuss}
+                  hitSlop={4}
+                  className={cn(
+                    "min-h-11 flex-row items-center gap-1.5 px-1.5 active:opacity-60",
+                    !canDiscuss && "opacity-40",
+                  )}
+                >
+                  <SymbolView name="bubble.left" size={19} tintColorClassName="accent-foreground" />
+                  <Text className="font-t3-medium text-sm text-foreground">{copy.discuss}</Text>
+                </Pressable>
+              )}
+              {!ideas ? (
+                <BriefIconAction
+                  icon="info.circle"
+                  label={pCopy.whyCreatedMenu}
+                  onPress={() => setWhyDialogOpen(true)}
+                />
+              ) : null}
             </View>
+
+            {ideas && onDismissIdea ? (
+              <BriefIconAction
+                icon="xmark"
+                label={bCopy.hide}
+                disabled={busy}
+                onPress={onDismissIdea}
+              />
+            ) : null}
 
             <Menu
               accessibilityLabel={`${bCopy.feedback} · ${item.title}`}
@@ -865,6 +1009,46 @@ export function BriefItemRow({
           </>
         )}
       </View>
+
+      {whyDialogOpen ? (
+        <Sheet title={pCopy.whyCreatedDialogTitle} onClose={() => setWhyDialogOpen(false)}>
+          <SheetScrollView
+            contentContainerStyle={{
+              paddingHorizontal: 18,
+              paddingTop: 14,
+              paddingBottom: 28,
+              gap: 12,
+            }}
+          >
+            <Text className="font-t3-semibold text-base text-foreground">{item.title}</Text>
+            {whyDetails.map((entry) => (
+              <Text key={entry.key} className="text-sm leading-relaxed text-foreground-secondary">
+                {entry.text}
+              </Text>
+            ))}
+            <View className="flex-row flex-wrap justify-end gap-2 pt-2">
+              {trustedNews ? (
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  icon={isNews ? "safari" : "info.circle"}
+                  label={copy.source}
+                  onPress={() => {
+                    setWhyDialogOpen(false);
+                    openSource();
+                  }}
+                />
+              ) : null}
+              <Button
+                size="compact"
+                tone="contrast"
+                label={copy.close}
+                onPress={() => setWhyDialogOpen(false)}
+              />
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
     </Animated.View>
   );
 }

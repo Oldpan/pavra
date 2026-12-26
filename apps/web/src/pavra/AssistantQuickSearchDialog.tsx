@@ -6,7 +6,7 @@ import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import { FolderIcon, MessageCircleIcon, SearchIcon, SquareCheckBigIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -37,16 +37,23 @@ export function AssistantQuickSearchDialog({
   const runMemory = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
     reportFailure: false,
   });
-  const canSearchChats =
-    session.memorySupported === true &&
-    useAtomValue(
-      projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
-    );
+  const hasMemoryPermission = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  const canSearchChats = session.memorySupported === true && hasMemoryPermission;
   const [query, setQuery] = useState("");
-  const [hits, setHits] = useState<readonly PavraChatSearchHit[]>([]);
-  const [hasMore, setHasMore] = useState(false);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [searchState, setSearchState] = useState<{
+    readonly query: string;
+    readonly hits: readonly PavraChatSearchHit[];
+    readonly hasMore: boolean;
+    readonly nextCursor: string | null;
+  }>({
+    query: "",
+    hits: [],
+    hasMore: false,
+    nextCursor: null,
+  });
+  const [loadingMore, setLoadingMore] = useState(false);
   const reqSeqRef = useRef(0);
 
   const trimmed = query.trim();
@@ -65,49 +72,71 @@ export function AssistantQuickSearchDialog({
     ? session.workspace.chats.filter((c) => c.title.toLowerCase().includes(lower)).slice(0, 6)
     : session.workspace.chats.filter((c) => !c.archived).slice(0, 4);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounced remote cross-chat search RPC keyed by query
-  useEffect(() => {
-    if (!canSearchChats || trimmed.length < 2) {
-      setHits([]);
-      setHasMore(false);
-      setNextCursor(null);
-      setLoading(false);
-      return;
-    }
-    const seq = ++reqSeqRef.current;
-    setLoading(true);
-    const timer = window.setTimeout(() => {
+  const runSearchQuery = useEffectEvent(
+    (
+      environmentId: typeof session.threadRef.environmentId,
+      threadId: typeof session.threadRef.threadId,
+      searchTerm: string,
+      seq: number,
+    ) => {
       void runMemory({
-        environmentId: session.threadRef.environmentId,
+        environmentId,
         input: {
           action: "searchChats",
-          threadId: session.threadRef.threadId,
-          query: trimmed.slice(0, 200),
+          threadId,
+          query: searchTerm.slice(0, 200),
           limit: 15,
           includeArchived: true,
         },
       }).then((outcome) => {
         if (seq !== reqSeqRef.current) return;
-        setLoading(false);
-        if (outcome._tag === "Success" && outcome.value.kind === "chatSearch") {
-          setHits(outcome.value.hits);
-          setHasMore(outcome.value.hasMore);
-          setNextCursor(outcome.value.nextCursor);
+        if (outcome._tag === "Success") {
+          const value = outcome.value;
+          if (value.kind === "chatSearch") {
+            setSearchState({
+              query: searchTerm,
+              hits: value.hits,
+              hasMore: value.hasMore,
+              nextCursor: value.nextCursor,
+            });
+            return;
+          }
         }
+        setSearchState({
+          query: searchTerm,
+          hits: [],
+          hasMore: false,
+          nextCursor: null,
+        });
       });
+    },
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounced remote cross-chat search RPC keyed by query
+  useEffect(() => {
+    if (!canSearchChats || trimmed.length < 2) {
+      reqSeqRef.current += 1;
+      return;
+    }
+    const seq = ++reqSeqRef.current;
+    const { environmentId, threadId } = session.threadRef;
+    const timer = window.setTimeout(() => {
+      runSearchQuery(environmentId, threadId, trimmed, seq);
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [
-    canSearchChats,
-    runMemory,
-    session.threadRef.environmentId,
-    session.threadRef.threadId,
-    trimmed,
-  ]);
+  }, [canSearchChats, session.threadRef, trimmed]);
+
+  const activeSearch =
+    canSearchChats && trimmed.length >= 2 && searchState.query === trimmed ? searchState : null;
+  const hits = activeSearch?.hits ?? [];
+  const hasMore = activeSearch?.hasMore ?? false;
+  const nextCursor = activeSearch?.nextCursor ?? null;
+  const loading =
+    loadingMore || (canSearchChats && trimmed.length >= 2 && searchState.query !== trimmed);
 
   const loadMore = async () => {
     if (!nextCursor || loading || !canSearchChats) return;
-    setLoading(true);
+    setLoadingMore(true);
     const outcome = await runMemory({
       environmentId: session.threadRef.environmentId,
       input: {
@@ -119,11 +148,21 @@ export function AssistantQuickSearchDialog({
         cursor: nextCursor,
       },
     });
-    setLoading(false);
-    if (outcome._tag === "Success" && outcome.value.kind === "chatSearch") {
-      setHits((prev) => [...prev, ...outcome.value.hits]);
-      setHasMore(outcome.value.hasMore);
-      setNextCursor(outcome.value.nextCursor);
+    setLoadingMore(false);
+    if (outcome._tag === "Success") {
+      const value = outcome.value;
+      if (value.kind === "chatSearch") {
+        setSearchState((prev) =>
+          prev.query === trimmed
+            ? {
+                query: trimmed,
+                hits: [...prev.hits, ...value.hits],
+                hasMore: value.hasMore,
+                nextCursor: value.nextCursor,
+              }
+            : prev,
+        );
+      }
     }
   };
 
@@ -136,9 +175,11 @@ export function AssistantQuickSearchDialog({
     >
       <DialogPopup className="max-w-xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <SearchIcon aria-hidden className="size-4 text-muted-foreground" />
-            {pcopy.searchPavra}
+          <DialogTitle>
+            <span className="inline-flex items-center gap-2">
+              <SearchIcon aria-hidden className="size-4 text-muted-foreground" />
+              {pcopy.searchPavra}
+            </span>
           </DialogTitle>
         </DialogHeader>
         <DialogPanel>

@@ -7,6 +7,7 @@ import {
   type PavraRoutineRun,
 } from "@t3tools/contracts/pavraRoutines";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -1369,6 +1370,7 @@ export function RoutineDetailView({
   onEdit,
   onPause,
   onResume,
+  onRunNow,
   onRequestStop,
   onCancelStop,
   onReloadStopConflict,
@@ -1382,13 +1384,14 @@ export function RoutineDetailView({
   readonly canUpdateRoutine: boolean;
   readonly canReadOverview: boolean;
   readonly tasksSupported: boolean;
-  readonly busyAction: "pause" | "resume" | "remove" | null;
+  readonly busyAction: "pause" | "resume" | "remove" | "runNow" | null;
   readonly stopConfirmBase: string | null;
   readonly actionError: string | null;
   readonly onBackToList: () => void;
   readonly onEdit: () => void;
   readonly onPause: () => void;
   readonly onResume: () => void;
+  readonly onRunNow?: () => void;
   readonly onRequestStop: () => void;
   readonly onCancelStop: () => void;
   readonly onReloadStopConflict: () => void;
@@ -1397,6 +1400,7 @@ export function RoutineDetailView({
 }) {
   const m = useMessages();
   const workCopy = pavraWorkCopy(m);
+  const pCopy = pavraProactiveCopy(m);
   const trackCopy = pavraTrackingCopy(m);
   const extra = useWorkExtraCopy();
   const locale = useFormattingLocale();
@@ -1554,6 +1558,17 @@ export function RoutineDetailView({
           </View>
         ) : (
           <View className="flex-row flex-wrap items-center gap-2 border-t border-border-subtle pt-3">
+            {onRunNow && !routine.paused && !archived ? (
+              <Button
+                size="compact"
+                tone="contrast"
+                icon="play.fill"
+                label={pCopy.routineRunNow}
+                loading={busyAction === "runNow"}
+                disabled={busy || !canUpdateRoutine || machineUnavailable}
+                onPress={onRunNow}
+              />
+            ) : null}
             <Button
               size="compact"
               tone="secondary"

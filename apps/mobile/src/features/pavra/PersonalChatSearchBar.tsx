@@ -145,6 +145,7 @@ export function PersonalChatSearchBar({
           />
           <AppTextInput
             autoFocus
+            maxLength={200}
             returnKeyType="search"
             accessibilityLabel={pcopy.searchChat}
             placeholder={pcopy.searchChatPlaceholder}

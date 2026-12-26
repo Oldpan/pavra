@@ -25,14 +25,21 @@ import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 
 interface Props extends LibrarySearchInput {
   readonly session: AssistantSession;
+  readonly clearToken?: number;
 }
 
 export function AssistantLibrarySearch({
   children,
+  clearToken = 0,
   ...props
 }: Props & { readonly children: ReactNode }) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [text, setText] = useState("");
+  const [prevClearToken, setPrevClearToken] = useState(clearToken);
+  if (prevClearToken !== clearToken) {
+    setPrevClearToken(clearToken);
+    if (clearToken > 0 && text.length > 0) setText("");
+  }
   const query = useDeferredValue(text.trim());
   return (
     <>

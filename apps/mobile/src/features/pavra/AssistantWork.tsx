@@ -193,9 +193,9 @@ function AssistantWorkSheetBody({
   const [stopConfirmBase, setStopConfirmBase] = useState<string | null>(null);
   const [busyConfirm, setBusyConfirm] = useState(false);
   const [busyDecision, setBusyDecision] = useState<"accept" | "dismiss" | null>(null);
-  const [busyRoutineAction, setBusyRoutineAction] = useState<"pause" | "resume" | "remove" | null>(
-    null,
-  );
+  const [busyRoutineAction, setBusyRoutineAction] = useState<
+    "pause" | "resume" | "remove" | "runNow" | null
+  >(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const inFlight = useRef(false);
@@ -458,7 +458,7 @@ function AssistantWorkSheetBody({
     }
   };
 
-  const handleRoutineAction = async (action: "pause" | "resume" | "remove") => {
+  const handleRoutineAction = async (action: "pause" | "resume" | "remove" | "runNow") => {
     if (inFlight.current || view.kind !== "detail" || !activeRoutine || !snapshot) return;
     const liveCanUpdateRoutine =
       routinesSupported &&
@@ -473,6 +473,9 @@ function AssistantWorkSheetBody({
         machines,
       })
     ) {
+      return;
+    }
+    if (action === "runNow" && (archived || activeRoutine.paused)) {
       return;
     }
     if (
@@ -778,6 +781,9 @@ function AssistantWorkSheetBody({
             }}
             onPause={() => void handleRoutineAction("pause")}
             onResume={() => void handleRoutineAction("resume")}
+            onRunNow={
+              session.museSupported === true ? () => void handleRoutineAction("runNow") : undefined
+            }
             onRequestStop={() => {
               setSubmitError(null);
               setStopConfirmBase(routineSignature(activeRoutine));

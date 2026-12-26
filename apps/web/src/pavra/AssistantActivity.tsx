@@ -33,7 +33,6 @@ import type {
 } from "@t3tools/contracts/pavraWorkspace";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
-import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
@@ -53,12 +52,10 @@ import {
   HistoryIcon,
   Link2Icon,
   MonitorIcon,
-  NotebookTextIcon,
   PencilIcon,
   PlusIcon,
   RepeatIcon,
   ServerIcon,
-  SlidersHorizontalIcon,
   SquareCheckBigIcon,
   UserRoundCogIcon,
 } from "lucide-react";
@@ -167,7 +164,6 @@ function ActivityDialogView({
   const localStatus = chatActivityLabel(useThreadShell(session.threadRef), m);
   const copy = pavraWorkspaceCopy(m);
   const acopy = pavraActivityCopy(m);
-  const jcopy = pavraJournalCopy(m);
   const pcopy = pavraProactiveCopy(m);
   const taskCopy = pavraTaskCopy(m);
   const tcopy = pavraTrackingCopy(m);

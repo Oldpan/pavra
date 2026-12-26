@@ -1,0 +1,480 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import {
+  PAVRA_IDENTITY_FILE_MAX_CHARS,
+  type PavraIdentityFileDetail,
+  type PavraIdentityFileName,
+  type PavraIdentityFileSummary,
+} from "@t3tools/contracts/pavraMemory";
+import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useGT, useMessages } from "gt-react-native";
+import { useEffect, useEffectEvent, useState } from "react";
+import { Pressable, View } from "react-native";
+
+import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { projectEnvironment } from "../../state/projects";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
+import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+const SOUL_FILENAME = "SOUL.md" as const;
+const MEMORY_FILENAME = "MEMORY.md" as const;
+
+interface IdentityEditorState {
+  readonly file: PavraIdentityFileDetail;
+  readonly draft: string;
+  readonly conflict: boolean;
+}
+
+export function AssistantIdentityFilesPanel({
+  session,
+  sideTitle,
+  onEditIdentity,
+  onOpenPreferences,
+  onOpenMemory,
+}: {
+  readonly session: AssistantSession;
+  readonly sideTitle: string | null;
+  readonly onEditIdentity: () => void;
+  readonly onOpenPreferences?: () => void;
+  readonly onOpenMemory?: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const aCopy = pavraActivityCopy(m);
+  const jCopy = pavraJournalCopy(m);
+  const tCopy = pavraTrackingCopy(m);
+  const pCopy = pavraProactiveCopy(m);
+  const theme = usePersonalChatTheme();
+  const format = useMessageTimeFormatter();
+  const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
+  const allowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  const canInspectIdentityFiles =
+    isMainChat && allowed && session.museSupported === true && session.memorySupported === true;
+
+  const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
+
+  const [busy, setBusy] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [loadState, setLoadState] = useState<{
+    readonly key: string;
+    readonly files: readonly PavraIdentityFileSummary[];
+  }>({ key: "", files: [] });
+  const [editing, setEditing] = useState<IdentityEditorState | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${reloadTick}`;
+  const loading = canInspectIdentityFiles && loadState.key !== fetchKey;
+  const files = loadState.files;
+
+  const fetchIdentityFiles = useEffectEvent((key: string, isActive: () => boolean) => {
+    void runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "listIdentityFiles",
+        threadId: session.threadRef.threadId,
+      },
+    }).then((outcome) => {
+      if (!isActive()) return;
+      if (outcome._tag === "Success") {
+        const value = outcome.value;
+        if (value.kind === "identityFiles") {
+          setLoadState({ key, files: value.files });
+          return;
+        }
+      }
+      setLoadState((prev) => ({ key, files: prev.files }));
+    });
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch standing identity file metadata when Identity view mounts or reloads.
+  useEffect(() => {
+    if (!canInspectIdentityFiles) return;
+    let active = true;
+    fetchIdentityFiles(fetchKey, () => active);
+    return () => {
+      active = false;
+    };
+  }, [canInspectIdentityFiles, fetchKey]);
+
+  const openIdentityFile = async (fileName: PavraIdentityFileName) => {
+    if (!canInspectIdentityFiles || busy) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "readIdentityFile",
+        threadId: session.threadRef.threadId,
+        fileName,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "identityFile") {
+      setStatusNotice(null);
+      setEditing({
+        file: outcome.value.file,
+        draft: outcome.value.file.content,
+        conflict: false,
+      });
+    } else {
+      Dialog.alert(copy.loadError);
+    }
+  };
+
+  const saveIdentityFile = async () => {
+    if (!editing || busy) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "saveIdentityFile",
+        threadId: session.threadRef.threadId,
+        fileName: editing.file.fileName,
+        baseRevision: editing.file.revision,
+        content: editing.draft,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {
+      if (outcome.value.conflict) {
+        setEditing({ ...editing, file: outcome.value.file, conflict: true });
+        return;
+      }
+      setEditing(null);
+      setReloadTick((n) => n + 1);
+      setStatusNotice(pCopy.identitySaveSuccess);
+    } else {
+      Dialog.alert(copy.saveError);
+    }
+  };
+
+  const soulSummary = files.find((item) => item.fileName === "SOUL.md");
+  const memorySummary = files.find((item) => item.fileName === "MEMORY.md");
+  const secondaryFiles = files.filter(
+    (item) => item.fileName !== "SOUL.md" && item.fileName !== "MEMORY.md",
+  );
+
+  return (
+    <View className="gap-4">
+      {statusNotice ? (
+        <View
+          className="rounded-xl border px-3 py-2"
+          style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+        >
+          <Text className="text-xs font-t3-medium text-foreground">{statusNotice}</Text>
+        </View>
+      ) : null}
+
+      {canInspectIdentityFiles ? (
+        <View className="gap-2.5">
+          {/* Muse 16.1 Crimson SOUL Card */}
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={() => void openIdentityFile("SOUL.md")}
+            className="gap-2 rounded-2xl border p-4 active:opacity-75"
+            style={{
+              borderColor: "rgba(225, 29, 72, 0.38)",
+              backgroundColor: "rgba(225, 29, 72, 0.08)",
+            }}
+          >
+            <View className="flex-row flex-wrap items-center justify-between gap-2">
+              <View className="flex-row items-center gap-1.5">
+                <SymbolView name="exclamationmark.shield.fill" size={16} tintColor="#e11d48" />
+                <Text className="font-t3-semibold text-sm" style={{ color: "#e11d48" }}>
+                  {pCopy.identitySoulTitle}
+                </Text>
+              </View>
+              <View
+                className="rounded-full border px-2 py-0.5"
+                style={{
+                  borderColor: "rgba(225, 29, 72, 0.45)",
+                  backgroundColor: "rgba(225, 29, 72, 0.14)",
+                }}
+              >
+                <Text className="font-t3-bold text-2xs" style={{ color: "#e11d48" }}>
+                  {pCopy.accessWithCare}
+                </Text>
+              </View>
+            </View>
+            <Text className="text-xs leading-relaxed text-foreground-secondary">
+              {pCopy.identitySoulDesc}
+            </Text>
+            <Text className="text-2xs text-foreground-muted tabular-nums">
+              {soulSummary?.exists
+                ? `${SOUL_FILENAME} · ${gt`${{ count: soulSummary.lineCount }} lines`}`
+                : SOUL_FILENAME}
+            </Text>
+          </Pressable>
+
+          {/* Muse 16.1 Indigo MEMORY Card */}
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={() => void openIdentityFile("MEMORY.md")}
+            className="gap-2 rounded-2xl border p-4 active:opacity-75"
+            style={{
+              borderColor: "rgba(79, 70, 229, 0.38)",
+              backgroundColor: "rgba(79, 70, 229, 0.08)",
+            }}
+          >
+            <View className="flex-row flex-wrap items-center justify-between gap-2">
+              <View className="flex-row items-center gap-1.5">
+                <SymbolView name="brain" size={16} tintColor="#4f46e5" />
+                <Text className="font-t3-semibold text-sm" style={{ color: "#4f46e5" }}>
+                  {pCopy.identityMemoryTitle}
+                </Text>
+              </View>
+              <View
+                className="rounded-full border px-2 py-0.5"
+                style={{
+                  borderColor: "rgba(79, 70, 229, 0.45)",
+                  backgroundColor: "rgba(79, 70, 229, 0.14)",
+                }}
+              >
+                <Text className="font-t3-bold text-2xs" style={{ color: "#4f46e5" }}>
+                  {pCopy.accessWithCare}
+                </Text>
+              </View>
+            </View>
+            <Text className="text-xs leading-relaxed text-foreground-secondary">
+              {pCopy.identityMemoryDesc}
+            </Text>
+            <Text className="text-2xs text-foreground-muted tabular-nums">
+              {memorySummary?.exists
+                ? `${MEMORY_FILENAME} · ${gt`${{ count: memorySummary.lineCount }} lines`}`
+                : MEMORY_FILENAME}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {canInspectIdentityFiles ? (
+        <View className="gap-2">
+          <Text
+            accessibilityRole="header"
+            className="font-t3-semibold text-xs text-foreground-muted"
+          >
+            {pCopy.identityFilesTitle}
+          </Text>
+          {loading && files.length === 0 ? (
+            <Text className="py-2 text-xs text-foreground-muted">{gt`Loading…`}</Text>
+          ) : (
+            <View
+              className="overflow-hidden rounded-2xl border"
+              style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+            >
+              {secondaryFiles.map((file, index) => (
+                <Pressable
+                  key={file.fileName}
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={() => void openIdentityFile(file.fileName)}
+                  className="min-h-12 flex-row items-center gap-3 px-3.5 py-2.5 active:opacity-70"
+                  style={
+                    index > 0
+                      ? { borderTopWidth: 1, borderTopColor: theme.controlBorder }
+                      : undefined
+                  }
+                >
+                  <SymbolView
+                    name="doc.text"
+                    size={18}
+                    tintColorClassName="accent-foreground-secondary"
+                  />
+                  <View className="min-w-0 flex-1 gap-0.5">
+                    <Text numberOfLines={1} className="font-t3-medium text-sm text-foreground">
+                      {file.fileName}
+                    </Text>
+                    <Text className="text-xs text-foreground-muted tabular-nums">
+                      {[
+                        file.exists ? gt`${{ count: file.lineCount }} lines` : gt`Not created yet`,
+                        file.updatedAt ? format(file.updatedAt) : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Text>
+                  </View>
+                  <SymbolView
+                    name="chevron.right"
+                    size={13}
+                    tintColorClassName="accent-foreground-muted"
+                  />
+                </Pressable>
+              ))}
+            </View>
+          )}
+        </View>
+      ) : null}
+
+      <View className="gap-2">
+        <IdentityLinkRow
+          icon="pencil"
+          title={sideTitle ? aCopy.manageChat : tCopy.editIdentity}
+          subtitle={sideTitle ?? (session.workspace.preferences.trim() || copy.preferencesHint)}
+          onPress={onEditIdentity}
+        />
+        {session.journalSupported && onOpenPreferences ? (
+          <IdentityLinkRow
+            icon="slider.horizontal.3"
+            title={tCopy.preferences}
+            subtitle={jCopy.quietHint}
+            onPress={onOpenPreferences}
+          />
+        ) : null}
+        {session.journalSupported && onOpenMemory ? (
+          <IdentityLinkRow
+            icon="text.alignleft"
+            title={tCopy.memory}
+            subtitle={`${jCopy.notes} · ${jCopy.shared}`}
+            onPress={onOpenMemory}
+          />
+        ) : null}
+      </View>
+
+      {editing ? (
+        <Sheet
+          title={editing.file.fileName}
+          dismissDisabled={busy}
+          onClose={() => setEditing(null)}
+          androidInitiallyExpanded
+        >
+          <SheetScrollView
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+            contentContainerStyle={{
+              paddingHorizontal: 18,
+              paddingTop: 14,
+              paddingBottom: 28,
+              gap: 14,
+            }}
+          >
+            {editing.file.fileName === "SOUL.md" || editing.file.fileName === "MEMORY.md" ? (
+              <View className="flex-row items-center gap-2">
+                <Text
+                  className="font-t3-bold text-xs"
+                  style={{
+                    color: editing.file.fileName === "SOUL.md" ? "#e11d48" : "#4f46e5",
+                  }}
+                >
+                  {pCopy.accessWithCare}
+                </Text>
+                <Text className="min-w-0 flex-1 text-xs text-foreground-secondary">
+                  {editing.file.fileName === "SOUL.md"
+                    ? pCopy.identitySoulDesc
+                    : pCopy.identityMemoryDesc}
+                </Text>
+              </View>
+            ) : null}
+
+            {editing.conflict ? (
+              <View
+                className="flex-row items-center justify-between gap-2 rounded-xl border p-3"
+                style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+              >
+                <Text
+                  accessibilityRole="alert"
+                  className="min-w-0 flex-1 text-xs text-warning-foreground"
+                >
+                  {pCopy.identityConflictWarning}
+                </Text>
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  disabled={busy}
+                  label={copy.reload}
+                  onPress={() =>
+                    setEditing({
+                      file: editing.file,
+                      draft: editing.file.content,
+                      conflict: false,
+                    })
+                  }
+                />
+              </View>
+            ) : null}
+
+            <AppTextInput
+              multiline
+              maxLength={PAVRA_IDENTITY_FILE_MAX_CHARS}
+              editable={!busy}
+              accessibilityLabel={editing.file.fileName}
+              value={editing.draft}
+              onChangeText={(draft) => setEditing({ ...editing, draft })}
+              textAlignVertical="top"
+              className="min-h-60 rounded-xl border p-3 text-sm leading-relaxed text-foreground"
+              style={{ borderColor: theme.controlBorder }}
+            />
+
+            <Text className="text-right text-xs text-foreground-muted tabular-nums">
+              {`${editing.draft.length} / ${PAVRA_IDENTITY_FILE_MAX_CHARS}`}
+            </Text>
+
+            <View className="flex-row flex-wrap justify-end gap-2">
+              <Button
+                tone="secondary"
+                disabled={busy}
+                label={copy.cancel}
+                onPress={() => setEditing(null)}
+              />
+              <Button
+                tone="contrast"
+                loading={busy}
+                disabled={busy || editing.conflict}
+                label={copy.save}
+                onPress={() => void saveIdentityFile()}
+              />
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </View>
+  );
+}
+
+function IdentityLinkRow({
+  icon,
+  title,
+  subtitle,
+  onPress,
+}: {
+  readonly icon: AppSymbolName;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly onPress: () => void;
+}) {
+  const theme = usePersonalChatTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={onPress}
+      className="min-h-14 flex-row items-center gap-3 rounded-2xl border px-3.5 py-3 active:opacity-70"
+      style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+    >
+      <SymbolView name={icon} size={18} tintColorClassName="accent-foreground-secondary" />
+      <View className="min-w-0 flex-1 gap-0.5">
+        <Text numberOfLines={1} className="font-t3-medium text-sm text-foreground">
+          {title}
+        </Text>
+        <Text numberOfLines={2} className="text-xs text-foreground-secondary">
+          {subtitle}
+        </Text>
+      </View>
+      <SymbolView name="chevron.right" size={13} tintColorClassName="accent-foreground-muted" />
+    </Pressable>
+  );
+}

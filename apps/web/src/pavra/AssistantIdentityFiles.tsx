@@ -22,7 +22,7 @@ import {
   ShieldAlertIcon,
   SlidersHorizontalIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -39,6 +39,9 @@ import { Textarea } from "~/components/ui/textarea";
 import { toastManager } from "~/components/ui/toast";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
+
+const SOUL_FILENAME = "SOUL.md" as const;
+const MEMORY_FILENAME = "MEMORY.md" as const;
 
 interface IdentityEditorState {
   readonly file: PavraIdentityFileDetail;
@@ -82,44 +85,48 @@ export function AssistantIdentityView({
   const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
     reportFailure: false,
   });
-  const runCommandRef = useRef(runCommand);
-  runCommandRef.current = runCommand;
 
-  const [files, setFiles] = useState<readonly PavraIdentityFileSummary[]>([]);
-  const [loading, setLoading] = useState(canInspectIdentityFiles);
   const [busy, setBusy] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+  const [loadState, setLoadState] = useState<{
+    readonly key: string;
+    readonly files: readonly PavraIdentityFileSummary[];
+  }>({ key: "", files: [] });
   const [editing, setEditing] = useState<IdentityEditorState | null>(null);
+
+  const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${reloadTick}`;
+  const loading = canInspectIdentityFiles && loadState.key !== fetchKey;
+  const files = loadState.files;
+
+  const fetchIdentityFiles = useEffectEvent((key: string, isActive: () => boolean) => {
+    void runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "listIdentityFiles",
+        threadId: session.threadRef.threadId,
+      },
+    }).then((outcome) => {
+      if (!isActive()) return;
+      if (outcome._tag === "Success") {
+        const value = outcome.value;
+        if (value.kind === "identityFiles") {
+          setLoadState({ key, files: value.files });
+          return;
+        }
+      }
+      setLoadState((prev) => ({ key, files: prev.files }));
+    });
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch standing identity file metadata when Identity view mounts or reloads.
   useEffect(() => {
     if (!canInspectIdentityFiles) return;
     let active = true;
-    setLoading(true);
-    void runCommandRef
-      .current({
-        environmentId: session.threadRef.environmentId,
-        input: {
-          action: "listIdentityFiles",
-          threadId: session.threadRef.threadId,
-        },
-      })
-      .then((outcome) => {
-        if (!active) return;
-        setLoading(false);
-        if (outcome._tag === "Success" && outcome.value.kind === "identityFiles") {
-          setFiles(outcome.value.files);
-        }
-      });
+    fetchIdentityFiles(fetchKey, () => active);
     return () => {
       active = false;
     };
-  }, [
-    canInspectIdentityFiles,
-    reloadTick,
-    session.threadRef.environmentId,
-    session.threadRef.threadId,
-  ]);
+  }, [canInspectIdentityFiles, fetchKey]);
 
   const openIdentityFile = async (fileName: PavraIdentityFileName) => {
     if (!canInspectIdentityFiles || busy) return;
@@ -185,17 +192,14 @@ export function AssistantIdentityView({
             type="button"
             disabled={busy}
             onClick={() => void openIdentityFile("SOUL.md")}
-            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-rose-500/35 bg-rose-500/8 p-3.5 text-start outline-none transition-colors hover:bg-rose-500/12 focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-destructive/35 bg-destructive/8 p-3.5 text-start outline-none transition-colors hover:bg-destructive/12 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-rose-700 dark:text-rose-300">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-destructive-foreground">
                 <FlameIcon aria-hidden className="size-4 shrink-0" />
                 {pcopy.identitySoulTitle}
               </span>
-              <Badge
-                size="sm"
-                className="border-rose-500/40 bg-rose-500/15 text-2xs font-semibold tracking-wider text-rose-700 dark:text-rose-200"
-              >
+              <Badge size="sm" variant="error">
                 <ShieldAlertIcon aria-hidden className="size-3" />
                 {pcopy.accessWithCare}
               </Badge>
@@ -204,7 +208,9 @@ export function AssistantIdentityView({
               {pcopy.identitySoulDesc}
             </p>
             <span className="mt-auto text-2xs text-muted-foreground tabular-nums">
-              SOUL.md{soulSummary?.exists ? ` · ${soulSummary.lineCount} lines` : ""}
+              {soulSummary?.exists
+                ? `${SOUL_FILENAME} · ${gt`${{ count: soulSummary.lineCount }} lines`}`
+                : SOUL_FILENAME}
             </span>
           </button>
 
@@ -212,17 +218,14 @@ export function AssistantIdentityView({
             type="button"
             disabled={busy}
             onClick={() => void openIdentityFile("MEMORY.md")}
-            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-indigo-500/35 bg-indigo-500/8 p-3.5 text-start outline-none transition-colors hover:bg-indigo-500/12 focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex cursor-pointer flex-col gap-2 rounded-2xl border border-info/35 bg-info/8 p-3.5 text-start outline-none transition-colors hover:bg-info/12 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-indigo-700 dark:text-indigo-300">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold tracking-tight text-info-foreground">
                 <BrainIcon aria-hidden className="size-4 shrink-0" />
                 {pcopy.identityMemoryTitle}
               </span>
-              <Badge
-                size="sm"
-                className="border-indigo-500/40 bg-indigo-500/15 text-2xs font-semibold tracking-wider text-indigo-700 dark:text-indigo-200"
-              >
+              <Badge size="sm" variant="info">
                 <ShieldAlertIcon aria-hidden className="size-3" />
                 {pcopy.accessWithCare}
               </Badge>
@@ -231,7 +234,9 @@ export function AssistantIdentityView({
               {pcopy.identityMemoryDesc}
             </p>
             <span className="mt-auto text-2xs text-muted-foreground tabular-nums">
-              MEMORY.md{memorySummary?.exists ? ` · ${memorySummary.lineCount} lines` : ""}
+              {memorySummary?.exists
+                ? `${MEMORY_FILENAME} · ${gt`${{ count: memorySummary.lineCount }} lines`}`
+                : MEMORY_FILENAME}
             </span>
           </button>
         </div>
@@ -260,7 +265,11 @@ export function AssistantIdentityView({
                         {file.fileName}
                       </span>
                       <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground tabular-nums">
-                        <span>{file.exists ? `${file.lineCount} lines` : gt`Not created yet`}</span>
+                        <span>
+                          {file.exists
+                            ? gt`${{ count: file.lineCount }} lines`
+                            : gt`Not created yet`}
+                        </span>
                         {file.updatedAt && (
                           <TimelineRowTimestamp
                             alwaysVisible

@@ -1,0 +1,626 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
+import type { PavraLibraryFileEntry } from "@t3tools/contracts/pavraMemory";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
+import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
+import { useGT, useMessages } from "gt-react-native";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { Pressable, View } from "react-native";
+
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import { Menu } from "../../components/ui/Menu";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { projectEnvironment } from "../../state/projects";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
+import { usePersonalChatTheme } from "./PersonalChatTheme";
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function joinLibraryPath(dir: string, name: string): string {
+  const cleanName = name.trim().replace(/^\/+|\/+$/gu, "");
+  return dir ? `${dir}/${cleanName}` : cleanName;
+}
+
+function parentLibraryDir(dir: string): string {
+  const idx = dir.lastIndexOf("/");
+  return idx === -1 ? "" : dir.slice(0, idx);
+}
+
+interface OpenedLibraryFile {
+  readonly path: string;
+  readonly content: string;
+  readonly draft: string;
+  readonly revision: string;
+  readonly readOnly: boolean;
+  readonly truncated: boolean;
+  readonly editing: boolean;
+  readonly conflict: boolean;
+}
+
+export function AssistantLibraryBrowser({ session }: { readonly session: AssistantSession }) {
+  const allowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  if (!allowed || !session.museSupported || !session.memorySupported) {
+    return null;
+  }
+  return <AuthorizedMobileLibraryBrowser session={session} />;
+}
+
+function AuthorizedMobileLibraryBrowser({ session }: { readonly session: AssistantSession }) {
+  const gt = useGT();
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
+  const theme = usePersonalChatTheme();
+  const format = useMessageTimeFormatter();
+  const runCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
+
+  const [dir, setDir] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [loadState, setLoadState] = useState<{
+    readonly key: string;
+    readonly entries: readonly PavraLibraryFileEntry[];
+    readonly failed: boolean;
+  }>({ key: "", entries: [], failed: false });
+
+  const [openedFile, setOpenedFile] = useState<OpenedLibraryFile | null>(null);
+  const [creatingKind, setCreatingKind] = useState<"file" | "folder" | null>(null);
+  const [createName, setCreateName] = useState("");
+  const [renamingEntry, setRenamingEntry] = useState<PavraLibraryFileEntry | null>(null);
+  const [renameTarget, setRenameTarget] = useState("");
+
+  const requestSeqRef = useRef(0);
+  const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${dir}:${reloadTick}`;
+  const loading = loadState.key !== fetchKey;
+  const loadFailed = !loading && loadState.failed;
+  const entries = loadState.entries;
+
+  const fetchDirectory = useEffectEvent((key: string, currentDir: string, seq: number) => {
+    void runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "listLibraryFiles",
+        threadId: session.threadRef.threadId,
+        ...(currentDir ? { subpath: currentDir } : {}),
+        limit: 200,
+      },
+    }).then((outcome) => {
+      if (requestSeqRef.current !== seq) return;
+      if (outcome._tag === "Success") {
+        const value = outcome.value;
+        if (value.kind === "libraryFiles") {
+          setLoadState({ key, entries: value.entries, failed: false });
+          return;
+        }
+      }
+      setLoadState((prev) => ({ key, entries: prev.entries, failed: true }));
+    });
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch directory contents when navigating directories or refreshing.
+  useEffect(() => {
+    const seq = ++requestSeqRef.current;
+    fetchDirectory(fetchKey, dir, seq);
+  }, [dir, fetchKey]);
+
+  const refresh = () => setReloadTick((n) => n + 1);
+
+  const openEntry = async (entry: PavraLibraryFileEntry) => {
+    if (busy) return;
+    if (entry.kind === "directory") {
+      setDir(entry.path);
+      return;
+    }
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "readLibraryFile",
+        threadId: session.threadRef.threadId,
+        path: entry.path,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+      setOpenedFile({
+        path: outcome.value.path,
+        content: outcome.value.content,
+        draft: outcome.value.content,
+        revision: outcome.value.revision,
+        readOnly: entry.readOnly === true || outcome.value.truncated,
+        truncated: outcome.value.truncated,
+        editing: false,
+        conflict: false,
+      });
+    } else {
+      Dialog.alert(copy.loadError);
+    }
+  };
+
+  const handleSaveOpenedFile = async () => {
+    if (!openedFile || busy || openedFile.readOnly) return;
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "writeLibraryFile",
+        threadId: session.threadRef.threadId,
+        path: openedFile.path,
+        baseRevision: openedFile.revision,
+        content: openedFile.draft,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "libraryFileSaved") {
+      if (outcome.value.conflict) {
+        setOpenedFile({ ...openedFile, conflict: true });
+        return;
+      }
+      setOpenedFile({
+        ...openedFile,
+        content: openedFile.draft,
+        revision: outcome.value.revision,
+        editing: false,
+        conflict: false,
+      });
+      refresh();
+    } else {
+      Dialog.alert(copy.saveError);
+    }
+  };
+
+  const handleCreate = async () => {
+    const trimmed = createName.trim();
+    if (!creatingKind || !trimmed || busy) return;
+    const targetPath = joinLibraryPath(dir, trimmed);
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input:
+        creatingKind === "folder"
+          ? {
+              action: "mkdirLibrary",
+              threadId: session.threadRef.threadId,
+              path: targetPath,
+            }
+          : {
+              action: "writeLibraryFile",
+              threadId: session.threadRef.threadId,
+              path: targetPath,
+              content: "",
+            },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success") {
+      setCreatingKind(null);
+      setCreateName("");
+      refresh();
+    } else {
+      Dialog.alert(copy.saveError);
+    }
+  };
+
+  const handleRename = async () => {
+    if (!renamingEntry || !renameTarget.trim() || busy) return;
+    const parent = parentLibraryDir(renamingEntry.path);
+    const toPath = joinLibraryPath(parent, renameTarget);
+    if (toPath === renamingEntry.path) {
+      setRenamingEntry(null);
+      return;
+    }
+    setBusy(true);
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "renameLibraryFile",
+        threadId: session.threadRef.threadId,
+        fromPath: renamingEntry.path,
+        toPath,
+      },
+    });
+    setBusy(false);
+    if (outcome._tag === "Success") {
+      setRenamingEntry(null);
+      setRenameTarget("");
+      refresh();
+    } else {
+      Dialog.alert(copy.saveError);
+    }
+  };
+
+  const confirmDelete = (entry: PavraLibraryFileEntry) => {
+    if (busy) return;
+    void Dialog.confirm({
+      title: pcopy.deleteFileConfirm,
+      message: entry.path,
+      confirmText: pcopy.deleteItem,
+      cancelText: copy.cancel,
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          setBusy(true);
+          const outcome = await runCommand({
+            environmentId: session.threadRef.environmentId,
+            input: {
+              action: "deleteLibraryFile",
+              threadId: session.threadRef.threadId,
+              path: entry.path,
+            },
+          });
+          setBusy(false);
+          if (outcome._tag === "Success") {
+            refresh();
+          } else {
+            Dialog.alert(copy.saveError);
+          }
+        })();
+      },
+    });
+  };
+
+  const segments = dir ? dir.split("/") : [];
+
+  return (
+    <View className="gap-3">
+      <View className="flex-row flex-wrap items-center justify-between gap-2">
+        <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1">
+          {dir ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Up one folder`}
+              onPress={() => setDir(parentLibraryDir(dir))}
+              className="h-9 w-9 items-center justify-center rounded-full active:opacity-60"
+            >
+              <SymbolView name="arrow.left" size={16} tintColorClassName="accent-foreground" />
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setDir("")}
+            className="rounded-lg px-2 py-1 active:opacity-60"
+          >
+            <Text className="font-t3-semibold text-xs text-foreground">
+              {pcopy.libraryAllFiles}
+            </Text>
+          </Pressable>
+          {segments.map((segment, index) => {
+            const pathUpTo = segments.slice(0, index + 1).join("/");
+            return (
+              <View key={pathUpTo} className="flex-row items-center gap-1">
+                <SymbolView
+                  name="chevron.right"
+                  size={10}
+                  tintColorClassName="accent-foreground-muted"
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setDir(pathUpTo)}
+                  className="rounded-lg px-1.5 py-1 active:opacity-60"
+                >
+                  <Text className="text-xs text-foreground-secondary">{segment}</Text>
+                </Pressable>
+              </View>
+            );
+          })}
+        </View>
+        <View className="flex-row items-center gap-1.5">
+          <Button
+            size="compact"
+            tone="secondary"
+            icon="folder.badge.plus"
+            label={pcopy.newFolder}
+            disabled={busy}
+            onPress={() => {
+              setCreateName("");
+              setCreatingKind("folder");
+            }}
+          />
+          <Button
+            size="compact"
+            tone="secondary"
+            icon="plus"
+            label={pcopy.newFile}
+            disabled={busy}
+            onPress={() => {
+              setCreateName("");
+              setCreatingKind("file");
+            }}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={copy.reload}
+            disabled={loading || busy}
+            onPress={refresh}
+            className="h-10 w-10 items-center justify-center rounded-full active:opacity-60"
+          >
+            <SymbolView
+              name="arrow.clockwise"
+              size={16}
+              tintColorClassName="accent-foreground-secondary"
+            />
+          </Pressable>
+        </View>
+      </View>
+
+      {loadFailed ? (
+        <View
+          className="flex-row items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5"
+          style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+        >
+          <Text accessibilityRole="alert" className="min-w-0 flex-1 text-sm text-danger-foreground">
+            {copy.loadError}
+          </Text>
+          <Button size="compact" label={copy.reload} onPress={refresh} />
+        </View>
+      ) : loading ? (
+        <Text className="py-6 text-center text-sm text-foreground-muted">{gt`Loading…`}</Text>
+      ) : entries.length === 0 ? (
+        <Text className="py-6 text-center text-sm text-foreground-muted">{copy.emptyFiles}</Text>
+      ) : (
+        <View className="divide-y divide-border-subtle">
+          {entries.map((entry) => (
+            <View key={entry.path} className="flex-row items-center gap-1 py-1">
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => void openEntry(entry)}
+                className="min-h-14 min-w-0 flex-1 flex-row items-center gap-3 py-1.5 active:opacity-60"
+              >
+                <SymbolView
+                  name={entry.kind === "directory" ? "folder" : "doc.text"}
+                  size={22}
+                  tintColorClassName="accent-foreground-secondary"
+                />
+                <View className="min-w-0 flex-1 gap-0.5">
+                  <View className="flex-row flex-wrap items-center gap-1.5">
+                    <Text numberOfLines={1} className="min-w-0 shrink font-t3-medium text-sm">
+                      {entry.name}
+                    </Text>
+                    {entry.readOnly ? (
+                      <View className="rounded-full bg-subtle px-2 py-0.5">
+                        <Text className="text-2xs text-foreground-muted">{gt`Read-only`}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text className="text-xs text-foreground-muted tabular-nums">
+                    {[
+                      entry.kind === "file" ? formatFileSize(entry.sizeBytes) : null,
+                      format(entry.updatedAt),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </Text>
+                </View>
+                <SymbolView
+                  name="chevron.right"
+                  size={13}
+                  tintColorClassName="accent-foreground-muted"
+                />
+              </Pressable>
+              {!entry.readOnly ? (
+                <Menu
+                  accessibilityLabel={entry.name}
+                  actions={[
+                    { id: "rename", title: pcopy.renameItem, image: "pencil" },
+                    {
+                      id: "delete",
+                      title: pcopy.deleteItem,
+                      image: "trash",
+                      attributes: { destructive: true },
+                    },
+                  ]}
+                  onPressAction={({ nativeEvent }) => {
+                    if (nativeEvent.event === "rename") {
+                      setRenamingEntry(entry);
+                      setRenameTarget(entry.name);
+                    } else if (nativeEvent.event === "delete") {
+                      confirmDelete(entry);
+                    }
+                  }}
+                >
+                  <View className="h-11 w-10 items-center justify-center">
+                    <SymbolView
+                      name="ellipsis"
+                      size={18}
+                      tintColorClassName="accent-foreground-secondary"
+                    />
+                  </View>
+                </Menu>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      )}
+
+      {openedFile ? (
+        <Sheet
+          title={openedFile.path}
+          dismissDisabled={busy}
+          onClose={() => setOpenedFile(null)}
+          androidInitiallyExpanded
+        >
+          <SheetScrollView
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+            contentContainerStyle={{
+              paddingHorizontal: 18,
+              paddingTop: 14,
+              paddingBottom: 28,
+              gap: 14,
+            }}
+          >
+            {openedFile.truncated ? (
+              <Text className="text-xs text-foreground-muted">
+                {gt`File preview is truncated to the first 64 KB and opened read-only.`}
+              </Text>
+            ) : null}
+            {openedFile.conflict ? (
+              <Text accessibilityRole="alert" className="text-xs text-warning-foreground">
+                {pcopy.identityConflictWarning}
+              </Text>
+            ) : null}
+            {openedFile.editing ? (
+              <AppTextInput
+                multiline
+                editable={!busy}
+                accessibilityLabel={openedFile.path}
+                value={openedFile.draft}
+                onChangeText={(draft) => setOpenedFile({ ...openedFile, draft, conflict: false })}
+                textAlignVertical="top"
+                className="min-h-60 rounded-xl border p-3 text-xs leading-relaxed text-foreground"
+                style={{ borderColor: theme.controlBorder }}
+              />
+            ) : (
+              <View
+                className="rounded-xl border p-3"
+                style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+              >
+                <Text selectable className="text-xs leading-relaxed text-foreground">
+                  {openedFile.content || gt`(Empty file)`}
+                </Text>
+              </View>
+            )}
+            <View className="flex-row flex-wrap justify-end gap-2">
+              {openedFile.editing ? (
+                <>
+                  <Button
+                    tone="secondary"
+                    disabled={busy}
+                    label={copy.cancel}
+                    onPress={() =>
+                      setOpenedFile({
+                        ...openedFile,
+                        draft: openedFile.content,
+                        editing: false,
+                        conflict: false,
+                      })
+                    }
+                  />
+                  <Button
+                    tone="contrast"
+                    loading={busy}
+                    disabled={busy || openedFile.conflict}
+                    label={copy.save}
+                    onPress={() => void handleSaveOpenedFile()}
+                  />
+                </>
+              ) : (
+                <>
+                  <Button tone="secondary" label={copy.close} onPress={() => setOpenedFile(null)} />
+                  {!openedFile.readOnly ? (
+                    <Button
+                      tone="contrast"
+                      icon="pencil"
+                      label={pcopy.spaceEdit}
+                      onPress={() => setOpenedFile({ ...openedFile, editing: true })}
+                    />
+                  ) : null}
+                </>
+              )}
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+
+      {creatingKind ? (
+        <Sheet
+          title={creatingKind === "folder" ? pcopy.newFolder : pcopy.newFile}
+          dismissDisabled={busy}
+          onClose={() => setCreatingKind(null)}
+        >
+          <SheetScrollView
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+            contentContainerStyle={{
+              paddingHorizontal: 18,
+              paddingTop: 14,
+              paddingBottom: 24,
+              gap: 14,
+            }}
+          >
+            <AppTextInput
+              autoFocus
+              editable={!busy}
+              accessibilityLabel={copy.name}
+              placeholder={creatingKind === "folder" ? "notes" : "notes.md"}
+              value={createName}
+              onChangeText={setCreateName}
+              onSubmitEditing={() => void handleCreate()}
+            />
+            <View className="flex-row justify-end gap-2">
+              <Button
+                tone="secondary"
+                disabled={busy}
+                label={copy.cancel}
+                onPress={() => setCreatingKind(null)}
+              />
+              <Button
+                tone="contrast"
+                loading={busy}
+                disabled={busy || !createName.trim()}
+                label={copy.save}
+                onPress={() => void handleCreate()}
+              />
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+
+      {renamingEntry ? (
+        <Sheet
+          title={pcopy.renameItem}
+          dismissDisabled={busy}
+          onClose={() => setRenamingEntry(null)}
+        >
+          <SheetScrollView
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+            contentContainerStyle={{
+              paddingHorizontal: 18,
+              paddingTop: 14,
+              paddingBottom: 24,
+              gap: 14,
+            }}
+          >
+            <AppTextInput
+              autoFocus
+              editable={!busy}
+              accessibilityLabel={copy.name}
+              value={renameTarget}
+              onChangeText={setRenameTarget}
+              onSubmitEditing={() => void handleRename()}
+            />
+            <View className="flex-row justify-end gap-2">
+              <Button
+                tone="secondary"
+                disabled={busy}
+                label={copy.cancel}
+                onPress={() => setRenamingEntry(null)}
+              />
+              <Button
+                tone="contrast"
+                loading={busy}
+                disabled={busy || !renameTarget.trim()}
+                label={copy.save}
+                onPress={() => void handleRename()}
+              />
+            </View>
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </View>
+  );
+}

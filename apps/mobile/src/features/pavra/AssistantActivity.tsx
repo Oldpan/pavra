@@ -40,6 +40,7 @@ import type { ThreadListStatusInput } from "@t3tools/client-runtime/state/thread
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskCopy, pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy, staleDaysLabel } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkCopy } from "@t3tools/shared/pavra/workCopy";
@@ -72,6 +73,7 @@ import {
 } from "./AssistantActivity.logic";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { GoalProgressBadge } from "./AssistantGoals";
+import { AssistantIdentityFilesPanel } from "./AssistantIdentityFiles";
 import { matchingWorkOverview } from "./AssistantResults.logic";
 import { RoutineOutcomeBadge } from "./AssistantRoutineViews";
 import {
@@ -235,6 +237,7 @@ export function AssistantActivitySheet({
   const m = useMessages();
   const aCopy = pavraActivityCopy(m);
   const wCopy = pavraWorkspaceCopy(m);
+  const pCopy = pavraProactiveCopy(m);
   const tCopy = pavraTaskCopy(m);
   const trackCopy = pavraTrackingCopy(m);
   const workCopy = pavraWorkCopy(m);
@@ -281,8 +284,8 @@ export function AssistantActivitySheet({
   const rawTab: ActivitySheetTab = state.mode === "status" ? state.tab : "activity";
   const tab: ActivitySheetTab = hasEnhancedStatus
     ? resolveActivitySheetTab(rawTab, canViewMachines)
-    : rawTab === "upcoming"
-      ? "upcoming"
+    : rawTab === "upcoming" || rawTab === "approvals"
+      ? rawTab
       : "activity";
   const sheetTitle = showingProposal
     ? activeProposal.action === "track" || activeProposal.action === "createTracked"
@@ -291,7 +294,9 @@ export function AssistantActivitySheet({
     : tab === "machines"
       ? trackCopy.machines
       : tab === "profile"
-        ? trackCopy.profile
+        ? session.museSupported === true
+          ? pCopy.statusIdentityTab
+          : trackCopy.profile
         : aCopy.status;
 
   const openGoal = (goal: AssistantGoal) => {
@@ -481,7 +486,9 @@ export function AssistantActivitySheet({
                   ) : null}
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={trackCopy.profile}
+                    accessibilityLabel={
+                      session.museSupported === true ? pCopy.statusIdentityTab : trackCopy.profile
+                    }
                     onPress={() =>
                       onChangeState({ mode: "status", tab: "profile", proposalId: null })
                     }
@@ -497,7 +504,7 @@ export function AssistantActivitySheet({
                       tintColorClassName="accent-foreground-secondary"
                     />
                     <Text className="font-t3-medium text-sm text-foreground">
-                      {trackCopy.profile}
+                      {session.museSupported === true ? pCopy.statusIdentityTab : trackCopy.profile}
                     </Text>
                     <SymbolView
                       name="chevron.right"
@@ -514,22 +521,31 @@ export function AssistantActivitySheet({
               className="flex-row rounded-full p-1"
               style={{ backgroundColor: theme.controlFill }}
             >
-              {(["activity", "upcoming"] as const).map((item) => {
+              {(["activity", "approvals", "upcoming"] as const).map((item) => {
                 const selected = tab === item;
+                const approvalsCount = allProposals.length + routineProposals.length;
                 const count =
-                  item === "upcoming"
-                    ? data.upcoming.length +
-                      watches.length +
-                      routineItems.length +
-                      routineProposals.length
-                    : allProposals.length +
-                      routineProposals.length +
-                      failures.length +
-                      watchAlerts.length +
-                      data.attention.length +
-                      data.running.length +
-                      Number(!!localStatus);
-                const label = count > 0 ? `${aCopy[item]} · ${count}` : aCopy[item];
+                  item === "approvals"
+                    ? approvalsCount
+                    : item === "upcoming"
+                      ? data.upcoming.length +
+                        watches.length +
+                        routineItems.length +
+                        routineProposals.length
+                      : allProposals.length +
+                        routineProposals.length +
+                        failures.length +
+                        watchAlerts.length +
+                        data.attention.length +
+                        data.running.length +
+                        Number(!!localStatus);
+                const baseLabel =
+                  item === "approvals"
+                    ? pCopy.statusApprovalsTab
+                    : item === "activity"
+                      ? pCopy.statusActivityTab
+                      : aCopy.upcoming;
+                const label = count > 0 ? `${baseLabel} · ${count}` : baseLabel;
                 return (
                   <Pressable
                     key={item}
@@ -537,13 +553,13 @@ export function AssistantActivitySheet({
                     accessibilityState={{ selected }}
                     accessibilityLabel={label}
                     onPress={() => onChangeState({ mode: "status", tab: item, proposalId: null })}
-                    className="min-h-11 flex-1 items-center justify-center rounded-full px-2 active:opacity-60"
+                    className="min-h-11 flex-1 items-center justify-center rounded-full px-1.5 active:opacity-60"
                     style={{ backgroundColor: selected ? theme.userBubble : "transparent" }}
                   >
                     <Text
                       numberOfLines={1}
                       className={cn(
-                        "text-sm",
+                        "text-xs",
                         selected ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
                       )}
                     >
@@ -554,7 +570,130 @@ export function AssistantActivitySheet({
               })}
             </View>
 
-            {tab === "activity" ? (
+            {tab === "approvals" ? (
+              <View className="gap-4">
+                {routinesEnabled && routineProposals.length > 0 ? (
+                  <View className="gap-2">
+                    <SectionHeader title={workCopy.proposals} count={routineProposals.length} />
+                    {routineProposals.map((proposal) => (
+                      <RoutineProposalCompactRow
+                        key={proposal.id}
+                        proposal={proposal}
+                        archived={data.archived}
+                        nowMs={nowMs}
+                        onPress={() => {
+                          Keyboard.dismiss();
+                          openWork({ text: "", proposalId: proposal.id });
+                        }}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+
+                {allProposals.length > 0 ? (
+                  <View className="gap-2">
+                    <SectionHeader title={trackCopy.pending} count={allProposals.length} />
+                    {allProposals.map((proposal) => {
+                      const evaluated = evaluatePlanProposal(
+                        proposal,
+                        session.workspace,
+                        session.threadRef.threadId,
+                        data.archived,
+                        nowMs,
+                        tasksSupported,
+                      );
+                      const blocked = evaluated.blockReason !== null;
+                      const createdAt = format(proposal.createdAt);
+                      const actionText = aCopy.actions[proposal.action];
+                      return (
+                        <Pressable
+                          key={proposal.id}
+                          accessibilityRole="button"
+                          accessibilityLabel={[actionText, proposal.title, createdAt, aCopy.review]
+                            .filter(Boolean)
+                            .join(", ")}
+                          onPress={() =>
+                            onChangeState({
+                              mode: "status",
+                              tab: "approvals",
+                              proposalId: proposal.id,
+                            })
+                          }
+                          className="min-h-14 flex-row items-center gap-3 rounded-2xl border px-3.5 py-3 active:opacity-70"
+                          style={{
+                            backgroundColor: theme.controlFill,
+                            borderColor: theme.controlBorder,
+                          }}
+                        >
+                          <SymbolView
+                            name={blocked ? "exclamationmark.triangle" : "target"}
+                            size={19}
+                            tintColorClassName={
+                              blocked ? "accent-warning-foreground" : "accent-foreground-secondary"
+                            }
+                          />
+                          <View className="min-w-0 flex-1 gap-1">
+                            <View className="flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <Text
+                                className={cn(
+                                  "min-w-0 shrink font-t3-medium text-xs",
+                                  blocked ? "text-warning-foreground" : "text-foreground-secondary",
+                                )}
+                              >
+                                {actionText}
+                              </Text>
+                              <Text className="text-2xs text-foreground-muted tabular-nums">
+                                {createdAt}
+                              </Text>
+                            </View>
+                            <Text
+                              numberOfLines={2}
+                              className="font-t3-medium text-base text-foreground"
+                            >
+                              {proposal.title}
+                            </Text>
+                            {blocked ? (
+                              <Text numberOfLines={2} className="text-xs text-warning-foreground">
+                                {evaluated.blockReason === "archived" ? aCopy.locked : aCopy.stale}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <SymbolView
+                            name="chevron.right"
+                            size={13}
+                            tintColorClassName="accent-foreground-muted"
+                          />
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ) : null}
+
+                {tasksSupported && data.attention.length > 0 ? (
+                  <View className="gap-1">
+                    <SectionHeader title={trackCopy.machineIssues} count={data.attention.length} />
+                    {data.attention.map((task) => (
+                      <ActivityTaskRow
+                        key={task.id}
+                        task={task}
+                        time={task.updatedAt ? format(task.updatedAt) : null}
+                        onPress={() =>
+                          session.openSource({ kind: "task", taskId: task.id }, task.title)
+                        }
+                      />
+                    ))}
+                  </View>
+                ) : null}
+
+                {allProposals.length === 0 &&
+                routineProposals.length === 0 &&
+                data.attention.length === 0 ? (
+                  <Text className="py-6 text-center text-base leading-relaxed text-foreground-muted">
+                    {aCopy.emptyActivity}
+                  </Text>
+                ) : null}
+              </View>
+            ) : tab === "activity" ? (
               <View className="gap-5">
                 {localStatus ? (
                   <Button
@@ -1864,30 +2003,40 @@ function IdentityPreferencesPanel({
         ) : null}
       </View>
 
-      <View className="gap-2">
-        <ProfileActionRow
-          icon="pencil"
-          title={sideTitle ? aCopy.manageChat : trackCopy.editIdentity}
-          subtitle={sideTitle ? wCopy.newChatHint : wCopy.preferencesHint}
-          onPress={onEditIdentity}
+      {session.museSupported === true ? (
+        <AssistantIdentityFilesPanel
+          session={session}
+          sideTitle={sideTitle}
+          onEditIdentity={onEditIdentity}
+          onOpenPreferences={onOpenPreferences}
+          onOpenMemory={onOpenMemory}
         />
-        {session.journalSupported && onOpenPreferences ? (
+      ) : (
+        <View className="gap-2">
           <ProfileActionRow
-            icon="slider.horizontal.3"
-            title={trackCopy.preferences}
-            subtitle={jCopy.quietHint}
-            onPress={onOpenPreferences}
+            icon="pencil"
+            title={sideTitle ? aCopy.manageChat : trackCopy.editIdentity}
+            subtitle={sideTitle ? wCopy.newChatHint : wCopy.preferencesHint}
+            onPress={onEditIdentity}
           />
-        ) : null}
-        {session.journalSupported && onOpenMemory ? (
-          <ProfileActionRow
-            icon="brain"
-            title={trackCopy.memory}
-            subtitle={`${jCopy.notes} · ${jCopy.shared}`}
-            onPress={onOpenMemory}
-          />
-        ) : null}
-      </View>
+          {session.journalSupported && onOpenPreferences ? (
+            <ProfileActionRow
+              icon="slider.horizontal.3"
+              title={trackCopy.preferences}
+              subtitle={jCopy.quietHint}
+              onPress={onOpenPreferences}
+            />
+          ) : null}
+          {session.journalSupported && onOpenMemory ? (
+            <ProfileActionRow
+              icon="brain"
+              title={trackCopy.memory}
+              subtitle={`${jCopy.notes} · ${jCopy.shared}`}
+              onPress={onOpenMemory}
+            />
+          ) : null}
+        </View>
+      )}
     </View>
   );
 }

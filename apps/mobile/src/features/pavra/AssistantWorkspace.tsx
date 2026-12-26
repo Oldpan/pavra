@@ -39,6 +39,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { isPavraPersonalThread } from "@t3tools/contracts/pavraAssistant";
 import type { PavraWorkspaceChange } from "@t3tools/contracts/pavraWorkspace";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { useMessages } from "gt-react-native";
@@ -83,6 +84,7 @@ import { AssistantDrawer, AssistantEditor } from "./AssistantDrawer";
 import { AssistantGoalDetailSheet } from "./AssistantGoalDetail";
 import { GoalNotice } from "./AssistantGoals";
 import { AssistantPages } from "./AssistantPages";
+import { AssistantQuickSearchSheet } from "./AssistantQuickSearchSheet";
 import { PavraTaskSheet } from "./PavraTaskProgressCard";
 import { PersonalChatSearchBar } from "./PersonalChatSearchBar";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
@@ -130,7 +132,9 @@ const TAB_PILL_SPRING = {
 } as const;
 
 function PersonalWorkspace({ header, children, screen }: Props) {
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const focused = useIsFocused();
   const navigation = useNavigation();
   const keyboard = useKeyboardState((state) => state.isVisible);
@@ -187,32 +191,37 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const [openPreferencesNonce, setOpenPreferencesNonce] = useState(0);
   const [openMemoryNonce, setOpenMemoryNonce] = useState(0);
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const { ref: draft, insert } = useAssistantDraft();
   const hostCaps = pavraHostCapabilities(screen.serverConfig);
+  const museSupported = screen.serverConfig?.pavraMuse === true;
   const workspace =
     state._tag === "Success" && workspaceMatchesThread(state.value, threadId) ? state.value : null;
   const lastMarkedSeenRef = useRef<string | null>(null);
   const markSeenInFlightRef = useRef<string | null>(null);
+  const isMainChat = workspace !== null && threadId === workspace.mainThreadId;
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
-  const currentSideChatSeenMarker =
-    hostCaps.proactive &&
-    focused &&
-    currentSideChat &&
-    !currentSideChat.archived &&
-    currentSideChat.unread === true
-      ? `${threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
+  const currentChatSeenMarker =
+    hostCaps.proactive && focused && tab === "chat" && workspace
+      ? isMainChat
+        ? (workspace.mainUnreadCount ?? 0) > 0
+          ? `${threadId}:main:${workspace.mainUnreadCount ?? 0}:${workspace.revision}`
+          : null
+        : currentSideChat && !currentSideChat.archived && currentSideChat.unread === true
+          ? `${threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
+          : null
       : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread side chat seen on server once per activity timestamp, retrying cleanly if an RPC fails.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread main or side chat seen on server only while focused on the chat tab, retrying cleanly if an RPC fails.
   useEffect(() => {
-    if (!workspace || !currentSideChat || !currentSideChatSeenMarker) return;
+    if (!workspace || !currentChatSeenMarker) return;
     if (
-      lastMarkedSeenRef.current === currentSideChatSeenMarker ||
-      markSeenInFlightRef.current === currentSideChatSeenMarker
+      lastMarkedSeenRef.current === currentChatSeenMarker ||
+      markSeenInFlightRef.current === currentChatSeenMarker
     ) {
       return;
     }
     let cancelled = false;
-    markSeenInFlightRef.current = currentSideChatSeenMarker;
+    markSeenInFlightRef.current = currentChatSeenMarker;
     void update({
       environmentId,
       input: {
@@ -221,21 +230,31 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         change: {
           action: "markChatSeen",
           targetThreadId: threadId,
-          ...(currentSideChat.lastActivityAt ? { seenAt: currentSideChat.lastActivityAt } : {}),
+          ...(!isMainChat && currentSideChat?.lastActivityAt
+            ? { seenAt: currentSideChat.lastActivityAt }
+            : {}),
         },
       },
     }).then((outcome) => {
-      if (markSeenInFlightRef.current === currentSideChatSeenMarker) {
+      if (markSeenInFlightRef.current === currentChatSeenMarker) {
         markSeenInFlightRef.current = null;
       }
       if (!cancelled && outcome._tag === "Success") {
-        lastMarkedSeenRef.current = currentSideChatSeenMarker;
+        lastMarkedSeenRef.current = currentChatSeenMarker;
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [currentSideChat, currentSideChatSeenMarker, environmentId, threadId, update, workspace]);
+  }, [
+    currentChatSeenMarker,
+    currentSideChat,
+    environmentId,
+    isMainChat,
+    threadId,
+    update,
+    workspace,
+  ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear search highlight when switching threads or unmounting (PersonalWorkspace remounts per thread key).
   useEffect(() => {
@@ -279,8 +298,19 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setSelectedTask(null);
     setActivitySheet(null);
     setSelectedGoalId(null);
+    setQuickSearchOpen(false);
     setDrawer(null);
     setWork({ draft: draft ?? null });
+  };
+  const openQuickSearch = () => {
+    Keyboard.dismiss();
+    setDrawer(null);
+    edit(null);
+    setWork(null);
+    setSelectedTask(null);
+    setSelectedGoalId(null);
+    setActivitySheet(null);
+    setQuickSearchOpen(true);
   };
   const activeGoalId =
     hasTracking &&
@@ -309,6 +339,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setTab(next);
     if (next !== "feed") setOpenPreferencesNonce(0);
     if (next !== "library") setOpenMemoryNonce(0);
+    setQuickSearchOpen(false);
     setSelectedTask(null);
     setSelectedGoalId(null);
     setActivitySheet(null);
@@ -318,6 +349,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
       !drawer &&
       !editor &&
       !work &&
+      !quickSearchOpen &&
       !selectedTask &&
       !activeGoalId &&
       !resolvedActivitySheet,
@@ -352,6 +384,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     setWork(null);
     setDrawer(null);
     edit(null);
+    setQuickSearchOpen(false);
     setSelectedTask(null);
     setSelectedGoalId(null);
     setActivitySheet(null);
@@ -385,16 +418,20 @@ function PersonalWorkspace({ header, children, screen }: Props) {
       ? {
           ...baseActions,
           compactHeader: tab !== "chat",
+          openQuickSearch,
           openActivity: () => {
             Keyboard.dismiss();
             setDrawer(null);
             edit(null);
+            setQuickSearchOpen(false);
             setSelectedTask(null);
             setSelectedGoalId(null);
             setActivitySheet({ mode: "status", tab: "activity", proposalId: null });
           },
         }
-      : baseActions;
+      : baseActions
+        ? { ...baseActions, openQuickSearch }
+        : null;
   const session: AssistantSession | null = workspace
     ? {
         threadRef,
@@ -408,7 +445,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         journalSupported: screen.serverConfig?.pavraJournal === true && canUseJournal,
         proactiveSupported: hostCaps.proactive,
         memorySupported: hostCaps.memory,
+        museSupported,
         tasksSupported,
+        openQuickSearch,
         ...(hasTracking
           ? {
               openGoal: (id: string) => {
@@ -422,18 +461,24 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         openChat,
         edit,
         openSpace: (spaceId) => {
+          setQuickSearchOpen(false);
           setSelectedGoalId(null);
           setActivitySheet(null);
           setDrawer({ spaceId });
         },
         draft(text) {
+          if (!insert(text)) {
+            Dialog.alert(copy.discuss, copy.draftBusy);
+            return false;
+          }
           setDrawer(null);
           edit(null);
+          setQuickSearchOpen(false);
           setSelectedTask(null);
           setSelectedGoalId(null);
           setActivitySheet(null);
           show("chat");
-          if (!insert(text)) Dialog.alert(copy.discuss, copy.draftBusy);
+          return true;
         },
         openSource(source, query) {
           if (source.kind === "task") {
@@ -483,6 +528,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     workspace,
     journal: badgeJournal,
     threadId,
+    activeTab: tab,
   });
   const [tabBarInnerWidth, setTabBarInnerWidth] = useState(0);
   const activeTabIndex = assistantTabs.indexOf(tab);
@@ -611,7 +657,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
               pointerEvents={reading ? "none" : "auto"}
               importantForAccessibility={reading ? "no-hide-descendants" : "auto"}
             >
-              <AssistantDraftContext value={showTabs ? draft : null}>
+              <AssistantDraftContext value={session ? draft : null}>
                 <AssistantNameContext value={actions?.displayName}>{children}</AssistantNameContext>
               </AssistantDraftContext>
             </View>
@@ -674,7 +720,8 @@ function PersonalWorkspace({ header, children, screen }: Props) {
                   const color = selected ? foreground : timestampColor;
                   const hasUnreadDot =
                     !selected &&
-                    ((name === "feed" && tabBadges.feed) ||
+                    ((name === "chat" && tabBadges.chat) ||
+                      (name === "feed" && tabBadges.feed) ||
                       (name === "ideas" && tabBadges.ideas) ||
                       (name === "goals" && tabBadges.goals));
                   return (
@@ -682,7 +729,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
                       key={name}
                       accessibilityRole="tab"
                       accessibilityState={{ selected }}
-                      accessibilityLabel={copy[name]}
+                      accessibilityLabel={
+                        name === "chat" && hasUnreadDot ? pcopy.chatNewMessagesBadge : copy[name]
+                      }
                       className="min-h-[52px] flex-1 items-center justify-center active:opacity-60"
                       onPress={() => show(name)}
                     >
@@ -711,7 +760,13 @@ function PersonalWorkspace({ header, children, screen }: Props) {
           <AssistantDrawer
             session={session}
             initialSpaceId={drawer.spaceId}
-            visible={!editor && !selectedTask && !activeGoalId && !resolvedActivitySheet}
+            visible={
+              !editor &&
+              !quickSearchOpen &&
+              !selectedTask &&
+              !activeGoalId &&
+              !resolvedActivitySheet
+            }
             onClose={() => setDrawer(null)}
             onSettings={() => {
               setDrawer(null);
@@ -724,7 +779,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
             }
           />
         ) : null}
-        {session && focused && work && canWork ? (
+        {session && focused && quickSearchOpen ? (
+          <AssistantQuickSearchSheet session={session} onClose={() => setQuickSearchOpen(false)} />
+        ) : session && focused && work && canWork ? (
           <AssistantWorkSheet session={session} draft={work.draft} onClose={() => setWork(null)} />
         ) : session && focused && editor ? (
           <AssistantEditor editor={editor} session={session} onClose={() => edit(null)} />

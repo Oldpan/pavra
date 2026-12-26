@@ -28,7 +28,7 @@ import { pavraTaskCopy } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
-import { Keyboard, Pressable, View } from "react-native";
+import { Keyboard, Pressable, Share, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -508,6 +508,7 @@ function SpacePageSheetInner({
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
   const jCopy = pavraJournalCopy(messages);
+  const pCopy = pavraProactiveCopy(messages);
   const taskCopy = pavraTaskCopy(messages);
   const theme = usePersonalChatTheme();
   const format = useMessageTimeFormatter();
@@ -515,6 +516,15 @@ function SpacePageSheetInner({
   const state = useAtomValue(pageAtom);
   const retry = useAtomRefresh(pageAtom);
   const mutation = useSpacePageMutation(session, space.id);
+  const hasMemoryPermission = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  const canExportHtml =
+    session.museSupported === true && session.memorySupported === true && hasMemoryPermission;
+  const runMemoryCommand = useAtomCommand(projectEnvironment.pavraMemoryCommand, {
+    reportFailure: false,
+  });
+  const [exportingHtml, setExportingHtml] = useState(false);
   const [draft, setDraft] = useState<SpacePageDraft | null>(null);
   const [draftFailed, setDraftFailed] = useState(false);
   const [previewVersion, setPreviewVersion] = useState<number | null>(null);
@@ -543,6 +553,28 @@ function SpacePageSheetInner({
     const result = await mutation.run(key, revision, change);
     if (result.status === "failed") setFailedAction({ key, revision, change });
     return result;
+  };
+
+  const exportHtml = async () => {
+    if (!canExportHtml || !current || exportingHtml) return;
+    setExportingHtml(true);
+    const outcome = await runMemoryCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "exportSpaceHtml",
+        threadId: session.threadRef.threadId,
+        spaceId: space.id,
+      },
+    });
+    setExportingHtml(false);
+    if (outcome._tag === "Success" && outcome.value.kind === "spaceHtml") {
+      await Share.share({
+        title: outcome.value.filename,
+        message: outcome.value.html,
+      }).catch(() => {});
+    } else {
+      Dialog.alert(copy.loadError);
+    }
   };
 
   const openEditor = async () => {
@@ -677,9 +709,13 @@ function SpacePageSheetInner({
                     label={taskCopy.retry}
                     disabled={mutation.busy}
                     loading={mutation.busyKey === failedAction.key}
-                    onPress={() =>
-                      void runAction(failedAction.key, failedAction.revision, failedAction.change)
-                    }
+                    onPress={() => {
+                      if (failedAction.key === "openEditor") {
+                        void openEditor();
+                        return;
+                      }
+                      void runAction(failedAction.key, failedAction.revision, failedAction.change);
+                    }}
                   />
                 ) : null}
               </View>
@@ -700,11 +736,28 @@ function SpacePageSheetInner({
                 size="compact"
                 tone="secondary"
                 icon={page.editorArchived ? "archivebox" : "bubble.left"}
-                label={page.editorArchived ? jCopy.archivedEditor : jCopy.editor}
+                label={
+                  page.editorArchived
+                    ? jCopy.archivedEditor
+                    : session.museSupported === true
+                      ? pCopy.spaceChangeSomething
+                      : jCopy.editor
+                }
                 loading={mutation.busyKey === "openEditor"}
                 disabled={mutation.busy}
                 onPress={() => void openEditor()}
               />
+              {canExportHtml && current && !draft ? (
+                <Button
+                  size="compact"
+                  tone="secondary"
+                  icon="tray.and.arrow.down"
+                  label={pCopy.spaceDownloadHtml}
+                  loading={exportingHtml}
+                  disabled={mutation.busy || exportingHtml}
+                  onPress={() => void exportHtml()}
+                />
+              ) : null}
             </View>
 
             {draft && draftEval ? (
@@ -838,7 +891,7 @@ function SpacePageSheetInner({
                   >
                     <View className="flex-row flex-wrap items-baseline justify-between gap-2">
                       <Text accessibilityRole="header" className="font-t3-semibold text-base">
-                        {jCopy.proposal}
+                        {session.museSupported === true ? pCopy.spaceProposalBadge : jCopy.proposal}
                       </Text>
                       <Text className="text-xs text-foreground-muted tabular-nums">
                         {format(page.proposal.updatedAt)}
@@ -948,9 +1001,26 @@ function SpacePageSheetInner({
                         void mutation
                           .run("openEditor", page.revision, { action: "openEditor" })
                           .then((res) => {
-                            if (res.status !== "ok") return;
+                            if (res.status !== "ok") {
+                              if (res.status === "failed") {
+                                setFailedAction({
+                                  key: "openEditor",
+                                  revision: page.revision,
+                                  change: { action: "openEditor" },
+                                });
+                              }
+                              return;
+                            }
                             const target = resolveOpenEditorThreadId(res.page, space.id);
-                            if (target) finishToChat(target);
+                            if (target) {
+                              finishToChat(target);
+                            } else {
+                              setFailedAction({
+                                key: "openEditor",
+                                revision: page.revision,
+                                change: { action: "openEditor" },
+                              });
+                            }
                           });
                       }}
                     />

@@ -16,7 +16,7 @@ import {
   RefreshCwIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -94,11 +94,13 @@ function AuthorizedLibraryBrowser({
   });
 
   const [dir, setDir] = useState("");
-  const [entries, setEntries] = useState<readonly PavraLibraryFileEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+  const [loadState, setLoadState] = useState<{
+    readonly key: string;
+    readonly entries: readonly PavraLibraryFileEntry[];
+    readonly failed: boolean;
+  }>({ key: "", entries: [], failed: false });
 
   const [openedFile, setOpenedFile] = useState<OpenedLibraryFile | null>(null);
   const [creatingKind, setCreatingKind] = useState<"file" | "folder" | null>(null);
@@ -108,34 +110,38 @@ function AuthorizedLibraryBrowser({
   const [deletingEntry, setDeletingEntry] = useState<PavraLibraryFileEntry | null>(null);
 
   const requestSeqRef = useRef(0);
-  const runCommandRef = useRef(runCommand);
-  runCommandRef.current = runCommand;
+  const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${dir}:${reloadTick}`;
+  const loading = loadState.key !== fetchKey;
+  const loadFailed = !loading && loadState.failed;
+  const entries = loadState.entries;
+
+  const fetchDirectory = useEffectEvent((key: string, currentDir: string, seq: number) => {
+    void runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "listLibraryFiles",
+        threadId: session.threadRef.threadId,
+        ...(currentDir ? { subpath: currentDir } : {}),
+        limit: 200,
+      },
+    }).then((outcome) => {
+      if (requestSeqRef.current !== seq) return;
+      if (outcome._tag === "Success") {
+        const value = outcome.value;
+        if (value.kind === "libraryFiles") {
+          setLoadState({ key, entries: value.entries, failed: false });
+          return;
+        }
+      }
+      setLoadState((prev) => ({ key, entries: prev.entries, failed: true }));
+    });
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetch directory contents when navigating directories or refreshing.
   useEffect(() => {
     const seq = ++requestSeqRef.current;
-    setLoading(true);
-    setLoadFailed(false);
-    void runCommandRef
-      .current({
-        environmentId: session.threadRef.environmentId,
-        input: {
-          action: "listLibraryFiles",
-          threadId: session.threadRef.threadId,
-          ...(dir ? { subpath: dir } : {}),
-          limit: 200,
-        },
-      })
-      .then((outcome) => {
-        if (requestSeqRef.current !== seq) return;
-        setLoading(false);
-        if (outcome._tag === "Success" && outcome.value.kind === "libraryFiles") {
-          setEntries(outcome.value.entries);
-        } else {
-          setLoadFailed(true);
-        }
-      });
-  }, [dir, reloadTick, session.threadRef.environmentId, session.threadRef.threadId]);
+    fetchDirectory(fetchKey, dir, seq);
+  }, [dir, fetchKey]);
 
   const refresh = () => setReloadTick((n) => n + 1);
 
@@ -454,7 +460,9 @@ function AuthorizedLibraryBrowser({
         >
           <DialogPopup className="sm:max-w-2xl">
             <DialogHeader>
-              <DialogTitle className="truncate">{openedFile.path}</DialogTitle>
+              <DialogTitle>
+                <span className="block truncate">{openedFile.path}</span>
+              </DialogTitle>
               {openedFile.truncated && (
                 <DialogDescription>
                   {gt`File preview is truncated to the first 64 KB and opened read-only.`}
@@ -608,7 +616,9 @@ function AuthorizedLibraryBrowser({
           <DialogPopup className="sm:max-w-md">
             <DialogHeader>
               <DialogTitle>{pcopy.deleteFileConfirm}</DialogTitle>
-              <DialogDescription className="truncate">{deletingEntry.path}</DialogDescription>
+              <DialogDescription>
+                <span className="block truncate">{deletingEntry.path}</span>
+              </DialogDescription>
             </DialogHeader>
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setDeletingEntry(null)}>

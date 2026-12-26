@@ -41,6 +41,7 @@ import {
 } from "./AssistantJournal";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { AssistantGoals } from "./AssistantGoals";
+import { AssistantLibraryBrowser } from "./AssistantLibraryBrowser";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { AssistantMemorySection } from "./AssistantMemorySection";
 import { AssistantResults } from "./AssistantResults";
@@ -252,14 +253,7 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
                 accessibilityState={{ selected: false }}
                 onPress={() => {
                   void Haptics.selectionAsync();
-                  edit(
-                    starter.title
-                      ? {
-                          type: "goal",
-                          newsDraft: { title: starter.title, detail: starter.detail },
-                        }
-                      : { type: "goal" },
-                  );
+                  edit({ type: "goal", starterId: starter.id });
                 }}
                 className="min-h-11 items-center justify-center rounded-full border px-3.5 py-2 active:opacity-70"
                 style={{
@@ -284,6 +278,33 @@ function Goals({ session, tasks, tasksSupported }: PageProps) {
         </View>
       ) : null}
       <AssistantGoals session={session} tasksSupported={tasksSupported} tasks={tasks} />
+      {workspace.goals.length > 0 ? (
+        <View className="mt-3 gap-2 border-t border-border-subtle pt-4">
+          <Text className="font-t3-medium text-xs text-foreground-muted">
+            {pCopy.addAnotherGoal}
+          </Text>
+          <View className="flex-row flex-wrap gap-1.5">
+            {goalCategoryStarters.map((starter) => (
+              <Pressable
+                key={starter.id}
+                accessibilityRole="button"
+                accessibilityLabel={starter.label}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  edit({ type: "goal", starterId: starter.id });
+                }}
+                className="min-h-9 items-center justify-center rounded-full border px-3 py-1.5 active:opacity-70"
+                style={{
+                  backgroundColor: theme.controlFill,
+                  borderColor: theme.controlBorder,
+                }}
+              >
+                <Text className="font-t3-medium text-xs text-foreground">{starter.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ) : null}
       {tasksSupported && tasks.length ? (
         <View className="mt-3 border-t border-border-subtle pt-5">
           <Text accessibilityRole="header" className="mb-3 font-t3-semibold text-lg">
@@ -407,7 +428,12 @@ function Content({
   const format = useMessageTimeFormatter();
   if (tab === "library")
     return (
-      <AssistantLibrarySearch session={session} messages={messages} tasks={tasks}>
+      <AssistantLibrarySearch
+        session={session}
+        messages={messages}
+        tasks={tasks}
+        clearToken={openMemoryNonce}
+      >
         <Library
           files={files}
           messages={messages}
@@ -440,7 +466,7 @@ function Content({
   );
 }
 
-type LibrarySegment = "files" | "media" | "results";
+type LibrarySegment = "files" | "media" | "results" | "allFiles";
 
 function Library({
   files,
@@ -460,9 +486,14 @@ function Library({
   const gt = useGT();
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
+  const pCopy = pavraProactiveCopy(m);
   const tCopy = pavraTrackingCopy(m);
   const theme = usePersonalChatTheme();
   const hasResults = session.workspace.results?.threadId === session.threadRef.threadId;
+  const hasAllFiles =
+    session.museSupported === true &&
+    session.memorySupported === true &&
+    session.threadRef.threadId === session.workspace.mainThreadId;
   const [segment, setSegment] = useState<LibrarySegment>("files");
   const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [prevMemoryNonce, setPrevMemoryNonce] = useState(openMemoryNonce);
@@ -471,14 +502,21 @@ function Library({
     setPrevMemoryNonce(openMemoryNonce);
     if (openMemoryNonce > 0) setSegment("files");
   }
-  const activeSegment: LibrarySegment = segment === "results" && !hasResults ? "files" : segment;
-  const segments: readonly LibrarySegment[] = hasResults
-    ? ["files", "media", "results"]
-    : ["files", "media"];
+  const activeSegment: LibrarySegment =
+    (segment === "results" && !hasResults) || (segment === "allFiles" && !hasAllFiles)
+      ? "files"
+      : segment;
+  const segments: readonly LibrarySegment[] = [
+    "files",
+    "media",
+    ...(hasResults ? (["results"] as const) : []),
+    ...(hasAllFiles ? (["allFiles"] as const) : []),
+  ];
   const segmentLabels: Record<LibrarySegment, string> = {
     files: copy.files,
     media: copy.media,
     results: tCopy.results,
+    allFiles: pCopy.libraryAllFiles,
   };
   const isMedia = activeSegment === "media";
   const visible = files.filter((file) => file.media === isMedia);
@@ -507,7 +545,7 @@ function Library({
                 <Text
                   numberOfLines={1}
                   className={cn(
-                    hasResults ? "text-sm" : "text-base",
+                    segments.length > 2 ? "text-xs" : "text-base",
                     selected ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
                   )}
                 >
@@ -517,7 +555,7 @@ function Library({
             );
           })}
         </View>
-        {activeSegment !== "results" ? (
+        {activeSegment !== "results" && activeSegment !== "allFiles" ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={layoutMode === "list" ? gt`Grid view` : gt`List view`}
@@ -541,6 +579,8 @@ function Library({
       </View>
       {activeSegment === "results" ? (
         <AssistantResults session={session} messages={messages} tasksSupported={tasksSupported} />
+      ) : activeSegment === "allFiles" ? (
+        <AssistantLibraryBrowser session={session} />
       ) : (
         <>
           {activeSegment === "files" ? (

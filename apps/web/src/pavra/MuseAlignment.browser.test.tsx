@@ -298,6 +298,7 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         quietUntil: 480,
       },
       notes: [],
+      shared: [],
       feed: [
         {
           id: "a".repeat(64),
@@ -332,7 +333,12 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
         lastResult: "updated",
         cooldownUntil: null,
       },
-      proactiveBudget: { dailyEditionsUsed: 1, dailyEditionsMax: 5 },
+      proactiveBudget: {
+        dailyEditionsUsed: 1,
+        dailyEditionsMax: 5,
+        urgentEditionsMax: 1,
+        lastEditionAt: null,
+      },
     };
 
     const { registry } = createHarness({

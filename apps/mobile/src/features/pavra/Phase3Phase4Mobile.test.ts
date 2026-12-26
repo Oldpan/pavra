@@ -1,4 +1,7 @@
-import { MessageId, NonNegativeInt } from "@t3tools/contracts/baseSchemas";
+import { computeAssistantTabBadges } from "@t3tools/client-runtime/pavra/assistantTabBadges";
+import { groupCompletedGoalsByMonth } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
+import { MessageId, NonNegativeInt, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   clearThreadMessageHighlight,
@@ -6,6 +9,8 @@ import {
   highlightThreadMessage,
   subscribeThreadMessageHighlight,
 } from "@t3tools/client-runtime/thread-message-jump";
+import { resolveActivitySheetTab } from "./AssistantActivity.logic";
+import { buildBriefMenuActions } from "./AssistantBrief.logic";
 import {
   resolveMobileChatSearchState,
   resolveMobileHeaderLayout,
@@ -137,5 +142,99 @@ describe("Pavra Phase 3 & Phase 4 Mobile search, highlight, and header layout (O
     expect(nonChatLayout.leftWidth).toBe(nonChatLayout.rightWidth);
     expect(nonChatLayout.leftWidth).toBe(48);
     expect(nonChatLayout.showSearchInMenu).toBe(true);
+  });
+
+  it("exposes Muse Feed menu actions (saveExcerpt, moveUp, moveDown, delete) separately from Love", () => {
+    const actions = buildBriefMenuActions({
+      ideas: false,
+      canReviewWork: false,
+      canSaveExcerpt: true,
+      canMoveUp: true,
+      canMoveDown: true,
+      canDelete: true,
+      isUnread: true,
+      whyExpanded: false,
+      activeFeedback: null,
+      busy: false,
+      labels: {
+        newGoal: "New goal",
+        createSpace: "Create space",
+        sendToMachine: "Send to machine",
+        saveExcerpt: "Save excerpt",
+        why: "Why I created this",
+        markRead: "Mark read",
+        markUnread: "Mark unread",
+        moveUp: "Move up",
+        moveDown: "Move down",
+        undo: "Undo",
+        later: "Later",
+        irrelevant: "Not relevant",
+        repetitive: "Too repetitive",
+        hide: "Hide",
+        delete: "Delete",
+      },
+    });
+    expect(actions.map((item) => item.id)).toEqual([
+      "createGoal",
+      "saveExcerpt",
+      "why",
+      "markRead",
+      "moveUp",
+      "moveDown",
+      "later",
+      "irrelevant",
+      "repetitive",
+      "hide",
+      "delete",
+    ]);
+    expect(actions.find((item) => item.id === "delete")?.destructive).toBe(true);
+  });
+
+  it("tracks Chat tab unread badge when away from chat and supports Approvals status tab + month-grouped completed goals", () => {
+    const mainThreadId = ThreadId.make("pavra-assistant-main");
+    const workspace: PavraWorkspace = {
+      version: 1,
+      revision: 3,
+      mainThreadId,
+      mainUnreadCount: 2,
+      displayName: "Pavra",
+      preferences: "",
+      reactions: [],
+      spaces: [],
+      chats: [],
+      goals: [],
+      saved: [],
+    };
+    expect(
+      computeAssistantTabBadges({
+        workspace,
+        journal: null,
+        threadId: mainThreadId,
+        activeTab: "feed",
+      }).chat,
+    ).toBe(true);
+    expect(
+      computeAssistantTabBadges({
+        workspace,
+        journal: null,
+        threadId: mainThreadId,
+        activeTab: "chat",
+      }).chat,
+    ).toBe(false);
+
+    expect(resolveActivitySheetTab("approvals", false)).toBe("approvals");
+    expect(resolveActivitySheetTab("machines", false)).toBe("activity");
+
+    const grouped = groupCompletedGoalsByMonth(
+      [
+        { id: "g1", completedAt: "2026-12-10T08:00:00.000Z" },
+        { id: "g2", completedAt: "2026-11-05T08:00:00.000Z" },
+      ],
+      (item) => item.completedAt,
+      { locale: "en-US", undatedLabel: "Earlier" },
+    );
+    expect(grouped).toHaveLength(2);
+    expect(grouped[0]?.items.map((item) => item.id)).toEqual(["g1"]);
+    expect(grouped[1]?.items.map((item) => item.id)).toEqual(["g2"]);
   });
 });

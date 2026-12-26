@@ -6,7 +6,7 @@ import {
 } from "@t3tools/contracts/pavraAssistant";
 import type { PavraGoalTaskLink, PavraPlanReview } from "@t3tools/contracts/pavraWorkspace";
 
-export type ActivitySheetTab = "activity" | "upcoming" | "machines" | "profile";
+export type ActivitySheetTab = "activity" | "approvals" | "upcoming" | "machines" | "profile";
 
 export type ActivitySheetState =
   | {

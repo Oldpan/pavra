@@ -3,6 +3,7 @@ import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import IconSquare from "@tabler/icons-react-native/IconSquare";
 import IconCheckbox from "@tabler/icons-react-native/IconCheckbox";
+import { groupCompletedGoalsByMonth } from "@t3tools/client-runtime/pavra/pavraDateGrouping";
 import { formatProposalSchedule } from "@t3tools/client-runtime/pavra/planReview";
 import {
   goalTrackingFor,
@@ -32,6 +33,7 @@ import type {
 } from "@t3tools/contracts/pavraWorkspace";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { pavraActivityCopy } from "@t3tools/shared/pavra/activityCopy";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraTaskStatusLabel } from "@t3tools/shared/pavra/taskProgressCopy";
 import { pavraTrackingCopy } from "@t3tools/shared/pavra/trackingCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
@@ -53,6 +55,8 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { cn } from "../../lib/cn";
 import { linkedTasksForGoal } from "./AssistantActivity.logic";
@@ -218,9 +222,14 @@ export function AssistantGoals({
   readonly tasks?: readonly PavraTaskSummary[];
 }) {
   const gt = useGT();
-  const copy = pavraWorkspaceCopy(useMessages());
+  const m = useMessages();
+  const copy = pavraWorkspaceCopy(m);
+  const pCopy = pavraProactiveCopy(m);
+  const locale = useFormattingLocale();
   const theme = usePersonalChatTheme();
   const [limit, setLimit] = useState(8);
+  const [sortMode, setSortMode] = useState<"manual" | "recent">("manual");
+  const [completedOpen, setCompletedOpen] = useState(false);
   const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => new Set());
   const [drag, setDrag] = useState<GoalDragState | null>(null);
   const [reordering, setReordering] = useState(false);
@@ -231,7 +240,7 @@ export function AssistantGoals({
   const archived = session.workspace.chats.some(
     (row) => row.threadId === session.threadRef.threadId && row.archived,
   );
-  const reorderCapable = canReorderGoals(session);
+  const reorderCapable = canReorderGoals(session) && sortMode === "manual";
   const visibleTasks = canLinkTasks ? tasks : noTasks;
 
   const commitReorder = async (
@@ -297,30 +306,45 @@ export function AssistantGoals({
     });
   };
 
-  return [false, true].map((completed) => {
-    const groups = goalGroups(session.workspace, completed);
+  const activeGroupsRaw = goalGroups(session.workspace, false);
+  const completedGroups = goalGroups(session.workspace, true);
+  const sortActiveGroups = (list: typeof activeGroupsRaw) =>
+    sortMode === "recent"
+      ? [...list].sort(
+          (a, b) =>
+            (Date.parse(b.goal.lastEventAt ?? b.goal.updatedAt) || 0) -
+            (Date.parse(a.goal.lastEventAt ?? a.goal.updatedAt) || 0),
+        )
+      : list;
+  const userGoalGroups = sortActiveGroups(
+    activeGroupsRaw.filter(({ goal }) => goal.origin !== "assistant_tracking"),
+  );
+  const trackingGoalGroups = sortActiveGroups(
+    activeGroupsRaw.filter(({ goal }) => goal.origin === "assistant_tracking"),
+  );
+  const completedByMonth = groupCompletedGoalsByMonth(
+    completedGroups,
+    ({ goal }) => goal.completedAt ?? goal.updatedAt,
+    { locale, undatedLabel: gt`Earlier` },
+  );
+
+  const renderSection = (
+    groupKey: string,
+    title: string,
+    groups: typeof activeGroupsRaw,
+    completed: boolean,
+    dotClass: string,
+    textClass: string,
+  ) => {
     if (!groups.length) return null;
     const visibleGroups = groups.slice(0, limit);
-    const groupKey = completed ? "done" : "active";
     const allTopIds = groups.map((item) => item.goal.id);
     const visibleTopIds = visibleGroups.map((item) => item.goal.id);
     return (
-      <View key={String(completed)} className="mb-4">
+      <View key={groupKey} className="mb-4">
         <View className="mb-2 min-h-11 flex-row items-center gap-2">
-          <View
-            className={cn(
-              "h-2 w-2 rounded-full",
-              completed ? "bg-foreground-muted" : "bg-adaptive-emerald-600-400",
-            )}
-          />
-          <Text
-            className={cn(
-              "font-t3-medium text-base",
-              completed ? "text-foreground-muted" : "text-adaptive-emerald-600-400",
-            )}
-          >
-            {completed ? copy.done : copy.tracking}
-          </Text>
+          <View className={cn("h-2 w-2 rounded-full", dotClass)} />
+          <Text className={cn("font-t3-medium text-base", textClass)}>{title}</Text>
           <Text className="text-sm text-foreground-muted">{groups.length}</Text>
         </View>
         {visibleGroups.map(({ goal, subgoals, done, locked }, index) => {
@@ -581,7 +605,161 @@ export function AssistantGoals({
         ) : null}
       </View>
     );
-  });
+  };
+
+  return (
+    <>
+      {activeGroupsRaw.length > 1 ? (
+        <View className="mb-3 flex-row items-center justify-end gap-1.5">
+          {(["manual", "recent"] as const).map((mode) => {
+            const selected = sortMode === mode;
+            return (
+              <Pressable
+                key={mode}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setSortMode(mode);
+                }}
+                className="min-h-9 rounded-full border px-3 py-1.5 active:opacity-70"
+                style={{
+                  backgroundColor: selected ? theme.userBubble : theme.controlFill,
+                  borderColor: selected ? theme.foreground : theme.controlBorder,
+                }}
+              >
+                <Text
+                  className={cn(
+                    "text-xs",
+                    selected ? "font-t3-semibold text-foreground" : "text-foreground-secondary",
+                  )}
+                >
+                  {mode === "manual" ? pCopy.goalOrderManual : pCopy.goalOrderRecent}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {renderSection(
+        "goals",
+        pCopy.goalsSectionTitle,
+        userGoalGroups,
+        false,
+        "bg-adaptive-emerald-600-400",
+        "text-adaptive-emerald-600-400",
+      )}
+      {renderSection(
+        "tracking",
+        pCopy.trackingSectionTitle,
+        trackingGoalGroups,
+        false,
+        "bg-primary",
+        "text-primary-text",
+      )}
+
+      {completedGroups.length > 0 ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${pCopy.completedGoalsTitle} (${completedGroups.length})`}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            setCompletedOpen(true);
+          }}
+          className="mb-4 min-h-12 flex-row items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 active:opacity-70"
+          style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
+        >
+          <View className="flex-row items-center gap-2">
+            <SymbolView
+              name="checkmark.circle.fill"
+              size={18}
+              tintColorClassName="accent-foreground-muted"
+            />
+            <Text className="font-t3-medium text-sm text-foreground">
+              {pCopy.completedGoalsTitle}
+            </Text>
+            <Text className="text-xs text-foreground-muted tabular-nums">
+              {completedGroups.length}
+            </Text>
+          </View>
+          <View className="flex-row items-center gap-1">
+            <Text className="text-xs text-foreground-secondary">{pCopy.viewCompletedGoals}</Text>
+            <SymbolView
+              name="chevron.right"
+              size={12}
+              tintColorClassName="accent-foreground-muted"
+            />
+          </View>
+        </Pressable>
+      ) : null}
+
+      {completedOpen ? (
+        <Sheet
+          title={`${pCopy.completedGoalsTitle} (${completedGroups.length})`}
+          onClose={() => setCompletedOpen(false)}
+          androidInitiallyExpanded
+        >
+          <SheetScrollView
+            contentContainerStyle={{
+              paddingHorizontal: 18,
+              paddingTop: 14,
+              paddingBottom: 28,
+              gap: 16,
+            }}
+          >
+            {completedGroups.length === 0 ? (
+              <Text className="py-6 text-center text-sm text-foreground-muted">
+                {pCopy.noCompletedGoals}
+              </Text>
+            ) : (
+              completedByMonth.map((monthGroup) => (
+                <View key={monthGroup.key} className="gap-2">
+                  <Text
+                    accessibilityRole="header"
+                    className="font-t3-semibold text-xs text-foreground-muted"
+                  >
+                    {`${monthGroup.label} · ${monthGroup.items.length}`}
+                  </Text>
+                  {monthGroup.items.map(({ goal, subgoals, locked }) => (
+                    <View key={goal.id} className="mb-1">
+                      <GoalRow
+                        session={session}
+                        goal={goal}
+                        locked={locked}
+                        progress={null}
+                        canLinkTasks={canLinkTasks}
+                        archived={archived}
+                        links={links}
+                        tasks={visibleTasks}
+                      />
+                      {subgoals.length > 0 ? (
+                        <View className="ml-6 border-l border-border-subtle pl-3">
+                          {subgoals.map((child) => (
+                            <GoalRow
+                              key={child.id}
+                              session={session}
+                              goal={child}
+                              locked={true}
+                              progress={null}
+                              canLinkTasks={canLinkTasks}
+                              archived={archived}
+                              links={links}
+                              tasks={visibleTasks}
+                            />
+                          ))}
+                        </View>
+                      ) : null}
+                    </View>
+                  ))}
+                </View>
+              ))
+            )}
+          </SheetScrollView>
+        </Sheet>
+      ) : null}
+    </>
+  );
 }
 
 const TASK_LINK_EVENT_PREFIX = "pavra-goal-task:";

@@ -690,11 +690,10 @@ export function AssistantBriefItem({
           {!ideas && canLove ? (
             <Button
               size="icon-sm"
-              variant="ghost"
+              variant={isLoved ? "ghost-destructive" : "ghost"}
               disabled={busy}
               aria-pressed={isLoved}
               aria-label={isLoved ? pcopy.removeLove : pcopy.lovePost}
-              className={cn(isLoved && "text-rose-600 dark:text-rose-400")}
               onClick={() => onToggleLove?.(item.id, !isLoved)}
             >
               <HeartIcon aria-hidden fill={isLoved ? "currentColor" : "none"} />

@@ -1,3 +1,4 @@
+import type { MenuAction } from "@react-native-menu/menu";
 import {
   applyGoalStarterToDraft,
   goalStarterCategories,
@@ -45,6 +46,7 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
@@ -290,6 +292,33 @@ export function AssistantDrawer({
                       style={{ flex: 1 }}
                       contentContainerStyle={{ paddingHorizontal: 10, paddingBottom: 16 }}
                     >
+                      {session.openQuickSearch ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={pcopy.searchPavra}
+                          className="mb-1 min-h-11 flex-row items-center gap-3 rounded-full border px-3.5 active:opacity-60"
+                          style={{
+                            backgroundColor: theme.controlFill,
+                            borderColor: theme.controlBorder,
+                          }}
+                          onPress={() => {
+                            Keyboard.dismiss();
+                            session.openQuickSearch?.();
+                          }}
+                        >
+                          <SymbolView
+                            name="magnifyingglass"
+                            size={17}
+                            tintColorClassName="accent-foreground-secondary"
+                          />
+                          <Text
+                            numberOfLines={1}
+                            className="shrink text-sm text-foreground-secondary"
+                          >
+                            {pcopy.searchPavra}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                       {space ? (
                         <Button
                           tone="text"
@@ -318,6 +347,33 @@ export function AssistantDrawer({
                           {inSideChat ? pcopy.backToMainChat : copy.main}
                         </Text>
                       </Pressable>
+                      {session.openQuickSearch ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={pcopy.searchPavra}
+                          className="mb-1 min-h-11 flex-row items-center gap-3 rounded-full border px-3.5 active:opacity-60"
+                          style={{
+                            backgroundColor: theme.controlFill,
+                            borderColor: theme.controlBorder,
+                          }}
+                          onPress={() => {
+                            Keyboard.dismiss();
+                            session.openQuickSearch?.();
+                          }}
+                        >
+                          <SymbolView
+                            name="magnifyingglass"
+                            size={17}
+                            tintColorClassName="accent-foreground-secondary"
+                          />
+                          <Text
+                            numberOfLines={1}
+                            className="shrink text-sm text-foreground-secondary"
+                          >
+                            {pcopy.searchPavra}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                       {space ? (
                         <>
                           {session.journalSupported === true && !search ? (
@@ -452,75 +508,168 @@ export function AssistantDrawer({
                           />
                         ) : null}
                       </View>
-                      {chats.slice(0, limit).map((chat) => (
-                        <View
-                          key={chat.threadId}
-                          style={{
-                            backgroundColor:
-                              threadRef.threadId === chat.threadId
-                                ? theme.controlFill
-                                : "transparent",
-                          }}
-                          className="flex-row items-center rounded-full"
-                        >
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityState={{ selected: threadRef.threadId === chat.threadId }}
-                            onPress={() =>
-                              archived ? edit({ type: "chat", chat }) : openChat(chat.threadId)
-                            }
-                            className="min-h-12 min-w-0 flex-1 flex-row items-center gap-2 px-3 active:opacity-60"
-                          >
-                            {!archived && chat.unread === true ? (
-                              <View className="h-2 w-2 shrink-0 rounded-full bg-primary" />
-                            ) : null}
-                            <Text numberOfLines={1} className="min-w-0 flex-1 text-base">
-                              {chat.title}
-                            </Text>
-                            {!archived && chat.unread === true && chat.unreadCount ? (
-                              <View className="rounded-full bg-primary px-1.5 py-0.5">
-                                <Text className="text-2xs font-t3-semibold text-primary-foreground tabular-nums">
-                                  {chat.unreadCount}
+                      {(() => {
+                        const visibleChats = chats.slice(0, limit);
+                        const pinnedChats = !archived
+                          ? visibleChats.filter((chat) => chat.pinned === true)
+                          : [];
+                        const unpinnedChats = !archived
+                          ? visibleChats.filter((chat) => chat.pinned !== true)
+                          : visibleChats;
+                        const sections =
+                          pinnedChats.length > 0
+                            ? [
+                                { key: "pinned", label: pcopy.pinnedSection, rows: pinnedChats },
+                                { key: "recent", label: pcopy.recentsSection, rows: unpinnedChats },
+                              ]
+                            : [{ key: "all", label: null as string | null, rows: visibleChats }];
+                        return sections.map((section) =>
+                          section.rows.length === 0 ? null : (
+                            <View key={section.key}>
+                              {section.label ? (
+                                <Text className="mt-2 mb-1 px-3 font-t3-medium text-xs text-foreground-muted">
+                                  {section.label}
                                 </Text>
-                              </View>
-                            ) : null}
-                          </Pressable>
-                          {onShareChat && !archived ? (
-                            <Menu
-                              accessibilityLabel={copy.editChat + " · " + chat.title}
-                              actions={[
-                                { id: "edit", title: copy.editChat, image: "pencil" },
-                                {
-                                  id: "share-family",
-                                  title: gt`Share to family topic`,
-                                  image: "square.and.arrow.up",
-                                },
-                              ]}
-                              onPressAction={({ nativeEvent }) => {
-                                if (nativeEvent.event === "share-family") {
-                                  onShareChat(chat.threadId);
-                                } else {
-                                  edit({ type: "chat", chat });
-                                }
-                              }}
-                            >
-                              <View className="h-12 w-12 items-center justify-center rounded-full active:opacity-60">
-                                <SymbolView
-                                  name="ellipsis"
-                                  size={21}
-                                  tintColorClassName="accent-foreground-secondary"
-                                />
-                              </View>
-                            </Menu>
-                          ) : (
-                            <Action
-                              icon="ellipsis"
-                              label={copy.editChat + " · " + chat.title}
-                              onPress={() => edit({ type: "chat", chat })}
-                            />
-                          )}
-                        </View>
-                      ))}
+                              ) : null}
+                              {section.rows.map((chat) => {
+                                const chatMenuActions: MenuAction[] = [
+                                  { id: "edit", title: copy.editChat, image: "pencil" },
+                                  ...(session.museSupported === true && !archived
+                                    ? [
+                                        {
+                                          id: "toggle-pin",
+                                          title: chat.pinned ? pcopy.unpinChat : pcopy.pinChat,
+                                          image: chat.pinned ? "pin.slash" : "pin",
+                                        },
+                                      ]
+                                    : []),
+                                  ...(onShareChat && !archived
+                                    ? [
+                                        {
+                                          id: "share-family",
+                                          title: gt`Share to family topic`,
+                                          image: "square.and.arrow.up",
+                                        },
+                                      ]
+                                    : []),
+                                  ...(session.museSupported === true
+                                    ? [
+                                        {
+                                          id: "delete-chat",
+                                          title: pcopy.deleteChat,
+                                          image: "trash",
+                                          attributes: { destructive: true },
+                                        },
+                                      ]
+                                    : []),
+                                ];
+                                return (
+                                  <View
+                                    key={chat.threadId}
+                                    style={{
+                                      backgroundColor:
+                                        threadRef.threadId === chat.threadId
+                                          ? theme.controlFill
+                                          : "transparent",
+                                    }}
+                                    className="flex-row items-center rounded-full"
+                                  >
+                                    <Pressable
+                                      accessibilityRole="button"
+                                      accessibilityState={{
+                                        selected: threadRef.threadId === chat.threadId,
+                                      }}
+                                      onPress={() =>
+                                        archived
+                                          ? edit({ type: "chat", chat })
+                                          : openChat(chat.threadId)
+                                      }
+                                      className="min-h-12 min-w-0 flex-1 flex-row items-center gap-2 px-3 active:opacity-60"
+                                    >
+                                      {!archived && chat.unread === true ? (
+                                        <View className="h-2 w-2 shrink-0 rounded-full bg-primary" />
+                                      ) : null}
+                                      {!archived && chat.pinned === true ? (
+                                        <SymbolView
+                                          name="pin"
+                                          size={13}
+                                          tintColorClassName="accent-foreground-muted"
+                                        />
+                                      ) : null}
+                                      <Text numberOfLines={1} className="min-w-0 flex-1 text-base">
+                                        {chat.title}
+                                      </Text>
+                                      {!archived && chat.unread === true && chat.unreadCount ? (
+                                        <View className="rounded-full bg-primary px-1.5 py-0.5">
+                                          <Text className="text-2xs font-t3-semibold text-primary-foreground tabular-nums">
+                                            {chat.unreadCount}
+                                          </Text>
+                                        </View>
+                                      ) : null}
+                                    </Pressable>
+                                    {chatMenuActions.length > 1 ? (
+                                      <Menu
+                                        accessibilityLabel={copy.editChat + " · " + chat.title}
+                                        actions={chatMenuActions}
+                                        onPressAction={({ nativeEvent }) => {
+                                          if (nativeEvent.event === "share-family") {
+                                            onShareChat?.(chat.threadId);
+                                          } else if (nativeEvent.event === "toggle-pin") {
+                                            void session.save({
+                                              action: "pinChat",
+                                              targetThreadId: chat.threadId,
+                                              pinned: chat.pinned !== true,
+                                            });
+                                          } else if (nativeEvent.event === "delete-chat") {
+                                            void Dialog.confirm({
+                                              title: pcopy.deleteChatConfirmTitle,
+                                              message: pcopy.deleteChatConfirmBody,
+                                              confirmText: pcopy.deleteChat,
+                                              cancelText: copy.cancel,
+                                              destructive: true,
+                                              onConfirm: () => {
+                                                void session
+                                                  .save({
+                                                    action: "deleteChat",
+                                                    targetThreadId: chat.threadId,
+                                                  })
+                                                  .then((ok) => {
+                                                    if (
+                                                      ok &&
+                                                      chat.threadId === threadRef.threadId
+                                                    ) {
+                                                      openChat(workspace.mainThreadId);
+                                                    }
+                                                  });
+                                              },
+                                            });
+                                          } else {
+                                            edit({ type: "chat", chat });
+                                          }
+                                        }}
+                                      >
+                                        <View className="h-12 w-12 items-center justify-center rounded-full active:opacity-60">
+                                          <SymbolView
+                                            name="ellipsis"
+                                            size={21}
+                                            tintColorClassName="accent-foreground-secondary"
+                                          />
+                                        </View>
+                                      </Menu>
+                                    ) : (
+                                      <Action
+                                        icon="ellipsis"
+                                        label={copy.editChat + " · " + chat.title}
+                                        onPress={() => edit({ type: "chat", chat })}
+                                      />
+                                    )}
+                                  </View>
+                                );
+                              })}
+                            </View>
+                          ),
+                        );
+                      })()}
                       {emptySearch ? (
                         <Text className="p-3 text-foreground-muted">{copy.emptySearch}</Text>
                       ) : null}
@@ -582,8 +731,31 @@ export function AssistantEditor({
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
   const jCopy = pavraJournalCopy(messages);
+  const pcopy = pavraProactiveCopy(messages);
+  const starters = goalStarterCategories(pcopy);
   const { workspace } = session;
-  const [form, setForm] = useState(() => initialWorkspaceForm(workspace, editor));
+  const initialStarter =
+    editor.type === "goal" && !editor.goal && editor.starterId
+      ? (starters.find((item) => item.id === editor.starterId) ?? null)
+      : null;
+  const [form, setForm] = useState(() => {
+    const base = initialWorkspaceForm(workspace, editor);
+    if (initialStarter) {
+      return applyGoalStarterToDraft(base, initialStarter, null).nextForm;
+    }
+    return base;
+  });
+  const [selectedStarterId, setSelectedStarterId] = useState<string | null>(
+    () => initialStarter?.id ?? null,
+  );
+  const [appliedTemplate, setAppliedTemplate] = useState<{
+    readonly title: string;
+    readonly detail: string;
+  } | null>(() =>
+    initialStarter && initialStarter.title
+      ? { title: initialStarter.title, detail: initialStarter.detail }
+      : null,
+  );
   const [schedule, setSchedule] = useState<PavraGoalSchedule | null>(null);
   const canSchedule = editor.type === "goal" && canScheduleGoal(session);
   const invalidTime = !validGoalTime(schedule, useNowMinuteMs(!!schedule));
@@ -629,6 +801,28 @@ export function AssistantEditor({
     if (!change) return;
     setBusy(true);
     if (await session.save(change)) {
+      if (
+        action === "save" &&
+        editor.type === "goal" &&
+        !goal &&
+        session.museSupported === true &&
+        selectedStarterId &&
+        selectedStarterId !== "custom" &&
+        change.action === "goal"
+      ) {
+        await session.save({
+          action: "setGoalMeta",
+          id: change.id,
+          category: selectedStarterId as
+            | "health"
+            | "relationships"
+            | "finance"
+            | "career"
+            | "interests"
+            | "productivity",
+          origin: "user_goal",
+        });
+      }
       onClose();
       const created = createdChatId(change);
       if (created) session.openChat(created);
@@ -640,13 +834,6 @@ export function AssistantEditor({
         session.openChat(workspace.mainThreadId);
     } else setBusy(false);
   };
-  const [selectedStarterId, setSelectedStarterId] = useState<string | null>(null);
-  const [appliedTemplate, setAppliedTemplate] = useState<{
-    readonly title: string;
-    readonly detail: string;
-  } | null>(null);
-  const pcopy = pavraProactiveCopy(messages);
-  const starters = goalStarterCategories(pcopy);
   const showGoalStarters =
     editor.type === "goal" && !goal && !parent && !editor.activity && !removing;
   const activeStarter = starters.find((item) => item.id === selectedStarterId) ?? null;
@@ -701,11 +888,19 @@ export function AssistantEditor({
                     tone="text"
                     label={pcopy.discussWithAssistant}
                     onPress={() => {
-                      const prompt = activeStarter
-                        ? activeStarter.discussPrompt
-                        : `${pcopy.starterDiscussTemplate} ${form.title.trim() || pcopy.starterCustom}`;
-                      onClose();
-                      session.draft?.(prompt);
+                      const trimmedTitle = form.title.trim();
+                      const trimmedDetail = form.detail.trim();
+                      const userCustomized =
+                        trimmedTitle.length > 0 &&
+                        (!appliedTemplate ||
+                          trimmedTitle !== appliedTemplate.title ||
+                          trimmedDetail !== appliedTemplate.detail);
+                      const prompt = userCustomized
+                        ? `${pcopy.starterDiscussTemplate} ${trimmedTitle}${trimmedDetail ? `: ${trimmedDetail}` : ""}`
+                        : activeStarter
+                          ? activeStarter.discussPrompt
+                          : pcopy.starterDiscussNeutral;
+                      if (session.draft?.(prompt) !== false) onClose();
                     }}
                   />
                 ) : null}

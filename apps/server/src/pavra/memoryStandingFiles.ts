@@ -260,13 +260,14 @@ export async function readStandingIdentityFile(input: {
         ).content;
       }
     }
-    const exceedsChars = filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS;
+    const exceedsChars =
+      raw.length > PAVRA_IDENTITY_FILE_MAX_CHARS || filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS;
     const rawMemoryLinesExceeded =
       input.fileName === "MEMORY.md" &&
       raw.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES;
     const truncated = oversized || exceedsChars || rawMemoryLinesExceeded;
     let bounded = filtered;
-    if (exceedsChars) {
+    if (filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS) {
       let cut = PAVRA_IDENTITY_FILE_MAX_CHARS;
       if (cut > 0 && /[\uD800-\uDBFF]/u.test(filtered[cut - 1]!)) cut -= 1;
       bounded = filtered.slice(0, cut);
@@ -1018,6 +1019,25 @@ function isReservedMemoryFile(parts: readonly string[]): boolean {
   return parts.length > 0 && parts[0]!.toLowerCase() === "memory.md";
 }
 
+function isClaimBackedSystemLibraryPath(parts: readonly string[]): boolean {
+  const lowerRel = parts.join("/").toLowerCase();
+  if (lowerRel === "memory.md") return true;
+  if (lowerRel === "dreams/alignment/derived/alignment_synthesis.md") return true;
+  if (
+    parts.length === 3 &&
+    parts[0]!.toLowerCase() === "dreams" &&
+    parts[1]!.toLowerCase() === "reflections" &&
+    parts[2]!.toLowerCase().endsWith(".md")
+  ) {
+    return true;
+  }
+  return (
+    parts.length === 2 &&
+    parts[0]!.toLowerCase() === "memory" &&
+    /^\d{4}-\d{2}-\d{2}\.md$/u.test(parts[1]!)
+  );
+}
+
 export async function listAssistantLibraryFiles(input: {
   readonly stateDir: string;
   readonly binding: Binding;
@@ -1064,7 +1084,7 @@ export async function listAssistantLibraryFiles(input: {
       const isFile = stat.isFile();
       if (!isDir && !isFile) continue;
 
-      if (rel.length > MAX_LIBRARY_PATH_CHARS) continue;
+      if (rel.length > MAX_LIBRARY_PATH_CHARS || rel.split("/").length > 6) continue;
       const matches = !normalizedQuery || rel.toLowerCase().includes(normalizedQuery);
       if (matches) {
         total += 1;
@@ -1089,7 +1109,7 @@ export async function listAssistantLibraryFiles(input: {
     }
   };
 
-  await visit(targetDir, parts.join("/"), normalizedQuery.length > 0, 0);
+  await visit(targetDir, parts.join("/"), normalizedQuery.length > 0, parts.length);
 
   // Directories first, then most recently modified files.
   collected.sort((a, b) => {
@@ -1119,6 +1139,7 @@ export async function readAssistantLibraryFile(input: {
   readonly updatedAt: string;
   readonly truncated: boolean;
   readonly readOnly?: boolean;
+  readonly binary?: boolean;
 }> {
   const parts = normalizeAssistantLibraryPath(input.path);
   if (parts.length === 0) {
@@ -1145,18 +1166,13 @@ export async function readAssistantLibraryFile(input: {
       updatedAt: stat.mtime.toISOString(),
       truncated: false,
       readOnly: true,
+      binary: true,
     };
   }
   const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBuf);
   const redacted = redactMemorySecretsPreservingLines(raw).text;
   let filtered = filterExcludedMemoryLines(redacted, input.exclusions).content;
-  const lowerRel = parts.join("/").toLowerCase();
-  const isClaimBackedMemoryPath =
-    lowerRel === "memory.md" ||
-    lowerRel.startsWith("dreams/") ||
-    (parts.length === 2 &&
-      parts[0]!.toLowerCase() === "memory" &&
-      parts[1]!.toLowerCase().endsWith(".md"));
+  const isClaimBackedMemoryPath = isClaimBackedSystemLibraryPath(parts);
   if (isClaimBackedMemoryPath) {
     const versionStore = memoryVersionStore(input.stateDir);
     const [claimsStore, claimMetaEntries] = await Promise.all([
@@ -1172,9 +1188,12 @@ export async function readAssistantLibraryFile(input: {
       ).content;
     }
   }
-  const truncated = Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES;
+  const lossyPreview = filtered !== raw;
+  const truncated =
+    Buffer.byteLength(raw, "utf8") > MAX_LIBRARY_FILE_BYTES ||
+    Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES;
   let content = filtered;
-  if (truncated) {
+  if (Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES) {
     // Slice strictly on UTF-8 byte boundary (matching writeAssistantLibraryFile) without
     // splitting multi-byte code points or UTF-16 surrogate pairs.
     let lo = 0;
@@ -1197,7 +1216,10 @@ export async function readAssistantLibraryFile(input: {
     sizeBytes: Math.max(0, stat.size),
     updatedAt: stat.mtime.toISOString(),
     truncated,
-    ...(isReservedStandingLibraryPath(parts) ? { readOnly: true } : {}),
+    binary: false,
+    ...(isReservedStandingLibraryPath(parts) || isClaimBackedMemoryPath || lossyPreview
+      ? { readOnly: true }
+      : {}),
   };
 }
 
@@ -1222,6 +1244,11 @@ export async function writeAssistantLibraryFile(input: {
         : "System identity files must be saved via the Identity editor.",
     });
   }
+  if (isClaimBackedSystemLibraryPath(parts)) {
+    throw new AssistantFileError({
+      message: "System memory logs are read-only in Library.",
+    });
+  }
   const fileName = parts[parts.length - 1]!;
   if (isBinaryLibraryExtension(fileName)) {
     throw new AssistantFileError({
@@ -1232,7 +1259,8 @@ export async function writeAssistantLibraryFile(input: {
   const parentDir =
     parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), true) : homeDir;
   const filePath = NodePath.join(parentDir, fileName);
-  // Protect existing binary files (even without a binary extension) from lossy UTF-8 overwrites.
+  // Protect existing binary files and files whose preview is lossy (redacted/excluded/oversized)
+  // from accidental overwrites via Library editing.
   try {
     const existingBuf = await readPrivateFileBuffer(filePath, MAX_LIBRARY_FILE_BYTES * 2);
     if (isLikelyBinaryBuffer(existingBuf)) {
@@ -1240,8 +1268,32 @@ export async function writeAssistantLibraryFile(input: {
         message: "Binary files cannot be edited as text.",
       });
     }
+    if (!input.createOnly) {
+      const existingRaw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        existingBuf,
+      );
+      if (Buffer.byteLength(existingRaw, "utf8") > MAX_LIBRARY_FILE_BYTES) {
+        throw new AssistantFileError({
+          message: "Oversized files cannot be edited in Library.",
+        });
+      }
+      const existingFiltered = filterExcludedMemoryLines(
+        redactMemorySecretsPreservingLines(existingRaw).text,
+        input.exclusions,
+      ).content;
+      if (existingFiltered !== existingRaw) {
+        throw new AssistantFileError({
+          message: "Files with filtered or redacted content are read-only in Library.",
+        });
+      }
+    }
   } catch (cause) {
-    if (isAssistantFileError(cause) && cause.message.includes("Binary files")) {
+    if (
+      isAssistantFileError(cause) &&
+      (cause.message.includes("Binary files") ||
+        cause.message.includes("Oversized files") ||
+        cause.message.includes("read-only in Library"))
+    ) {
       throw cause;
     }
     // Missing or oversized files are handled by the createOnly/baseRevision checks below.
@@ -1317,7 +1369,7 @@ export async function renameAssistantLibraryFile(input: {
   }
   const fromRel = fromParts.join("/");
   const toRel = toParts.join("/");
-  if (fromRel === toRel || toRel.startsWith(`${fromRel}/`)) {
+  if (fromRel === toRel || toRel.toLowerCase().startsWith(`${fromRel.toLowerCase()}/`)) {
     throw new AssistantFileError({ message: "Choose a different destination path." });
   }
   if (isReservedStandingLibraryPath(fromParts) || isReservedStandingLibraryPath(toParts)) {

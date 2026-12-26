@@ -564,6 +564,7 @@ export const PavraMemoryCommandResult = Schema.Union([
     updatedAt: IsoDateTime,
     truncated: Schema.Boolean,
     readOnly: Schema.optionalKey(Schema.Boolean),
+    binary: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.Struct({
     kind: Schema.Literal("libraryFileSaved"),

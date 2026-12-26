@@ -400,11 +400,7 @@ export const make = Effect.gen(function* () {
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
-    // Reconcile disk sequentially BEFORE reading MEMORY.md so external edits and exclusion
-    // scrubbing complete prior to snapshot reads (zero parallel read/write race).
-    const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
     const [
-      disk,
       claimsStore,
       claimMetaEntries,
       exclusionsStore,
@@ -413,7 +409,6 @@ export const make = Effect.gen(function* () {
       indexStats,
     ] = yield* files(() =>
       Promise.all([
-        store.readDiskMemory(binding),
         store.readClaims(binding.id),
         store.readClaimMetaEntries(binding.id),
         store.readExclusions(binding.id),
@@ -423,13 +418,45 @@ export const make = Effect.gen(function* () {
       ]),
     );
     const exclusions = buildExclusionLookup(exclusionsStore);
-    const exclusionFilteredContent = filterExcludedMemoryLines(disk.content, exclusions).content;
-    const filteredContent = filterExpiredClaimLines(
-      exclusionFilteredContent,
-      claimsStore.claims,
-      nowMs,
-      claimMetaEntries,
-    ).content;
+    // Reconcile disk sequentially BEFORE reading MEMORY.md; if an externally overgrown regular
+    // MEMORY.md exceeds safe edit limits (200 lines or 16,000 chars), fall back to bounded
+    // read-only standing-file preview so the Memory panel still loads its controls cleanly!
+    const { manifest, revision, filteredContent } = yield* files(async () => {
+      try {
+        const reconciled = await store.reconcileWithDisk(binding, nowIso);
+        const disk = await store.readDiskMemory(binding);
+        const exclusionFiltered = filterExcludedMemoryLines(disk.content, exclusions).content;
+        const expiryFiltered = filterExpiredClaimLines(
+          exclusionFiltered,
+          claimsStore.claims,
+          nowMs,
+          claimMetaEntries,
+        ).content;
+        return {
+          manifest: reconciled,
+          revision: disk.revision,
+          filteredContent: expiryFiltered,
+        };
+      } catch (cause) {
+        if (!isAssistantFileError(cause)) throw cause;
+        const detail = await readStandingIdentityFile({
+          stateDir,
+          binding,
+          fileName: "MEMORY.md",
+          exclusions,
+          claims: claimsStore.claims,
+          claimMetaEntries,
+          nowMs,
+        });
+        if (detail.truncated !== true) throw cause;
+        const recovered = await store.recover(binding, nowIso);
+        return {
+          manifest: recovered,
+          revision: detail.revision,
+          filteredContent: detail.content,
+        };
+      }
+    });
     const projectedClaims = claimsStore.claims
       .filter((c) => c.status !== "forgotten" && !isClaimExcluded(c, exclusions))
       .map((c) =>
@@ -442,7 +469,7 @@ export const make = Effect.gen(function* () {
       threadId,
       scope: "main",
       paused: manifest.memoryPaused,
-      revision: disk.revision,
+      revision,
       content: filteredContent,
       activeVersionId: manifest.activeVersionId,
       versions: manifest.versions,
@@ -1351,7 +1378,7 @@ export const make = Effect.gen(function* () {
 
         switch (input.action) {
           case "setPaused": {
-            const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
+            const manifest = yield* files(() => store.recover(binding, nowIso));
             if (input.paused) {
               yield* cancelActiveDreamJob(binding.id);
             }
@@ -1407,7 +1434,7 @@ export const make = Effect.gen(function* () {
             };
           }
           case "resolveConflict": {
-            const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
+            const manifest = yield* files(() => store.recover(binding, nowIso));
             const target = manifest.pendingConflicts.find((c) => c.conflictId === input.conflictId);
             if (!target) return yield* failed("This conflict has already been resolved.");
             const remaining = manifest.pendingConflicts.filter(
@@ -1544,7 +1571,7 @@ export const make = Effect.gen(function* () {
             }
             const [manifest, explained, exclusionsStore] = yield* files(() =>
               Promise.all([
-                store.reconcileWithDisk(binding, nowIso),
+                store.recover(binding, nowIso),
                 explainScopedClaims({
                   stateDir,
                   binding,

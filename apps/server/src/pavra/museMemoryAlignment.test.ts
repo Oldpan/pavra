@@ -4494,6 +4494,97 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         );
         expect(libDaily.content).not.toContain(expiredDailyLine);
         expect(libDaily.content).toContain("Active daily entry");
+        expect(libDaily.readOnly).toBe(true);
+        expect(libDaily.binary).toBe(false);
+
+        // User note under memory/ (not YYYY-MM-DD.md) keeps all bullets and stays editable!
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            NodePath.join(homeDir, "memory", "packing-list.md"),
+            `- ${expiredLine}\n- Pack umbrella\n`,
+            { mode: 0o600 },
+          ),
+        );
+        const packingRead = yield* Effect.promise(() =>
+          readAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "memory/packing-list.md",
+            exclusions: emptyExclLookup,
+          }),
+        );
+        expect(packingRead.content).toContain(expiredLine);
+        expect(packingRead.content).toContain("Pack umbrella");
+        expect(packingRead.readOnly).toBeUndefined();
+        expect(packingRead.binary).toBe(false);
+
+        // 16,008-char raw MEMORY.md whose excluded line brings filtered text under 16,000 STILL sets truncated: true
+        const exclLine = "EXCLUDED_SECRET_TOKEN_999";
+        const oversizedFilteredRaw = `${"a".repeat(15_980)}\n${exclLine}\n`;
+        expect(oversizedFilteredRaw.length).toBeGreaterThan(16_000);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), oversizedFilteredRaw, {
+            mode: 0o600,
+          }),
+        );
+        const exclForOversized = buildExclusionLookup({
+          version: 1,
+          bindingId: binding.id,
+          exclusions: [
+            {
+              id: NodeCrypto.randomUUID(),
+              scopeKey: `binding:${binding.id}`,
+              contentHash: fingerprintMemoryContent(exclLine),
+              createdAt: nowIso,
+            },
+          ],
+        });
+        const memFilteredOversized = yield* Effect.promise(() =>
+          readStandingIdentityFile({
+            stateDir,
+            binding,
+            fileName: "MEMORY.md",
+            exclusions: exclForOversized,
+            nowMs: Date.parse(nowIso),
+          }),
+        );
+        expect(memFilteredOversized.truncated).toBe(true);
+        expect(memFilteredOversized.content.length).toBeLessThanOrEqual(16_000);
+
+        // Case-insensitive self-descendant move (`Folder` -> `folder/new/inside`) fails without creating `Folder/new`
+        yield* Effect.promise(() =>
+          NodeFSP.mkdir(NodePath.join(homeDir, "Folder"), { recursive: true, mode: 0o700 }),
+        );
+        const selfMoveRejected = yield* Effect.promise(() =>
+          renameAssistantLibraryFile({
+            stateDir,
+            binding,
+            fromPath: "Folder",
+            toPath: "folder/new/inside",
+          }).then(
+            () => false,
+            () => true,
+          ),
+        );
+        expect(selfMoveRejected).toBe(true);
+        const strayCreated = yield* Effect.promise(() =>
+          NodeFSP.lstat(NodePath.join(homeDir, "Folder", "new")).then(
+            () => true,
+            () => false,
+          ),
+        );
+        expect(strayCreated).toBe(false);
+
+        // Nested Library listing never emits 7th-segment files
+        const sevenDeep = NodePath.join(homeDir, "s1", "s2", "s3", "s4", "s5", "s6");
+        yield* Effect.promise(() => NodeFSP.mkdir(sevenDeep, { recursive: true, mode: 0o700 }));
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(sevenDeep, "too-deep.txt"), "deep\n", { mode: 0o600 }),
+        );
+        const nestedListed = yield* Effect.promise(() =>
+          listAssistantLibraryFiles({ stateDir, binding, subpath: "s1/s2", query: "too-deep" }),
+        );
+        expect(nestedListed.entries).toHaveLength(0);
 
         // 5. Long 300-char messageId handle (358 chars) passes PavraMemoryCommandInput planForget schema
         const longHandle = `chat:${binding.threadId}:${"x".repeat(300)}`;

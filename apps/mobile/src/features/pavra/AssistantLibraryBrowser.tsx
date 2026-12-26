@@ -58,6 +58,7 @@ interface OpenedLibraryFile {
   readonly revision: string;
   readonly sizeBytes: number;
   readonly readOnly: boolean;
+  readonly binary?: boolean;
   readonly truncated: boolean;
   readonly editing: boolean;
   readonly conflict: boolean;
@@ -216,6 +217,7 @@ function AuthorizedMobileLibraryBrowser({
           draft: outcome.value.content,
           revision: outcome.value.revision,
           sizeBytes: outcome.value.sizeBytes,
+          ...(outcome.value.binary !== undefined ? { binary: outcome.value.binary } : {}),
           readOnly:
             target.readOnly === true ||
             outcome.value.readOnly === true ||
@@ -266,6 +268,7 @@ function AuthorizedMobileLibraryBrowser({
         draft: outcome.value.content,
         revision: outcome.value.revision,
         sizeBytes: outcome.value.sizeBytes,
+        ...(outcome.value.binary !== undefined ? { binary: outcome.value.binary } : {}),
         readOnly:
           entry.readOnly === true || outcome.value.readOnly === true || outcome.value.truncated,
         truncated: outcome.value.truncated,
@@ -330,6 +333,7 @@ function AuthorizedMobileLibraryBrowser({
         draft: outcome.value.content,
         revision: outcome.value.revision,
         sizeBytes: outcome.value.sizeBytes,
+        ...(outcome.value.binary !== undefined ? { binary: outcome.value.binary } : {}),
         truncated: outcome.value.truncated,
         readOnly: nextReadOnly,
         editing: nextReadOnly ? false : openedFile.editing,
@@ -727,10 +731,12 @@ function AuthorizedMobileLibraryBrowser({
               >
                 <Text selectable className="text-xs leading-relaxed text-foreground">
                   {openedFile.content ||
-                    (openedFile.readOnly &&
-                    !openedFile.truncated &&
-                    openedFile.sizeBytes > 0 &&
-                    !isReservedStandingLibraryPath(openedFile.path)
+                    (openedFile.sizeBytes > 0 &&
+                    (openedFile.binary === true ||
+                      (openedFile.binary === undefined &&
+                        openedFile.readOnly &&
+                        !openedFile.truncated &&
+                        !isReservedStandingLibraryPath(openedFile.path)))
                       ? pcopy.binaryPreviewUnavailable
                       : gt`(Empty file)`)}
                 </Text>

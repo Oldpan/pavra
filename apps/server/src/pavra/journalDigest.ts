@@ -83,7 +83,7 @@ export function completedExchanges(
 
 // Exclude private commands, likely credentials, fenced content and requests not to remember.
 // This filter is additional minimization. It never grants access to a source.
-function suitableForDigest(text: string) {
+export function suitableForDigest(text: string) {
   return (
     !!text.trim() &&
     !/(?:^|\n)\s*(?:>|\/\w|\x60{3})|BEGIN [A-Z ]*PRIVATE KEY|(?:bearer|password|passcode|api[ _-]?key|secret|token|验证码|口令|密码|密钥|配对码|私钥)[\t :：=]+[^\s]{3,}|(?:sk-|gh[pousr]_|github_pat_)[\w-]{10,}|(?:do not|don't|never)\s+(?:save|remember|store)|不要(?:记录|记住|保存)|不留痕|忘掉|忘记这/iu.test(

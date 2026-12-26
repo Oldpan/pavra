@@ -223,6 +223,7 @@ export async function saveStandingIdentityFile(input: {
 /**
  * Appends a single attributed entry to Muse's daily raw memory log (`memory/YYYY-MM-DD.md`)
  * strictly scoped to main chat or side chat home, returning the exact 1-based sourcePath & sourceLine.
+ * Uses a stable entry ID (and optional claimId) so deletions never shift tombstones onto later lines.
  */
 export async function appendDailyMemoryEntry(input: {
   readonly stateDir: string;
@@ -234,7 +235,13 @@ export async function appendDailyMemoryEntry(input: {
   readonly text: string;
   readonly quote?: string;
   readonly handleKey: string;
-}): Promise<{ readonly sourcePath: string; readonly sourceLine: number }> {
+  readonly claimId?: string;
+  readonly entryId?: string;
+}): Promise<{
+  readonly sourcePath: string;
+  readonly sourceLine: number;
+  readonly entryId: string;
+}> {
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
   const rootDir = isSide
     ? await sideChatHome(input.stateDir, input.binding, input.threadId, true)
@@ -259,39 +266,77 @@ export async function appendDailyMemoryEntry(input: {
     ? redactMemorySecrets(input.quote.replace(/\r?\n/gu, " ").trim()).text.slice(0, 200)
     : "";
   const timeTag = input.observedAt.slice(11, 19) || "00:00:00";
+  const entryId =
+    input.entryId ??
+    sha256Hex(`${input.threadId}|${input.handleKey}|${input.claimId ?? ""}|${sanitizedText}`).slice(
+      0,
+      16,
+    );
+  const metaTag = input.claimId
+    ? `<!-- entry:${entryId} | claim:${input.claimId} | ${input.handleKey} -->`
+    : `<!-- entry:${entryId} | ${input.handleKey} -->`;
   const line = sanitizedQuote
-    ? `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} — "${sanitizedQuote}" <!-- ${input.handleKey} -->`
-    : `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} <!-- ${input.handleKey} -->`;
+    ? `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} — "${sanitizedQuote}" ${metaTag}`
+    : `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} ${metaTag}`;
 
   const existingLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# ${dateSlug}`];
-  // Deduplicate if the same handleKey + normalized text was already appended today.
+  // Idempotent deduplication across crash recovery and repeat runs.
   const existingIdx = existingLines.findIndex(
-    (row) => row.includes(`<!-- ${input.handleKey} -->`) && row.includes(sanitizedText.slice(0, 60)),
+    (row) =>
+      row.includes(`entry:${entryId}`) ||
+      (input.claimId && row.includes(`claim:${input.claimId}`)) ||
+      (row.includes(input.handleKey) && row.includes(sanitizedText.slice(0, 60))),
   );
   if (existingIdx >= 0) {
-    return { sourcePath: `memory/${fileName}`, sourceLine: existingIdx + 1 };
+    return { sourcePath: `memory/${fileName}`, sourceLine: existingIdx + 1, entryId };
   }
 
-  const nextLines = [...existingLines, line];
-  let nextContent = nextLines.join("\n") + "\n";
-  if (Buffer.byteLength(nextContent, "utf8") > MAX_DAILY_LOG_BYTES) {
-    // Keep header + most recent entries within bound.
-    const trimmed = [existingLines[0]!, ...nextLines.slice(-180)];
-    nextContent = trimmed.join("\n") + "\n";
-    await replacePrivateFile(filePath, nextContent, { syncDir: true });
-    return { sourcePath: `memory/${fileName}`, sourceLine: trimmed.length };
+  const header = existingLines[0] ?? `# ${dateSlug}`;
+  const bodyLines = [...existingLines.slice(1), line];
+  while (
+    bodyLines.length > 1 &&
+    Buffer.byteLength(`${header}\n${bodyLines.join("\n")}\n`, "utf8") > MAX_DAILY_LOG_BYTES
+  ) {
+    bodyLines.shift();
   }
-
+  const finalLines = [header, ...bodyLines];
+  const nextContent = finalLines.join("\n") + "\n";
   await replacePrivateFile(filePath, nextContent, { syncDir: true });
-  return { sourcePath: `memory/${fileName}`, sourceLine: nextLines.length };
+  return { sourcePath: `memory/${fileName}`, sourceLine: finalLines.length, entryId };
 }
 
 export interface DailyMemoryChunk {
   readonly fileName: string;
   readonly relativePath: string;
   readonly lineNumber: number;
+  readonly entryId: string;
+  readonly claimId?: string;
+  readonly sourceHandleKey?: string;
   readonly text: string;
   readonly observedAt: string;
+}
+
+export function parseDailyEntryMeta(rawLine: string): {
+  readonly entryId?: string;
+  readonly claimId?: string;
+  readonly handleKey?: string;
+} {
+  const match = /<!--\s*([^>]+?)\s*-->\s*$/u.exec(rawLine);
+  if (!match) return {};
+  const parts = match[1]!.split("|").map((p) => p.trim());
+  let entryId: string | undefined;
+  let claimId: string | undefined;
+  let handleKey: string | undefined;
+  for (const part of parts) {
+    if (part.startsWith("entry:")) entryId = part.slice("entry:".length).trim();
+    else if (part.startsWith("claim:")) claimId = part.slice("claim:".length).trim();
+    else if (part.length > 0 && !handleKey) handleKey = part;
+  }
+  return {
+    ...(entryId ? { entryId } : {}),
+    ...(claimId ? { claimId } : {}),
+    ...(handleKey ? { handleKey } : {}),
+  };
 }
 
 export async function readDailyMemoryChunks(input: {
@@ -299,6 +344,7 @@ export async function readDailyMemoryChunks(input: {
   readonly binding: Binding;
   readonly threadId: ThreadId;
   readonly exclusions: ExclusionLookup;
+  readonly inactiveClaimIds?: ReadonlySet<string>;
   readonly maxFiles?: number;
 }): Promise<readonly DailyMemoryChunk[]> {
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
@@ -325,7 +371,7 @@ export async function readDailyMemoryChunks(input: {
     .filter((entry) => entry.isFile() && DAILY_LOG_FILE_RE.test(entry.name))
     .map((entry) => entry.name)
     .sort((a, b) => b.localeCompare(a))
-    .slice(0, input.maxFiles ?? 90);
+    .slice(0, input.maxFiles ?? 180);
 
   const chunks: DailyMemoryChunk[] = [];
   for (const fileName of files) {
@@ -338,9 +384,18 @@ export async function readDailyMemoryChunks(input: {
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i]!.trim();
         if (!line || line.startsWith("# ")) continue;
+        const meta = parseDailyEntryMeta(line);
+        if (meta.claimId && input.inactiveClaimIds?.has(meta.claimId)) continue;
         const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
         if (!cleaned) continue;
-        if (filterExcludedMemoryLines(cleaned, input.exclusions).removedCount > 0) continue;
+        const entryId = meta.entryId ?? sha256Hex(`${fileName}|${cleaned}`).slice(0, 16);
+        // Check both raw line and cleaned body against exclusions, plus stable scoped handles.
+        if (
+          filterExcludedMemoryLines(line, input.exclusions).removedCount > 0 ||
+          filterExcludedMemoryLines(cleaned, input.exclusions).removedCount > 0
+        ) {
+          continue;
+        }
         const timeMatch = /^-\s*\[(\d{2}:\d{2}:\d{2})\]/u.exec(cleaned);
         const observedAt = timeMatch
           ? `${fileName.slice(0, 10)}T${timeMatch[1]}.000Z`
@@ -351,6 +406,9 @@ export async function readDailyMemoryChunks(input: {
           fileName,
           relativePath: `memory/${fileName}`,
           lineNumber: i + 1,
+          entryId,
+          ...(meta.claimId ? { claimId: meta.claimId } : {}),
+          ...(meta.handleKey ? { sourceHandleKey: meta.handleKey } : {}),
           text: cleaned,
           observedAt,
         });
@@ -360,6 +418,45 @@ export async function readDailyMemoryChunks(input: {
     }
   }
   return chunks;
+}
+
+/**
+ * Rebuilds `dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md` from ALL effective durable lines
+ * (or removes it when none remain so forgotten/expired facts never linger in derived synthesis).
+ */
+export async function rebuildAlignmentSynthesis(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly nowIso: string;
+  readonly synthesisLines: readonly string[];
+}): Promise<void> {
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const dateSlug = localDateSlug(input.nowIso);
+  const safeLines = input.synthesisLines
+    .map((line) => redactMemorySecrets(line.trim()).text)
+    .filter(Boolean)
+    .slice(0, 24);
+  if (safeLines.length === 0) {
+    try {
+      const derivedDir = await ensureSubdirChain(
+        homeDir,
+        ["dreams", "alignment", "derived"],
+        false,
+      );
+      await NodeFSP.rm(NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md"), { force: true });
+    } catch (cause) {
+      if (!isMissingFileError(cause)) throw cause;
+    }
+    return;
+  }
+  const derivedDir = await ensureSubdirChain(homeDir, ["dreams", "alignment", "derived"], true);
+  const synthesisPath = NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md");
+  const content =
+    [
+      `# Alignment Synthesis (${dateSlug})`,
+      ...safeLines.map((l) => (l.startsWith("- ") ? l : `- ${l}`)),
+    ].join("\n") + "\n";
+  await replacePrivateFile(synthesisPath, content.slice(0, 4_000), { syncDir: true });
 }
 
 /**
@@ -405,9 +502,10 @@ export async function writeDreamReflectionFiles(input: {
       .slice(0, 24);
     if (safeLines.length > 0) {
       const content =
-        [`# Alignment Synthesis (${dateSlug})`, ...safeLines.map((l) => (l.startsWith("- ") ? l : `- ${l}`))].join(
-          "\n",
-        ) + "\n";
+        [
+          `# Alignment Synthesis (${dateSlug})`,
+          ...safeLines.map((l) => (l.startsWith("- ") ? l : `- ${l}`)),
+        ].join("\n") + "\n";
       await replacePrivateFile(synthesisPath, content.slice(0, 4_000), { syncDir: true });
     }
   }
@@ -416,19 +514,18 @@ export async function writeDreamReflectionFiles(input: {
 export async function readAlignmentSynthesis(input: {
   readonly stateDir: string;
   readonly binding: Binding;
-  readonly exclusions: ExclusionLookup;
+  readonly exclusions?: ExclusionLookup;
 }): Promise<string> {
   try {
     const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
-    const derivedDir = await ensureSubdirChain(
-      homeDir,
-      ["dreams", "alignment", "derived"],
-      false,
-    );
+    const derivedDir = await ensureSubdirChain(homeDir, ["dreams", "alignment", "derived"], false);
     const raw = await readPrivateFile(NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md"), {
       maxBytes: 16 * 1024,
     });
-    return filterExcludedMemoryLines(raw, input.exclusions).content.trim().slice(0, 2_400);
+    const cleaned = input.exclusions
+      ? filterExcludedMemoryLines(raw, input.exclusions).content
+      : raw;
+    return cleaned.trim().slice(0, 2_400);
   } catch (cause) {
     if (isMissingFileError(cause)) return "";
     throw cause;
@@ -437,14 +534,24 @@ export async function readAlignmentSynthesis(input: {
 
 /**
  * Validates and normalizes a relative path strictly inside `<assistantHome>/`.
- * Blocks path traversal, leading slashes, NUL bytes, hidden dotfiles, and unsafe segments.
+ * Rejects absolute paths BEFORE normalization, path traversal, NUL bytes, hidden dotfiles,
+ * and unsafe segments.
  */
 export function normalizeAssistantLibraryPath(rawPath: string): readonly string[] {
-  const trimmed = rawPath.trim().replace(/^\/+|\/+$/gu, "");
-  if (!trimmed) return [];
-  if (trimmed.includes("\u0000") || trimmed.includes("\\")) {
+  const raw = rawPath.trim();
+  if (!raw) return [];
+  if (
+    raw.startsWith("/") ||
+    raw.startsWith("\\") ||
+    NodePath.isAbsolute(raw) ||
+    /^[a-zA-Z]:/u.test(raw) ||
+    raw.includes("\u0000") ||
+    raw.includes("\\")
+  ) {
     throw new AssistantFileError({ message: "Invalid library file path." });
   }
+  const trimmed = raw.replace(/\/+$/u, "");
+  if (!trimmed) return [];
   const parts = trimmed.split("/");
   if (parts.length > 6) {
     throw new AssistantFileError({ message: "Library directory depth limit exceeded." });
@@ -463,15 +570,28 @@ export function normalizeAssistantLibraryPath(rawPath: string): readonly string[
   return parts;
 }
 
-const STANDING_READ_ONLY_DELETE = new Set<string>([
-  "MEMORY.md",
-  "SOUL.md",
-  "USER.md",
-  "IDENTITY.md",
-  "AGENTS.md",
-  "PROACTIVE_PREFERENCES.md",
-  "HEARTBEAT.md",
+const STANDING_RESERVED_LOWER = new Set<string>([
+  "memory.md",
+  "soul.md",
+  "user.md",
+  "identity.md",
+  "agents.md",
+  "proactive_preferences.md",
+  "heartbeat.md",
 ]);
+
+/**
+ * Case-folded reservation check protecting standing identity files on case-insensitive
+ * filesystems (macOS APFS/HFS+, Windows) — blocks both exact root names AND prefixes.
+ */
+export function isReservedStandingLibraryPath(parts: readonly string[]): boolean {
+  if (parts.length === 0) return false;
+  return STANDING_RESERVED_LOWER.has(parts[0]!.toLowerCase());
+}
+
+function isReservedMemoryFile(parts: readonly string[]): boolean {
+  return parts.length > 0 && parts[0]!.toLowerCase() === "memory.md";
+}
 
 export async function listAssistantLibraryFiles(input: {
   readonly stateDir: string;
@@ -531,7 +651,7 @@ export async function listAssistantLibraryFiles(input: {
             sizeBytes: isFile ? Math.max(0, stat.size) : 0,
             updatedAt: stat.mtime.toISOString(),
             ...(ext ? { extension: ext.slice(0, 32) } : {}),
-            ...(STANDING_READ_ONLY_DELETE.has(rel) ? { readOnly: true } : {}),
+            ...(isReservedStandingLibraryPath(rel.split("/")) ? { readOnly: true } : {}),
           });
         }
       }
@@ -610,9 +730,11 @@ export async function writeAssistantLibraryFile(input: {
     throw new AssistantFileError({ message: "Provide a valid file path." });
   }
   const normalizedPath = parts.join("/");
-  if (normalizedPath === "MEMORY.md") {
+  if (isReservedStandingLibraryPath(parts)) {
     throw new AssistantFileError({
-      message: "MEMORY.md must be saved via the versioned memory editor.",
+      message: isReservedMemoryFile(parts)
+        ? "MEMORY.md must be saved via the versioned memory editor."
+        : "System identity files must be saved via the Identity editor.",
     });
   }
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
@@ -630,7 +752,9 @@ export async function writeAssistantLibraryFile(input: {
     return { path: normalizedPath, revision: currentRev, conflict: true };
   }
   const redacted = redactMemorySecrets(input.content).text;
-  const cleaned = filterExcludedMemoryLines(redacted, input.exclusions).content;
+  const cleaned = input.exclusions
+    ? filterExcludedMemoryLines(redacted, input.exclusions).content
+    : redacted;
   if (Buffer.byteLength(cleaned, "utf8") > MAX_LIBRARY_FILE_BYTES) {
     throw new AssistantFileError({ message: "File exceeds maximum size limit." });
   }
@@ -646,6 +770,9 @@ export async function mkdirAssistantLibrary(input: {
   const parts = normalizeAssistantLibraryPath(input.path);
   if (parts.length === 0) {
     throw new AssistantFileError({ message: "Provide a folder name." });
+  }
+  if (isReservedStandingLibraryPath(parts)) {
+    throw new AssistantFileError({ message: "System identity file names are reserved." });
   }
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
   await ensureSubdirChain(homeDir, parts, true);
@@ -665,7 +792,7 @@ export async function renameAssistantLibraryFile(input: {
   }
   const fromRel = fromParts.join("/");
   const toRel = toParts.join("/");
-  if (STANDING_READ_ONLY_DELETE.has(fromRel) || STANDING_READ_ONLY_DELETE.has(toRel)) {
+  if (isReservedStandingLibraryPath(fromParts) || isReservedStandingLibraryPath(toParts)) {
     throw new AssistantFileError({ message: "System identity files cannot be renamed." });
   }
   const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
@@ -701,7 +828,7 @@ export async function deleteAssistantLibraryFile(input: {
     throw new AssistantFileError({ message: "Provide a path to delete." });
   }
   const rel = parts.join("/");
-  if (STANDING_READ_ONLY_DELETE.has(rel)) {
+  if (isReservedStandingLibraryPath(parts)) {
     throw new AssistantFileError({
       message: "System identity files cannot be deleted from Library.",
     });
@@ -715,7 +842,15 @@ export async function deleteAssistantLibraryFile(input: {
     throw new AssistantFileError({ message: "Links cannot be deleted." });
   }
   if (stat.isDirectory()) {
-    await NodeFSP.rm(targetFull, { recursive: true, force: false });
+    // Only allow deleting validated empty directories so hidden descendants or symlinks
+    // inside folders can never be wiped blindly.
+    const children = await NodeFSP.readdir(targetFull);
+    if (children.length > 0) {
+      throw new AssistantFileError({
+        message: "Only empty folders can be deleted from Library.",
+      });
+    }
+    await NodeFSP.rmdir(targetFull);
   } else {
     await NodeFSP.unlink(targetFull);
   }

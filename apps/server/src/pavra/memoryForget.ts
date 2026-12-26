@@ -10,6 +10,7 @@ import {
   type PavraMemoryForgetReceipt,
   type PavraMemoryForgetTarget,
 } from "@t3tools/contracts/pavraMemory";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import {
   AssistantFileError,
@@ -19,6 +20,7 @@ import {
   isMissingFileError,
   readPrivateFile,
   replacePrivateFile,
+  sideChatHome,
 } from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
@@ -29,22 +31,36 @@ import {
   fingerprintSourceHandle,
   sha256Hex,
 } from "./memoryRedaction.ts";
-import { memoryVersionStore, type MemoryExclusionEntry } from "./memoryVersioning.ts";
+import {
+  parseDailyEntryMeta,
+  rebuildAlignmentSynthesis,
+  STANDING_IDENTITY_FILES,
+} from "./memoryStandingFiles.ts";
+import {
+  buildExclusionLookup,
+  isClaimEffective,
+  memoryVersionStore,
+  type MemoryExclusionEntry,
+} from "./memoryVersioning.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 const FORGET_PLAN_TTL_MS = 15 * 60_000;
 const SAFE_NOTE_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:md|txt)$/u;
+const SAFE_SUBDIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/u;
 
 export interface InternalForgetTarget extends PavraMemoryForgetTarget {
   readonly memoryLineIndex?: number;
   readonly expectedLineText?: string;
+  readonly historicalVersionId?: string;
   readonly claimId?: string;
   readonly expectedClaimHash?: string;
   readonly privateNoteId?: string;
   readonly privateNoteThreadId?: ThreadId;
   readonly expectedNoteSummary?: string;
   readonly homeNoteFile?: string;
-  readonly homeNoteSubdir?: "notes" | "memory" | "dreams";
+  readonly homeNoteSubdir?: "notes" | "memory" | "dreams" | "standing" | "side_memory";
+  readonly homeNoteRelPath?: string;
+  readonly homeNoteThreadId?: ThreadId;
   readonly homeNoteLineIndex?: number;
   readonly sharedSummaryId?: string;
   readonly expectedSharedSummary?: string;
@@ -55,6 +71,7 @@ export interface InternalForgetTarget extends PavraMemoryForgetTarget {
 export interface StoredForgetPlan {
   readonly bindingId: string;
   readonly threadId: ThreadId;
+  readonly scope: "main" | "side";
   readonly memoryBaseRevision: string;
   readonly homeNoteRevisions: Readonly<Record<string, string>>;
   readonly journalSequences: Readonly<Record<string, number>>;
@@ -101,6 +118,37 @@ function claimFingerprint(text: string, updatedAt: string): string {
   return sha256Hex(`claim:${text}|${updatedAt}`);
 }
 
+async function walkPrivateMarkdownFiles(
+  rootDir: string,
+  maxDepth = 4,
+): Promise<readonly { readonly relPath: string; readonly fullPath: string }[]> {
+  const out: { readonly relPath: string; readonly fullPath: string }[] = [];
+  const visit = async (currentDir: string, relPrefix: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let dirents: Awaited<ReturnType<typeof NodeFSP.readdir>>;
+    try {
+      await ensureLocalDirectory(currentDir, false);
+      dirents = await NodeFSP.readdir(currentDir, { withFileTypes: true });
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      throw cause;
+    }
+    for (const dirent of dirents) {
+      if (dirent.isSymbolicLink() || dirent.name.startsWith(".")) continue;
+      const fullPath = NodePath.join(currentDir, dirent.name);
+      const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      if (dirent.isDirectory()) {
+        if (!SAFE_SUBDIR_RE.test(dirent.name)) continue;
+        await visit(fullPath, relPath, depth + 1);
+      } else if (dirent.isFile() && SAFE_NOTE_FILENAME_RE.test(dirent.name)) {
+        out.push({ relPath, fullPath });
+      }
+    }
+  };
+  await visit(rootDir, "", 0);
+  return out;
+}
+
 export async function buildForgetPlan(input: {
   readonly stateDir: string;
   readonly binding: Binding;
@@ -112,28 +160,38 @@ export async function buildForgetPlan(input: {
 }): Promise<StoredForgetPlan> {
   const { stateDir, binding, threadId, nowIso } = input;
   const store = memoryVersionStore(stateDir);
+  const scope: "main" | "side" =
+    isPavraSideChat(threadId) && threadId !== binding.threadId ? "side" : "main";
 
-  const [manifest, claimsStore, diskMemory, shared, workspace] = await Promise.all([
-    store.reconcileWithDisk(binding, nowIso),
-    store.readClaims(binding.id),
-    store.readDiskMemory(binding),
-    sharedFile(stateDir, binding).read(),
-    assistantWorkspaceStore(stateDir).read(binding),
-  ]);
+  const [manifest, claimsStore, diskMemory, shared, workspace] =
+    scope === "side"
+      ? [null, null, { content: "", revision: sha256Hex("") }, { sequence: 0, shared: [] }, null]
+      : await Promise.all([
+          store.reconcileWithDisk(binding, nowIso),
+          store.readClaims(binding.id),
+          store.readDiskMemory(binding),
+          sharedFile(stateDir, binding).read(),
+          assistantWorkspaceStore(stateDir).read(binding),
+        ]);
 
-  // Scan current chat, main chat, AND all registered side chats so forgotten content never
-  // survives inside another side chat's private notes!
-  const convThreadIds = new Set<ThreadId>([threadId, binding.threadId]);
-  for (const chat of workspace.chats) {
-    convThreadIds.add(chat.threadId);
+  // Strict scope isolation:
+  // - Side chats may ONLY inspect their own private conversation notes and own side daily logs.
+  // - Main chat scans main + all registered side chats so owner Forget removes every local copy.
+  const convThreadIds = new Set<ThreadId>([threadId]);
+  if (scope === "main" && workspace) {
+    convThreadIds.add(binding.threadId);
+    for (const chat of workspace.chats) {
+      convThreadIds.add(chat.threadId);
+    }
   }
   const convList = await Promise.all(
     Array.from(convThreadIds).map((tid) => conversationFile(stateDir, binding, tid).read()),
   );
 
-  const targetClaim = input.claimId
-    ? claimsStore.claims.find((c) => c.claimId === input.claimId && c.status !== "forgotten")
-    : undefined;
+  const targetClaim =
+    scope === "main" && input.claimId && claimsStore
+      ? claimsStore.claims.find((c) => c.claimId === input.claimId && c.status !== "forgotten")
+      : undefined;
   const effectiveQuery = input.query?.trim() || targetClaim?.text || "";
   const effectiveHandles = new Set<string>();
   if (input.sourceHandle?.trim()) effectiveHandles.add(input.sourceHandle.trim());
@@ -151,124 +209,289 @@ export async function buildForgetPlan(input: {
     if (targets.length < PAVRA_MEMORY_FORGET_TARGETS_MAX) targets.push(target);
   };
 
-  // 1. Scan MEMORY.md lines (supports query, targetClaim text, AND direct `memory:L<n>` handle!)
-  const memLines = diskMemory.content.split(/\r\n?|\n/u);
-  for (let i = 0; i < memLines.length; i += 1) {
-    const rawLine = memLines[i]!;
-    const line = rawLine.trim();
-    if (!line) continue;
-    const lineHandle = `memory:L${i + 1}`;
-    const hit =
-      effectiveHandles.has(lineHandle) ||
-      (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
-      (targetClaim &&
-        fingerprintMemoryContent(line) === fingerprintMemoryContent(targetClaim.text));
-    if (hit) {
-      push({
-        targetId: `memory_line:${i + 1}`,
-        locationKind: "memory_line",
-        label: `MEMORY.md:${i + 1}`,
-        excerpt: line.slice(0, 400),
-        sourceHandle: lineHandle,
-        contentHash: fingerprintMemoryContent(line),
-        memoryLineIndex: i,
-        expectedLineText: rawLine,
-      });
-    }
-  }
-
-  // 2. Scan claims.json
-  for (const claim of claimsStore.claims) {
-    if (claim.status === "forgotten") continue;
-    const handleKeys = [
-      `claim:${claim.claimId}`,
-      ...claim.evidenceHandles.map(canonicalEvidenceHandleKey),
-    ];
-    const hit =
-      claim.claimId === input.claimId ||
-      (effectiveQuery &&
-        (matchesQuery(claim.text, effectiveQuery) ||
-          (claim.quote ? matchesQuery(claim.quote, effectiveQuery) : false))) ||
-      handleKeys.some((h) => effectiveHandles.has(h));
-    if (hit) {
-      push({
-        targetId: `claim:${claim.claimId}`,
-        locationKind: "claim",
-        label: `Claim (${claim.kind})`,
-        excerpt: claim.text.slice(0, 400),
-        sourceHandle: `claim:${claim.claimId}`,
-        contentHash: fingerprintMemoryContent(claim.text),
-        claimId: claim.claimId,
-        expectedClaimHash: claimFingerprint(claim.text, claim.updatedAt),
-        extraSourceHandles: handleKeys,
-      });
-    }
-  }
-
-  // 3. Scan assistants/<bindingId>/{notes,memory,dreams}/* after validating full parent chain.
   const homeNoteRevisions: Record<string, string> = {};
-  const homeDir = assistantHome(stateDir, "personal").directory(binding);
-  for (const subdir of ["notes", "memory", "dreams"] as const) {
-    try {
-      const targetDir =
-        subdir === "notes"
-          ? await ensureHomeNotesDirChain(stateDir, binding)
-          : NodePath.join(homeDir, subdir);
-      if (subdir !== "notes") {
-        await ensureLocalDirectory(targetDir, false);
+
+  if (scope === "main" && manifest && claimsStore && workspace) {
+    // 1. Scan MEMORY.md lines (supports query, targetClaim text, AND direct `memory:L<n>` handle!)
+    const memLines = diskMemory.content.split(/\r\n?|\n/u);
+    for (let i = 0; i < memLines.length; i += 1) {
+      const rawLine = memLines[i]!;
+      const line = rawLine.trim();
+      if (!line) continue;
+      const lineHandle = `memory:L${i + 1}`;
+      const hit =
+        effectiveHandles.has(lineHandle) ||
+        (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
+        (targetClaim &&
+          fingerprintMemoryContent(line) === fingerprintMemoryContent(targetClaim.text));
+      if (hit) {
+        push({
+          targetId: `memory_line:${i + 1}`,
+          locationKind: "memory_line",
+          label: `MEMORY.md:${i + 1}`,
+          excerpt: line.slice(0, 400),
+          sourceHandle: lineHandle,
+          contentHash: fingerprintMemoryContent(line),
+          memoryLineIndex: i,
+          expectedLineText: rawLine,
+        });
       }
-      const entries = await NodeFSP.readdir(targetDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isFile() || !SAFE_NOTE_FILENAME_RE.test(entry.name)) continue;
-        try {
-          const text = await readPrivateFile(NodePath.join(targetDir, entry.name), {
-            maxBytes: 128 * 1024,
+    }
+
+    // 1b. Scan retained historical MEMORY.md versions & summaries so facts present ONLY in
+    // historical snapshots still produce preview targets and get physically scrubbed!
+    const rawVersions = await store.listRawVersions(binding.id);
+    const seenVersionHashes = new Set(
+      targets.filter((t) => t.locationKind === "memory_line").map((t) => t.contentHash),
+    );
+    for (const ver of rawVersions) {
+      const vLines = ver.content.split(/\r\n?|\n/u);
+      for (let i = 0; i < vLines.length; i += 1) {
+        const line = vLines[i]!.trim();
+        if (!line) continue;
+        const hash = fingerprintMemoryContent(line);
+        if (seenVersionHashes.has(hash)) continue;
+        const hit =
+          (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
+          (targetClaim && hash === fingerprintMemoryContent(targetClaim.text));
+        if (hit) {
+          seenVersionHashes.add(hash);
+          push({
+            targetId: `memory_version:${ver.versionId}:${i + 1}`,
+            locationKind: "memory_line",
+            label: `Version history (${ver.versionId.slice(0, 8)})`,
+            excerpt: line.slice(0, 400),
+            sourceHandle: `version:${ver.versionId}:L${i + 1}`,
+            contentHash: hash,
+            historicalVersionId: ver.versionId,
           });
+        }
+      }
+      if (
+        effectiveQuery &&
+        matchesQuery(ver.summary, effectiveQuery) &&
+        !targets.some((t) => t.locationKind === "memory_line")
+      ) {
+        const hash = fingerprintMemoryContent(ver.summary);
+        if (!seenVersionHashes.has(hash)) {
+          seenVersionHashes.add(hash);
+          push({
+            targetId: `memory_version_summary:${ver.versionId}`,
+            locationKind: "memory_line",
+            label: `Version summary (${ver.versionId.slice(0, 8)})`,
+            excerpt: ver.summary.slice(0, 400),
+            sourceHandle: `version:${ver.versionId}:summary`,
+            contentHash: hash,
+            historicalVersionId: ver.versionId,
+          });
+        }
+      }
+    }
+
+    // 2. Scan claims.json
+    for (const claim of claimsStore.claims) {
+      if (claim.status === "forgotten") continue;
+      const handleKeys = [
+        `claim:${claim.claimId}`,
+        ...claim.evidenceHandles.map(canonicalEvidenceHandleKey),
+      ];
+      const hit =
+        claim.claimId === input.claimId ||
+        (effectiveQuery &&
+          (matchesQuery(claim.text, effectiveQuery) ||
+            (claim.quote ? matchesQuery(claim.quote, effectiveQuery) : false))) ||
+        handleKeys.some((h) => effectiveHandles.has(h));
+      if (hit) {
+        const extraHandles = [...handleKeys];
+        // Also exclude the quoted variant string if present so quoted claim text is tombstoned too!
+        const quotedText = claim.quote ? `${claim.text} (${claim.quote})` : undefined;
+        push({
+          targetId: `claim:${claim.claimId}`,
+          locationKind: "claim",
+          label: `Claim (${claim.kind})`,
+          excerpt: claim.text.slice(0, 400),
+          sourceHandle: `claim:${claim.claimId}`,
+          contentHash: fingerprintMemoryContent(claim.text),
+          claimId: claim.claimId,
+          expectedClaimHash: claimFingerprint(claim.text, claim.updatedAt),
+          extraSourceHandles: quotedText
+            ? [...extraHandles, `claim_quote:${claim.claimId}`]
+            : extraHandles,
+        });
+      }
+    }
+
+    // 3. Scan standing identity files (SOUL.md, USER.md, IDENTITY.md, AGENTS.md,
+    // PROACTIVE_PREFERENCES.md, HEARTBEAT.md) + recursive notes/, memory/, dreams/ (including
+    // dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md)!
+    const homeDir = assistantHome(stateDir, "personal").directory(binding);
+    for (const standingName of STANDING_IDENTITY_FILES) {
+      try {
+        const filePath = NodePath.join(homeDir, standingName);
+        const text = await readPrivateFile(filePath, { maxBytes: 128 * 1024 });
+        const fileHash = sha256Hex(text);
+        const revKey = `standing/${standingName}`;
+        const lines = text.split(/\r\n?|\n/u);
+        for (let i = 0; i < lines.length; i += 1) {
+          const rawLine = lines[i]!;
+          const line = rawLine.trim();
+          if (!line) continue;
+          const handleA = `standing:${standingName}:L${i + 1}`;
+          const handleB = `standing:${standingName}`;
+          const hit =
+            effectiveHandles.has(handleA) ||
+            effectiveHandles.has(handleB) ||
+            (effectiveQuery && matchesQuery(line, effectiveQuery));
+          if (hit) {
+            homeNoteRevisions[revKey] = fileHash;
+            push({
+              targetId: `standing:${standingName}:${i + 1}`,
+              locationKind: "home_note",
+              label: `${standingName}:${i + 1}`,
+              excerpt: line.slice(0, 400),
+              sourceHandle: handleA,
+              contentHash: fingerprintMemoryContent(line),
+              homeNoteFile: standingName,
+              homeNoteSubdir: "standing",
+              homeNoteRelPath: standingName,
+              homeNoteLineIndex: i,
+              expectedLineText: rawLine,
+            });
+          }
+        }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) {
+          // Ignore symlink/unreadable standing file during preview.
+        }
+      }
+    }
+
+    for (const subdir of ["notes", "memory", "dreams"] as const) {
+      try {
+        const targetDir =
+          subdir === "notes"
+            ? await ensureHomeNotesDirChain(stateDir, binding)
+            : NodePath.join(homeDir, subdir);
+        const walked = await walkPrivateMarkdownFiles(targetDir, 4);
+        for (const { relPath, fullPath } of walked) {
+          try {
+            const text = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 });
+            const fileHash = sha256Hex(text);
+            const revKey = `${subdir}/${relPath}`;
+            const lines = text.split(/\r\n?|\n/u);
+            for (let i = 0; i < lines.length; i += 1) {
+              const rawLine = lines[i]!;
+              const line = rawLine.trim();
+              if (!line || line.startsWith("# ")) continue;
+              const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+              const meta = subdir === "memory" ? parseDailyEntryMeta(line) : {};
+              const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
+              const handleA =
+                subdir === "notes"
+                  ? `home_note:${relPath}:L${i + 1}`
+                  : subdir === "memory"
+                    ? `daily_note:${binding.threadId}:${relPath}:${entryId}`
+                    : `dream:${relPath}:L${i + 1}`;
+              const handleB = subdir === "notes" ? `home_note:${relPath}` : `${subdir}/${relPath}`;
+              const hit =
+                effectiveHandles.has(handleA) ||
+                effectiveHandles.has(handleB) ||
+                (meta.claimId !== undefined && meta.claimId === input.claimId) ||
+                (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
+                (effectiveQuery &&
+                  (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
+              if (hit) {
+                homeNoteRevisions[revKey] = fileHash;
+                const extraHandles = [
+                  ...(meta.handleKey ? [meta.handleKey] : []),
+                  ...(meta.claimId ? [`claim:${meta.claimId}`] : []),
+                ];
+                push({
+                  targetId: `home_note:${subdir}:${relPath}:${i + 1}`,
+                  locationKind: "home_note",
+                  label: `${subdir}/${relPath}:${i + 1}`,
+                  excerpt: (cleaned || line).slice(0, 400),
+                  sourceHandle: handleA,
+                  contentHash: fingerprintMemoryContent(cleaned || line),
+                  homeNoteFile: NodePath.basename(relPath),
+                  homeNoteSubdir: subdir,
+                  homeNoteRelPath: relPath,
+                  homeNoteLineIndex: i,
+                  expectedLineText: rawLine,
+                  ...(extraHandles.length > 0 ? { extraSourceHandles: extraHandles } : {}),
+                });
+              }
+            }
+          } catch {
+            // Ignore unreadable or linked files during preview scan.
+          }
+        }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) throw cause;
+      }
+    }
+  }
+
+  // 3b. Scan side-chat daily logs (`side-chats/<hash>/memory/*.md`) for scoped side chats:
+  // - Side chat caller: ONLY its own side chat daily logs.
+  // - Main chat caller: all registered side chats' daily logs.
+  const sideThreadsToScan: ThreadId[] =
+    scope === "side" ? [threadId] : (workspace?.chats.map((c) => c.threadId) ?? []);
+  for (const sideTid of sideThreadsToScan) {
+    try {
+      const sideRoot = await sideChatHome(stateDir, binding, sideTid, false);
+      const memDir = NodePath.join(sideRoot, "memory");
+      const walked = await walkPrivateMarkdownFiles(memDir, 2);
+      for (const { relPath, fullPath } of walked) {
+        try {
+          const text = await readPrivateFile(fullPath, { maxBytes: 128 * 1024 });
           const fileHash = sha256Hex(text);
-          const revKey = `${subdir}/${entry.name}`;
+          const revKey = `side_memory/${sideTid}/${relPath}`;
           const lines = text.split(/\r\n?|\n/u);
           for (let i = 0; i < lines.length; i += 1) {
             const rawLine = lines[i]!;
             const line = rawLine.trim();
-            if (!line) continue;
-            const handleA =
-              subdir === "notes"
-                ? `home_note:${entry.name}:L${i + 1}`
-                : subdir === "memory"
-                  ? `daily_note:${entry.name}:L${i + 1}`
-                  : `dream:${entry.name}:L${i + 1}`;
-            const handleB =
-              subdir === "notes" ? `home_note:${entry.name}` : `${subdir}/${entry.name}`;
+            if (!line || line.startsWith("# ")) continue;
+            const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+            const meta = parseDailyEntryMeta(line);
+            const entryId = meta.entryId ?? sha256Hex(`${relPath}|${cleaned}`).slice(0, 16);
+            const handleA = `daily_note:${sideTid}:${relPath}:${entryId}`;
             const hit =
               effectiveHandles.has(handleA) ||
-              effectiveHandles.has(handleB) ||
-              (effectiveQuery && matchesQuery(line, effectiveQuery));
+              (meta.handleKey !== undefined && effectiveHandles.has(meta.handleKey)) ||
+              (effectiveQuery &&
+                (matchesQuery(line, effectiveQuery) || matchesQuery(cleaned, effectiveQuery)));
             if (hit) {
               homeNoteRevisions[revKey] = fileHash;
               push({
-                targetId: `home_note:${subdir}:${entry.name}:${i + 1}`,
+                targetId: `side_memory:${sideTid}:${relPath}:${i + 1}`,
                 locationKind: "home_note",
-                label: `${subdir}/${entry.name}:${i + 1}`,
-                excerpt: line.slice(0, 400),
+                label: `memory/${relPath}:${i + 1}`,
+                excerpt: (cleaned || line).slice(0, 400),
                 sourceHandle: handleA,
-                contentHash: fingerprintMemoryContent(line),
-                homeNoteFile: entry.name,
-                homeNoteSubdir: subdir,
+                contentHash: fingerprintMemoryContent(cleaned || line),
+                homeNoteFile: NodePath.basename(relPath),
+                homeNoteSubdir: "side_memory",
+                homeNoteRelPath: relPath,
+                homeNoteThreadId: sideTid,
                 homeNoteLineIndex: i,
                 expectedLineText: rawLine,
+                ...(meta.handleKey ? { extraSourceHandles: [meta.handleKey] } : {}),
               });
             }
           }
         } catch {
-          // Ignore unreadable or linked files during preview scan.
+          // Ignore unreadable side daily file.
         }
       }
     } catch (cause) {
-      if (!isMissingFileError(cause)) throw cause;
+      if (!isMissingFileError(cause)) {
+        // Ignore missing side chat home.
+      }
     }
   }
 
-  // 4. Scan private notes across ALL personal conversations (current + main + every side chat)
+  // 4. Scan private notes across scoped conversations (side chat: ONLY itself; main: all)
   const journalSequences: Record<string, number> = {};
   for (const conv of convList) {
     journalSequences[conv.threadId] = conv.sequence;
@@ -299,46 +522,50 @@ export async function buildForgetPlan(input: {
     }
   }
 
-  // 5. Scan confirmed shared summaries
-  for (const item of shared.shared) {
-    const handle = `summary:${item.id}`;
-    const hit =
-      (effectiveQuery && matchesQuery(item.summary, effectiveQuery)) ||
-      effectiveHandles.has(handle);
-    if (hit) {
-      push({
-        targetId: `shared_summary:${item.id}`,
-        locationKind: "shared_summary",
-        label: "Shared summary",
-        excerpt: item.summary.slice(0, 400),
-        sourceHandle: handle,
-        contentHash: fingerprintMemoryContent(item.summary),
-        sharedSummaryId: item.id,
-        expectedSharedSummary: item.summary,
-      });
+  // 5. Scan confirmed shared summaries (main chat only)
+  if (scope === "main") {
+    for (const item of shared.shared) {
+      const handle = `summary:${item.id}`;
+      const hit =
+        (effectiveQuery && matchesQuery(item.summary, effectiveQuery)) ||
+        effectiveHandles.has(handle);
+      if (hit) {
+        push({
+          targetId: `shared_summary:${item.id}`,
+          locationKind: "shared_summary",
+          label: "Shared summary",
+          excerpt: item.summary.slice(0, 400),
+          sourceHandle: handle,
+          contentHash: fingerprintMemoryContent(item.summary),
+          sharedSummaryId: item.id,
+          expectedSharedSummary: item.summary,
+        });
+      }
     }
   }
 
-  // 6. Scan pending Dreaming conflicts
-  for (const conflict of manifest.pendingConflicts) {
-    const conflictHandles = conflict.evidenceHandles.map(canonicalEvidenceHandleKey);
-    const hit =
-      (conflict.existingClaimId !== undefined && conflict.existingClaimId === input.claimId) ||
-      (effectiveQuery &&
-        (matchesQuery(conflict.candidateText, effectiveQuery) ||
-          matchesQuery(conflict.currentText, effectiveQuery))) ||
-      conflictHandles.some((h) => effectiveHandles.has(h));
-    if (hit) {
-      push({
-        targetId: `pending_conflict:${conflict.conflictId}`,
-        locationKind: "pending_conflict",
-        label: "Pending conflict",
-        excerpt: conflict.candidateText.slice(0, 400),
-        sourceHandle: `conflict:${conflict.conflictId}`,
-        contentHash: fingerprintMemoryContent(conflict.candidateText),
-        conflictId: conflict.conflictId,
-        extraSourceHandles: conflictHandles,
-      });
+  // 6. Scan pending Dreaming conflicts (main chat only)
+  if (scope === "main" && manifest) {
+    for (const conflict of manifest.pendingConflicts) {
+      const conflictHandles = conflict.evidenceHandles.map(canonicalEvidenceHandleKey);
+      const hit =
+        (conflict.existingClaimId !== undefined && conflict.existingClaimId === input.claimId) ||
+        (effectiveQuery &&
+          (matchesQuery(conflict.candidateText, effectiveQuery) ||
+            matchesQuery(conflict.currentText, effectiveQuery))) ||
+        conflictHandles.some((h) => effectiveHandles.has(h));
+      if (hit) {
+        push({
+          targetId: `pending_conflict:${conflict.conflictId}`,
+          locationKind: "pending_conflict",
+          label: "Pending conflict",
+          excerpt: conflict.candidateText.slice(0, 400),
+          sourceHandle: `conflict:${conflict.conflictId}`,
+          contentHash: fingerprintMemoryContent(conflict.candidateText),
+          conflictId: conflict.conflictId,
+          extraSourceHandles: conflictHandles,
+        });
+      }
     }
   }
 
@@ -365,6 +592,7 @@ export async function buildForgetPlan(input: {
   return {
     bindingId: binding.id,
     threadId,
+    scope,
     memoryBaseRevision: diskMemory.revision,
     homeNoteRevisions,
     journalSequences,
@@ -394,29 +622,47 @@ export async function executeForgetSweep(input: {
     const store = memoryVersionStore(stateDir);
 
     const memoryLineTargets = selected.filter(
-      (t) => t.locationKind === "memory_line" && t.memoryLineIndex !== undefined,
+      (t) =>
+        t.locationKind === "memory_line" &&
+        t.memoryLineIndex !== undefined &&
+        storedPlan.scope === "main",
+    );
+    const historicalVersionTargets = selected.filter(
+      (t) =>
+        t.locationKind === "memory_line" &&
+        t.historicalVersionId !== undefined &&
+        storedPlan.scope === "main",
     );
     const claimTargets = selected.filter(
-      (t) => t.locationKind === "claim" && t.claimId !== undefined,
+      (t) => t.locationKind === "claim" && t.claimId !== undefined && storedPlan.scope === "main",
     );
     const homeNoteTargets = selected.filter(
       (t) =>
         t.locationKind === "home_note" &&
         t.homeNoteFile !== undefined &&
         t.homeNoteLineIndex !== undefined &&
-        SAFE_NOTE_FILENAME_RE.test(t.homeNoteFile),
+        SAFE_NOTE_FILENAME_RE.test(t.homeNoteFile) &&
+        (storedPlan.scope === "main" ||
+          (t.homeNoteSubdir === "side_memory" && t.homeNoteThreadId === storedPlan.threadId)),
     );
     const privateNoteTargets = selected.filter(
       (t) =>
         t.locationKind === "private_note" &&
         t.privateNoteId !== undefined &&
-        t.privateNoteThreadId !== undefined,
+        t.privateNoteThreadId !== undefined &&
+        (storedPlan.scope === "main" || t.privateNoteThreadId === storedPlan.threadId),
     );
     const sharedSummaryTargets = selected.filter(
-      (t) => t.locationKind === "shared_summary" && t.sharedSummaryId !== undefined,
+      (t) =>
+        t.locationKind === "shared_summary" &&
+        t.sharedSummaryId !== undefined &&
+        storedPlan.scope === "main",
     );
     const conflictTargets = selected.filter(
-      (t) => t.locationKind === "pending_conflict" && t.conflictId !== undefined,
+      (t) =>
+        t.locationKind === "pending_conflict" &&
+        t.conflictId !== undefined &&
+        storedPlan.scope === "main",
     );
 
     // 0. Revalidate EVERY selected target under the shared write lock BEFORE writing exclusions
@@ -469,8 +715,9 @@ export async function executeForgetSweep(input: {
     const homeNoteFiles = new Map<
       string,
       {
-        readonly subdir: "notes" | "memory" | "dreams";
-        readonly fileName: string;
+        readonly subdir: "notes" | "memory" | "dreams" | "standing" | "side_memory";
+        readonly relPath: string;
+        readonly filePath: string;
         readonly text: string;
         readonly indices: Set<number>;
       }
@@ -480,22 +727,38 @@ export async function executeForgetSweep(input: {
       const byFile = new Map<string, InternalForgetTarget[]>();
       for (const target of homeNoteTargets) {
         const subdir = target.homeNoteSubdir ?? "notes";
-        const key = `${subdir}/${target.homeNoteFile!}`;
+        const relPath = target.homeNoteRelPath ?? target.homeNoteFile!;
+        const key =
+          subdir === "side_memory"
+            ? `side_memory/${target.homeNoteThreadId!}/${relPath}`
+            : `${subdir}/${relPath}`;
         const list = byFile.get(key) ?? [];
         list.push(target);
         byFile.set(key, list);
       }
       for (const [revKey, fileTargets] of byFile) {
-        const subdir = fileTargets[0]!.homeNoteSubdir ?? "notes";
-        const fileName = fileTargets[0]!.homeNoteFile!;
-        const targetDir =
-          subdir === "notes"
-            ? await ensureHomeNotesDirChain(stateDir, binding)
-            : NodePath.join(homeDir, subdir);
-        if (subdir !== "notes") {
-          await ensureLocalDirectory(targetDir, false);
+        const first = fileTargets[0]!;
+        const subdir = first.homeNoteSubdir ?? "notes";
+        const relPath = first.homeNoteRelPath ?? first.homeNoteFile!;
+        let filePath: string;
+        if (subdir === "standing") {
+          await ensureLocalDirectory(homeDir, false);
+          filePath = NodePath.join(homeDir, relPath);
+        } else if (subdir === "side_memory") {
+          const sideRoot = await sideChatHome(stateDir, binding, first.homeNoteThreadId!, false);
+          const memDir = NodePath.join(sideRoot, "memory");
+          await ensureLocalDirectory(memDir, false);
+          filePath = NodePath.join(memDir, relPath);
+        } else {
+          const targetDir =
+            subdir === "notes"
+              ? await ensureHomeNotesDirChain(stateDir, binding)
+              : NodePath.join(homeDir, subdir);
+          if (subdir !== "notes") {
+            await ensureLocalDirectory(targetDir, false);
+          }
+          filePath = NodePath.join(targetDir, relPath);
         }
-        const filePath = NodePath.join(targetDir, fileName);
         let text: string;
         try {
           text = await readPrivateFile(filePath, { maxBytes: 128 * 1024 });
@@ -506,7 +769,7 @@ export async function executeForgetSweep(input: {
           throw cause;
         }
         const expectedFileHash =
-          storedPlan.homeNoteRevisions[revKey] ?? storedPlan.homeNoteRevisions[fileName];
+          storedPlan.homeNoteRevisions[revKey] ?? storedPlan.homeNoteRevisions[first.homeNoteFile!];
         if (!expectedFileHash || sha256Hex(text) !== expectedFileHash) {
           throw stalePreviewError(`${revKey} changed since preview.`);
         }
@@ -516,14 +779,23 @@ export async function executeForgetSweep(input: {
           const currentLine = lines[target.homeNoteLineIndex!];
           if (
             currentLine === undefined ||
-            (target.expectedLineText !== undefined && currentLine !== target.expectedLineText) ||
-            fingerprintMemoryContent(currentLine) !== target.contentHash
+            (target.expectedLineText !== undefined && currentLine !== target.expectedLineText)
+          ) {
+            throw stalePreviewError(`A selected line in ${revKey} changed since preview.`);
+          }
+          const cleaned = currentLine
+            .trim()
+            .replace(/\s*<!--[^>]*-->\s*$/u, "")
+            .trim();
+          if (
+            fingerprintMemoryContent(currentLine) !== target.contentHash &&
+            fingerprintMemoryContent(cleaned) !== target.contentHash
           ) {
             throw stalePreviewError(`A selected line in ${revKey} changed since preview.`);
           }
           indices.add(target.homeNoteLineIndex!);
         }
-        homeNoteFiles.set(revKey, { subdir, fileName, text, indices });
+        homeNoteFiles.set(revKey, { subdir, relPath, filePath, text, indices });
       }
     }
 
@@ -660,11 +932,15 @@ export async function executeForgetSweep(input: {
     }
 
     // 2. Persist opaque exclusion tombstones (never storing forgotten plaintext!).
+    const updatedExclusionsStore =
+      newExclusions.length > 0
+        ? {
+            ...exclusionsStore,
+            exclusions: [...newExclusions, ...exclusionsStore.exclusions],
+          }
+        : exclusionsStore;
     if (newExclusions.length > 0) {
-      await store.writeExclusions({
-        ...exclusionsStore,
-        exclusions: [...newExclusions, ...exclusionsStore.exclusions],
-      });
+      await store.writeExclusions(updatedExclusionsStore);
     }
 
     // 3. Remove selected MEMORY.md lines & bump exclusionEpoch atomically.
@@ -672,6 +948,7 @@ export async function executeForgetSweep(input: {
     const conflictIdsToRemove = new Set(conflictTargets.map((t) => t.conflictId!));
     let removedMemoryLines = 0;
     let removedConflicts = 0;
+    let latestManifest = manifest;
 
     if (lineIndices.size > 0) {
       const lines = disk.content.split(/\r\n?|\n/u);
@@ -713,20 +990,41 @@ export async function executeForgetSweep(input: {
       if (committed.conflict) {
         throw stalePreviewError("MEMORY.md changed concurrently during forget sweep.");
       }
+      latestManifest = committed.manifest;
     } else if (selected.length > 0) {
       const keptConflicts =
         conflictIdsToRemove.size > 0
           ? manifest.pendingConflicts.filter((c) => !conflictIdsToRemove.has(c.conflictId))
           : manifest.pendingConflicts;
       removedConflicts = manifest.pendingConflicts.length - keptConflicts.length;
-      await store.writeManifest({
+      latestManifest = {
         ...manifest,
         exclusionEpoch: (manifest.exclusionEpoch ?? 0) + 1,
         pendingConflicts: keptConflicts,
-      });
+      };
+      await store.writeManifest(latestManifest);
     }
 
-    // 4. Remove forgotten claims completely (zero forgotten plaintext remains in claims.json).
+    // 3b. Physically scrub ALL retained historical MEMORY.md version snapshots & manifest summaries
+    // so neither current readers nor 2.16.0 downgrade readers can recover forgotten plaintext!
+    if (storedPlan.scope === "main" && selected.length > 0) {
+      const scrubRes = await store.scrubHistoricalVersionsUnlocked({
+        bindingId: binding.id,
+        manifest: latestManifest,
+        exclusions: buildExclusionLookup(updatedExclusionsStore),
+        scrubSummaryTerms: [
+          ...(storedPlan.plan.query ? [storedPlan.plan.query] : []),
+          ...historicalVersionTargets.map((t) => t.excerpt.slice(0, 60)),
+        ],
+      });
+      latestManifest = scrubRes.manifest;
+      if (historicalVersionTargets.length > 0 && removedMemoryLines === 0) {
+        removedMemoryLines = scrubRes.scrubbedVersions;
+      }
+    }
+
+    // 4. Remove forgotten claims completely (zero forgotten plaintext remains in claims.json)
+    // and rebuild ALIGNMENT_SYNTHESIS.md from remaining effective durable claims.
     const claimIds = new Set(claimTargets.map((t) => t.claimId!));
     let removedClaims = 0;
     if (claimIds.size > 0) {
@@ -734,37 +1032,44 @@ export async function executeForgetSweep(input: {
       removedClaims = claimsStore.claims.length - kept.length;
       if (removedClaims > 0) {
         await store.writeClaims({ ...claimsStore, claims: kept });
+        const nowMs = Date.parse(nowIso);
+        const durableLines = kept
+          .filter(
+            (c) =>
+              isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : Date.now()) &&
+              (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+          )
+          .slice(0, 24)
+          .map((c) => `- ${c.text}`);
+        await rebuildAlignmentSynthesis({
+          stateDir,
+          binding,
+          nowIso,
+          synthesisLines: durableLines,
+        }).catch(() => {});
       }
     }
 
-    // 5. Remove lines from assistants/<bindingId>/{notes,memory,dreams}/* (propagate failures!).
+    // 5. Remove lines from standing files, nested notes/memory/dreams, and side daily logs.
     let removedHomeNotes = 0;
     if (homeNoteFiles.size > 0) {
-      const homeDir = assistantHome(stateDir, "personal").directory(binding);
-      for (const [, { subdir, fileName, text, indices }] of homeNoteFiles) {
-        const targetDir =
-          subdir === "notes"
-            ? await ensureHomeNotesDirChain(stateDir, binding)
-            : NodePath.join(homeDir, subdir);
-        const filePath = NodePath.join(targetDir, fileName);
+      for (const [, { subdir, filePath, text, indices }] of homeNoteFiles) {
         const lines = text.split(/\r\n?|\n/u);
         const kept = lines.filter((_, idx) => !indices.has(idx));
         removedHomeNotes += lines.length - kept.length;
         const nextText = kept.join("\n").trim();
-        if (!nextText) {
+        if (!nextText && subdir !== "standing") {
           await NodeFSP.rm(filePath, { force: true });
         } else {
-          await replacePrivateFile(filePath, nextText + "\n", { syncDir: true });
+          await replacePrivateFile(filePath, nextText ? nextText + "\n" : "", { syncDir: true });
         }
       }
     }
 
-    // 6. Scrub forgotten content hashes from the persistent embedding index sidecar.
-    const forgottenContentHashes = new Set(selected.map((t) => t.contentHash));
-    if (forgottenContentHashes.size > 0) {
-      await memoryEmbeddingIndexStore(stateDir)
-        .scrubContentHashes(binding.id, forgottenContentHashes)
-        .catch(() => {});
+    // 6. Completely invalidate the disposable embedding index sidecar on Forget so zero stale
+    // vectors, chunk variants, or concurrent in-flight results can survive.
+    if (selected.length > 0) {
+      await memoryEmbeddingIndexStore(stateDir).clear(binding.id);
     }
 
     return {

@@ -12,7 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
-import { assistantHome } from "./assistantHome.ts";
+import { assistantHome, sideChatHome, sideChatProjectId } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import { eligibleExchanges, regenerateDigestBatch } from "./journalDigest.ts";
 import { conversationFile, pageFile } from "./journalStore.ts";
@@ -33,9 +33,14 @@ import {
   type RetrievalFetch,
 } from "./memoryRetrieval.ts";
 import {
+  appendDailyMemoryEntry,
+  deleteAssistantLibraryFile,
+  mkdirAssistantLibrary,
   readAlignmentSynthesis,
   readDailyMemoryChunks,
+  readAssistantLibraryFile,
   saveStandingIdentityFile,
+  writeAssistantLibraryFile,
 } from "./memoryStandingFiles.ts";
 import {
   buildExclusionLookup,
@@ -119,8 +124,9 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                   data: inputs.map((text, index) => ({
                     index,
                     // Semantic target & query align strongly on axis 0; meeting noise on axis 1
-                    embedding:
-                      /核磁共振|医院|hospital|mri/iu.test(text) ? [0.99, 0.05] : [0.05, 0.99],
+                    embedding: /核磁共振|医院|hospital|mri/iu.test(text)
+                      ? [0.99, 0.05]
+                      : [0.05, 0.99],
                   })),
                 }),
                 { status: 200, headers: { "Content-Type": "application/json" } },
@@ -217,7 +223,8 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
             store.commitMemoryWrite({
               binding,
               baseRevision: init.revision,
-              content: "- SecretLineOne AlphaToken\n- KeepLineTwo BetaToken\n- KeepLineThree GammaToken",
+              content:
+                "- SecretLineOne AlphaToken\n- KeepLineTwo BetaToken\n- KeepLineThree GammaToken",
               actor: "user",
               summary: "v1",
               nowIso,
@@ -234,8 +241,20 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               ...ws,
               revision: ws.revision + 1,
               chats: [
-                { threadId: side1Id, title: "Side 1", spaceId: null, archived: false, updatedAt: nowIso },
-                { threadId: side2Id, title: "Side 2", spaceId: null, archived: false, updatedAt: nowIso },
+                {
+                  threadId: side1Id,
+                  title: "Side 1",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: nowIso,
+                },
+                {
+                  threadId: side2Id,
+                  title: "Side 2",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: nowIso,
+                },
               ],
             }),
           );
@@ -693,7 +712,13 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               revision: ws.revision + 1,
               spaces: [space],
               chats: [
-                { threadId: sideId, title: "Side Search", spaceId: null, archived: false, updatedAt: nowIso },
+                {
+                  threadId: sideId,
+                  title: "Side Search",
+                  spaceId: null,
+                  archived: false,
+                  updatedAt: nowIso,
+                },
               ],
             }),
           );
@@ -744,10 +769,12 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                       tid === sideId
                         ? [
                             {
+                              position: 0,
                               visibility: "local",
                               sourceThreadId: sideId,
                               item: {
                                 type: "user_message",
+                                createdBy: "user",
                                 threadId: sideId,
                                 messageId: "msg-side-hit",
                                 text: "Remember NebulaKeyword77 in side chat",
@@ -758,6 +785,7 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
                           ]
                         : [],
                     hasMore: false,
+                    hasEarlier: false,
                   }),
                 getThreadShell: () =>
                   Effect.succeed({
@@ -901,6 +929,916 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
               expect(wrongThreadExit._tag).toBe("Failure");
             }
           }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra R1 #1, #5, #7, #14, #19, #26: side-chat RPC isolation, paused/sensitive retrieval blocking, corrupt exclusions fail-closed, per-chat goal tracking isolation, corrupt retrieval repair, and multi-page searchChats",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r1-batcha1-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+
+          const sideA = sideChatThreadId(NodeCrypto.randomUUID());
+          const sideB = sideChatThreadId(NodeCrypto.randomUUID());
+          const nowIso = "2026-12-26T12:00:00.000Z";
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws = yield* Effect.promise(() => wsStore.read(launchedBinding));
+          const goalId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            wsStore.write(launchedBinding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideA,
+                  title: "Side Chat A",
+                  spaceId: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                  archived: false,
+                },
+                {
+                  threadId: sideB,
+                  title: "Side Chat B",
+                  spaceId: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                  archived: false,
+                },
+              ],
+              goals: [
+                {
+                  id: goalId,
+                  title: "Ship Muse alignment",
+                  detail: "",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: nowIso,
+                },
+              ],
+              tracking: {
+                watches: [
+                  {
+                    goalId,
+                    threadId: sideB,
+                    schedule: {
+                      startAt: nowIso,
+                      timeZone: "UTC",
+                      repeat: "daily",
+                    },
+                    nextAt: "2026-12-27T12:00:00.000Z",
+                    paused: false,
+                    staleDays: 3,
+                  },
+                ],
+                checks: [
+                  {
+                    goalId,
+                    threadId: sideB,
+                    at: nowIso,
+                    scheduledFor: null,
+                    progress: "behind",
+                    waiting: 0,
+                    failed: 1,
+                    stalled: 0,
+                    openChildren: 0,
+                    totalChildren: 0,
+                    reminderDue: false,
+                  },
+                ],
+              },
+            }),
+          );
+
+          // #14: sideA turnContext MUST NOT see sideB's tracking watch or progress check!
+          const sideACwd = yield* Effect.promise(() =>
+            sideChatHome(stateDir, launchedBinding, sideA, true),
+          );
+          const sideAContext = yield* assistantTurnContext({
+            thread: {
+              id: sideA,
+              projectId: sideChatProjectId(launchedBinding, sideA),
+              worktreePath: null,
+            },
+            cwd: sideACwd,
+            stateDir,
+          });
+          expect(sideAContext).toContain("Ship Muse alignment");
+          expect(sideAContext).not.toContain('"progress":"behind"');
+          expect(sideAContext).not.toContain('"tracked":true');
+
+          const store = memoryVersionStore(stateDir);
+          const paths = memoryStatePaths(stateDir, launchedBinding.id);
+          const initMem = yield* Effect.promise(() => store.readDiskMemory(launchedBinding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding: launchedBinding,
+              baseRevision: initMem.revision,
+              content: "- MainTopSecretNote99",
+              actor: "user",
+              summary: "Seed main secret",
+              nowIso,
+            }),
+          );
+
+          // #7: Corrupt exclusions.json MUST fail closed in turnContext (never leak MEMORY.md)!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(paths.exclusionsFile, "{not-valid-json", { mode: 0o600 }),
+          );
+          const corruptExit = yield* Effect.exit(
+            assistantTurnContext({
+              thread: {
+                id: launchedBinding.threadId,
+                projectId: launchedBinding.projectId,
+                worktreePath: null,
+              },
+              cwd: home.directory(launchedBinding),
+              stateDir,
+            }),
+          );
+          expect(corruptExit._tag).toBe("Failure");
+          yield* Effect.promise(() => NodeFSP.rm(paths.exclusionsFile, { force: true }));
+
+          // #19: Corrupt retrieval-config.json MUST be repairable via updateRetrievalConfig!
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(paths.retrievalConfigFile, "{broken-retrieval", { mode: 0o600 }),
+          );
+
+          // Seed multi-page timeline for #26 + sensitive/paused messages for #5.
+          const pausedIso = "2026-12-26T10:30:00.000Z";
+          const svcLayer = Layer.effect(
+            PavraMemoryService.PavraMemoryService,
+            PavraMemoryService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launchedBinding),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launchedBinding,
+                    projectId: launchedBinding.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getTimelinePage: (tid: ThreadId, opts: { beforePosition?: number }) => {
+                  if (tid === launchedBinding.threadId) {
+                    if (opts.beforePosition === Number.POSITIVE_INFINITY) {
+                      return Effect.succeed({
+                        items: [
+                          {
+                            position: 20,
+                            visibility: "local",
+                            sourceThreadId: tid,
+                            item: {
+                              type: "user_message",
+                              createdBy: "user",
+                              runId: "run-secret",
+                              threadId: tid,
+                              messageId: "m-secret-u",
+                              text: "My password: ultra-secret-token-999",
+                              status: "completed",
+                              updatedAt: DateTime.makeUnsafe(
+                                Date.parse("2026-12-26T11:30:00.000Z"),
+                              ),
+                            },
+                          },
+                          {
+                            position: 21,
+                            visibility: "local",
+                            sourceThreadId: tid,
+                            item: {
+                              type: "assistant_message",
+                              runId: "run-secret",
+                              threadId: tid,
+                              messageId: "m-secret-a",
+                              text: "Noted your password echo ultra-secret-token-999",
+                              status: "completed",
+                              streaming: false,
+                              updatedAt: DateTime.makeUnsafe(
+                                Date.parse("2026-12-26T11:30:05.000Z"),
+                              ),
+                            },
+                          },
+                          {
+                            position: 22,
+                            visibility: "local",
+                            sourceThreadId: tid,
+                            item: {
+                              type: "user_message",
+                              createdBy: "user",
+                              runId: "run-paused",
+                              threadId: tid,
+                              messageId: "m-paused-u",
+                              text: "PausedRangeMarker55 while paused",
+                              status: "completed",
+                              updatedAt: DateTime.makeUnsafe(Date.parse(pausedIso)),
+                            },
+                          },
+                        ],
+                        totalItems: 23,
+                        hasMore: false,
+                        hasEarlier: true,
+                      });
+                    }
+                    return Effect.succeed({
+                      items: [
+                        {
+                          position: 5,
+                          visibility: "local",
+                          sourceThreadId: tid,
+                          item: {
+                            type: "user_message",
+                            createdBy: "user",
+                            runId: "run-old",
+                            threadId: tid,
+                            messageId: "m-old-u",
+                            text: "AncientPageHit888 on earlier timeline page",
+                            status: "completed",
+                            updatedAt: DateTime.makeUnsafe(Date.parse("2026-12-25T09:00:00.000Z")),
+                          },
+                        },
+                      ],
+                      totalItems: 23,
+                      hasMore: true,
+                      hasEarlier: false,
+                    });
+                  }
+                  if (tid === sideA) {
+                    return Effect.succeed({
+                      items: [
+                        {
+                          position: 1,
+                          visibility: "local",
+                          sourceThreadId: sideA,
+                          item: {
+                            type: "user_message",
+                            createdBy: "user",
+                            runId: "run-sidea",
+                            threadId: sideA,
+                            messageId: "m-sidea-1",
+                            text: "SideAOnlyTerm77",
+                            status: "completed",
+                            updatedAt: DateTime.makeUnsafe(Date.parse("2026-12-26T11:00:00.000Z")),
+                          },
+                        },
+                      ],
+                      totalItems: 1,
+                      hasMore: false,
+                      hasEarlier: false,
+                    });
+                  }
+                  return Effect.succeed({
+                    items: [],
+                    totalItems: 0,
+                    hasMore: false,
+                    hasEarlier: false,
+                  });
+                },
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launchedBinding.threadId,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunCompletedAt: null,
+                    latestUserMessageAt: null,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () => Effect.succeed([]),
+              }),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* PavraMemoryService.PavraMemoryService;
+
+            // #1: Side-chat subscribe returns strictly scoped empty snapshot (no main MEMORY.md!).
+            const sideSnap = yield* Stream.runHead(service.subscribe(sideA));
+            expect(sideSnap._tag).toBe("Some");
+            if (sideSnap._tag === "Some") {
+              expect(sideSnap.value.scope).toBe("side");
+              expect(sideSnap.value.content).toBe("");
+              expect(sideSnap.value.versions).toEqual([]);
+              expect(sideSnap.value.claims).toEqual([]);
+              expect(sideSnap.value.exclusionCount).toBe(0);
+            }
+
+            // #1: Side chat MUST be rejected from ALL main-only privileged memory RPCs!
+            const sideBlockedCommands = [
+              service.command({ action: "setPaused", threadId: sideA, paused: true }),
+              service.command({
+                action: "saveMemory",
+                threadId: sideA,
+                baseRevision: initMem.revision,
+                content: "hacked",
+              }),
+              service.command({ action: "listIdentityFiles", threadId: sideA }),
+              service.command({ action: "readIdentityFile", threadId: sideA, fileName: "SOUL.md" }),
+              service.command({ action: "listLibraryFiles", threadId: sideA }),
+              service.command({ action: "runDreaming", threadId: sideA }),
+              service.command({ action: "reindexMemory", threadId: sideA }),
+              service.command({
+                action: "explainClaim",
+                threadId: sideA,
+                claimId: NodeCrypto.randomUUID(),
+              }),
+            ];
+            for (const cmd of sideBlockedCommands) {
+              const exit = yield* Effect.exit(cmd);
+              expect(exit._tag).toBe("Failure");
+            }
+
+            // #1: Side-chat searchChats MUST NOT leak main chat hits!
+            const sideSearchMain = yield* service.command({
+              action: "searchChats",
+              threadId: sideA,
+              query: "AncientPageHit888",
+            });
+            expect(sideSearchMain.kind).toBe("chatSearch");
+            if (sideSearchMain.kind === "chatSearch") {
+              expect(sideSearchMain.hits).toEqual([]);
+            }
+            const sideSearchOwn = yield* service.command({
+              action: "searchChats",
+              threadId: sideA,
+              query: "SideAOnlyTerm77",
+            });
+            expect(sideSearchOwn.kind).toBe("chatSearch");
+            if (sideSearchOwn.kind === "chatSearch") {
+              expect(sideSearchOwn.hits.length).toBe(1);
+              expect(sideSearchOwn.hits[0]?.threadId).toBe(sideA);
+            }
+
+            // #26: Main searchChats paginates backward across multiple pages to find older hits!
+            const mainSearchOld = yield* service.command({
+              action: "searchChats",
+              threadId: launchedBinding.threadId,
+              query: "AncientPageHit888",
+            });
+            expect(mainSearchOld.kind).toBe("chatSearch");
+            if (mainSearchOld.kind === "chatSearch") {
+              expect(mainSearchOld.hits.length).toBe(1);
+              expect(mainSearchOld.hits[0]?.messageId).toBe("m-old-u");
+            }
+
+            // #19: Repair corrupted retrieval-config.json via updateRetrievalConfig!
+            const repaired = yield* service.command({
+              action: "updateRetrievalConfig",
+              threadId: launchedBinding.threadId,
+              config: {
+                embedding: { enabled: false, baseUrl: "", model: "" },
+                rerank: { enabled: false, baseUrl: "", model: "" },
+              },
+            });
+            expect(repaired.kind).toBe("state");
+            if (repaired.kind === "state") {
+              expect(repaired.snapshot.retrieval.degradedToLexical).toBe(false);
+            }
+
+            // #5: Record paused range covering 10:00..11:00 and verify MCP search skips both
+            // paused-range messages AND password/echo runs, AND reindexMemory fails while paused!
+            const curManifest = yield* Effect.promise(() =>
+              store.reconcileWithDisk(launchedBinding, nowIso),
+            );
+            yield* Effect.promise(() =>
+              store.writeManifest({
+                ...curManifest,
+                pausedRanges: [
+                  {
+                    from: "2026-12-26T10:00:00.000Z",
+                    until: "2026-12-26T11:00:00.000Z",
+                  },
+                ],
+              }),
+            );
+            const secretSearch = yield* service.mcpQuery(launchedBinding.threadId, {
+              action: "search",
+              query: "ultra-secret-token-999",
+              kinds: ["chat_history"],
+            });
+            expect(JSON.parse(secretSearch.message).results).toEqual([]);
+            const pausedSearch = yield* service.mcpQuery(launchedBinding.threadId, {
+              action: "search",
+              query: "PausedRangeMarker55",
+              kinds: ["chat_history"],
+            });
+            expect(JSON.parse(pausedSearch.message).results).toEqual([]);
+
+            yield* service.command({
+              action: "setPaused",
+              threadId: launchedBinding.threadId,
+              paused: true,
+            });
+            const pausedReindexExit = yield* Effect.exit(
+              service.command({
+                action: "reindexMemory",
+                threadId: launchedBinding.threadId,
+              }),
+            );
+            expect(pausedReindexExit._tag).toBe("Failure");
+          }).pipe(Effect.provide(svcLayer));
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra R1 #3, #4, #8, #16, #17, #18: concurrent Forget blocks stale embedding write & scrubs standing/nested/side files, case-insensitive library block, stable daily entryId, >1000-char chunking, and deterministic BGE sigmoid",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r1-batcha2-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+          const sideId = sideChatThreadId(NodeCrypto.randomUUID());
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws = yield* Effect.promise(() => wsStore.read(launchedBinding));
+          const nowIso = "2026-12-26T12:00:00.000Z";
+          yield* Effect.promise(() =>
+            wsStore.write(launchedBinding, {
+              ...ws,
+              revision: ws.revision + 1,
+              chats: [
+                {
+                  threadId: sideId,
+                  title: "Side Notes",
+                  spaceId: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                  archived: false,
+                },
+              ],
+            }),
+          );
+
+          const emptyExclusions = buildExclusionLookup({
+            version: 1,
+            bindingId: launchedBinding.id,
+            exclusions: [],
+          });
+          // #8: Library rejects macOS case-variant reserved files, absolute paths, and non-empty dir delete!
+          for (const badPath of ["MeMoRy.Md", "SoUl.Md", "/etc/passwd", "\\windows\\sys"]) {
+            const exit = yield* Effect.exit(
+              Effect.tryPromise(() =>
+                writeAssistantLibraryFile({
+                  stateDir,
+                  binding: launchedBinding,
+                  path: badPath,
+                  content: "blocked",
+                  exclusions: emptyExclusions,
+                }),
+              ),
+            );
+            expect(exit._tag).toBe("Failure");
+          }
+          yield* Effect.promise(() =>
+            mkdirAssistantLibrary({ stateDir, binding: launchedBinding, path: "nested" }),
+          );
+          yield* Effect.promise(() =>
+            writeAssistantLibraryFile({
+              stateDir,
+              binding: launchedBinding,
+              path: "nested/keep.md",
+              content: "keep",
+              exclusions: emptyExclusions,
+            }),
+          );
+          const nonEmptyRmExit = yield* Effect.exit(
+            Effect.tryPromise(() =>
+              deleteAssistantLibraryFile({ stateDir, binding: launchedBinding, path: "nested" }),
+            ),
+          );
+          expect(nonEmptyRmExit._tag).toBe("Failure");
+          const readKeep = yield* Effect.promise(() =>
+            readAssistantLibraryFile({
+              stateDir,
+              binding: launchedBinding,
+              path: "nested/keep.md",
+              exclusions: emptyExclusions,
+            }),
+          );
+          expect(readKeep.content).toBe("keep");
+
+          // #4 & #16: Seed standing SOUL.md, nested notes/sub/deep.md, ALIGNMENT_SYNTHESIS.md,
+          // and two daily entries (verifying stable entryId after deleting entry 1).
+          const soulSave = yield* Effect.promise(() =>
+            saveStandingIdentityFile({
+              stateDir,
+              binding: launchedBinding,
+              fileName: "SOUL.md",
+              baseRevision: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              content: "Keep calm tone\nNever mention QuantumZebra44\n",
+            }),
+          );
+          expect(soulSave.conflict).toBe(false);
+          const deepDir = NodePath.join(home.directory(launchedBinding), "notes", "sub");
+          yield* Effect.promise(() => NodeFSP.mkdir(deepDir, { recursive: true, mode: 0o700 }));
+          const deepFile = NodePath.join(deepDir, "deep.md");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(deepFile, "Safe note\nSecret QuantumZebra44 in nested dir\n", {
+              mode: 0o600,
+            }),
+          );
+          const synthDir = NodePath.join(
+            home.directory(launchedBinding),
+            "dreams",
+            "alignment",
+            "derived",
+          );
+          yield* Effect.promise(() => NodeFSP.mkdir(synthDir, { recursive: true, mode: 0o700 }));
+          const synthFile = NodePath.join(synthDir, "ALIGNMENT_SYNTHESIS.md");
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              synthFile,
+              "# Alignment\n- QuantumZebra44 synthesis line\n- Keep synthesis\n",
+              {
+                mode: 0o600,
+              },
+            ),
+          );
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding: launchedBinding,
+              threadId: sideId,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "QuantumZebra44 side daily entry",
+              handleKey: "message:side:1",
+            }),
+          );
+          yield* Effect.promise(() =>
+            appendDailyMemoryEntry({
+              stateDir,
+              binding: launchedBinding,
+              threadId: sideId,
+              observedAt: nowIso,
+              speaker: "user",
+              kind: "fact",
+              text: "KeepSecondDailyEntry intact",
+              handleKey: "message:side:2",
+            }),
+          );
+
+          // Main Forget sweeps standing SOUL.md, nested notes/sub/deep.md, ALIGNMENT_SYNTHESIS.md, and side daily log!
+          const forgetPlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "QuantumZebra44",
+              nowIso,
+            }),
+          );
+          expect(forgetPlan.plan.targets.length).toBeGreaterThanOrEqual(4);
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: forgetPlan,
+              targetIds: forgetPlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          expect(
+            yield* Effect.promise(() =>
+              NodeFSP.readFile(NodePath.join(home.directory(launchedBinding), "SOUL.md"), "utf8"),
+            ),
+          ).not.toContain("QuantumZebra44");
+          expect(yield* Effect.promise(() => NodeFSP.readFile(deepFile, "utf8"))).not.toContain(
+            "QuantumZebra44",
+          );
+          expect(yield* Effect.promise(() => NodeFSP.readFile(synthFile, "utf8"))).not.toContain(
+            "QuantumZebra44",
+          );
+          const remainingSideDaily = yield* Effect.promise(() =>
+            readDailyMemoryChunks({
+              stateDir,
+              binding: launchedBinding,
+              threadId: sideId,
+              exclusions: emptyExclusions,
+            }),
+          );
+          expect(remainingSideDaily.length).toBe(1);
+          expect(remainingSideDaily[0]?.text).toContain("KeepSecondDailyEntry");
+          expect(remainingSideDaily[0]?.entryId).toBeTruthy();
+
+          // #3 & #17: Concurrent Forget during in-flight embedding search MUST prevent stale results
+          // AND prevent stale embedding index resurrection on disk! Also test >1000-char chunking!
+          const store = memoryVersionStore(stateDir);
+          const longFiller = "padding ".repeat(160); // > 1200 chars
+          const longDoc = `${longFiller} DeepTailAnchor777`;
+          const curMem = yield* Effect.promise(() => store.readDiskMemory(launchedBinding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding: launchedBinding,
+              baseRevision: curMem.revision,
+              content: "- RaceForgetTarget555\n- KeepSafeBaselineLine",
+              actor: "user",
+              summary: "Race seed",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(home.directory(launchedBinding), "notes", "long-tail.md"),
+              longDoc,
+              { mode: 0o600 },
+            ),
+          );
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: launchedBinding.id,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:8081/v1",
+                model: "bge-m3",
+              },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+
+          // Test >1000-char chunking finds DeepTailAnchor777 via dense vector on chunk 2!
+          const chunkFetch: RetrievalFetch = async (_url, init) => {
+            const body = JSON.parse(String(init?.body ?? "{}")) as { input: string[] };
+            const data = body.input.map((text, index) => ({
+              index,
+              embedding: text.includes("DeepTailAnchor777") ? [1, 0, 0] : [0, 1, 0],
+            }));
+            return new Response(JSON.stringify({ data }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          };
+          const tailRes = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "DeepTailAnchor777",
+              fetchImpl: chunkFetch,
+            }),
+          );
+          expect(tailRes.retrievalMode).toBe("hybrid");
+          expect(tailRes.results.some((r) => r.ref === "home_note:long-tail.md")).toBe(true);
+
+          // Now run Forget mid-flight during an async embedding call -> stale write fenced out!
+          yield* Effect.promise(() =>
+            memoryEmbeddingIndexStore(stateDir).clear(launchedBinding.id),
+          );
+          let releaseEmbed!: () => void;
+          const embedStarted = new Promise<void>((r) => {
+            setTimeout(r, 0);
+          });
+          let resolveEmbedStarted!: () => void;
+          const startedPromise = new Promise<void>((r) => {
+            resolveEmbedStarted = r;
+          });
+          const gate = new Promise<void>((r) => {
+            releaseEmbed = r;
+          });
+          const raceFetch: RetrievalFetch = async (_url, init) => {
+            resolveEmbedStarted();
+            await gate;
+            const body = JSON.parse(String(init?.body ?? "{}")) as { input: string[] };
+            return new Response(
+              JSON.stringify({
+                data: body.input.map((_, index) => ({ index, embedding: [1, 0, 0] })),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          };
+          const inFlightSearch = searchScopedMemory({
+            stateDir,
+            binding: launchedBinding,
+            threadId: launchedBinding.threadId,
+            query: "RaceForgetTarget555",
+            fetchImpl: raceFetch,
+          });
+          yield* Effect.promise(() => Promise.all([embedStarted, startedPromise]));
+          const racePlan = yield* Effect.promise(() =>
+            buildForgetPlan({
+              stateDir,
+              binding: launchedBinding,
+              threadId: launchedBinding.threadId,
+              query: "RaceForgetTarget555",
+              nowIso,
+            }),
+          );
+          yield* Effect.promise(() =>
+            executeForgetSweep({
+              stateDir,
+              binding: launchedBinding,
+              storedPlan: racePlan,
+              targetIds: racePlan.plan.targets.map((t) => t.targetId),
+              nowIso,
+            }),
+          );
+          releaseEmbed();
+          const raceSearchResult = yield* Effect.promise(() => inFlightSearch);
+          expect(
+            raceSearchResult.results.some((r) => r.excerpt.includes("RaceForgetTarget555")),
+          ).toBe(false);
+          const indexAfterRace = yield* Effect.promise(() =>
+            memoryEmbeddingIndexStore(stateDir).read(launchedBinding.id),
+          );
+          expect(indexAfterRace).toBeNull();
+
+          // #18: Deterministic sigmoid calibration for BGE cross-encoder logits!
+          const bgeLow = normalizeRerankScores(new Map([[0, 0.2]]), "BAAI/bge-reranker-v2-m3");
+          const bgeHigh = normalizeRerankScores(new Map([[0, 4.0]]), "BAAI/bge-reranker-v2-m3");
+          expect(bgeLow.get(0)!).toBeCloseTo(1 / (1 + Math.exp(-0.2)), 5);
+          expect(bgeHigh.get(0)!).toBeGreaterThan(0.95);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra R1 #9, #10, #11: Dreaming crash recovery writes synthesis/daily logs, blocks stopword-only hallucination & substring deletion, and expires past-validUntil claims without writing MEMORY.md",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r1-batcha3-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const store = memoryVersionStore(stateDir);
+          const nowIso = "2026-12-26T12:00:00.000Z";
+
+          // Seed user-authored MEMORY.md line that contains "tea" as a substring inside "steamboat"
+          const init = yield* Effect.promise(() => store.readDiskMemory(binding));
+          yield* Effect.promise(() =>
+            store.commitMemoryWrite({
+              binding,
+              baseRevision: init.revision,
+              content: "- Loves building wooden steamboat models",
+              actor: "user",
+              summary: "User hobby",
+              nowIso,
+            }),
+          );
+          const existingClaimId = NodeCrypto.randomUUID();
+          yield* Effect.promise(() =>
+            store.writeClaims({
+              version: 1,
+              bindingId: binding.id,
+              claims: [
+                {
+                  claimId: existingClaimId,
+                  kind: "preference",
+                  salience: "high",
+                  confidence: 0.9,
+                  speaker: "observed",
+                  text: "tea",
+                  evidenceHandles: [{ sourceKind: "memory", observedAt: nowIso }],
+                  status: "active",
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+
+          const snapshot = yield* Effect.promise(() =>
+            buildDreamingSnapshot({
+              stateDir,
+              binding,
+              mainThreadId: binding.threadId,
+              exchanges: [
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: "m-halluc",
+                    text: "The weather in the city is very warm today",
+                    updatedAt: "2026-12-26T11:10:00.000Z",
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: "m-halluc-a",
+                    text: "Yes it is!",
+                    updatedAt: "2026-12-26T11:10:05.000Z",
+                  },
+                },
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: "m-exp",
+                    text: "I am attending the Tokyo robotics summit until 2026-12-20",
+                    updatedAt: "2026-12-26T11:11:00.000Z",
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: "m-exp-a",
+                    text: "Enjoy the summit!",
+                    updatedAt: "2026-12-26T11:11:05.000Z",
+                  },
+                },
+                {
+                  request: {
+                    threadId: binding.threadId,
+                    messageId: "m-pref",
+                    text: "Actually I prefer drinking matcha instead of tea now",
+                    updatedAt: "2026-12-26T11:12:00.000Z",
+                  },
+                  answer: {
+                    threadId: binding.threadId,
+                    messageId: "m-pref-a",
+                    text: "Got it, matcha it is.",
+                    updatedAt: "2026-12-26T11:12:05.000Z",
+                  },
+                },
+              ],
+              nowIso,
+            }),
+          );
+          expect(snapshot).not.toBeNull();
+          const candidates = parseDreamCandidates(snapshot!, [
+            // #10: Only shares stopwords ("the", "is") and supplies a verbatim unrelated quote
+            // -> MUST be marked requiresHumanReview and NEVER auto-committed to claims/MEMORY.md!
+            {
+              index: 0,
+              note: "The user is allergic to peanuts and shellfish",
+              headline: "preference|high|0.9|user",
+              update: "User is allergic to peanuts and shellfish",
+              idea: "",
+              reason: "The weather in the city",
+            },
+            // #11: Past validUntil (2026-12-20 < 2026-12-26) -> MUST become expired, NOT in MEMORY.md!
+            {
+              index: 1,
+              note: "Attending Tokyo robotics summit",
+              headline: "fact|high|0.9|user",
+              update: "Attending Tokyo robotics summit",
+              idea: "expires:2026-12-20",
+              reason: "Tokyo robotics summit until 2026-12-20",
+            },
+            // #10: Valid user correction superseding `existingClaimId` ("tea") MUST NOT delete
+            // "- Loves building wooden steamboat models" via substring match!
+            {
+              index: 2,
+              note: "Prefers drinking matcha instead of tea",
+              headline: "correction|high|0.9|user",
+              update: "Prefers drinking matcha instead of tea",
+              idea: "supersedes:tea",
+              reason: "prefer drinking matcha instead of tea",
+            },
+          ]);
+          const hallucinated = candidates.find((c) => c.text.includes("peanuts"));
+          expect(hallucinated?.requiresHumanReview).toBe(true);
+
+          const plan = consolidateDreamCandidates(snapshot!, candidates, nowIso);
+          expect(plan.newClaims.some((c) => c.text.includes("peanuts"))).toBe(false);
+          expect(plan.nextMemoryContent).not.toContain("peanuts");
+          expect(plan.conflicts.some((c) => c.candidateText.includes("peanuts"))).toBe(true);
+          expect(plan.newClaims.find((c) => c.text.includes("Tokyo"))?.status).toBe("expired");
+          expect(plan.nextMemoryContent).not.toContain("Tokyo robotics summit");
+          // User-authored steamboat line MUST survive exact-line supersession check!
+          expect(plan.nextMemoryContent).toContain("Loves building wooden steamboat models");
+          expect(plan.nextMemoryContent).toContain("Prefers drinking matcha instead of tea");
+
+          // #9: Commit plan and verify ALIGNMENT_SYNTHESIS.md + daily log persisted atomically!
+          yield* Effect.promise(() =>
+            commitDreamingPlan({
+              stateDir,
+              binding,
+              snapshot: snapshot!,
+              plan,
+              startedAt: "2026-12-26T11:59:00.000Z",
+              nowIso,
+              nowDate: "2026-12-26",
+            }),
+          );
+          const synthesis = yield* Effect.promise(() =>
+            readAlignmentSynthesis({ stateDir, binding }),
+          );
+          expect(synthesis).toContain("Prefers drinking matcha instead of tea");
+          expect(synthesis).not.toContain("Tokyo robotics summit");
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

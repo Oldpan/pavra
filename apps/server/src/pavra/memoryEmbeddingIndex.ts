@@ -13,8 +13,8 @@ import {
 import { memoryStatePaths } from "./memoryVersioning.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
-const MAX_EMBEDDING_INDEX_BYTES = 24 * 1024 * 1024;
-const MAX_INDEX_ENTRIES = 4_000;
+const MAX_EMBEDDING_INDEX_BYTES = 48 * 1024 * 1024;
+const MAX_INDEX_ENTRIES = 8_000;
 
 const IndexedVectorEntrySchema = Schema.Struct({
   contentHash: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
@@ -73,7 +73,10 @@ export function decodeFloat32Vector(base64: string, expectedDim: number): Float3
   }
 }
 
-export function dotCosineNormalized(queryNormalized: Float32Array, docNormalized: Float32Array): number {
+export function dotCosineNormalized(
+  queryNormalized: Float32Array,
+  docNormalized: Float32Array,
+): number {
   if (queryNormalized.length === 0 || queryNormalized.length !== docNormalized.length) return 0;
   let dot = 0;
   for (let i = 0; i < queryNormalized.length; i += 1) {
@@ -130,17 +133,34 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
   }
 
   async function write(index: StoredEmbeddingIndex): Promise<void> {
+    await writeIfFenced(index);
+  }
+
+  /**
+   * Atomically persists the embedding index under the per-binding write lock ONLY if
+   * `shouldCommit()` still approves (e.g. !memoryPaused, exclusionEpoch unchanged,
+   * configRevision unchanged). Returns `{ written, persistedCount }` honestly.
+   */
+  async function writeIfFenced(
+    index: StoredEmbeddingIndex,
+    shouldCommit?: () => Promise<boolean>,
+  ): Promise<{ readonly written: boolean; readonly persistedCount: number }> {
     return withBindingMemoryLock(stateDir, index.bindingId, async () => {
+      if (shouldCommit && !(await shouldCommit())) {
+        return { written: false, persistedCount: 0 };
+      }
       const filePath = await ensureIndexDirs(stateDir, index.bindingId, true);
+      const boundedEntries = index.entries.slice(0, MAX_INDEX_ENTRIES);
       const bounded: StoredEmbeddingIndex = {
         ...index,
-        entries: index.entries.slice(0, MAX_INDEX_ENTRIES),
+        entries: boundedEntries,
       };
       const encoded = encodeIndex(bounded) + "\n";
       if (Buffer.byteLength(encoded, "utf8") > MAX_EMBEDDING_INDEX_BYTES) {
         throw new AssistantFileError({ message: "Embedding index exceeds maximum size." });
       }
       await replacePrivateFile(filePath, encoded, { syncDir: true });
+      return { written: true, persistedCount: boundedEntries.length };
     });
   }
 
@@ -181,12 +201,15 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
     if (!current) return null;
     return {
       indexedEntries: current.entries.length,
-      totalEntries: Math.max(current.entries.length, current.totalEntries ?? current.entries.length),
+      totalEntries: Math.max(
+        current.entries.length,
+        current.totalEntries ?? current.entries.length,
+      ),
       ...(current.embeddingModel ? { embeddingModel: current.embeddingModel } : {}),
       ...(current.embeddingDim > 0 ? { embeddingDim: current.embeddingDim } : {}),
       ...(current.lastReindexedAt ? { lastReindexedAt: current.lastReindexedAt } : {}),
     };
   }
 
-  return { read, write, scrubContentHashes, clear, readStats };
+  return { read, write, writeIfFenced, scrubContentHashes, clear, readStats };
 }

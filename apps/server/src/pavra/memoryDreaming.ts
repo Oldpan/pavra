@@ -34,10 +34,6 @@ import {
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
-  appendDailyMemoryEntry,
-  writeDreamReflectionFiles,
-} from "./memoryStandingFiles.ts";
-import {
   buildExclusionLookup,
   confidenceForSalience,
   countMemoryLines,
@@ -47,6 +43,7 @@ import {
   isTimestampInPausedRange,
   memoryVersionStore,
   type MemoryManifest,
+  type PendingDailyEntry,
 } from "./memoryVersioning.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 import { taskKey } from "./taskLedger.ts";
@@ -353,11 +350,81 @@ export function validateDreamExtractionEntries(
   return seen.size === expected.size;
 }
 
+const DREAM_GROUNDING_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "that",
+  "this",
+  "with",
+  "from",
+  "have",
+  "has",
+  "had",
+  "was",
+  "were",
+  "are",
+  "been",
+  "will",
+  "would",
+  "could",
+  "should",
+  "can",
+  "may",
+  "might",
+  "not",
+  "but",
+  "you",
+  "your",
+  "our",
+  "they",
+  "them",
+  "their",
+  "its",
+  "about",
+  "into",
+  "over",
+  "also",
+  "just",
+  "very",
+  "some",
+  "more",
+  "most",
+  "only",
+  "than",
+  "then",
+  "when",
+  "where",
+  "what",
+  "which",
+  "who",
+  "user",
+  "assistant",
+  "prefer",
+  "prefers",
+  "preferred",
+  "like",
+  "likes",
+  "want",
+  "wants",
+  "need",
+  "needs",
+  "always",
+  "usually",
+  "often",
+  "please",
+  "check",
+  "note",
+  "notes",
+]);
+
 function tokenSet(text: string): Set<string> {
   const norm = normalizeMemoryMatchText(text);
   const tokens = new Set<string>();
   for (const m of norm.matchAll(/[a-z0-9]{2,}|\p{Script=Han}{2}/gu)) {
-    tokens.add(m[0]);
+    const tok = m[0];
+    if (DREAM_GROUNDING_STOPWORDS.has(tok)) continue;
+    tokens.add(tok);
   }
   return tokens;
 }
@@ -366,13 +433,21 @@ function overlapsSource(claimText: string, sourceText: string): boolean {
   const normSource = normalizeMemoryMatchText(sourceText);
   const normClaim = normalizeMemoryMatchText(claimText);
   if (!normSource || !normClaim) return false;
-  if (normSource.includes(normClaim)) return true;
+  if (normClaim.length >= 4 && normSource.includes(normClaim)) return true;
   const claimTokens = tokenSet(claimText);
   const sourceTokens = tokenSet(sourceText);
+  if (claimTokens.size === 0 || sourceTokens.size === 0) return false;
+  let shared = 0;
+  let sharedHan = 0;
   for (const token of claimTokens) {
-    if (sourceTokens.has(token)) return true;
+    if (sourceTokens.has(token)) {
+      shared += 1;
+      if (/\p{Script=Han}/u.test(token)) sharedHan += 1;
+    }
   }
-  return false;
+  if (sharedHan >= 1) return true;
+  if (claimTokens.size === 1) return shared === 1;
+  return shared >= 2 || shared / claimTokens.size >= 0.5;
 }
 
 export function parseDreamCandidates(
@@ -422,10 +497,12 @@ export function parseDreamCandidates(
     const quoteInUser = Boolean(normQuote && normUser.includes(normQuote));
     const quoteInAssistant = Boolean(normQuote && normAssistant.includes(normQuote));
     const verifiedQuote = quoteInUser || quoteInAssistant ? rawQuote : undefined;
-    const groundedInUser = quoteInUser || overlapsSource(rawText, signal.userText);
-    const groundedInAssistant =
-      quoteInAssistant ||
-      (signal.assistantText ? overlapsSource(rawText, signal.assistantText) : false);
+    // Always verify the claim text itself overlaps the source text (a verbatim unrelated quote
+    // in `reason` must NEVER ground a hallucinated `note`!).
+    const groundedInUser = overlapsSource(rawText, signal.userText);
+    const groundedInAssistant = signal.assistantText
+      ? overlapsSource(rawText, signal.assistantText)
+      : false;
     const isGrounded = groundedInUser || groundedInAssistant;
 
     // Server-side speaker derivation/clamping based on the actual referenced signal role.
@@ -444,10 +521,18 @@ export function parseDreamCandidates(
       : undefined;
     if (cleanedLine && isForbiddenDreamMutation(cleanedLine)) continue;
 
-    // Route BOTH sensitive behavior/authority proposals AND ungrounded model claims to human
-    // conflict review so Dreaming never silently commits hallucinated `observed` facts!
+    // Independently verify any proposed MEMORY.md bullet against the source signal so an
+    // unrelated `update` line can never ride in on a grounded `note`.
+    const lineGrounded =
+      cleanedLine === undefined ||
+      overlapsSource(cleanedLine, signal.userText) ||
+      (signal.assistantText ? overlapsSource(cleanedLine, signal.assistantText) : false);
+
+    // Route sensitive behavior/authority proposals AND ungrounded claims/bullets to human
+    // conflict review so Dreaming never silently commits hallucinated facts or bullets!
     const requiresHumanReview =
       !isGrounded ||
+      !lineGrounded ||
       isSensitiveBehaviorOrAuthorityEdit(rawText) ||
       (cleanedLine !== undefined && isSensitiveBehaviorOrAuthorityEdit(cleanedLine));
 
@@ -514,6 +599,8 @@ export function consolidateDreamCandidates(
   candidates: readonly ExtractedDreamCandidate[],
   nowIso: string,
 ): ConsolidatedDreamPlan {
+  const nowMs = Date.parse(nowIso);
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
   const existingByNorm = new Map<string, PavraMemoryClaim>();
   const claimsList: PavraMemoryClaim[] = [...snapshot.activeClaims];
   for (const claim of claimsList) {
@@ -523,7 +610,7 @@ export function consolidateDreamCandidates(
   const newClaims: PavraMemoryClaim[] = [];
   const conflicts: PavraMemoryConflict[] = [];
   const memoryLinesToAdd: Array<{ readonly claimId: string; readonly line: string }> = [];
-  const supersededNormTexts = new Set<string>();
+  const supersededExactNorms = new Set<string>();
   const supersededClaimIds = new Set<string>();
   let supersededCount = 0;
 
@@ -567,6 +654,31 @@ export function consolidateDreamCandidates(
     const norm = normalizeMemoryMatchText(candidate.text);
     if (!norm || existingByNorm.has(norm)) continue;
 
+    // Evaluate temporal expiry BEFORE accepting a new claim: past-expired facts are recorded
+    // as `expired` immediately and NEVER added to MEMORY.md or active projections.
+    const parsedExpiry = candidate.validUntil ? Date.parse(candidate.validUntil) : Number.NaN;
+    const isAlreadyExpired = Number.isFinite(parsedExpiry) && parsedExpiry <= effectiveNowMs;
+    if (isAlreadyExpired) {
+      const expiredClaim: PavraMemoryClaim = {
+        claimId: NodeCrypto.randomUUID(),
+        kind: candidate.kind,
+        salience: candidate.salience,
+        confidence: candidate.confidence,
+        speaker: candidate.speaker,
+        text: candidate.text,
+        ...(candidate.quote ? { quote: candidate.quote } : {}),
+        evidenceHandles: [candidate.evidenceHandle],
+        status: "expired",
+        ...(candidate.validUntil ? { validUntil: candidate.validUntil } : {}),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      claimsList.unshift(expiredClaim);
+      newClaims.push(expiredClaim);
+      existingByNorm.set(norm, expiredClaim);
+      continue;
+    }
+
     let createdClaimId = "";
 
     // Check against active claims for contradiction or explicit user correction precedence.
@@ -589,7 +701,7 @@ export function consolidateDreamCandidates(
 
       if (candidateIsExplicitCorrection && !existingIsUserAuthored) {
         // Explicit user correction strictly supersedes inferred claim — update BOTH claimsList
-        // AND any same-batch entry in newClaims, plus scrub its superseded MEMORY.md line!
+        // AND any same-batch entry in newClaims, plus scrub its exact superseded MEMORY.md line!
         const idx = claimsList.findIndex((c) => c.claimId === overlapping.claimId);
         if (idx >= 0) {
           claimsList[idx] = { ...overlapping, status: "superseded", updatedAt: nowIso };
@@ -600,7 +712,7 @@ export function consolidateDreamCandidates(
           newClaims[newIdx] = { ...newClaims[newIdx]!, status: "superseded", updatedAt: nowIso };
         }
         supersededClaimIds.add(overlapping.claimId);
-        supersededNormTexts.add(normalizeMemoryMatchText(overlapping.text));
+        supersededExactNorms.add(normalizeMemoryMatchText(overlapping.text));
         const created: PavraMemoryClaim = {
           claimId: NodeCrypto.randomUUID(),
           kind: candidate.kind,
@@ -702,29 +814,23 @@ export function consolidateDreamCandidates(
     }
   }
 
+  // Exact match only (NEVER substring `.includes()`) so short superseded inferred facts can
+  // NEVER delete unrelated user-authored lines in MEMORY.md!
   const filteredMemoryAdditions = memoryLinesToAdd
     .filter((entry) => {
       if (supersededClaimIds.has(entry.claimId)) return false;
       const normLine = normalizeMemoryMatchText(entry.line);
-      for (const sup of supersededNormTexts) {
-        if (sup && (normLine === sup || normLine.includes(sup) || sup.includes(normLine))) {
-          return false;
-        }
-      }
-      return true;
+      return !supersededExactNorms.has(normLine);
     })
     .map((entry) => entry.line);
 
   let nextMemoryContent = snapshot.currentMemory;
-  if (filteredMemoryAdditions.length > 0 || supersededNormTexts.size > 0) {
+  if (filteredMemoryAdditions.length > 0 || supersededExactNorms.size > 0) {
     const base = snapshot.currentMemory.trimEnd();
     const keptExisting = (base ? base.split(/\r\n?|\n/u) : []).filter((line) => {
       const normLine = normalizeMemoryMatchText(line);
       if (!normLine) return true;
-      for (const sup of supersededNormTexts) {
-        if (sup && (normLine === sup || normLine.includes(sup))) return false;
-      }
-      return true;
+      return !supersededExactNorms.has(normLine);
     });
     const candidateLines = [...keptExisting, ...filteredMemoryAdditions];
     const fitted: string[] = [];
@@ -845,39 +951,9 @@ export async function commitDreamingPlan(input: {
       ...existingConflicts,
     ].slice(0, PAVRA_MEMORY_CONFLICTS_MAX);
 
-    // Persist daily raw memory entries (`memory/YYYY-MM-DD.md`) BEFORE committing claims so
-    // every new claim carries real `sourcePath` and `sourceLine` (Muse 05-vm-memory-db §1.5).
-    const anchoredNewClaims: PavraMemoryClaim[] = [];
-    for (const claim of allowedNewClaims) {
-      let sourcePath = claim.sourcePath;
-      let sourceLine = claim.sourceLine;
-      if (!sourcePath && claim.evidenceHandles[0]) {
-        try {
-          const handle = claim.evidenceHandles[0];
-          const anchored = await appendDailyMemoryEntry({
-            stateDir: input.stateDir,
-            binding: input.binding,
-            threadId: input.binding.threadId,
-            observedAt: handle.observedAt,
-            speaker: claim.speaker,
-            kind: claim.kind,
-            text: claim.text,
-            ...(claim.quote ? { quote: claim.quote } : {}),
-            handleKey: canonicalEvidenceHandleKey(handle),
-          });
-          sourcePath = anchored.sourcePath;
-          sourceLine = anchored.sourceLine;
-        } catch {
-          // Never fail commit if daily log append hits a permissions edge case.
-        }
-      }
-      anchoredNewClaims.push({
-        ...claim,
-        ...(sourcePath ? { sourcePath } : {}),
-        ...(sourceLine !== undefined ? { sourceLine } : {}),
-      });
-    }
-
+    // Build claims, staged daily entries, reflection lines, and FULL active durable synthesis
+    // BEFORE committing so ALL derived artifacts are staged inside `pending-tx.json` and
+    // crash-recovered atomically (never published before staging, never silently swallowed!).
     let nextClaimsStore: Awaited<ReturnType<typeof store.readClaims>> | undefined;
     const nowMs = Date.parse(input.nowIso);
     const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -885,38 +961,88 @@ export async function commitDreamingPlan(input: {
     const hasExpiredExisting = currentClaimsStore.claims.some(
       (c) => c.status === "active" && !isClaimEffective(c, effectiveNowMs),
     );
-    if (anchoredNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting) {
-      const supersededIds = new Set(
-        input.plan.updatedClaims.filter((c) => c.status === "superseded").map((c) => c.claimId),
-      );
-      const finalNewClaims = anchoredNewClaims.map((c) =>
-        supersededIds.has(c.claimId) ? { ...c, status: "superseded" as const, updatedAt: input.nowIso } : c,
-      );
-      const mergedClaims: PavraMemoryClaim[] = [
-        ...finalNewClaims,
-        ...currentClaimsStore.claims
-          .filter((c) => !isClaimExcluded(c, liveExclusions))
-          .map((c) => {
-            if (supersededIds.has(c.claimId)) {
-              return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
-            }
-            if (c.status === "active" && !isClaimEffective(c, effectiveNowMs)) {
-              return { ...c, status: "expired" as const, updatedAt: input.nowIso };
-            }
-            return c;
-          }),
-      ].slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+    const supersededIds = new Set(
+      input.plan.updatedClaims.filter((c) => c.status === "superseded").map((c) => c.claimId),
+    );
+    const finalNewClaims: PavraMemoryClaim[] = allowedNewClaims.map((c) => {
+      if (supersededIds.has(c.claimId)) {
+        return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
+      }
+      if (c.status === "active" && !isClaimEffective(c, effectiveNowMs)) {
+        return { ...c, status: "expired" as const, updatedAt: input.nowIso };
+      }
+      return c;
+    });
+
+    const mergedClaims: PavraMemoryClaim[] = [
+      ...finalNewClaims,
+      ...currentClaimsStore.claims
+        .filter((c) => !isClaimExcluded(c, liveExclusions))
+        .map((c) => {
+          if (supersededIds.has(c.claimId)) {
+            return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
+          }
+          if (c.status === "active" && !isClaimEffective(c, effectiveNowMs)) {
+            return { ...c, status: "expired" as const, updatedAt: input.nowIso };
+          }
+          return c;
+        }),
+    ].slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+
+    if (finalNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting) {
       nextClaimsStore = { version: 1, bindingId: input.binding.id, claims: mergedClaims };
     }
+
+    // Only write daily entries for claims that are STILL active & effective (not same-batch
+    // superseded or already expired).
+    const stagedDailyEntries: PendingDailyEntry[] = [];
+    for (const claim of finalNewClaims) {
+      if (claim.status !== "active" || !isClaimEffective(claim, effectiveNowMs)) continue;
+      const handle = claim.evidenceHandles[0];
+      if (!handle) continue;
+      const handleKey = canonicalEvidenceHandleKey(handle);
+      stagedDailyEntries.push({
+        observedAt: handle.observedAt,
+        speaker: claim.speaker,
+        kind: claim.kind,
+        text: claim.text,
+        ...(claim.quote ? { quote: claim.quote } : {}),
+        handleKey,
+        claimId: claim.claimId,
+        entryId: sha256Hex(`${input.binding.threadId}|${handleKey}|${claim.claimId}`).slice(0, 16),
+      });
+    }
+
+    const stagedReflectionLines = finalNewClaims.map(
+      (c) => `- (${c.kind}/${c.speaker}${c.status !== "active" ? `/${c.status}` : ""}) ${c.text}`,
+    );
+    // Rebuild alignment synthesis from ALL effective active durable claims whenever claims or
+    // expiration changed so expired/superseded facts disappear from ALIGNMENT_SYNTHESIS.md.
+    const shouldRebuildSynthesis =
+      finalNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting;
+    const stagedSynthesisLines = shouldRebuildSynthesis
+      ? mergedClaims
+          .filter(
+            (c) =>
+              isClaimEffective(c, effectiveNowMs) &&
+              (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+          )
+          .slice(0, 24)
+          .map((c) => `- ${c.text}`)
+      : undefined;
 
     const dailyRunCount =
       manifest.dreaming.dailyRunDate === input.nowDate ? manifest.dreaming.dailyRunCount + 1 : 1;
 
+    const activeNewClaimsCount = finalNewClaims.filter(
+      (c) => c.status === "active" && isClaimEffective(c, effectiveNowMs),
+    ).length;
+
     const outcome =
       queuedConflicts.length > 0 &&
-      (concurrentEdit || (!memoryChanged && allowedNewClaims.length === 0))
+      (concurrentEdit || (!memoryChanged && activeNewClaimsCount === 0))
         ? "conflict_queued"
-        : memoryChanged || allowedNewClaims.length > 0
+        : memoryChanged || activeNewClaimsCount > 0 || finalNewClaims.length > 0
           ? "committed"
           : "no_signal";
 
@@ -926,15 +1052,15 @@ export async function commitDreamingPlan(input: {
       finishedAt: input.nowIso,
       outcome,
       processedSignals: input.snapshot.signals.length,
-      claimsAdded: allowedNewClaims.length,
+      claimsAdded: activeNewClaimsCount,
       claimsSuperseded: input.plan.supersededCount,
       conflictsQueued: queuedConflicts.length,
       summary: concurrentEdit
         ? "Queued Dreaming proposal because MEMORY.md changed concurrently."
         : queuedConflicts.length > 0
-          ? `Added ${allowedNewClaims.length} memory item(s) and queued ${queuedConflicts.length} conflict(s).`
-          : memoryChanged || allowedNewClaims.length > 0
-            ? `Consolidated ${input.snapshot.signals.length} exchange(s) into ${allowedNewClaims.length} memory item(s).`
+          ? `Added ${activeNewClaimsCount} memory item(s) and queued ${queuedConflicts.length} conflict(s).`
+          : memoryChanged || activeNewClaimsCount > 0
+            ? `Consolidated ${input.snapshot.signals.length} exchange(s) into ${activeNewClaimsCount} memory item(s).`
             : "Reviewed recent exchanges; no durable memory changes needed.",
     };
 
@@ -959,6 +1085,7 @@ export async function commitDreamingPlan(input: {
     const tx = await store.commitDreamingTransaction({
       binding: input.binding,
       expectedBaseRevision: input.snapshot.baseRevision,
+      nowIso: input.nowIso,
       ...(willWriteMemory
         ? {
             memoryUpdate: {
@@ -969,6 +1096,9 @@ export async function commitDreamingPlan(input: {
           }
         : {}),
       ...(nextClaimsStore ? { claimsStore: nextClaimsStore } : {}),
+      ...(stagedDailyEntries.length > 0 ? { dailyEntries: stagedDailyEntries } : {}),
+      ...(stagedReflectionLines.length > 0 ? { reflectionLines: stagedReflectionLines } : {}),
+      ...(stagedSynthesisLines !== undefined ? { synthesisLines: stagedSynthesisLines } : {}),
       buildNextManifest,
       ...(input.simulateCrashAfterStage
         ? { simulateCrashAfterStage: input.simulateCrashAfterStage }
@@ -1014,26 +1144,6 @@ export async function commitDreamingPlan(input: {
       };
       await store.writeManifest(fallbackManifest);
       return { summary: conflictSummary, manifest: fallbackManifest };
-    }
-
-    // Write Muse nightly reflection & alignment synthesis sidecar when durable claims landed.
-    if (anchoredNewClaims.length > 0) {
-      const activeDurable = anchoredNewClaims.filter(
-        (c) =>
-          c.status === "active" &&
-          (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
-      );
-      const reflectionLines = anchoredNewClaims.map(
-        (c) => `- (${c.kind}/${c.speaker}${c.status === "superseded" ? "/superseded" : ""}) ${c.text}`,
-      );
-      const synthesisLines = activeDurable.map((c) => `- ${c.text}`);
-      await writeDreamReflectionFiles({
-        stateDir: input.stateDir,
-        binding: input.binding,
-        nowIso: input.nowIso,
-        reflectionLines,
-        synthesisLines,
-      }).catch(() => {});
     }
 
     return { summary, manifest: tx.manifest };

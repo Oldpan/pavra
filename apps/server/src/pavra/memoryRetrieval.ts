@@ -35,10 +35,13 @@ import {
   type StoredEmbeddingIndex,
 } from "./memoryEmbeddingIndex.ts";
 import {
+  canonicalEvidenceHandleKey,
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
+  redactMemorySecrets,
   sha256Hex,
+  type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
   readAlignmentSynthesis,
@@ -84,6 +87,8 @@ export interface RetrievalDocument {
   readonly speaker: PavraMemoryClaimSpeaker;
   readonly salience: "high" | "medium" | "low";
   readonly claimKind?: PavraMemoryClaimKind;
+  readonly canonicalHandles?: readonly string[];
+  readonly excludedTextVariants?: readonly string[];
 }
 
 export interface RetrievalHit {
@@ -147,8 +152,10 @@ const EMBEDDING_BATCH_SIZE = 16;
 const MAX_HYBRID_CANDIDATES = 24;
 const MAX_FUSED_RERANK_CANDIDATES = 24;
 const MAX_HYBRID_DOC_CHARS = 1_000;
+const CHUNK_OVERLAP_CHARS = 150;
+const MAX_CHUNKS_PER_DOC = 8;
 const MAX_GET_CHARS = 4_000;
-const MAX_HOME_NOTE_FILES = 48;
+const MAX_HOME_NOTE_FILES = 128;
 const MAX_HOME_NOTE_BYTES = 64 * 1024;
 const MAX_EMBEDDING_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_RERANK_RESPONSE_BYTES = 512 * 1024;
@@ -677,21 +684,27 @@ async function ensureHomeNotesDirChain(stateDir: string, binding: Binding): Prom
 
 /**
  * Normalizes rerank scores into [0, 1].
- * Cross-encoders like BAAI/bge-reranker-v2-m3 return unbounded raw logits (e.g. -12 to +8),
- * whereas some hosted APIs return probabilities already in [0, 1]. If ANY score falls outside
- * [0, 1], apply logistic sigmoid `1 / (1 + exp(-x))` uniformly across the batch.
+ * Known cross-encoder logit models (bge-reranker, ms-marco, gte-rerank, jina-rerank, cross-encoder)
+ * ALWAYS use deterministic logistic sigmoid so an identical logit never changes score based on
+ * unrelated batch neighbors. Unknown endpoints fall back to sigmoid if any score falls outside [0,1].
  */
 export function normalizeRerankScores(
   rawScores: ReadonlyMap<number, number>,
+  modelName?: string,
 ): ReadonlyMap<number, number> {
-  let hasUnboundedLogit = false;
-  for (const score of rawScores.values()) {
-    if (score < 0 || score > 1) {
-      hasUnboundedLogit = true;
-      break;
+  const isKnownLogitModel =
+    modelName !== undefined &&
+    /bge-reranker|cross-encoder|ms-marco|gte-rerank|jina-rerank/iu.test(modelName);
+  let useSigmoid = isKnownLogitModel;
+  if (!useSigmoid) {
+    for (const score of rawScores.values()) {
+      if (score < 0 || score > 1) {
+        useSigmoid = true;
+        break;
+      }
     }
   }
-  if (!hasUnboundedLogit) return rawScores;
+  if (!useSigmoid) return rawScores;
   const normalized = new Map<number, number>();
   for (const [idx, raw] of rawScores) {
     const clamped = Math.max(-40, Math.min(40, raw));
@@ -700,7 +713,47 @@ export function normalizeRerankScores(
   return normalized;
 }
 
-function stableSavedExcerptRef(source: { readonly kind: string; readonly taskId?: string; readonly threadId?: string; readonly messageId?: string }, text: string): string {
+function chunkTextForEmbedding(text: string): readonly string[] {
+  const clean = text.trim();
+  if (!clean) return [];
+  if (clean.length <= MAX_HYBRID_DOC_CHARS) return [clean];
+  const chunks: string[] = [];
+  const step = Math.max(200, MAX_HYBRID_DOC_CHARS - CHUNK_OVERLAP_CHARS);
+  for (let start = 0; start < clean.length && chunks.length < MAX_CHUNKS_PER_DOC; start += step) {
+    const slice = clean.slice(start, start + MAX_HYBRID_DOC_CHARS).trim();
+    if (slice) chunks.push(slice);
+    if (start + MAX_HYBRID_DOC_CHARS >= clean.length) break;
+  }
+  return chunks;
+}
+
+function isDocumentExcluded(doc: RetrievalDocument, exclusions: ExclusionLookup): boolean {
+  if (exclusions.contentHashes.has(fingerprintMemoryContent(doc.text))) return true;
+  if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(doc.ref))) return true;
+  if (doc.canonicalHandles) {
+    for (const handle of doc.canonicalHandles) {
+      if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle))) return true;
+    }
+  }
+  if (doc.excludedTextVariants) {
+    for (const variant of doc.excludedTextVariants) {
+      if (exclusions.contentHashes.has(fingerprintMemoryContent(variant))) return true;
+    }
+  }
+  // Line-level scrub check catches multiline home notes, standing files, daily entries, and chat turns!
+  if (filterExcludedMemoryLines(doc.text, exclusions).removedCount > 0) return true;
+  return false;
+}
+
+function stableSavedExcerptRef(
+  source: {
+    readonly kind: string;
+    readonly taskId?: string;
+    readonly threadId?: string;
+    readonly messageId?: string;
+  },
+  text: string,
+): string {
   const sourcePart =
     source.kind === "task"
       ? `task:${source.taskId ?? ""}`
@@ -737,7 +790,14 @@ async function loadScopedMemoryDocuments(input: {
   ]);
   const exclusions = buildExclusionLookup(exclusionsStore);
 
+  const inactiveClaimIds = new Set<string>();
   if (!isSide) {
+    const claimsForStatus = await versionStore.readClaims(binding.id);
+    for (const claim of claimsForStatus.claims) {
+      if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) {
+        inactiveClaimIds.add(claim.claimId);
+      }
+    }
     if (wants("memory")) {
       try {
         const mem = await home.readMemory(binding);
@@ -754,6 +814,7 @@ async function loadScopedMemoryDocuments(input: {
             observedAt: fallbackAt,
             speaker: "user",
             salience: "high",
+            canonicalHandles: [`memory:L${i + 1}`],
           });
         }
       } catch {
@@ -773,10 +834,12 @@ async function loadScopedMemoryDocuments(input: {
           docs.push({
             ref: `standing:${fileName}`,
             sourceKind: "memory",
-            text: standing.content.slice(0, 4_000),
-            observedAt: standing.updatedAt ?? input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
+            text: standing.content.slice(0, 6_000),
+            observedAt:
+              standing.updatedAt ?? input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
             speaker: "user",
             salience: "high",
+            canonicalHandles: [`standing:${fileName}`],
           });
         } catch {
           // Ignore unreadable standing file safely.
@@ -792,6 +855,7 @@ async function loadScopedMemoryDocuments(input: {
             observedAt: input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
             speaker: "observed",
             salience: "medium",
+            canonicalHandles: ["dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md"],
           });
         }
       } catch {
@@ -800,8 +864,7 @@ async function loadScopedMemoryDocuments(input: {
     }
 
     if (wants("claim")) {
-      const claimsStore = await versionStore.readClaims(binding.id);
-      for (const claim of claimsStore.claims) {
+      for (const claim of claimsForStatus.claims) {
         if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) continue;
         docs.push({
           ref: `claim:${claim.claimId}`,
@@ -811,6 +874,11 @@ async function loadScopedMemoryDocuments(input: {
           speaker: claim.speaker,
           salience: claim.salience,
           claimKind: claim.kind,
+          canonicalHandles: [
+            `claim:${claim.claimId}`,
+            ...claim.evidenceHandles.map(canonicalEvidenceHandleKey),
+          ],
+          excludedTextVariants: [claim.text, ...(claim.quote ? [claim.quote] : [])],
         });
       }
     }
@@ -837,10 +905,11 @@ async function loadScopedMemoryDocuments(input: {
             docs.push({
               ref: `home_note:${entry.name}`,
               sourceKind: "home_note",
-              text: text.slice(0, 4_000),
+              text: text.slice(0, 6_000),
               observedAt: stat.mtime.toISOString(),
               speaker: "observed",
               salience: "medium",
+              canonicalHandles: [`home_note:${entry.name}`],
             });
             loaded += 1;
           } catch {
@@ -861,17 +930,32 @@ async function loadScopedMemoryDocuments(input: {
         binding,
         threadId,
         exclusions,
+        inactiveClaimIds,
       });
       for (const chunk of dailyChunks) {
-        const handle = `daily_note:${chunk.fileName}:L${chunk.lineNumber}`;
-        if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle))) continue;
+        const handle = `daily_note:${threadId}:${chunk.fileName}:${chunk.entryId}`;
+        const legacyHandle = `daily_note:${chunk.fileName}:L${chunk.lineNumber}`;
+        if (
+          exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle)) ||
+          exclusions.sourceHandleHashes.has(fingerprintSourceHandle(legacyHandle)) ||
+          (chunk.sourceHandleKey &&
+            exclusions.sourceHandleHashes.has(fingerprintSourceHandle(chunk.sourceHandleKey)))
+        ) {
+          continue;
+        }
         docs.push({
-          ref: `daily_note:${chunk.fileName}:L${chunk.lineNumber}`,
+          ref: `daily_note:${chunk.fileName}:${chunk.entryId}`,
           sourceKind: "daily_note",
           text: chunk.text,
           observedAt: chunk.observedAt,
           speaker: chunk.text.includes("(user/") ? "user" : "observed",
           salience: "medium",
+          canonicalHandles: [
+            handle,
+            legacyHandle,
+            ...(chunk.claimId ? [`claim:${chunk.claimId}`] : []),
+            ...(chunk.sourceHandleKey ? [chunk.sourceHandleKey] : []),
+          ],
         });
       }
     } catch {
@@ -895,6 +979,7 @@ async function loadScopedMemoryDocuments(input: {
         observedAt: note.updatedAt,
         speaker: "observed",
         salience: "medium",
+        canonicalHandles: [noteHandle],
       });
     }
   }
@@ -914,6 +999,7 @@ async function loadScopedMemoryDocuments(input: {
         observedAt: row.updatedAt,
         speaker: "user",
         salience: "high",
+        canonicalHandles: [`summary:${row.id}`],
       });
     }
   }
@@ -967,20 +1053,24 @@ async function loadScopedMemoryDocuments(input: {
     for (const snippet of input.chatHistory) {
       // Enforce strict scope: side chats may ONLY search their own thread history.
       if (isSide && snippet.threadId !== threadId) continue;
+      const redactedText = redactMemorySecrets(snippet.text).text.trim();
+      if (!redactedText) continue;
       const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
       if (
         exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-        exclusions.contentHashes.has(fingerprintMemoryContent(snippet.text))
+        exclusions.contentHashes.has(fingerprintMemoryContent(redactedText)) ||
+        filterExcludedMemoryLines(redactedText, exclusions).removedCount > 0
       ) {
         continue;
       }
       docs.push({
         ref: `chat:${snippet.threadId}:${snippet.messageId}`,
         sourceKind: "chat_history",
-        text: snippet.text.slice(0, 1_500),
+        text: redactedText.slice(0, 1_500),
         observedAt: snippet.observedAt,
         speaker: snippet.role === "user" ? "user" : "observed",
         salience: "low",
+        canonicalHandles: [msgHandle],
       });
     }
   }
@@ -989,9 +1079,9 @@ async function loadScopedMemoryDocuments(input: {
 }
 
 /**
- * Ensures every document in `docs` has a unit-normalized vector in the persistent sidecar
- * index for the active embedding model. Only uncached/changed content hashes are embedded,
- * in bounded batches of 16 so CPU-only local models (e.g. Spark bge-m3) never time out.
+ * Ensures every chunk of every document in `docs` has a unit-normalized vector in the persistent
+ * sidecar index for the active embedding model. Re-checks pause, exclusionEpoch, and configRevision
+ * before EVERY outbound batch AND inside the binding lock before publishing vectors to disk!
  */
 async function ensureIndexedEmbeddings(input: {
   readonly stateDir: string;
@@ -1000,13 +1090,35 @@ async function ensureIndexedEmbeddings(input: {
   readonly docs: readonly RetrievalDocument[];
   readonly nowIso: string;
   readonly fetchImpl: RetrievalFetch;
+  readonly expectedExclusionEpoch: number;
+  readonly expectedConfigRevision: number;
   readonly forceRebuild?: boolean;
 }): Promise<{
-  readonly vectorMap: ReadonlyMap<string, Float32Array>;
+  readonly stale: boolean;
+  readonly vectorMap: ReadonlyMap<string, readonly Float32Array[]>;
   readonly stats: PavraRetrievalIndexStats;
 }> {
+  const store = memoryVersionStore(input.stateDir);
   const indexStore = memoryEmbeddingIndexStore(input.stateDir);
   const modelKey = buildEmbeddingModelKey(input.endpoint.baseUrl, input.endpoint.model);
+
+  const isFenceValid = async (): Promise<boolean> => {
+    if (await readMemoryPaused(input.stateDir, input.bindingId)) return false;
+    const epoch = await readExclusionEpoch(input.stateDir, input.bindingId);
+    if (epoch !== input.expectedExclusionEpoch) return false;
+    const { config, corrupted } = await store.readRetrievalConfigSafe(input.bindingId);
+    if (corrupted || (config.configRevision ?? 0) !== input.expectedConfigRevision) return false;
+    return true;
+  };
+
+  if (!(await isFenceValid())) {
+    return {
+      stale: true,
+      vectorMap: new Map(),
+      stats: { indexedEntries: 0, totalEntries: input.docs.length, lastReindexedAt: input.nowIso },
+    };
+  }
+
   const existing = input.forceRebuild ? null : await indexStore.read(input.bindingId);
   const byHash = new Map<string, IndexedVectorEntry>();
   if (existing && existing.modelKey === modelKey) {
@@ -1015,22 +1127,39 @@ async function ensureIndexedEmbeddings(input: {
     }
   }
 
-  const docHashes = new Map<string, string>();
+  const docChunkHashes = new Map<string, readonly string[]>();
   const missing: Array<{ readonly contentHash: string; readonly text: string }> = [];
   const seenMissing = new Set<string>();
   for (const doc of input.docs) {
-    const hash = fingerprintMemoryContent(doc.text);
-    docHashes.set(doc.ref, hash);
-    if (!byHash.has(hash) && !seenMissing.has(hash)) {
-      seenMissing.add(hash);
-      missing.push({ contentHash: hash, text: doc.text.slice(0, MAX_HYBRID_DOC_CHARS) });
+    const chunks = chunkTextForEmbedding(doc.text);
+    const hashes: string[] = [];
+    for (const chunk of chunks) {
+      const hash = fingerprintMemoryContent(chunk);
+      hashes.push(hash);
+      if (!byHash.has(hash) && !seenMissing.has(hash)) {
+        seenMissing.add(hash);
+        missing.push({ contentHash: hash, text: chunk });
+      }
     }
+    docChunkHashes.set(doc.ref, hashes);
   }
 
   let dim = existing && existing.modelKey === modelKey ? existing.embeddingDim : 0;
   let dirty = Boolean(input.forceRebuild) || !existing || existing.modelKey !== modelKey;
 
   for (let offset = 0; offset < missing.length; offset += EMBEDDING_BATCH_SIZE) {
+    // Re-check pause + exclusion fence before EVERY outbound HTTP batch!
+    if (!(await isFenceValid())) {
+      return {
+        stale: true,
+        vectorMap: new Map(),
+        stats: {
+          indexedEntries: 0,
+          totalEntries: input.docs.length,
+          lastReindexedAt: input.nowIso,
+        },
+      };
+    }
     const batch = missing.slice(offset, offset + EMBEDDING_BATCH_SIZE);
     const vectors = await fetchEmbeddings(
       input.endpoint,
@@ -1040,6 +1169,11 @@ async function ensureIndexedEmbeddings(input: {
     );
     for (let i = 0; i < batch.length; i += 1) {
       const vec = vectors[i]!;
+      if (dim > 0 && vec.length !== dim) {
+        // Dimension changed mid-stream -> discard old cached entries of previous dimension.
+        byHash.clear();
+        dirty = true;
+      }
       dim = vec.length;
       byHash.set(batch[i]!.contentHash, {
         contentHash: batch[i]!.contentHash,
@@ -1052,12 +1186,19 @@ async function ensureIndexedEmbeddings(input: {
   }
 
   // Prune stale hashes on full rebuild so forgotten/deleted entries leave zero residue.
-  const entriesToSave = input.forceRebuild
-    ? Array.from(new Set(docHashes.values()))
-        .map((h) => byHash.get(h))
-        .filter((e): e is IndexedVectorEntry => e !== undefined)
-    : Array.from(byHash.values());
+  const allActiveHashes = new Set<string>();
+  for (const hashes of docChunkHashes.values()) {
+    for (const h of hashes) allActiveHashes.add(h);
+  }
+  const entriesToSave = (
+    input.forceRebuild
+      ? Array.from(allActiveHashes)
+          .map((h) => byHash.get(h))
+          .filter((e): e is IndexedVectorEntry => e !== undefined)
+      : Array.from(byHash.values())
+  ).filter((entry) => dim === 0 || entry.dim === dim);
 
+  let persistedCount = entriesToSave.length;
   if (dirty) {
     const nextIndex: StoredEmbeddingIndex = {
       version: 1,
@@ -1066,26 +1207,53 @@ async function ensureIndexedEmbeddings(input: {
       embeddingModel: input.endpoint.model.trim() || "default",
       embeddingDim: dim,
       lastReindexedAt: input.nowIso,
-      totalEntries: input.docs.length,
+      totalEntries: allActiveHashes.size,
       entries: entriesToSave,
     };
-    await indexStore.write(nextIndex).catch(() => {});
+    const commitRes = await indexStore.writeIfFenced(nextIndex, isFenceValid);
+    if (!commitRes.written) {
+      return {
+        stale: true,
+        vectorMap: new Map(),
+        stats: {
+          indexedEntries: 0,
+          totalEntries: allActiveHashes.size,
+          lastReindexedAt: input.nowIso,
+        },
+      };
+    }
+    persistedCount = commitRes.persistedCount;
+  } else if (!(await isFenceValid())) {
+    return {
+      stale: true,
+      vectorMap: new Map(),
+      stats: {
+        indexedEntries: 0,
+        totalEntries: allActiveHashes.size,
+        lastReindexedAt: input.nowIso,
+      },
+    };
   }
 
-  const vectorMap = new Map<string, Float32Array>();
+  const vectorMap = new Map<string, readonly Float32Array[]>();
   for (const doc of input.docs) {
-    const hash = docHashes.get(doc.ref)!;
-    const cached = byHash.get(hash);
-    if (!cached) continue;
-    const decoded = decodeFloat32Vector(cached.vectorB64, cached.dim);
-    if (decoded) vectorMap.set(doc.ref, decoded);
+    const hashes = docChunkHashes.get(doc.ref) ?? [];
+    const vecs: Float32Array[] = [];
+    for (const hash of hashes) {
+      const cached = byHash.get(hash);
+      if (!cached || (dim > 0 && cached.dim !== dim)) continue;
+      const decoded = decodeFloat32Vector(cached.vectorB64, cached.dim);
+      if (decoded) vecs.push(decoded);
+    }
+    if (vecs.length > 0) vectorMap.set(doc.ref, vecs);
   }
 
   return {
+    stale: false,
     vectorMap,
     stats: {
-      indexedEntries: vectorMap.size,
-      totalEntries: input.docs.length,
+      indexedEntries: Math.min(persistedCount, allActiveHashes.size),
+      totalEntries: allActiveHashes.size,
       ...(input.endpoint.model.trim() ? { embeddingModel: input.endpoint.model.trim() } : {}),
       ...(dim > 0 ? { embeddingDim: dim } : {}),
       lastReindexedAt: input.nowIso,
@@ -1107,6 +1275,13 @@ export async function reindexScopedMemory(input: {
   const nowIso = input.nowIso ?? DateTime.formatIso(now);
   const store = memoryVersionStore(input.stateDir);
   const indexStore = memoryEmbeddingIndexStore(input.stateDir);
+
+  // Never send documents to embedding endpoints while memory is paused!
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    return { indexedEntries: 0, totalEntries: 0, lastReindexedAt: nowIso };
+  }
+
+  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
   const docs = await loadScopedMemoryDocuments({
     stateDir: input.stateDir,
     binding: input.binding,
@@ -1116,8 +1291,11 @@ export async function reindexScopedMemory(input: {
     ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
   });
 
-  const { config: retrievalConfig } = await store.readRetrievalConfigSafe(input.binding.id);
+  const { config: retrievalConfig, corrupted } = await store.readRetrievalConfigSafe(
+    input.binding.id,
+  );
   const useEmbedding =
+    !corrupted &&
     retrievalConfig.embedding.enabled &&
     validateRetrievalBaseUrl(retrievalConfig.embedding.baseUrl) !== null;
   if (!useEmbedding) {
@@ -1147,6 +1325,8 @@ export async function reindexScopedMemory(input: {
     docs,
     nowIso,
     fetchImpl: input.fetchImpl ?? globalThis.fetch,
+    expectedExclusionEpoch: startExclusionEpoch,
+    expectedConfigRevision: retrievalConfig.configRevision ?? 0,
     forceRebuild: true,
   });
   return stats;
@@ -1201,6 +1381,18 @@ export async function searchScopedMemory(input: {
     validateRetrievalBaseUrl(retrievalConfig.rerank.baseUrl) !== null;
 
   if (!useEmbedding && !useRerank) {
+    // Re-check BOTH pause AND exclusion epoch even on lexical-only paths!
+    if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+      return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+    }
+    const endEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+    const liveExclusions =
+      endEpoch !== startExclusionEpoch
+        ? buildExclusionLookup(await store.readExclusions(input.binding.id))
+        : null;
+    const filteredLexical = liveExclusions
+      ? lexical.filter(({ doc }) => !isDocumentExcluded(doc, liveExclusions))
+      : lexical;
     return {
       paused: false,
       retrievalMode: "lexical",
@@ -1213,7 +1405,7 @@ export async function searchScopedMemory(input: {
               "Retrieval configuration file is invalid; falling back to lexical search.",
           }
         : {}),
-      results: lexical.slice(0, limit).map(({ doc, score }) => ({
+      results: filteredLexical.slice(0, limit).map(({ doc, score }) => ({
         ref: doc.ref,
         sourceKind: doc.sourceKind,
         score: Number(score.toFixed(4)),
@@ -1233,7 +1425,7 @@ export async function searchScopedMemory(input: {
   let rerankStatus: "idle" | "ok" | "degraded" = "idle";
 
   // Full-corpus persistent dense retrieval: embed only missing chunks once, then embed query
-  // (1 string) and score 100% of authorized scoped documents via cosine similarity.
+  // (1 string) and score 100% of authorized scoped documents via max-chunk cosine similarity.
   const denseScores = new Map<string, number>();
   if (useEmbedding && docs.length > 0) {
     const bound = resolveOriginBoundApiKey({
@@ -1248,7 +1440,7 @@ export async function searchScopedMemory(input: {
       ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
     };
     try {
-      const [{ vectorMap }, queryVectors] = await Promise.all([
+      const [{ stale, vectorMap }, queryVectors] = await Promise.all([
         ensureIndexedEmbeddings({
           stateDir: input.stateDir,
           bindingId: input.binding.id,
@@ -1256,14 +1448,37 @@ export async function searchScopedMemory(input: {
           docs,
           nowIso,
           fetchImpl,
+          expectedExclusionEpoch: startExclusionEpoch,
+          expectedConfigRevision: configRevision,
         }),
         fetchEmbeddings(endpoint, [input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS)], fetchImpl),
       ]);
+      if (stale) {
+        if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+          return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+        }
+        return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+      }
       const queryUnit = normalizeQueryVector(queryVectors[0]!);
+      let dimMismatch = false;
       for (const doc of docs) {
-        const docVec = vectorMap.get(doc.ref);
-        if (!docVec) continue;
-        denseScores.set(doc.ref, dotCosineNormalized(queryUnit, docVec));
+        const docVecs = vectorMap.get(doc.ref);
+        if (!docVecs || docVecs.length === 0) continue;
+        let best = 0;
+        for (const docVec of docVecs) {
+          if (docVec.length !== queryUnit.length) {
+            dimMismatch = true;
+            continue;
+          }
+          const sim = dotCosineNormalized(queryUnit, docVec);
+          if (sim > best) best = sim;
+        }
+        if (best > 0) denseScores.set(doc.ref, best);
+      }
+      if (dimMismatch) {
+        await memoryEmbeddingIndexStore(input.stateDir)
+          .clear(input.binding.id)
+          .catch(() => {});
       }
       hybridSucceeded = true;
       embeddingStatus = "ok";
@@ -1319,7 +1534,25 @@ export async function searchScopedMemory(input: {
   }
 
   if (candidateMap.size === 0) {
-    return { paused: false, retrievalMode: "hybrid", degradedToLexical, results: [] };
+    await store.writeRetrievalHealth({
+      version: 1,
+      bindingId: input.binding.id,
+      configRevision,
+      degradedToLexical,
+      embeddingStatus,
+      rerankStatus,
+      ...(degradedToLexical && lastErrorCode ? { lastErrorCode } : {}),
+      ...(degradedToLexical && lastError ? { lastError } : {}),
+      updatedAt: nowIso,
+    });
+    return {
+      paused: false,
+      retrievalMode: hybridSucceeded ? "hybrid" : "lexical",
+      degradedToLexical,
+      ...(degradedToLexical && lastErrorCode ? { lastErrorCode } : {}),
+      ...(degradedToLexical && lastError ? { lastError } : {}),
+      results: [],
+    };
   }
 
   const maxLexical = Math.max(
@@ -1330,8 +1563,7 @@ export async function searchScopedMemory(input: {
   const preRanked = Array.from(candidateMap.values())
     .map((entry) => {
       const normLex = entry.lexicalScore / maxLexical;
-      const preScore =
-        denseScores.size > 0 ? 0.65 * entry.denseScore + 0.35 * normLex : normLex;
+      const preScore = denseScores.size > 0 ? 0.65 * entry.denseScore + 0.35 * normLex : normLex;
       return { ...entry, preScore };
     })
     .sort((a, b) => b.preScore - a.preScore)
@@ -1347,8 +1579,6 @@ export async function searchScopedMemory(input: {
       savedApiKeyOrigin: retrievalConfig.rerank.apiKeyOrigin,
     });
     try {
-      // Request scores for ALL candidates (never limit top_n < candidates.length so un-reranked
-      // items can never outrank negatively-scored items on a mismatched scale!).
       const rawReranked = await fetchRerank(
         {
           baseUrl: retrievalConfig.rerank.baseUrl,
@@ -1360,12 +1590,11 @@ export async function searchScopedMemory(input: {
         preRanked.length,
         fetchImpl,
       );
-      if (rawReranked.size > 0) {
-        const normalizedRerank = normalizeRerankScores(rawReranked);
+      if (rawReranked.size === preRanked.length) {
+        const normalizedRerank = normalizeRerankScores(rawReranked, retrievalConfig.rerank.model);
         for (let i = 0; i < preRanked.length; i += 1) {
-          const rScore = normalizedRerank.get(i);
-          scores[i] =
-            rScore !== undefined ? 0.7 * rScore + 0.3 * preRanked[i]!.preScore : 0.3 * preRanked[i]!.preScore;
+          const rScore = normalizedRerank.get(i)!;
+          scores[i] = 0.7 * rScore + 0.3 * preRanked[i]!.preScore;
         }
         hybridSucceeded = true;
         rerankStatus = "ok";
@@ -1373,7 +1602,10 @@ export async function searchScopedMemory(input: {
         degradedToLexical = true;
         rerankStatus = "degraded";
         lastErrorCode = "invalid_payload";
-        lastError = "Rerank endpoint returned no scores.";
+        lastError =
+          rawReranked.size === 0
+            ? "Rerank endpoint returned no scores."
+            : "Rerank endpoint returned incomplete candidate scores.";
       }
     } catch (cause) {
       const sanitized = sanitizeRetrievalError(cause);
@@ -1385,7 +1617,7 @@ export async function searchScopedMemory(input: {
   }
 
   // Re-check BOTH memoryPaused AND exclusionEpoch after network I/O so an in-flight search
-  // can NEVER leak lines or claims that were forgotten while HTTP calls were running!
+  // can NEVER leak lines, multiline home notes, claims, or chat messages forgotten mid-flight!
   if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
@@ -1416,13 +1648,8 @@ export async function searchScopedMemory(input: {
       lexicalScore: entry.lexicalScore,
     }))
     .filter((entry) => {
-      if (liveExclusions) {
-        if (liveExclusions.contentHashes.has(fingerprintMemoryContent(entry.doc.text))) {
-          return false;
-        }
-        if (liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(entry.doc.ref))) {
-          return false;
-        }
+      if (liveExclusions && isDocumentExcluded(entry.doc, liveExclusions)) {
+        return false;
       }
       return mode === "lexical" ? entry.lexicalScore > 0 : entry.score > 0.05;
     })
@@ -1493,9 +1720,33 @@ export async function getScopedMemoryRef(input: {
     };
   }
 
+  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
   const exclusions = buildExclusionLookup(await store.readExclusions(input.binding.id));
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
   const ref = input.ref.trim();
+
+  const finalizeGet = async (result: RetrievalGetResponse): Promise<RetrievalGetResponse> => {
+    if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+      return {
+        paused: true,
+        found: false,
+        ref,
+        content: "",
+        truncated: false,
+        totalLines: 0,
+      };
+    }
+    const endEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+    if (endEpoch !== startExclusionEpoch) {
+      const liveExclusions = buildExclusionLookup(await store.readExclusions(input.binding.id));
+      const scrubbed = filterExcludedMemoryLines(result.content, liveExclusions).content;
+      if (!scrubbed.trim()) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
+      return { ...result, content: scrubbed };
+    }
+    return result;
+  };
 
   if (ref === "memory" || ref.startsWith("memory:L")) {
     if (isSide) {
@@ -1532,7 +1783,7 @@ export async function getScopedMemoryRef(input: {
       input.startLine ?? defaultStart,
       input.endLine ?? defaultEnd,
     );
-    return { paused: false, found: true, ref, sourceKind: "memory", ...bounded };
+    return finalizeGet({ paused: false, found: true, ref, sourceKind: "memory", ...bounded });
   }
 
   if (ref.startsWith("claim:")) {
@@ -1562,13 +1813,13 @@ export async function getScopedMemoryRef(input: {
       observedAt: claim.updatedAt,
       evidenceHandles: claim.evidenceHandles,
     });
-    return {
+    return finalizeGet({
       paused: false,
       found: true,
       ref,
       sourceKind: "claim",
       ...sliceLinesBounded(text, input.startLine, input.endLine),
-    };
+    });
   }
 
   // Legacy numeric `saved_excerpt:<idx>` compatibility fallback
@@ -1579,13 +1830,13 @@ export async function getScopedMemoryRef(input: {
     if (!item || exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
-    return {
+    return finalizeGet({
       paused: false,
       found: true,
       ref,
       sourceKind: "saved_excerpt",
       ...sliceLinesBounded(item.text, input.startLine, input.endLine),
-    };
+    });
   }
 
   if (ref.startsWith("home_note:")) {
@@ -1607,13 +1858,13 @@ export async function getScopedMemoryRef(input: {
       if (!content.trim()) {
         return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
       }
-      return {
+      return finalizeGet({
         paused: false,
         found: true,
         ref,
         sourceKind: "home_note",
         ...sliceLinesBounded(content, input.startLine, input.endLine),
-      };
+      });
     } catch {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
     }
@@ -1630,13 +1881,13 @@ export async function getScopedMemoryRef(input: {
   if (!doc) {
     return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
   }
-  return {
+  return finalizeGet({
     paused: false,
     found: true,
     ref,
     sourceKind: doc.sourceKind,
     ...sliceLinesBounded(doc.text, input.startLine, input.endLine),
-  };
+  });
 }
 
 export async function explainScopedClaims(input: {
@@ -1665,12 +1916,21 @@ export async function explainScopedClaims(input: {
   if (isSide) {
     return { paused: false, claims: [] };
   }
+  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
   const [manifest, claimsStore, exclusionsStore] = await Promise.all([
     store.readManifestRaw(input.binding.id),
     store.readClaims(input.binding.id),
     store.readExclusions(input.binding.id),
   ]);
-  const exclusions = buildExclusionLookup(exclusionsStore);
+  const endExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+  if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+    return { paused: true, claims: [] };
+  }
+  const liveExclusionsStore =
+    endExclusionEpoch !== startExclusionEpoch
+      ? await store.readExclusions(input.binding.id)
+      : exclusionsStore;
+  const exclusions = buildExclusionLookup(liveExclusionsStore);
   const conflicts = manifest?.pendingConflicts ?? [];
 
   const visibleClaims = claimsStore.claims.filter(

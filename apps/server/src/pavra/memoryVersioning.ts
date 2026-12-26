@@ -39,6 +39,11 @@ import {
   sha256Hex,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
+import {
+  appendDailyMemoryEntry,
+  rebuildAlignmentSynthesis,
+  writeDreamReflectionFiles,
+} from "./memoryStandingFiles.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
@@ -173,14 +178,36 @@ export const StoredRetrievalHealthSchema = Schema.Struct({
 });
 export type StoredRetrievalHealth = typeof StoredRetrievalHealthSchema.Type;
 
+const PendingDailyEntrySchema = Schema.Struct({
+  observedAt: IsoDateTime,
+  speaker: Schema.Literals(["user", "observed"]),
+  kind: Schema.String.check(Schema.isMaxLength(40)),
+  text: Schema.String.check(Schema.isMaxLength(500)),
+  quote: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(280))),
+  handleKey: Schema.String.check(Schema.isMaxLength(320)),
+  claimId: Schema.optionalKey(uuid),
+  entryId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
+});
+export type PendingDailyEntry = typeof PendingDailyEntrySchema.Type;
+
 const PendingDreamingTxSchema = Schema.Struct({
   version: Schema.Literal(1),
   txId: uuid,
   bindingId: uuid,
   expectedBaseRevision: hex64,
+  nowIso: Schema.optionalKey(IsoDateTime),
   memoryContent: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS))),
   versionId: Schema.optionalKey(uuid),
   claimsStore: Schema.optionalKey(MemoryClaimsStoreSchema),
+  dailyEntries: Schema.optionalKey(
+    Schema.Array(PendingDailyEntrySchema).check(Schema.isMaxLength(64)),
+  ),
+  reflectionLines: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(600))).check(Schema.isMaxLength(64)),
+  ),
+  synthesisLines: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(600))).check(Schema.isMaxLength(32)),
+  ),
   manifest: MemoryManifestSchema,
 });
 type PendingDreamingTx = typeof PendingDreamingTxSchema.Type;
@@ -854,8 +881,58 @@ export function memoryVersionStore(stateDir: string) {
         const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
         await replacePrivateFile(memoryPath, tx.memoryContent, { syncDir: true });
       }
-      if (tx.claimsStore !== undefined) {
+      if (tx.dailyEntries && tx.dailyEntries.length > 0) {
+        const anchors = new Map<
+          string,
+          { readonly sourcePath: string; readonly sourceLine: number }
+        >();
+        for (const entry of tx.dailyEntries) {
+          const anchored = await appendDailyMemoryEntry({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            observedAt: entry.observedAt,
+            speaker: entry.speaker,
+            kind: entry.kind,
+            text: entry.text,
+            ...(entry.quote ? { quote: entry.quote } : {}),
+            handleKey: entry.handleKey,
+            ...(entry.claimId ? { claimId: entry.claimId } : {}),
+            ...(entry.entryId ? { entryId: entry.entryId } : {}),
+          });
+          if (entry.claimId) anchors.set(entry.claimId, anchored);
+        }
+        if (tx.claimsStore !== undefined) {
+          const anchoredClaims: MemoryClaimsStore = {
+            ...tx.claimsStore,
+            claims: tx.claimsStore.claims.map((claim) => {
+              const anchor = anchors.get(claim.claimId);
+              return anchor && !claim.sourcePath
+                ? { ...claim, sourcePath: anchor.sourcePath, sourceLine: anchor.sourceLine }
+                : claim;
+            }),
+          };
+          await writeClaimsUnlocked(anchoredClaims);
+        }
+      } else if (tx.claimsStore !== undefined) {
         await writeClaimsUnlocked(tx.claimsStore);
+      }
+      if (tx.reflectionLines && tx.reflectionLines.length > 0) {
+        await writeDreamReflectionFiles({
+          stateDir,
+          binding,
+          nowIso: tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? new Date().toISOString(),
+          reflectionLines: tx.reflectionLines,
+          synthesisLines: [],
+        });
+      }
+      if (tx.synthesisLines !== undefined) {
+        await rebuildAlignmentSynthesis({
+          stateDir,
+          binding,
+          nowIso: tx.nowIso ?? tx.manifest.dreaming.lastRunAt ?? new Date().toISOString(),
+          synthesisLines: tx.synthesisLines,
+        });
       }
       const encoded = encodeManifest(tx.manifest) + "\n";
       await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
@@ -1181,8 +1258,12 @@ export function memoryVersionStore(stateDir: string) {
       const paths = await ensureMemoryDirectoryChain(stateDir, config.bindingId, true, [
         "versions",
       ]);
-      const current = await readRetrievalConfig(config.bindingId);
-      const nextRev = (current.configRevision ?? 0) + 1;
+      // Use repair-aware safe read so a corrupted retrieval-config.json can always be overwritten
+      // cleanly through the UI without throwing on the old malformed file.
+      const { config: current, corrupted } = await readRetrievalConfigSafe(config.bindingId);
+      const nextRev = corrupted
+        ? (current.configRevision ?? 0) + 2
+        : (current.configRevision ?? 0) + 1;
       const nextConfig: StoredRetrievalConfig = {
         ...config,
         configRevision: nextRev,
@@ -1195,6 +1276,87 @@ export function memoryVersionStore(stateDir: string) {
       await NodeFSP.rm(paths.retrievalHealthFile, { force: true }).catch(() => {});
       return nextConfig;
     });
+  }
+
+  /**
+   * Lists all retained raw historical version details (for Forget preview scanning).
+   */
+  async function listRawVersions(bindingId: string): Promise<readonly PavraMemoryVersionDetail[]> {
+    const manifest = await readManifestRaw(bindingId);
+    if (!manifest || manifest.versions.length === 0) return [];
+    const results: PavraMemoryVersionDetail[] = [];
+    for (const summary of manifest.versions) {
+      const detail = await readVersionRaw(bindingId, summary.versionId).catch(() => null);
+      if (detail) results.push(detail);
+    }
+    return results;
+  }
+
+  /**
+   * Physically scrubs excluded lines and matching summary strings out of EVERY retained
+   * `versions/*.json` file and updates `manifest.versions` metadata atomically (must be called
+   * under `withBindingMemoryLock`), so even a 2.16.0 downgrade reader cannot recover forgotten text.
+   */
+  async function scrubHistoricalVersionsUnlocked(input: {
+    readonly bindingId: string;
+    readonly manifest: MemoryManifest;
+    readonly exclusions: ExclusionLookup;
+    readonly scrubSummaryTerms?: readonly string[];
+  }): Promise<{ readonly manifest: MemoryManifest; readonly scrubbedVersions: number }> {
+    const lowerTerms = (input.scrubSummaryTerms ?? [])
+      .map((t) => t.trim().toLowerCase())
+      .filter((t) => t.length >= 3);
+    let scrubbedVersions = 0;
+    const nextVersions: PavraMemoryVersionSummary[] = [];
+    for (const summary of input.manifest.versions) {
+      const detail = await readVersionRaw(input.bindingId, summary.versionId).catch(() => null);
+      let nextSummaryText = summary.summary;
+      if (
+        lowerTerms.some((term) => nextSummaryText.toLowerCase().includes(term)) ||
+        input.exclusions.contentHashes.has(fingerprintMemoryContent(nextSummaryText))
+      ) {
+        nextSummaryText = "Memory snapshot (redacted after forget)";
+      }
+      if (!detail) {
+        nextVersions.push({ ...summary, summary: nextSummaryText });
+        continue;
+      }
+      const filtered = filterExcludedMemoryLines(detail.content, input.exclusions);
+      const summaryChanged =
+        nextSummaryText !== detail.summary || nextSummaryText !== summary.summary;
+      if (filtered.removedCount > 0 || summaryChanged) {
+        scrubbedVersions += 1;
+        const nextContent = filtered.content;
+        const nextRev = sha256Hex(nextContent);
+        const nextDetail: PavraMemoryVersionDetail = {
+          ...detail,
+          revision: nextRev,
+          summary: nextSummaryText,
+          content: nextContent,
+          lineCount: countMemoryLines(nextContent),
+          charCount: nextContent.length,
+        };
+        await writeVersionSnapshotUnlocked(input.bindingId, nextDetail);
+        nextVersions.push({
+          ...summary,
+          revision: nextRev,
+          summary: nextSummaryText,
+          lineCount: nextDetail.lineCount,
+          charCount: nextDetail.charCount,
+        });
+      } else {
+        nextVersions.push(summary);
+      }
+    }
+    if (scrubbedVersions === 0) {
+      return { manifest: input.manifest, scrubbedVersions: 0 };
+    }
+    const nextManifest: MemoryManifest = {
+      ...input.manifest,
+      versions: nextVersions,
+    };
+    await writeManifestUnlocked(nextManifest);
+    return { manifest: nextManifest, scrubbedVersions };
   }
 
   async function writeRetrievalHealth(health: StoredRetrievalHealth): Promise<boolean> {
@@ -1343,12 +1505,16 @@ export function memoryVersionStore(stateDir: string) {
   async function commitDreamingTransaction(input: {
     readonly binding: Binding;
     readonly expectedBaseRevision: string;
+    readonly nowIso?: string;
     readonly memoryUpdate?: {
       readonly content: string;
       readonly summary: string;
       readonly nowIso: string;
     };
     readonly claimsStore?: MemoryClaimsStore;
+    readonly dailyEntries?: readonly PendingDailyEntry[];
+    readonly reflectionLines?: readonly string[];
+    readonly synthesisLines?: readonly string[];
     readonly buildNextManifest: (base: MemoryManifest) => MemoryManifest;
     readonly simulateCrashAfterStage?: () => Promise<void>;
   }): Promise<{
@@ -1356,7 +1522,7 @@ export function memoryVersionStore(stateDir: string) {
     readonly manifest: MemoryManifest;
   }> {
     return withBindingMemoryLock(stateDir, input.binding.id, async () => {
-      const nowIso = input.memoryUpdate?.nowIso ?? "";
+      const nowIso = input.memoryUpdate?.nowIso ?? input.nowIso ?? "";
       const manifest = nowIso
         ? await reconcileWithDiskUnlocked(input.binding, nowIso)
         : ((await readManifestRaw(input.binding.id)) ??
@@ -1423,15 +1589,24 @@ export function memoryVersionStore(stateDir: string) {
         });
       }
 
-      // 2. Stage durable pending transaction manifest.
+      // 2. Stage durable pending transaction manifest (BEFORE publishing daily logs,
+      // claims, synthesis, or MEMORY.md so crash recovery applies everything idempotently).
       const pendingTx: PendingDreamingTx = {
         version: 1,
         txId: NodeCrypto.randomUUID(),
         bindingId: input.binding.id,
         expectedBaseRevision: disk.revision,
+        ...(nowIso ? { nowIso } : {}),
         ...(finalMemoryContent !== undefined ? { memoryContent: finalMemoryContent } : {}),
         ...(versionSummary ? { versionId: versionSummary.versionId } : {}),
         ...(input.claimsStore ? { claimsStore: input.claimsStore } : {}),
+        ...(input.dailyEntries && input.dailyEntries.length > 0
+          ? { dailyEntries: input.dailyEntries }
+          : {}),
+        ...(input.reflectionLines && input.reflectionLines.length > 0
+          ? { reflectionLines: input.reflectionLines }
+          : {}),
+        ...(input.synthesisLines !== undefined ? { synthesisLines: input.synthesisLines } : {}),
         manifest: compact,
       };
       const pendingRaw = encodePendingTx(pendingTx) + "\n";
@@ -1449,8 +1624,59 @@ export function memoryVersionStore(stateDir: string) {
         const memoryPath = NodePath.join(home.directory(input.binding), "MEMORY.md");
         await replacePrivateFile(memoryPath, finalMemoryContent, { syncDir: true });
       }
+      const anchors = new Map<
+        string,
+        { readonly sourcePath: string; readonly sourceLine: number }
+      >();
+      if (input.dailyEntries && input.dailyEntries.length > 0) {
+        for (const entry of input.dailyEntries) {
+          const anchored = await appendDailyMemoryEntry({
+            stateDir,
+            binding: input.binding,
+            threadId: input.binding.threadId,
+            observedAt: entry.observedAt,
+            speaker: entry.speaker,
+            kind: entry.kind,
+            text: entry.text,
+            ...(entry.quote ? { quote: entry.quote } : {}),
+            handleKey: entry.handleKey,
+            ...(entry.claimId ? { claimId: entry.claimId } : {}),
+            ...(entry.entryId ? { entryId: entry.entryId } : {}),
+          });
+          if (entry.claimId) anchors.set(entry.claimId, anchored);
+        }
+      }
       if (input.claimsStore) {
-        await writeClaimsUnlocked(input.claimsStore);
+        const anchoredClaims: MemoryClaimsStore =
+          anchors.size > 0
+            ? {
+                ...input.claimsStore,
+                claims: input.claimsStore.claims.map((claim) => {
+                  const anchor = anchors.get(claim.claimId);
+                  return anchor && !claim.sourcePath
+                    ? { ...claim, sourcePath: anchor.sourcePath, sourceLine: anchor.sourceLine }
+                    : claim;
+                }),
+              }
+            : input.claimsStore;
+        await writeClaimsUnlocked(anchoredClaims);
+      }
+      if (input.reflectionLines && input.reflectionLines.length > 0) {
+        await writeDreamReflectionFiles({
+          stateDir,
+          binding: input.binding,
+          nowIso: nowIso || new Date().toISOString(),
+          reflectionLines: input.reflectionLines,
+          synthesisLines: [],
+        });
+      }
+      if (input.synthesisLines !== undefined) {
+        await rebuildAlignmentSynthesis({
+          stateDir,
+          binding: input.binding,
+          nowIso: nowIso || new Date().toISOString(),
+          synthesisLines: input.synthesisLines,
+        });
       }
       await replacePrivateFile(paths.manifestFile, encoded, { syncDir: true });
 
@@ -1506,6 +1732,8 @@ export function memoryVersionStore(stateDir: string) {
     readManifestRaw,
     writeManifest,
     readVersion,
+    listRawVersions,
+    scrubHistoricalVersionsUnlocked,
     recover,
     reconcileWithDisk,
     readClaims,

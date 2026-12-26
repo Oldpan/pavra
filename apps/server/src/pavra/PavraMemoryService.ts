@@ -26,7 +26,7 @@ import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { isAssistantFileError, type Binding } from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
-import { completedExchanges } from "./journalDigest.ts";
+import { completedExchanges, suitableForDigest } from "./journalDigest.ts";
 import { pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import {
@@ -39,10 +39,7 @@ import {
   validateDreamExtractionEntries,
   type DreamingSnapshot,
 } from "./memoryDreaming.ts";
-import {
-  buildEmbeddingModelKey,
-  memoryEmbeddingIndexStore,
-} from "./memoryEmbeddingIndex.ts";
+import { buildEmbeddingModelKey, memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import {
   buildForgetPlan,
   executeForgetSweep,
@@ -53,6 +50,7 @@ import {
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
+  redactMemorySecrets,
 } from "./memoryRedaction.ts";
 import {
   explainScopedClaims,
@@ -82,8 +80,11 @@ import {
   countMemoryLines,
   isClaimExcluded,
   isConflictExcluded,
+  isTimestampInPausedRange,
   memoryVersionStore,
+  readMemoryPaused,
   toPublicRetrievalConfig,
+  type PausedRange,
 } from "./memoryVersioning.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraJournalService } from "./PavraJournalService.ts";
@@ -132,6 +133,17 @@ const decodeCommand = Schema.decodeUnknownEffect(PavraMemoryCommandInput);
 const encodeJsonUnknown = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const sameSnapshot = Schema.toEquivalence(PavraMemorySnapshot);
 const MAX_FORGET_PLANS = 32;
+const EMPTY_MEMORY_REVISION = NodeCrypto.createHash("sha256").update("").digest("hex");
+const SCOPED_SIDE_RETRIEVAL_PUBLIC = {
+  embedding: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+  rerank: { enabled: false, baseUrl: "", model: "", hasApiKey: false },
+  activeMode: "lexical" as const,
+  degradedToLexical: false,
+  healthStatus: "lexical" as const,
+};
+const TIMELINE_PAGE_SIZE = 160;
+const MAX_SEARCH_MESSAGES_PER_CHAT = 1_000;
+const MAX_RETRIEVAL_MESSAGES = 320;
 
 function escapeHtml(text: string): string {
   return text
@@ -230,14 +242,16 @@ function renderSpacePageHtml(title: string, markdown: string, updatedAt: string 
   }
   closeList();
 
-  const metaLine = updatedAt ? `<p class="meta">Exported from Pavra · ${escapeHtml(updatedAt)}</p>` : "";
+  const metaLine = updatedAt
+    ? `<p class="meta">Exported from Pavra · ${escapeHtml(updatedAt)}</p>`
+    : "";
   return [
     "<!doctype html>",
     '<html lang="en">',
     "<head>",
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">',
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">",
     `<title>${escapeHtml(title)}</title>`,
     "<style>",
     "body{margin:0;padding:32px 20px;background:#faf9f6;color:#1b1a17;font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}",
@@ -323,6 +337,9 @@ export const make = Effect.gen(function* () {
     }
   };
 
+  const isSideConversation = (binding: Binding, threadId: ThreadId): boolean =>
+    isPavraSideChat(threadId) && threadId !== binding.threadId;
+
   const resolvePersonal = Effect.fnUntraced(function* (threadId: ThreadId) {
     if (assistant.network?.role === "member") {
       return yield* failed("Assistant memory is only available on the coordinator.");
@@ -336,38 +353,67 @@ export const make = Effect.gen(function* () {
     return conversation;
   });
 
+  const requireMainConversation = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const conversation = yield* resolvePersonal(threadId);
+    if (isSideConversation(conversation.binding, threadId)) {
+      return yield* failed("This memory action is only available in the main assistant chat.");
+    }
+    return conversation;
+  });
+
   const buildSnapshot = Effect.fnUntraced(function* (threadId: ThreadId) {
     const { binding } = yield* resolvePersonal(threadId);
+    const isSide = isSideConversation(binding, threadId);
+    if (isSide) {
+      // Side chats NEVER receive main MEMORY.md, versions, claims, conflicts, main retrieval
+      // endpoints/stats, or main exclusion counts.
+      const paused = yield* files(() => readMemoryPaused(stateDir, binding.id));
+      const snapshot: PavraMemorySnapshot = {
+        bindingId: binding.id,
+        threadId,
+        scope: "side",
+        paused,
+        revision: EMPTY_MEMORY_REVISION,
+        content: "",
+        activeVersionId: null,
+        versions: [],
+        claims: [],
+        conflicts: [],
+        dreaming: {
+          running: false,
+          lastRunAt: null,
+          lastRunSummary: null,
+        },
+        retrieval: SCOPED_SIDE_RETRIEVAL_PUBLIC,
+        exclusionCount: 0,
+      };
+      return snapshot;
+    }
+
     const nowIso = DateTime.formatIso(yield* DateTime.now);
-    const [
-      manifest,
-      disk,
-      claimsStore,
-      exclusionsStore,
-      retrievalLoaded,
-      retrievalHealth,
-      indexStats,
-    ] = yield* files(() =>
-      Promise.all([
-        store.reconcileWithDisk(binding, nowIso),
-        store.readDiskMemory(binding),
-        store.readClaims(binding.id),
-        store.readExclusions(binding.id),
-        store.readRetrievalConfigSafe(binding.id),
-        store.readRetrievalHealth(binding.id),
-        memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
-      ]),
-    );
-    const scope: "main" | "side" =
-      isPavraSideChat(threadId) && threadId !== binding.threadId ? "side" : "main";
+    // Reconcile disk sequentially BEFORE reading MEMORY.md so external edits and exclusion
+    // scrubbing complete prior to snapshot reads (zero parallel read/write race).
+    const manifest = yield* files(() => store.reconcileWithDisk(binding, nowIso));
+    const [disk, claimsStore, exclusionsStore, retrievalLoaded, retrievalHealth, indexStats] =
+      yield* files(() =>
+        Promise.all([
+          store.readDiskMemory(binding),
+          store.readClaims(binding.id),
+          store.readExclusions(binding.id),
+          store.readRetrievalConfigSafe(binding.id),
+          store.readRetrievalHealth(binding.id),
+          memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
+        ]),
+      );
     const exclusions = buildExclusionLookup(exclusionsStore);
+    const filteredContent = filterExcludedMemoryLines(disk.content, exclusions).content;
     const snapshot: PavraMemorySnapshot = {
       bindingId: binding.id,
       threadId,
-      scope,
+      scope: "main",
       paused: manifest.memoryPaused,
       revision: disk.revision,
-      content: disk.content,
+      content: filteredContent,
       activeVersionId: manifest.activeVersionId,
       versions: manifest.versions,
       claims: claimsStore.claims.filter(
@@ -389,20 +435,67 @@ export const make = Effect.gen(function* () {
     return snapshot;
   });
 
-  const loadScopedChatHistory = Effect.fnUntraced(function* (
+  /**
+   * Loads eligible, provenance-checked conversation messages by paginating backward through
+   * timeline pages. When `filterSensitive` is enabled (retrieval / reindex paths), enforces
+   * `pausedRanges`, `suitableForDigest`, and `redactMemorySecrets` — excluding entire runs whose
+   * user prompt was synthetic, paused, or sensitive so assistant echoes can never leak.
+   */
+  const loadEligibleChatHistory = Effect.fnUntraced(function* (
     threadId: ThreadId,
-    limit = 120,
+    options: {
+      readonly maxMessages: number;
+      readonly pausedRanges?: readonly PausedRange[] | undefined;
+      readonly filterSensitive: boolean;
+    },
   ): Effect.fn.Return<readonly ScopedChatHistorySnippet[]> {
-    const page = yield* threads
-      .getTimelinePage(threadId, {
-        view: "messages",
-        limit,
-        beforePosition: Number.POSITIVE_INFINITY,
-      })
-      .pipe(Effect.orElseSucceed(() => null));
-    if (!page) return [];
-    const snippets: ScopedChatHistorySnippet[] = [];
-    for (const row of page.items) {
+    const rawRows: Array<
+      Effect.Success<ReturnType<typeof threads.getTimelinePage>>["items"][number]
+    > = [];
+    let beforePosition = Number.POSITIVE_INFINITY;
+    const pageBudget = Math.max(1, Math.ceil(options.maxMessages / TIMELINE_PAGE_SIZE) + 1);
+    for (
+      let pageIdx = 0;
+      pageIdx < pageBudget && rawRows.length < options.maxMessages;
+      pageIdx += 1
+    ) {
+      const remaining = Math.min(TIMELINE_PAGE_SIZE, options.maxMessages - rawRows.length);
+      const page = yield* threads
+        .getTimelinePage(threadId, {
+          view: "messages",
+          limit: remaining,
+          beforePosition,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      if (!page || page.items.length === 0) break;
+      rawRows.push(...page.items);
+      if (!page.hasEarlier) break;
+      const oldestPos = page.items[0]!.position;
+      if (
+        typeof oldestPos !== "number" ||
+        !Number.isFinite(oldestPos) ||
+        oldestPos >= beforePosition
+      ) {
+        break;
+      }
+      beforePosition = oldestPos;
+    }
+    if (rawRows.length === 0) return [];
+
+    // Sort chronologically so user-turn provenance/sensitivity/pause gates propagate cleanly to
+    // assistant replies sharing the same runId.
+    rawRows.sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+    const pausedRanges = options.pausedRanges;
+    const blockedRuns = new Set<string>();
+    const eligibleRows: Array<{
+      readonly runId: string | null;
+      readonly messageId: string;
+      readonly role: "user" | "assistant";
+      readonly rawText: string;
+      readonly observedAt: string;
+    }> = [];
+
+    for (const row of rawRows) {
       const item = row.item;
       if (
         row.visibility !== "local" ||
@@ -412,21 +505,85 @@ export const make = Effect.gen(function* () {
       ) {
         continue;
       }
-      if (item.type === "user_message" && item.status === "cancelled") continue;
+      const observedAt = DateTime.formatIso(item.updatedAt);
+      const observedMs = Date.parse(observedAt);
+      const runId = item.runId ?? null;
+      const inPausedRange =
+        pausedRanges &&
+        pausedRanges.length > 0 &&
+        isTimestampInPausedRange(observedMs, pausedRanges);
+
+      if (item.type === "user_message") {
+        const syntheticOrDisallowed =
+          item.createdBy !== "user" ||
+          Boolean(item.senderThreadId) ||
+          Boolean(item.linkedSender) ||
+          Boolean(item.scheduledTaskId) ||
+          Boolean(item.workflowScript) ||
+          Boolean(item.idleCompaction) ||
+          item.status === "cancelled" ||
+          item.creationSource === "server" ||
+          item.creationSource === "mcp" ||
+          item.creationSource === "provider";
+        if (syntheticOrDisallowed || inPausedRange) {
+          if (runId) blockedRuns.add(runId);
+          continue;
+        }
+        if (options.filterSensitive && !suitableForDigest(item.text)) {
+          if (runId) blockedRuns.add(runId);
+          continue;
+        }
+        const trimmed = item.text.trim();
+        if (!trimmed) continue;
+        eligibleRows.push({
+          runId,
+          messageId: item.messageId,
+          role: "user",
+          rawText: trimmed,
+          observedAt,
+        });
+        continue;
+      }
+
       if (
-        item.type === "assistant_message" &&
-        (item.streaming || item.phase === "commentary" || item.phase === "partial_answer")
+        item.streaming ||
+        item.status !== "completed" ||
+        Boolean(item.delivery) ||
+        item.phase === "commentary" ||
+        item.phase === "partial_answer"
       ) {
         continue;
       }
-      const text = item.text.trim();
+      if (inPausedRange || (runId && blockedRuns.has(runId))) {
+        continue;
+      }
+      if (options.filterSensitive && !suitableForDigest(item.text)) {
+        continue;
+      }
+      const trimmed = item.text.trim();
+      if (!trimmed) continue;
+      eligibleRows.push({
+        runId,
+        messageId: item.messageId,
+        role: "assistant",
+        rawText: trimmed,
+        observedAt,
+      });
+    }
+
+    const snippets: ScopedChatHistorySnippet[] = [];
+    for (const row of eligibleRows) {
+      if (row.runId && blockedRuns.has(row.runId)) continue;
+      const text = options.filterSensitive
+        ? redactMemorySecrets(row.rawText).text.trim()
+        : row.rawText;
       if (!text) continue;
       snippets.push({
         threadId,
-        messageId: item.messageId,
-        role: item.type === "user_message" ? "user" : "assistant",
+        messageId: row.messageId,
+        role: row.role,
         text,
-        observedAt: DateTime.formatIso(item.updatedAt),
+        observedAt: row.observedAt,
       });
     }
     return snippets;
@@ -453,7 +610,7 @@ export const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly manual: boolean;
   }) {
-    const { binding } = yield* resolvePersonal(options.threadId);
+    const { binding } = yield* requireMainConversation(options.threadId);
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
     const nowIso = DateTime.formatIso(now);
@@ -662,14 +819,25 @@ export const make = Effect.gen(function* () {
       Effect.mapError(() => failed("Invalid memory command.")),
     );
     if (input.action === "runDreaming") {
+      yield* requireMainConversation(input.threadId);
       const status = yield* runDreamingForBinding({ threadId: input.threadId, manual: true });
       const snapshot = yield* lock(buildSnapshot(input.threadId));
       return { kind: "dreaming" as const, status, snapshot };
     }
     if (input.action === "reindexMemory") {
-      const { binding } = yield* resolvePersonal(input.threadId);
+      const { binding } = yield* requireMainConversation(input.threadId);
+      const manifest = yield* files(() => store.readManifestRaw(binding.id));
+      if (manifest?.memoryPaused) {
+        return yield* failed(
+          "Memory is paused. Resume memory before rebuilding the semantic index.",
+        );
+      }
       const now = yield* DateTime.now;
-      const chatHistory = yield* loadScopedChatHistory(binding.threadId, 120);
+      const chatHistory = yield* loadEligibleChatHistory(binding.threadId, {
+        maxMessages: MAX_RETRIEVAL_MESSAGES,
+        pausedRanges: manifest?.pausedRanges,
+        filterSensitive: true,
+      });
       const stats = yield* Effect.tryPromise({
         try: () =>
           reindexScopedMemory({
@@ -687,7 +855,7 @@ export const make = Effect.gen(function* () {
       return { kind: "reindex" as const, stats, snapshot };
     }
     if (input.action === "testRetrievalAdapter") {
-      const { binding } = yield* resolvePersonal(input.threadId);
+      const { binding } = yield* requireMainConversation(input.threadId);
       const { config: stored } = yield* files(() => store.readRetrievalConfigSafe(binding.id));
       const result = yield* Effect.tryPromise({
         try: () =>
@@ -753,10 +921,124 @@ export const make = Effect.gen(function* () {
       }
       return { kind: "retrievalTest" as const, result };
     }
+    if (input.action === "searchChats") {
+      // Run multi-page timeline reads OUTSIDE the memory mutation lock so search never stalls
+      // saves, pause, or forget, and re-verify live authorization + exclusions before returning!
+      const { binding } = yield* resolvePersonal(input.threadId);
+      const isSide = isSideConversation(binding, input.threadId);
+      const normalizedQuery = input.query.trim().toLowerCase();
+      const maxHits = Math.max(1, Math.min(50, input.limit ?? 20));
+      const cursorMatch = input.cursor ? /^offset:(\d+)$/u.exec(input.cursor) : null;
+      const offset = cursorMatch ? Number(cursorMatch[1]) : 0;
+      const workspace = yield* files(() => assistantWorkspaceStore(stateDir).read(binding));
+      const candidateChats: Array<{
+        readonly threadId: ThreadId;
+        readonly title: string;
+        readonly isMain: boolean;
+        readonly archived: boolean;
+      }> = isSide
+        ? workspace.chats
+            .filter((chat) => chat.threadId === input.threadId)
+            .map((chat) => ({
+              threadId: chat.threadId,
+              title: chat.title,
+              isMain: false,
+              archived: chat.archived,
+            }))
+        : [
+            {
+              threadId: binding.threadId,
+              title: workspace.displayName?.trim() || "Pavra",
+              isMain: true,
+              archived: false,
+            },
+            ...workspace.chats
+              .filter((chat) => input.includeArchived || !chat.archived)
+              .map((chat) => ({
+                threadId: chat.threadId,
+                title: chat.title,
+                isMain: false,
+                archived: chat.archived,
+              })),
+          ];
+
+      const scanned: Array<{
+        readonly chat: (typeof candidateChats)[number];
+        readonly snippet: ScopedChatHistorySnippet;
+      }> = [];
+      for (const chat of candidateChats) {
+        const snippets = yield* loadEligibleChatHistory(chat.threadId, {
+          maxMessages: MAX_SEARCH_MESSAGES_PER_CHAT,
+          filterSensitive: false,
+        });
+        for (const snippet of snippets) {
+          scanned.push({ chat, snippet });
+        }
+      }
+
+      // Final live check after unlocked I/O: ensure caller is still authorized and apply latest
+      // Forget exclusions so mid-scan Forget or chat deletion can never leak.
+      yield* resolvePersonal(input.threadId);
+      const [liveWorkspace, exclusionsStore] = yield* files(() =>
+        Promise.all([
+          assistantWorkspaceStore(stateDir).read(binding),
+          store.readExclusions(binding.id),
+        ]),
+      );
+      const liveChatIds = new Set<string>([
+        binding.threadId,
+        ...liveWorkspace.chats.map((c) => c.threadId),
+      ]);
+      const exclusions = buildExclusionLookup(exclusionsStore);
+      const allHits: PavraChatSearchHit[] = [];
+      for (const { chat, snippet } of scanned) {
+        if (!liveChatIds.has(chat.threadId)) continue;
+        const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
+        if (
+          exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+          exclusions.contentHashes.has(fingerprintMemoryContent(snippet.text))
+        ) {
+          continue;
+        }
+        const cleaned = filterExcludedMemoryLines(snippet.text, exclusions).content;
+        const lower = cleaned.toLowerCase();
+        const idx = lower.indexOf(normalizedQuery);
+        if (idx < 0) continue;
+        const start = Math.max(0, idx - 60);
+        const end = Math.min(cleaned.length, idx + normalizedQuery.length + 120);
+        const excerpt = `${start > 0 ? "…" : ""}${cleaned.slice(start, end).replace(/\s+/gu, " ").trim()}${end < cleaned.length ? "…" : ""}`;
+        allHits.push({
+          threadId: chat.threadId,
+          threadTitle: chat.title.slice(0, 160),
+          isMain: chat.isMain,
+          archived: chat.archived,
+          messageId: snippet.messageId,
+          role: snippet.role,
+          excerpt: excerpt.slice(0, 400),
+          updatedAt: snippet.observedAt,
+        });
+      }
+      allHits.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      const pageHits = allHits.slice(offset, offset + maxHits);
+      const hasMore = offset + pageHits.length < allHits.length;
+      return {
+        kind: "chatSearch" as const,
+        query: input.query.trim(),
+        hits: pageHits,
+        hasMore,
+        nextCursor: hasMore ? `offset:${offset + pageHits.length}` : null,
+      };
+    }
 
     return yield* lock(
       Effect.gen(function* () {
-        const { binding } = yield* resolvePersonal(input.threadId);
+        const isScopedAction =
+          input.action === "planForget" ||
+          input.action === "executeForget" ||
+          input.action === "exportSpaceHtml";
+        const { binding } = isScopedAction
+          ? yield* resolvePersonal(input.threadId)
+          : yield* requireMainConversation(input.threadId);
         const now = yield* DateTime.now;
         const nowIso = DateTime.formatIso(now);
         const nowMs = DateTime.toEpochMillis(now);
@@ -888,10 +1170,14 @@ export const make = Effect.gen(function* () {
                   nextMemoryContent = lines.join("\n");
                 } else {
                   const alreadyPresent = lines.some(
-                    (line) => line.trim() === bullet.trim() || line.trim() === target.candidateText.trim(),
+                    (line) =>
+                      line.trim() === bullet.trim() || line.trim() === target.candidateText.trim(),
                   );
                   if (!alreadyPresent) {
-                    const candidateLines = [...lines.filter((l, i) => l.length > 0 || i < lines.length - 1), bullet];
+                    const candidateLines = [
+                      ...lines.filter((l, i) => l.length > 0 || i < lines.length - 1),
+                      bullet,
+                    ];
                     const joined = candidateLines.join("\n");
                     if (
                       candidateLines.length <= PAVRA_MEMORY_LINES &&
@@ -940,8 +1226,7 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "explainClaim": {
-            const isSide =
-              isPavraSideChat(input.threadId) && input.threadId !== binding.threadId;
+            const isSide = isPavraSideChat(input.threadId) && input.threadId !== binding.threadId;
             if (isSide) {
               return {
                 kind: "claimDetail" as const,
@@ -1233,80 +1518,6 @@ export const make = Effect.gen(function* () {
             yield* notify;
             return { kind: "libraryFileDeleted" as const, path: deletedPath };
           }
-          case "searchChats": {
-            const normalizedQuery = input.query.trim().toLowerCase();
-            const maxHits = Math.max(1, Math.min(50, input.limit ?? 20));
-            const cursorMatch = input.cursor ? /^offset:(\d+)$/u.exec(input.cursor) : null;
-            const offset = cursorMatch ? Number(cursorMatch[1]) : 0;
-            const [workspace, exclusionsStore] = yield* files(() =>
-              Promise.all([
-                assistantWorkspaceStore(stateDir).read(binding),
-                store.readExclusions(binding.id),
-              ]),
-            );
-            const exclusions = buildExclusionLookup(exclusionsStore);
-            const candidateChats: Array<{
-              readonly threadId: ThreadId;
-              readonly title: string;
-              readonly isMain: boolean;
-              readonly archived: boolean;
-            }> = [
-              {
-                threadId: binding.threadId,
-                title: workspace.displayName?.trim() || "Pavra",
-                isMain: true,
-                archived: false,
-              },
-              ...workspace.chats
-                .filter((chat) => input.includeArchived || !chat.archived)
-                .map((chat) => ({
-                  threadId: chat.threadId,
-                  title: chat.title,
-                  isMain: false,
-                  archived: chat.archived,
-                })),
-            ];
-            const allHits: PavraChatSearchHit[] = [];
-            for (const chat of candidateChats) {
-              const snippets = yield* loadScopedChatHistory(chat.threadId, 160);
-              for (const snippet of snippets) {
-                const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
-                if (
-                  exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-                  exclusions.contentHashes.has(fingerprintMemoryContent(snippet.text))
-                ) {
-                  continue;
-                }
-                const cleaned = filterExcludedMemoryLines(snippet.text, exclusions).content;
-                const lower = cleaned.toLowerCase();
-                const idx = lower.indexOf(normalizedQuery);
-                if (idx < 0) continue;
-                const start = Math.max(0, idx - 60);
-                const end = Math.min(cleaned.length, idx + normalizedQuery.length + 120);
-                const excerpt = `${start > 0 ? "…" : ""}${cleaned.slice(start, end).replace(/\s+/gu, " ").trim()}${end < cleaned.length ? "…" : ""}`;
-                allHits.push({
-                  threadId: chat.threadId,
-                  threadTitle: chat.title.slice(0, 160),
-                  isMain: chat.isMain,
-                  archived: chat.archived,
-                  messageId: snippet.messageId,
-                  role: snippet.role,
-                  excerpt: excerpt.slice(0, 400),
-                  updatedAt: snippet.observedAt,
-                });
-              }
-            }
-            allHits.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-            const pageHits = allHits.slice(offset, offset + maxHits);
-            const hasMore = offset + pageHits.length < allHits.length;
-            return {
-              kind: "chatSearch" as const,
-              query: input.query.trim(),
-              hits: pageHits,
-              hasMore,
-              nextCursor: hasMore ? `offset:${offset + pageHits.length}` : null,
-            };
-          }
           case "exportSpaceHtml": {
             const workspace = yield* files(() => assistantWorkspaceStore(stateDir).read(binding));
             const space = workspace.spaces.find((item) => item.id === input.spaceId);
@@ -1314,7 +1525,11 @@ export const make = Effect.gen(function* () {
             const page = yield* files(() => pageFile(stateDir, binding, space).read());
             const latest = page.versions[0];
             const content = latest?.content ?? space.note ?? "";
-            const html = renderSpacePageHtml(space.title, content, latest?.updatedAt ?? space.updatedAt);
+            const html = renderSpacePageHtml(
+              space.title,
+              content,
+              latest?.updatedAt ?? space.updatedAt,
+            );
             return {
               kind: "spaceHtml" as const,
               spaceId: space.id,
@@ -1348,9 +1563,33 @@ export const make = Effect.gen(function* () {
         });
       }
       const now = yield* DateTime.now;
+      const manifest = yield* files(() => store.readManifestRaw(binding.id)).pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not inspect memory state.",
+            }),
+        ),
+      );
+      if (manifest?.memoryPaused) {
+        return {
+          message: encodeJsonUnknown({
+            paused: true,
+            retrievalMode: "lexical",
+            results: [],
+          }),
+        };
+      }
       const wantsChatHistory =
         !input.kinds || input.kinds.length === 0 || input.kinds.includes("chat_history");
-      const chatHistory = wantsChatHistory ? yield* loadScopedChatHistory(callerThreadId, 100) : [];
+      const chatHistory = wantsChatHistory
+        ? yield* loadEligibleChatHistory(callerThreadId, {
+            maxMessages: MAX_RETRIEVAL_MESSAGES,
+            pausedRanges: manifest?.pausedRanges,
+            filterSensitive: true,
+          })
+        : [];
       const response = yield* Effect.tryPromise({
         try: () =>
           searchScopedMemory({
@@ -1389,8 +1628,33 @@ export const make = Effect.gen(function* () {
         });
       }
       const now = yield* DateTime.now;
+      const manifest = yield* files(() => store.readManifestRaw(binding.id)).pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not inspect memory state.",
+            }),
+        ),
+      );
+      if (manifest?.memoryPaused) {
+        return {
+          message: encodeJsonUnknown({
+            paused: true,
+            found: false,
+            ref,
+            content: "",
+            truncated: false,
+            totalLines: 0,
+          }),
+        };
+      }
       const chatHistory = ref.startsWith("chat:")
-        ? yield* loadScopedChatHistory(callerThreadId, 160)
+        ? yield* loadEligibleChatHistory(callerThreadId, {
+            maxMessages: MAX_RETRIEVAL_MESSAGES,
+            pausedRanges: manifest?.pausedRanges,
+            filterSensitive: true,
+          })
         : [];
       const response = yield* Effect.tryPromise({
         try: () =>

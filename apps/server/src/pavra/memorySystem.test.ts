@@ -262,6 +262,12 @@ describe("Pavra Phase 3 Memory System", () => {
           expect(afterForget.content).toContain("Keep morning briefings brief");
           expect(afterForget.content).not.toContain("Helios");
 
+          // Retained v1 version file on disk MUST already be physically scrubbed of Helios (#4)!
+          const v1Raw = yield* Effect.promise(() =>
+            NodeFSP.readFile(NodePath.join(paths.versionsDir, `${v1.versionId!}.json`), "utf8"),
+          );
+          expect(v1Raw).not.toContain("Helios");
+
           // Rollback to v1 (which originally had "Project Helios launches on Mars")
           // MUST create a new immutable version AND keep Helios excluded!
           const rolled = yield* Effect.promise(() =>
@@ -275,7 +281,6 @@ describe("Pavra Phase 3 Memory System", () => {
           );
           expect(rolled.conflict).toBe(false);
           expect(rolled.versionId).not.toBe(v1.versionId);
-          expect(rolled.excludedLinesRemoved).toBe(1);
           expect(rolled.content).toContain("Keep morning briefings brief");
           expect(rolled.content).not.toContain("Helios");
         }).pipe(Effect.provide(NodeServices.layer)),

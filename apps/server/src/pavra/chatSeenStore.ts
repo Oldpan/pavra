@@ -88,7 +88,17 @@ export function chatSeenStore(stateDir: string) {
     return true;
   };
 
-  return { read, markSeen };
+  const remove = async (bindingId: string, threadId: ThreadId): Promise<void> => {
+    const current = await read(bindingId);
+    const filtered = current.entries.filter((entry) => entry.threadId !== threadId);
+    if (filtered.length === current.entries.length) return;
+    const raw = encode({ ...current, entries: filtered });
+    if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
+    await ensureDirs(true);
+    await replacePrivateFile(fileFor(bindingId), raw, { syncDir: true });
+  };
+
+  return { read, markSeen, remove };
 }
 
 export function buildChatSeenMap(stored: StoredChatSeen): ReadonlyMap<ThreadId, string> {

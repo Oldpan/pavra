@@ -268,6 +268,11 @@ const PavraRoutineTool = Tool.make(PAVRA_ROUTINE_TOOL_NAME, {
         description: "Optional worker handle for recurring runs (1-48 safe chars).",
       }),
     ),
+    goalId: Schema.optional(
+      Schema.String.check(Schema.isUUID()).annotate({
+        description: "Optional existing shared goal UUID to link this recurring routine to.",
+      }),
+    ),
     startAt: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
     timeZone: PavraRoutineSchedule.fields.timeZone,
     repeat: PavraRoutineSchedule.fields.repeat,

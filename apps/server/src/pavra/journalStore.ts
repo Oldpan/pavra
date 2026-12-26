@@ -315,6 +315,9 @@ export function journalView(
     ),
     feed: projected.feed,
     ideas: projected.ideas,
+    ...(options?.taste && options.taste.customOrderIds.length > 0
+      ? { feedOrder: options.taste.customOrderIds }
+      : {}),
     reminders: local.reminders.filter((id) => projected.feed.some((item) => item.id === id)),
     briefing: projectBriefing(local),
     ...(feedBrief ? { feedBrief } : {}),

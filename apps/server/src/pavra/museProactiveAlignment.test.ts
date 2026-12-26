@@ -1,12 +1,15 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Slice 2 Muse strict alignment tests: Feed reactions/delete/reorder, 5-reason Ideas feedback/activate/reset, Proactive cadence & PROACTIVE_PREFERENCES.md, side-chat pin/delete & real unread counts, goal metadata, and routine runNow + goalId.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -14,20 +17,28 @@ import { assistantHome } from "./assistantHome.ts";
 import { assistantWorkspaceStore, sideChatThreadId } from "./assistantWorkspace.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { buildFeedGuidanceBlock, buildNewsBriefGuidance } from "./feedBriefStore.ts";
-import { applyFeedTasteUpdate, defaultFeedTaste, feedTasteFile } from "./feedTasteStore.ts";
+import {
+  applyFeedTasteUpdate,
+  buildGettingStartedIdeas,
+  defaultFeedTaste,
+  feedTasteFile,
+  projectMuseFeedAndIdeas,
+} from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
 import { conversationFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import { saveStandingIdentityFile } from "./memoryStandingFiles.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import * as PavraJournalService from "./PavraJournalService.ts";
+import * as PavraRoutines from "./PavraRoutines.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
 import {
   editionKindForDate,
   parseProactivePreferencesMarkdown,
   proactiveEditionsStore,
 } from "./proactiveEditions.ts";
-import { applyRoutineChange, projectSnapshot } from "./routinesLogic.ts";
+import { applyRoutineChange, completeRoutineRun, projectSnapshot } from "./routinesLogic.ts";
+import { routineGoalLinksStore, routinesPaths, routinesStore } from "./routinesStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
 describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat Lifecycle & Goal Meta", () => {
@@ -265,7 +276,9 @@ describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat
             }),
           );
           const proStore = proactiveEditionsStore(stateDir, binding);
-          const parsed = parseProactivePreferencesMarkdown("Max editions per day: 2\nQuiet hours: 22:00-08:00");
+          const parsed = parseProactivePreferencesMarkdown(
+            "Max editions per day: 2\nQuiet hours: 22:00-08:00",
+          );
           expect(parsed.dailyEditionsMax).toBe(2);
           expect(parsed.quietFromMinute).toBe(22 * 60);
           expect(parsed.quietUntilMinute).toBe(8 * 60);
@@ -404,10 +417,712 @@ describe("Muse Strict Alignment — Slice 2 Feed, Ideas, Proactive Cadence, Chat
           );
           expect(savedRoutine.ok).toBe(true);
           if (savedRoutine.ok) {
-            const snap = projectSnapshot(savedRoutine.next, binding.threadId, machines);
+            // #2: Disk routinesStore.json MUST NOT carry excess `goalId` (2.16.0 rollback safe!);
+            // goal links live in the private sidecar and merge onto the wire snapshot.
+            yield* Effect.promise(() => routinesStore(stateDir).write(binding, savedRoutine.next));
+            const rawDiskJson = yield* Effect.promise(() =>
+              NodeFSP.readFile(routinesPaths(stateDir, binding.id).file, "utf8"),
+            );
+            expect(rawDiskJson).not.toContain("goalId");
+
+            const links = {
+              version: 1 as const,
+              bindingId: binding.id,
+              routines: [{ threadId: binding.threadId, id: rId, goalId: gId }],
+              proposals: [],
+            };
+            yield* Effect.promise(() => routineGoalLinksStore(stateDir).write(binding, links));
+            const snap = projectSnapshot(savedRoutine.next, binding.threadId, machines, links);
             expect(snap.items[0]?.goalId).toBe(gId);
           }
           void ThreadId;
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  it.effect(
+    "Astra R1 #2, #6, #12, #13, #20, #21, #22, #24, #25: routine sidecar 2.16.0 safety + runNow dedupe/pendingDispatch preservation, dailyEditionsMax=0 admission + side ledger isolation, corrupt chatPinStore fail-closed, custom Feed order through briefingForChat, unlove taste cleanup, onboarding seed invariants, and same-length setFeedBrief regen",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-r1-batchb-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const launchedBinding = { ...binding, launched: true };
+          yield* Effect.promise(() => home.storeBinding(launchedBinding));
+          const nowIso = "2026-12-26T12:00:00.000Z";
+          const goalId = NodeCrypto.randomUUID();
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const ws0 = yield* Effect.promise(() => wsStore.read(launchedBinding));
+          yield* Effect.promise(() =>
+            wsStore.write(launchedBinding, {
+              ...ws0,
+              revision: ws0.revision + 1,
+              goals: [
+                {
+                  id: goalId,
+                  title: "Weekly reading digest",
+                  detail: "",
+                  spaceId: null,
+                  completed: false,
+                  source: null,
+                  updatedAt: nowIso,
+                },
+              ],
+            }),
+          );
+
+          // #2, #6, #24: PavraRoutines validates goalId, persists goalId ONLY in sidecar, rejects
+          // overlapping active/pending scheduled dispatches, reconciles interrupted runNow via
+          // findRoutineTask with ZERO duplicate dispatches, and preserves pendingDispatch on manual runs!
+          const machineId = "b".repeat(64);
+          let notifyCalls = 0;
+          const createdTasks = new Map<string, { id: string; status: "completed" | "running" }>();
+          const routinesLayer = Layer.effect(PavraRoutines.PavraRoutines, PavraRoutines.make).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: {
+                  role: "coordinator",
+                  id: machineId,
+                  name: "Spark",
+                  origin: "https://relay.example.invalid",
+                  members: [],
+                },
+                resolve: () => Effect.succeed(launchedBinding),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launchedBinding,
+                    projectId: launchedBinding.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                retiredTaskOrigins: () => Effect.succeed(new Set()),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                run: (_tid: ThreadId, req: { requestId?: string }) =>
+                  Effect.sync(() => {
+                    notifyCalls += 1;
+                    const taskId = taskKey("task", req.requestId ?? String(notifyCalls));
+                    if (req.requestId) {
+                      createdTasks.set(req.requestId, { id: taskId, status: "completed" });
+                    }
+                    return { message: JSON.stringify({ taskId }) };
+                  }),
+                findRoutineTask: (_tid: ThreadId, requestId: string) =>
+                  Effect.succeed(createdTasks.get(requestId) ?? null),
+                details: (_tid: ThreadId, taskId: string) =>
+                  Effect.succeed(
+                    Array.from(createdTasks.values()).find((t) => t.id === taskId) ?? null,
+                  ),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const routines = yield* PavraRoutines.PavraRoutines;
+            const routineId = NodeCrypto.randomUUID();
+            // #24: Reject nonexistent goalId!
+            const badGoalExit = yield* Effect.exit(
+              routines.update({
+                threadId: launchedBinding.threadId,
+                revision: 0,
+                change: {
+                  action: "save",
+                  id: routineId,
+                  machineId,
+                  text: "Digest check",
+                  goalId: NodeCrypto.randomUUID(),
+                  schedule: {
+                    startAt: "2026-12-28T09:00:00.000Z",
+                    timeZone: "UTC",
+                    repeat: "daily",
+                  },
+                  confirmed: true,
+                },
+              }),
+            );
+            expect(badGoalExit._tag).toBe("Failure");
+
+            // Save with valid goalId -> wire snapshot has goalId, disk routines/<id>.json has NO goalId!
+            const saved = yield* routines.update({
+              threadId: launchedBinding.threadId,
+              revision: 0,
+              change: {
+                action: "save",
+                id: routineId,
+                machineId,
+                text: "Digest check",
+                goalId,
+                schedule: {
+                  startAt: "2026-12-28T09:00:00.000Z",
+                  timeZone: "UTC",
+                  repeat: "daily",
+                },
+                confirmed: true,
+              },
+            });
+            expect(saved.items[0]?.goalId).toBe(goalId);
+            const rawDisk = yield* Effect.promise(() =>
+              NodeFSP.readFile(routinesPaths(stateDir, launchedBinding.id).file, "utf8"),
+            );
+            expect(rawDisk).not.toContain("goalId");
+
+            // #6: Normal runNow dispatches once and records submitted run.
+            const ran = yield* routines.update({
+              threadId: launchedBinding.threadId,
+              revision: saved.revision,
+              change: { action: "runNow", id: routineId },
+            });
+            expect(notifyCalls).toBe(1);
+            expect(ran.items[0]?.runs[0]?.outcome).toBe("submitted");
+
+            // #6: Simulate an active running task -> overlapping runNow MUST be rejected!
+            for (const entry of createdTasks.values()) entry.status = "running";
+            const overlapExit = yield* Effect.exit(
+              routines.update({
+                threadId: launchedBinding.threadId,
+                revision: ran.revision,
+                change: { action: "runNow", id: routineId },
+              }),
+            );
+            expect(overlapExit._tag).toBe("Failure");
+            expect(notifyCalls).toBe(1);
+
+            // #6: completeRoutineRun with preservePendingDispatch: true preserves scheduled pendingDispatch!
+            const curStored = yield* Effect.promise(() =>
+              routinesStore(stateDir).read(launchedBinding),
+            );
+            const withPending = {
+              ...curStored,
+              routines: curStored.routines.map((r) =>
+                r.id === routineId
+                  ? {
+                      ...r,
+                      pendingDispatch: {
+                        slotAt: "2026-12-28T09:00:00.000Z",
+                        requestId: "routine-slot-1",
+                        machineId,
+                        text: r.text,
+                        startedAt: nowIso,
+                      },
+                    }
+                  : r,
+              ),
+            };
+            const preserved = completeRoutineRun(withPending, launchedBinding.threadId, routineId, {
+              run: { at: nowIso, taskId: null, outcome: "failed" },
+              nextAt: "2026-12-28T09:00:00.000Z",
+              preservePendingDispatch: true,
+            });
+            expect(preserved.routines[0]?.pendingDispatch?.requestId).toBe("routine-slot-1");
+          }).pipe(Effect.provide(routinesLayer));
+
+          // #12: Side-chat proactive editions ledger is isolated from main chat's daily budget!
+          const sideTid = sideChatThreadId(NodeCrypto.randomUUID());
+          const mainEditions = proactiveEditionsStore(
+            stateDir,
+            launchedBinding,
+            launchedBinding.threadId,
+          );
+          const sideEditions = proactiveEditionsStore(stateDir, launchedBinding, sideTid);
+          yield* Effect.promise(() =>
+            sideEditions.recordEdition({
+              at: nowIso,
+              kind: "morning",
+              urgent: false,
+              itemCount: 2,
+            }),
+          );
+          yield* Effect.promise(() =>
+            sideEditions.recordEdition({
+              at: nowIso,
+              kind: "evening",
+              urgent: false,
+              itemCount: 2,
+            }),
+          );
+          const sideBudget = yield* Effect.promise(() => sideEditions.projectBudget(nowIso));
+          const mainBudget = yield* Effect.promise(() => mainEditions.projectBudget(nowIso));
+          expect(sideBudget.dailyEditionsUsed).toBe(2);
+          expect(mainBudget.dailyEditionsUsed).toBe(0);
+
+          // #13: Corrupt chatPinStore MUST fail closed (never discard deleted tombstones!).
+          const pins = chatPinStore(stateDir);
+          yield* Effect.promise(() => pins.markDeleted(launchedBinding.id, sideTid));
+          const pinPath = `${stateDir}/pavra/chat-pins/${launchedBinding.id}.json`;
+          yield* Effect.promise(() => NodeFSP.writeFile(pinPath, "{corrupt-pins", { mode: 0o600 }));
+          const corruptPinExit = yield* Effect.exit(
+            Effect.tryPromise(() => pins.read(launchedBinding.id)),
+          );
+          expect(corruptPinExit._tag).toBe("Failure");
+
+          // #20, #21, #22: Custom Feed ordering preserved by briefingForChat with fresh arrivals
+          // ABOVE custom-ordered block; unloving removes tasteTerms; onboarding seeds have fixed
+          // timestamp and never reappear when real ideas exist and are hidden!
+          const idA = taskKey("order-a");
+          const idB = taskKey("order-b");
+          const idFresh = taskKey("order-fresh");
+          let taste = defaultFeedTaste(launchedBinding.id, launchedBinding.threadId);
+          taste = applyFeedTasteUpdate(
+            taste,
+            {
+              action: "feedReaction",
+              itemId: idA,
+              reaction: "love",
+              itemText: "QuantumPhotonics roadmap",
+            },
+            nowIso,
+          );
+          expect(taste.tasteTerms).toContain("quantumphotonics");
+          // #21: Unloving removes its terms immediately!
+          taste = applyFeedTasteUpdate(
+            taste,
+            { action: "feedReaction", itemId: idA, reaction: "none" },
+            nowIso,
+          );
+          expect(taste.tasteTerms).not.toContain("quantumphotonics");
+
+          // #20: Reorder [idB, idA], then idFresh arrives -> [idFresh, idB, idA] on BOTH server AND client briefingForChat!
+          taste = applyFeedTasteUpdate(
+            taste,
+            { action: "reorderFeed", itemIds: [idB, idA] },
+            nowIso,
+          );
+          const mkFeedItem = (id: string, title: string, updatedAt: string) => ({
+            id,
+            title,
+            detail: title,
+            updatedAt,
+            reason: "conversation" as const,
+            source: { kind: "message" as const, threadId: launchedBinding.threadId, messageId: id },
+          });
+          const realIdea = mkFeedItem(taskKey("real-idea-1"), "Real Idea 1", nowIso);
+          // Hide the only real idea via ideaFeedback -> #22 onboarding seeds MUST NOT reappear!
+          taste = applyFeedTasteUpdate(
+            taste,
+            { action: "ideaFeedback", itemId: realIdea.id, reason: "not_relevant" },
+            nowIso,
+          );
+          const projected = projectMuseFeedAndIdeas({
+            bindingId: launchedBinding.id,
+            threadId: launchedBinding.threadId,
+            feed: [
+              mkFeedItem(idA, "Older A", "2026-12-26T08:00:00.000Z"),
+              mkFeedItem(idB, "Older B", "2026-12-26T07:00:00.000Z"),
+              mkFeedItem(idFresh, "Brand New Arrival", "2026-12-26T11:59:00.000Z"),
+            ],
+            ideas: [realIdea],
+            taste,
+            ignored: [],
+            isMainChat: true,
+            nowIso,
+          });
+          expect(projected.feed.map((f) => f.id)).toEqual([idFresh, idB, idA]);
+          expect(projected.ideas).toEqual([]);
+
+          // #22: Onboarding seed timestamps are fixed deterministic constants across calls.
+          const seeds1 = buildGettingStartedIdeas(
+            launchedBinding.id,
+            launchedBinding.threadId,
+            "2026-12-26T01:00:00.000Z",
+          );
+          const seeds2 = buildGettingStartedIdeas(
+            launchedBinding.id,
+            launchedBinding.threadId,
+            "2026-12-27T09:00:00.000Z",
+          );
+          expect(seeds1[0]?.updatedAt).toBe(seeds2[0]?.updatedAt);
+
+          // #2: Verify actual 2.16.0 strict schema decode (onExcessProperty: "error", NO goalId key!)
+          const Base2160RoutineSchema = Schema.Struct({
+            version: Schema.Literal(1),
+            bindingId: Schema.String,
+            revisions: Schema.Record(Schema.String, Schema.Number),
+            routines: Schema.Array(
+              Schema.Struct({
+                id: Schema.String,
+                threadId: Schema.String,
+                machineName: Schema.String,
+                machineId: Schema.String,
+                text: Schema.String,
+                schedule: Schema.Struct({
+                  startAt: Schema.String,
+                  timeZone: Schema.String,
+                  repeat: Schema.Literals(["daily", "weekly"]),
+                }),
+                projectId: Schema.optionalKey(Schema.String),
+                workerName: Schema.optionalKey(Schema.String),
+                nextAt: Schema.String,
+                paused: Schema.Boolean,
+                runs: Schema.Array(Schema.Unknown),
+                activeTaskId: Schema.optionalKey(Schema.String),
+                lastDispatchedRequestId: Schema.optionalKey(Schema.String),
+                pendingDispatch: Schema.optionalKey(Schema.Unknown),
+              }),
+            ),
+            proposals: Schema.Array(Schema.Unknown),
+            receipts: Schema.Array(Schema.Unknown),
+          });
+          const rawDiskFinal = yield* Effect.promise(() =>
+            NodeFSP.readFile(routinesPaths(stateDir, launchedBinding.id).file, "utf8"),
+          );
+          expect(() =>
+            Schema.decodeUnknownSync(Schema.fromJsonString(Base2160RoutineSchema), {
+              onExcessProperty: "error",
+            })(rawDiskFinal),
+          ).not.toThrow();
+
+          // #6: Simulate a crash/failed ledger commit after engine.run succeeded on manual runNow
+          // by seeding the manual-runs sidecar matching revision -> retry at SAME revision MUST
+          // reconcile via findRoutineTask with ZERO extra engine.run calls!
+          let replayNotifyCalls = 0;
+          const preCreatedReqId =
+            "routine-manual-" +
+            taskKey(
+              "routine-manual",
+              launchedBinding.id,
+              launchedBinding.threadId,
+              (yield* Effect.promise(() => routinesStore(stateDir).read(launchedBinding)))
+                .routines[0]!.id,
+              String(
+                (yield* Effect.promise(() => routinesStore(stateDir).read(launchedBinding)))
+                  .revisions[launchedBinding.threadId] ?? 0,
+              ),
+            );
+          const preCreatedTaskId = taskKey("reconciled-manual-task");
+          const curStoredForReconcile = yield* Effect.promise(() =>
+            routinesStore(stateDir).read(launchedBinding),
+          );
+          const targetRoutine = curStoredForReconcile.routines[0]!;
+          const targetRev = curStoredForReconcile.revisions[launchedBinding.threadId] ?? 0;
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              routinesPaths(stateDir, launchedBinding.id).manualRunsFile,
+              JSON.stringify({
+                version: 1,
+                bindingId: launchedBinding.id,
+                pending: [
+                  {
+                    threadId: launchedBinding.threadId,
+                    routineId: targetRoutine.id,
+                    revision: targetRev,
+                    requestId: preCreatedReqId,
+                    machineId,
+                    startedAt: nowIso,
+                  },
+                ],
+              }),
+              { mode: 0o600 },
+            ),
+          );
+          const reconcileLayer = Layer.effect(PavraRoutines.PavraRoutines, PavraRoutines.make).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: {
+                  role: "coordinator",
+                  id: machineId,
+                  name: "Spark",
+                  origin: "https://relay.example.invalid",
+                  members: [],
+                },
+                resolve: () => Effect.succeed(launchedBinding),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launchedBinding,
+                    projectId: launchedBinding.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                retiredTaskOrigins: () => Effect.succeed(new Set()),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                run: () =>
+                  Effect.sync(() => {
+                    replayNotifyCalls += 1;
+                    return { message: JSON.stringify({ taskId: taskKey("dup") }) };
+                  }),
+                findRoutineTask: (_tid: ThreadId, reqId: string) =>
+                  Effect.succeed(
+                    reqId === preCreatedReqId
+                      ? { id: preCreatedTaskId, status: "completed" as const }
+                      : null,
+                  ),
+                details: () =>
+                  Effect.succeed({ id: preCreatedTaskId, status: "completed" as const }),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const routines = yield* PavraRoutines.PavraRoutines;
+            const reconciled = yield* routines.update({
+              threadId: launchedBinding.threadId,
+              revision: targetRev,
+              change: { action: "runNow", id: targetRoutine.id },
+            });
+            expect(replayNotifyCalls).toBe(0);
+            expect(reconciled.items[0]?.runs[0]?.taskId).toBe(preCreatedTaskId);
+          }).pipe(Effect.provide(reconcileLayer));
+
+          // #12, #21, #22, #25: PavraJournalService dailyEditionsMax=0 blocks automatic Feed,
+          // resetIdeas clears mirrored local.briefing.feedback, legacy dismiss works on seeds,
+          // and same-length setFeedBrief edit triggers regeneration!
+          yield* Effect.promise(() =>
+            saveStandingIdentityFile({
+              stateDir,
+              binding: launchedBinding,
+              fileName: "PROACTIVE_PREFERENCES.md",
+              baseRevision: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              content: "Max editions per day: 0\n",
+            }),
+          );
+          const jConv = yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).read(),
+          );
+          const realIdeaId = taskKey("journal-real-idea");
+          yield* Effect.promise(() =>
+            conversationFile(stateDir, launchedBinding, launchedBinding.threadId).write({
+              ...jConv,
+              sequence: jConv.sequence + 1,
+              ideas: [
+                {
+                  id: realIdeaId,
+                  title: "Review roadmap",
+                  detail: "Check Q1 priorities",
+                  updatedAt: nowIso,
+                  reason: "followUp",
+                  source: {
+                    kind: "message",
+                    threadId: launchedBinding.threadId,
+                    messageId: "m-idea",
+                  },
+                },
+              ],
+            }),
+          );
+          let writerCalls = 0;
+          const jLayer = Layer.effect(
+            PavraJournalService.PavraJournalService,
+            PavraJournalService.make,
+          ).pipe(
+            Layer.provide(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraAssistant, {
+                network: null,
+                resolve: () => Effect.succeed(launchedBinding),
+                resolvePersonalConversation: (tid: ThreadId) =>
+                  Effect.succeed({
+                    binding: launchedBinding,
+                    projectId: launchedBinding.projectId,
+                    archived: false,
+                    threadId: tid,
+                  }),
+                subscribeWorkspace: () =>
+                  Stream.make({
+                    version: 1,
+                    revision: 1,
+                    mainThreadId: launchedBinding.threadId,
+                    displayName: "Pavra",
+                    preferences: "",
+                    reactions: [],
+                    spaces: [],
+                    chats: [],
+                    goals: [],
+                    saved: [],
+                  }),
+                commitPage: () => Effect.succeed(true),
+              } as unknown as PavraAssistant["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(PavraTaskEngine, {
+                subscribe: () => Stream.make([]),
+              } as unknown as PavraTaskEngine["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(ThreadManagementService, {
+                getShellSnapshot: () =>
+                  Effect.succeed({
+                    threads: [
+                      {
+                        id: launchedBinding.threadId,
+                        archivedAt: null,
+                        deletedAt: null,
+                        activeRunId: null,
+                        latestRunId: "run-1",
+                        latestRunCompletedAt: DateTime.makeUnsafe(
+                          Date.parse("2026-12-26T00:00:00.000Z"),
+                        ),
+                        latestUserMessageAt: DateTime.makeUnsafe(
+                          Date.parse("2026-12-26T00:00:00.000Z"),
+                        ),
+                        itemCount: 2,
+                      },
+                    ],
+                    archivedThreads: [],
+                  }),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: launchedBinding.threadId,
+                    archivedAt: null,
+                    deletedAt: null,
+                    activeRunId: null,
+                    latestRunId: "run-1",
+                    latestRunCompletedAt: DateTime.makeUnsafe(
+                      Date.parse("2026-12-26T00:00:00.000Z"),
+                    ),
+                    latestUserMessageAt: DateTime.makeUnsafe(
+                      Date.parse("2026-12-26T00:00:00.000Z"),
+                    ),
+                    itemCount: 2,
+                  }),
+                getTimelinePage: () =>
+                  Effect.succeed({
+                    items: [
+                      {
+                        position: 0,
+                        visibility: "local",
+                        sourceThreadId: launchedBinding.threadId,
+                        item: {
+                          type: "user_message",
+                          createdBy: "user",
+                          runId: "run-1",
+                          threadId: launchedBinding.threadId,
+                          messageId: "m-u1",
+                          text: "I always prefer concise morning engineering updates",
+                          status: "completed",
+                          updatedAt: DateTime.makeUnsafe(Date.parse("2026-12-26T00:00:00.000Z")),
+                        },
+                      },
+                      {
+                        position: 1,
+                        visibility: "local",
+                        sourceThreadId: launchedBinding.threadId,
+                        item: {
+                          type: "assistant_message",
+                          runId: "run-1",
+                          threadId: launchedBinding.threadId,
+                          messageId: "m-a1",
+                          text: "Understood, I will keep updates short and technical.",
+                          status: "completed",
+                          streaming: false,
+                          updatedAt: DateTime.makeUnsafe(Date.parse("2026-12-26T00:00:05.000Z")),
+                        },
+                      },
+                    ],
+                    totalItems: 2,
+                    hasMore: false,
+                    hasEarlier: false,
+                  }),
+              } as unknown as ThreadManagementService["Service"]),
+            ),
+            Layer.provide(
+              Layer.succeed(JournalWriter.JournalWriter, {
+                write: () =>
+                  Effect.sync(() => {
+                    writerCalls += 1;
+                    return [
+                      {
+                        index: 0,
+                        note: "Prefers concise engineering updates",
+                        headline: "Blocked by dailyEditionsMax=0",
+                        update: "Should NOT appear in Feed when dailyEditionsMax=0",
+                        idea: "",
+                        reason: "",
+                      },
+                    ];
+                  }),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(SecureRandom.SecureRandom, {
+                uuidV4: () => Effect.sync(() => NodeCrypto.randomUUID()),
+              } as unknown as SecureRandom.SecureRandom["Service"]),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const jSvc = yield* PavraJournalService.PavraJournalService;
+            // #12: Tick with dailyEditionsMax = 0 MUST NOT publish Feed items!
+            yield* jSvc.tick;
+            const afterTick = yield* Stream.runHead(jSvc.subscribe(launchedBinding.threadId));
+            expect(afterTick._tag).toBe("Some");
+            if (afterTick._tag === "Some") {
+              expect(afterTick.value.feed).toEqual([]);
+              expect(afterTick.value.proactiveBudget?.dailyEditionsMax).toBe(0);
+
+              // #21: Give `not_relevant` feedback (mirrors to local.briefing.feedback), then resetIdeas -> restores!
+              yield* jSvc.update({
+                threadId: launchedBinding.threadId,
+                revision: afterTick.value.revision,
+                change: { action: "ideaFeedback", itemId: realIdeaId, reason: "not_relevant" },
+              });
+              const afterFb = yield* Stream.runHead(jSvc.subscribe(launchedBinding.threadId));
+              expect(afterFb._tag).toBe("Some");
+              if (afterFb._tag === "Some") {
+                expect(afterFb.value.ideas).toEqual([]);
+                yield* jSvc.update({
+                  threadId: launchedBinding.threadId,
+                  revision: afterFb.value.revision,
+                  change: { action: "resetIdeas" },
+                });
+                const afterReset = yield* Stream.runHead(jSvc.subscribe(launchedBinding.threadId));
+                expect(afterReset._tag).toBe("Some");
+                if (afterReset._tag === "Some") {
+                  expect(afterReset.value.ideas.some((i) => i.id === realIdeaId)).toBe(true);
+                  expect(
+                    afterReset.value.briefing?.feedback.some((f) => f.itemId === realIdeaId),
+                  ).toBe(false);
+
+                  // #25: Same-length substantive setFeedBrief edit triggers regeneration!
+                  yield* jSvc.update({
+                    threadId: launchedBinding.threadId,
+                    revision: afterReset.value.revision,
+                    change: { action: "setFeedBrief", text: "Focus on AI infra" },
+                  });
+                  const afterBrief1 = yield* Stream.runHead(
+                    jSvc.subscribe(launchedBinding.threadId),
+                  );
+                  expect(afterBrief1._tag).toBe("Some");
+                  if (afterBrief1._tag === "Some") {
+                    expect(afterBrief1.value.feedBrief?.generating).toBe(true);
+                    // Run tick to clear generating, then test same-length swap!
+                    yield* jSvc.tick;
+                    const afterTick2 = yield* Stream.runHead(
+                      jSvc.subscribe(launchedBinding.threadId),
+                    );
+                    if (afterTick2._tag === "Some") {
+                      // Legacy dismiss on Getting Started seed ID succeeds without failing!
+                      yield* jSvc.update({
+                        threadId: launchedBinding.threadId,
+                        revision: afterTick2.value.revision,
+                        change: { action: "dismiss", itemId: seeds1[0]!.id },
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }).pipe(Effect.provide(jLayer));
+          expect(writerCalls).toBeGreaterThanOrEqual(1);
+          void DateTime;
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );

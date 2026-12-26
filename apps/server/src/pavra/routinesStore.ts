@@ -35,12 +35,25 @@ const MAX_ROUTINES_BYTES = 2 * 1024 * 1024;
 
 const utf8Encoder = new TextEncoder();
 const dispatchRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(150));
+const uuid = Schema.String.check(Schema.isUUID());
+
+// Keep disk schemas 100% identical to 2.16.0 (strict onExcessProperty: "error").
+// Wire-only fields like `goalId` live in a private 0o600 sidecar so rolling back to 2.16.0 never fails.
+const { goalId: _wireOnlyRoutineGoalId, ...diskRoutineSpecFields } = PavraRoutineSpec.fields;
+const { goalId: _wireOnlyRoutineField, ...diskRoutineFields } = PavraRoutine.fields;
+const { goalId: _wireOnlyProposalField, ...diskProposalFields } = PavraRoutineProposal.fields;
+void _wireOnlyRoutineGoalId;
+void _wireOnlyRoutineField;
+void _wireOnlyProposalField;
+
+export const DiskRoutineProposal = Schema.Struct(diskProposalFields);
+export type DiskRoutineProposal = typeof DiskRoutineProposal.Type;
 
 export const PendingDispatch = Schema.Struct({
   slotAt: IsoDateTime,
   requestId: dispatchRequestId,
   machineId: PavraTaskId,
-  text: PavraRoutineSpec.fields.text,
+  text: diskRoutineSpecFields.text,
   projectId: Schema.optionalKey(ProjectId),
   workerName: Schema.optionalKey(PavraWorkerName),
   startedAt: IsoDateTime,
@@ -48,7 +61,7 @@ export const PendingDispatch = Schema.Struct({
 export type PendingDispatch = typeof PendingDispatch.Type;
 
 const StoredRoutine = Schema.Struct({
-  ...PavraRoutine.fields,
+  ...diskRoutineFields,
   threadId: ThreadId,
   activeTaskId: Schema.optionalKey(PavraTaskId),
   lastDispatchedRequestId: Schema.optionalKey(dispatchRequestId),
@@ -59,7 +72,7 @@ export type StoredRoutine = typeof StoredRoutine.Type;
 const StoredProposal = Schema.Struct({
   threadId: ThreadId,
   fingerprint: PavraTaskId,
-  proposal: PavraRoutineProposal,
+  proposal: DiskRoutineProposal,
 });
 export type StoredProposal = typeof StoredProposal.Type;
 
@@ -180,7 +193,122 @@ export function routinesPaths(stateDir: string, bindingId: string) {
   const { root } = workspacePaths(stateDir, bindingId);
   const directory = NodePath.join(root, "routines");
   const file = NodePath.join(directory, `${bindingId}.json`);
-  return { root, directory, file };
+  const goalLinksFile = NodePath.join(directory, `${bindingId}.goal-links.json`);
+  const manualRunsFile = NodePath.join(directory, `${bindingId}.manual-runs.json`);
+  return { root, directory, file, goalLinksFile, manualRunsFile };
+}
+
+const RoutineGoalLinkSchema = Schema.Struct({
+  threadId: ThreadId,
+  id: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  goalId: uuid,
+});
+
+const StoredRoutineGoalLinksSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  routines: Schema.Array(RoutineGoalLinkSchema).check(Schema.isMaxLength(MAX_STORED_ROUTINES)),
+  proposals: Schema.Array(RoutineGoalLinkSchema).check(Schema.isMaxLength(MAX_STORED_PROPOSALS)),
+});
+export type StoredRoutineGoalLinks = typeof StoredRoutineGoalLinksSchema.Type;
+
+const goalLinksJson = Schema.fromJsonString(StoredRoutineGoalLinksSchema);
+const decodeGoalLinks = Schema.decodeUnknownSync(goalLinksJson);
+const encodeGoalLinks = Schema.encodeSync(goalLinksJson);
+
+export function defaultRoutineGoalLinks(bindingId: string): StoredRoutineGoalLinks {
+  return { version: 1, bindingId, routines: [], proposals: [] };
+}
+
+export function routineGoalLinksStore(stateDir: string) {
+  async function read(binding: Pick<Binding, "id">): Promise<StoredRoutineGoalLinks> {
+    const paths = routinesPaths(stateDir, binding.id);
+    try {
+      await ensureLocalDirectory(paths.root);
+      await ensureLocalDirectory(paths.directory);
+      const raw = await readPrivateFile(paths.goalLinksFile, {
+        maxBytes: 256 * 1024,
+        privateMode: true,
+      });
+      const parsed = decodeGoalLinks(raw);
+      if (parsed.bindingId !== binding.id) throw invalidFile();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return defaultRoutineGoalLinks(binding.id);
+      return defaultRoutineGoalLinks(binding.id);
+    }
+  }
+
+  async function write(binding: Pick<Binding, "id">, data: StoredRoutineGoalLinks): Promise<void> {
+    if (data.bindingId !== binding.id) throw invalidFile();
+    const raw = encodeGoalLinks(data);
+    if (utf8Encoder.encode(raw).length > 256 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.goalLinksFile, raw, { syncDir: true });
+  }
+
+  return { read, write };
+}
+
+export const PendingManualRunSchema = Schema.Struct({
+  threadId: ThreadId,
+  routineId: uuid,
+  revision: NonNegativeInt,
+  requestId: dispatchRequestId,
+  machineId: PavraTaskId,
+  startedAt: IsoDateTime,
+});
+export type PendingManualRun = typeof PendingManualRunSchema.Type;
+
+const StoredManualRunsSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  pending: Schema.Array(PendingManualRunSchema).check(Schema.isMaxLength(MAX_STORED_ROUTINES)),
+});
+export type StoredManualRuns = typeof StoredManualRunsSchema.Type;
+
+const manualRunsJson = Schema.fromJsonString(StoredManualRunsSchema);
+const decodeManualRuns = Schema.decodeUnknownSync(manualRunsJson);
+const encodeManualRuns = Schema.encodeSync(manualRunsJson);
+
+export function routineManualRunsStore(stateDir: string) {
+  const empty = (bindingId: string): StoredManualRuns => ({
+    version: 1,
+    bindingId,
+    pending: [],
+  });
+
+  async function read(binding: Pick<Binding, "id">): Promise<StoredManualRuns> {
+    const paths = routinesPaths(stateDir, binding.id);
+    try {
+      await ensureLocalDirectory(paths.root);
+      await ensureLocalDirectory(paths.directory);
+      const raw = await readPrivateFile(paths.manualRunsFile, {
+        maxBytes: 128 * 1024,
+        privateMode: true,
+      });
+      const parsed = decodeManualRuns(raw);
+      if (parsed.bindingId !== binding.id) throw invalidFile();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return empty(binding.id);
+      throw invalidFile();
+    }
+  }
+
+  async function write(binding: Pick<Binding, "id">, data: StoredManualRuns): Promise<void> {
+    if (data.bindingId !== binding.id) throw invalidFile();
+    const raw = encodeManualRuns(data);
+    if (utf8Encoder.encode(raw).length > 128 * 1024) throw invalidFile();
+    const paths = routinesPaths(stateDir, binding.id);
+    await ensureLocalDirectory(paths.root, true);
+    await ensureLocalDirectory(paths.directory, true);
+    await replacePrivateFile(paths.manualRunsFile, raw, { syncDir: true });
+  }
+
+  return { read, write };
 }
 
 /** Private v1 routine ledger stored beside workspaces, outside every agent working folder. */

@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Muse 04 §3.3 proactive cadence policy (PROACTIVE_PREFERENCES.md parser + daily edition budget + proactivity ledger, independent of explicit user reminders).
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { IsoDateTime } from "@t3tools/contracts/baseSchemas";
+import { IsoDateTime, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { PavraProactiveBudget } from "@t3tools/contracts/pavraJournal";
 import * as Schema from "effect/Schema";
 import {
@@ -13,6 +14,7 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
+import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
 const MAX_BYTES = 64 * 1024;
@@ -62,9 +64,10 @@ export function parseProactivePreferencesMarkdown(markdown: string): ParsedProac
   let quietUntilMinute: number | null = null;
   let quietHoursLabel: string | undefined;
 
-  const maxMatch = /(?:max(?:imum)?\s+editions?(?:\s+per\s+day)?|每日上限|每天最多)\s*[:：=]?\s*(\d+)/iu.exec(
-    markdown,
-  );
+  const maxMatch =
+    /(?:max(?:imum)?\s+editions?(?:\s+per\s+day)?|每日上限|每天最多)\s*[:：=]?\s*(\d+)/iu.exec(
+      markdown,
+    );
   if (maxMatch) {
     const parsed = Number(maxMatch[1]);
     if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 6) {
@@ -104,6 +107,15 @@ export function editionKindForDate(date: Date): "morning" | "midday" | "evening"
   return "evening";
 }
 
+export function localEditionDateSlug(iso: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return iso.slice(0, 10);
+  const year = String(date.getFullYear()).padStart(4, "0");
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 export function isMinuteInQuietWindow(
   minuteOfDay: number,
   quietFrom: number,
@@ -115,11 +127,15 @@ export function isMinuteInQuietWindow(
     : minuteOfDay >= quietFrom || minuteOfDay < quietUntil;
 }
 
-export function proactiveEditionsStore(stateDir: string, binding: Binding) {
+export function proactiveEditionsStore(stateDir: string, binding: Binding, threadId?: ThreadId) {
   const { root } = workspacePaths(stateDir, binding.id);
   const journalsDir = NodePath.join(root, "journals");
   const ownerDir = NodePath.join(journalsDir, binding.id);
-  const filePath = NodePath.join(ownerDir, "proactive-editions.json");
+  const isSide = threadId !== undefined && threadId !== binding.threadId;
+  const filePath = NodePath.join(
+    ownerDir,
+    isSide ? `proactive-editions-${taskKey(threadId)}.json` : "proactive-editions.json",
+  );
   const initial: StoredProactiveEditions = {
     version: 1,
     bindingId: binding.id,
@@ -156,6 +172,9 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding) {
 
   return {
     read,
+    async remove(): Promise<void> {
+      await NodeFSP.rm(filePath, { force: true }).catch(() => {});
+    },
     async loadPolicy(): Promise<ParsedProactivePolicy> {
       const file = await readStandingIdentityFile({
         stateDir,
@@ -168,20 +187,31 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding) {
       readonly nowIso: string;
       readonly urgent: boolean;
       readonly manual: boolean;
-      readonly fallbackQuietFrom: number;
-      readonly fallbackQuietUntil: number;
-    }): Promise<{ readonly allowed: boolean; readonly reason?: string; readonly policy: ParsedProactivePolicy }> {
+      readonly fallbackQuietFrom?: number | undefined;
+      readonly fallbackQuietUntil?: number | undefined;
+    }): Promise<{
+      readonly allowed: boolean;
+      readonly reason?: string;
+      readonly policy: ParsedProactivePolicy;
+    }> {
       const [ledger, policy] = await Promise.all([read(), this.loadPolicy()]);
       if (input.manual) return { allowed: true, policy };
       const nowDate = new Date(input.nowIso);
       const minuteOfDay = nowDate.getHours() * 60 + nowDate.getMinutes();
-      const qFrom = policy.quietFromMinute ?? input.fallbackQuietFrom;
-      const qUntil = policy.quietUntilMinute ?? input.fallbackQuietUntil;
-      if (!input.urgent && isMinuteInQuietWindow(minuteOfDay, qFrom, qUntil)) {
+      const qFrom = policy.quietFromMinute ?? input.fallbackQuietFrom ?? null;
+      const qUntil = policy.quietUntilMinute ?? input.fallbackQuietUntil ?? null;
+      if (
+        !input.urgent &&
+        qFrom !== null &&
+        qUntil !== null &&
+        isMinuteInQuietWindow(minuteOfDay, qFrom, qUntil)
+      ) {
         return { allowed: false, reason: "quiet_hours", policy };
       }
-      const todaySlug = input.nowIso.slice(0, 10);
-      const todayCount = ledger.editions.filter((e) => e.at.slice(0, 10) === todaySlug).length;
+      const todaySlug = localEditionDateSlug(input.nowIso);
+      const todayCount = ledger.editions.filter(
+        (e) => localEditionDateSlug(e.at) === todaySlug,
+      ).length;
       const cap = input.urgent ? policy.urgentEditionsMax : policy.dailyEditionsMax;
       if (todayCount >= cap) {
         return { allowed: false, reason: "daily_budget_exhausted", policy };
@@ -215,8 +245,10 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding) {
     },
     async projectBudget(nowIso: string): Promise<PavraProactiveBudget> {
       const [ledger, policy] = await Promise.all([read(), this.loadPolicy()]);
-      const todaySlug = nowIso.slice(0, 10);
-      const todayCount = ledger.editions.filter((e) => e.at.slice(0, 10) === todaySlug).length;
+      const todaySlug = localEditionDateSlug(nowIso);
+      const todayCount = ledger.editions.filter(
+        (e) => localEditionDateSlug(e.at) === todaySlug,
+      ).length;
       return {
         dailyEditionsUsed: todayCount,
         dailyEditionsMax: policy.dailyEditionsMax,

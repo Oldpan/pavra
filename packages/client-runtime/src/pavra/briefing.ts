@@ -58,6 +58,24 @@ function validItems(
   return out;
 }
 
+function applyCustomFeedOrder(
+  items: readonly PavraJournalItem[],
+  feedOrder: readonly string[] | undefined,
+): readonly PavraJournalItem[] {
+  if (!feedOrder || feedOrder.length === 0 || items.length <= 1) return items;
+  const rank = new Map(feedOrder.map((id, idx) => [id, idx]));
+  const fresh: PavraJournalItem[] = [];
+  const ordered: PavraJournalItem[] = [];
+  for (const item of items) {
+    if (rank.has(item.id)) ordered.push(item);
+    else fresh.push(item);
+  }
+  if (ordered.length <= 1) return [...fresh, ...ordered];
+  ordered.sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+  // Newer arrivals not yet in the custom order stay above the user-ordered block.
+  return [...fresh, ...ordered];
+}
+
 export function briefingForChat(
   journal: PavraJournal | null,
   nowMs: number = DateTime.toEpochMillis(DateTime.nowUnsafe()),
@@ -93,7 +111,7 @@ export function briefingForChat(
       topicQueries: enabledTopics,
     });
     return {
-      feed: rankedFeed.items,
+      feed: applyCustomFeedOrder(rankedFeed.items, journal.feedOrder),
       ideas: dedupeBriefIdeas(rankedIdeas.items),
       unread: EMPTY_SET,
       later: [],
@@ -236,8 +254,10 @@ export function briefingForChat(
     if (rankedIdeasRaw.reduced.has(item.id)) reduced.add(item.id);
   }
 
+  const orderedFeed = applyCustomFeedOrder(rankedFeed.items, journal.feedOrder);
+
   return {
-    feed: rankedFeed.items,
+    feed: orderedFeed,
     ideas: dedupedIdeas,
     unread,
     later: laterRows.map((row) => row.item),

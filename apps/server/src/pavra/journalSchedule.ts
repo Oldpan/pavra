@@ -272,7 +272,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         const storedBrief = yield* file(briefStore.read);
         const tasteStore = feedTasteFile(stateDir, binding, id);
         const storedTaste = yield* file(tasteStore.read);
-        const proactiveStore = proactiveEditionsStore(stateDir, binding);
+        const proactiveStore = proactiveEditionsStore(stateDir, binding, id);
         const memoryPaused = yield* file(() => readMemoryPaused(stateDir, binding.id));
         const pausedRanges = yield* file(() => readPausedRanges(stateDir, binding.id));
         const nowUtc = yield* DateTime.now;
@@ -324,29 +324,34 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
             nowIso,
             urgent: false,
             manual: manualRegenerate,
-            fallbackQuietFrom: before.preferences.quietFrom,
-            fallbackQuietUntil: before.preferences.quietUntil,
           }),
         );
 
-        // Respect topic refresh intervals even during manual regeneration.
-        const due = manualRegenerate
-          ? before.preferences.autoBriefs
-            ? before.topics.filter(
-                (item) =>
-                  item.enabled &&
-                  (!item.lastCheckedAt ||
-                    nowMs - Date.parse(item.lastCheckedAt) >= PAVRA_TOPIC_REFRESH_MS),
-              )
-            : []
-          : dueTopics(before, nowMs);
+        const feedDeliveryAllowed = manualRegenerate || editionCheck.allowed;
+        const notesOnlyDueToCadence = !feedDeliveryAllowed;
+
+        // Enforce proactive cadence admission: when daily edition budget is exhausted or quiet
+        // hours are active (and not manual), NEVER publish new topic news or Feed/Idea cards!
+        const due = !feedDeliveryAllowed
+          ? []
+          : manualRegenerate
+            ? before.preferences.autoBriefs
+              ? before.topics.filter(
+                  (item) =>
+                    item.enabled &&
+                    (!item.lastCheckedAt ||
+                      nowMs - Date.parse(item.lastCheckedAt) >= PAVRA_TOPIC_REFRESH_MS),
+                )
+              : []
+            : dueTopics(before, nowMs);
         const topic = fetchBudget > 0 ? due[0] : undefined;
         const eligibleAt = idleSince(shell) + idleMs;
         const readMessages =
           !memoryPaused &&
           (manualRegenerate
             ? before.preferences.autoBriefs && !!shell.latestRunId
-            : (before.preferences.autoNotes || before.preferences.autoBriefs) &&
+            : (before.preferences.autoNotes ||
+                (before.preferences.autoBriefs && feedDeliveryAllowed)) &&
               !shell.activeRunId &&
               nowMs >= eligibleAt &&
               !!shell.latestRunId &&
@@ -358,8 +363,10 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           (!before.processedAt || Date.parse(through) > Date.parse(before.processedAt));
         const fresh = process ? eligibleExchanges(before, pairs, pausedRanges) : [];
         const batch =
-          editionCheck.allowed || before.preferences.autoNotes
-            ? digestBatch(before, fresh, started - idleMs, guidance)
+          feedDeliveryAllowed || before.preferences.autoNotes
+            ? digestBatch(before, fresh, started - idleMs, guidance, {
+                notesOnly: notesOnlyDueToCadence,
+              })
             : null;
         const regenBatch =
           manualRegenerate && !batch
@@ -495,7 +502,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               const digests = batch ? batch.match(rawEntries) : undefined;
               const finishedAt = DateTime.formatIso(yield* DateTime.now);
               const digestCommitted = yield* commit({ digest: true, checkPaused: true }, (local) =>
-                appendDigests(local, fresh, digests, through, finishedAt),
+                appendDigests(local, fresh, digests, through, finishedAt, {
+                  notesOnly: notesOnlyDueToCadence,
+                  ...(!manualRegenerate
+                    ? { maxFeedItems: editionCheck.policy.maxItemsPerEdition }
+                    : {}),
+                }),
               );
               if (!digestCommitted) {
                 if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
@@ -529,37 +541,46 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           }
 
           if (updatedAnything) {
-            const finishedAt = DateTime.formatIso(yield* DateTime.now);
-            const editionKind = manualRegenerate
-              ? ("adhoc" as const)
-              : editionKindForDate(new Date(finishedAt));
-            const latestConv = yield* file(localFile.read);
-            const priorIds = new Set(before.feed.map((item) => item.id));
-            const addedIds = latestConv.feed
-              .filter((item) => !priorIds.has(item.id))
-              .map((item) => item.id);
-            if (addedIds.length > 0) {
-              yield* file(async () => {
-                const latestTaste = await tasteStore.read();
+            // Serialize edition metadata + proactive budget updates strictly inside the shared
+            // journal lock against the latest tasteStore so user reactions/deletes are never
+            // clobbered, and notify subscribers after committing!
+            yield* lock(
+              Effect.gen(function* () {
+                const finishedAt = DateTime.formatIso(yield* DateTime.now);
+                const editionKind = manualRegenerate
+                  ? ("adhoc" as const)
+                  : editionKindForDate(new Date(finishedAt));
+                const latestConv = yield* file(localFile.read);
+                const priorIds = new Set(before.feed.map((item) => item.id));
+                const addedIds = latestConv.feed
+                  .filter((item) => !priorIds.has(item.id))
+                  .map((item) => item.id);
+                if (addedIds.length === 0) return;
+                const latestTaste = yield* file(tasteStore.read);
                 const mergedKinds = [
                   ...addedIds.map((itemId) => ({ itemId, kind: editionKind })),
                   ...latestTaste.editionKinds.filter((e) => !addedIds.includes(e.itemId)),
                 ].slice(0, 64);
-                await tasteStore.write({
-                  ...latestTaste,
-                  sequence: latestTaste.sequence + 1,
-                  editionKinds: mergedKinds,
-                  updatedAt: finishedAt,
-                });
-                await proactiveStore.recordEdition({
-                  at: finishedAt,
-                  kind: editionKind,
-                  urgent: false,
-                  itemCount: addedIds.length,
-                  summary: `${editionKind} edition (${addedIds.length} items)`,
-                });
-              }).pipe(Effect.ignore);
-            }
+                yield* file(() =>
+                  tasteStore.write({
+                    ...latestTaste,
+                    sequence: latestTaste.sequence + 1,
+                    editionKinds: mergedKinds,
+                    updatedAt: finishedAt,
+                  }),
+                );
+                yield* file(() =>
+                  proactiveStore.recordEdition({
+                    at: finishedAt,
+                    kind: editionKind,
+                    urgent: false,
+                    itemCount: addedIds.length,
+                    summary: `${editionKind} edition (${addedIds.length} items)`,
+                  }),
+                );
+                yield* input.notify;
+              }),
+            ).pipe(Effect.ignore);
           }
 
           if (manualRegenerate) {

@@ -5,6 +5,7 @@ import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrat
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
+  PAVRA_ASSISTANT_THREAD_PREFIX,
   type PavraAssistantRequest,
   type PavraAssistantSnapshot,
   isPavraAssistantProject,
@@ -87,12 +88,23 @@ import {
 import { decidePlan, listPlans, proposePlan } from "./goalPlans.ts";
 import * as PavraPlanning from "./PavraPlanning.ts";
 import { markGoalsDue, projectGoals, retainGoalReminders } from "./goalTracking.ts";
-import { conversationFile, editorChat, editorId, pageFile, type Page, type Space } from "./journalStore.ts";
+import {
+  conversationFile,
+  editorChat,
+  editorId,
+  pageFile,
+  type Page,
+  type Space,
+} from "./journalStore.ts";
 import { chatPinStore } from "./chatPinStore.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
+import { feedBriefFile } from "./feedBriefStore.ts";
+import { feedTasteFile } from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
-import { memoryVersionStore } from "./memoryVersioning.ts";
+import { filterExcludedMemoryLines } from "./memoryRedaction.ts";
+import { buildExclusionLookup, memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
+import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import { taskHandoffStore } from "./taskHandoffStore.ts";
 
 export class PavraAssistant extends Context.Service<
@@ -629,6 +641,10 @@ export const make = Effect.gen(function* () {
           "Only the active personal assistant and its side chats can access this conversation.",
         );
       }
+      const pinState = yield* files(() => pinStore.read(binding.id));
+      if (pinState.deletedThreadIds.includes(threadId)) {
+        return yield* failed("That side chat has been deleted.");
+      }
       const stored = yield* files(() => workspaceStore.read(binding));
       const entry = stored.chats.find((chat) => chat.threadId === threadId);
       if (!entry) {
@@ -667,6 +683,8 @@ export const make = Effect.gen(function* () {
   ) {
     if (!isValidSideChatId(threadId)) return false;
     if (!stored.chats.some((entry) => entry.threadId === threadId)) return false;
+    const pinState = yield* files(() => pinStore.read(binding.id));
+    if (pinState.deletedThreadIds.includes(threadId)) return false;
     const shell = yield* threads.getThreadShell(threadId);
     return isValidSideChatShell(binding, shell);
   });
@@ -768,38 +786,60 @@ export const make = Effect.gen(function* () {
   const countUnreadAssistantMessages = Effect.fnUntraced(function* (
     threadId: ThreadId,
     baselineIso: string | undefined,
+    fallbackHasAssistantReply = false,
   ) {
     if (typeof threads.getTimelinePage !== "function") return 1;
     const baselineMs = baselineIso ? Date.parse(baselineIso) : Number.NaN;
-    const page = yield* Effect.suspend(() =>
-      threads.getTimelinePage(threadId, {
-        view: "messages",
-        limit: 40,
-        beforePosition: Number.POSITIVE_INFINITY,
-      }),
-    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
-    if (!page) return 1;
     let count = 0;
-    for (const row of page.items) {
-      const item = row.item;
+    let totalObservedRows = 0;
+    let beforePosition = Number.POSITIVE_INFINITY;
+    for (let pageIdx = 0; pageIdx < 8 && count < 99; pageIdx += 1) {
+      const page = yield* Effect.suspend(() =>
+        threads.getTimelinePage(threadId, {
+          view: "messages",
+          limit: 80,
+          beforePosition,
+        }),
+      ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+      if (!page || page.items.length === 0) break;
+      totalObservedRows += page.items.length;
+      let oldestSeenMs = Number.POSITIVE_INFINITY;
+      for (const row of page.items) {
+        const item = row.item;
+        const msgMs = DateTime.toEpochMillis(item.updatedAt);
+        if (Number.isFinite(msgMs) && msgMs < oldestSeenMs) oldestSeenMs = msgMs;
+        if (
+          row.visibility !== "local" ||
+          row.sourceThreadId !== threadId ||
+          item.threadId !== threadId ||
+          item.type !== "assistant_message" ||
+          item.streaming ||
+          item.status !== "completed" ||
+          item.phase === "commentary" ||
+          item.phase === "partial_answer" ||
+          !item.text.trim()
+        ) {
+          continue;
+        }
+        if (!Number.isFinite(baselineMs) || msgMs > baselineMs) {
+          count += 1;
+          if (count >= 99) break;
+        }
+      }
+      if (count >= 99 || !page.hasEarlier) break;
+      if (Number.isFinite(baselineMs) && oldestSeenMs <= baselineMs) break;
+      const oldestPos = page.items[0]!.position;
       if (
-        row.visibility !== "local" ||
-        row.sourceThreadId !== threadId ||
-        item.threadId !== threadId ||
-        item.type !== "assistant_message" ||
-        item.streaming ||
-        item.status !== "completed" ||
-        item.phase === "commentary" ||
-        item.phase === "partial_answer"
+        typeof oldestPos !== "number" ||
+        !Number.isFinite(oldestPos) ||
+        oldestPos >= beforePosition
       ) {
-        continue;
+        break;
       }
-      const msgMs = DateTime.toEpochMillis(item.updatedAt);
-      if (!Number.isFinite(baselineMs) || msgMs > baselineMs) {
-        count += 1;
-      }
+      beforePosition = oldestPos;
     }
-    return Math.max(1, Math.min(99, count));
+    if (totalObservedRows === 0 && fallbackHasAssistantReply) return 1;
+    return Math.min(99, count);
   });
 
   const projectWorkspace = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
@@ -814,10 +854,7 @@ export const make = Effect.gen(function* () {
         try: () => handoffStore.read(binding.id),
         catch: () => null,
       }).pipe(Effect.orElseSucceed(() => null)),
-      Effect.tryPromise({
-        try: () => pinStore.read(binding.id),
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null)),
+      files(() => pinStore.read(binding.id)),
       Effect.tryPromise({
         try: () => goalMeta.read(binding.id),
         catch: () => null,
@@ -858,7 +895,13 @@ export const make = Effect.gen(function* () {
               : null,
       });
       if (mainUnreadState.unread) {
-        mainUnreadCount = yield* countUnreadAssistantMessages(binding.threadId, mainSeenAt);
+        const countedMain = yield* countUnreadAssistantMessages(
+          binding.threadId,
+          mainSeenAt,
+          mainShell.latestVisibleMessage?.role === "assistant" &&
+            mainMsgMs > Date.parse(mainSeenAt),
+        );
+        if (countedMain > 0) mainUnreadCount = countedMain;
       }
     }
 
@@ -889,9 +932,17 @@ export const make = Effect.gen(function* () {
               ? "assistant"
               : null,
       });
-      const unreadCount = unreadState.unread
-        ? yield* countUnreadAssistantMessages(threadId, seenAt ?? updatedAt)
-        : undefined;
+      const baselineMsForSide = Date.parse(seenAt ?? updatedAt);
+      const counted = unreadState.unread
+        ? yield* countUnreadAssistantMessages(
+            threadId,
+            seenAt ?? updatedAt,
+            shell?.latestVisibleMessage?.role === "assistant" &&
+              Number.isFinite(baselineMsForSide) &&
+              visibleMsgAt > baselineMsForSide,
+          )
+        : 0;
+      const hasUnread = unreadState.unread && counted > 0;
       const pOrder = pinIndex.get(threadId);
       projectedChats.push({
         threadId,
@@ -901,9 +952,7 @@ export const make = Effect.gen(function* () {
         updatedAt,
         ...(spaceId && editors.get(spaceId) === threadId ? { pageEditor: true as const } : {}),
         ...(pOrder !== undefined ? { pinned: true as const, pinOrder: pOrder } : {}),
-        ...(unreadState.unread && unreadCount !== undefined
-          ? { unread: true as const, unreadCount }
-          : {}),
+        ...(hasUnread ? { unread: true as const, unreadCount: counted } : {}),
         ...(unreadState.lastActivityAt ? { lastActivityAt: unreadState.lastActivityAt } : {}),
       });
     }
@@ -959,10 +1008,7 @@ export const make = Effect.gen(function* () {
       ({ origin: _o, status: _s, category: _c, completedAt: _ca, lastEventAt: _le, ...base }) =>
         base,
     );
-    const { activity, suggestions } = projectActivity(
-      { ...stored, goals: baseGoals },
-      threadId,
-    );
+    const { activity, suggestions } = projectActivity({ ...stored, goals: baseGoals }, threadId);
     return {
       ...workspace,
       tracking: { ...projectTracking(stored, threadId), suggestions },
@@ -985,7 +1031,8 @@ export const make = Effect.gen(function* () {
           yield* domainEvents.pipe(
             Stream.filter(
               (event) =>
-                isPavraSideChat(event.threadId) &&
+                (isPavraSideChat(event.threadId) ||
+                  event.threadId.startsWith(PAVRA_ASSISTANT_THREAD_PREFIX)) &&
                 ((event.type === "message.updated" && !event.payload.streaming) ||
                   (event.type === "run.updated" && event.payload.status === "completed")),
             ),
@@ -1130,6 +1177,12 @@ export const make = Effect.gen(function* () {
       // Exact retries of an already registered active side chat are idempotent without relaunching.
       if (change.action === "newChat") {
         const targetThreadId = sideChatThreadId(change.id);
+        const pinState = yield* files(() => pinStore.read(binding.id));
+        if (pinState.deletedThreadIds.includes(targetThreadId)) {
+          return yield* failed(
+            "That side chat was deleted and cannot be reused. Start a new chat instead.",
+          );
+        }
         const existingChat = current.chats.find((entry) => entry.threadId === targetThreadId);
         if (existingChat && input.revision <= current.revision) {
           const existingShell = yield* threads.getThreadShell(targetThreadId);
@@ -1196,12 +1249,7 @@ export const make = Effect.gen(function* () {
           return yield* failed("Only active side chats can be pinned.");
         }
         const changed = yield* files(() =>
-          pinStore.pinChat(
-            binding.id,
-            change.targetThreadId,
-            change.pinned,
-            change.beforeThreadId,
-          ),
+          pinStore.pinChat(binding.id, change.targetThreadId, change.pinned, change.beforeThreadId),
         );
         if (changed) yield* publishWorkspace(binding, current);
         return;
@@ -1211,9 +1259,7 @@ export const make = Effect.gen(function* () {
         if (change.targetThreadId === binding.threadId) {
           return yield* failed("The main assistant conversation cannot be deleted.");
         }
-        const registered = current.chats.find(
-          (entry) => entry.threadId === change.targetThreadId,
-        );
+        const registered = current.chats.find((entry) => entry.threadId === change.targetThreadId);
         if (!registered) {
           return yield* failed("Unknown workspace side chat.");
         }
@@ -1225,9 +1271,39 @@ export const make = Effect.gen(function* () {
           return yield* failed("A space's dedicated editor chat cannot be deleted separately.");
         }
         yield* files(() => pinStore.markDeleted(binding.id, change.targetThreadId));
-        yield* files(() => conversationFile(config.stateDir, binding, change.targetThreadId).remove()).pipe(
-          Effect.ignore,
-        );
+        // Retire the underlying side-chat thread so deleted history can never be reattached.
+        yield* threads
+          .dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make("pavra-delete-chat-" + change.targetThreadId),
+            threadId: change.targetThreadId,
+          })
+          .pipe(
+            Effect.catch(() =>
+              threads.dispatch({
+                type: "thread.archive",
+                commandId: CommandId.make("pavra-archive-deleted-chat-" + change.targetThreadId),
+                threadId: change.targetThreadId,
+              }),
+            ),
+            Effect.ignore,
+          );
+        // Remove all per-chat sidecars cleanly.
+        yield* Effect.all([
+          files(() =>
+            conversationFile(config.stateDir, binding, change.targetThreadId).remove(),
+          ).pipe(Effect.ignore),
+          files(() => feedBriefFile(config.stateDir, binding, change.targetThreadId).remove()).pipe(
+            Effect.ignore,
+          ),
+          files(() => feedTasteFile(config.stateDir, binding, change.targetThreadId).remove()).pipe(
+            Effect.ignore,
+          ),
+          files(() =>
+            proactiveEditionsStore(config.stateDir, binding, change.targetThreadId).remove(),
+          ).pipe(Effect.ignore),
+          files(() => seenStore.remove(binding.id, change.targetThreadId)).pipe(Effect.ignore),
+        ]);
         const nextStored: StoredWorkspace = {
           ...current,
           revision: current.revision + 1,
@@ -1245,6 +1321,36 @@ export const make = Effect.gen(function* () {
           return yield* failed("Choose an existing goal.");
         }
         const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const wantsCompleted =
+          change.status === "completed" ? true : change.status !== undefined ? false : undefined;
+        if (wantsCompleted !== undefined && wantsCompleted !== target.completed) {
+          const goalOutcome = applyWorkspaceChange(
+            current,
+            {
+              action: "goal",
+              id: target.id,
+              title: target.title,
+              spaceId: target.spaceId,
+              detail: target.detail,
+              completed: wantsCompleted,
+              source: target.source,
+              ...(target.parentId ? { parentId: target.parentId } : {}),
+            },
+            nowIso,
+            input.threadId,
+          );
+          if (!goalOutcome.ok) return yield* failed(goalOutcome.message);
+          yield* files(() =>
+            goalMeta.upsert(binding.id, change.id, {
+              ...(change.origin !== undefined ? { origin: change.origin } : {}),
+              status: change.status,
+              ...(change.category !== undefined ? { category: change.category } : {}),
+              completedAt: wantsCompleted ? nowIso : null,
+              lastEventAt: nowIso,
+            }),
+          );
+          return yield* commitWorkspace(binding, goalOutcome.next);
+        }
         yield* files(() =>
           goalMeta.upsert(binding.id, change.id, {
             ...(change.origin !== undefined ? { origin: change.origin } : {}),
@@ -1513,10 +1619,21 @@ export const make = Effect.gen(function* () {
                 : !change.completed && prevGoal?.completed
                   ? null
                   : undefined;
+            // Only change goalMeta.status on creation or an actual completed transition so
+            // ordinary edits to title/detail preserve `paused` or `archived` status!
+            const nextStatus = !prevGoal
+              ? change.completed
+                ? ("completed" as const)
+                : ("active" as const)
+              : change.completed !== prevGoal.completed
+                ? change.completed
+                  ? ("completed" as const)
+                  : ("active" as const)
+                : undefined;
             yield* files(() =>
               goalMeta.upsert(binding.id, change.id, {
                 ...(completedTransition !== undefined ? { completedAt: completedTransition } : {}),
-                status: change.completed ? "completed" : "active",
+                ...(nextStatus !== undefined ? { status: nextStatus } : {}),
                 lastEventAt: now,
               }),
             ).pipe(Effect.ignore);
@@ -1600,9 +1717,9 @@ export const make = Effect.gen(function* () {
         return yield* failed("Reopen your Pavra assistant before editing its memory.");
       }
       const nowIso = DateTime.formatIso(yield* DateTime.now);
-      const memory = yield* files(() =>
-        input.action === "save"
-          ? role === "personal"
+      const memory = yield* files(async () => {
+        if (input.action === "save") {
+          return role === "personal"
             ? memoryVersionStore(config.stateDir)
                 .commitMemoryWrite({
                   binding,
@@ -1615,9 +1732,25 @@ export const make = Effect.gen(function* () {
                   enforceExclusions: true,
                 })
                 .then(({ content, revision, conflict }) => ({ content, revision, conflict }))
-            : home.saveMemory(binding, input.revision, input.content)
-          : home.readMemory(binding),
-      );
+            : home.saveMemory(binding, input.revision, input.content);
+        }
+        if (role !== "personal") {
+          return home.readMemory(binding);
+        }
+        // Reconcile disk and filter active Forget exclusions on legacy read path too;
+        // fail closed if exclusions.json is corrupt so forgotten lines never leak!
+        const memStore = memoryVersionStore(config.stateDir);
+        await memStore.reconcileWithDisk(binding, nowIso);
+        const [disk, exclusionsStore] = await Promise.all([
+          home.readMemory(binding),
+          memStore.readExclusions(binding.id),
+        ]);
+        const exclusions = buildExclusionLookup(exclusionsStore);
+        return {
+          content: filterExcludedMemoryLines(disk.content, exclusions).content,
+          revision: disk.revision,
+        };
+      });
       return {
         id: binding.id,
         name: role === "supervisor" ? (network?.name ?? "Supervisor") : "Pavra",

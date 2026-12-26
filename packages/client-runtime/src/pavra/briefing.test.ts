@@ -421,4 +421,40 @@ describe("client-runtime briefingForChat and journal compatibility", () => {
     expect(view.hidden).toEqual([]);
     expect(view.later).toEqual([]);
   });
+
+  it("Astra R1 #20: preserves user feedOrder after ranking while keeping fresh arrivals above ordered items", () => {
+    const itemA: PavraJournalItem = {
+      id: hexId("a"),
+      title: "Earlier A",
+      detail: "First item",
+      updatedAt: T1,
+      reason: "conversation",
+      source: { kind: "message", threadId: SIDE, messageId: "m-a" },
+    };
+    const itemB: PavraJournalItem = {
+      id: hexId("b"),
+      title: "Earlier B",
+      detail: "Second item",
+      updatedAt: T0,
+      reason: "conversation",
+      source: { kind: "message", threadId: SIDE, messageId: "m-b" },
+    };
+    const itemFresh: PavraJournalItem = {
+      id: hexId("c"),
+      title: "Brand New Arrival",
+      detail: "Newest arrival not in custom order",
+      updatedAt: T2,
+      reason: "conversation",
+      source: { kind: "message", threadId: SIDE, messageId: "m-fresh" },
+    };
+
+    const journal = baseJournal({
+      feed: [itemA, itemB, itemFresh],
+      feedOrder: [itemB.id, itemA.id],
+      briefing: { focus: "", read: [], feedback: [] },
+    });
+
+    const view = briefingForChat(journal, Date.parse(T2), SIDE);
+    expect(view.feed.map((item) => item.id)).toEqual([itemFresh.id, itemB.id, itemA.id]);
+  });
 });

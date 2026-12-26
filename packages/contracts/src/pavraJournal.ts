@@ -218,6 +218,8 @@ export const PavraJournal = Schema.Struct({
   ).check(Schema.isMaxLength(PAVRA_TOPICS_MAX)),
   feed: Schema.Array(PavraJournalItem).check(Schema.isMaxLength(24)),
   ideas: Schema.Array(PavraJournalItem).check(Schema.isMaxLength(12)),
+  // Optional user-defined Feed ordering (custom-ordered IDs preserved below fresh arrivals).
+  feedOrder: Schema.optionalKey(Schema.Array(key).check(Schema.isMaxLength(48))),
   // Only ids of still relevant, unacknowledged items in this conversation's feed.
   reminders: Schema.Array(key).check(Schema.isMaxLength(24)),
   briefing: Schema.optionalKey(PavraJournalBriefing),

@@ -146,6 +146,7 @@ const handlers = {
           text: input.text,
           ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
           ...(normalizedWorkerName !== undefined ? { workerName: normalizedWorkerName } : {}),
+          ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
           schedule: { ...checked.schedule, repeat: input.repeat },
         })
         .pipe(

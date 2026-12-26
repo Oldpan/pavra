@@ -175,6 +175,7 @@ export function digestBatch(
   pairs: readonly Exchange[],
   after: number,
   guidance?: string | null,
+  options?: { readonly notesOnly?: boolean },
 ) {
   const last = pairs.at(-1);
   if (!last || Date.parse(last.answer.updatedAt) < after) return null;
@@ -187,8 +188,12 @@ export function digestBatch(
       preferences.autoBriefs === current.autoBriefs
     );
   });
+  const effectivePrefs: PavraJournalPreferences = options?.notesOnly
+    ? { ...preferences, autoBriefs: false }
+    : preferences;
+  if (!effectivePrefs.autoNotes && !effectivePrefs.autoBriefs) return null;
   return {
-    prompt: digestPrompt(batch, preferences, guidance),
+    prompt: digestPrompt(batch, effectivePrefs, guidance),
     match: (entries: readonly AssistantDigest[] | null) => matchEntries(batch, entries),
   };
 }
@@ -241,7 +246,7 @@ function digestPrompt(
       ? "For note, paraphrase a durable preference, decision, constraint or open loop the user expressed in up to 180 characters. Leave empty for casual or sensitive exchanges."
       : "Leave note empty.",
     preferences.autoBriefs
-      ? "For the feed, write a concrete headline (70 characters) and concise factual update (300 characters). Independently suggest one specific useful next step as idea (90 characters), and explain its relevance in reason (200 characters). Omit a suggestion if nothing needs doing. Never imply an action has been taken without evidence."
+      ? "For the feed, synthesize ONLY high-signal summaries—key decisions, open commitments, or meaningful updates—into a concrete headline (70 characters) and concise factual update (300 characters); never dump or paraphrase raw chat transcripts. Independently suggest one specific useful next step as idea (90 characters), and explain its relevance in reason (200 characters). Omit a suggestion if nothing needs doing. Never imply an action has been taken without evidence."
       : "Leave headline, update, idea and reason empty.",
     ...(preferences.autoBriefs && guidance ? [guidance] : []),
     encodeData(
@@ -373,7 +378,11 @@ export function appendDigests(
   generated: ReadonlyMap<Exchange, AssistantDigest> | undefined,
   through: string,
   now?: string,
-  options?: { readonly feedOnly?: boolean },
+  options?: {
+    readonly feedOnly?: boolean;
+    readonly notesOnly?: boolean;
+    readonly maxFeedItems?: number;
+  },
 ): Conversation {
   const notes: PavraJournalNote[] = [];
   const feed: PavraJournalItem[] = [];
@@ -394,7 +403,7 @@ export function appendDigests(
         source: { kind: "message", threadId: local.threadId, messageId: request.messageId },
       });
     }
-    if (!preferences.autoBriefs) continue;
+    if (options?.notesOnly || !preferences.autoBriefs) continue;
     const source = {
       kind: "message",
       threadId: local.threadId,
@@ -402,7 +411,7 @@ export function appendDigests(
     } as const;
     const title = safeOutput(data.headline, 120);
     const detail = safeOutput(data.update, 500);
-    if (title)
+    if (title && (options?.maxFeedItems === undefined || feed.length < options.maxFeedItems))
       feed.push({
         id: taskKey("brief", local.threadId, answer.messageId),
         source,

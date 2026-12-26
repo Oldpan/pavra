@@ -21,6 +21,7 @@ import { ServerConfig } from "../config.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import { Scheduler } from "../scheduling/Scheduler.ts";
 import { type Binding, isAssistantFileError } from "./assistantHome.ts";
+import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { nextRepeatAt } from "./goalTracking.ts";
 import { PavraAssistant } from "./PavraAssistant.ts";
 import { PavraTaskEngine } from "./PavraTaskEngine.ts";
@@ -29,15 +30,23 @@ import {
   boundMachinesOf,
   chatRevision,
   completeRoutineRun,
+  goalIdForProposal,
   markPendingDispatch,
   nextDueRoutineAt,
   projectSnapshot,
   proposeRoutine,
   pruneRetiredRoutines,
   routineDispatchRequestId,
+  routineManualDispatchRequestId,
   sameRoutinesSnapshot,
 } from "./routinesLogic.ts";
-import { routinesStore, type StoredRoutines } from "./routinesStore.ts";
+import {
+  routineGoalLinksStore,
+  routineManualRunsStore,
+  routinesStore,
+  type StoredRoutineGoalLinks,
+  type StoredRoutines,
+} from "./routinesStore.ts";
 
 type Failure = OrchestrationDispatchCommandError;
 
@@ -57,6 +66,7 @@ interface RoutinesBroadcast {
   readonly seq: number;
   readonly bindingId: string;
   readonly stored: StoredRoutines;
+  readonly goalLinks: StoredRoutineGoalLinks;
 }
 
 const MAX_DUE_ROUTINES_PER_TICK = 32;
@@ -105,6 +115,9 @@ export const make = Effect.gen(function* () {
   const assistant = yield* PavraAssistant;
   const engine = yield* PavraTaskEngine;
   const store = routinesStore(stateDir);
+  const goalLinks = routineGoalLinksStore(stateDir);
+  const manualRuns = routineManualRunsStore(stateDir);
+  const workspaceStore = assistantWorkspaceStore(stateDir);
   const serial = yield* Semaphore.make(1);
   const lock = serial.withPermits(1);
   const dueHint = DueHint.make();
@@ -120,13 +133,28 @@ export const make = Effect.gen(function* () {
   });
 
   const readStore = (binding: Pick<Binding, "id">) => files(() => store.read(binding));
+  const readGoalLinks = (binding: Pick<Binding, "id">) => files(() => goalLinks.read(binding));
+  const writeGoalLinks = (binding: Pick<Binding, "id">, next: StoredRoutineGoalLinks) =>
+    Effect.uninterruptible(files(() => goalLinks.write(binding, next)));
   const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) =>
     Effect.uninterruptible(files(() => store.write(binding, next)));
+
+  const validateGoalExists = Effect.fnUntraced(function* (
+    binding: Pick<Binding, "id">,
+    goalId: string | undefined,
+  ) {
+    if (goalId === undefined) return;
+    const workspace = yield* files(() => workspaceStore.read(binding));
+    if (!workspace.goals.some((goal) => goal.id === goalId)) {
+      return yield* failed("Choose an existing goal for this routine.");
+    }
+  });
 
   // Untraced: broadcast helper inside already-traced commit paths.
   const publish = Effect.fnUntraced(function* (
     binding: Pick<Binding, "id">,
     stored: StoredRoutines,
+    links: StoredRoutineGoalLinks,
     nowMs: number,
   ) {
     yield* dueHint.invalidate;
@@ -136,12 +164,25 @@ export const make = Effect.gen(function* () {
       seq: broadcastSeq,
       bindingId: binding.id,
       stored,
+      goalLinks: links,
     });
   });
 
-  const commitStore = (binding: Pick<Binding, "id">, next: StoredRoutines, nowMs: number) =>
+  const commitStore = (
+    binding: Pick<Binding, "id">,
+    next: StoredRoutines,
+    nowMs: number,
+    linksOverride?: StoredRoutineGoalLinks,
+  ) =>
     Effect.uninterruptible(
-      writeStoreOnly(binding, next).pipe(Effect.andThen(publish(binding, next, nowMs))),
+      Effect.gen(function* () {
+        const links = linksOverride ?? (yield* readGoalLinks(binding));
+        if (linksOverride !== undefined) {
+          yield* writeGoalLinks(binding, linksOverride);
+        }
+        yield* writeStoreOnly(binding, next);
+        yield* publish(binding, next, links, nowMs);
+      }),
     );
 
   // Untraced: shares the enclosing subscribe, update, propose, or scheduler span.
@@ -164,12 +205,14 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const { binding } = yield* resolve(validatedThreadId);
             const stored = yield* loadStore(binding);
+            const links = yield* readGoalLinks(binding);
             return {
               seq: broadcastSeq,
               snapshot: projectSnapshot(
                 stored,
                 validatedThreadId,
                 boundMachinesOf(assistant.network),
+                links,
               ),
             };
           }),
@@ -186,10 +229,15 @@ export const make = Effect.gen(function* () {
                   const { binding } = yield* resolve(validatedThreadId);
                   const stored =
                     event.bindingId === binding.id ? event.stored : yield* loadStore(binding);
+                  const links =
+                    event.bindingId === binding.id
+                      ? event.goalLinks
+                      : yield* readGoalLinks(binding);
                   return projectSnapshot(
                     stored,
                     validatedThreadId,
                     boundMachinesOf(assistant.network),
+                    links,
                   );
                 }),
               );
@@ -217,6 +265,7 @@ export const make = Effect.gen(function* () {
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
     const stored = yield* loadStore(caller.binding, nowMs);
+    const links = yield* readGoalLinks(caller.binding);
     if (input.revision !== chatRevision(stored, input.threadId)) {
       return yield* conflict();
     }
@@ -235,7 +284,84 @@ export const make = Effect.gen(function* () {
       if (!machine) {
         return yield* failed("That member machine is no longer bound.");
       }
-      const manualRequestId = `routine-manual-${target.id}-${nowMs}`;
+      // Never overlap or clobber an in-flight scheduled dispatch!
+      if (target.pendingDispatch !== undefined) {
+        return yield* failed("A scheduled run is already in progress for this routine.");
+      }
+      // Reconcile any prior active task or interrupted manual run at this revision BEFORE dispatching!
+      const manualState = yield* files(() => manualRuns.read(caller.binding));
+      const pendingManual = manualState.pending.find(
+        (entry) =>
+          entry.threadId === target.threadId &&
+          entry.routineId === target.id &&
+          entry.revision === input.revision,
+      );
+      if (pendingManual) {
+        const existingTask = yield* engine
+          .findRoutineTask(target.threadId, pendingManual.requestId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (existingTask) {
+          const reconciled = completeRoutineRun(stored, target.threadId, target.id, {
+            run: { at: pendingManual.startedAt, taskId: existingTask.id, outcome: "submitted" },
+            nextAt: target.nextAt,
+            machineName: machine.name,
+            activeTaskId: existingTask.id,
+            preservePendingDispatch: true,
+          });
+          yield* commitStore(caller.binding, reconciled, nowMs, links);
+          yield* files(() =>
+            manualRuns.write(caller.binding, {
+              ...manualState,
+              pending: manualState.pending.filter((e) => e !== pendingManual),
+            }),
+          ).pipe(Effect.ignore);
+          return projectSnapshot(reconciled, input.threadId, machines, links);
+        }
+      }
+      const priorCheck =
+        target.activeTaskId !== undefined
+          ? yield* Effect.result(engine.details(target.threadId, target.activeTaskId))
+          : target.lastDispatchedRequestId !== undefined
+            ? yield* Effect.result(
+                engine.findRoutineTask(target.threadId, target.lastDispatchedRequestId),
+              )
+            : null;
+      if (priorCheck && Result.isSuccess(priorCheck) && priorCheck.success) {
+        if (
+          priorCheck.success.status === undefined ||
+          !isPavraTaskSettled(priorCheck.success.status)
+        ) {
+          return yield* failed("This routine already has an active run in progress.");
+        }
+      }
+      const manualRequestId =
+        pendingManual?.requestId ??
+        routineManualDispatchRequestId(
+          caller.binding.id,
+          target.threadId,
+          target.id,
+          input.revision,
+        );
+      // Persist deterministic manual run intent BEFORE dispatching so a crash or failed ledger
+      // commit reconciles via findRoutineTask instead of dispatching a duplicate task!
+      const nextManualState = {
+        ...manualState,
+        pending: [
+          {
+            threadId: target.threadId,
+            routineId: target.id,
+            revision: input.revision,
+            requestId: manualRequestId,
+            machineId: target.machineId,
+            startedAt: pendingManual?.startedAt ?? nowIso,
+          },
+          ...manualState.pending.filter(
+            (e) => !(e.threadId === target.threadId && e.routineId === target.id),
+          ),
+        ],
+      };
+      yield* files(() => manualRuns.write(caller.binding, nextManualState));
+
       const runResult = yield* engine
         .run(target.threadId, {
           action: "notify",
@@ -259,14 +385,27 @@ export const make = Effect.gen(function* () {
             nextAt: target.nextAt,
             machineName: machine.name,
             activeTaskId: decodedTaskId.value,
+            preservePendingDispatch: true,
           })
         : completeRoutineRun(stored, target.threadId, target.id, {
             run: { at: nowIso, taskId: null, outcome: "failed" },
             nextAt: target.nextAt,
             machineName: machine.name,
+            preservePendingDispatch: true,
           });
-      yield* commitStore(caller.binding, updated, nowMs);
-      return projectSnapshot(updated, input.threadId, machines);
+      yield* commitStore(caller.binding, updated, nowMs, links);
+      yield* files(() =>
+        manualRuns.write(caller.binding, {
+          ...nextManualState,
+          pending: nextManualState.pending.filter(
+            (e) => !(e.threadId === target.threadId && e.routineId === target.id),
+          ),
+        }),
+      ).pipe(Effect.ignore);
+      return projectSnapshot(updated, input.threadId, machines, links);
+    }
+    if (input.change.action === "save") {
+      yield* validateGoalExists(caller.binding, input.change.goalId);
     }
     const outcome = applyRoutineChange(
       stored,
@@ -275,13 +414,57 @@ export const make = Effect.gen(function* () {
       caller.archived,
       machines,
       nowIso,
+      links,
     );
     if (!outcome.ok) {
       return yield* failed(outcome.message);
     }
     let next = outcome.next;
+    let nextLinks = links;
     if (outcome.changed) {
       const { change, threadId } = input;
+      if (change.action === "save") {
+        const filtered = links.routines.filter(
+          (r) => !(r.threadId === threadId && r.id === change.id),
+        );
+        nextLinks = {
+          ...links,
+          routines:
+            change.goalId !== undefined
+              ? [{ threadId, id: change.id, goalId: change.goalId }, ...filtered]
+              : filtered,
+        };
+      } else if (change.action === "remove") {
+        nextLinks = {
+          ...links,
+          routines: links.routines.filter((r) => !(r.threadId === threadId && r.id === change.id)),
+        };
+      } else if (change.action === "decide") {
+        const linkedGoalId = goalIdForProposal(links, threadId, change.id);
+        const remainingProposals = links.proposals.filter(
+          (p) => !(p.threadId === threadId && p.id === change.id),
+        );
+        let nextRoutineLinks = links.routines;
+        if (change.decision === "accept" && linkedGoalId) {
+          const ws = yield* files(() => workspaceStore.read(caller.binding)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          const createdRoutine = next.routines[0];
+          if (
+            createdRoutine &&
+            createdRoutine.threadId === threadId &&
+            ws?.goals.some((g) => g.id === linkedGoalId)
+          ) {
+            nextRoutineLinks = [
+              { threadId, id: createdRoutine.id, goalId: linkedGoalId },
+              ...links.routines.filter(
+                (r) => !(r.threadId === threadId && r.id === createdRoutine.id),
+              ),
+            ];
+          }
+        }
+        nextLinks = { ...links, routines: nextRoutineLinks, proposals: remainingProposals };
+      }
       if (change.action === "save" || change.action === "pause") {
         // An edit can win the startup race after the task ledger committed
         // but before the scheduler recorded the result. Never replay notify
@@ -306,9 +489,9 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      yield* commitStore(caller.binding, next, nowMs);
+      yield* commitStore(caller.binding, next, nowMs, nextLinks);
     }
-    return projectSnapshot(next, input.threadId, machines);
+    return projectSnapshot(next, input.threadId, machines, nextLinks);
   }, lock);
 
   const propose = Effect.fn("PavraRoutines.propose")(function* (
@@ -328,17 +511,31 @@ export const make = Effect.gen(function* () {
     if (caller.archived) {
       return yield* failed("Restore this conversation before suggesting a routine.");
     }
+    yield* validateGoalExists(caller.binding, input.goalId);
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
     const stored = yield* loadStore(caller.binding, nowMs);
+    const links = yield* readGoalLinks(caller.binding);
     const machines = boundMachinesOf(assistant.network);
     const outcome = proposeRoutine(stored, threadId, input, machines, nowIso);
     if (!outcome.ok) {
       return yield* failed(outcome.message);
     }
     if (outcome.changed) {
-      yield* commitStore(caller.binding, outcome.next, nowMs);
+      const nextLinks: StoredRoutineGoalLinks =
+        input.goalId !== undefined
+          ? {
+              ...links,
+              proposals: [
+                { threadId, id: outcome.proposal.id, goalId: input.goalId },
+                ...links.proposals.filter(
+                  (p) => !(p.threadId === threadId && p.id === outcome.proposal.id),
+                ),
+              ],
+            }
+          : links;
+      yield* commitStore(caller.binding, outcome.next, nowMs, nextLinks);
     }
     return outcome.proposal;
   }, lock);
@@ -388,7 +585,15 @@ export const make = Effect.gen(function* () {
         if (Option.isSome(retired) && retired.value.size > 0) {
           const pruned = pruneRetiredRoutines(current, retired.value);
           if (pruned !== current) {
-            const committed = yield* commitStore(binding.value, pruned, nowMs).pipe(Effect.result);
+            const curLinks = yield* readGoalLinks(binding.value);
+            const prunedLinks: StoredRoutineGoalLinks = {
+              ...curLinks,
+              routines: curLinks.routines.filter((r) => !retired.value.has(r.threadId)),
+              proposals: curLinks.proposals.filter((p) => !retired.value.has(p.threadId)),
+            };
+            const committed = yield* commitStore(binding.value, pruned, nowMs, prunedLinks).pipe(
+              Effect.result,
+            );
             if (Result.isFailure(committed)) {
               yield* dueHint.record(yield* dueHint.version, nowMs + FAILURE_BACKOFF_MS, nowMs);
               return;

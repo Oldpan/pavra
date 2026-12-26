@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar for Feed natural-language brief, rollback-safe for 2.13.0 servers.
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -89,6 +90,9 @@ export function feedBriefFile(stateDir: string, binding: Binding, threadId: Thre
       if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
       await ensureDirs(true);
       await replacePrivateFile(filePath, raw, { syncDir: true });
+    },
+    async remove(): Promise<void> {
+      await NodeFSP.rm(filePath, { force: true }).catch(() => {});
     },
   };
 }

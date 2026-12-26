@@ -16,8 +16,10 @@ import {
   MAX_STORED_RECEIPTS,
   MAX_STORED_REVISIONS,
   MAX_STORED_ROUTINES,
+  type DiskRoutineProposal,
   type PendingDispatch,
   type StoredRoutine,
+  type StoredRoutineGoalLinks,
   type StoredRoutines,
   validRoutineSchedule,
 } from "./routinesStore.ts";
@@ -149,10 +151,38 @@ function deriveRoutineUuid(
   }
 }
 
+export function routineManualDispatchRequestId(
+  bindingId: string,
+  threadId: ThreadId,
+  routineId: string,
+  revision: number,
+) {
+  return (
+    "routine-manual-" + taskKey("routine-manual", bindingId, threadId, routineId, String(revision))
+  );
+}
+
+export function goalIdForRoutine(
+  goalLinks: StoredRoutineGoalLinks | undefined,
+  threadId: ThreadId,
+  routineId: string,
+): string | undefined {
+  return goalLinks?.routines.find((r) => r.threadId === threadId && r.id === routineId)?.goalId;
+}
+
+export function goalIdForProposal(
+  goalLinks: StoredRoutineGoalLinks | undefined,
+  threadId: ThreadId,
+  proposalId: string,
+): string | undefined {
+  return goalLinks?.proposals.find((p) => p.threadId === threadId && p.id === proposalId)?.goalId;
+}
+
 export function projectSnapshot(
   stored: StoredRoutines,
   threadId: ThreadId,
   machines: ReadonlyMap<string, BoundMachine>,
+  goalLinks?: StoredRoutineGoalLinks,
 ): PavraRoutinesSnapshot {
   return {
     threadId,
@@ -160,26 +190,33 @@ export function projectSnapshot(
     items: stored.routines
       .filter((row) => row.threadId === threadId)
       .slice(0, PAVRA_ROUTINE_LIMITS.items)
-      .map((row) => ({
-        id: row.id,
-        machineName: machines.get(row.machineId)?.name ?? row.machineName,
-        machineId: row.machineId,
-        text: row.text,
-        schedule: row.schedule,
-        ...(row.projectId !== undefined ? { projectId: row.projectId } : {}),
-        ...(row.workerName !== undefined ? { workerName: row.workerName } : {}),
-        ...(row.goalId !== undefined ? { goalId: row.goalId } : {}),
-        nextAt: row.nextAt,
-        paused: row.paused,
-        runs: row.runs,
-      })),
+      .map((row) => {
+        const goalId = goalIdForRoutine(goalLinks, threadId, row.id);
+        return {
+          id: row.id,
+          machineName: machines.get(row.machineId)?.name ?? row.machineName,
+          machineId: row.machineId,
+          text: row.text,
+          schedule: row.schedule,
+          ...(row.projectId !== undefined ? { projectId: row.projectId } : {}),
+          ...(row.workerName !== undefined ? { workerName: row.workerName } : {}),
+          ...(goalId !== undefined ? { goalId } : {}),
+          nextAt: row.nextAt,
+          paused: row.paused,
+          runs: row.runs,
+        };
+      }),
     proposals: stored.proposals
       .filter((entry) => entry.threadId === threadId)
       .slice(0, PAVRA_ROUTINE_LIMITS.proposals)
-      .map((entry) => ({
-        ...entry.proposal,
-        machineName: machines.get(entry.proposal.machineId)?.name ?? entry.proposal.machineName,
-      })),
+      .map((entry) => {
+        const goalId = goalIdForProposal(goalLinks, threadId, entry.proposal.id);
+        return {
+          ...entry.proposal,
+          ...(goalId !== undefined ? { goalId } : {}),
+          machineName: machines.get(entry.proposal.machineId)?.name ?? entry.proposal.machineName,
+        };
+      }),
   };
 }
 
@@ -261,7 +298,7 @@ export function proposeRoutine(
   if (!canTrackChatRevision(stored, threadId)) {
     return { ok: false, message: "Routine storage capacity reached." };
   }
-  const proposal: PavraRoutineProposal = {
+  const diskProposal: DiskRoutineProposal = {
     id,
     machineName: machine.name,
     machineId: input.machineId,
@@ -269,8 +306,11 @@ export function proposeRoutine(
     schedule: input.schedule,
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     ...(input.workerName !== undefined ? { workerName: input.workerName } : {}),
-    ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
     createdAt: nowIso,
+  };
+  const proposal: PavraRoutineProposal = {
+    ...diskProposal,
+    ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
   };
   return {
     ok: true,
@@ -279,7 +319,7 @@ export function proposeRoutine(
     next: {
       ...stored,
       revisions: bumpChatRevision(stored.revisions, threadId),
-      proposals: [{ threadId, fingerprint, proposal }, ...stored.proposals],
+      proposals: [{ threadId, fingerprint, proposal: diskProposal }, ...stored.proposals],
     },
   };
 }
@@ -291,6 +331,7 @@ export function applyRoutineChange(
   archived: boolean,
   machines: ReadonlyMap<string, BoundMachine>,
   nowIso: IsoDateTime,
+  goalLinks?: StoredRoutineGoalLinks,
 ): RoutineChangeOutcome {
   if (change.action === "save") {
     if (archived) {
@@ -312,6 +353,9 @@ export function applyRoutineChange(
     const existing = stored.routines.find(
       (row) => row.threadId === threadId && row.id === change.id,
     );
+    const existingGoalId = existing
+      ? goalIdForRoutine(goalLinks, threadId, existing.id)
+      : undefined;
     if (
       existing &&
       !existing.paused &&
@@ -321,7 +365,7 @@ export function applyRoutineChange(
       existing.text === change.text &&
       existing.projectId === change.projectId &&
       existing.workerName === change.workerName &&
-      existing.goalId === change.goalId &&
+      existingGoalId === change.goalId &&
       sameSchedule(existing.schedule, change.schedule) &&
       existing.nextAt === change.schedule.startAt
     ) {
@@ -351,7 +395,6 @@ export function applyRoutineChange(
       schedule: change.schedule,
       ...(change.projectId !== undefined ? { projectId: change.projectId } : {}),
       ...(change.workerName !== undefined ? { workerName: change.workerName } : {}),
-      ...(change.goalId !== undefined ? { goalId: change.goalId } : {}),
       nextAt: change.schedule.startAt,
       paused: false,
       runs: existing?.runs ?? [],
@@ -447,7 +490,6 @@ export function applyRoutineChange(
       schedule: entry.proposal.schedule,
       ...(entry.proposal.projectId !== undefined ? { projectId: entry.proposal.projectId } : {}),
       ...(entry.proposal.workerName !== undefined ? { workerName: entry.proposal.workerName } : {}),
-      ...(entry.proposal.goalId !== undefined ? { goalId: entry.proposal.goalId } : {}),
       nextAt: entry.proposal.schedule.startAt,
       paused: false,
       runs: [],
@@ -693,6 +735,7 @@ export function completeRoutineRun(
     readonly machineName?: string;
     readonly activeTaskId?: string | null;
     readonly lastDispatchedRequestId?: string;
+    readonly preservePendingDispatch?: boolean;
   },
 ): StoredRoutines {
   let matched = false;
@@ -700,7 +743,7 @@ export function completeRoutineRun(
     if (row.threadId !== threadId || row.id !== routineId) return row;
     matched = true;
     const {
-      pendingDispatch: _clearedPending,
+      pendingDispatch: existingPendingDispatch,
       activeTaskId: previousActiveTaskId,
       lastDispatchedRequestId: previousRequestId,
       ...base
@@ -719,6 +762,9 @@ export function completeRoutineRun(
       nextAt: update.nextAt,
       paused: update.paused ?? row.paused,
       runs,
+      ...(update.preservePendingDispatch && existingPendingDispatch !== undefined
+        ? { pendingDispatch: existingPendingDispatch }
+        : {}),
       ...(activeTaskId !== undefined ? { activeTaskId } : {}),
       ...(lastDispatchedRequestId !== undefined ? { lastDispatchedRequestId } : {}),
     };

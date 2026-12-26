@@ -1,10 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Private 0o600 sidecar for Muse Feed & Ideas reactions, deletion tombstones, custom ordering, 5-reason idea feedback, activation, Getting Started seeds, and taste projection (2.16.0 rollback-safe).
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
-import {
-  PavraIdeaFeedbackReason,
-  type PavraJournalItem,
-} from "@t3tools/contracts/pavraJournal";
+import { PavraIdeaFeedbackReason, type PavraJournalItem } from "@t3tools/contracts/pavraJournal";
 import * as Schema from "effect/Schema";
 import {
   AssistantFileError,
@@ -50,6 +48,16 @@ const StoredFeedTasteSchema = Schema.Struct({
   activatedIdeas: Schema.Array(StoredActivatedIdeaSchema).check(Schema.isMaxLength(64)),
   tasteTerms: Schema.Array(Schema.String.check(Schema.isMaxLength(48))).check(
     Schema.isMaxLength(64),
+  ),
+  lovedTermsByItem: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        itemId: key,
+        terms: Schema.Array(Schema.String.check(Schema.isMaxLength(48))).check(
+          Schema.isMaxLength(8),
+        ),
+      }),
+    ).check(Schema.isMaxLength(128)),
   ),
   gettingStartedDismissed: Schema.Boolean,
   editionKinds: Schema.Array(
@@ -118,6 +126,9 @@ export function feedTasteFile(stateDir: string, binding: Binding, threadId: Thre
       await ensureDirs(true);
       await replacePrivateFile(filePath, raw, { syncDir: true });
     },
+    async remove(): Promise<void> {
+      await NodeFSP.rm(filePath, { force: true }).catch(() => {});
+    },
   };
 }
 
@@ -135,10 +146,35 @@ export function extractPositiveTasteTerms(text: string): readonly string[] {
   return terms;
 }
 
+function recomputeTasteTerms(
+  lovedIds: readonly string[],
+  lovedTermsByItem: ReadonlyArray<{ readonly itemId: string; readonly terms: readonly string[] }>,
+): readonly string[] {
+  const byId = new Map(lovedTermsByItem.map((row) => [row.itemId, row.terms]));
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  for (const id of lovedIds) {
+    const itemTerms = byId.get(id);
+    if (!itemTerms) continue;
+    for (const t of itemTerms) {
+      if (seen.has(t)) continue;
+      seen.add(t);
+      terms.push(t);
+      if (terms.length >= 64) return terms;
+    }
+  }
+  return terms;
+}
+
 export function applyFeedTasteUpdate(
   current: StoredFeedTaste,
   update:
-    | { readonly action: "feedReaction"; readonly itemId: string; readonly reaction: "love" | "none"; readonly itemText?: string }
+    | {
+        readonly action: "feedReaction";
+        readonly itemId: string;
+        readonly reaction: "love" | "none";
+        readonly itemText?: string;
+      }
     | { readonly action: "deleteFeedItem"; readonly itemId: string }
     | { readonly action: "reorderFeed"; readonly itemIds: readonly string[] }
     | {
@@ -155,25 +191,27 @@ export function applyFeedTasteUpdate(
     | { readonly action: "resetIdeas" },
   nowIso: string,
 ): StoredFeedTaste {
+  const existingLovedTerms = current.lovedTermsByItem ?? [];
   switch (update.action) {
     case "feedReaction": {
       const lovedIds =
         update.reaction === "love"
           ? [update.itemId, ...current.lovedIds.filter((id) => id !== update.itemId)].slice(0, 128)
           : current.lovedIds.filter((id) => id !== update.itemId);
-      let tasteTerms = current.tasteTerms;
-      if (update.reaction === "love" && update.itemText) {
-        const extracted = extractPositiveTasteTerms(update.itemText);
-        tasteTerms = [
-          ...extracted,
-          ...current.tasteTerms.filter((t) => !extracted.includes(t)),
-        ].slice(0, 64);
-      }
+      const nextLovedTerms =
+        update.reaction === "love" && update.itemText
+          ? [
+              { itemId: update.itemId, terms: extractPositiveTasteTerms(update.itemText) },
+              ...existingLovedTerms.filter((row) => row.itemId !== update.itemId),
+            ].slice(0, 128)
+          : existingLovedTerms.filter((row) => row.itemId !== update.itemId);
+      const tasteTerms = recomputeTasteTerms(lovedIds, nextLovedTerms);
       return {
         ...current,
         sequence: current.sequence + 1,
         lovedIds,
         tasteTerms,
+        lovedTermsByItem: nextLovedTerms,
         updatedAt: nowIso,
       };
     }
@@ -184,12 +222,16 @@ export function applyFeedTasteUpdate(
       ].slice(0, 256);
       const lovedIds = current.lovedIds.filter((id) => id !== update.itemId);
       const customOrderIds = current.customOrderIds.filter((id) => id !== update.itemId);
+      const nextLovedTerms = existingLovedTerms.filter((row) => row.itemId !== update.itemId);
+      const tasteTerms = recomputeTasteTerms(lovedIds, nextLovedTerms);
       return {
         ...current,
         sequence: current.sequence + 1,
         deletedIds,
         lovedIds,
         customOrderIds,
+        tasteTerms,
+        lovedTermsByItem: nextLovedTerms,
         updatedAt: nowIso,
       };
     }
@@ -255,14 +297,28 @@ export function applyFeedTasteUpdate(
   }
 }
 
+const ONBOARDING_SEED_UPDATED_AT = "2026-01-01T00:00:00.000Z";
+const GETTING_STARTED_SLUGS = ["daily-brief", "first-goal", "living-space"] as const;
+
+export function isGettingStartedSeedId(
+  bindingId: string,
+  threadId: ThreadId,
+  itemId: string,
+): boolean {
+  return GETTING_STARTED_SLUGS.some(
+    (slug) => taskKey("pavra-starter-idea", bindingId, threadId, slug) === itemId,
+  );
+}
+
 /**
  * Muse 16.1 zero-user-data Getting Started seed items for a fresh assistant conversation.
- * Strictly deterministic IDs so delete tombstones permanently suppress them once removed.
+ * Strictly deterministic IDs AND fixed deterministic timestamp so delete tombstones permanently
+ * suppress them and unrelated subscription projections never churn timestamps.
  */
 export function buildGettingStartedIdeas(
   bindingId: string,
   threadId: ThreadId,
-  nowIso: string,
+  _nowIso?: string,
 ): readonly PavraJournalItem[] {
   const mkId = (slug: string) => taskKey("pavra-starter-idea", bindingId, threadId, slug);
   const src = (slug: string) => ({
@@ -275,7 +331,7 @@ export function buildGettingStartedIdeas(
       id: mkId("daily-brief"),
       title: "Shape your daily Feed instructions",
       detail: "Tell Pavra the topics, tone, and quiet hours you want for concise daily editions.",
-      updatedAt: nowIso,
+      updatedAt: ONBOARDING_SEED_UPDATED_AT,
       reason: "followUp",
       source: src("daily-brief"),
       origin: "onboarding",
@@ -292,7 +348,7 @@ export function buildGettingStartedIdeas(
       id: mkId("first-goal"),
       title: "Pick one goal to track steadily",
       detail: "Choose a focus area like Health, Career, or Interests and set a light check-in.",
-      updatedAt: nowIso,
+      updatedAt: ONBOARDING_SEED_UPDATED_AT,
       reason: "followUp",
       source: src("first-goal"),
       origin: "onboarding",
@@ -307,8 +363,9 @@ export function buildGettingStartedIdeas(
     {
       id: mkId("living-space"),
       title: "Build a living Space for an ongoing project",
-      detail: "Organize plans, checklists, and notes into a calm page you can refine section by section.",
-      updatedAt: nowIso,
+      detail:
+        "Organize plans, checklists, and notes into a calm page you can refine section by section.",
+      updatedAt: ONBOARDING_SEED_UPDATED_AT,
       reason: "followUp",
       source: src("living-space"),
       origin: "onboarding",
@@ -348,8 +405,12 @@ function defaultWhyCreated(item: PavraJournalItem): string {
   }
 }
 
-function defaultKicker(item: PavraJournalItem): { readonly kicker: string; readonly emoji: string } {
-  if (item.source.kind === "news") return { kicker: item.source.publisher.slice(0, 40), emoji: "🌐" };
+function defaultKicker(item: PavraJournalItem): {
+  readonly kicker: string;
+  readonly emoji: string;
+} {
+  if (item.source.kind === "news")
+    return { kicker: item.source.publisher.slice(0, 40), emoji: "🌐" };
   switch (item.reason) {
     case "waiting":
       return { kicker: "Needs input", emoji: "⏳" };
@@ -421,26 +482,28 @@ export function projectMuseFeedAndIdeas(input: {
     .filter((item) => !deletedSet.has(item.id))
     .map((item) => enrichItem(item, false));
 
-  // Apply persisted custom feed ordering (customOrderIds first, then remaining items in existing order)
+  // Apply persisted custom feed ordering: newer arrivals not yet in customOrderIds stay ABOVE
+  // the user-ordered block, while custom-ordered items keep their exact chosen order.
   if (input.taste.customOrderIds.length > 0 && feed.length > 1) {
     const orderRank = new Map(input.taste.customOrderIds.map((id, idx) => [id, idx]));
-    feed = [...feed].sort((a, b) => {
-      const ra = orderRank.get(a.id);
-      const rb = orderRank.get(b.id);
-      if (ra !== undefined && rb !== undefined) return ra - rb;
-      if (ra !== undefined) return -1;
-      if (rb !== undefined) return 1;
-      return 0;
-    });
+    const fresh: PavraJournalItem[] = [];
+    const ordered: PavraJournalItem[] = [];
+    for (const item of feed) {
+      if (orderRank.has(item.id)) ordered.push(item);
+      else fresh.push(item);
+    }
+    ordered.sort((a, b) => orderRank.get(a.id)! - orderRank.get(b.id)!);
+    feed = [...fresh, ...ordered];
   }
 
   let ideasRaw = input.ideas.filter(
     (item) => !deletedSet.has(item.id) && !hiddenIdeaSet.has(item.id),
   );
 
-  // Provide zero-user-data Muse Getting Started ideas when main chat has no generated ideas yet.
-  if (input.isMainChat && ideasRaw.length === 0 && !input.taste.gettingStartedDismissed) {
-    const seeds = buildGettingStartedIdeas(input.bindingId, input.threadId, input.nowIso).filter(
+  // Provide zero-user-data Muse Getting Started ideas ONLY when no real ideas exist yet
+  // (never resurrect onboarding cards just because the user dismissed/hid all real ideas!).
+  if (input.isMainChat && input.ideas.length === 0 && !input.taste.gettingStartedDismissed) {
+    const seeds = buildGettingStartedIdeas(input.bindingId, input.threadId).filter(
       (item) => !deletedSet.has(item.id) && !hiddenIdeaSet.has(item.id),
     );
     ideasRaw = seeds;

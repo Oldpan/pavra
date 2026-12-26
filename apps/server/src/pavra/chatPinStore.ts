@@ -12,9 +12,9 @@ import {
 
 const uuid = Schema.String.check(Schema.isUUID());
 const isUuid = Schema.is(uuid);
-const MAX_BYTES = 64 * 1024;
+const MAX_BYTES = 256 * 1024;
 const MAX_PINS = 200;
-const MAX_DELETED = 512;
+const MAX_DELETED = 2048;
 
 const StoredChatPinsSchema = Schema.Struct({
   version: Schema.Literal(1),
@@ -60,7 +60,8 @@ export function chatPinStore(stateDir: string) {
       return parsed;
     } catch (cause) {
       if (isMissingFileError(cause)) return defaultPins(bindingId);
-      return defaultPins(bindingId);
+      // Fail closed on corrupt tombstone storage so deleted side chats can never be reattached!
+      throw invalid();
     }
   };
 
@@ -110,10 +111,18 @@ export function chatPinStore(stateDir: string) {
     async markDeleted(bindingId: string, targetThreadId: ThreadId): Promise<void> {
       const current = await read(bindingId);
       const pinnedThreadIds = current.pinnedThreadIds.filter((id) => id !== targetThreadId);
+      if (
+        !current.deletedThreadIds.includes(targetThreadId) &&
+        current.deletedThreadIds.length >= MAX_DELETED
+      ) {
+        throw new AssistantFileError({
+          message: "Deleted chat tombstone limit reached.",
+        });
+      }
       const deletedThreadIds = [
         targetThreadId,
         ...current.deletedThreadIds.filter((id) => id !== targetThreadId),
-      ].slice(0, MAX_DELETED);
+      ];
       await write({ ...current, pinnedThreadIds, deletedThreadIds });
     },
   };

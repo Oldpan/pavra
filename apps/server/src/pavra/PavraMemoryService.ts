@@ -26,6 +26,7 @@ import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { isAssistantFileError, type Binding } from "./assistantHome.ts";
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import { completedExchanges, suitableForDigest } from "./journalDigest.ts";
 import { pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
@@ -930,7 +931,13 @@ export const make = Effect.gen(function* () {
       const maxHits = Math.max(1, Math.min(50, input.limit ?? 20));
       const cursorMatch = input.cursor ? /^offset:(\d+)$/u.exec(input.cursor) : null;
       const offset = cursorMatch ? Number(cursorMatch[1]) : 0;
-      const workspace = yield* files(() => assistantWorkspaceStore(stateDir).read(binding));
+      const [workspace, pinState] = yield* files(() =>
+        Promise.all([
+          assistantWorkspaceStore(stateDir).read(binding),
+          chatPinStore(stateDir).read(binding.id),
+        ]),
+      );
+      const deletedSet = new Set(pinState.deletedThreadIds);
       const candidateChats: Array<{
         readonly threadId: ThreadId;
         readonly title: string;
@@ -938,7 +945,7 @@ export const make = Effect.gen(function* () {
         readonly archived: boolean;
       }> = isSide
         ? workspace.chats
-            .filter((chat) => chat.threadId === input.threadId)
+            .filter((chat) => chat.threadId === input.threadId && !deletedSet.has(chat.threadId))
             .map((chat) => ({
               threadId: chat.threadId,
               title: chat.title,
@@ -953,7 +960,10 @@ export const make = Effect.gen(function* () {
               archived: false,
             },
             ...workspace.chats
-              .filter((chat) => input.includeArchived || !chat.archived)
+              .filter(
+                (chat) =>
+                  !deletedSet.has(chat.threadId) && (input.includeArchived || !chat.archived),
+              )
               .map((chat) => ({
                 threadId: chat.threadId,
                 title: chat.title,

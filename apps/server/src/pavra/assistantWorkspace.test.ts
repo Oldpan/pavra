@@ -4237,3 +4237,114 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "Astra R1 #7, #13, #23, #24: legacy request filters exclusions & fails closed on corruption, deleteChat permanently blocks UUID reuse, setGoalMeta syncs goal.completed and preserves paused on title edits",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const stateDir = yield* Effect.promise(makeTempStateDir);
+        const harness = makeHarness({ stateDir });
+        yield* TestClock.setTime(Date.parse("2026-12-26T10:00:00.000Z"));
+        const assistant = yield* harness.buildAssistant();
+        const opened = yield* assistant.request({ action: "open" });
+
+        // #13: Create side chat, delete it -> cannot reattach same UUID via newChat or resolvePersonalConversation!
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 0,
+          change: { action: "newChat", id: UUID_1, title: "Temp side chat", spaceId: null },
+        });
+        const sideId = ThreadId.make(PAVRA_SIDE_CHAT_PREFIX + UUID_1);
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 1,
+          change: { action: "deleteChat", targetThreadId: sideId },
+        });
+        const resolveDeletedExit = yield* Effect.exit(
+          assistant.resolvePersonalConversation(sideId),
+        );
+        expect(resolveDeletedExit._tag).toBe("Failure");
+        const reuseDeletedExit = yield* Effect.exit(
+          assistant.updateWorkspace({
+            threadId: opened.threadId,
+            revision: 2,
+            change: { action: "newChat", id: UUID_1, title: "Reattach deleted", spaceId: null },
+          }),
+        );
+        expect(reuseDeletedExit._tag).toBe("Failure");
+
+        // #24: Create a goal, pause it via setGoalMeta, edit title -> status MUST stay "paused"!
+        // Then setGoalMeta(status: "completed") -> MUST set goal.completed = true AND bump revision!
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 2,
+          change: {
+            action: "goal",
+            id: UUID_2,
+            title: "Run 5k",
+            detail: "Morning jogs",
+            spaceId: null,
+            completed: false,
+            source: null,
+          },
+        });
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 3,
+          change: { action: "setGoalMeta", id: UUID_2, status: "paused", category: "Health" },
+        });
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 3,
+          change: {
+            action: "goal",
+            id: UUID_2,
+            title: "Run 10k",
+            detail: "Morning jogs",
+            spaceId: null,
+            completed: false,
+            source: null,
+          },
+        });
+        const stream = yield* collectWorkspaceStream(assistant, opened.threadId);
+        const snap1 = yield* stream.take;
+        expect(Result.isSuccess(snap1)).toBe(true);
+        if (Result.isSuccess(snap1)) {
+          const g = snap1.success.goals.find((row) => row.id === UUID_2);
+          expect(g?.title).toBe("Run 10k");
+          expect(g?.status).toBe("paused");
+          expect(g?.completed).toBe(false);
+        }
+        // Complete via setGoalMeta -> syncs goal.completed = true & bumps workspace revision!
+        yield* assistant.updateWorkspace({
+          threadId: opened.threadId,
+          revision: 4,
+          change: { action: "setGoalMeta", id: UUID_2, status: "completed" },
+        });
+        const snap2 = yield* stream.take;
+        expect(Result.isSuccess(snap2)).toBe(true);
+        if (Result.isSuccess(snap2)) {
+          expect(snap2.success.revision).toBe(5);
+          const g = snap2.success.goals.find((row) => row.id === UUID_2);
+          expect(g?.completed).toBe(true);
+          expect(g?.status).toBe("completed");
+        }
+        yield* stream.stop;
+
+        // #7: Legacy request read path reconciles & fails closed on corrupt exclusions.json!
+        const exclusionsPath = `${stateDir}/pavra/memory-state/${opened.id}/exclusions.json`;
+        yield* Effect.promise(() =>
+          import("node:fs/promises").then(async (fs) => {
+            await fs.mkdir(`${stateDir}/pavra/memory-state/${opened.id}`, {
+              recursive: true,
+              mode: 0o700,
+            });
+            await fs.writeFile(exclusionsPath, "{corrupt-exclusions", { mode: 0o600 });
+          }),
+        );
+        const corruptReadExit = yield* Effect.exit(assistant.request({ action: "open" }));
+        expect(corruptReadExit._tag).toBe("Failure");
+      }),
+    ),
+);

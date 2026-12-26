@@ -36,7 +36,12 @@ import {
   type Conversation,
 } from "./journalStore.ts";
 import { feedBriefFile, FEED_REGENERATE_COOLDOWN_MS, projectFeedBrief } from "./feedBriefStore.ts";
-import { applyFeedTasteUpdate, feedTasteFile } from "./feedTasteStore.ts";
+import {
+  applyFeedTasteUpdate,
+  buildGettingStartedIdeas,
+  feedTasteFile,
+  isGettingStartedSeedId,
+} from "./feedTasteStore.ts";
 import { changeJournal } from "./journalChanges.ts";
 import { completedExchanges, reconcileSources } from "./journalDigest.ts";
 import { readMemoryPaused } from "./memoryVersioning.ts";
@@ -116,7 +121,7 @@ export const make = Effect.gen(function* () {
     const commonFile = sharedFile(stateDir, caller.binding);
     const briefStore = feedBriefFile(stateDir, caller.binding, threadId);
     const tasteStore = feedTasteFile(stateDir, caller.binding, threadId);
-    const proactiveStore = proactiveEditionsStore(stateDir, caller.binding);
+    const proactiveStore = proactiveEditionsStore(stateDir, caller.binding, threadId);
     const local = yield* files(localFile.read);
     const common = yield* files(commonFile.read);
     const brief = yield* files(briefStore.read);
@@ -192,8 +197,9 @@ export const make = Effect.gen(function* () {
     if (change.action === "setFeedBrief") {
       const normalized = change.text.trim();
       if (normalized === brief.text) return;
-      const substantialChange =
-        normalized.length >= 15 && Math.abs(normalized.length - brief.text.length) >= 8;
+      // Trigger automatic regeneration on any substantive edit (including same-length topic swaps!),
+      // not only length-delta changes.
+      const substantialChange = normalized.length >= 12;
       yield* Effect.uninterruptible(
         files(() =>
           briefStore.write({
@@ -260,10 +266,10 @@ export const make = Effect.gen(function* () {
             feed: local.feed.filter((row) => row.id !== change.itemId),
             ideas: local.ideas.filter((row) => row.id !== change.itemId),
             reminders: local.reminders.filter((id) => id !== change.itemId),
-            ignored: [
-              change.itemId,
-              ...local.ignored.filter((id) => id !== change.itemId),
-            ].slice(0, 256),
+            ignored: [change.itemId, ...local.ignored.filter((id) => id !== change.itemId)].slice(
+              0,
+              256,
+            ),
           };
           yield* saveLocal(nextLocal, localFile.write);
         }
@@ -309,7 +315,66 @@ export const make = Effect.gen(function* () {
         );
       } else if (change.action === "resetIdeas") {
         nextTaste = applyFeedTasteUpdate(taste, { action: "resetIdeas" }, nowIso);
+        // Also clear mirrored idea feedback/signals (`irrelevant`/`repetitive`) in `local.briefing`
+        // so resetting ideas genuinely restores previously hidden real ideas too!
+        const localIdeaIds = new Set(local.ideas.map((row) => row.id));
+        if (local.briefing && localIdeaIds.size > 0) {
+          const nextFeedback = local.briefing.feedback.filter(
+            (fb) =>
+              !(
+                localIdeaIds.has(fb.itemId) &&
+                (fb.kind === "irrelevant" || fb.kind === "repetitive")
+              ),
+          );
+          const nextSignals = (local.briefing.signals ?? []).filter(
+            (sig) => !localIdeaIds.has(sig.itemId),
+          );
+          if (
+            nextFeedback.length !== local.briefing.feedback.length ||
+            nextSignals.length !== (local.briefing.signals ?? []).length
+          ) {
+            const nextLocal: Conversation = {
+              ...local,
+              sequence: local.sequence + 1,
+              briefing: {
+                ...local.briefing,
+                feedback: nextFeedback,
+                ...(local.briefing.signals !== undefined ? { signals: nextSignals } : {}),
+                updatedAt: nowIso,
+              },
+            };
+            yield* saveLocal(nextLocal, localFile.write);
+          }
+        }
       }
+      yield* Effect.uninterruptible(
+        files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
+      );
+      return;
+    }
+    // Support legacy clients issuing `dismiss` or `briefFeedback` against Getting Started seeds.
+    if (
+      isMainChat &&
+      (change.action === "dismiss" || change.action === "briefFeedback") &&
+      isGettingStartedSeedId(caller.binding.id, threadId, change.itemId)
+    ) {
+      const nextTaste =
+        change.action === "dismiss"
+          ? applyFeedTasteUpdate(taste, { action: "deleteFeedItem", itemId: change.itemId }, nowIso)
+          : applyFeedTasteUpdate(
+              taste,
+              {
+                action: "ideaFeedback",
+                itemId: change.itemId,
+                reason:
+                  change.kind === "repetitive"
+                    ? "too_repetitive"
+                    : change.kind === "later"
+                      ? "not_right_now"
+                      : "not_relevant",
+              },
+              nowIso,
+            );
       yield* Effect.uninterruptible(
         files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
       );
@@ -330,6 +395,10 @@ export const make = Effect.gen(function* () {
         Option.getOrElse(owned, () => emptyTasks),
         nowMs,
       );
+      if (change.action === "briefRead" && isMainChat && visible.ideas.length === 0) {
+        const seeds = buildGettingStartedIdeas(caller.binding.id, threadId);
+        visible = { ...visible, ideas: [...visible.ideas, ...seeds] };
+      }
     }
     const next = changeJournal(local, common, change, nowIso, yield* random.uuidV4(), visible);
     if (!next) return yield* invalid();

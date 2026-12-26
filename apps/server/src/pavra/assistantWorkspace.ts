@@ -249,7 +249,10 @@ export function applyWorkspaceChange(
         | "linkResult"
         | "removeResult"
         | "setWorkerHandoffMode"
-        | "markChatSeen";
+        | "markChatSeen"
+        | "pinChat"
+        | "deleteChat"
+        | "setGoalMeta";
     }
   >,
   now: string,

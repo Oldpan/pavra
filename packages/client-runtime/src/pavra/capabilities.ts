@@ -8,6 +8,7 @@ export type PavraHostConfigSlice =
       | "pavraJournal"
       | "pavraMemory"
       | "pavraProactive"
+      | "pavraMuse"
       | "pavraNode"
       | "pavraMachine"
     >
@@ -28,6 +29,10 @@ export function isPavraProactiveSupported(config: PavraHostConfigSlice): boolean
   return isPavraCoordinatorHost(config) && config?.pavraProactive === true;
 }
 
+export function isPavraMuseSupported(config: PavraHostConfigSlice): boolean {
+  return isPavraCoordinatorHost(config) && config?.pavraMuse === true;
+}
+
 export function pavraHostCapabilities(config: PavraHostConfigSlice) {
   const coordinator = isPavraCoordinatorHost(config);
   return {
@@ -36,5 +41,6 @@ export function pavraHostCapabilities(config: PavraHostConfigSlice) {
     journal: coordinator && config?.pavraJournal === true,
     memory: coordinator && config?.pavraMemory === true,
     proactive: coordinator && config?.pavraProactive === true,
+    muse: coordinator && config?.pavraMuse === true,
   } as const;
 }

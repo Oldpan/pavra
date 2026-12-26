@@ -40,6 +40,8 @@ export const PavraRoutineSpec = Schema.Struct({
   // Optional 2-tier target fields (omitted on legacy r11 routines for wire compatibility).
   projectId: Schema.optionalKey(ProjectId),
   workerName: Schema.optionalKey(PavraWorkerName),
+  // Optional goal link for Muse recurring goal-backed automations (2.16.0-safe).
+  goalId: Schema.optionalKey(routineId),
 });
 export type PavraRoutineSpec = typeof PavraRoutineSpec.Type;
 
@@ -102,7 +104,7 @@ export const PavraRoutineChange = Schema.Union([
     at: IsoDateTime,
   }),
   Schema.Struct({
-    action: Schema.Literals(["pause", "resume", "remove"]),
+    action: Schema.Literals(["pause", "resume", "remove", "runNow"]),
     id: routineId,
   }),
 ]);

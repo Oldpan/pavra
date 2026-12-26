@@ -161,6 +161,12 @@ export function changeJournal(
     }
     case "setFeedBrief":
     case "regenerateFeed":
+    case "feedReaction":
+    case "deleteFeedItem":
+    case "reorderFeed":
+    case "ideaFeedback":
+    case "activateIdea":
+    case "resetIdeas":
       return unchanged;
   }
 }

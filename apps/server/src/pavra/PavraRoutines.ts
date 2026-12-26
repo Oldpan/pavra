@@ -221,6 +221,53 @@ export const make = Effect.gen(function* () {
       return yield* conflict();
     }
     const machines = boundMachinesOf(assistant.network);
+    if (input.change.action === "runNow") {
+      if (caller.archived) {
+        return yield* failed("Restore this conversation before running a routine.");
+      }
+      const target = stored.routines.find(
+        (row) => row.threadId === input.threadId && row.id === input.change.id,
+      );
+      if (!target) {
+        return yield* failed("No matching routine in this conversation.");
+      }
+      const machine = machines.get(target.machineId);
+      if (!machine) {
+        return yield* failed("That member machine is no longer bound.");
+      }
+      const manualRequestId = `routine-manual-${target.id}-${nowMs}`;
+      const runResult = yield* engine
+        .run(target.threadId, {
+          action: "notify",
+          machineId: target.machineId,
+          requestId: manualRequestId,
+          text: target.text,
+          ...(target.projectId !== undefined ? { projectId: target.projectId } : {}),
+          ...(target.workerName !== undefined ? { workerName: target.workerName } : {}),
+          routine: true,
+        })
+        .pipe(Effect.result);
+      const decodedTaskId = Result.isSuccess(runResult)
+        ? yield* decodeNotifyReply(runResult.success.message).pipe(
+            Effect.map((reply) => reply.taskId),
+            Effect.option,
+          )
+        : Option.none<string>();
+      const updated = Option.isSome(decodedTaskId)
+        ? completeRoutineRun(stored, target.threadId, target.id, {
+            run: { at: nowIso, taskId: decodedTaskId.value, outcome: "submitted" },
+            nextAt: target.nextAt,
+            machineName: machine.name,
+            activeTaskId: decodedTaskId.value,
+          })
+        : completeRoutineRun(stored, target.threadId, target.id, {
+            run: { at: nowIso, taskId: null, outcome: "failed" },
+            nextAt: target.nextAt,
+            machineName: machine.name,
+          });
+      yield* commitStore(caller.binding, updated, nowMs);
+      return projectSnapshot(updated, input.threadId, machines);
+    }
     const outcome = applyRoutineChange(
       stored,
       input.threadId,

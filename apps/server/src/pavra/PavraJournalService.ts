@@ -35,9 +35,12 @@ import {
   sharedFile,
   type Conversation,
 } from "./journalStore.ts";
-import { feedBriefFile, projectFeedBrief } from "./feedBriefStore.ts";
+import { feedBriefFile, FEED_REGENERATE_COOLDOWN_MS, projectFeedBrief } from "./feedBriefStore.ts";
+import { applyFeedTasteUpdate, feedTasteFile } from "./feedTasteStore.ts";
 import { changeJournal } from "./journalChanges.ts";
 import { completedExchanges, reconcileSources } from "./journalDigest.ts";
+import { readMemoryPaused } from "./memoryVersioning.ts";
+import { proactiveEditionsStore } from "./proactiveEditions.ts";
 import { changePage, pageProposal, proposePage } from "./spacePage.ts";
 import { makeSchedule } from "./journalSchedule.ts";
 
@@ -112,10 +115,24 @@ export const make = Effect.gen(function* () {
     const localFile = conversationFile(stateDir, caller.binding, threadId);
     const commonFile = sharedFile(stateDir, caller.binding);
     const briefStore = feedBriefFile(stateDir, caller.binding, threadId);
+    const tasteStore = feedTasteFile(stateDir, caller.binding, threadId);
+    const proactiveStore = proactiveEditionsStore(stateDir, caller.binding);
     const local = yield* files(localFile.read);
     const common = yield* files(commonFile.read);
     const brief = yield* files(briefStore.read);
-    return { caller, localFile, commonFile, briefStore, local, common, brief };
+    const taste = yield* files(tasteStore.read);
+    return {
+      caller,
+      localFile,
+      commonFile,
+      briefStore,
+      tasteStore,
+      proactiveStore,
+      local,
+      common,
+      brief,
+      taste,
+    };
   });
 
   const subscribe = (threadId: ThreadId) =>
@@ -123,18 +140,27 @@ export const make = Effect.gen(function* () {
       Stream.mapEffect(([, workspace, owned]) =>
         lock(
           Effect.gen(function* () {
-            const { local, common, brief, caller } = yield* read(threadId);
+            const { local, common, brief, taste, proactiveStore, caller } = yield* read(threadId);
             // A valid side chat can outlive its main thread. A task update can beat the
             // workspace broadcast during rotation, so refresh the stale snapshot once.
             const current =
               workspace.mainThreadId === caller.binding.threadId
                 ? workspace
                 : yield* files(() => store.read(caller.binding));
-            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const now = yield* DateTime.now;
+            const nowMs = DateTime.toEpochMillis(now);
+            const nowIso = DateTime.formatIso(now);
+            const proactiveBudget = yield* files(() => proactiveStore.projectBudget(nowIso));
             return journalView(
               reconcileSources(local, current, owned, nowMs),
               common,
               projectFeedBrief(brief, schedule.isGenerating(threadId)),
+              {
+                taste,
+                isMainChat: threadId === caller.binding.threadId,
+                nowIso,
+                proactiveBudget,
+              },
             );
           }),
         ),
@@ -150,16 +176,24 @@ export const make = Effect.gen(function* () {
     const { threadId, revision, change } = yield* decodeJournal(input).pipe(
       Effect.mapError(invalid),
     );
-    const { caller, localFile, commonFile, briefStore, local, common, brief } =
+    const { caller, localFile, commonFile, briefStore, tasteStore, local, common, brief, taste } =
       yield* read(threadId);
     const projectedBrief = projectFeedBrief(brief, schedule.isGenerating(threadId));
-    if (revision !== journalView(local, common, projectedBrief).revision) return yield* conflict();
+    const isMainChat = threadId === caller.binding.threadId;
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
+    const currentView = journalView(local, common, projectedBrief, {
+      taste,
+      isMainChat,
+      nowIso,
+    });
+    if (revision !== currentView.revision) return yield* conflict();
     if (change.action === "setFeedBrief") {
       const normalized = change.text.trim();
       if (normalized === brief.text) return;
+      const substantialChange =
+        normalized.length >= 15 && Math.abs(normalized.length - brief.text.length) >= 8;
       yield* Effect.uninterruptible(
         files(() =>
           briefStore.write({
@@ -169,10 +203,116 @@ export const make = Effect.gen(function* () {
           }),
         ).pipe(Effect.andThen(notify)),
       );
+      if (substantialChange && local.preferences.autoBriefs) {
+        const paused = yield* files(() => readMemoryPaused(stateDir, caller.binding.id));
+        const lastAttemptMs = brief.lastAttemptAt ? Date.parse(brief.lastAttemptAt) : Number.NaN;
+        const inCooldown =
+          Number.isFinite(lastAttemptMs) && nowMs - lastAttemptMs < FEED_REGENERATE_COOLDOWN_MS;
+        if (!paused && !inCooldown) {
+          yield* schedule.requestRegenerate(threadId);
+        }
+      }
       return;
     }
     if (change.action === "regenerateFeed") {
       yield* schedule.requestRegenerate(threadId);
+      return;
+    }
+    if (
+      change.action === "feedReaction" ||
+      change.action === "deleteFeedItem" ||
+      change.action === "reorderFeed" ||
+      change.action === "ideaFeedback" ||
+      change.action === "activateIdea" ||
+      change.action === "resetIdeas"
+    ) {
+      let nextTaste = taste;
+      if (change.action === "feedReaction") {
+        const targetItem =
+          currentView.feed.find((row) => row.id === change.itemId) ??
+          currentView.ideas.find((row) => row.id === change.itemId);
+        const itemText =
+          isMainChat && targetItem ? `${targetItem.title} ${targetItem.detail}` : undefined;
+        nextTaste = applyFeedTasteUpdate(
+          taste,
+          {
+            action: "feedReaction",
+            itemId: change.itemId,
+            reaction: change.reaction,
+            ...(itemText ? { itemText } : {}),
+          },
+          nowIso,
+        );
+      } else if (change.action === "deleteFeedItem") {
+        nextTaste = applyFeedTasteUpdate(
+          taste,
+          { action: "deleteFeedItem", itemId: change.itemId },
+          nowIso,
+        );
+        // Also remove from local.feed / local.ideas and mark ignored so deleted items never reappear.
+        const inLocal =
+          local.feed.some((row) => row.id === change.itemId) ||
+          local.ideas.some((row) => row.id === change.itemId);
+        if (inLocal) {
+          const nextLocal: Conversation = {
+            ...local,
+            sequence: local.sequence + 1,
+            feed: local.feed.filter((row) => row.id !== change.itemId),
+            ideas: local.ideas.filter((row) => row.id !== change.itemId),
+            reminders: local.reminders.filter((id) => id !== change.itemId),
+            ignored: [
+              change.itemId,
+              ...local.ignored.filter((id) => id !== change.itemId),
+            ].slice(0, 256),
+          };
+          yield* saveLocal(nextLocal, localFile.write);
+        }
+      } else if (change.action === "reorderFeed") {
+        nextTaste = applyFeedTasteUpdate(
+          taste,
+          { action: "reorderFeed", itemIds: change.itemIds },
+          nowIso,
+        );
+      } else if (change.action === "ideaFeedback") {
+        nextTaste = applyFeedTasteUpdate(
+          taste,
+          {
+            action: "ideaFeedback",
+            itemId: change.itemId,
+            reason: change.reason,
+            ...(change.note !== undefined ? { note: change.note } : {}),
+          },
+          nowIso,
+        );
+        if (
+          (change.reason === "not_relevant" || change.reason === "too_repetitive") &&
+          local.ideas.some((row) => row.id === change.itemId)
+        ) {
+          const mapped = change.reason === "not_relevant" ? "irrelevant" : "repetitive";
+          const next = changeJournal(
+            local,
+            common,
+            { action: "briefFeedback", itemId: change.itemId, kind: mapped },
+            nowIso,
+            yield* random.uuidV4(),
+            local,
+          );
+          if (next && next.local !== local) {
+            yield* saveLocal(next.local, localFile.write);
+          }
+        }
+      } else if (change.action === "activateIdea") {
+        nextTaste = applyFeedTasteUpdate(
+          taste,
+          { action: "activateIdea", itemId: change.itemId, target: change.target },
+          nowIso,
+        );
+      } else if (change.action === "resetIdeas") {
+        nextTaste = applyFeedTasteUpdate(taste, { action: "resetIdeas" }, nowIso);
+      }
+      yield* Effect.uninterruptible(
+        files(() => tasteStore.write(nextTaste)).pipe(Effect.andThen(notify)),
+      );
       return;
     }
     let visible = local;

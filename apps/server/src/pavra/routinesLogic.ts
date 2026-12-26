@@ -109,8 +109,8 @@ function routineSpecFingerprint(spec: PavraRoutineSpec) {
     spec.schedule.startAt,
     spec.schedule.timeZone,
     spec.schedule.repeat,
-    ...(spec.projectId !== undefined || spec.workerName !== undefined
-      ? [spec.projectId ?? "", spec.workerName ?? ""]
+    ...(spec.projectId !== undefined || spec.workerName !== undefined || spec.goalId !== undefined
+      ? [spec.projectId ?? "", spec.workerName ?? "", ...(spec.goalId ? [spec.goalId] : [])]
       : []),
   );
 }
@@ -168,6 +168,7 @@ export function projectSnapshot(
         schedule: row.schedule,
         ...(row.projectId !== undefined ? { projectId: row.projectId } : {}),
         ...(row.workerName !== undefined ? { workerName: row.workerName } : {}),
+        ...(row.goalId !== undefined ? { goalId: row.goalId } : {}),
         nextAt: row.nextAt,
         paused: row.paused,
         runs: row.runs,
@@ -268,6 +269,7 @@ export function proposeRoutine(
     schedule: input.schedule,
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
     ...(input.workerName !== undefined ? { workerName: input.workerName } : {}),
+    ...(input.goalId !== undefined ? { goalId: input.goalId } : {}),
     createdAt: nowIso,
   };
   return {
@@ -319,6 +321,7 @@ export function applyRoutineChange(
       existing.text === change.text &&
       existing.projectId === change.projectId &&
       existing.workerName === change.workerName &&
+      existing.goalId === change.goalId &&
       sameSchedule(existing.schedule, change.schedule) &&
       existing.nextAt === change.schedule.startAt
     ) {
@@ -348,6 +351,7 @@ export function applyRoutineChange(
       schedule: change.schedule,
       ...(change.projectId !== undefined ? { projectId: change.projectId } : {}),
       ...(change.workerName !== undefined ? { workerName: change.workerName } : {}),
+      ...(change.goalId !== undefined ? { goalId: change.goalId } : {}),
       nextAt: change.schedule.startAt,
       paused: false,
       runs: existing?.runs ?? [],
@@ -443,6 +447,7 @@ export function applyRoutineChange(
       schedule: entry.proposal.schedule,
       ...(entry.proposal.projectId !== undefined ? { projectId: entry.proposal.projectId } : {}),
       ...(entry.proposal.workerName !== undefined ? { workerName: entry.proposal.workerName } : {}),
+      ...(entry.proposal.goalId !== undefined ? { goalId: entry.proposal.goalId } : {}),
       nextAt: entry.proposal.schedule.startAt,
       paused: false,
       runs: [],
@@ -504,6 +509,10 @@ export function applyRoutineChange(
         ),
       },
     };
+  }
+
+  if (change.action === "runNow") {
+    return { ok: true, changed: false, next: stored };
   }
 
   if (change.action === "pause") {

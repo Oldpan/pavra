@@ -7,6 +7,8 @@ import { briefingForChat } from "./briefing.ts";
 import { workspaceMatchesThread } from "./workspace.ts";
 
 export interface AssistantTabBadges {
+  readonly chat: boolean;
+  readonly chatUnreadCount: number;
   readonly feed: boolean;
   readonly ideas: boolean;
   readonly goals: boolean;
@@ -16,24 +18,43 @@ export function computeAssistantTabBadges(input: {
   readonly workspace: PavraWorkspace | null;
   readonly journal: PavraJournal | null;
   readonly threadId: ThreadId;
+  readonly activeTab?: string | undefined;
   readonly nowMs?: number;
 }): AssistantTabBadges {
   const { workspace, journal, threadId } = input;
   const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
 
+  let chatUnreadCount = 0;
+  if (workspace && workspaceMatchesThread(workspace, threadId)) {
+    const viewingChat = input.activeTab === undefined || input.activeTab === "chat";
+    if (
+      workspace.mainUnreadCount &&
+      (!viewingChat || threadId !== workspace.mainThreadId)
+    ) {
+      chatUnreadCount += workspace.mainUnreadCount;
+    }
+    for (const chat of workspace.chats) {
+      if (chat.archived || !chat.unread) continue;
+      if (viewingChat && chat.threadId === threadId) continue;
+      chatUnreadCount += chat.unreadCount ?? 1;
+    }
+  }
+  chatUnreadCount = Math.min(99, chatUnreadCount);
+  const chat = chatUnreadCount > 0;
+
   let feed = false;
   let ideas = false;
   if (journal && journal.threadId === threadId) {
     const view = briefingForChat(journal, nowMs, threadId);
-    feed = view.feed.some((item) => view.unread.has(item.id));
-    ideas = view.ideas.some((item) => view.unread.has(item.id));
+    feed = view.feed.some((item) => item.origin !== "onboarding" && view.unread.has(item.id));
+    ideas = view.ideas.some((item) => item.origin !== "onboarding" && view.unread.has(item.id));
   }
 
   let goals = false;
   if (
     workspace &&
     workspaceMatchesThread(workspace, threadId) &&
-    !workspace.chats.some((chat) => chat.threadId === threadId && chat.archived)
+    !workspace.chats.some((c) => c.threadId === threadId && c.archived)
   ) {
     const dueReminder = workspace.goals.some(
       (goal) =>
@@ -45,5 +66,5 @@ export function computeAssistantTabBadges(input: {
     goals = dueReminder || activeWatchAlert;
   }
 
-  return { feed, ideas, goals };
+  return { chat, chatUnreadCount, feed, ideas, goals };
 }

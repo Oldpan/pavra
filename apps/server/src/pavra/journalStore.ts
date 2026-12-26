@@ -2,7 +2,12 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { type PavraFeedBrief, PavraJournal, PavraSpacePage } from "@t3tools/contracts/pavraJournal";
+import {
+  type PavraFeedBrief,
+  PavraJournal,
+  type PavraProactiveBudget,
+  PavraSpacePage,
+} from "@t3tools/contracts/pavraJournal";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
 import * as Schema from "effect/Schema";
 import {
@@ -16,6 +21,7 @@ import {
 } from "./assistantHome.ts";
 import { sideChatThreadId, type StoredWorkspace } from "./assistantWorkspace.ts";
 import { projectBriefing, validStoredBriefing } from "./briefing.ts";
+import { projectMuseFeedAndIdeas, type StoredFeedTaste } from "./feedTasteStore.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const id = Schema.String.check(Schema.isUUID());
@@ -272,7 +278,25 @@ export function journalView(
   local: Conversation,
   common: Shared,
   feedBrief?: PavraFeedBrief,
+  options?: {
+    readonly taste?: StoredFeedTaste | undefined;
+    readonly isMainChat?: boolean | undefined;
+    readonly nowIso?: string | undefined;
+    readonly proactiveBudget?: PavraProactiveBudget | undefined;
+  },
 ): PavraJournal {
+  const projected = options?.taste
+    ? projectMuseFeedAndIdeas({
+        bindingId: local.bindingId,
+        threadId: local.threadId,
+        feed: local.feed,
+        ideas: local.ideas,
+        taste: options.taste,
+        ignored: local.ignored,
+        isMainChat: options.isMainChat ?? false,
+        nowIso: options.nowIso ?? new Date().toISOString(),
+      })
+    : { feed: local.feed, ideas: local.ideas };
   return {
     threadId: local.threadId,
     revision: taskKey(
@@ -281,6 +305,7 @@ export function journalView(
       String(local.sequence),
       String(common.sequence),
       ...(feedBrief?.updatedAt ? [feedBrief.updatedAt] : []),
+      ...(options?.taste && options.taste.sequence > 0 ? [`taste:${options.taste.sequence}`] : []),
     ),
     preferences: local.preferences,
     notes: local.notes,
@@ -288,10 +313,11 @@ export function journalView(
     topics: local.topics.map((topic) =>
       local.refresh.includes(topic.id) ? { ...topic, refreshing: true as const } : topic,
     ),
-    feed: local.feed,
-    ideas: local.ideas,
-    reminders: local.reminders,
+    feed: projected.feed,
+    ideas: projected.ideas,
+    reminders: local.reminders.filter((id) => projected.feed.some((item) => item.id === id)),
     briefing: projectBriefing(local),
     ...(feedBrief ? { feedBrief } : {}),
+    ...(options?.proactiveBudget ? { proactiveBudget: options.proactiveBudget } : {}),
   };
 }

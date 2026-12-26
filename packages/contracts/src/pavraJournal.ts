@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
   PAVRA_BRIEF_FEEDBACK_MAX,
   PAVRA_BRIEF_FOCUS_CHARS,
@@ -82,8 +82,43 @@ export const PavraJournalItem = Schema.Struct({
       publishedAt: IsoDateTime,
     }),
   ]),
+  // Additive Muse 16.1 Feed & Ideas projection fields (omitted on disk / 2.16.0-safe).
+  kicker: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(80))),
+  category: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(40))),
+  emoji: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(16))),
+  whyDidISeeThis: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(280))),
+  actBy: Schema.optionalKey(IsoDateTime),
+  loved: Schema.optionalKey(Schema.Boolean),
+  origin: Schema.optionalKey(
+    Schema.Literals(["onboarding", "edition", "conversation", "news", "task"]),
+  ),
+  editionKind: Schema.optionalKey(Schema.Literals(["morning", "midday", "evening", "adhoc"])),
+  domain: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(40))),
+  lane: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(40))),
+  featured: Schema.optionalKey(Schema.Boolean),
+  collectionTitle: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(120))),
+  collectionSubtitle: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  activationStatus: Schema.optionalKey(Schema.Literals(["idle", "activated", "dismissed"])),
 });
 export type PavraJournalItem = typeof PavraJournalItem.Type;
+
+export const PavraIdeaFeedbackReason = Schema.Literals([
+  "not_relevant",
+  "too_repetitive",
+  "too_specific",
+  "dont_like",
+  "just_hide",
+]);
+export type PavraIdeaFeedbackReason = typeof PavraIdeaFeedbackReason.Type;
+
+export const PavraProactiveBudget = Schema.Struct({
+  dailyEditionsUsed: NonNegativeInt,
+  dailyEditionsMax: NonNegativeInt,
+  urgentEditionsMax: NonNegativeInt,
+  quietHoursLabel: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(80))),
+  lastEditionAt: Schema.NullOr(IsoDateTime),
+});
+export type PavraProactiveBudget = typeof PavraProactiveBudget.Type;
 const briefFocus = Schema.String.check(
   Schema.isMaxLength(PAVRA_BRIEF_FOCUS_CHARS),
   Schema.isPattern(PAVRA_BRIEF_FOCUS_PATTERN),
@@ -187,6 +222,7 @@ export const PavraJournal = Schema.Struct({
   reminders: Schema.Array(key).check(Schema.isMaxLength(24)),
   briefing: Schema.optionalKey(PavraJournalBriefing),
   feedBrief: Schema.optionalKey(PavraFeedBrief),
+  proactiveBudget: Schema.optionalKey(PavraProactiveBudget),
 });
 export type PavraJournal = typeof PavraJournal.Type;
 export const PavraJournalChange = Schema.Union([
@@ -220,6 +256,33 @@ export const PavraJournalChange = Schema.Union([
   }),
   Schema.Struct({
     action: Schema.Literal("regenerateFeed"),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("feedReaction"),
+    itemId: key,
+    reaction: Schema.Literals(["love", "none"]),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("deleteFeedItem"),
+    itemId: key,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("reorderFeed"),
+    itemIds: Schema.Array(key).check(Schema.isMinLength(1), Schema.isMaxLength(24)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("ideaFeedback"),
+    itemId: key,
+    reason: PavraIdeaFeedbackReason,
+    note: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(500))),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("activateIdea"),
+    itemId: key,
+    target: Schema.Literals(["chat", "goal", "space"]),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("resetIdeas"),
   }),
 ]);
 export type PavraJournalChange = typeof PavraJournalChange.Type;

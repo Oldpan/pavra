@@ -35,6 +35,7 @@ import type { M } from "gt-i18n";
 import { THREAD_STATUS_TEXT } from "../state/threadActivityAnnouncement.ts";
 import { resolveThreadListStatus, type ThreadListStatusInput } from "../state/threadStatus.ts";
 import { sameReminder } from "./goalTracking.ts";
+import type { GoalStarterId } from "./goalStarters.ts";
 export {
   canScheduleGoal,
   canReorderGoals,
@@ -69,6 +70,7 @@ export interface AssistantSession {
   readonly deliveriesSupported?: boolean;
   readonly proactiveSupported?: boolean;
   readonly memorySupported?: boolean;
+  readonly museSupported?: boolean;
   /** Open the separate work review. No work is sent from a draft. */
   readonly openWork?: (draft?: WorkDraft) => void;
   readonly openGoal?: (id: string) => void;
@@ -574,8 +576,34 @@ export type WorkspaceEditor =
       readonly parent?: AssistantGoal;
       readonly activity?: AssistantActivity;
       readonly newsDraft?: Pick<AssistantGoal, "title" | "detail">;
+      readonly starterId?: GoalStarterId;
       readonly spaceId?: string;
     };
+
+export function partitionedSidebarChats(chats: readonly AssistantChat[]): {
+  readonly pinned: readonly AssistantChat[];
+  readonly active: readonly AssistantChat[];
+  readonly archived: readonly AssistantChat[];
+} {
+  const pinned: AssistantChat[] = [];
+  const active: AssistantChat[] = [];
+  const archived: AssistantChat[] = [];
+  for (const chat of chats) {
+    if (chat.archived) {
+      archived.push(chat);
+    } else if (chat.pinned) {
+      pinned.push(chat);
+    } else {
+      active.push(chat);
+    }
+  }
+  const activityMs = (chat: AssistantChat) =>
+    Date.parse(chat.lastActivityAt ?? chat.updatedAt) || 0;
+  pinned.sort((a, b) => (a.pinOrder ?? 9999) - (b.pinOrder ?? 9999) || activityMs(b) - activityMs(a));
+  active.sort((a, b) => activityMs(b) - activityMs(a));
+  archived.sort((a, b) => activityMs(b) - activityMs(a));
+  return { pinned, active, archived };
+}
 
 // A background save can advance the revision without changing the open editor's target.
 export function workspaceEditConflict(
@@ -713,7 +741,11 @@ function canReplayChange(
     case "setWorkerHandoffMode":
       return before.workerHandoffMode === after.workerHandoffMode;
     case "markChatSeen":
+    case "pinChat":
+    case "setGoalMeta":
       return true;
+    case "deleteChat":
+      return false;
   }
 }
 

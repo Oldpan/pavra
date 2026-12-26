@@ -87,8 +87,10 @@ import {
 import { decidePlan, listPlans, proposePlan } from "./goalPlans.ts";
 import * as PavraPlanning from "./PavraPlanning.ts";
 import { markGoalsDue, projectGoals, retainGoalReminders } from "./goalTracking.ts";
-import { editorChat, editorId, pageFile, type Page, type Space } from "./journalStore.ts";
+import { conversationFile, editorChat, editorId, pageFile, type Page, type Space } from "./journalStore.ts";
+import { chatPinStore } from "./chatPinStore.ts";
 import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSeenStore.ts";
+import { goalMetaStore } from "./goalMetaStore.ts";
 import { memoryVersionStore } from "./memoryVersioning.ts";
 import { readNetwork, type PavraNetwork } from "./network.ts";
 import { taskHandoffStore } from "./taskHandoffStore.ts";
@@ -235,6 +237,8 @@ export const make = Effect.gen(function* () {
   const network = yield* Effect.promise(() => readNetwork(config.stateDir));
   const workspaceStore = assistantWorkspaceStore(config.stateDir);
   const seenStore = chatSeenStore(config.stateDir);
+  const pinStore = chatPinStore(config.stateDir);
+  const goalMeta = goalMetaStore(config.stateDir);
   const handoffStore = taskHandoffStore(config.stateDir);
   const goalHint = DueHint.make();
   const workspaceChanges = yield* PubSub.sliding<WorkspaceBroadcast>(64);
@@ -761,10 +765,47 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  const countUnreadAssistantMessages = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    baselineIso: string | undefined,
+  ) {
+    if (typeof threads.getTimelinePage !== "function") return 1;
+    const baselineMs = baselineIso ? Date.parse(baselineIso) : Number.NaN;
+    const page = yield* Effect.suspend(() =>
+      threads.getTimelinePage(threadId, {
+        view: "messages",
+        limit: 40,
+        beforePosition: Number.POSITIVE_INFINITY,
+      }),
+    ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (!page) return 1;
+    let count = 0;
+    for (const row of page.items) {
+      const item = row.item;
+      if (
+        row.visibility !== "local" ||
+        row.sourceThreadId !== threadId ||
+        item.threadId !== threadId ||
+        item.type !== "assistant_message" ||
+        item.streaming ||
+        item.status !== "completed" ||
+        item.phase === "commentary" ||
+        item.phase === "partial_answer"
+      ) {
+        continue;
+      }
+      const msgMs = DateTime.toEpochMillis(item.updatedAt);
+      if (!Number.isFinite(baselineMs) || msgMs > baselineMs) {
+        count += 1;
+      }
+    }
+    return Math.max(1, Math.min(99, count));
+  });
+
   const projectWorkspace = Effect.fnUntraced(function* (binding: Binding, stored: StoredWorkspace) {
     const shells = yield* visibleSideChatShells(binding, stored);
     const visible = new Set(shells.keys());
-    const [seenState, handoffState] = yield* Effect.all([
+    const [seenState, handoffState, pinState, goalMetaState, mainShell] = yield* Effect.all([
       Effect.tryPromise({
         try: () => seenStore.read(binding.id),
         catch: () => null,
@@ -773,15 +814,123 @@ export const make = Effect.gen(function* () {
         try: () => handoffStore.read(binding.id),
         catch: () => null,
       }).pipe(Effect.orElseSucceed(() => null)),
+      Effect.tryPromise({
+        try: () => pinStore.read(binding.id),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null)),
+      Effect.tryPromise({
+        try: () => goalMeta.read(binding.id),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null)),
+      threads.getThreadShell(binding.threadId).pipe(Effect.orElseSucceed(() => null)),
     ]);
     const seenMap = seenState ? buildChatSeenMap(seenState) : new Map<ThreadId, string>();
+    const deletedSet = new Set(pinState?.deletedThreadIds ?? []);
+    const pinIndex = new Map((pinState?.pinnedThreadIds ?? []).map((id, idx) => [id, idx]));
+    const metaByGoalId = new Map((goalMetaState?.entries ?? []).map((e) => [e.goalId, e]));
     const editors = new Map(
       stored.spaces.map((space) => [space.id, sideChatThreadId(editorId(binding, space))]),
     );
+
+    // Compute real main-chat unread count only when seenAt is recorded and a newer assistant reply exists.
+    let mainUnreadCount: number | undefined;
+    const mainSeenAt = seenMap.get(binding.threadId);
+    if (mainSeenAt && mainShell) {
+      const mainRunMs = mainShell.latestRunCompletedAt
+        ? DateTime.toEpochMillis(mainShell.latestRunCompletedAt)
+        : 0;
+      const mainMsgMs = mainShell.latestVisibleMessage?.updatedAt
+        ? DateTime.toEpochMillis(mainShell.latestVisibleMessage.updatedAt)
+        : 0;
+      const mainLatestMs = Math.max(mainRunMs, mainMsgMs);
+      const mainLatestIso =
+        mainLatestMs > 0 ? DateTime.formatIso(DateTime.makeUnsafe(mainLatestMs)) : null;
+      const mainUnreadState = computeSideChatUnread({
+        archived: false,
+        chatUpdatedAt: mainSeenAt,
+        seenAt: mainSeenAt,
+        latestActivityAt: mainLatestIso,
+        latestMessageRole:
+          mainShell.latestVisibleMessage?.role === "user"
+            ? "user"
+            : mainShell.latestVisibleMessage?.role === "assistant"
+              ? "assistant"
+              : null,
+      });
+      if (mainUnreadState.unread) {
+        mainUnreadCount = yield* countUnreadAssistantMessages(binding.threadId, mainSeenAt);
+      }
+    }
+
+    const projectedChats: Array<PavraWorkspace["chats"][number]> = [];
+    for (const chat of stored.chats) {
+      if (!visible.has(chat.threadId) || deletedSet.has(chat.threadId)) continue;
+      const { threadId, spaceId, title, archived, updatedAt } = chat;
+      const shell = shells.get(threadId);
+      const runCompletedAt = shell?.latestRunCompletedAt
+        ? DateTime.toEpochMillis(shell.latestRunCompletedAt)
+        : 0;
+      const visibleMsgAt = shell?.latestVisibleMessage?.updatedAt
+        ? DateTime.toEpochMillis(shell.latestVisibleMessage.updatedAt)
+        : 0;
+      const latestMs = Math.max(runCompletedAt, visibleMsgAt);
+      const latestActivityAt =
+        latestMs > 0 ? DateTime.formatIso(DateTime.makeUnsafe(latestMs)) : null;
+      const seenAt = seenMap.get(threadId);
+      const unreadState = computeSideChatUnread({
+        archived,
+        chatUpdatedAt: updatedAt,
+        seenAt,
+        latestActivityAt,
+        latestMessageRole:
+          shell?.latestVisibleMessage?.role === "user"
+            ? "user"
+            : shell?.latestVisibleMessage?.role === "assistant"
+              ? "assistant"
+              : null,
+      });
+      const unreadCount = unreadState.unread
+        ? yield* countUnreadAssistantMessages(threadId, seenAt ?? updatedAt)
+        : undefined;
+      const pOrder = pinIndex.get(threadId);
+      projectedChats.push({
+        threadId,
+        spaceId,
+        title,
+        archived,
+        updatedAt,
+        ...(spaceId && editors.get(spaceId) === threadId ? { pageEditor: true as const } : {}),
+        ...(pOrder !== undefined ? { pinned: true as const, pinOrder: pOrder } : {}),
+        ...(unreadState.unread && unreadCount !== undefined
+          ? { unread: true as const, unreadCount }
+          : {}),
+        ...(unreadState.lastActivityAt ? { lastActivityAt: unreadState.lastActivityAt } : {}),
+      });
+    }
+
+    const retainedGoals = retainGoalReminders(stored.goals, binding.threadId, visible).map(
+      (goal) => {
+        const meta = metaByGoalId.get(goal.id);
+        const origin = meta?.origin ?? (goal.suggested ? "assistant_tracking" : "user_goal");
+        const status = meta?.status ?? (goal.completed ? "completed" : "active");
+        const completedAt = goal.completed ? (meta?.completedAt ?? goal.updatedAt) : undefined;
+        const lastEventAt = meta?.lastEventAt ?? goal.updatedAt;
+        return {
+          ...goal,
+          origin,
+          status,
+          ...(meta?.category ? { category: meta.category } : {}),
+          ...(completedAt ? { completedAt } : {}),
+          lastEventAt,
+        };
+      },
+    );
+
     const workspace: PavraWorkspace = {
       version: stored.version,
       revision: stored.revision,
       mainThreadId: binding.threadId,
+      ...(mainUnreadCount !== undefined ? { mainUnreadCount } : {}),
       goalTracking: true,
       goalReorder: true,
       ...(handoffState ? { workerHandoffMode: handoffState.defaultHandoffMode } : {}),
@@ -794,43 +943,8 @@ export const make = Effect.gen(function* () {
         projectId,
         updatedAt,
       })),
-      chats: stored.chats
-        .filter((chat) => visible.has(chat.threadId))
-        .map(({ threadId, spaceId, title, archived, updatedAt }) => {
-          const shell = shells.get(threadId);
-          const runCompletedAt = shell?.latestRunCompletedAt
-            ? DateTime.toEpochMillis(shell.latestRunCompletedAt)
-            : 0;
-          const visibleMsgAt = shell?.latestVisibleMessage?.updatedAt
-            ? DateTime.toEpochMillis(shell.latestVisibleMessage.updatedAt)
-            : 0;
-          const latestMs = Math.max(runCompletedAt, visibleMsgAt);
-          const latestActivityAt =
-            latestMs > 0 ? DateTime.formatIso(DateTime.makeUnsafe(latestMs)) : null;
-          const unreadState = computeSideChatUnread({
-            archived,
-            chatUpdatedAt: updatedAt,
-            seenAt: seenMap.get(threadId),
-            latestActivityAt,
-            latestMessageRole:
-              shell?.latestVisibleMessage?.role === "user"
-                ? "user"
-                : shell?.latestVisibleMessage?.role === "assistant"
-                  ? "assistant"
-                  : null,
-          });
-          return {
-            threadId,
-            spaceId,
-            title,
-            archived,
-            updatedAt,
-            ...(spaceId && editors.get(spaceId) === threadId ? { pageEditor: true as const } : {}),
-            ...(unreadState.unread ? { unread: true as const, unreadCount: 1 } : {}),
-            ...(unreadState.lastActivityAt ? { lastActivityAt: unreadState.lastActivityAt } : {}),
-          };
-        }),
-      goals: retainGoalReminders(stored.goals, binding.threadId, visible),
+      chats: projectedChats,
+      goals: retainedGoals,
       saved: stored.saved,
     };
     return workspace;
@@ -841,8 +955,12 @@ export const make = Effect.gen(function* () {
     stored: StoredWorkspace,
     threadId: ThreadId,
   ): PavraWorkspace => {
+    const baseGoals = workspace.goals.map(
+      ({ origin: _o, status: _s, category: _c, completedAt: _ca, lastEventAt: _le, ...base }) =>
+        base,
+    );
     const { activity, suggestions } = projectActivity(
-      { ...stored, goals: workspace.goals },
+      { ...stored, goals: baseGoals },
       threadId,
     );
     return {
@@ -1069,6 +1187,72 @@ export const make = Effect.gen(function* () {
 
       if (change.action === "setWorkerHandoffMode") {
         yield* files(() => handoffStore.setDefaultMode(binding.id, change.mode));
+        yield* publishWorkspace(binding, current);
+        return;
+      }
+
+      if (change.action === "pinChat") {
+        if (!(yield* isValidRegisteredSideChat(binding, current, change.targetThreadId))) {
+          return yield* failed("Only active side chats can be pinned.");
+        }
+        const changed = yield* files(() =>
+          pinStore.pinChat(
+            binding.id,
+            change.targetThreadId,
+            change.pinned,
+            change.beforeThreadId,
+          ),
+        );
+        if (changed) yield* publishWorkspace(binding, current);
+        return;
+      }
+
+      if (change.action === "deleteChat") {
+        if (change.targetThreadId === binding.threadId) {
+          return yield* failed("The main assistant conversation cannot be deleted.");
+        }
+        const registered = current.chats.find(
+          (entry) => entry.threadId === change.targetThreadId,
+        );
+        if (!registered) {
+          return yield* failed("Unknown workspace side chat.");
+        }
+        const assignedSpace = current.spaces.find((space) => space.id === registered.spaceId);
+        if (
+          assignedSpace &&
+          registered.threadId === sideChatThreadId(editorId(binding, assignedSpace))
+        ) {
+          return yield* failed("A space's dedicated editor chat cannot be deleted separately.");
+        }
+        yield* files(() => pinStore.markDeleted(binding.id, change.targetThreadId));
+        yield* files(() => conversationFile(config.stateDir, binding, change.targetThreadId).remove()).pipe(
+          Effect.ignore,
+        );
+        const nextStored: StoredWorkspace = {
+          ...current,
+          revision: current.revision + 1,
+          chats: current.chats.filter((entry) => entry.threadId !== change.targetThreadId),
+          reactions: current.reactions.filter(
+            (row) => row.source.threadId !== change.targetThreadId,
+          ),
+        };
+        return yield* commitWorkspace(binding, nextStored);
+      }
+
+      if (change.action === "setGoalMeta") {
+        const target = current.goals.find((row) => row.id === change.id);
+        if (!target) {
+          return yield* failed("Choose an existing goal.");
+        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* files(() =>
+          goalMeta.upsert(binding.id, change.id, {
+            ...(change.origin !== undefined ? { origin: change.origin } : {}),
+            ...(change.status !== undefined ? { status: change.status } : {}),
+            ...(change.category !== undefined ? { category: change.category } : {}),
+            lastEventAt: nowIso,
+          }),
+        );
         yield* publishWorkspace(binding, current);
         return;
       }
@@ -1321,6 +1505,24 @@ export const make = Effect.gen(function* () {
           }
 
           yield* commitWorkspace(binding, outcome.next);
+          if (change.action === "goal" || change.action === "planGoal") {
+            const prevGoal = current.goals.find((entry) => entry.id === change.id);
+            const completedTransition =
+              change.completed && !prevGoal?.completed
+                ? now
+                : !change.completed && prevGoal?.completed
+                  ? null
+                  : undefined;
+            yield* files(() =>
+              goalMeta.upsert(binding.id, change.id, {
+                ...(completedTransition !== undefined ? { completedAt: completedTransition } : {}),
+                status: change.completed ? "completed" : "active",
+                lastEventAt: now,
+              }),
+            ).pipe(Effect.ignore);
+          } else if (change.action === "removeGoal") {
+            yield* files(() => goalMeta.remove(binding.id, change.id)).pipe(Effect.ignore);
+          }
           if (change.action === "removeSpace") {
             const removed = current.spaces.find((entry) => entry.id === change.id);
             if (removed) yield* files(pageFile(config.stateDir, binding, removed).remove);

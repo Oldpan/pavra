@@ -210,10 +210,18 @@ const saved = {
 // A reaction is scoped to its own chat and carries no excerpt.
 const reaction = { source: messageSource, reaction: PavraReaction };
 
+export const PavraGoalOrigin = Schema.Literals(["user_goal", "assistant_tracking"]);
+export type PavraGoalOrigin = typeof PavraGoalOrigin.Type;
+export const PavraGoalStatus = Schema.Literals(["active", "paused", "completed", "archived"]);
+export type PavraGoalStatus = typeof PavraGoalStatus.Type;
+
 export const PavraWorkspace = Schema.Struct({
   version: Schema.Literal(1),
   revision,
   mainThreadId: ThreadId,
+  mainUnreadCount: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 99 })),
+  ),
   goalTracking: Schema.optionalKey(Schema.Literal(true)),
   goalReorder: Schema.optionalKey(Schema.Literal(true)),
   workerHandoffMode: Schema.optionalKey(PavraWorkerHandoffMode),
@@ -234,6 +242,8 @@ export const PavraWorkspace = Schema.Struct({
       updatedAt: IsoDateTime,
       // Projected by the server only. There is no corresponding flag in a client edit.
       pageEditor: Schema.optionalKey(Schema.Literal(true)),
+      pinned: Schema.optionalKey(Schema.Literal(true)),
+      pinOrder: Schema.optionalKey(revision),
       unread: Schema.optionalKey(Schema.Literal(true)),
       unreadCount: Schema.optionalKey(
         Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 99 })),
@@ -250,6 +260,12 @@ export const PavraWorkspace = Schema.Struct({
       followUp: Schema.optionalKey(followUp),
       // Projected in other conversations instead of the owner and reminder details.
       followUpElsewhere: Schema.optionalKey(Schema.Literal(true)),
+      // Additive Muse goal taxonomy & timeline metadata (stored in sidecar, 2.16.0-safe).
+      origin: Schema.optionalKey(PavraGoalOrigin),
+      status: Schema.optionalKey(PavraGoalStatus),
+      category: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(40))),
+      completedAt: Schema.optionalKey(IsoDateTime),
+      lastEventAt: Schema.optionalKey(IsoDateTime),
     }),
   ).check(Schema.isMaxLength(PAVRA_WORKSPACE_LIMITS.goals)),
   saved: Schema.Array(Schema.Struct({ ...saved, updatedAt: IsoDateTime })).check(
@@ -365,6 +381,23 @@ export const PavraWorkspaceChange = Schema.Union([
     action: Schema.Literal("markChatSeen"),
     targetThreadId: ThreadId,
     seenAt: Schema.optionalKey(IsoDateTime),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("pinChat"),
+    targetThreadId: ThreadId,
+    pinned: Schema.Boolean,
+    beforeThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("deleteChat"),
+    targetThreadId: ThreadId,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("setGoalMeta"),
+    id,
+    origin: Schema.optionalKey(PavraGoalOrigin),
+    status: Schema.optionalKey(PavraGoalStatus),
+    category: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(40)))),
   }),
 ]);
 export type PavraWorkspaceChange = typeof PavraWorkspaceChange.Type;

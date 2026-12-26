@@ -72,7 +72,7 @@ describe("computeAssistantTabBadges", () => {
         threadId: MAIN,
         nowMs,
       }),
-    ).toEqual({ feed: true, ideas: true, goals: false });
+    ).toEqual({ chat: false, chatUnreadCount: 0, feed: true, ideas: true, goals: false });
 
     expect(
       computeAssistantTabBadges({
@@ -94,7 +94,47 @@ describe("computeAssistantTabBadges", () => {
         threadId: MAIN,
         nowMs,
       }),
-    ).toEqual({ feed: false, ideas: false, goals: false });
+    ).toEqual({ chat: false, chatUnreadCount: 0, feed: false, ideas: false, goals: false });
+  });
+
+  it("flags chat unread badge for unread side chats and main chat when on another tab, and ignores onboarding seeds", () => {
+    const ws: PavraWorkspace = {
+      ...baseWorkspace(),
+      mainUnreadCount: 2,
+      chats: [
+        {
+          threadId: OTHER,
+          title: "Side chat",
+          spaceId: null,
+          archived: false,
+          updatedAt: "2026-12-19T08:00:00.000Z",
+          unread: true,
+          unreadCount: 3,
+        },
+      ],
+    };
+    // Viewing Chat on MAIN -> counts OTHER's 3 unread messages (not MAIN's own)
+    expect(
+      computeAssistantTabBadges({
+        workspace: ws,
+        journal: baseJournal({
+          feed: [],
+          ideas: [{ ...journalItem("seed1"), origin: "onboarding" }],
+        }),
+        threadId: MAIN,
+        activeTab: "chat",
+      }),
+    ).toEqual({ chat: true, chatUnreadCount: 3, feed: false, ideas: false, goals: false });
+
+    // Viewing Feed tab -> counts BOTH MAIN (2) + OTHER (3) = 5!
+    expect(
+      computeAssistantTabBadges({
+        workspace: ws,
+        journal: null,
+        threadId: MAIN,
+        activeTab: "feed",
+      }),
+    ).toEqual({ chat: true, chatUnreadCount: 5, feed: false, ideas: false, goals: false });
   });
 
   it("flags goals badge for due reminders or active watch alerts and stays quiet for mismatched threads", () => {
@@ -122,6 +162,8 @@ describe("computeAssistantTabBadges", () => {
     };
 
     expect(computeAssistantTabBadges({ workspace: ws, journal: null, threadId: MAIN })).toEqual({
+      chat: false,
+      chatUnreadCount: 0,
       feed: false,
       ideas: false,
       goals: true,
@@ -129,6 +171,6 @@ describe("computeAssistantTabBadges", () => {
 
     expect(
       computeAssistantTabBadges({ workspace: ws, journal: baseJournal(), threadId: OTHER }),
-    ).toEqual({ feed: false, ideas: false, goals: false });
+    ).toEqual({ chat: false, chatUnreadCount: 0, feed: false, ideas: false, goals: false });
   });
 });

@@ -89,6 +89,7 @@ export function workspaceFrame(
   if (
     !previous ||
     previous.mainThreadId !== next.mainThreadId ||
+    previous.mainUnreadCount !== next.mainUnreadCount ||
     previous.goalTracking !== next.goalTracking ||
     previous.goalReorder !== next.goalReorder ||
     previous.activity?.threadId !== next.activity?.threadId ||

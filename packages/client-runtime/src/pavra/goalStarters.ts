@@ -1,11 +1,13 @@
 import type { PavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 
+// Exact Muse 16.1 7 goal starter categories in order:
+// Health, Relationships, Finance, Career, Interests, Productivity, Something else.
 export type GoalStarterId =
   | "health"
-  | "career"
-  | "finance"
   | "relationships"
-  | "learning"
+  | "finance"
+  | "career"
+  | "interests"
   | "productivity"
   | "custom";
 
@@ -32,11 +34,11 @@ export function goalStarterCategories(copy: PavraProactiveCopy): readonly GoalSt
       discussPrompt: promptFor(copy.starterHealth, copy.starterHealthDetail),
     },
     {
-      id: "career",
-      label: copy.starterCareer,
-      title: copy.starterCareerTitle,
-      detail: copy.starterCareerDetail,
-      discussPrompt: promptFor(copy.starterCareer, copy.starterCareerDetail),
+      id: "relationships",
+      label: copy.starterRelationships,
+      title: copy.starterRelationshipsTitle,
+      detail: copy.starterRelationshipsDetail,
+      discussPrompt: promptFor(copy.starterRelationships, copy.starterRelationshipsDetail),
     },
     {
       id: "finance",
@@ -46,18 +48,18 @@ export function goalStarterCategories(copy: PavraProactiveCopy): readonly GoalSt
       discussPrompt: promptFor(copy.starterFinance, copy.starterFinanceDetail),
     },
     {
-      id: "relationships",
-      label: copy.starterRelationships,
-      title: copy.starterRelationshipsTitle,
-      detail: copy.starterRelationshipsDetail,
-      discussPrompt: promptFor(copy.starterRelationships, copy.starterRelationshipsDetail),
+      id: "career",
+      label: copy.starterCareer,
+      title: copy.starterCareerTitle,
+      detail: copy.starterCareerDetail,
+      discussPrompt: promptFor(copy.starterCareer, copy.starterCareerDetail),
     },
     {
-      id: "learning",
-      label: copy.starterLearning,
-      title: copy.starterLearningTitle,
-      detail: copy.starterLearningDetail,
-      discussPrompt: promptFor(copy.starterLearning, copy.starterLearningDetail),
+      id: "interests",
+      label: copy.starterInterests,
+      title: copy.starterInterestsTitle,
+      detail: copy.starterInterestsDetail,
+      discussPrompt: promptFor(copy.starterInterests, copy.starterInterestsDetail),
     },
     {
       id: "productivity",
@@ -74,6 +76,14 @@ export function goalStarterCategories(copy: PavraProactiveCopy): readonly GoalSt
       discussPrompt: promptFor(copy.starterCustom, ""),
     },
   ];
+}
+
+export function findGoalStarter(
+  copy: PavraProactiveCopy,
+  starterId: GoalStarterId | null | undefined,
+): GoalStarterCategory | null {
+  if (!starterId) return null;
+  return goalStarterCategories(copy).find((item) => item.id === starterId) ?? null;
 }
 
 /**

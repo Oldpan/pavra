@@ -6,13 +6,15 @@ import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { describe, expect, it } from "vite-plus/test";
 import {
   isPavraMemorySupported,
+  isPavraMuseSupported,
   isPavraProactiveSupported,
   pavraHostCapabilities,
 } from "./capabilities.ts";
 import { applyGoalStarterToDraft, goalStarterCategories } from "./goalStarters.ts";
 import { memoryEvidenceSourceLabel, memoryVersionStatsLabel } from "./memory.ts";
+import { groupCompletedGoalsByMonth } from "./pavraDateGrouping.ts";
 import { buildGoalProgressSummary, goalTrackingFor } from "./tracking.ts";
-import { workspaceDrawerRows, type AssistantSession } from "./workspace.ts";
+import { partitionedSidebarChats, workspaceDrawerRows, type AssistantSession } from "./workspace.ts";
 
 const identityResolve = ((value: unknown) =>
   typeof value === "string"
@@ -22,18 +24,20 @@ const identityResolve = ((value: unknown) =>
       : "") as Parameters<typeof pavraProactiveCopy>[0];
 
 describe("Pavra Phase 4 client helpers", () => {
-  it("provides all 7 Muse goal starter categories with templates and discuss prompts", () => {
+  it("provides all 7 Muse goal starter categories in exact Muse order with templates and discuss prompts", () => {
     const copy = pavraProactiveCopy(identityResolve);
     const starters = goalStarterCategories(copy);
     expect(starters.map((s) => s.id)).toEqual([
       "health",
-      "career",
-      "finance",
       "relationships",
-      "learning",
+      "finance",
+      "career",
+      "interests",
       "productivity",
       "custom",
     ]);
+    expect(starters.find((s) => s.id === "interests")?.label).toBe("Interests");
+    expect(starters.find((s) => s.id === "custom")?.label).toBe("Something else");
     for (const starter of starters) {
       expect(starter.label.length).toBeGreaterThan(0);
       expect(starter.discussPrompt.length).toBeGreaterThan(0);
@@ -239,8 +243,8 @@ describe("Pavra Phase 4 client helpers", () => {
     expect(onlyUnread.chats.map((c) => c.threadId)).toEqual([sideUnread]);
   });
 
-  it("centralizes pavraMemory and pavraProactive capability negotiation with legacy host fallback (Astra P3-22)", () => {
-    // Modern coordinator host with Phase 3 & Phase 4
+  it("centralizes pavraMemory, pavraProactive, and pavraMuse capability negotiation with legacy host fallback (Astra P3-22)", () => {
+    // Modern coordinator host with Muse strict alignment
     expect(
       pavraHostCapabilities({
         pavraAssistant: true,
@@ -248,6 +252,7 @@ describe("Pavra Phase 4 client helpers", () => {
         pavraJournal: true,
         pavraMemory: true,
         pavraProactive: true,
+        pavraMuse: true,
       }),
     ).toEqual({
       assistant: true,
@@ -255,9 +260,10 @@ describe("Pavra Phase 4 client helpers", () => {
       journal: true,
       memory: true,
       proactive: true,
+      muse: true,
     });
 
-    // Older 2.12/2.13 host lacking pavraMemory & pavraProactive
+    // Older 2.12/2.13/2.16 host lacking pavraMuse
     const legacy213 = {
       pavraAssistant: true as const,
       pavraWorkspace: true as const,
@@ -265,16 +271,49 @@ describe("Pavra Phase 4 client helpers", () => {
     };
     expect(isPavraMemorySupported(legacy213)).toBe(false);
     expect(isPavraProactiveSupported(legacy213)).toBe(false);
+    expect(isPavraMuseSupported(legacy213)).toBe(false);
 
-    // Member machine never advertises personal assistant memory/proactive
+    // Member machine never advertises personal assistant memory/proactive/muse
     expect(
       isPavraProactiveSupported({
         pavraProactive: true,
         pavraMachine: { role: "member" } as never,
       }),
     ).toBe(false);
+    expect(
+      isPavraMuseSupported({
+        pavraMuse: true,
+        pavraMachine: { role: "member" } as never,
+      }),
+    ).toBe(false);
     expect(isPavraMemorySupported(null)).toBe(false);
     expect(isPavraProactiveSupported(undefined)).toBe(false);
+  });
+
+  it("groups completed goals by month and partitions pinned/active/archived sidebar chats", () => {
+    const groups = groupCompletedGoalsByMonth(
+      [
+        { id: "g1", completedAt: "2026-12-20T08:00:00.000Z" },
+        { id: "g2", completedAt: "2026-11-05T08:00:00.000Z" },
+        { id: "g3", completedAt: "2026-12-02T08:00:00.000Z" },
+      ],
+      (g) => g.completedAt,
+      { locale: "en-US", timeZone: "UTC", undatedLabel: "Earlier" },
+    );
+    expect(groups.map((g) => g.key)).toEqual(["2026-12", "2026-11"]);
+    expect(groups[0]?.items.map((i) => i.id)).toEqual(["g1", "g3"]);
+
+    const c1 = ThreadId.make("pavra-assistant-side-11111111-1111-4111-8111-111111111111");
+    const c2 = ThreadId.make("pavra-assistant-side-22222222-2222-4222-8222-222222222222");
+    const c3 = ThreadId.make("pavra-assistant-side-33333333-3333-4333-8333-333333333333");
+    const parts = partitionedSidebarChats([
+      { threadId: c1, title: "Pin 2", spaceId: null, archived: false, updatedAt: "2026-12-25T00:00:00.000Z", pinned: true, pinOrder: 1 },
+      { threadId: c2, title: "Pin 1", spaceId: null, archived: false, updatedAt: "2026-12-24T00:00:00.000Z", pinned: true, pinOrder: 0 },
+      { threadId: c3, title: "Archived", spaceId: null, archived: true, updatedAt: "2026-12-26T00:00:00.000Z" },
+    ]);
+    expect(parts.pinned.map((c) => c.threadId)).toEqual([c2, c1]);
+    expect(parts.active.length).toBe(0);
+    expect(parts.archived.map((c) => c.threadId)).toEqual([c3]);
   });
 
   it("never overwrites user-typed goal fields when applying starter templates (Opus UI #7)", () => {

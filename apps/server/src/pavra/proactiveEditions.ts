@@ -1,0 +1,229 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Muse 04 §3.3 proactive cadence policy (PROACTIVE_PREFERENCES.md parser + daily edition budget + proactivity ledger, independent of explicit user reminders).
+import * as NodePath from "node:path";
+import { IsoDateTime } from "@t3tools/contracts/baseSchemas";
+import type { PavraProactiveBudget } from "@t3tools/contracts/pavraJournal";
+import * as Schema from "effect/Schema";
+import {
+  AssistantFileError,
+  type Binding,
+  ensureLocalDirectory,
+  isMissingFileError,
+  readPrivateFile,
+  replacePrivateFile,
+  workspacePaths,
+} from "./assistantHome.ts";
+import { readStandingIdentityFile } from "./memoryStandingFiles.ts";
+
+const uuid = Schema.String.check(Schema.isUUID());
+const MAX_BYTES = 64 * 1024;
+
+export const DEFAULT_DAILY_EDITIONS_MAX = 2;
+export const DEFAULT_URGENT_EDITIONS_MAX = 3;
+export const MAX_ITEMS_PER_EDITION = 8;
+
+const EditionRecordSchema = Schema.Struct({
+  at: IsoDateTime,
+  kind: Schema.Literals(["morning", "midday", "evening", "adhoc"]),
+  urgent: Schema.Boolean,
+  itemCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
+const ProactivityChangeSchema = Schema.Struct({
+  at: IsoDateTime,
+  summary: Schema.String.check(Schema.isMaxLength(200)),
+});
+
+const StoredProactiveEditionsSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  editions: Schema.Array(EditionRecordSchema).check(Schema.isMaxLength(64)),
+  changes: Schema.Array(ProactivityChangeSchema).check(Schema.isMaxLength(64)),
+});
+export type StoredProactiveEditions = typeof StoredProactiveEditionsSchema.Type;
+
+const codec = Schema.fromJsonString(StoredProactiveEditionsSchema);
+const decode = Schema.decodeUnknownSync(codec);
+const encode = Schema.encodeSync(codec);
+const invalid = () => new AssistantFileError({ message: "Invalid proactive edition ledger." });
+
+export interface ParsedProactivePolicy {
+  readonly dailyEditionsMax: number;
+  readonly urgentEditionsMax: number;
+  readonly maxItemsPerEdition: number;
+  readonly quietFromMinute: number | null;
+  readonly quietUntilMinute: number | null;
+  readonly quietHoursLabel?: string;
+}
+
+export function parseProactivePreferencesMarkdown(markdown: string): ParsedProactivePolicy {
+  let dailyEditionsMax = DEFAULT_DAILY_EDITIONS_MAX;
+  let urgentEditionsMax = DEFAULT_URGENT_EDITIONS_MAX;
+  let quietFromMinute: number | null = null;
+  let quietUntilMinute: number | null = null;
+  let quietHoursLabel: string | undefined;
+
+  const maxMatch = /(?:max(?:imum)?\s+editions?(?:\s+per\s+day)?|每日上限|每天最多)\s*[:：=]?\s*(\d+)/iu.exec(
+    markdown,
+  );
+  if (maxMatch) {
+    const parsed = Number(maxMatch[1]);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 6) {
+      dailyEditionsMax = parsed;
+      urgentEditionsMax = Math.max(parsed, Math.min(6, parsed + 1));
+    }
+  }
+
+  const quietMatch =
+    /(?:quiet\s*hours?|免打扰|勿扰)\s*[:：=]?\s*([01]?\d|2[0-3]):([0-5]\d)\s*(?:-|–|—|to|至|~)\s*([01]?\d|2[0-3]):([0-5]\d)/iu.exec(
+      markdown,
+    );
+  if (quietMatch) {
+    const fromH = Number(quietMatch[1]);
+    const fromM = Number(quietMatch[2]);
+    const untilH = Number(quietMatch[3]);
+    const untilM = Number(quietMatch[4]);
+    quietFromMinute = fromH * 60 + fromM;
+    quietUntilMinute = untilH * 60 + untilM;
+    quietHoursLabel = `${String(fromH).padStart(2, "0")}:${String(fromM).padStart(2, "0")}–${String(untilH).padStart(2, "0")}:${String(untilM).padStart(2, "0")}`;
+  }
+
+  return {
+    dailyEditionsMax,
+    urgentEditionsMax,
+    maxItemsPerEdition: MAX_ITEMS_PER_EDITION,
+    quietFromMinute,
+    quietUntilMinute,
+    ...(quietHoursLabel ? { quietHoursLabel } : {}),
+  };
+}
+
+export function editionKindForDate(date: Date): "morning" | "midday" | "evening" {
+  const hour = date.getHours();
+  if (hour < 12) return "morning";
+  if (hour < 17) return "midday";
+  return "evening";
+}
+
+export function isMinuteInQuietWindow(
+  minuteOfDay: number,
+  quietFrom: number,
+  quietUntil: number,
+): boolean {
+  if (quietFrom === quietUntil) return false;
+  return quietFrom < quietUntil
+    ? minuteOfDay >= quietFrom && minuteOfDay < quietUntil
+    : minuteOfDay >= quietFrom || minuteOfDay < quietUntil;
+}
+
+export function proactiveEditionsStore(stateDir: string, binding: Binding) {
+  const { root } = workspacePaths(stateDir, binding.id);
+  const journalsDir = NodePath.join(root, "journals");
+  const ownerDir = NodePath.join(journalsDir, binding.id);
+  const filePath = NodePath.join(ownerDir, "proactive-editions.json");
+  const initial: StoredProactiveEditions = {
+    version: 1,
+    bindingId: binding.id,
+    editions: [],
+    changes: [],
+  };
+
+  const ensureDirs = async (create: boolean) => {
+    for (const dir of [root, journalsDir, ownerDir]) {
+      await ensureLocalDirectory(dir, create);
+    }
+  };
+
+  const read = async (): Promise<StoredProactiveEditions> => {
+    try {
+      await ensureDirs(false);
+      const raw = await readPrivateFile(filePath, { maxBytes: MAX_BYTES, privateMode: true });
+      const parsed = decode(raw);
+      if (parsed.bindingId !== binding.id) throw invalid();
+      return parsed;
+    } catch (cause) {
+      if (isMissingFileError(cause)) return initial;
+      return initial;
+    }
+  };
+
+  const write = async (next: StoredProactiveEditions): Promise<void> => {
+    if (next.bindingId !== binding.id) throw invalid();
+    const raw = encode(next);
+    if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw invalid();
+    await ensureDirs(true);
+    await replacePrivateFile(filePath, raw, { syncDir: true });
+  };
+
+  return {
+    read,
+    async loadPolicy(): Promise<ParsedProactivePolicy> {
+      const file = await readStandingIdentityFile({
+        stateDir,
+        binding,
+        fileName: "PROACTIVE_PREFERENCES.md",
+      }).catch(() => null);
+      return parseProactivePreferencesMarkdown(file?.content ?? "");
+    },
+    async canEmitEdition(input: {
+      readonly nowIso: string;
+      readonly urgent: boolean;
+      readonly manual: boolean;
+      readonly fallbackQuietFrom: number;
+      readonly fallbackQuietUntil: number;
+    }): Promise<{ readonly allowed: boolean; readonly reason?: string; readonly policy: ParsedProactivePolicy }> {
+      const [ledger, policy] = await Promise.all([read(), this.loadPolicy()]);
+      if (input.manual) return { allowed: true, policy };
+      const nowDate = new Date(input.nowIso);
+      const minuteOfDay = nowDate.getHours() * 60 + nowDate.getMinutes();
+      const qFrom = policy.quietFromMinute ?? input.fallbackQuietFrom;
+      const qUntil = policy.quietUntilMinute ?? input.fallbackQuietUntil;
+      if (!input.urgent && isMinuteInQuietWindow(minuteOfDay, qFrom, qUntil)) {
+        return { allowed: false, reason: "quiet_hours", policy };
+      }
+      const todaySlug = input.nowIso.slice(0, 10);
+      const todayCount = ledger.editions.filter((e) => e.at.slice(0, 10) === todaySlug).length;
+      const cap = input.urgent ? policy.urgentEditionsMax : policy.dailyEditionsMax;
+      if (todayCount >= cap) {
+        return { allowed: false, reason: "daily_budget_exhausted", policy };
+      }
+      return { allowed: true, policy };
+    },
+    async recordEdition(input: {
+      readonly at: string;
+      readonly kind: "morning" | "midday" | "evening" | "adhoc";
+      readonly urgent: boolean;
+      readonly itemCount: number;
+      readonly summary?: string;
+    }): Promise<void> {
+      const ledger = await read();
+      const next: StoredProactiveEditions = {
+        ...ledger,
+        editions: [
+          {
+            at: input.at,
+            kind: input.kind,
+            urgent: input.urgent,
+            itemCount: Math.max(0, input.itemCount),
+          },
+          ...ledger.editions,
+        ].slice(0, 64),
+        changes: input.summary
+          ? [{ at: input.at, summary: input.summary.slice(0, 200) }, ...ledger.changes].slice(0, 64)
+          : ledger.changes,
+      };
+      await write(next);
+    },
+    async projectBudget(nowIso: string): Promise<PavraProactiveBudget> {
+      const [ledger, policy] = await Promise.all([read(), this.loadPolicy()]);
+      const todaySlug = nowIso.slice(0, 10);
+      const todayCount = ledger.editions.filter((e) => e.at.slice(0, 10) === todaySlug).length;
+      return {
+        dailyEditionsUsed: todayCount,
+        dailyEditionsMax: policy.dailyEditionsMax,
+        urgentEditionsMax: policy.urgentEditionsMax,
+        ...(policy.quietHoursLabel ? { quietHoursLabel: policy.quietHoursLabel } : {}),
+        lastEditionAt: ledger.editions[0]?.at ?? null,
+      };
+    },
+  };
+}

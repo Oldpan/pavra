@@ -142,50 +142,39 @@ export const make = Effect.gen(function* () {
   });
 
   const subscribe = (threadId: ThreadId) =>
-    Stream.suspend(() => {
-      let visitSignaled = false;
-      return Stream.zipLatestAll(
-        wake,
-        assistant.subscribeWorkspace(threadId),
-        progress(threadId),
-      ).pipe(
-        Stream.mapEffect(([, workspace, owned]) =>
-          lock(
-            Effect.gen(function* () {
-              const { local, common, brief, taste, proactiveStore, caller } = yield* read(threadId);
-              // A valid side chat can outlive its main thread. A task update can beat the
-              // workspace broadcast during rotation, so refresh the stale snapshot once.
-              const current =
-                workspace.mainThreadId === caller.binding.threadId
-                  ? workspace
-                  : yield* files(() => store.read(caller.binding));
-              const now = yield* DateTime.now;
-              const nowMs = DateTime.toEpochMillis(now);
-              const nowIso = DateTime.formatIso(now);
-              const proactiveBudget = yield* files(() =>
-                proactiveStore.projectBudget(nowIso, local.sequence),
-              );
-              if (!visitSignaled && threadId === caller.binding.threadId) {
-                visitSignaled = true;
-                yield* schedule.notifyFeedVisit(threadId).pipe(Effect.ignore);
-              }
-              return journalView(
-                reconcileSources(local, current, owned, nowMs),
-                common,
-                projectFeedBrief(brief, schedule.isGenerating(threadId)),
-                {
-                  taste,
-                  isMainChat: threadId === caller.binding.threadId,
-                  nowIso,
-                  proactiveBudget,
-                },
-              );
-            }),
-          ),
+    Stream.zipLatestAll(wake, assistant.subscribeWorkspace(threadId), progress(threadId)).pipe(
+      Stream.mapEffect(([, workspace, owned]) =>
+        lock(
+          Effect.gen(function* () {
+            const { local, common, brief, taste, proactiveStore, caller } = yield* read(threadId);
+            // A valid side chat can outlive its main thread. A task update can beat the
+            // workspace broadcast during rotation, so refresh the stale snapshot once.
+            const current =
+              workspace.mainThreadId === caller.binding.threadId
+                ? workspace
+                : yield* files(() => store.read(caller.binding));
+            const now = yield* DateTime.now;
+            const nowMs = DateTime.toEpochMillis(now);
+            const nowIso = DateTime.formatIso(now);
+            const proactiveBudget = yield* files(() =>
+              proactiveStore.projectBudget(nowIso, local.sequence),
+            );
+            return journalView(
+              reconcileSources(local, current, owned, nowMs),
+              common,
+              projectFeedBrief(brief, schedule.isGenerating(threadId)),
+              {
+                taste,
+                isMainChat: threadId === caller.binding.threadId,
+                nowIso,
+                proactiveBudget,
+              },
+            );
+          }),
         ),
-        Stream.changesWith(sameView),
-      );
-    });
+      ),
+      Stream.changesWith(sameView),
+    );
 
   const dirty = new Set<ThreadId>();
   const saveLocal = (local: Conversation, save: (data: Conversation) => Promise<void>) =>
@@ -199,6 +188,12 @@ export const make = Effect.gen(function* () {
       yield* read(threadId);
     const projectedBrief = projectFeedBrief(brief, schedule.isGenerating(threadId));
     const isMainChat = threadId === caller.binding.threadId;
+    if (change.action === "visitFeed") {
+      if (isMainChat) {
+        yield* schedule.notifyFeedVisit(threadId);
+      }
+      return;
+    }
     const now = yield* DateTime.now;
     const nowIso = DateTime.formatIso(now);
     const nowMs = DateTime.toEpochMillis(now);
@@ -223,6 +218,7 @@ export const make = Effect.gen(function* () {
             ...brief,
             text: normalized,
             updatedAt: nowIso,
+            lastScheduledSlot: null,
           }),
         ).pipe(Effect.andThen(notify)),
       );

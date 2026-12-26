@@ -102,7 +102,9 @@ import { buildChatSeenMap, chatSeenStore, computeSideChatUnread } from "./chatSe
 import { feedBriefFile } from "./feedBriefStore.ts";
 import { feedTasteFile } from "./feedTasteStore.ts";
 import { goalMetaStore } from "./goalMetaStore.ts";
+import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import type { WorkspaceForgetRequest, WorkspaceForgetResult } from "./memoryForget.ts";
+import { routineGoalLinksStore } from "./routinesStore.ts";
 import { filterExcludedMemoryLines, stableSavedExcerptRef } from "./memoryRedaction.ts";
 import { removeSideChatMemoryDir } from "./memoryStandingFiles.ts";
 import {
@@ -673,6 +675,11 @@ export const make = Effect.gen(function* () {
       files(() =>
         memoryVersionStore(config.stateDir).removeSideExclusions(binding.id, targetThreadId),
       ).pipe(Effect.result),
+      files(() =>
+        memoryEmbeddingIndexStore(config.stateDir).scrubContentHashes(binding.id, new Set(), {
+          originThreadId: targetThreadId,
+        }),
+      ).pipe(Effect.asVoid, Effect.result),
     ]);
     for (const step of cleanupSteps) {
       if (Result.isFailure(step)) allSucceeded = false;
@@ -681,8 +688,9 @@ export const make = Effect.gen(function* () {
   });
 
   // Crash recovery: if deletion persisted a tombstone before retiring the thread, pruning
-  // workspace.chats, or completing ALL sidecar/daily-memory/exclusion cleanups, finish retiring
-  // those chats immediately and retain recovery state until every step succeeds!
+  // workspace.chats, or completing ALL sidecar/daily-memory/exclusion/vector cleanups, finish
+  // retiring those chats immediately and retain recovery state until every step succeeds!
+  // Match exact threadId casing so legacy uppercase & lowercase UUID siblings never prune each other.
   const recoverInterruptedDeletions = Effect.fnUntraced(function* (
     binding: Binding,
     stored: StoredWorkspace,
@@ -691,10 +699,10 @@ export const make = Effect.gen(function* () {
     const dangling = stored.chats.filter((entry) => isDeletedSideChat(pinState, entry.threadId));
     const pendingCleanup = new Map<string, ThreadId>();
     for (const tid of pinState.pendingCleanupThreadIds ?? []) {
-      pendingCleanup.set(tid.toLowerCase(), tid);
+      pendingCleanup.set(tid, tid);
     }
     for (const entry of dangling) {
-      pendingCleanup.set(entry.threadId.toLowerCase(), entry.threadId);
+      pendingCleanup.set(entry.threadId, entry.threadId);
     }
     if (dangling.length === 0 && pendingCleanup.size === 0) return stored;
 
@@ -705,17 +713,15 @@ export const make = Effect.gen(function* () {
       }
     }
     if (dangling.length === 0) return stored;
-    const danglingLower = new Set(dangling.map((entry) => entry.threadId.toLowerCase()));
+    const danglingSet = new Set(dangling.map((entry) => entry.threadId));
     const cleaned: StoredWorkspace = {
       ...stored,
       revision: stored.revision + 1,
-      chats: stored.chats.filter((entry) => !danglingLower.has(entry.threadId.toLowerCase())),
-      reactions: stored.reactions.filter(
-        (row) => !danglingLower.has(row.source.threadId.toLowerCase()),
-      ),
+      chats: stored.chats.filter((entry) => !danglingSet.has(entry.threadId)),
+      reactions: stored.reactions.filter((row) => !danglingSet.has(row.source.threadId)),
       ...(stored.results !== undefined
         ? {
-            results: stored.results.filter((row) => !danglingLower.has(row.threadId.toLowerCase())),
+            results: stored.results.filter((row) => !danglingSet.has(row.threadId)),
           }
         : {}),
     };
@@ -1790,11 +1796,19 @@ export const make = Effect.gen(function* () {
                 "upsert",
                 goalMetaPatch.goalId,
                 goalMetaPatch.patch,
+                current.revision,
               ),
             );
           } else if (change.action === "removeGoal") {
             yield* files(() =>
-              goalMeta.stagePending(binding.id, outcome.next.revision, "remove", change.id),
+              goalMeta.stagePending(
+                binding.id,
+                outcome.next.revision,
+                "remove",
+                change.id,
+                undefined,
+                current.revision,
+              ),
             );
           }
 
@@ -1805,6 +1819,9 @@ export const make = Effect.gen(function* () {
             );
           } else if (change.action === "removeGoal") {
             yield* files(() => goalMeta.remove(binding.id, change.id));
+            yield* files(() =>
+              routineGoalLinksStore(config.stateDir).pruneGoalIds(binding, new Set([change.id])),
+            ).pipe(Effect.ignore);
           }
           if (change.action === "removeSpace") {
             const removed = current.spaces.find((entry) => entry.id === change.id);
@@ -2023,8 +2040,13 @@ export const make = Effect.gen(function* () {
         yield* commitWorkspace(binding, nextWorkspace);
         if (removedGoals > 0) {
           for (const goalId of request.goalIds) {
-            yield* files(() => goalMeta.remove(binding.id, goalId)).pipe(Effect.ignore);
+            yield* files(() => goalMeta.remove(binding.id, goalId, liveWorkspace.revision)).pipe(
+              Effect.ignore,
+            );
           }
+          yield* files(() =>
+            routineGoalLinksStore(config.stateDir).pruneGoalIds(binding, request.goalIds),
+          ).pipe(Effect.ignore);
         }
       }
       return { removedSaved, removedGoals, removedResults };

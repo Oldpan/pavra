@@ -593,20 +593,32 @@ export function assistantTurnContextDelivery(
             rawMemoryContent = diskMem;
           } else {
             // ALWAYS filter active Forget exclusions AND expired claims before injecting MEMORY.md;
-            // fail closed if exclusions.json is corrupt/unreadable so forgotten lines never leak!
+            // fail closed if exclusions.json OR claims/claim-meta metadata is corrupt/unreadable
+            // so forgotten or expired lines can NEVER leak into turn context!
             const versionStore = memoryVersionStore(stateDir);
-            const [exclusionsStore, claimsStore] = await Promise.all([
+            const [exclusionsStore, claimsAndMeta] = await Promise.all([
               versionStore.readExclusions(binding.id),
-              versionStore.readClaims(binding.id).catch(() => null),
+              Promise.all([
+                versionStore.readClaims(binding.id),
+                versionStore.readClaimMetaEntries(binding.id),
+              ]).catch(() => null),
             ]);
-            const exclusionFiltered = filterExcludedMemoryLines(
-              diskMem,
-              buildExclusionLookup(exclusionsStore, binding.threadId),
-            ).content;
-            const expiryFiltered = claimsStore
-              ? filterExpiredClaimLines(exclusionFiltered, claimsStore.claims, nowMs).content
-              : exclusionFiltered;
-            rawMemoryContent = redactMemorySecrets(expiryFiltered).text;
+            if (claimsAndMeta === null) {
+              rawMemoryContent = null;
+            } else {
+              const [claimsStore, claimMetaEntries] = claimsAndMeta;
+              const exclusionFiltered = filterExcludedMemoryLines(
+                diskMem,
+                buildExclusionLookup(exclusionsStore, binding.threadId),
+              ).content;
+              const expiryFiltered = filterExpiredClaimLines(
+                exclusionFiltered,
+                claimsStore.claims,
+                nowMs,
+                claimMetaEntries,
+              ).content;
+              rawMemoryContent = redactMemorySecrets(expiryFiltered).text;
+            }
           }
         }
         const encodedMemory =

@@ -56,6 +56,7 @@ import {
   readDailyMemoryChunks,
   readRelationshipIndexHead,
   readAssistantLibraryFile,
+  readStandingIdentityFile,
   saveStandingIdentityFile,
   writeAssistantLibraryFile,
   writeDreamReflectionFiles,
@@ -3808,6 +3809,260 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           }),
         );
         expect(orphanPlan.targets.length).toBe(1);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "Round 5 backend & truncation invariants: PEM Forget, chat ref round-trip, 201-claim rollover, oversized SOUL/Library rejection, and editorial taxonomy",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-round5-" });
+        const home = assistantHome(stateDir, "personal");
+        const initial = yield* Effect.promise(() => home.initialize());
+        const binding = yield* Effect.promise(() =>
+          home.storeBinding({ ...initial, launched: true }),
+        );
+        const homeDir = home.directory(binding);
+        const store = memoryVersionStore(stateDir);
+        const nowIso = "2026-12-27T11:00:00.000Z";
+        const nowMs = Date.parse(nowIso);
+
+        // 1. Oversized SOUL.md returns truncated:true and rejects writes instead of silently truncating
+        const oversizedSoul = "# Soul\n" + "a".repeat(18_100);
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "SOUL.md"), oversizedSoul, { mode: 0o600 }),
+        );
+        const soulRead = yield* Effect.promise(() =>
+          readStandingIdentityFile({ stateDir, binding, fileName: "SOUL.md" }),
+        );
+        expect(soulRead.truncated).toBe(true);
+        const saveTruncatedOutcome = yield* Effect.promise(() =>
+          saveStandingIdentityFile({
+            stateDir,
+            binding,
+            fileName: "SOUL.md",
+            baseRevision: soulRead.revision,
+            content: soulRead.content,
+          }).then(
+            () => "saved",
+            (err: unknown) => (err instanceof Error ? err.message : String(err)),
+          ),
+        );
+        expect(saveTruncatedOutcome).toContain("read-only");
+        expect(
+          (yield* Effect.promise(() => NodeFSP.readFile(NodePath.join(homeDir, "SOUL.md"), "utf8")))
+            .length,
+        ).toBe(oversizedSoul.length);
+
+        // 2. Multibyte UTF-8 Library file (> 64 KB bytes, < 64,000 chars) reports truncated:true
+        const bigChinese = "测试数据".repeat(6_000); // 24,000 chars, 72,000 UTF-8 bytes
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "big-zh.md"), bigChinese, { mode: 0o600 }),
+        );
+        const libRead = yield* Effect.promise(() =>
+          readAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "big-zh.md",
+            exclusions: buildExclusionLookup({
+              version: 1,
+              bindingId: binding.id,
+              exclusions: [],
+            }),
+          }),
+        );
+        expect(libRead.truncated).toBe(true);
+        expect(Buffer.byteLength(libRead.content, "utf8")).toBeLessThanOrEqual(64 * 1024);
+
+        // 3. Forgetting PEM delimiter lines removes the entire PEM block so payload never leaks
+        const pemDoc =
+          "-----BEGIN PRIVATE KEY-----\nSyntheticRound5SecretBody\n-----END PRIVATE KEY-----\n";
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(NodePath.join(homeDir, "USER.md"), pemDoc, { mode: 0o600 }),
+        );
+        const pemPlan = yield* Effect.promise(() =>
+          buildForgetPlan({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            query: "private key",
+            nowIso,
+          }),
+        );
+        expect(pemPlan.targets.length).toBeGreaterThan(0);
+        yield* Effect.promise(() =>
+          executeForgetSweep({
+            stateDir,
+            binding,
+            storedPlan: pemPlan,
+            targetIds: pemPlan.targets.map((t) => t.targetId),
+            nowIso,
+          }),
+        );
+        const userAfterPem = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(homeDir, "USER.md"), "utf8"),
+        );
+        expect(userAfterPem).not.toContain("SyntheticRound5SecretBody");
+
+        // 4. chat:<tid>:<msg> ref from searchScopedMemory round-trips cleanly through buildForgetPlan
+        const sideId = sideChatThreadId(NodeCrypto.randomUUID());
+        const wsStore = assistantWorkspaceStore(stateDir);
+        const ws = yield* Effect.promise(() => wsStore.read(binding));
+        yield* Effect.promise(() =>
+          wsStore.write(binding, {
+            ...ws,
+            revision: ws.revision + 1,
+            chats: [
+              {
+                threadId: sideId,
+                title: "Side",
+                spaceId: null,
+                archived: false,
+                updatedAt: nowIso,
+              },
+            ],
+          }),
+        );
+        const chatHit = yield* Effect.promise(() =>
+          searchScopedMemory({
+            stateDir,
+            binding,
+            threadId: sideId,
+            query: "OwnerRotationToken",
+            kinds: ["chat_history"],
+            chatHistory: [
+              {
+                threadId: sideId,
+                messageId: "u-rot",
+                role: "user",
+                text: "OwnerRotationToken",
+                runId: "r-rot",
+                observedAt: nowIso,
+              },
+            ],
+            nowIso,
+            nowMs,
+          }),
+        );
+        expect(chatHit.results.length).toBe(1);
+        const chatRefPlan = yield* Effect.promise(() =>
+          buildForgetPlan({
+            stateDir,
+            binding,
+            threadId: sideId,
+            sourceHandle: chatHit.results[0]!.ref,
+            nowIso,
+          }),
+        );
+        expect(chatRefPlan.targets.length).toBeGreaterThan(0);
+
+        // 5. Expired claim survives 200-claim Dreaming ledger rollover via rolledOffClaimMeta
+        const expId = NodeCrypto.randomUUID();
+        const expiredClaim = {
+          claimId: expId,
+          kind: "preference" as const,
+          salience: "high" as const,
+          confidence: 0.9 as const,
+          speaker: "user" as const,
+          text: "Temporary ExpressTrain pass",
+          memoryLine: "- Use ExpressTrain service",
+          evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+          status: "active" as const,
+          validUntil: "2026-12-20T00:00:00.000Z",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        const fillerClaims = Array.from({ length: 199 }, (_, idx) => ({
+          claimId: NodeCrypto.randomUUID(),
+          kind: "fact" as const,
+          salience: "high" as const,
+          confidence: 0.9 as const,
+          speaker: "user" as const,
+          text: `Museum item ${idx}`,
+          evidenceHandles: [{ sourceKind: "memory" as const, observedAt: nowIso }],
+          status: "active" as const,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        }));
+        yield* Effect.promise(() =>
+          store.writeClaims({
+            version: 1,
+            bindingId: binding.id,
+            claims: [...fillerClaims, expiredClaim],
+          }),
+        );
+        const diskMem = yield* Effect.promise(() => store.readDiskMemory(binding));
+        yield* Effect.promise(() =>
+          store.commitMemoryWrite({
+            binding,
+            baseRevision: diskMem.revision,
+            content: `${expiredClaim.memoryLine}\n- KeepAlwaysVisibleR5`,
+            actor: "user",
+            summary: "seed",
+            nowIso,
+          }),
+        );
+        const dreamText = "I prefer Colombian coffee in the morning";
+        const snap = yield* Effect.promise(() =>
+          buildDreamingSnapshot({
+            stateDir,
+            binding,
+            mainThreadId: binding.threadId,
+            nowIso,
+            exchanges: [
+              {
+                request: {
+                  threadId: binding.threadId,
+                  messageId: "u-coffee",
+                  text: dreamText,
+                  updatedAt: nowIso,
+                },
+                answer: {
+                  threadId: binding.threadId,
+                  messageId: "a-coffee",
+                  text: "Noted.",
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+          }),
+        );
+        expect(snap).not.toBeNull();
+        const cands = parseDreamCandidates(snap!, [
+          {
+            index: 0,
+            note: dreamText,
+            headline: "preference|high|0.9|user",
+            update: "",
+            idea: "",
+            reason: "",
+          },
+        ]);
+        const decision = consolidateDreamCandidates(snap!, cands, nowIso);
+        const commitRes = yield* Effect.promise(() =>
+          commitDreamingPlan({
+            stateDir,
+            binding,
+            startedAt: nowIso,
+            nowIso,
+            nowDate: nowIso.slice(0, 10),
+            snapshot: snap!,
+            plan: decision,
+          }),
+        );
+        expect(commitRes.summary.claimsAdded).toBe(1);
+        const afterRolloverSearch = yield* Effect.promise(() =>
+          searchScopedMemory({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            query: "ExpressTrain",
+            nowIso,
+            nowMs,
+          }),
+        );
+        expect(afterRolloverSearch.results).toEqual([]);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

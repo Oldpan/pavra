@@ -19,6 +19,7 @@ import {
   workspacePaths,
 } from "./assistantHome.ts";
 import { stripSensitiveInput } from "./memoryRedaction.ts";
+import { sanitizeSavedExcerptForEditorial } from "./journalDigest.ts";
 import { taskKey } from "./taskLedger.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
@@ -34,6 +35,7 @@ const StoredFeedBriefSchema = Schema.Struct({
   updatedAt: Schema.NullOr(IsoDateTime),
   lastGeneratedAt: Schema.NullOr(IsoDateTime),
   lastAttemptAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  lastScheduledSlot: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(32)))),
   cooldownUntil: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   lastResult: Schema.NullOr(PavraFeedBriefResult),
 });
@@ -53,6 +55,7 @@ function defaultFeedBrief(bindingId: string, threadId: ThreadId): StoredFeedBrie
     updatedAt: null,
     lastGeneratedAt: null,
     lastAttemptAt: null,
+    lastScheduledSlot: null,
     cooldownUntil: null,
     lastResult: null,
   };
@@ -153,8 +156,8 @@ export function buildFeedGuidanceBlock(input: {
     parts.push(stripSensitiveInput(input.tasteSignals).trim().slice(0, 400));
   }
   const savedSignals = (input.savedExcerpts ?? [])
-    .map((text) => stripSensitiveInput(text).replace(/\s+/gu, " ").trim().slice(0, 60))
-    .filter(Boolean)
+    .map((text) => sanitizeSavedExcerptForEditorial(text))
+    .filter((entry): entry is string => entry !== null)
     .slice(0, 4);
   if (savedSignals.length > 0) {
     parts.push(`User recently saved topics: ${savedSignals.join(" | ")}`);

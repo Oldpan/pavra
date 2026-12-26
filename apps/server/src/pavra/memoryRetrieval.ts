@@ -87,6 +87,8 @@ export interface ScopedChatHistorySnippet {
   readonly text: string;
   readonly observedAt: string;
   readonly runId?: string | null;
+  readonly pairedHandles?: readonly string[];
+  readonly pairedTextVariants?: readonly string[];
 }
 
 export interface RetrievalDocument {
@@ -817,29 +819,33 @@ async function filterLiveAuthorizedDocs(input: {
     if (input.isBindingLive && !(await input.isBindingLive())) {
       return { paused: false, invalidated: true, docs: [] };
     }
+    // Re-check pause AFTER awaiting isBindingLive so pausing memory during binding authorization
+    // NEVER dispatches an outbound query or returns stale results!
+    if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+      return { paused: true, invalidated: true, docs: [] };
+    }
     const [workspace, pinState, exclusionsStore] = await Promise.all([
       assistantWorkspaceStore(input.stateDir).read(input.binding),
       chatPinStore(input.stateDir).read(input.binding.id),
       memoryVersionStore(input.stateDir).readExclusions(input.binding.id),
     ]);
-    const deletedLower = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
-    const chatByLower = new Map(
-      workspace.chats.map((chat) => [chat.threadId.toLowerCase(), chat] as const),
-    );
+    // Match legacy side chats by exact threadId casing so uppercase/lowercase UUID siblings
+    // never collide in isolation or deletion checks.
+    const deletedSet = new Set(pinState.deletedThreadIds);
+    const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
     const isSideCaller =
       isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
     const sideLiveCache = new Map<string, boolean>();
     const checkSideLive = async (tid: ThreadId): Promise<boolean> => {
-      const lower = tid.toLowerCase();
-      if (deletedLower.has(lower)) return false;
-      const entry = chatByLower.get(lower);
+      if (deletedSet.has(tid)) return false;
+      const entry = chatById.get(tid);
       if (!entry) return false;
       if (!isSideCaller && entry.archived) return false;
       if (!input.isSideThreadLive) return true;
-      const cached = sideLiveCache.get(lower);
+      const cached = sideLiveCache.get(tid);
       if (cached !== undefined) return cached;
       const ok = await input.isSideThreadLive(tid).catch(() => false);
-      sideLiveCache.set(lower, ok);
+      sideLiveCache.set(tid, ok);
       return ok;
     };
     if (isSideCaller && !(await checkSideLive(input.callerThreadId))) {
@@ -848,11 +854,10 @@ async function filterLiveAuthorizedDocs(input: {
     const lookupCache = new Map<string, ExclusionLookup>();
     const lookupForOrigin = (originTid: ThreadId | undefined): ExclusionLookup => {
       const scopeTid = originTid ?? input.callerThreadId;
-      const key = scopeTid.toLowerCase();
-      let cached = lookupCache.get(key);
+      let cached = lookupCache.get(scopeTid);
       if (!cached) {
         cached = buildExclusionLookup(exclusionsStore, scopeTid);
-        lookupCache.set(key, cached);
+        lookupCache.set(scopeTid, cached);
       }
       return cached;
     };
@@ -908,10 +913,19 @@ async function loadScopedMemoryDocuments(input: {
 
   const inactiveClaimIds = new Set<string>();
   if (!isSide) {
-    const claimsForStatus = await versionStore.readClaims(binding.id);
+    const [claimsForStatus, claimMetaEntries] = await Promise.all([
+      versionStore.readClaims(binding.id),
+      versionStore.readClaimMetaEntries(binding.id),
+    ]);
     for (const claim of claimsForStatus.claims) {
       if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) {
         inactiveClaimIds.add(claim.claimId);
+      }
+    }
+    for (const meta of claimMetaEntries) {
+      const expiresAt = meta.validUntil ? Date.parse(meta.validUntil) : Number.NaN;
+      if (meta.expired === true || (Number.isFinite(expiresAt) && expiresAt <= nowMs)) {
+        inactiveClaimIds.add(meta.claimId);
       }
     }
     if (wants("memory")) {
@@ -934,7 +948,10 @@ async function loadScopedMemoryDocuments(input: {
           ) {
             continue;
           }
-          if (filterExpiredClaimLines(rawLine, claimsForStatus.claims, nowMs).removedCount > 0) {
+          if (
+            filterExpiredClaimLines(rawLine, claimsForStatus.claims, nowMs, claimMetaEntries)
+              .removedCount > 0
+          ) {
             continue;
           }
           docs.push({
@@ -1285,7 +1302,7 @@ async function loadScopedMemoryDocuments(input: {
     const runSiblings = new Map<string, ScopedChatHistorySnippet[]>();
     for (const snippet of input.chatHistory) {
       if (!snippet.runId) continue;
-      const runKey = `${snippet.threadId.toLowerCase()}\0${snippet.runId}`;
+      const runKey = `${snippet.threadId}\0${snippet.runId}`;
       let list = runSiblings.get(runKey);
       if (!list) {
         list = [];
@@ -1304,17 +1321,24 @@ async function loadScopedMemoryDocuments(input: {
       const redactedText = redactSafe(snippet.text).trim();
       if (!redactedText) continue;
       const siblings = snippet.runId
-        ? (runSiblings.get(`${snippet.threadId.toLowerCase()}\0${snippet.runId}`) ?? [snippet])
+        ? (runSiblings.get(`${snippet.threadId}\0${snippet.runId}`) ?? [snippet])
         : [snippet];
       const pairedHandles = Array.from(
-        new Set(
-          siblings.flatMap((sib) => [
+        new Set([
+          ...siblings.flatMap((sib) => [
             `message:${sib.threadId}:${sib.messageId}`,
             `chat:${sib.threadId}:${sib.messageId}`,
+            ...(sib.pairedHandles ?? []),
           ]),
-        ),
+          ...(snippet.pairedHandles ?? []),
+        ]),
       );
-      const pairedTextVariants = Array.from(new Set(siblings.map((sib) => sib.text)));
+      const pairedTextVariants = Array.from(
+        new Set([
+          ...siblings.flatMap((sib) => [sib.text, ...(sib.pairedTextVariants ?? [])]),
+          ...(snippet.pairedTextVariants ?? []),
+        ]),
+      );
       const anyHalfExcluded =
         pairedHandles.some((h) =>
           snippetExclusions.sourceHandleHashes.has(fingerprintSourceHandle(h)),
@@ -1468,7 +1492,7 @@ async function ensureIndexedEmbeddings(input: {
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
       ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
     });
-    if (liveCheck.paused || liveCheck.invalidated) {
+    if (liveCheck.paused || liveCheck.invalidated || !(await isFenceValid())) {
       return {
         stale: true,
         dimMismatch: false,
@@ -1552,22 +1576,24 @@ async function ensureIndexedEmbeddings(input: {
     if (vecs.length > 0) vectorMap.set(doc.ref, vecs);
   }
 
-  // Prune stale hashes on full rebuild; on incremental updates record exact active coverage in
-  // `activeIndexedEntries` and `totalEntries` so `readStats` never counts dead cached entries!
-  const entriesToSave = (
-    input.forceRebuild
-      ? Array.from(allActiveHashes)
-          .map((h) => byHash.get(h))
-          .filter((e): e is IndexedVectorEntry => e !== undefined)
-      : Array.from(byHash.values())
-  ).filter((entry) => dim === 0 || entry.dim === dim);
+  // Prune stale hashes on full rebuild; on incremental updates prioritize ACTIVE corpus entries
+  // FIRST so a full 20,000-entry stale cache can NEVER evict live chunks or overstate coverage!
+  const activeEntries = Array.from(allActiveHashes)
+    .map((h) => byHash.get(h))
+    .filter((e): e is IndexedVectorEntry => e !== undefined && (dim === 0 || e.dim === dim));
+  const inactiveCachedEntries = input.forceRebuild
+    ? []
+    : Array.from(byHash.values()).filter(
+        (entry) => !allActiveHashes.has(entry.contentHash) && (dim === 0 || entry.dim === dim),
+      );
+  const entriesToSave = [...activeEntries, ...inactiveCachedEntries];
 
   const statsChanged =
     !existing ||
     existing.totalEntries !== allActiveHashes.size ||
     existing.activeIndexedEntries !== activeIndexedHashes.size;
 
-  let persistedCount = entriesToSave.length;
+  let persistedCount = activeEntries.length;
   if (dirty || statsChanged) {
     const nextIndex: StoredEmbeddingIndex = {
       version: 1,
@@ -1580,7 +1606,7 @@ async function ensureIndexedEmbeddings(input: {
       activeIndexedEntries: activeIndexedHashes.size,
       entries: entriesToSave,
     };
-    const commitRes = await indexStore.writeIfFenced(nextIndex, isFenceValid);
+    const commitRes = await indexStore.writeIfFenced(nextIndex, isFenceValid, allActiveHashes);
     if (!commitRes.written) {
       return {
         stale: true,
@@ -1683,26 +1709,52 @@ export async function reindexScopedMemory(input: {
     savedApiKeyOrigin: retrievalConfig.embedding.apiKeyOrigin,
   });
 
-  const { stale, dimMismatch, stats } = await ensureIndexedEmbeddings({
-    stateDir: input.stateDir,
-    binding: input.binding,
-    callerThreadId: input.threadId,
-    endpoint: {
-      baseUrl: retrievalConfig.embedding.baseUrl,
-      model: retrievalConfig.embedding.model,
-      ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
-    },
-    docs,
-    nowIso,
-    fetchImpl: input.fetchImpl ?? globalThis.fetch,
-    expectedExclusionEpoch: startExclusionEpoch,
-    expectedSideEpochs: startSideEpochs,
-    expectedConfigRevision: retrievalConfig.configRevision ?? 0,
-    expectedConfigFingerprint: retrievalConfigFingerprint(retrievalConfig),
-    forceRebuild: true,
-    ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
-    ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
-  });
+  let stale = false;
+  let dimMismatch = false;
+  let stats: PavraRetrievalIndexStats;
+  try {
+    const res = await ensureIndexedEmbeddings({
+      stateDir: input.stateDir,
+      binding: input.binding,
+      callerThreadId: input.threadId,
+      endpoint: {
+        baseUrl: retrievalConfig.embedding.baseUrl,
+        model: retrievalConfig.embedding.model,
+        ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+      },
+      docs,
+      nowIso,
+      fetchImpl: input.fetchImpl ?? globalThis.fetch,
+      expectedExclusionEpoch: startExclusionEpoch,
+      expectedSideEpochs: startSideEpochs,
+      expectedConfigRevision: retrievalConfig.configRevision ?? 0,
+      expectedConfigFingerprint: retrievalConfigFingerprint(retrievalConfig),
+      forceRebuild: true,
+      ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+      ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+    });
+    stale = res.stale;
+    dimMismatch = res.dimMismatch;
+    stats = res.stats;
+  } catch (cause) {
+    const sanitized = sanitizeRetrievalError(cause);
+    await store
+      .writeRetrievalHealth({
+        version: 1,
+        bindingId: input.binding.id,
+        configRevision: retrievalConfig.configRevision ?? 0,
+        ...(retrievalConfig.configEpoch ? { configEpoch: retrievalConfig.configEpoch } : {}),
+        configFingerprint: retrievalConfigFingerprint(retrievalConfig),
+        degradedToLexical: true,
+        embeddingStatus: "degraded",
+        rerankStatus: "idle",
+        lastErrorCode: sanitized.code,
+        lastError: sanitized.message,
+        updatedAt: nowIso,
+      })
+      .catch(() => {});
+    throw cause;
+  }
   if (dimMismatch) {
     await store.writeRetrievalHealth({
       version: 1,
@@ -1857,8 +1909,8 @@ export async function searchScopedMemory(input: {
   let embeddingStatus: "idle" | "ok" | "degraded" = "idle";
   let rerankStatus: "idle" | "ok" | "degraded" = "idle";
 
-  // Authorize live binding, pause state, and caller scope BEFORE making ANY outbound embedding
-  // or rerank HTTP request so unauthorized/retired sessions NEVER leak search queries!
+  // Authorize live binding, pause state, endpoint config, and caller scope BEFORE making ANY
+  // outbound embedding or rerank HTTP request so unauthorized/paused/revoked sessions NEVER leak!
   const preAuth = await filterLiveAuthorizedDocs({
     stateDir: input.stateDir,
     binding: input.binding,
@@ -1870,13 +1922,13 @@ export async function searchScopedMemory(input: {
   if (preAuth.paused) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
-  if (preAuth.invalidated) {
+  if (preAuth.invalidated || !(await isSearchConfigStillCurrent())) {
     return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
   const authorizedDocs = preAuth.docs;
 
-  // Full-corpus persistent dense retrieval: embed only missing chunks once, then embed query
-  // (1 redacted string) and score 100% of authorized scoped documents via max-chunk cosine similarity.
+  // Full-corpus persistent dense retrieval: embed only missing chunks once, then verify pause &
+  // endpoint config AGAIN immediately before sending the redacted query vector request!
   const denseScores = new Map<string, number>();
   if (useEmbedding && authorizedDocs.length > 0) {
     const bound = resolveOriginBoundApiKey({
@@ -1891,26 +1943,25 @@ export async function searchScopedMemory(input: {
       ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
     };
     try {
-      const [{ stale, dimMismatch: buildDimMismatch, vectorMap }, queryVectors] = await Promise.all(
-        [
-          ensureIndexedEmbeddings({
-            stateDir: input.stateDir,
-            binding: input.binding,
-            callerThreadId: input.threadId,
-            endpoint,
-            docs: authorizedDocs,
-            nowIso,
-            fetchImpl,
-            expectedExclusionEpoch: startExclusionEpoch,
-            expectedSideEpochs: startSideEpochs,
-            expectedConfigRevision: configRevision,
-            expectedConfigFingerprint: configFingerprint,
-            ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
-            ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
-          }),
-          fetchEmbeddings(endpoint, [safeOutboundQuery], fetchImpl),
-        ],
-      );
+      const {
+        stale,
+        dimMismatch: buildDimMismatch,
+        vectorMap,
+      } = await ensureIndexedEmbeddings({
+        stateDir: input.stateDir,
+        binding: input.binding,
+        callerThreadId: input.threadId,
+        endpoint,
+        docs: authorizedDocs,
+        nowIso,
+        fetchImpl,
+        expectedExclusionEpoch: startExclusionEpoch,
+        expectedSideEpochs: startSideEpochs,
+        expectedConfigRevision: configRevision,
+        expectedConfigFingerprint: configFingerprint,
+        ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+        ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+      });
       if (stale) {
         if (await readMemoryPaused(input.stateDir, input.binding.id)) {
           return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
@@ -1923,6 +1974,14 @@ export async function searchScopedMemory(input: {
         lastErrorCode = "invalid_payload";
         lastError = "Embedding dimension changed; cache cleared for rebuild.";
       } else {
+        // Revalidate pause & config immediately before sending the query embedding HTTP request!
+        if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+          return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+        }
+        if (!(await isSearchConfigStillCurrent())) {
+          return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+        }
+        const queryVectors = await fetchEmbeddings(endpoint, [safeOutboundQuery], fetchImpl);
         const queryUnit = normalizeQueryVector(queryVectors[0]!);
         let dimMismatch = false;
         for (const doc of docs) {
@@ -2060,7 +2119,7 @@ export async function searchScopedMemory(input: {
     if (preRerankLive.paused) {
       return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
-    if (preRerankLive.invalidated) {
+    if (preRerankLive.invalidated || !(await isSearchConfigStillCurrent())) {
       return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
     const preRerankAllowed = new Set(preRerankLive.docs.map((d) => d.ref));

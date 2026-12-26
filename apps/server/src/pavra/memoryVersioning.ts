@@ -233,6 +233,23 @@ const PendingDailyEntrySchema = Schema.Struct({
 });
 export type PendingDailyEntry = typeof PendingDailyEntrySchema.Type;
 
+const MAX_CLAIM_META_ENTRIES = 2048;
+
+const ClaimMetaEntrySchema = Schema.Struct({
+  claimId: uuid,
+  memoryLine: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
+  validUntil: Schema.optionalKey(IsoDateTime),
+  textHash: Schema.optionalKey(hex64),
+  expired: Schema.optionalKey(Schema.Boolean),
+});
+export type ClaimMetaEntry = typeof ClaimMetaEntrySchema.Type;
+
+const ClaimMetaSidecarSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  bindingId: uuid,
+  entries: Schema.Array(ClaimMetaEntrySchema).check(Schema.isMaxLength(MAX_CLAIM_META_ENTRIES)),
+});
+
 const PendingDreamingTxSchema = Schema.Struct({
   version: Schema.Literal(1),
   txId: uuid,
@@ -242,6 +259,9 @@ const PendingDreamingTxSchema = Schema.Struct({
   memoryContent: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(PAVRA_MEMORY_CHARS))),
   versionId: Schema.optionalKey(uuid),
   claimsStore: Schema.optionalKey(MemoryClaimsStoreSchema),
+  rolledOffClaimMeta: Schema.optionalKey(
+    Schema.Array(ClaimMetaEntrySchema).check(Schema.isMaxLength(256)),
+  ),
   dailyEntries: Schema.optionalKey(
     Schema.Array(PendingDailyEntrySchema).check(Schema.isMaxLength(64)),
   ),
@@ -267,17 +287,6 @@ const decodePendingTx = Schema.decodeUnknownSync(Schema.fromJsonString(PendingDr
 const encodePendingTx = Schema.encodeSync(Schema.fromJsonString(PendingDreamingTxSchema));
 const decodeVersion = Schema.decodeUnknownSync(Schema.fromJsonString(PavraMemoryVersionDetail));
 const encodeVersion = Schema.encodeSync(Schema.fromJsonString(PavraMemoryVersionDetail));
-const ClaimMetaEntrySchema = Schema.Struct({
-  claimId: uuid,
-  memoryLine: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
-  validUntil: Schema.optionalKey(IsoDateTime),
-});
-
-const ClaimMetaSidecarSchema = Schema.Struct({
-  version: Schema.Literal(1),
-  bindingId: uuid,
-  entries: Schema.Array(ClaimMetaEntrySchema).check(Schema.isMaxLength(PAVRA_MEMORY_CLAIMS_MAX)),
-});
 
 const decodeClaimMeta = Schema.decodeUnknownSync(Schema.fromJsonString(ClaimMetaSidecarSchema));
 const encodeClaimMeta = Schema.encodeSync(Schema.fromJsonString(ClaimMetaSidecarSchema));
@@ -507,6 +516,7 @@ export function filterExpiredClaimLines(
   content: string,
   claims: readonly PavraMemoryClaim[],
   nowMs: number,
+  extraMetaEntries?: readonly ClaimMetaEntry[],
 ): { readonly content: string; readonly removedCount: number } {
   const expiredNorms = new Set<string>();
   for (const claim of claims) {
@@ -523,6 +533,16 @@ export function filterExpiredClaimLines(
     if (claim.quote) {
       const quotedNorm = fingerprintMemoryContent(`${claim.text} (${claim.quote})`);
       if (quotedNorm) expiredNorms.add(quotedNorm);
+    }
+  }
+  for (const meta of extraMetaEntries ?? []) {
+    const expiresAt = meta.validUntil ? Date.parse(meta.validUntil) : Number.NaN;
+    const isExpired = meta.expired === true || (Number.isFinite(expiresAt) && expiresAt <= nowMs);
+    if (!isExpired) continue;
+    if (meta.textHash) expiredNorms.add(meta.textHash);
+    if (meta.memoryLine) {
+      const lineNorm = fingerprintMemoryContent(meta.memoryLine);
+      if (lineNorm) expiredNorms.add(lineNorm);
     }
   }
   if (expiredNorms.size === 0 || !content.trim()) {
@@ -1071,10 +1091,16 @@ export function memoryVersionStore(stateDir: string) {
                 : claim;
             }),
           };
-          await writeClaimsUnlocked(anchoredClaims);
+          await writeClaimsUnlocked(
+            anchoredClaims,
+            tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : undefined,
+          );
         }
       } else if (tx.claimsStore !== undefined) {
-        await writeClaimsUnlocked(tx.claimsStore);
+        await writeClaimsUnlocked(
+          tx.claimsStore,
+          tx.rolledOffClaimMeta ? { extraMetaEntries: tx.rolledOffClaimMeta } : undefined,
+        );
       }
       if (tx.reflectionLines && tx.reflectionLines.length > 0) {
         await writeDreamReflectionFiles({
@@ -1221,9 +1247,7 @@ export function memoryVersionStore(stateDir: string) {
     );
   }
 
-  async function readClaimMetaRaw(
-    bindingId: string,
-  ): Promise<ReadonlyMap<string, typeof ClaimMetaEntrySchema.Type>> {
+  async function readClaimMetaRaw(bindingId: string): Promise<ReadonlyMap<string, ClaimMetaEntry>> {
     try {
       const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
       const raw = await readPrivateFile(paths.claimMetaFile, {
@@ -1231,12 +1255,19 @@ export function memoryVersionStore(stateDir: string) {
         privateMode: true,
       });
       const parsed = decodeClaimMeta(raw);
-      if (parsed.bindingId !== bindingId) return new Map();
+      if (parsed.bindingId !== bindingId) {
+        throw new AssistantFileError({ message: "Claim metadata belongs to another binding." });
+      }
       return new Map(parsed.entries.map((entry) => [entry.claimId, entry] as const));
     } catch (cause) {
       if (isMissingFileError(cause)) return new Map();
       throw cause;
     }
+  }
+
+  async function readClaimMetaEntries(bindingId: string): Promise<readonly ClaimMetaEntry[]> {
+    const map = await readClaimMetaRaw(bindingId);
+    return Array.from(map.values());
   }
 
   async function readClaims(bindingId: string): Promise<MemoryClaimsStore> {
@@ -1269,12 +1300,22 @@ export function memoryVersionStore(stateDir: string) {
         }),
       };
     } catch (cause) {
-      if (isMissingFileError(cause)) return { version: 1, bindingId, claims: [] };
+      if (isMissingFileError(cause)) {
+        // Still validate claim-meta.json fail-closed if present and corrupt!
+        await readClaimMetaRaw(bindingId);
+        return { version: 1, bindingId, claims: [] };
+      }
       throw cause;
     }
   }
 
-  async function writeClaimsUnlocked(store: MemoryClaimsStore): Promise<void> {
+  async function writeClaimsUnlocked(
+    store: MemoryClaimsStore,
+    options?: {
+      readonly purgeClaimMetaIds?: ReadonlySet<string>;
+      readonly extraMetaEntries?: readonly ClaimMetaEntry[];
+    },
+  ): Promise<void> {
     const paths = await ensureMemoryDirectoryChain(stateDir, store.bindingId, true, ["versions"]);
     const boundedClaims = store.claims.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
     const bounded: MemoryClaimsStore = {
@@ -1286,18 +1327,58 @@ export function memoryVersionStore(stateDir: string) {
       throw new AssistantFileError({ message: "Memory claims store exceeds size limit." });
     }
     await replacePrivateFile(paths.claimsFile, encoded, { syncDir: true });
-    // Persist rollback-safe claim-to-MEMORY-bullet provenance in a dedicated sidecar so a v2.16.0
-    // claims.json round-trip never strips `memoryLine` or `validUntil`!
-    const metaEntries: Array<typeof ClaimMetaEntrySchema.Type> = [];
+    // Persist rollback-safe claim-to-MEMORY-bullet provenance & expiry suppression in a dedicated
+    // sidecar so neither a v2.16.0 claims.json round-trip NOR 200-claim ledger rollover can strip
+    // `memoryLine` or resurrect expired bullets/daily entries!
+    const existingMeta = await readClaimMetaRaw(store.bindingId).catch((cause) => {
+      if (isMissingFileError(cause)) return new Map<string, ClaimMetaEntry>();
+      throw cause;
+    });
+    const nextMetaMap = new Map<string, ClaimMetaEntry>();
     for (const claim of boundedClaims) {
-      if (claim.memoryLine !== undefined || claim.validUntil !== undefined) {
-        metaEntries.push({
+      const prior = existingMeta.get(claim.claimId);
+      const memoryLine = claim.memoryLine ?? prior?.memoryLine;
+      const validUntil = claim.validUntil ?? prior?.validUntil;
+      const expired = claim.status === "expired" || prior?.expired === true;
+      if (memoryLine !== undefined || validUntil !== undefined || expired) {
+        nextMetaMap.set(claim.claimId, {
           claimId: claim.claimId,
-          ...(claim.memoryLine !== undefined ? { memoryLine: claim.memoryLine } : {}),
-          ...(claim.validUntil !== undefined ? { validUntil: claim.validUntil } : {}),
+          ...(memoryLine !== undefined ? { memoryLine } : {}),
+          ...(validUntil !== undefined ? { validUntil } : {}),
+          textHash: fingerprintMemoryContent(claim.text),
+          ...(expired ? { expired: true } : {}),
         });
       }
     }
+    // Also preserve rolled-off claims from the input `store.claims` slice AND previously persisted
+    // timed/expired claims in `claim-meta.json` until explicitly purged by Forget!
+    for (const claim of store.claims.slice(PAVRA_MEMORY_CLAIMS_MAX)) {
+      if (options?.purgeClaimMetaIds?.has(claim.claimId)) continue;
+      if (claim.validUntil !== undefined || claim.status === "expired") {
+        nextMetaMap.set(claim.claimId, {
+          claimId: claim.claimId,
+          ...(claim.memoryLine !== undefined ? { memoryLine: claim.memoryLine } : {}),
+          ...(claim.validUntil !== undefined ? { validUntil: claim.validUntil } : {}),
+          textHash: fingerprintMemoryContent(claim.text),
+          ...(claim.status === "expired" ? { expired: true } : {}),
+        });
+      }
+    }
+    for (const meta of options?.extraMetaEntries ?? []) {
+      if (nextMetaMap.has(meta.claimId)) continue;
+      if (options?.purgeClaimMetaIds?.has(meta.claimId)) continue;
+      if (meta.validUntil !== undefined || meta.expired === true) {
+        nextMetaMap.set(meta.claimId, meta);
+      }
+    }
+    for (const [claimId, meta] of existingMeta) {
+      if (nextMetaMap.has(claimId)) continue;
+      if (options?.purgeClaimMetaIds?.has(claimId)) continue;
+      if (meta.validUntil !== undefined || meta.expired === true) {
+        nextMetaMap.set(claimId, meta);
+      }
+    }
+    const metaEntries = Array.from(nextMetaMap.values()).slice(0, MAX_CLAIM_META_ENTRIES);
     if (metaEntries.length > 0) {
       const encodedMeta =
         encodeClaimMeta({
@@ -1311,8 +1392,13 @@ export function memoryVersionStore(stateDir: string) {
     }
   }
 
-  async function writeClaims(store: MemoryClaimsStore): Promise<void> {
-    return withBindingMemoryLock(stateDir, store.bindingId, () => writeClaimsUnlocked(store));
+  async function writeClaims(
+    store: MemoryClaimsStore,
+    options?: { readonly purgeClaimMetaIds?: ReadonlySet<string> },
+  ): Promise<void> {
+    return withBindingMemoryLock(stateDir, store.bindingId, () =>
+      writeClaimsUnlocked(store, options),
+    );
   }
 
   async function readMainExclusionsRaw(bindingId: string): Promise<MemoryExclusionsStore> {
@@ -1930,6 +2016,7 @@ export function memoryVersionStore(stateDir: string) {
       readonly nowIso: string;
     };
     readonly claimsStore?: MemoryClaimsStore;
+    readonly rolledOffClaimMeta?: readonly ClaimMetaEntry[];
     readonly dailyEntries?: readonly PendingDailyEntry[];
     readonly reflectionLines?: readonly string[];
     readonly synthesisLines?: readonly string[];
@@ -2018,6 +2105,9 @@ export function memoryVersionStore(stateDir: string) {
         ...(finalMemoryContent !== undefined ? { memoryContent: finalMemoryContent } : {}),
         ...(versionSummary ? { versionId: versionSummary.versionId } : {}),
         ...(input.claimsStore ? { claimsStore: input.claimsStore } : {}),
+        ...(input.rolledOffClaimMeta && input.rolledOffClaimMeta.length > 0
+          ? { rolledOffClaimMeta: input.rolledOffClaimMeta }
+          : {}),
         ...(input.dailyEntries && input.dailyEntries.length > 0
           ? { dailyEntries: input.dailyEntries }
           : {}),
@@ -2077,7 +2167,10 @@ export function memoryVersionStore(stateDir: string) {
                 }),
               }
             : input.claimsStore;
-        await writeClaimsUnlocked(anchoredClaims);
+        await writeClaimsUnlocked(
+          anchoredClaims,
+          input.rolledOffClaimMeta ? { extraMetaEntries: input.rolledOffClaimMeta } : undefined,
+        );
       }
       if (input.reflectionLines && input.reflectionLines.length > 0) {
         await writeDreamReflectionFiles({
@@ -2154,6 +2247,7 @@ export function memoryVersionStore(stateDir: string) {
     scrubHistoricalVersionsUnlocked,
     recover,
     reconcileWithDisk,
+    readClaimMetaEntries,
     readClaims,
     writeClaims,
     readExclusions,

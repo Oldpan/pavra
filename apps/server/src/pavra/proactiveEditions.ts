@@ -146,13 +146,38 @@ export function editionKindForDate(input: Date | string): "morning" | "midday" |
   return "evening";
 }
 
-function localEditionDateSlug(iso: string): string {
+export function localEditionDateSlug(iso: string): string {
   const parts = localPartsForIso(iso);
   if (!parts) return iso.slice(0, 10);
   const year = String(parts.year).padStart(4, "0");
   const month = String(parts.month).padStart(2, "0");
   const day = String(parts.day).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+export function isWakingEditionSlot(iso: string): boolean {
+  const parts = localPartsForIso(iso);
+  if (!parts) return true;
+  return parts.hour >= 7 && parts.hour < 22;
+}
+
+export function nextScheduledSlotMs(nowIso: string): number {
+  const nowMs = Date.parse(nowIso);
+  const parts = localPartsForIso(nowIso);
+  if (!Number.isFinite(nowMs) || !parts) return nowMs + 60 * 60_000;
+  const elapsedInHourMs = parts.minute * 60_000 + parts.second * 1000 + parts.millisecond;
+  let hoursUntil: number;
+  if (parts.hour < 7) {
+    hoursUntil = 7 - parts.hour;
+  } else if (parts.hour < 12) {
+    hoursUntil = 12 - parts.hour;
+  } else if (parts.hour < 17) {
+    hoursUntil = 17 - parts.hour;
+  } else {
+    hoursUntil = 24 - parts.hour + 7;
+  }
+  const deltaMs = Math.max(60_000, hoursUntil * 3_600_000 - elapsedInHourMs);
+  return nowMs + deltaMs;
 }
 
 function isMinuteInQuietWindow(
@@ -307,8 +332,9 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           await clearPendingEdition();
           return nextLedger;
         }
-        // Authoritative proof that the conversation commit did not happen.
-        await clearPendingEdition();
+        // Leave pending marker intact when observed by an older conversation sequence so a
+        // concurrent reader (e.g. Forget preview) before `saveLocal` commits NEVER discards an
+        // in-flight publication's crash-recovery provenance!
       }
     }
     return readRaw();
@@ -411,6 +437,7 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
       readonly urgent: boolean;
       readonly itemCount: number;
       readonly summary?: string;
+      readonly keepPending?: boolean;
     }): Promise<void> {
       const ledger = await readRaw();
       const next: StoredProactiveEditions = {
@@ -429,7 +456,9 @@ export function proactiveEditionsStore(stateDir: string, binding: Binding, threa
           : ledger.changes,
       };
       await write(next);
-      await clearPendingEdition();
+      if (!input.keepPending) {
+        await clearPendingEdition();
+      }
     },
     async projectBudget(nowIso: string, convSequence?: number): Promise<PavraProactiveBudget> {
       const [ledger, policy] = await Promise.all([

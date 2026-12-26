@@ -412,13 +412,25 @@ const THEME_STOPWORDS = new Set([
 ]);
 
 const SENSITIVE_PERSONAL_CLAUSE_RE =
-  /(?:患有|患(?:有|了|上)?|确诊|病史|哮喘|抑郁|焦虑症|癌症|白血病|肿瘤|化疗|放疗|糖尿病|高血压|心脏病|艾滋|乙肝|肝炎|肺结核|癫痫|中风|怀孕|妊娠|产检|流产|手术|住院|门诊|用药|服药|吃药|处方|过敏|体检|病历|复查|阳性|身份证|手机号|银行卡|工资|薪资|存款|负债|离婚|家庭住址|\b(?:asthma|cancer|leukemia|lymphoma|tumor|chemo(?:therapy)?|radiation\s+therapy|hiv|aids|hepatitis|tuberculosis|diabetes|hypertension|depression|bipolar|schizophrenia|anxiety\s+disorder|epilepsy|seizure|stroke|pregnan(?:t|cy)|miscarriage|abortion|diagnos(?:ed|is)|prescription|medication|medical\s+history|symptom|clinic|hospital|surgery|biopsy|illness|disease|infection|syndrome|disorder|therapy|hiv\s+positive|tested\s+positive|salary|bank\s+account|ssn|social\s+security|divorce|credit\s+card)\b)/iu;
+  /(?:患有|患(?:有|了|上)?|确诊|病史|哮喘|抑郁|焦虑症|癌症|白血病|肿瘤|化疗|放疗|糖尿病|胰岛素|尿毒症|透析|肾衰|痴呆|阿尔茨海默|红斑狼疮|帕金森|高血压|心脏病|艾滋|乙肝|肝炎|肺结核|癫痫|中风|怀孕|妊娠|产检|流产|手术|住院|门诊|用药|服药|吃药|打针|处方|过敏|体检|病历|复查|阳性|身份证|手机号|银行卡|工资|薪资|存款|负债|离婚|家庭住址|\b(?:asthma|cancer|leukemia|lymphoma|tumor|chemo(?:therapy)?|radiation\s+therapy|hiv|aids|hepatitis|tuberculosis|diabetes|insulin|dialysis|dementia|alzheimer(?:['’]s)?|lupus|parkinson(?:['’]s)?|arthritis|multiple\s+sclerosis|renal\s+failure|kidney\s+failure|hypertension|depression|bipolar|schizophrenia|anxiety\s+disorder|epilepsy|seizure|stroke|pregnan(?:t|cy)|miscarriage|abortion|diagnos(?:ed|is)|prescription|medication|dosage|medical\s+history|symptom|clinic|hospital|surgery|biopsy|illness|disease|infection|syndrome|disorder|therapy|hiv\s+positive|tested\s+positive|salary|bank\s+account|ssn|social\s+security|divorce|credit\s+card)\b|\b\d{1,5}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Lane|Ln\.?|Drive|Dr\.?|Boulevard|Blvd\.?|Court|Ct\.?|Way|Place|Pl\.?)\b)/iu;
 
 const THIRD_PARTY_PERSONAL_CLAUSE_RE =
-  /(?:^\s*[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:has|had|is|was|got|tested|suffers?\s+from|struggles?\s+with|underwent|taking|receiving)\b|^\s*\p{Script=Han}{2,3}[,，、:\s]+(?:患|得|生病|确诊|正在|住院|接受|怀孕|离婚|负债))/u;
+  /(?:^\s*(?:(?:my|our|his|her|their)\s+(?:friend|sister|brother|mom|mother|dad|father|wife|husband|partner|colleague|coworker|boss|neighbor|uncle|aunt|cousin|grandma|grandpa|son|daughter|child|kid)\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,1}\s+(?:has|had|is|was|got|tested|takes?|took|taking|needs?|needed|suffers?\s+from|struggles?\s+with|underwent|receiving|lives?\s+at|resides?\s+at)\b|^\s*\p{Script=Han}{2,3}[,，、:\s]+)/u;
 
 function isSensitivePersonalClause(text: string): boolean {
   return SENSITIVE_PERSONAL_CLAUSE_RE.test(text) || THIRD_PARTY_PERSONAL_CLAUSE_RE.test(text);
+}
+
+/**
+ * Anonymizes a short user-saved excerpt for the editorial taste prompt: drops any excerpt
+ * containing sensitive medical, personal, third-party, or address disclosures completely!
+ */
+export function sanitizeSavedExcerptForEditorial(text: string): string | null {
+  const stripped = stripSensitiveInput(text).replace(/\s+/gu, " ").trim();
+  if (!stripped || isSensitivePersonalClause(text) || isSensitivePersonalClause(stripped)) {
+    return null;
+  }
+  return stripped.slice(0, 60);
 }
 
 /**

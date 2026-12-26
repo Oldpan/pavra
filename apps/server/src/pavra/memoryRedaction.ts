@@ -69,6 +69,67 @@ export function redactMemorySecrets(input: string): RedactionResult {
   return applySingleLineRedactions(text, redactedCount);
 }
 
+const PEM_BEGIN_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u;
+const PEM_END_LINE_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/u;
+
+/**
+ * Returns inclusive 0-based line ranges `[start, end]` covering every PEM private key block
+ * (including unterminated blocks that extend through EOF). Used by Forget preview & execution so
+ * deleting a PEM delimiter line ALWAYS removes the entire secret block instead of exposing the body!
+ */
+function findPemPrivateKeyLineRanges(
+  lines: readonly string[],
+): ReadonlyArray<{ readonly start: number; readonly end: number }> {
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  let activeStart: number | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (activeStart === null) {
+      if (PEM_BEGIN_LINE_RE.test(line)) {
+        if (PEM_END_LINE_RE.test(line)) {
+          ranges.push({ start: i, end: i });
+        } else {
+          activeStart = i;
+        }
+      }
+    } else if (PEM_END_LINE_RE.test(line)) {
+      ranges.push({ start: activeStart, end: i });
+      activeStart = null;
+    }
+  }
+  if (activeStart !== null) {
+    ranges.push({ start: activeStart, end: lines.length - 1 });
+  }
+  return ranges;
+}
+
+/**
+ * Expands any selected line indices that intersect a PEM private key block to include the entire
+ * block `[start..end]`, ensuring partial delimiter deletion can never leave an unredacted key body.
+ */
+export function expandPemBlockLineIndices(
+  lines: readonly string[],
+  selectedIndices: ReadonlySet<number>,
+): Set<number> {
+  const expanded = new Set<number>(selectedIndices);
+  if (expanded.size === 0) return expanded;
+  for (const range of findPemPrivateKeyLineRanges(lines)) {
+    let intersects = false;
+    for (let i = range.start; i <= range.end; i += 1) {
+      if (expanded.has(i)) {
+        intersects = true;
+        break;
+      }
+    }
+    if (intersects) {
+      for (let i = range.start; i <= range.end; i += 1) {
+        expanded.add(i);
+      }
+    }
+  }
+  return expanded;
+}
+
 /**
  * Redacts multiline secrets (such as PEM private keys) BEFORE splitting a document into lines
  * while preserving exact 1-based line numbers for every subsequent line (e.g. `memory:L<n>`).
@@ -191,20 +252,23 @@ export function filterExcludedMemoryLines(
     return { content, removedCount: 0 };
   }
   const lines = content.split(/\r\n?|\n/u);
-  const kept: string[] = [];
-  let removedCount = 0;
-  for (const line of lines) {
-    const trimmed = line.trim();
+  const directExcluded = new Set<number>();
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
     if (trimmed.length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(trimmed))) {
-      removedCount += 1;
-      continue;
+      directExcluded.add(i);
     }
-    kept.push(line);
   }
-  if (removedCount === 0) return { content, removedCount: 0 };
+  if (directExcluded.size === 0) return { content, removedCount: 0 };
+  // Never strip only PEM delimiter lines and leave the secret key body exposed!
+  const excludedIndices = expandPemBlockLineIndices(lines, directExcluded);
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!excludedIndices.has(i)) kept.push(lines[i]!);
+  }
   const cleaned = kept
     .join("\n")
     .replace(/\n{3,}/gu, "\n\n")
     .trimEnd();
-  return { content: cleaned, removedCount };
+  return { content: cleaned, removedCount: excludedIndices.size };
 }

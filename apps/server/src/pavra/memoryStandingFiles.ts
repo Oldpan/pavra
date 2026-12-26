@@ -21,7 +21,6 @@ import {
   isMissingFileError,
   readPrivateFile,
   replacePrivateFile,
-  sideChatHome,
 } from "./assistantHome.ts";
 import {
   filterExcludedMemoryLines,
@@ -30,7 +29,7 @@ import {
   sha256Hex,
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
-import { countMemoryLines, filterExpiredClaimLines } from "./memoryVersioning.ts";
+import { countMemoryLines, filterExpiredClaimLines, memoryStatePaths } from "./memoryVersioning.ts";
 import { withBindingMemoryLock } from "./memoryWriteCoordinator.ts";
 
 export const STANDING_IDENTITY_FILES: readonly Exclude<PavraIdentityFileName, "MEMORY.md">[] = [
@@ -172,7 +171,8 @@ export async function readStandingIdentityFile(input: {
             input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
           ).content
         : exclusionFiltered;
-    const bounded = filtered.slice(0, PAVRA_IDENTITY_FILE_MAX_CHARS);
+    const truncated = filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS;
+    const bounded = truncated ? filtered.slice(0, PAVRA_IDENTITY_FILE_MAX_CHARS) : filtered;
     return {
       fileName: input.fileName,
       exists: true,
@@ -181,6 +181,7 @@ export async function readStandingIdentityFile(input: {
       updatedAt: stat.mtime.toISOString(),
       lineCount: countMemoryLines(bounded),
       charCount: bounded.length,
+      ...(truncated ? { truncated: true } : {}),
     };
   } catch (cause) {
     if (isMissingFileError(cause)) {
@@ -248,6 +249,11 @@ export async function saveStandingIdentityFile(input: {
   if (input.baseRevision !== current.revision) {
     return { file: current, conflict: true };
   }
+  if (current.truncated === true) {
+    throw new AssistantFileError({
+      message: `${input.fileName} exceeds the ${PAVRA_IDENTITY_FILE_MAX_CHARS}-character in-place edit limit and is read-only.`,
+    });
+  }
   const redacted = redactMemorySecrets(input.content).text;
   const filtered = input.exclusions
     ? filterExcludedMemoryLines(redacted, input.exclusions).content
@@ -274,6 +280,27 @@ export async function saveStandingIdentityFile(input: {
  * strictly scoped to main chat or side chat home, returning the exact 1-based sourcePath & sourceLine.
  * Uses a stable entry ID (and optional claimId) so deletions never shift tombstones onto later lines.
  */
+/**
+ * Case-collision-proof private daily memory directory for a side chat.
+ * Uses SHA-256 of the exact `threadId` so legacy uppercase & lowercase UUID side chats NEVER
+ * share daily logs even on case-insensitive macOS/Windows volumes, while keeping `sideChatHome`
+ * 100% v2.16.0-compatible.
+ */
+export async function sideChatDailyMemoryDir(
+  stateDir: string,
+  binding: Pick<Binding, "id">,
+  threadId: ThreadId,
+  create: boolean,
+): Promise<string> {
+  const paths = memoryStatePaths(stateDir, binding.id);
+  const sideRoot = NodePath.join(paths.dir, "side-daily");
+  const threadDir = NodePath.join(sideRoot, sha256Hex(threadId).slice(0, 32));
+  for (const dir of [paths.pavraRoot, paths.memoryStateRoot, paths.dir, sideRoot, threadDir]) {
+    await ensureLocalDirectory(dir, create, { privateMode: true });
+  }
+  return threadDir;
+}
+
 export async function appendDailyMemoryEntry(input: {
   readonly stateDir: string;
   readonly binding: Binding;
@@ -292,10 +319,13 @@ export async function appendDailyMemoryEntry(input: {
   readonly entryId: string;
 }> {
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
-  const rootDir = isSide
-    ? await sideChatHome(input.stateDir, input.binding, input.threadId, true)
-    : await ensureAssistantRootChain(input.stateDir, input.binding, true);
-  const memoryDir = await ensureSubdirChain(rootDir, ["memory"], true);
+  const memoryDir = isSide
+    ? await sideChatDailyMemoryDir(input.stateDir, input.binding, input.threadId, true)
+    : await ensureSubdirChain(
+        await ensureAssistantRootChain(input.stateDir, input.binding, true),
+        ["memory"],
+        true,
+      );
   const dateSlug = localDateSlug(input.observedAt);
   const fileName = `${dateSlug}.md`;
   const filePath = NodePath.join(memoryDir, fileName);
@@ -397,16 +427,18 @@ export async function readDailyMemoryChunks(input: {
   readonly maxFiles?: number;
 }): Promise<readonly DailyMemoryChunk[]> {
   const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
-  let rootDir: string;
+  let memoryDir: string;
   try {
-    rootDir = isSide
-      ? await sideChatHome(input.stateDir, input.binding, input.threadId, false)
-      : await ensureAssistantRootChain(input.stateDir, input.binding, false);
+    memoryDir = isSide
+      ? await sideChatDailyMemoryDir(input.stateDir, input.binding, input.threadId, false)
+      : NodePath.join(
+          await ensureAssistantRootChain(input.stateDir, input.binding, false),
+          "memory",
+        );
   } catch (cause) {
     if (isMissingFileError(cause)) return [];
     throw cause;
   }
-  const memoryDir = NodePath.join(rootDir, "memory");
   let entries: NodeFS.Dirent<string>[];
   try {
     await ensureLocalDirectory(memoryDir, false);
@@ -482,14 +514,13 @@ export async function removeSideChatMemoryDir(
   threadId: ThreadId,
 ): Promise<void> {
   await withBindingMemoryLock(stateDir, binding.id, async () => {
-    let sideRoot: string;
+    let memoryDir: string;
     try {
-      sideRoot = await sideChatHome(stateDir, binding, threadId, false);
+      memoryDir = await sideChatDailyMemoryDir(stateDir, binding, threadId, false);
     } catch (cause) {
       if (isMissingFileError(cause)) return;
       throw cause;
     }
-    const memoryDir = NodePath.join(sideRoot, "memory");
     try {
       const stat = await NodeFSP.lstat(memoryDir);
       if (stat.isSymbolicLink()) {
@@ -901,8 +932,24 @@ export async function readAssistantLibraryFile(input: {
   }
   const raw = await readPrivateFile(filePath, { maxBytes: MAX_LIBRARY_FILE_BYTES * 2 });
   const filtered = filterExcludedMemoryLines(raw, input.exclusions).content;
-  const truncated = filtered.length > MAX_LIBRARY_FILE_BYTES;
-  const content = truncated ? filtered.slice(0, MAX_LIBRARY_FILE_BYTES) : filtered;
+  const truncated = Buffer.byteLength(filtered, "utf8") > MAX_LIBRARY_FILE_BYTES;
+  let content = filtered;
+  if (truncated) {
+    // Slice strictly on UTF-8 byte boundary (matching writeAssistantLibraryFile) without
+    // splitting multi-byte code points or UTF-16 surrogate pairs.
+    let lo = 0;
+    let hi = Math.min(filtered.length, MAX_LIBRARY_FILE_BYTES);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (Buffer.byteLength(filtered.slice(0, mid), "utf8") <= MAX_LIBRARY_FILE_BYTES) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (lo > 0 && /[\uD800-\uDBFF]/u.test(filtered[lo - 1]!)) lo -= 1;
+    content = filtered.slice(0, lo);
+  }
   return {
     path: parts.join("/"),
     content,

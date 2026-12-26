@@ -260,6 +260,9 @@ export const PavraJournalChange = Schema.Union([
     action: Schema.Literal("regenerateFeed"),
   }),
   Schema.Struct({
+    action: Schema.Literal("visitFeed"),
+  }),
+  Schema.Struct({
     action: Schema.Literal("feedReaction"),
     itemId: key,
     reaction: Schema.Literals(["love", "none"]),

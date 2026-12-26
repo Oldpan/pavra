@@ -232,19 +232,62 @@ export function goalMetaStore(stateDir: string) {
       await ensureDirs(true);
       await replacePrivateFile(pendingFileFor(bindingId), raw, { syncDir: true });
     },
-    async upsert(bindingId: string, goalId: string, patch: GoalMetaPatch): Promise<boolean> {
-      const current = await readRaw(bindingId);
+    async upsert(
+      bindingId: string,
+      goalId: string,
+      patch: GoalMetaPatch,
+      reconcileAtWorkspaceRevision?: number,
+    ): Promise<boolean> {
+      const current =
+        reconcileAtWorkspaceRevision !== undefined
+          ? await read(bindingId, reconcileAtWorkspaceRevision)
+          : await readRaw(bindingId);
       await write(applyUpsert(current, goalId, patch));
-      await clearPending(bindingId);
+      // Only clear pending file when it belongs to this same goalId so a concurrent/previous
+      // committed pending patch on another goal is NEVER discarded!
+      let shouldClear = false;
+      try {
+        const raw = await readPrivateFile(pendingFileFor(bindingId), {
+          maxBytes: MAX_BYTES,
+          privateMode: true,
+        });
+        const pending = decodePending(raw);
+        if (pending.bindingId !== bindingId || pending.goalId === goalId) {
+          shouldClear = true;
+        }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) shouldClear = false;
+      }
+      if (shouldClear) await clearPending(bindingId);
       return true;
     },
-    async remove(bindingId: string, goalId: string): Promise<void> {
-      const current = await readRaw(bindingId);
+    async remove(
+      bindingId: string,
+      goalId: string,
+      reconcileAtWorkspaceRevision?: number,
+    ): Promise<void> {
+      const current =
+        reconcileAtWorkspaceRevision !== undefined
+          ? await read(bindingId, reconcileAtWorkspaceRevision)
+          : await readRaw(bindingId);
       const entries = current.entries.filter((e) => e.goalId !== goalId);
       if (entries.length !== current.entries.length) {
         await write({ ...current, entries });
       }
-      await clearPending(bindingId);
+      let shouldClear = false;
+      try {
+        const raw = await readPrivateFile(pendingFileFor(bindingId), {
+          maxBytes: MAX_BYTES,
+          privateMode: true,
+        });
+        const pending = decodePending(raw);
+        if (pending.bindingId !== bindingId || pending.goalId === goalId) {
+          shouldClear = true;
+        }
+      } catch (cause) {
+        if (!isMissingFileError(cause)) shouldClear = false;
+      }
+      if (shouldClear) await clearPending(bindingId);
     },
   };
 }

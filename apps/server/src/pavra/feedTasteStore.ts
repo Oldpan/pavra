@@ -473,6 +473,119 @@ function defaultKicker(item: PavraJournalItem): {
   }
 }
 
+function classifyFeedCategory(item: PavraJournalItem): string {
+  if (item.category) return item.category;
+  const hay = `${item.title} ${item.detail}`.toLowerCase();
+  if (item.source.kind === "news") return "News";
+  if (item.source.kind === "task") return "Work & Business";
+  if (/(?:\b(?:ai|llm|model|agent|inference|gpu|neural|ml)\b|人工智能|大模型|推理)/u.test(hay)) {
+    return "AI";
+  }
+  if (
+    /(?:\b(?:telescope|optics|astronomy|ecology|wetland|physics|biology|science|research|quantum|space|climate|star)\b|天文|科学|研究|生态|物理|太空)/u.test(
+      hay,
+    )
+  ) {
+    return "Science & Research";
+  }
+  if (
+    /(?:\b(?:code|dev|software|typescript|rust|python|build|deploy|tech|hardware|device|app)\b|开发|代码|软件|技术|硬件)/u.test(
+      hay,
+    )
+  ) {
+    return "Technology";
+  }
+  if (
+    /(?:\b(?:career|work|project|business|startup|meeting|deadline|roadmap|quarter|team)\b|工作|项目|职业|会议|团队)/u.test(
+      hay,
+    )
+  ) {
+    return "Work & Business";
+  }
+  if (
+    /(?:\b(?:health|fitness|sleep|workout|running|nutrition|wellness|diet)\b|健康|运动|睡眠|饮食)/u.test(
+      hay,
+    )
+  ) {
+    return "Health & Wellness";
+  }
+  if (
+    /(?:\b(?:finance|budget|invest|market|stock|tax|saving|expense)\b|理财|预算|投资|财务)/u.test(
+      hay,
+    )
+  ) {
+    return "Finance";
+  }
+  if (
+    /(?:\b(?:learn|study|book|course|hobby|stargaz|music|art|photo|travel|cook|coffee|tea)\b|学习|阅读|爱好|旅行|摄影)/u.test(
+      hay,
+    )
+  ) {
+    return "Learning & Interests";
+  }
+  return "Highlights";
+}
+
+function classifyIdeaTaxonomy(item: PavraJournalItem): {
+  readonly domain: string;
+  readonly lane: "explore" | "exploit" | "stretch";
+} {
+  const hay = `${item.title} ${item.detail}`.toLowerCase();
+  let domain = item.domain;
+  if (!domain) {
+    if (/(?:\b(?:career|job|interview|resume|promotion)\b|职业|求职|晋升)/u.test(hay)) {
+      domain = "career";
+    } else if (
+      /(?:\b(?:health|workout|run|sleep|fitness|diet|habit)\b|健康|运动|睡眠)/u.test(hay)
+    ) {
+      domain = "health";
+    } else if (/(?:\b(?:budget|finance|invest|tax|saving|expense)\b|财务|预算|投资)/u.test(hay)) {
+      domain = "finance";
+    } else if (/(?:\b(?:buy|shop|compare\s+prices|purchase|gear)\b|购物|选购)/u.test(hay)) {
+      domain = "shopping";
+    } else if (
+      /(?:\b(?:device|phone|laptop|machine|sync|connect|pair|server)\b|设备|连接|机器)/u.test(hay)
+    ) {
+      domain = "connect_devices";
+    } else if (/(?:\b(?:smart\s+home|home\s+automation|light|thermostat)\b|智能家居)/u.test(hay)) {
+      domain = "home_automation";
+    } else if (
+      /(?:\b(?:family|friend|gift|dinner|birthday|call\s+mom|relationship)\b|家人|朋友|聚餐)/u.test(
+        hay,
+      )
+    ) {
+      domain = "relationships";
+    } else if (
+      /(?:\b(?:write|video|podcast|design|music|photo|draw|create|blog)\b|写作|创作|视频|设计)/u.test(
+        hay,
+      )
+    ) {
+      domain = "creation_media";
+    } else if (
+      /(?:\b(?:movie|game|show|concert|weekend|trip|travel|stargaz|astronomy|telescope|learn|study|course|book|hobby|read)\b|学习|观星|天文|阅读|旅行|兴趣)/u.test(
+        hay,
+      )
+    ) {
+      domain = "learning_hobbies";
+    } else {
+      domain = "personal_productivity";
+    }
+  }
+  const lane: "explore" | "exploit" | "stretch" =
+    item.lane === "explore" || item.lane === "exploit" || item.lane === "stretch"
+      ? item.lane
+      : item.reason === "failed" || item.reason === "waiting" || item.reason === "saved"
+        ? "exploit"
+        : /(?:\b(?:try|new|experiment|stretch|challenge|ambitious|discover)\b|尝试|探索|挑战)/u.test(
+              hay,
+            )
+          ? "stretch"
+          : item.source.kind === "task"
+            ? "exploit"
+            : "explore";
+  return { domain, lane };
+}
+
 export function projectMuseFeedAndIdeas(input: {
   readonly bindingId: string;
   readonly threadId: ThreadId;
@@ -507,12 +620,15 @@ export function projectMuseFeedAndIdeas(input: {
           : item.source.kind === "task"
             ? "task"
             : "conversation");
+    const ideaTaxonomy = isIdea ? classifyIdeaTaxonomy(item) : null;
     return {
       ...item,
       kicker: item.kicker ?? kicker,
       emoji: item.emoji ?? emoji,
       whyDidISeeThis: defaultWhyCreated(item),
       origin,
+      ...(!isIdea ? { category: classifyFeedCategory(item) } : {}),
+      ...(ideaTaxonomy ? { domain: ideaTaxonomy.domain, lane: ideaTaxonomy.lane } : {}),
       ...(editionKind ? { editionKind } : {}),
       ...(lovedSet.has(item.id) ? { loved: true } : {}),
       ...(isIdea

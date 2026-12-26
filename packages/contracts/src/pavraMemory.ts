@@ -281,6 +281,7 @@ export const PavraIdentityFileDetail = Schema.Struct({
   updatedAt: Schema.NullOr(IsoDateTime),
   lineCount: NonNegativeInt,
   charCount: NonNegativeInt,
+  truncated: Schema.optionalKey(Schema.Boolean),
 });
 export type PavraIdentityFileDetail = typeof PavraIdentityFileDetail.Type;
 

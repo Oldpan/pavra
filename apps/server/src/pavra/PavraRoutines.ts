@@ -141,8 +141,33 @@ export const make = Effect.gen(function* () {
   });
 
   const readStore = (binding: Pick<Binding, "id">) => files(() => store.read(binding));
-  const readGoalLinks = (binding: Pick<Binding, "id">, stored?: StoredRoutines) =>
-    files(() => goalLinks.read(binding, stored));
+  const readGoalLinks = Effect.fnUntraced(function* (
+    binding: Pick<Binding, "id">,
+    stored?: StoredRoutines,
+  ) {
+    const links = yield* files(() => goalLinks.read(binding, stored));
+    if (links.routines.length === 0 && links.proposals.length === 0) return links;
+    const workspace = yield* files(() => workspaceStore.read(binding)).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (!workspace) return links;
+    const liveGoalIds = new Set(workspace.goals.map((g) => g.id));
+    const validRoutines = links.routines.filter((r) => liveGoalIds.has(r.goalId));
+    const validProposals = links.proposals.filter((p) => liveGoalIds.has(p.goalId));
+    if (
+      validRoutines.length === links.routines.length &&
+      validProposals.length === links.proposals.length
+    ) {
+      return links;
+    }
+    const pruned: StoredRoutineGoalLinks = {
+      ...links,
+      routines: validRoutines,
+      proposals: validProposals,
+    };
+    yield* files(() => goalLinks.write(binding, pruned)).pipe(Effect.ignore);
+    return pruned;
+  });
   const writeGoalLinks = (binding: Pick<Binding, "id">, next: StoredRoutineGoalLinks) =>
     Effect.uninterruptible(files(() => goalLinks.write(binding, next)));
   const writeStoreOnly = (binding: Pick<Binding, "id">, next: StoredRoutines) =>

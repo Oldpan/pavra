@@ -36,13 +36,8 @@ function defaultPins(bindingId: string): StoredChatPins {
   return { version: 1, bindingId, pinnedThreadIds: [], deletedThreadIds: [] };
 }
 
-function canonicalThreadKey(threadId: ThreadId): ThreadId {
-  return ThreadId.make(threadId.toLowerCase());
-}
-
 export function isDeletedSideChat(pins: StoredChatPins, threadId: ThreadId): boolean {
-  const needle = threadId.toLowerCase();
-  return pins.deletedThreadIds.some((id) => id.toLowerCase() === needle);
+  return pins.deletedThreadIds.includes(threadId);
 }
 
 export function chatPinStore(stateDir: string) {
@@ -94,34 +89,31 @@ export function chatPinStore(stateDir: string) {
       afterThreadId?: ThreadId | null,
     ): Promise<boolean> {
       const current = await read(bindingId);
-      const canonical = canonicalThreadKey(targetThreadId);
-      const without = current.pinnedThreadIds.filter((id) => id.toLowerCase() !== canonical);
+      const without = current.pinnedThreadIds.filter((id) => id !== targetThreadId);
       let nextPins: ThreadId[];
       if (!pinned) {
         if (without.length === current.pinnedThreadIds.length) return false;
         nextPins = without;
       } else if (beforeThreadId) {
-        const beforeCanonical = canonicalThreadKey(beforeThreadId);
-        const idx = without.findIndex((id) => id.toLowerCase() === beforeCanonical);
+        const idx = without.indexOf(beforeThreadId);
         if (idx >= 0) {
-          nextPins = [...without.slice(0, idx), canonical, ...without.slice(idx)];
+          nextPins = [...without.slice(0, idx), targetThreadId, ...without.slice(idx)];
         } else {
-          nextPins = [canonical, ...without];
+          nextPins = [targetThreadId, ...without];
         }
       } else if (afterThreadId) {
-        const afterCanonical = canonicalThreadKey(afterThreadId);
-        const idx = without.findIndex((id) => id.toLowerCase() === afterCanonical);
+        const idx = without.indexOf(afterThreadId);
         if (idx >= 0) {
-          nextPins = [...without.slice(0, idx + 1), canonical, ...without.slice(idx + 1)];
+          nextPins = [...without.slice(0, idx + 1), targetThreadId, ...without.slice(idx + 1)];
         } else {
-          nextPins = [...without, canonical];
+          nextPins = [...without, targetThreadId];
         }
       } else if (beforeThreadId === null) {
-        nextPins = [...without, canonical];
+        nextPins = [...without, targetThreadId];
       } else if (afterThreadId === null) {
-        nextPins = [canonical, ...without];
+        nextPins = [targetThreadId, ...without];
       } else {
-        nextPins = [canonical, ...without];
+        nextPins = [targetThreadId, ...without];
       }
       nextPins = nextPins.slice(0, MAX_PINS);
       if (
@@ -135,33 +127,29 @@ export function chatPinStore(stateDir: string) {
     },
     async markDeleted(bindingId: string, targetThreadId: ThreadId): Promise<void> {
       const current = await read(bindingId);
-      const canonical = canonicalThreadKey(targetThreadId);
-      const pinnedThreadIds = current.pinnedThreadIds.filter(
-        (id) => id.toLowerCase() !== canonical,
-      );
-      const alreadyDeleted = current.deletedThreadIds.some((id) => id.toLowerCase() === canonical);
+      const pinnedThreadIds = current.pinnedThreadIds.filter((id) => id !== targetThreadId);
+      const alreadyDeleted = current.deletedThreadIds.includes(targetThreadId);
       if (!alreadyDeleted && current.deletedThreadIds.length >= MAX_DELETED) {
         throw new AssistantFileError({
           message: "Deleted chat tombstone limit reached.",
         });
       }
       const deletedThreadIds = [
-        canonical,
-        ...current.deletedThreadIds.filter((id) => id.toLowerCase() !== canonical),
+        targetThreadId,
+        ...current.deletedThreadIds.filter((id) => id !== targetThreadId),
       ];
-      // Preserve exact threadId casing in pendingCleanupThreadIds so legacy uppercase side chat
-      // directories and sidecars are cleaned completely even across restarts!
+      // Preserve exact threadId casing so legacy uppercase & lowercase UUID siblings never collide
+      // or prune each other across deletion and crash recovery!
       const pendingCleanupThreadIds = [
         targetThreadId,
-        ...(current.pendingCleanupThreadIds ?? []).filter((id) => id.toLowerCase() !== canonical),
+        ...(current.pendingCleanupThreadIds ?? []).filter((id) => id !== targetThreadId),
       ].slice(0, MAX_DELETED);
       await write({ ...current, pinnedThreadIds, deletedThreadIds, pendingCleanupThreadIds });
     },
     async markCleanupComplete(bindingId: string, targetThreadId: ThreadId): Promise<void> {
       const current = await read(bindingId);
-      const canonical = canonicalThreadKey(targetThreadId);
       const existing = current.pendingCleanupThreadIds ?? [];
-      const remaining = existing.filter((id) => id.toLowerCase() !== canonical);
+      const remaining = existing.filter((id) => id !== targetThreadId);
       if (remaining.length === existing.length) return;
       const { pendingCleanupThreadIds: _old, ...rest } = current;
       await write(remaining.length > 0 ? { ...rest, pendingCleanupThreadIds: remaining } : rest);

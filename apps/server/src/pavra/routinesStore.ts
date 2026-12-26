@@ -341,7 +341,23 @@ export function routineGoalLinksStore(stateDir: string) {
     }
   }
 
-  return { read, write, stagePending, clearPending };
+  async function pruneGoalIds(
+    binding: Pick<Binding, "id">,
+    goalIds: ReadonlySet<string>,
+  ): Promise<void> {
+    if (goalIds.size === 0) return;
+    const current = await read(binding);
+    const nextRoutines = current.routines.filter((r) => !goalIds.has(r.goalId));
+    const nextProposals = current.proposals.filter((p) => !goalIds.has(p.goalId));
+    if (
+      nextRoutines.length !== current.routines.length ||
+      nextProposals.length !== current.proposals.length
+    ) {
+      await write(binding, { ...current, routines: nextRoutines, proposals: nextProposals });
+    }
+  }
+
+  return { read, write, stagePending, clearPending, pruneGoalIds };
 }
 
 export const PendingManualRunSchema = Schema.Struct({

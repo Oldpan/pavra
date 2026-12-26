@@ -161,6 +161,7 @@ export function changeJournal(
     }
     case "setFeedBrief":
     case "regenerateFeed":
+    case "visitFeed":
     case "feedReaction":
     case "deleteFeedItem":
     case "reorderFeed":

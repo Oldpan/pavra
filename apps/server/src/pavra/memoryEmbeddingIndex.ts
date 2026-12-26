@@ -152,6 +152,7 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
   async function writeIfFenced(
     index: StoredEmbeddingIndex,
     shouldCommit?: () => Promise<boolean>,
+    activeHashes?: ReadonlySet<string>,
   ): Promise<{ readonly written: boolean; readonly persistedCount: number }> {
     return withBindingMemoryLock(stateDir, index.bindingId, async () => {
       if (shouldCommit && !(await shouldCommit())) {
@@ -159,10 +160,18 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
       }
       const filePath = await ensureIndexDirs(stateDir, index.bindingId, true);
       const boundedEntries = index.entries.slice(0, MAX_INDEX_ENTRIES);
+      const actualActivePersisted = activeHashes
+        ? boundedEntries.reduce(
+            (acc, entry) => acc + (activeHashes.has(entry.contentHash) ? 1 : 0),
+            0,
+          )
+        : index.activeIndexedEntries !== undefined
+          ? Math.min(index.activeIndexedEntries, boundedEntries.length)
+          : boundedEntries.length;
       const bounded: StoredEmbeddingIndex = {
         ...index,
-        ...(index.activeIndexedEntries !== undefined
-          ? { activeIndexedEntries: Math.min(index.activeIndexedEntries, boundedEntries.length) }
+        ...(index.activeIndexedEntries !== undefined || activeHashes !== undefined
+          ? { activeIndexedEntries: actualActivePersisted }
           : {}),
         entries: boundedEntries,
       };
@@ -171,7 +180,7 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
         throw new AssistantFileError({ message: "Embedding index exceeds maximum size." });
       }
       await replacePrivateFile(filePath, encoded, { syncDir: true });
-      return { written: true, persistedCount: boundedEntries.length };
+      return { written: true, persistedCount: actualActivePersisted };
     });
   }
 
@@ -184,18 +193,49 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
     },
   ): Promise<number> {
     const hasHandles = Boolean(options?.sourceHandles && options.sourceHandles.size > 0);
-    const originLower = options?.originThreadId?.toLowerCase();
-    if (excludedHashes.size === 0 && !hasHandles && !originLower) return 0;
+    const originExact = options?.originThreadId;
+    if (excludedHashes.size === 0 && !hasHandles && !originExact) return 0;
     return withBindingMemoryLock(stateDir, bindingId, async () => {
-      const current = await read(bindingId);
-      if (!current) return 0;
+      const filePath = await ensureIndexDirs(stateDir, bindingId, false).catch((cause) => {
+        if (isMissingFileError(cause)) return null;
+        throw cause;
+      });
+      if (!filePath) return 0;
+      let current: StoredEmbeddingIndex;
+      try {
+        const raw = await readPrivateFile(filePath, {
+          maxBytes: MAX_EMBEDDING_INDEX_BYTES,
+          privateMode: true,
+        });
+        const parsed = decodeIndex(raw);
+        if (parsed.bindingId !== bindingId) {
+          await NodeFSP.unlink(filePath).catch((unlinkErr) => {
+            if (!isMissingFileError(unlinkErr)) throw unlinkErr;
+          });
+          return 0;
+        }
+        current = parsed;
+      } catch (cause) {
+        if (isMissingFileError(cause)) return 0;
+        // Disposable cache unreadable or corrupt: unlink it so stale private vectors can NEVER
+        // reappear if permissions recover later; propagate if unlink also fails!
+        try {
+          await NodeFSP.unlink(filePath);
+          return 0;
+        } catch (unlinkErr) {
+          if (isMissingFileError(unlinkErr)) return 0;
+          throw new AssistantFileError({
+            message: "Could not clear unreadable embedding index during memory cleanup.",
+          });
+        }
+      }
       const kept = current.entries.filter((entry) => {
         if (excludedHashes.has(entry.contentHash)) return false;
         if (
-          originLower &&
+          originExact &&
           (!entry.originThreadIds ||
             entry.originThreadIds.length === 0 ||
-            entry.originThreadIds.some((tid) => tid.toLowerCase() === originLower))
+            entry.originThreadIds.includes(originExact))
         ) {
           return false;
         }
@@ -209,7 +249,6 @@ export function memoryEmbeddingIndexStore(stateDir: string) {
       });
       const removed = current.entries.length - kept.length;
       if (removed === 0) return 0;
-      const filePath = await ensureIndexDirs(stateDir, bindingId, true);
       const next: StoredEmbeddingIndex = {
         ...current,
         ...(current.activeIndexedEntries !== undefined

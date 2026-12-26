@@ -554,6 +554,25 @@ export const make = Effect.gen(function* () {
     const exclusions = options.exclusions;
     const blockedRuns = new Set<string>();
     const eligibleUserRuns = new Set<string>();
+    // Preserve full run provenance (handles + text variants of EVERY user turn in a run,
+    // including boundary-page rows that may later be sliced off by `maxMessages`) so concurrent
+    // Forget during timeline I/O ALWAYS blocks surviving assistant replies!
+    const runProvenance = new Map<
+      string,
+      { readonly handles: Set<string>; readonly texts: Set<string> }
+    >();
+    const recordRunProvenance = (runId: string | null, messageId: string, text: string) => {
+      if (!runId) return;
+      let prov = runProvenance.get(runId);
+      if (!prov) {
+        prov = { handles: new Set<string>(), texts: new Set<string>() };
+        runProvenance.set(runId, prov);
+      }
+      prov.handles.add(`message:${threadId}:${messageId}`);
+      prov.handles.add(`chat:${threadId}:${messageId}`);
+      const trimmed = text.trim();
+      if (trimmed) prov.texts.add(trimmed);
+    };
     const eligibleRows: Array<{
       readonly runId: string | null;
       readonly messageId: string;
@@ -575,6 +594,7 @@ export const make = Effect.gen(function* () {
       const observedAt = DateTime.formatIso(item.updatedAt);
       const observedMs = Date.parse(observedAt);
       const runId = item.runId ?? null;
+      recordRunProvenance(runId, item.messageId, item.text);
       const inPausedRange =
         pausedRanges &&
         pausedRanges.length > 0 &&
@@ -671,6 +691,9 @@ export const make = Effect.gen(function* () {
         ? redactMemorySecrets(row.rawText).text.trim()
         : row.rawText;
       if (!text) continue;
+      const prov = row.runId ? runProvenance.get(row.runId) : undefined;
+      const pairedHandles = prov ? Array.from(prov.handles) : undefined;
+      const pairedTextVariants = prov ? Array.from(prov.texts) : undefined;
       snippets.push({
         threadId,
         messageId: row.messageId,
@@ -678,6 +701,8 @@ export const make = Effect.gen(function* () {
         text,
         observedAt: row.observedAt,
         ...(row.runId ? { runId: row.runId } : {}),
+        ...(pairedHandles && pairedHandles.length > 0 ? { pairedHandles } : {}),
+        ...(pairedTextVariants && pairedTextVariants.length > 0 ? { pairedTextVariants } : {}),
       });
     }
     return snippets.slice(-options.maxMessages);
@@ -1090,7 +1115,9 @@ export const make = Effect.gen(function* () {
           store.readExclusions(binding.id),
         ]),
       );
-      const deletedSet = new Set(pinState.deletedThreadIds.map((id) => id.toLowerCase()));
+      // Preserve exact legacy threadId casing across lookup, isolation, and tombstones so
+      // legacy uppercase/lowercase UUID siblings NEVER read each other's messages!
+      const deletedSet = new Set(pinState.deletedThreadIds);
       const candidateChats: Array<{
         readonly threadId: ThreadId;
         readonly title: string;
@@ -1099,9 +1126,7 @@ export const make = Effect.gen(function* () {
       }> = [];
       if (isSide) {
         const ownChat = workspace.chats.find(
-          (chat) =>
-            chat.threadId.toLowerCase() === input.threadId.toLowerCase() &&
-            !deletedSet.has(chat.threadId.toLowerCase()),
+          (chat) => chat.threadId === input.threadId && !deletedSet.has(chat.threadId),
         );
         if (ownChat) {
           candidateChats.push({
@@ -1119,7 +1144,7 @@ export const make = Effect.gen(function* () {
           archived: false,
         });
         for (const chat of workspace.chats) {
-          if (deletedSet.has(chat.threadId.toLowerCase())) continue;
+          if (deletedSet.has(chat.threadId)) continue;
           if (!input.includeArchived && chat.archived) continue;
           const owned = yield* assistant
             .resolvePersonalConversation(chat.threadId)
@@ -1152,7 +1177,7 @@ export const make = Effect.gen(function* () {
 
       // Final live check after unlocked I/O: reauthorize against current binding, live tombstones,
       // live shell/project ownership, registered chats, archive policy, AND per-origin-thread
-      // Forget exclusions (propagating run-level exclusion across both user and assistant halves!).
+      // Forget exclusions (propagating run-level & boundary-provenance exclusion across both halves!).
       const { binding: liveBinding } = yield* resolvePersonal(input.threadId);
       const [liveWorkspace, livePinState, liveExclusionsStore] = yield* files(() =>
         Promise.all([
@@ -1161,57 +1186,76 @@ export const make = Effect.gen(function* () {
           store.readExclusions(liveBinding.id),
         ]),
       );
-      const liveDeletedSet = new Set(livePinState.deletedThreadIds.map((id) => id.toLowerCase()));
-      const liveChatMap = new Map(
-        liveWorkspace.chats.map((c) => [c.threadId.toLowerCase(), c] as const),
-      );
+      const liveDeletedSet = new Set(livePinState.deletedThreadIds);
+      const liveChatMap = new Map(liveWorkspace.chats.map((c) => [c.threadId, c] as const));
       const liveSideVerified = new Map<
         string,
         { readonly ok: boolean; readonly archived: boolean }
       >();
       for (const chat of candidateChats) {
         if (chat.isMain) continue;
-        const lowerTid = chat.threadId.toLowerCase();
-        if (liveDeletedSet.has(lowerTid) || !liveChatMap.has(lowerTid)) {
-          liveSideVerified.set(lowerTid, { ok: false, archived: true });
+        const tid = chat.threadId;
+        if (liveDeletedSet.has(tid) || !liveChatMap.has(tid)) {
+          liveSideVerified.set(tid, { ok: false, archived: true });
           continue;
         }
         const owned = yield* assistant
           .resolvePersonalConversation(chat.threadId)
           .pipe(Effect.orElseSucceed(() => null));
         if (!owned || owned.binding.id !== liveBinding.id) {
-          liveSideVerified.set(lowerTid, { ok: false, archived: true });
+          liveSideVerified.set(tid, { ok: false, archived: true });
         } else {
-          liveSideVerified.set(lowerTid, { ok: true, archived: owned.archived });
+          liveSideVerified.set(tid, { ok: true, archived: owned.archived });
         }
       }
 
       const lookupByOrigin = new Map<string, ReturnType<typeof buildExclusionLookup>>();
       const getOriginLookup = (tid: ThreadId) => {
-        const lower = tid.toLowerCase();
-        let lookup = lookupByOrigin.get(lower);
+        let lookup = lookupByOrigin.get(tid);
         if (!lookup) {
           lookup = buildExclusionLookup(liveExclusionsStore, tid);
-          lookupByOrigin.set(lower, lookup);
+          lookupByOrigin.set(tid, lookup);
         }
         return lookup;
+      };
+
+      const isSnippetOrPairedExcluded = (
+        snippet: ScopedChatHistorySnippet,
+        originLookup: ReturnType<typeof buildExclusionLookup>,
+      ): boolean => {
+        const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
+        if (
+          originLookup.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+          originLookup.contentHashes.has(fingerprintMemoryContent(snippet.text)) ||
+          filterExcludedMemoryLines(snippet.text, originLookup).removedCount > 0
+        ) {
+          return true;
+        }
+        for (const handle of snippet.pairedHandles ?? []) {
+          if (originLookup.sourceHandleHashes.has(fingerprintSourceHandle(handle))) {
+            return true;
+          }
+        }
+        for (const textVariant of snippet.pairedTextVariants ?? []) {
+          if (
+            originLookup.contentHashes.has(fingerprintMemoryContent(textVariant)) ||
+            filterExcludedMemoryLines(textVariant, originLookup).removedCount > 0
+          ) {
+            return true;
+          }
+        }
+        return false;
       };
 
       // Propagate exclusions across both halves of any run before emitting hits.
       const blockedRunsByThread = new Map<string, Set<string>>();
       for (const { chat, snippet } of scanned) {
         const originLookup = getOriginLookup(chat.threadId);
-        const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
-        const excluded =
-          originLookup.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-          originLookup.contentHashes.has(fingerprintMemoryContent(snippet.text)) ||
-          filterExcludedMemoryLines(snippet.text, originLookup).removedCount > 0;
-        if (excluded && snippet.runId) {
-          const lower = chat.threadId.toLowerCase();
-          let set = blockedRunsByThread.get(lower);
+        if (isSnippetOrPairedExcluded(snippet, originLookup) && snippet.runId) {
+          let set = blockedRunsByThread.get(chat.threadId);
           if (!set) {
             set = new Set<string>();
-            blockedRunsByThread.set(lower, set);
+            blockedRunsByThread.set(chat.threadId, set);
           }
           set.add(snippet.runId);
         }
@@ -1219,24 +1263,20 @@ export const make = Effect.gen(function* () {
 
       const allHits: PavraChatSearchHit[] = [];
       for (const { chat, snippet } of scanned) {
-        const lowerTid = chat.threadId.toLowerCase();
-        if (liveDeletedSet.has(lowerTid)) continue;
+        const tid = chat.threadId;
+        if (liveDeletedSet.has(tid)) continue;
         if (chat.isMain) {
-          if (liveBinding.threadId.toLowerCase() !== lowerTid) continue;
+          if (liveBinding.threadId !== tid) continue;
         } else {
-          const verified = liveSideVerified.get(lowerTid);
+          const verified = liveSideVerified.get(tid);
           if (!verified?.ok) continue;
           if (!input.includeArchived && verified.archived) continue;
         }
-        if (snippet.runId && blockedRunsByThread.get(lowerTid)?.has(snippet.runId)) {
+        if (snippet.runId && blockedRunsByThread.get(tid)?.has(snippet.runId)) {
           continue;
         }
         const originLookup = getOriginLookup(chat.threadId);
-        const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
-        if (
-          originLookup.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
-          originLookup.contentHashes.has(fingerprintMemoryContent(snippet.text))
-        ) {
+        if (isSnippetOrPairedExcluded(snippet, originLookup)) {
           continue;
         }
         const cleaned = filterExcludedMemoryLines(snippet.text, originLookup).content;
@@ -1250,12 +1290,10 @@ export const make = Effect.gen(function* () {
           threadId: chat.threadId,
           threadTitle: (chat.isMain
             ? liveWorkspace.displayName?.trim() || "Pavra"
-            : (liveChatMap.get(lowerTid)?.title ?? chat.title)
+            : (liveChatMap.get(tid)?.title ?? chat.title)
           ).slice(0, 160),
           isMain: chat.isMain,
-          archived: chat.isMain
-            ? false
-            : (liveSideVerified.get(lowerTid)?.archived ?? chat.archived),
+          archived: chat.isMain ? false : (liveSideVerified.get(tid)?.archived ?? chat.archived),
           messageId: snippet.messageId,
           role: snippet.role,
           excerpt: excerpt.slice(0, 400),

@@ -48,6 +48,9 @@ import {
 } from "./memoryVersioning.ts";
 import {
   editionKindForDate,
+  isWakingEditionSlot,
+  localEditionDateSlug,
+  nextScheduledSlotMs,
   proactiveEditionsStore,
   type ParsedProactivePolicy,
 } from "./proactiveEditions.ts";
@@ -183,6 +186,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
       change.action === "briefFeedback" ||
       change.action === "setFeedBrief" ||
       change.action === "regenerateFeed" ||
+      change.action === "visitFeed" ||
       change.action === "feedReaction" ||
       change.action === "deleteFeedItem" ||
       change.action === "reorderFeed" ||
@@ -423,24 +427,60 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           tasteSignals: id === binding.threadId ? buildTasteSignalsBlock(storedTaste) : null,
         });
         const newsGuidance = buildNewsBriefGuidance(storedBrief.text);
+        const dueActiveGoals = activeGoals.filter(
+          (g) => g.followUp?.threadId === id && g.followUp.state === "due",
+        );
         const hasUrgentSignal =
-          activeGoals.some((g) => g.followUp?.threadId === id && g.followUp.state === "due") ||
+          dueActiveGoals.length > 0 ||
           before.feed.some((item) => item.reason === "waiting" || item.reason === "failed");
         const visitRequested = visitTriggerPending.delete(id);
-        const editionCheck = yield* file(() =>
-          proactiveStore.canEmitEdition({
-            nowIso,
-            urgent: hasUrgentSignal,
-            manual: manualRegenerate,
-            convSequence: before.sequence,
-          }),
-        );
+        const [regularEditionCheck, editionCheck, editionsLedger] = yield* Effect.all([
+          file(() =>
+            proactiveStore.canEmitEdition({
+              nowIso,
+              urgent: false,
+              manual: manualRegenerate,
+              convSequence: before.sequence,
+            }),
+          ),
+          file(() =>
+            proactiveStore.canEmitEdition({
+              nowIso,
+              urgent: hasUrgentSignal,
+              manual: manualRegenerate,
+              convSequence: before.sequence,
+            }),
+          ),
+          file(() => proactiveStore.read(before.sequence)),
+        ]);
 
-        const feedDeliveryAllowed = manualRegenerate || editionCheck.allowed;
+        // An urgent slot (when regular daily edition budget is exhausted) is ONLY granted for
+        // actually urgent items (waiting/failed tasks or items tied to a due active goal) — NEVER
+        // for an unrelated routine brief or topic card!
+        const urgentOnlyMode =
+          !manualRegenerate && !regularEditionCheck.allowed && editionCheck.allowed;
+        const itemMatchesUrgentSignal = (item: {
+          readonly reason: string;
+          readonly title: string;
+          readonly detail: string;
+        }): boolean => {
+          if (item.reason === "waiting" || item.reason === "failed") return true;
+          if (dueActiveGoals.length === 0) return false;
+          const hay = `${item.title} ${item.detail}`.toLowerCase();
+          return dueActiveGoals.some((g) => {
+            const words = g.title
+              .toLowerCase()
+              .split(/\s+/u)
+              .filter((w) => w.length >= 4);
+            return words.length > 0 && words.every((w) => hay.includes(w));
+          });
+        };
+
+        const feedDeliveryAllowed = manualRegenerate || regularEditionCheck.allowed;
         const notesOnlyDueToCadence = !feedDeliveryAllowed;
 
         // Enforce proactive cadence admission: when daily edition budget is exhausted or quiet
-        // hours are active (and not manual), NEVER publish new topic news or Feed/Idea cards!
+        // hours are active (and not manual), NEVER publish new topic news or unrelated Feed/Idea cards!
         const due = !feedDeliveryAllowed
           ? []
           : manualRegenerate
@@ -461,9 +501,33 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           before.preferences.autoBriefs &&
           (before.feed.length === 0 ||
             nowMs - Date.parse(before.feed[0]!.updatedAt) >= 4 * 60 * 60_000);
+        // Independent scheduled time-of-day Feed slot evaluation (morning/midday/evening) for
+        // configured daily briefs even when there is no recent chat or topic news!
+        const currentSlotKind = editionKindForDate(nowIso);
+        const todaySlotSlug = localEditionDateSlug(nowIso);
+        const currentSlotKey = `${todaySlotSlug}:${currentSlotKind}`;
+        const lastAttemptSlotKey = storedBrief.lastAttemptAt
+          ? `${localEditionDateSlug(storedBrief.lastAttemptAt)}:${editionKindForDate(storedBrief.lastAttemptAt)}`
+          : null;
+        const slotAlreadyPublishedToday = editionsLedger.editions.some(
+          (e) => localEditionDateSlug(e.at) === todaySlotSlug && e.kind === currentSlotKind,
+        );
+        const slotAlreadyEvaluated =
+          storedBrief.lastScheduledSlot === currentSlotKey ||
+          lastAttemptSlotKey === currentSlotKey ||
+          slotAlreadyPublishedToday;
+        const scheduledSlotDue =
+          !memoryPaused &&
+          !manualRegenerate &&
+          !visitEditionStale &&
+          feedDeliveryAllowed &&
+          before.preferences.autoBriefs &&
+          storedBrief.text.trim().length > 0 &&
+          isWakingEditionSlot(nowIso) &&
+          !slotAlreadyEvaluated;
         const readMessages =
           !memoryPaused &&
-          (manualRegenerate || visitEditionStale
+          (manualRegenerate || visitEditionStale || scheduledSlotDue
             ? before.preferences.autoBriefs && !!shell.latestRunId
             : (before.preferences.autoNotes ||
                 (before.preferences.autoBriefs && feedDeliveryAllowed)) &&
@@ -490,7 +554,9 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               })
             : null;
         const editorialBatch =
-          feedDeliveryAllowed && before.preferences.autoBriefs && fresh.length > 0
+          (feedDeliveryAllowed || urgentOnlyMode) &&
+          before.preferences.autoBriefs &&
+          fresh.length > 0
             ? digestBatch(before, fresh, started - idleMs, guidance, {
                 feedOnly: true,
                 activeGoalTitles,
@@ -498,7 +564,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               })
             : null;
         const regenBatch =
-          (manualRegenerate || visitEditionStale) && !editorialBatch
+          (manualRegenerate || visitEditionStale || scheduledSlotDue) && !editorialBatch
             ? regenerateDigestBatch(before, pairs, guidance, pausedRanges, initialExclusions, {
                 activeGoalTitles,
               })
@@ -507,12 +573,17 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
           !manualRegenerate &&
           (notesBatch !== null || editorialBatch !== null) &&
           writerBudget === 0;
+        const nextSlotWakeMs =
+          before.preferences.autoBriefs && storedBrief.text.trim().length > 0
+            ? nextScheduledSlotMs(nowIso)
+            : Number.POSITIVE_INFINITY;
         const nextWake = Math.min(
           due.length > (topic ? 1 : 0) || deferred ? nowMs : Number.POSITIVE_INFINITY,
           before.topics.some((item) => item.enabled) && before.preferences.autoBriefs
             ? nowMs + topicCheckMs
             : Number.POSITIVE_INFINITY,
           !shell.activeRunId && eligibleAt > nowMs ? eligibleAt : Number.POSITIVE_INFINITY,
+          nextSlotWakeMs,
         );
         if ((!process || deferred) && !topic && !regenBatch) {
           if (manualRegenerate) {
@@ -612,13 +683,23 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
 
               const priorFeedIds = new Set(latest.feed.map((item) => item.id));
               const priorIdeaIds = new Set(latest.ideas.map((item) => item.id));
-              const addedFeedIds = next.feed
-                .filter((item) => !priorFeedIds.has(item.id))
-                .map((item) => item.id);
-              const addedIdeaIds = next.ideas
-                .filter((item) => !priorIdeaIds.has(item.id))
-                .map((item) => item.id);
+              const addedFeedItems = next.feed.filter((item) => !priorFeedIds.has(item.id));
+              const addedIdeaItems = next.ideas.filter((item) => !priorIdeaIds.has(item.id));
+              const addedFeedIds = addedFeedItems.map((item) => item.id);
+              const addedIdeaIds = addedIdeaItems.map((item) => item.id);
               const deliveredCount = addedFeedIds.length + addedIdeaIds.length;
+              // When regular edition budget is exhausted, reject publication unless the newly
+              // added items genuinely address an urgent signal (never spend an urgent slot on an
+              // unrelated space/news/routine brief)!
+              if (
+                options.proactivePublish &&
+                !manualRegenerate &&
+                deliveredCount > 0 &&
+                urgentOnlyMode &&
+                !addedFeedItems.some(itemMatchesUrgentSignal)
+              ) {
+                return { next: latest, feedChanged: false, blockedByCadence: true } as const;
+              }
               const editionKind =
                 manualRegenerate || visitEditionStale
                   ? ("adhoc" as const)
@@ -646,6 +727,8 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               yield* input.saveLocal(next, localFile.write);
 
               if (options.proactivePublish && deliveredCount > 0) {
+                // Keep pending marker intact UNTIL BOTH editions.json AND feed-taste provenance
+                // links are durably committed so a transient taste I/O error never loses links!
                 yield* file(() =>
                   proactiveStore.recordEdition({
                     at: commitNowIso,
@@ -653,6 +736,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     urgent: isUrgent,
                     itemCount: deliveredCount,
                     summary: `${editionKind} edition (${deliveredCount} items)`,
+                    keepPending: true,
                   }),
                 );
                 const latestTaste = yield* file(tasteStore.read);
@@ -685,6 +769,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                     updatedAt: commitNowIso,
                   }),
                 );
+                yield* file(() => proactiveStore.clearPendingEdition());
                 yield* input.notify;
               }
               return { next, feedChanged, blockedByCadence: false } as const;
@@ -820,7 +905,11 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 }
               }
             }
-          } else if (!pausedMidFlight && (manualRegenerate || visitEditionStale) && regenBatch) {
+          } else if (
+            !pausedMidFlight &&
+            (manualRegenerate || visitEditionStale || scheduledSlotDue) &&
+            regenBatch
+          ) {
             if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
               pausedMidFlight = true;
             } else {
@@ -832,7 +921,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 {
                   checkPaused: true,
                   proactivePublish: true,
-                  urgent: hasUrgentSignal,
+                  urgent: false,
                   editorialLinks: collectedLinks,
                 },
                 (local, liveExclusions, livePolicy) => {
@@ -864,6 +953,23 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 if (committed.feedChanged) updatedAnything = true;
               } else if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
                 pausedMidFlight = true;
+              }
+              if (scheduledSlotDue && !pausedMidFlight) {
+                yield* lock(
+                  Effect.gen(function* () {
+                    const latestBrief = yield* file(briefStore.read);
+                    yield* file(() =>
+                      briefStore.write({
+                        ...latestBrief,
+                        lastScheduledSlot: currentSlotKey,
+                        lastAttemptAt: finishedAt,
+                        ...(committed && committed.feedChanged
+                          ? { lastGeneratedAt: finishedAt }
+                          : {}),
+                      }),
+                    );
+                  }),
+                ).pipe(Effect.ignore);
               }
             }
           }

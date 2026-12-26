@@ -43,6 +43,7 @@ import {
   isConflictExcluded,
   isTimestampInPausedRange,
   memoryVersionStore,
+  type ClaimMetaEntry,
   type MemoryManifest,
   type PendingDailyEntry,
 } from "./memoryVersioning.ts";
@@ -156,13 +157,15 @@ export async function buildDreamingSnapshot(input: {
   readonly nowIso: string;
 }): Promise<DreamingSnapshot | null> {
   const store = memoryVersionStore(input.stateDir);
-  const [manifest, disk, claimsStore, exclusionsStore, mainConv] = await Promise.all([
-    store.reconcileWithDisk(input.binding, input.nowIso),
-    store.readDiskMemory(input.binding),
-    store.readClaims(input.binding.id),
-    store.readExclusions(input.binding.id),
-    conversationFile(input.stateDir, input.binding, input.mainThreadId).read(),
-  ]);
+  const [manifest, disk, claimsStore, claimMetaEntries, exclusionsStore, mainConv] =
+    await Promise.all([
+      store.reconcileWithDisk(input.binding, input.nowIso),
+      store.readDiskMemory(input.binding),
+      store.readClaims(input.binding.id),
+      store.readClaimMetaEntries(input.binding.id),
+      store.readExclusions(input.binding.id),
+      conversationFile(input.stateDir, input.binding, input.mainThreadId).read(),
+    ]);
 
   if (manifest.memoryPaused) return null;
 
@@ -292,6 +295,7 @@ export async function buildDreamingSnapshot(input: {
     filterExcludedMemoryLines(disk.content, exclusions).content,
     claimsStore.claims,
     effectiveNowMs,
+    claimMetaEntries,
   ).content;
   return {
     jobId: NodeCrypto.randomUUID(),
@@ -419,7 +423,6 @@ const DREAM_GROUNDING_STOPWORDS = new Set([
   "some",
   "more",
   "most",
-  "only",
   "than",
   "then",
   "when",
@@ -438,7 +441,6 @@ const DREAM_GROUNDING_STOPWORDS = new Set([
   "wants",
   "need",
   "needs",
-  "always",
   "usually",
   "often",
   "please",
@@ -455,7 +457,7 @@ const DREAM_GROUNDING_STOPWORDS = new Set([
 function tokenSet(text: string): Set<string> {
   const norm = normalizeMemoryMatchText(text);
   const tokens = new Set<string>();
-  for (const m of norm.matchAll(/[a-z0-9]{2,}/gu)) {
+  for (const m of norm.matchAll(/[a-z0-9]{2,}|\d+/gu)) {
     const tok = m[0];
     if (DREAM_GROUNDING_STOPWORDS.has(tok)) continue;
     tokens.add(tok);
@@ -479,6 +481,9 @@ const INTERROGATIVE_START_RE =
 const NEGATION_POLARITY_RE =
   /(?:\b(?:never|no|not|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|won't|will\s+not|can't|cannot|avoid|hate|dislike|stop(?:ped)?|without|refuse|quit)\b|(?:从不|决不|绝不|不要|不用|不喜欢|讨厌|不喝|不吃|避免|拒绝|别再|不再|没有|并非|不是))/iu;
 
+const POLARITY_CLAUSE_SPLIT_RE =
+  /(?:\s*[,;—]\s*|\s+\b(?:but|however|rather\s+than|instead\s+of|except|whereas|while)\b\s*|[，；]|(?:但是|不过|而不是|而非))/iu;
+
 const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "user",
   "prefer",
@@ -497,9 +502,6 @@ const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "use",
   "uses",
   "using",
-  "always",
-  "never",
-  "only",
   "send",
   "when",
   "happen",
@@ -546,10 +548,6 @@ const GENERIC_CLAIM_FRAMING_TOKENS = new Set([
   "喜欢",
   "习惯",
   "使用",
-  "总是",
-  "始终",
-  "从不",
-  "不要",
   "希望",
   "需要",
 ]);
@@ -563,18 +561,43 @@ function stemEnglishToken(token: string): string {
   return token;
 }
 
-function isQuestionOnlyUserPrompt(userText: string): boolean {
-  const trimmed = userText.trim();
-  if (!trimmed) return true;
-  // Interrogative prompts (e.g. "Do I prefer cinnamon coffee brewing methods?") are questions,
-  // NOT positive user assertions, even when they contain an embedded "I prefer" substring!
-  if (/[?？]\s*$/u.test(trimmed) && !/[.。!！]/u.test(trimmed.slice(0, -1))) return true;
-  if (INTERROGATIVE_START_RE.test(trimmed) && !/[.。!！]/u.test(trimmed.slice(0, -1))) return true;
-  return false;
+function extractDeclarativeUserText(userText: string): string {
+  const segments = userText.match(/[^.。!！?？\n]+[.。!！?？\n]*/gu) ?? [];
+  const kept: string[] = [];
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    if (/[?？]\s*$/u.test(seg)) continue;
+    const withoutPunct = seg.replace(/[.。!！?？\s]+$/u, "").trim();
+    if (!withoutPunct || INTERROGATIVE_START_RE.test(withoutPunct)) continue;
+    kept.push(seg);
+  }
+  return kept.join(" ").trim();
 }
 
 function hasNegationPolarity(text: string): boolean {
   return NEGATION_POLARITY_RE.test(text);
+}
+
+function extractTokenPolarities(text: string): {
+  readonly pos: Set<string>;
+  readonly neg: Set<string>;
+} {
+  const pos = new Set<string>();
+  const neg = new Set<string>();
+  const clauses = text.split(POLARITY_CLAUSE_SPLIT_RE);
+  for (const rawClause of clauses) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+    const isNeg = NEGATION_POLARITY_RE.test(clause);
+    const target = isNeg ? neg : pos;
+    for (const tok of tokenSet(clause)) {
+      if (GENERIC_CLAIM_FRAMING_TOKENS.has(tok)) continue;
+      target.add(tok);
+      target.add(stemEnglishToken(tok));
+    }
+  }
+  return { pos, neg };
 }
 
 const IANA_TIMEZONE_RE =
@@ -610,16 +633,25 @@ function overlapsSource(
     readonly assistantText?: string;
   },
 ): boolean {
-  const normSource = normalizeMemoryMatchText(sourceText);
+  const effectiveSource = options?.strictUserEvidence
+    ? extractDeclarativeUserText(sourceText)
+    : sourceText;
+  const normSource = normalizeMemoryMatchText(effectiveSource);
   const normClaim = normalizeMemoryMatchText(claimText);
   if (!normSource || !normClaim) return false;
   if (options?.strictUserEvidence) {
-    if (isQuestionOnlyUserPrompt(sourceText)) return false;
-    // Reject inverted polarity (e.g. "I never use cinnamon" -> "I use cinnamon").
-    if (hasNegationPolarity(sourceText) !== hasNegationPolarity(claimText)) return false;
+    if (hasNegationPolarity(effectiveSource) !== hasNegationPolarity(claimText)) return false;
+    const srcPol = extractTokenPolarities(effectiveSource);
+    const claimPol = extractTokenPolarities(claimText);
+    for (const tok of claimPol.pos) {
+      if (srcPol.neg.has(tok) && !srcPol.pos.has(tok)) return false;
+    }
+    for (const tok of claimPol.neg) {
+      if (srcPol.pos.has(tok) && !srcPol.neg.has(tok)) return false;
+    }
   }
   const claimTokens = tokenSet(claimText);
-  const sourceTokens = tokenSet(sourceText);
+  const sourceTokens = tokenSet(effectiveSource);
   const sourceStems = new Set(Array.from(sourceTokens, stemEnglishToken));
   if (options?.strictUserEvidence) {
     if (options.assistantText) {
@@ -631,9 +663,6 @@ function overlapsSource(
       }
     }
     const allowedIanaRegions = supportedIanaRegionTokens(claimText, sourceTokens, sourceStems);
-    // Every distinctive content token asserted in a durable user claim MUST be supported by the
-    // user's own message so invented values (e.g. adding "cinnamon" to a dark-roast preference)
-    // route to human review instead of silently committing!
     for (const token of claimTokens) {
       if (GENERIC_CLAIM_FRAMING_TOKENS.has(token)) continue;
       if (allowedIanaRegions.has(token)) continue;
@@ -1219,7 +1248,7 @@ export async function commitDreamingPlan(input: {
       return c;
     });
 
-    const mergedClaims: PavraMemoryClaim[] = [
+    const mergedClaimsAll: PavraMemoryClaim[] = [
       ...finalNewClaims,
       ...currentClaimsStore.claims
         .filter((c) => !isClaimExcluded(c, liveExclusions))
@@ -1232,7 +1261,18 @@ export async function commitDreamingPlan(input: {
           }
           return c;
         }),
-    ].slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+    ];
+    const mergedClaims = mergedClaimsAll.slice(0, PAVRA_MEMORY_CLAIMS_MAX);
+    const rolledOffClaimMeta: ClaimMetaEntry[] = mergedClaimsAll
+      .slice(PAVRA_MEMORY_CLAIMS_MAX)
+      .filter((c) => c.validUntil !== undefined || c.status === "expired")
+      .map((c) => ({
+        claimId: c.claimId,
+        ...(c.memoryLine !== undefined ? { memoryLine: c.memoryLine } : {}),
+        ...(c.validUntil !== undefined ? { validUntil: c.validUntil } : {}),
+        textHash: fingerprintMemoryContent(c.text),
+        ...(c.status === "expired" ? { expired: true as const } : {}),
+      }));
 
     if (finalNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting) {
       nextClaimsStore = { version: 1, bindingId: input.binding.id, claims: mergedClaims };
@@ -1341,6 +1381,7 @@ export async function commitDreamingPlan(input: {
           }
         : {}),
       ...(nextClaimsStore ? { claimsStore: nextClaimsStore } : {}),
+      ...(rolledOffClaimMeta.length > 0 ? { rolledOffClaimMeta } : {}),
       ...(stagedDailyEntries.length > 0 ? { dailyEntries: stagedDailyEntries } : {}),
       ...(stagedReflectionLines.length > 0 ? { reflectionLines: stagedReflectionLines } : {}),
       ...(stagedSynthesisLines !== undefined ? { synthesisLines: stagedSynthesisLines } : {}),

@@ -1,72 +1,148 @@
-import { pavraReleaseApi, type PavraApkUpdate } from "./pavra-apk";
+import { type PavraApkUpdate } from "./pavra-apk";
+import {
+  buildPavraDownloadCandidates,
+  buildPavraUpdateMirrors,
+  type PavraDownloadCandidate,
+  type PavraUpdateMirror,
+} from "./pavra-apk-sources";
 
-interface PartialApk {
-  readonly size: number;
-  download(
-    url: string,
+export type PartFetchStep =
+  | "complete"
+  | "interrupted"
+  | "slow"
+  | "rejected"
+  | "unreachable"
+  | "invalid"
+  | "storage"
+  | "cancelled";
+
+export interface ResumableApkTransport {
+  readonly partSize: number;
+  fetchToPart(
+    candidate: PavraDownloadCandidate,
     options: {
-      signal: AbortSignal;
-      headers?: Record<string, string>;
-      onProgress: (event: { bytesWritten: number; totalBytes: number }) => void;
+      readonly signal: AbortSignal;
+      readonly allowSlowBailout: boolean;
+      readonly onProgress: (event: {
+        readonly bytesWritten: number;
+        readonly totalBytes: number;
+      }) => void;
     },
-  ): Promise<unknown>;
+  ): Promise<PartFetchStep>;
   moveToCache(): Promise<void>;
-  discard(): void;
+  verifyTarget?(): Promise<boolean>;
+  discardPart(): void;
+  discardTarget?(): void;
 }
+
+export interface DownloadPavraApkOptions {
+  readonly mirrors?: ReadonlyArray<PavraUpdateMirror>;
+  readonly preferredMirrorId?: string | null;
+  readonly retriesPerCandidate?: number;
+  readonly onMirrorVerified?: (mirrorId: string) => void;
+}
+
+const DEFAULT_RETRIES_PER_CANDIDATE = 2;
 
 export async function downloadPavraApk(
   apk: PavraApkUpdate,
   signal: AbortSignal,
-  progress: (bytes: number) => void,
-  partial: PartialApk,
-): Promise<void | "invalid"> {
-  const controller = new AbortController();
-  const cancel = () => controller.abort();
+  progress: (bytes: number, source?: string) => void,
+  transport: ResumableApkTransport,
+  options?: DownloadPavraApkOptions,
+): Promise<void | "storage" | "invalid"> {
   if (signal.aborted) return;
-  signal.addEventListener("abort", cancel, { once: true });
-  let invalid = false;
-  let moved = false;
-  let started = false;
-  const options = {
-    signal: controller.signal,
-    onProgress({ bytesWritten, totalBytes }: { bytesWritten: number; totalBytes: number }) {
-      if (bytesWritten > apk.size || (totalBytes > 0 && totalBytes !== apk.size)) {
-        invalid = true;
-        cancel();
+
+  const mirrors = options?.mirrors ?? buildPavraUpdateMirrors();
+  const candidates = buildPavraDownloadCandidates(apk, mirrors, options?.preferredMirrorId);
+  const retriesPerCandidate = options?.retriesPerCandidate ?? DEFAULT_RETRIES_PER_CANDIDATE;
+
+  let hadInvalid = false;
+
+  for (const [index, candidate] of candidates.entries()) {
+    const isLast = index === candidates.length - 1;
+    let attempt = 0;
+
+    while (true) {
+      if (signal.aborted) return;
+
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort();
+      signal.addEventListener("abort", onParentAbort, { once: true });
+
+      let oversized = false;
+      let step: PartFetchStep;
+      try {
+        progress(Math.min(transport.partSize, apk.size), candidate.label);
+        step = await transport.fetchToPart(candidate, {
+          signal: attemptController.signal,
+          allowSlowBailout: !isLast,
+          onProgress({ bytesWritten, totalBytes }) {
+            if (bytesWritten > apk.size || (totalBytes > 0 && totalBytes !== apk.size)) {
+              oversized = true;
+              attemptController.abort();
+              return;
+            }
+            if (!signal.aborted) {
+              progress(bytesWritten, candidate.label);
+            }
+          },
+        });
+      } catch {
+        step = signal.aborted ? "cancelled" : oversized ? "invalid" : "unreachable";
+      } finally {
+        signal.removeEventListener("abort", onParentAbort);
+      }
+
+      if (oversized) step = "invalid";
+      if (signal.aborted || step === "cancelled") {
+        // Keep the .part file so retrying resumes instead of restarting from zero.
         return;
       }
-      if (bytesWritten > 0) started = true;
-      progress(bytesWritten);
-    },
-  };
-  try {
-    // Both routes point to the same pinned file. Never restart a partial transfer or
-    // retry a user cancellation or an integrity failure through the other endpoint.
-    if (apk.githubAssetId !== undefined) {
-      try {
-        await partial.download(`${pavraReleaseApi}/assets/${apk.githubAssetId}`, {
-          ...options,
-          headers: { Accept: "application/octet-stream" },
-        });
-      } catch (error) {
-        if (controller.signal.aborted || started) throw error;
-        partial.discard();
-        await partial.download(apk.url, options);
+
+      if (step === "storage") {
+        return "storage";
       }
-    } else {
-      await partial.download(apk.url, options);
+
+      if (step === "complete") {
+        if (transport.partSize !== apk.size) {
+          transport.discardPart();
+          hadInvalid = true;
+          break;
+        }
+        await transport.moveToCache();
+        if (transport.verifyTarget) {
+          const valid = await transport.verifyTarget();
+          if (!valid) {
+            // Corrupt or tampered mirror response: wipe both files and try the next mirror cleanly.
+            transport.discardTarget?.();
+            transport.discardPart();
+            hadInvalid = true;
+            break;
+          }
+        }
+        options?.onMirrorVerified?.(candidate.mirrorId);
+        return;
+      }
+
+      if (step === "invalid") {
+        transport.discardPart();
+        hadInvalid = true;
+        break;
+      }
+
+      if (step === "slow" || step === "rejected" || step === "unreachable") {
+        // Preserve already-downloaded bytes in .part so the next mirror can resume via HTTP Range.
+        break;
+      }
+
+      // step === "interrupted": retry resume on the same mirror up to retriesPerCandidate times.
+      if (++attempt > retriesPerCandidate) {
+        break;
+      }
     }
-    if (signal.aborted) return;
-    if (invalid || partial.size !== apk.size) return "invalid";
-    // Android opens the destination for verification immediately after this returns.
-    await partial.moveToCache();
-    moved = true;
-  } catch (error) {
-    if (invalid) return "invalid";
-    throw error;
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    // Expo updates the source object's URI after moving it. It now refers to the verified path.
-    if (!moved) partial.discard();
   }
+
+  if (hadInvalid) return "invalid";
+  throw new Error("All Pavra download sources failed");
 }

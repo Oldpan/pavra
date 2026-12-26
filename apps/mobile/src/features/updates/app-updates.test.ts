@@ -112,14 +112,23 @@ describe("Pavra APK releases", () => {
   it("offers the exact APK for a newer Android build and never offers a downgrade", async () => {
     using request = vi
       .spyOn(globalThis, "fetch")
-      .mockImplementation(async () => Response.json(release));
+      .mockImplementation(async (input) =>
+        input === "https://github.com/Oldpan/pavra/releases/latest/download/update.json"
+          ? Response.json(release)
+          : new Response(null, { status: 503 }),
+      );
     expect(await findPavraApkUpdate("2.5.0", 2)).toEqual({
       version: "2.6.0",
       versionCode: 3,
       url,
       size: 100,
       sha256: "a".repeat(64),
+      sourceMirrorId: "github",
     });
+    expect(request).toHaveBeenCalledWith(
+      "https://edgeone.gh-proxy.org/https://github.com/Oldpan/pavra/releases/latest/download/update.json",
+      expect.objectContaining({ credentials: "omit" }),
+    );
     expect(request).toHaveBeenCalledWith(
       "https://github.com/Oldpan/pavra/releases/latest/download/update.json",
       expect.objectContaining({ credentials: "omit" }),
@@ -129,7 +138,40 @@ describe("Pavra APK releases", () => {
     expect(await findPavraApkUpdate("2.7.0", 2)).toBeNull();
   });
 
-  it("uses GitHub metadata if the download site stalls and cancels the losing request", async () => {
+  it("uses the fastest mirror manifest and accepts a configured self-hosted mirror URL", async () => {
+    const blocked = Promise.withResolvers<Response>();
+    const selfHostedUrl = "https://dl.example.com/download/2.6.0/pavra-arm64.apk";
+    using request = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      input === "https://dl.example.com/update.json"
+        ? Response.json({
+            ...release,
+            assets: { arm64: { ...release.assets.arm64, url: selfHostedUrl } },
+          })
+        : blocked.promise,
+    );
+    const result = await findPavraApkUpdate("2.5.0", 2, {
+      mirrors: [
+        { id: "self-hosted", label: "dl.example.com", selfHostedOrigin: "https://dl.example.com" },
+        { id: "github", label: "GitHub" },
+      ],
+    });
+    expect(result).toEqual({
+      version: "2.6.0",
+      versionCode: 3,
+      url,
+      size: 100,
+      sha256: "a".repeat(64),
+      sourceMirrorId: "self-hosted",
+    });
+    const pending = request.mock.calls.filter(
+      ([input]) => input !== "https://dl.example.com/update.json",
+    );
+    expect(pending.length).toBe(2);
+    expect(pending.every(([, init]) => init?.signal?.aborted)).toBe(true);
+    blocked.resolve(Response.json(release));
+  });
+
+  it("uses GitHub metadata if the download site stalls and cancels all losing requests", async () => {
     const blocked = Promise.withResolvers<Response>();
     using request = vi
       .spyOn(globalThis, "fetch")
@@ -143,14 +185,16 @@ describe("Pavra APK releases", () => {
       versionCode: 3,
       url,
       githubAssetId: 21,
+      sourceMirrorId: "github",
     });
-    const pending = request.mock.calls.find(([input]) => input !== api);
-    expect(pending?.[1]?.signal?.aborted).toBe(true);
+    const pending = request.mock.calls.filter(([input]) => input !== api);
+    expect(pending.length).toBeGreaterThanOrEqual(2);
+    expect(pending.every(([, init]) => init?.signal?.aborted)).toBe(true);
     blocked.resolve(Response.json(release));
     expect(await findPavraApkUpdate("2.5.0", 3)).toBeNull();
   });
 
-  it("stops both checks on the same deadline even if a response body never resolves", async () => {
+  it("stops all racing checks on the same deadline even if response bodies never resolve", async () => {
     const stuck = Promise.withResolvers<Response>();
     using request = vi.spyOn(globalThis, "fetch").mockReturnValue(stuck.promise);
     vi.useFakeTimers();
@@ -158,8 +202,8 @@ describe("Pavra APK releases", () => {
       const result = expect(findPavraApkUpdate("2.5.0", 2)).rejects.toMatchObject({
         _tag: "PavraCheckTimeout",
       });
-      await vi.advanceTimersByTimeAsync(6000);
-      expect(request.mock.calls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(request.mock.calls).toHaveLength(6);
       expect(request.mock.calls.every(([, init]) => init?.signal?.aborted)).toBe(true);
       await result;
     } finally {
@@ -221,7 +265,7 @@ describe("Pavra APK releases", () => {
     const install = vi.fn(async () => "current" as const);
     const updater = createPavraApkUpdater({
       download: async (_apk, _signal, progress) => {
-        progress(50);
+        progress(50, "edgeone.gh-proxy.org");
         await transfer.promise;
       },
       verify: async () => true,
@@ -231,7 +275,11 @@ describe("Pavra APK releases", () => {
     });
     await updater.check("2.5.0", 2);
     const running = updater.update(updater.snapshot());
-    expect(updater.snapshot()).toMatchObject({ status: "downloading", bytes: 50 });
+    expect(updater.snapshot()).toMatchObject({
+      status: "downloading",
+      bytes: 50,
+      source: "edgeone.gh-proxy.org",
+    });
     const secondTap = updater.update(updater.snapshot());
     await updater.check("2.6.0", 3);
     updater.cancel();
@@ -309,7 +357,7 @@ describe("Pavra APK releases", () => {
     expect(install).toHaveBeenCalledOnce();
     await updater.update(updater.snapshot());
     expect(updater.snapshot()).toEqual({ status: "current" });
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(6);
     expect(install).toHaveBeenLastCalledWith(
       expect.objectContaining({ versionCode: 3, url, sha256: "a".repeat(64) }),
     );

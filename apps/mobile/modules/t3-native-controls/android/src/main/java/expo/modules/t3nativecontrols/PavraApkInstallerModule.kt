@@ -10,6 +10,7 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.core.content.pm.PackageInfoCompat
@@ -19,18 +20,40 @@ import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+private const val MAX_APK_BYTES = 512L * 1024L * 1024L
+private const val MAX_REDIRECTS = 8
+private const val CONNECT_TIMEOUT_MS = 12_000
+private const val READ_TIMEOUT_MS = 20_000
+private const val PROGRESS_STEP_BYTES = 256L * 1024L
+private const val PROGRESS_STEP_MS = 250L
+private const val SLOW_WINDOW_MS = 10_000L
+private const val MIN_MIRROR_BYTES_PER_SEC = 48L * 1024L
+
+private val PART_NAME_REGEX = Regex("^[0-9]+-[0-9a-f]{64}\\.part$")
+private val CONTENT_RANGE_REGEX = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+)$", RegexOption.IGNORE_CASE)
+
 class PavraApkInstallerModule : Module() {
   private var permission: Promise? = null
+  private val downloadCancelled = AtomicBoolean(false)
+  private val activeConnection = AtomicReference<HttpURLConnection?>(null)
 
   override fun definition() = ModuleDefinition {
     Name("PavraApkInstaller")
+
+    Events("onDownloadProgress")
 
     OnCreate {
       // A successful self-update replaces the process before it can remove the downloaded APK.
@@ -67,8 +90,32 @@ class PavraApkInstallerModule : Module() {
       pending.resolve(appContext.reactContext?.let(::canInstall) == true)
     }
     OnDestroy {
+      downloadCancelled.set(true)
+      val conn = activeConnection.getAndSet(null)
+      if (conn != null) {
+        Thread { runCatching { conn.disconnect() } }.start()
+      }
       permission?.resolve(false)
       permission = null
+    }
+
+    AsyncFunction("cancelDownload") Coroutine { ->
+      downloadCancelled.set(true)
+      withContext(Dispatchers.IO) {
+        runCatching { activeConnection.getAndSet(null)?.disconnect() }
+      }
+    }
+
+    AsyncFunction("downloadToPart") Coroutine {
+        url: String,
+        partName: String,
+        expectedSize: Int,
+        headers: Map<String, String>,
+        allowSlowBailout: Boolean ->
+      val context = appContext.reactContext ?: error("No application context")
+      withContext(Dispatchers.IO) {
+        downloadToPart(context, url, partName, expectedSize.toLong(), headers, allowSlowBailout)
+      }
     }
 
     AsyncFunction("verify") Coroutine { version: String, code: Int, size: Int, sha256: String ->
@@ -82,6 +129,206 @@ class PavraApkInstallerModule : Module() {
     AsyncFunction("install") Coroutine { version: String, code: Int, size: Int, sha256: String ->
       val context = appContext.reactContext ?: error("No application context")
       withContext(Dispatchers.IO) { install(context, version, code, size, sha256) }
+    }
+  }
+
+  private fun downloadToPart(
+    context: Context,
+    rawUrl: String,
+    partName: String,
+    expectedSize: Long,
+    headers: Map<String, String>,
+    allowSlowBailout: Boolean
+  ): String {
+    require(
+      context.packageName == "com.oldpan.pavranext" &&
+        PART_NAME_REGEX.matches(partName) &&
+        expectedSize in 1L..MAX_APK_BYTES
+    )
+    val initialUrl = runCatching { URL(rawUrl) }.getOrNull() ?: return "rejected"
+    if (initialUrl.protocol != "https" || initialUrl.host.isNullOrEmpty()) return "rejected"
+
+    downloadCancelled.set(false)
+    val dir = context.cacheDir.resolve("pavra-update")
+    if (!dir.exists() && !dir.mkdirs()) return "storage"
+    val part = dir.resolve(partName)
+
+    var offset = if (part.exists()) part.length() else 0L
+    if (offset > expectedSize) {
+      part.delete()
+      offset = 0L
+    }
+    if (offset == expectedSize && offset > 0L) return "complete"
+
+    var currentUrl = initialUrl
+    var connection: HttpURLConnection? = null
+    var startOffset = offset
+    var received = offset
+    try {
+      var status = -1
+      var redirects = 0
+      while (true) {
+        if (downloadCancelled.get()) return "cancelled"
+        val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+          requestMethod = "GET"
+          instanceFollowRedirects = false
+          connectTimeout = CONNECT_TIMEOUT_MS
+          readTimeout = READ_TIMEOUT_MS
+          useCaches = false
+          setRequestProperty("Accept-Encoding", "identity")
+          if (offset > 0L) {
+            setRequestProperty("Range", "bytes=$offset-")
+          }
+          // Only forward explicit safe headers to the initial origin, never across redirects.
+          if (redirects == 0) {
+            headers["Accept"]?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Accept", it) }
+          }
+        }
+        connection = conn
+        activeConnection.set(conn)
+        status = conn.responseCode
+        if (status in listOf(301, 302, 303, 307, 308)) {
+          val location = conn.getHeaderField("Location")
+          conn.disconnect()
+          activeConnection.compareAndSet(conn, null)
+          connection = null
+          if (location.isNullOrBlank() || ++redirects > MAX_REDIRECTS) return "rejected"
+          val nextUrl = runCatching { URL(currentUrl, location) }.getOrNull() ?: return "rejected"
+          if (nextUrl.protocol != "https" || nextUrl.host.isNullOrEmpty()) return "rejected"
+          currentUrl = nextUrl
+          continue
+        }
+        break
+      }
+
+      if (downloadCancelled.get()) return "cancelled"
+      val conn = connection ?: return "unreachable"
+
+      val append: Boolean
+      when (status) {
+        HttpURLConnection.HTTP_PARTIAL -> {
+          val contentRange = conn.getHeaderField("Content-Range")?.trim().orEmpty()
+          val match = CONTENT_RANGE_REGEX.matchEntire(contentRange)
+          val rangeStart = match?.groupValues?.get(1)?.toLongOrNull()
+          val rangeEnd = match?.groupValues?.get(2)?.toLongOrNull()
+          val rangeTotal = match?.groupValues?.get(3)?.toLongOrNull()
+          if (rangeStart == null || rangeEnd == null || rangeTotal == null) {
+            return "rejected"
+          }
+          if (rangeTotal != expectedSize || rangeEnd < rangeStart || rangeEnd >= rangeTotal) {
+            return "rejected"
+          }
+          if (rangeStart != offset) {
+            part.delete()
+            return "interrupted"
+          }
+          append = true
+        }
+        HttpURLConnection.HTTP_OK -> {
+          val contentLength = conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+          if (contentLength > 0L && contentLength != expectedSize) {
+            // Leave any valid partial download intact if this mirror returned an HTML error page.
+            return if (offset == 0L) "invalid" else "rejected"
+          }
+          if (offset > 0L && allowSlowBailout) {
+            // Preserve partial progress and try the next Range-capable mirror before restarting from 0.
+            return "rejected"
+          }
+          offset = 0L
+          startOffset = 0L
+          received = 0L
+          append = false
+        }
+        416 -> {
+          if (offset == expectedSize && offset > 0L) return "complete"
+          part.delete()
+          return "interrupted"
+        }
+        else -> return "rejected"
+      }
+
+      val nowStart = SystemClock.elapsedRealtime()
+      var lastReportedBytes = received
+      var lastReportedAt = nowStart
+      var windowStartAt = nowStart
+      var windowStartBytes = received
+
+      sendEvent(
+        "onDownloadProgress",
+        mapOf("bytesWritten" to received.toInt(), "totalBytes" to expectedSize.toInt())
+      )
+
+      val buffer = ByteArray(65_536)
+      conn.inputStream.use { input ->
+        FileOutputStream(part, append).use { output ->
+          while (true) {
+            if (downloadCancelled.get()) return "cancelled"
+            val read = input.read(buffer)
+            if (read == -1) break
+            received += read
+            if (received > expectedSize) {
+              runCatching { output.close() }
+              part.delete()
+              return "invalid"
+            }
+            output.write(buffer, 0, read)
+
+            val now = SystemClock.elapsedRealtime()
+            if (received - lastReportedBytes >= PROGRESS_STEP_BYTES || now - lastReportedAt >= PROGRESS_STEP_MS) {
+              lastReportedBytes = received
+              lastReportedAt = now
+              sendEvent(
+                "onDownloadProgress",
+                mapOf("bytesWritten" to received.toInt(), "totalBytes" to expectedSize.toInt())
+              )
+            }
+
+            if (allowSlowBailout) {
+              val elapsedMs = now - windowStartAt
+              if (elapsedMs >= SLOW_WINDOW_MS) {
+                val windowBytes = received - windowStartBytes
+                val bytesPerSec = (windowBytes * 1000L) / elapsedMs
+                if (bytesPerSec < MIN_MIRROR_BYTES_PER_SEC) {
+                  output.flush()
+                  return "slow"
+                }
+                windowStartAt = now
+                windowStartBytes = received
+              }
+            }
+          }
+          output.flush()
+        }
+      }
+
+      sendEvent(
+        "onDownloadProgress",
+        mapOf("bytesWritten" to received.toInt(), "totalBytes" to expectedSize.toInt())
+      )
+
+      return when {
+        received == expectedSize -> "complete"
+        received < expectedSize -> "interrupted"
+        else -> {
+          part.delete()
+          "invalid"
+        }
+      }
+    } catch (error: IOException) {
+      if (downloadCancelled.get()) return "cancelled"
+      val message = error.message.orEmpty()
+      if (message.contains("ENOSPC", ignoreCase = true) ||
+        message.contains("No space left", ignoreCase = true) ||
+        dir.usableSpace < 1024L * 1024L
+      ) {
+        return "storage"
+      }
+      return if (received > startOffset) "interrupted" else "unreachable"
+    } finally {
+      connection?.let { conn ->
+        activeConnection.compareAndSet(conn, null)
+        runCatching { conn.disconnect() }
+      }
     }
   }
 

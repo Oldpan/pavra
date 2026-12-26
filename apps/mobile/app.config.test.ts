@@ -83,6 +83,10 @@ it.each([
       tracesDataset: null,
       tracesToken: null,
     });
+    expect(config.extra?.pavraUpdates).toEqual({
+      mirrorOrigin: null,
+      accelerators: null,
+    });
   },
 );
 
@@ -96,6 +100,7 @@ it("ignores external T3CODE_* environment variables when building Pavra config",
   vi.stubEnv("T3CODE_IOS_PERSONAL_TEAM", "1");
   vi.stubEnv("T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID", "com.t3tools.t3code.dev");
   vi.stubEnv("T3CODE_MOBILE_OTLP_TRACES_URL", "https://api.axiom.co/v1/traces");
+  vi.stubEnv("T3CODE_UPDATE_MIRROR", "https://dl.upstream.example");
   vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", "pk_live_leaked");
   vi.stubEnv("EXPO_PUBLIC_OTLP_TRACES_URL", "https://api.axiom.co/v1/traces");
 
@@ -112,5 +117,6 @@ it("ignores external T3CODE_* environment variables when building Pavra config",
   expect(config.extra?.clerk?.publishableKey).toBeNull();
   expect(config.extra?.clerk?.jwtTemplate).toBeNull();
   expect(config.extra?.observability?.tracesUrl).toBeNull();
+  expect(config.extra?.pavraUpdates).toEqual({ mirrorOrigin: null, accelerators: null });
   expect(config.extra?.eas?.observe?.endpointUrl).toBe("https://observe.invalid");
 });

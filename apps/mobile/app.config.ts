@@ -495,6 +495,11 @@ const config: ExpoConfig = {
       tracesDataset: repoEnv.PAVRA_OTLP_TRACES_DATASET?.trim() || null,
       tracesToken: repoEnv.PAVRA_OTLP_TRACES_TOKEN?.trim() || null,
     },
+    pavraUpdates: {
+      mirrorOrigin: repoEnv.PAVRA_UPDATE_MIRROR?.trim() || null,
+      accelerators:
+        repoEnv.PAVRA_UPDATE_MIRRORS !== undefined ? repoEnv.PAVRA_UPDATE_MIRRORS.trim() : null,
+    },
     eas: {
       observe: { endpointUrl: observeEndpointUrl },
     },

@@ -64,12 +64,13 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
 
   if (state.status === "downloading") {
     const percent = Math.floor((100 * state.bytes) / state.apk.size);
+    const sourceSuffix = state.source ? ` · ${state.source}` : "";
     return (
       <>
         <ListRowLayout
           icon="arrow.down.circle"
           label={gt`Downloading Pavra ${{ version: state.apk.version }}`}
-          description={`${percent}% · ${formatBytes(state.bytes)} / ${formatBytes(state.apk.size)}`}
+          description={`${percent}% · ${formatBytes(state.bytes)} / ${formatBytes(state.apk.size)}${sourceSuffix}`}
           meta={<Progress percent={percent} label={gt`Downloading…`} className="mt-1" />}
         />
         <ListActionRow
@@ -110,13 +111,13 @@ function PavraApkUpdates(props: { readonly version: string; readonly versionCode
 
   const checkDescription =
     state.checkError === "timeout"
-      ? gt`GitHub timed out. Retry or switch networks.`
+      ? gt`Update check timed out. Retry or switch networks.`
       : state.checkError === "unavailable"
         ? gt`Could not verify the latest release. Check your connection and try again.`
         : state.status === "current"
           ? gt`Up to date`
           : state.status === "checking"
-            ? gt`Checking GitHub…`
+            ? gt`Checking for updates…`
             : gt`GitHub Releases`;
 
   return (

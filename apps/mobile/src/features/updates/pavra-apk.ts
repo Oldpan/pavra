@@ -2,6 +2,18 @@ import { PAVRA, pavraAndroidRelease } from "@t3tools/shared/pavraIdentity";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";
 
+import {
+  buildPavraMetadataEndpoints,
+  buildPavraUpdateMirrors,
+  PAVRA_GITHUB_MIRROR,
+  pavraReleaseApi,
+  type PavraUpdateMirror,
+} from "./pavra-apk-sources";
+
+export { pavraReleaseApi };
+
+const DEFAULT_CHECK_TIMEOUT_MS = 8_000;
+
 const readRelease = Schema.decodeUnknownSync(
   Schema.Struct({
     schema: Schema.Literal(1),
@@ -19,8 +31,6 @@ const readRelease = Schema.decodeUnknownSync(
     }),
   }),
 );
-
-export const pavraReleaseApi = "https://api.github.com/repos/Oldpan/pavra/releases";
 
 const readGitHubRelease = Schema.decodeUnknownSync(
   Schema.Struct({
@@ -41,21 +51,41 @@ const readGitHubRelease = Schema.decodeUnknownSync(
   }),
 );
 
-function checkedApk(value: unknown) {
+function checkedApk(
+  value: unknown,
+  options?: { readonly selfHostedOrigin?: string; readonly sourceMirrorId?: string },
+) {
   const release = readRelease(value);
   const { tag, url } = pavraAndroidRelease(release.version);
   const asset = release.assets.arm64;
-  if (release.tag !== tag || asset.url !== url) throw new Error("Inconsistent Pavra release");
+  const allowedSelfHostedUrl = options?.selfHostedOrigin
+    ? `${options.selfHostedOrigin}/download/${release.version}/${PAVRA.androidApk}`
+    : null;
+  if (
+    release.tag !== tag ||
+    (asset.url !== url && (allowedSelfHostedUrl === null || asset.url !== allowedSelfHostedUrl))
+  ) {
+    throw new Error("Inconsistent Pavra release");
+  }
   return {
     version: release.version,
     versionCode: release.versionCode,
     url,
     size: asset.size,
     sha256: asset.sha256,
+    ...(options?.sourceMirrorId ? { sourceMirrorId: options.sourceMirrorId } : {}),
   };
 }
 
-export type PavraApkUpdate = ReturnType<typeof checkedApk> & { readonly githubAssetId?: number };
+export type PavraApkUpdate = {
+  readonly version: string;
+  readonly versionCode: number;
+  readonly url: string;
+  readonly size: number;
+  readonly sha256: string;
+  readonly githubAssetId?: number;
+  readonly sourceMirrorId?: string;
+};
 
 // The update.json asset label carries the package and build. Never infer the build from a
 // version number or parse release prose. An unlabelled release still works via update.json.
@@ -69,21 +99,24 @@ function checkedGitHubApk(value: unknown): PavraApkUpdate {
     throw new Error("Incomplete GitHub release");
   }
   const [, packageName, version, build] = match;
-  const update = checkedApk({
-    schema: 1,
-    packageName,
-    version,
-    versionCode: Number(build),
-    tag: release.tag_name,
-    assets: {
-      arm64: {
-        name: apk.name,
-        url: apk.browser_download_url,
-        size: apk.size,
-        sha256: apk.digest.slice("sha256:".length),
+  const update = checkedApk(
+    {
+      schema: 1,
+      packageName,
+      version,
+      versionCode: Number(build),
+      tag: release.tag_name,
+      assets: {
+        arm64: {
+          name: apk.name,
+          url: apk.browser_download_url,
+          size: apk.size,
+          sha256: apk.digest.slice("sha256:".length),
+        },
       },
     },
-  });
+    { sourceMirrorId: PAVRA_GITHUB_MIRROR.id },
+  );
   return { ...update, githubAssetId: apk.id };
 }
 
@@ -97,26 +130,60 @@ async function fetchRelease(url: string, signal: AbortSignal) {
   return response.json() as Promise<unknown>;
 }
 
-/** Manual checks only. The API avoids both download redirects. The manifest works even
- * when GitHub has rate-limited the public API on a shared network. */
-export async function findPavraApkUpdate(version: string, versionCode: number) {
+export interface FindPavraApkUpdateOptions {
+  readonly mirrors?: ReadonlyArray<PavraUpdateMirror>;
+  readonly preferredMirrorId?: string | null;
+  readonly timeoutMs?: number;
+}
+
+/** Manual checks only. Races configured release mirrors alongside direct GitHub and the
+ * GitHub API so constrained networks get a fast verified answer without waiting on blocked hosts. */
+export async function findPavraApkUpdate(
+  version: string,
+  versionCode: number,
+  options?: FindPavraApkUpdateOptions,
+) {
+  const mirrors = options?.mirrors ?? buildPavraUpdateMirrors();
+  const endpoints = buildPavraMetadataEndpoints(mirrors, options?.preferredMirrorId);
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
   const controller = new AbortController();
   const { signal } = controller;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // React Native can leave a body promise pending even after aborting the request.
     const apk = await new Promise<PavraApkUpdate>((resolve, reject) => {
-      timer = setTimeout(() => reject(new CheckTimeout()), 6_000);
+      timer = setTimeout(() => reject(new CheckTimeout()), timeoutMs);
+      let settled = false;
       let failures = 0;
-      const failed = () => {
-        if (++failures === 2) reject(new Error("No verified Pavra release"));
+      const done = (value: PavraApkUpdate) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
       };
-      void fetchRelease(`${PAVRA.releases}/latest/download/update.json`, signal)
-        .then(checkedApk)
-        .then(resolve, failed);
-      void fetchRelease(`${pavraReleaseApi}/latest`, signal)
-        .then(checkedGitHubApk)
-        .then(resolve, failed);
+      const failed = () => {
+        if (settled) return;
+        if (++failures === endpoints.length) {
+          settled = true;
+          reject(new Error("No verified Pavra release"));
+        }
+      };
+
+      for (const endpoint of endpoints) {
+        if (endpoint.kind === "github-api") {
+          void fetchRelease(endpoint.url, signal).then(checkedGitHubApk).then(done, failed);
+        } else {
+          void fetchRelease(endpoint.url, signal)
+            .then((body) =>
+              checkedApk(body, {
+                ...(endpoint.selfHostedOrigin
+                  ? { selfHostedOrigin: endpoint.selfHostedOrigin }
+                  : {}),
+                sourceMirrorId: endpoint.mirrorId,
+              }),
+            )
+            .then(done, failed);
+        }
+      }
     });
     return apk.versionCode > versionCode && compareSemverVersions(apk.version, version) > 0
       ? apk
@@ -136,10 +203,11 @@ export type PavraInstallResult =
   | "current";
 
 interface ApkClient {
+  checkOptions?(): FindPavraApkUpdateOptions;
   download(
     apk: PavraApkUpdate,
     signal: AbortSignal,
-    progress: (bytes: number) => void,
+    progress: (bytes: number, source?: string) => void,
   ): Promise<void | "storage" | "invalid">;
   verify(apk: PavraApkUpdate): Promise<boolean>;
   requestPermission(): Promise<boolean>;
@@ -149,7 +217,12 @@ interface ApkClient {
 
 type ApkState = { readonly checkError?: "timeout" | "unavailable" } & (
   | { readonly status: "idle" | "checking" | "current" }
-  | { readonly status: "downloading"; readonly apk: PavraApkUpdate; readonly bytes: number }
+  | {
+      readonly status: "downloading";
+      readonly apk: PavraApkUpdate;
+      readonly bytes: number;
+      readonly source?: string;
+    }
   | {
       readonly status:
         | "available"
@@ -189,7 +262,7 @@ export function createPavraApkUpdater(client: ApkClient) {
       const previous = state;
       publish({ status: "checking" });
       try {
-        const apk = await findPavraApkUpdate(version, versionCode);
+        const apk = await findPavraApkUpdate(version, versionCode, client.checkOptions?.());
         if (!apk) return publish({ status: "current" });
         const ready =
           previous.status === "ready" &&
@@ -223,9 +296,14 @@ export function createPavraApkUpdater(client: ApkClient) {
           status === "storage"
         ) {
           publish({ status: "downloading", apk, bytes: 0 });
-          const error = await client.download(apk, signal, (bytes) => {
+          const error = await client.download(apk, signal, (bytes, source) => {
             if (!signal.aborted && transfer === controller && state.status === "downloading") {
-              publish({ status: "downloading", apk, bytes });
+              publish({
+                status: "downloading",
+                apk,
+                bytes,
+                ...(source ? { source } : {}),
+              });
             }
           });
           if (signal.aborted) return publish({ status: "available", apk });

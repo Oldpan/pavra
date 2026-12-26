@@ -3875,11 +3875,16 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         expect(libRead.truncated).toBe(true);
         expect(Buffer.byteLength(libRead.content, "utf8")).toBeLessThanOrEqual(64 * 1024);
 
-        // 3. Forgetting PEM delimiter lines removes the entire PEM block so payload never leaks
-        const pemDoc =
-          "-----BEGIN PRIVATE KEY-----\nSyntheticRound5SecretBody\n-----END PRIVATE KEY-----\n";
+        // 3. Forgetting PEM delimiter lines removes entire single AND same-line END+BEGIN chained blocks so no payload ever leaks
+        const pemDoc = [
+          "-----BEGIN PRIVATE KEY-----",
+          "SyntheticRound5SecretBodyA",
+          "-----END PRIVATE KEY----------BEGIN PRIVATE KEY-----",
+          "SyntheticRound5SecretBodyB",
+          "-----END PRIVATE KEY-----",
+        ].join("\n");
         yield* Effect.promise(() =>
-          NodeFSP.writeFile(NodePath.join(homeDir, "USER.md"), pemDoc, { mode: 0o600 }),
+          NodeFSP.writeFile(NodePath.join(homeDir, "USER.md"), `${pemDoc}\n`, { mode: 0o600 }),
         );
         const pemPlan = yield* Effect.promise(() =>
           buildForgetPlan({
@@ -3891,19 +3896,21 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           }),
         );
         expect(pemPlan.targets.length).toBeGreaterThan(0);
+        // Even forgetting ONLY the first delimiter target must transitively remove BOTH chained blocks!
         yield* Effect.promise(() =>
           executeForgetSweep({
             stateDir,
             binding,
             storedPlan: pemPlan,
-            targetIds: pemPlan.targets.map((t) => t.targetId),
+            targetIds: [pemPlan.targets[0]!.targetId],
             nowIso,
           }),
         );
         const userAfterPem = yield* Effect.promise(() =>
           NodeFSP.readFile(NodePath.join(homeDir, "USER.md"), "utf8"),
         );
-        expect(userAfterPem).not.toContain("SyntheticRound5SecretBody");
+        expect(userAfterPem).not.toContain("SyntheticRound5SecretBodyA");
+        expect(userAfterPem).not.toContain("SyntheticRound5SecretBodyB");
 
         // 4. chat:<tid>:<msg> ref from searchScopedMemory round-trips cleanly through buildForgetPlan
         const sideId = sideChatThreadId(NodeCrypto.randomUUID());

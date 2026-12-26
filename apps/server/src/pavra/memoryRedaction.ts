@@ -69,13 +69,13 @@ export function redactMemorySecrets(input: string): RedactionResult {
   return applySingleLineRedactions(text, redactedCount);
 }
 
-const PEM_BEGIN_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u;
-const PEM_END_LINE_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/u;
+const PEM_DELIMITER_TOKEN_RE = /-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/gu;
 
 /**
  * Returns inclusive 0-based line ranges `[start, end]` covering every PEM private key block
- * (including unterminated blocks that extend through EOF). Used by Forget preview & execution so
- * deleting a PEM delimiter line ALWAYS removes the entire secret block instead of exposing the body!
+ * (including unterminated blocks that extend through EOF and adjacent blocks where an END
+ * delimiter and the next BEGIN delimiter appear on the same line). Used by Forget preview &
+ * execution so deleting any PEM delimiter line ALWAYS removes every intersecting secret block!
  */
 function findPemPrivateKeyLineRanges(
   lines: readonly string[],
@@ -84,17 +84,17 @@ function findPemPrivateKeyLineRanges(
   let activeStart: number | null = null;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (activeStart === null) {
-      if (PEM_BEGIN_LINE_RE.test(line)) {
-        if (PEM_END_LINE_RE.test(line)) {
-          ranges.push({ start: i, end: i });
-        } else {
+    PEM_DELIMITER_TOKEN_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = PEM_DELIMITER_TOKEN_RE.exec(line)) !== null) {
+      if (match[0].startsWith("-----BEGIN ")) {
+        if (activeStart === null) {
           activeStart = i;
         }
+      } else if (activeStart !== null) {
+        ranges.push({ start: activeStart, end: i });
+        activeStart = null;
       }
-    } else if (PEM_END_LINE_RE.test(line)) {
-      ranges.push({ start: activeStart, end: i });
-      activeStart = null;
     }
   }
   if (activeStart !== null) {
@@ -105,7 +105,8 @@ function findPemPrivateKeyLineRanges(
 
 /**
  * Expands any selected line indices that intersect a PEM private key block to include the entire
- * block `[start..end]`, ensuring partial delimiter deletion can never leave an unredacted key body.
+ * block `[start..end]` (transitively to a fixed point across shared END/BEGIN boundary lines),
+ * ensuring partial delimiter deletion can never leave an unredacted key body.
  */
 export function expandPemBlockLineIndices(
   lines: readonly string[],
@@ -113,17 +114,25 @@ export function expandPemBlockLineIndices(
 ): Set<number> {
   const expanded = new Set<number>(selectedIndices);
   if (expanded.size === 0) return expanded;
-  for (const range of findPemPrivateKeyLineRanges(lines)) {
-    let intersects = false;
-    for (let i = range.start; i <= range.end; i += 1) {
-      if (expanded.has(i)) {
-        intersects = true;
-        break;
-      }
-    }
-    if (intersects) {
+  const ranges = findPemPrivateKeyLineRanges(lines);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const range of ranges) {
+      let intersects = false;
       for (let i = range.start; i <= range.end; i += 1) {
-        expanded.add(i);
+        if (expanded.has(i)) {
+          intersects = true;
+          break;
+        }
+      }
+      if (intersects) {
+        for (let i = range.start; i <= range.end; i += 1) {
+          if (!expanded.has(i)) {
+            expanded.add(i);
+            changed = true;
+          }
+        }
       }
     }
   }

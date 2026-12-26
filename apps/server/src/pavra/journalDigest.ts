@@ -13,6 +13,7 @@ import type { StoredWorkspace } from "./assistantWorkspace.ts";
 import { pruneBriefing } from "./briefing.ts";
 import { mergeItems, shorten } from "./journalChanges.ts";
 import type { Conversation } from "./journalStore.ts";
+import { isTimestampInPausedRange, type PausedRange } from "./memoryVersioning.ts";
 import type { SpaceReply } from "./spacePage.ts";
 import { taskKey } from "./taskLedger.ts";
 
@@ -112,20 +113,37 @@ function exchangePreferences(local: Conversation, pair: Exchange) {
   };
 }
 
-export function eligibleExchanges(local: Conversation, pairs: readonly Exchange[]) {
+export function isExchangeInPausedRanges(
+  pair: Exchange,
+  pausedRanges: readonly PausedRange[] | undefined,
+): boolean {
+  if (!pausedRanges || pausedRanges.length === 0) return false;
+  const reqMs = Date.parse(pair.request.updatedAt);
+  const ansMs = Date.parse(pair.answer.updatedAt);
+  return (
+    isTimestampInPausedRange(reqMs, pausedRanges) || isTimestampInPausedRange(ansMs, pausedRanges)
+  );
+}
+
+export function eligibleExchanges(
+  local: Conversation,
+  pairs: readonly Exchange[],
+  pausedRanges?: readonly PausedRange[],
+) {
   const floor = local.processedAt ? Date.parse(local.processedAt) : -1;
   return pairs
     .filter(
-      ({ request, answer }) =>
-        request.threadId === local.threadId &&
-        answer.threadId === local.threadId &&
-        Date.parse(answer.updatedAt) > floor &&
-        request.messageId.length <= 300 &&
-        answer.messageId.length <= 300 &&
-        suitableForDigest(request.text) &&
-        suitableForDigest(answer.text) &&
-        normalizeProse(request.text, 200).length > 3 &&
-        normalizeProse(answer.text, 200).length > 3,
+      (pair) =>
+        pair.request.threadId === local.threadId &&
+        pair.answer.threadId === local.threadId &&
+        Date.parse(pair.answer.updatedAt) > floor &&
+        !isExchangeInPausedRanges(pair, pausedRanges) &&
+        pair.request.messageId.length <= 300 &&
+        pair.answer.messageId.length <= 300 &&
+        suitableForDigest(pair.request.text) &&
+        suitableForDigest(pair.answer.text) &&
+        normalizeProse(pair.request.text, 200).length > 3 &&
+        normalizeProse(pair.answer.text, 200).length > 3,
     )
     .filter((pair) => {
       const preferences = exchangePreferences(local, pair);
@@ -179,6 +197,7 @@ export function regenerateDigestBatch(
   local: Conversation,
   pairs: readonly Exchange[],
   guidance?: string | null,
+  pausedRanges?: readonly PausedRange[],
 ) {
   if (!local.preferences.autoBriefs) return null;
   const batch = pairs
@@ -186,6 +205,7 @@ export function regenerateDigestBatch(
       (pair) =>
         pair.request.threadId === local.threadId &&
         pair.answer.threadId === local.threadId &&
+        !isExchangeInPausedRanges(pair, pausedRanges) &&
         exchangePreferences(local, pair).autoBriefs &&
         pair.request.messageId.length <= 300 &&
         pair.answer.messageId.length <= 300 &&

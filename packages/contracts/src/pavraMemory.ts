@@ -177,6 +177,15 @@ export const PavraRetrievalHealthStatus = Schema.Literals([
 ]);
 export type PavraRetrievalHealthStatus = typeof PavraRetrievalHealthStatus.Type;
 
+export const PavraRetrievalIndexStats = Schema.Struct({
+  indexedEntries: NonNegativeInt,
+  totalEntries: NonNegativeInt,
+  embeddingModel: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(160))),
+  embeddingDim: Schema.optionalKey(NonNegativeInt),
+  lastReindexedAt: Schema.optionalKey(IsoDateTime),
+});
+export type PavraRetrievalIndexStats = typeof PavraRetrievalIndexStats.Type;
+
 export const PavraRetrievalConfigPublic = Schema.Struct({
   embedding: PavraRetrievalEndpointPublic,
   rerank: PavraRetrievalEndpointPublic,
@@ -185,6 +194,7 @@ export const PavraRetrievalConfigPublic = Schema.Struct({
   healthStatus: Schema.optionalKey(PavraRetrievalHealthStatus),
   lastErrorCode: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   lastError: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(240))),
+  indexStats: Schema.optionalKey(PavraRetrievalIndexStats),
 });
 export type PavraRetrievalConfigPublic = typeof PavraRetrievalConfigPublic.Type;
 
@@ -236,8 +246,65 @@ export const PavraMemoryForgetPlan = Schema.Struct({
   targets: Schema.Array(PavraMemoryForgetTarget).check(
     Schema.isMaxLength(PAVRA_MEMORY_FORGET_TARGETS_MAX),
   ),
+  truncated: Schema.optionalKey(Schema.Boolean),
+  totalMatched: Schema.optionalKey(NonNegativeInt),
 });
 export type PavraMemoryForgetPlan = typeof PavraMemoryForgetPlan.Type;
+
+export const PAVRA_IDENTITY_FILE_MAX_CHARS = 16_000;
+export const PavraIdentityFileName = Schema.Literals([
+  "SOUL.md",
+  "USER.md",
+  "IDENTITY.md",
+  "AGENTS.md",
+  "PROACTIVE_PREFERENCES.md",
+  "HEARTBEAT.md",
+  "MEMORY.md",
+]);
+export type PavraIdentityFileName = typeof PavraIdentityFileName.Type;
+
+export const PavraIdentityFileSummary = Schema.Struct({
+  fileName: PavraIdentityFileName,
+  exists: Schema.Boolean,
+  updatedAt: Schema.NullOr(IsoDateTime),
+  lineCount: NonNegativeInt,
+  charCount: NonNegativeInt,
+});
+export type PavraIdentityFileSummary = typeof PavraIdentityFileSummary.Type;
+
+export const PavraIdentityFileDetail = Schema.Struct({
+  fileName: PavraIdentityFileName,
+  exists: Schema.Boolean,
+  content: Schema.String.check(Schema.isMaxLength(PAVRA_IDENTITY_FILE_MAX_CHARS)),
+  revision: hex64,
+  updatedAt: Schema.NullOr(IsoDateTime),
+  lineCount: NonNegativeInt,
+  charCount: NonNegativeInt,
+});
+export type PavraIdentityFileDetail = typeof PavraIdentityFileDetail.Type;
+
+export const PavraLibraryFileEntry = Schema.Struct({
+  path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
+  kind: Schema.Literals(["file", "directory"]),
+  sizeBytes: NonNegativeInt,
+  updatedAt: IsoDateTime,
+  extension: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(32))),
+  readOnly: Schema.optionalKey(Schema.Boolean),
+});
+export type PavraLibraryFileEntry = typeof PavraLibraryFileEntry.Type;
+
+export const PavraChatSearchHit = Schema.Struct({
+  threadId: ThreadId,
+  threadTitle: Schema.String.check(Schema.isMaxLength(160)),
+  isMain: Schema.Boolean,
+  archived: Schema.Boolean,
+  messageId: TrimmedNonEmptyString.check(Schema.isMaxLength(300)),
+  role: Schema.Literals(["user", "assistant"]),
+  excerpt: Schema.String.check(Schema.isMaxLength(400)),
+  updatedAt: IsoDateTime,
+});
+export type PavraChatSearchHit = typeof PavraChatSearchHit.Type;
 
 export const PavraMemoryForgetReceipt = Schema.Struct({
   planId: uuid,
@@ -344,6 +411,74 @@ export const PavraMemoryCommandInput = Schema.Union([
     target: Schema.Literals(["embedding", "rerank", "both"]),
     overrideConfig: Schema.optionalKey(PavraRetrievalConfigInput),
   }),
+  Schema.Struct({
+    action: Schema.Literal("reindexMemory"),
+    threadId: ThreadId,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("listIdentityFiles"),
+    threadId: ThreadId,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("readIdentityFile"),
+    threadId: ThreadId,
+    fileName: PavraIdentityFileName,
+  }),
+  Schema.Struct({
+    action: Schema.Literal("saveIdentityFile"),
+    threadId: ThreadId,
+    fileName: PavraIdentityFileName,
+    baseRevision: hex64,
+    content: Schema.String.check(Schema.isMaxLength(PAVRA_IDENTITY_FILE_MAX_CHARS)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("listLibraryFiles"),
+    threadId: ThreadId,
+    subpath: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(320))),
+    query: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(160))),
+    limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("readLibraryFile"),
+    threadId: ThreadId,
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("writeLibraryFile"),
+    threadId: ThreadId,
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+    baseRevision: Schema.optionalKey(hex64),
+    content: Schema.String.check(Schema.isMaxLength(64 * 1024)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("mkdirLibrary"),
+    threadId: ThreadId,
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("renameLibraryFile"),
+    threadId: ThreadId,
+    fromPath: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+    toPath: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("deleteLibraryFile"),
+    threadId: ThreadId,
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("searchChats"),
+    threadId: ThreadId,
+    query: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+    limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+    includeArchived: Schema.optionalKey(Schema.Boolean),
+    cursor: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(160))),
+  }),
+  Schema.Struct({
+    action: Schema.Literal("exportSpaceHtml"),
+    threadId: ThreadId,
+    spaceId: uuid,
+  }),
 ]);
 export type PavraMemoryCommandInput = typeof PavraMemoryCommandInput.Type;
 
@@ -376,6 +511,8 @@ export const PavraMemoryCommandResult = Schema.Union([
     kind: Schema.Literal("claimDetail"),
     claim: Schema.NullOr(PavraMemoryClaim),
     relatedConflicts: Schema.Array(PavraMemoryConflict),
+    predecessorChain: Schema.optionalKey(Schema.Array(PavraMemoryClaim)),
+    supersededByClaimIds: Schema.optionalKey(Schema.Array(uuid)),
   }),
   Schema.Struct({
     kind: Schema.Literal("forgetPlan"),
@@ -389,6 +526,72 @@ export const PavraMemoryCommandResult = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("retrievalTest"),
     result: PavraRetrievalTestResult,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("reindex"),
+    stats: PavraRetrievalIndexStats,
+    snapshot: PavraMemorySnapshot,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("identityFiles"),
+    files: Schema.Array(PavraIdentityFileSummary),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("identityFile"),
+    file: PavraIdentityFileDetail,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("identityFileSaved"),
+    file: PavraIdentityFileDetail,
+    conflict: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("libraryFiles"),
+    dir: Schema.String.check(Schema.isMaxLength(320)),
+    entries: Schema.Array(PavraLibraryFileEntry),
+    total: NonNegativeInt,
+    truncated: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("libraryFileContent"),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+    content: Schema.String.check(Schema.isMaxLength(64 * 1024)),
+    revision: hex64,
+    sizeBytes: NonNegativeInt,
+    updatedAt: IsoDateTime,
+    truncated: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("libraryFileSaved"),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+    revision: hex64,
+    conflict: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("libraryDirCreated"),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("libraryFileRenamed"),
+    fromPath: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+    toPath: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("libraryFileDeleted"),
+    path: TrimmedNonEmptyString.check(Schema.isMaxLength(320)),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("chatSearch"),
+    query: Schema.String.check(Schema.isMaxLength(200)),
+    hits: Schema.Array(PavraChatSearchHit),
+    hasMore: Schema.Boolean,
+    nextCursor: Schema.NullOr(Schema.String.check(Schema.isMaxLength(160))),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("spaceHtml"),
+    spaceId: uuid,
+    filename: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
+    html: Schema.String.check(Schema.isMaxLength(256 * 1024)),
   }),
 ]);
 export type PavraMemoryCommandResult = typeof PavraMemoryCommandResult.Type;

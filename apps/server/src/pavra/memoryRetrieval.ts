@@ -8,6 +8,7 @@ import type {
   PavraMemoryClaimSpeaker,
   PavraRetrievalConfigInput,
   PavraRetrievalEndpointTestResult,
+  PavraRetrievalIndexStats,
   PavraRetrievalTestResult,
 } from "@t3tools/contracts/pavraMemory";
 import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
@@ -24,14 +25,33 @@ import {
 import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
 import {
+  buildEmbeddingModelKey,
+  decodeFloat32Vector,
+  dotCosineNormalized,
+  encodeFloat32Vector,
+  memoryEmbeddingIndexStore,
+  normalizeQueryVector,
+  type IndexedVectorEntry,
+  type StoredEmbeddingIndex,
+} from "./memoryEmbeddingIndex.ts";
+import {
   filterExcludedMemoryLines,
   fingerprintMemoryContent,
   fingerprintSourceHandle,
+  sha256Hex,
 } from "./memoryRedaction.ts";
 import {
+  readAlignmentSynthesis,
+  readDailyMemoryChunks,
+  readStandingIdentityFile,
+  STANDING_IDENTITY_FILES,
+} from "./memoryStandingFiles.ts";
+import {
   buildExclusionLookup,
+  isClaimEffective,
   isClaimExcluded,
   memoryVersionStore,
+  readExclusionEpoch,
   readMemoryPaused,
   type StoredRetrievalConfig,
 } from "./memoryVersioning.ts";
@@ -40,11 +60,21 @@ export type RetrievalSourceKind =
   | "memory"
   | "claim"
   | "home_note"
+  | "daily_note"
   | "private_note"
   | "shared_summary"
   | "saved_excerpt"
   | "goal"
-  | "result";
+  | "result"
+  | "chat_history";
+
+export interface ScopedChatHistorySnippet {
+  readonly threadId: ThreadId;
+  readonly messageId: string;
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly observedAt: string;
+}
 
 export interface RetrievalDocument {
   readonly ref: string;
@@ -111,8 +141,11 @@ function retrievalHttpError(code: RetrievalErrorCode, safeMessage: string): Retr
   return new RetrievalHttpError({ code, safeMessage });
 }
 
-const RETRIEVAL_HTTP_TIMEOUT_MS = 5_000;
+const RETRIEVAL_HTTP_TIMEOUT_MS = 10_000;
+const RETRIEVAL_INDEX_BATCH_TIMEOUT_MS = 15_000;
+const EMBEDDING_BATCH_SIZE = 16;
 const MAX_HYBRID_CANDIDATES = 24;
+const MAX_FUSED_RERANK_CANDIDATES = 24;
 const MAX_HYBRID_DOC_CHARS = 1_000;
 const MAX_GET_CHARS = 4_000;
 const MAX_HOME_NOTE_FILES = 48;
@@ -401,28 +434,13 @@ async function readBoundedJsonResponse(response: Response, maxBytes: number): Pr
   }
 }
 
-function cosineSimilarity(a: readonly number[], b: readonly number[]): number {
-  if (a.length === 0 || a.length !== b.length) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    const x = a[i]!;
-    const y = b[i]!;
-    dot += x * y;
-    normA += x * x;
-    normB += y * y;
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? Math.max(0, dot / denom) : 0;
-}
-
 export type RetrievalFetch = typeof globalThis.fetch;
 
 async function fetchEmbeddings(
   endpoint: { readonly baseUrl: string; readonly model: string; readonly apiKey?: string },
   inputs: readonly string[],
   fetchImpl: RetrievalFetch,
+  timeoutMs = RETRIEVAL_HTTP_TIMEOUT_MS,
 ): Promise<number[][]> {
   const url = endpointUrl(endpoint.baseUrl, "/embeddings");
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -432,7 +450,7 @@ async function fetchEmbeddings(
     headers,
     redirect: "error",
     body: JSON.stringify({ model: endpoint.model.trim() || "default", input: inputs }),
-    signal: AbortSignal.timeout(RETRIEVAL_HTTP_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const json = (await readBoundedJsonResponse(response, MAX_EMBEDDING_RESPONSE_BYTES)) as {
     data?: unknown;
@@ -657,16 +675,53 @@ async function ensureHomeNotesDirChain(stateDir: string, binding: Binding): Prom
   return notesDir;
 }
 
+/**
+ * Normalizes rerank scores into [0, 1].
+ * Cross-encoders like BAAI/bge-reranker-v2-m3 return unbounded raw logits (e.g. -12 to +8),
+ * whereas some hosted APIs return probabilities already in [0, 1]. If ANY score falls outside
+ * [0, 1], apply logistic sigmoid `1 / (1 + exp(-x))` uniformly across the batch.
+ */
+export function normalizeRerankScores(
+  rawScores: ReadonlyMap<number, number>,
+): ReadonlyMap<number, number> {
+  let hasUnboundedLogit = false;
+  for (const score of rawScores.values()) {
+    if (score < 0 || score > 1) {
+      hasUnboundedLogit = true;
+      break;
+    }
+  }
+  if (!hasUnboundedLogit) return rawScores;
+  const normalized = new Map<number, number>();
+  for (const [idx, raw] of rawScores) {
+    const clamped = Math.max(-40, Math.min(40, raw));
+    normalized.set(idx, 1 / (1 + Math.exp(-clamped)));
+  }
+  return normalized;
+}
+
+function stableSavedExcerptRef(source: { readonly kind: string; readonly taskId?: string; readonly threadId?: string; readonly messageId?: string }, text: string): string {
+  const sourcePart =
+    source.kind === "task"
+      ? `task:${source.taskId ?? ""}`
+      : `msg:${source.threadId ?? ""}:${source.messageId ?? ""}`;
+  return `saved_excerpt:${sha256Hex(`${sourcePart}|${fingerprintMemoryContent(text)}`).slice(0, 24)}`;
+}
+
 // Strictly server-side scoped document loader: side chats never read MEMORY.md,
-// claims, notes/, main chat private notes, or other side chats. Exclusions apply uniformly.
+// claims, notes/, standing files, main daily logs, main private notes, or other side chats.
+// Exclusions and claim validUntil expiry apply uniformly.
 async function loadScopedMemoryDocuments(input: {
   readonly stateDir: string;
   readonly binding: Binding;
   readonly threadId: ThreadId;
   readonly kinds?: readonly RetrievalSourceKind[];
+  readonly nowMs?: number;
   readonly nowIso?: string;
+  readonly chatHistory?: readonly ScopedChatHistorySnippet[];
 }): Promise<readonly RetrievalDocument[]> {
   const { stateDir, binding, threadId } = input;
+  const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
   const isSide = isPavraSideChat(threadId) && threadId !== binding.threadId;
   const allowedKinds = input.kinds?.length ? new Set(input.kinds) : null;
   const wants = (kind: RetrievalSourceKind) => !allowedKinds || allowedKinds.has(kind);
@@ -704,12 +759,50 @@ async function loadScopedMemoryDocuments(input: {
       } catch {
         // Ignore unreadable memory here; caller validates separately.
       }
+
+      // Include standing identity files & alignment synthesis when non-empty.
+      for (const fileName of STANDING_IDENTITY_FILES) {
+        try {
+          const standing = await readStandingIdentityFile({
+            stateDir,
+            binding,
+            fileName,
+            exclusions,
+          });
+          if (!standing.exists || !standing.content.trim()) continue;
+          docs.push({
+            ref: `standing:${fileName}`,
+            sourceKind: "memory",
+            text: standing.content.slice(0, 4_000),
+            observedAt: standing.updatedAt ?? input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
+            speaker: "user",
+            salience: "high",
+          });
+        } catch {
+          // Ignore unreadable standing file safely.
+        }
+      }
+      try {
+        const synthesis = await readAlignmentSynthesis({ stateDir, binding, exclusions });
+        if (synthesis) {
+          docs.push({
+            ref: "dream:ALIGNMENT_SYNTHESIS.md",
+            sourceKind: "memory",
+            text: synthesis,
+            observedAt: input.nowIso ?? DateTime.formatIso(DateTime.nowUnsafe()),
+            speaker: "observed",
+            salience: "medium",
+          });
+        }
+      } catch {
+        // Ignore missing synthesis safely.
+      }
     }
 
     if (wants("claim")) {
       const claimsStore = await versionStore.readClaims(binding.id);
       for (const claim of claimsStore.claims) {
-        if (claim.status !== "active" || isClaimExcluded(claim, exclusions)) continue;
+        if (!isClaimEffective(claim, nowMs) || isClaimExcluded(claim, exclusions)) continue;
         docs.push({
           ref: `claim:${claim.claimId}`,
           sourceKind: "claim",
@@ -760,6 +853,32 @@ async function loadScopedMemoryDocuments(input: {
     }
   }
 
+  // Daily raw memory logs (strictly scoped to main chat OR this side chat's private memory/ folder).
+  if (wants("daily_note")) {
+    try {
+      const dailyChunks = await readDailyMemoryChunks({
+        stateDir,
+        binding,
+        threadId,
+        exclusions,
+      });
+      for (const chunk of dailyChunks) {
+        const handle = `daily_note:${chunk.fileName}:L${chunk.lineNumber}`;
+        if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(handle))) continue;
+        docs.push({
+          ref: `daily_note:${chunk.fileName}:L${chunk.lineNumber}`,
+          sourceKind: "daily_note",
+          text: chunk.text,
+          observedAt: chunk.observedAt,
+          speaker: chunk.text.includes("(user/") ? "user" : "observed",
+          salience: "medium",
+        });
+      }
+    } catch {
+      // Ignore missing daily memory directory safely.
+    }
+  }
+
   if (wants("private_note")) {
     for (const note of privateConv.notes) {
       const noteHandle = `note:${threadId}:${note.id}`;
@@ -800,11 +919,10 @@ async function loadScopedMemoryDocuments(input: {
   }
 
   if (wants("saved_excerpt")) {
-    for (let i = 0; i < workspace.saved.length; i += 1) {
-      const item = workspace.saved[i]!;
+    for (const item of workspace.saved) {
       if (exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) continue;
       docs.push({
-        ref: `saved_excerpt:${i}`,
+        ref: stableSavedExcerptRef(item.source, item.text),
         sourceKind: "saved_excerpt",
         text: item.text,
         observedAt: item.updatedAt,
@@ -816,10 +934,12 @@ async function loadScopedMemoryDocuments(input: {
 
   if (wants("goal")) {
     for (const goal of workspace.goals) {
+      const text = goal.detail ? `${goal.title}: ${goal.detail}` : goal.title;
+      if (exclusions.contentHashes.has(fingerprintMemoryContent(text))) continue;
       docs.push({
         ref: `goal:${goal.id}`,
         sourceKind: "goal",
-        text: goal.detail ? `${goal.title}: ${goal.detail}` : goal.title,
+        text,
         observedAt: goal.updatedAt,
         speaker: "user",
         salience: goal.completed ? "low" : "high",
@@ -830,10 +950,12 @@ async function loadScopedMemoryDocuments(input: {
   if (wants("result") && workspace.results) {
     for (const item of workspace.results) {
       if (item.threadId !== threadId) continue;
+      const text = item.preview ? `${item.title}: ${item.preview}` : item.title;
+      if (exclusions.contentHashes.has(fingerprintMemoryContent(text))) continue;
       docs.push({
         ref: `result:${item.id}`,
         sourceKind: "result",
-        text: item.preview ? `${item.title}: ${item.preview}` : item.title,
+        text,
         observedAt: item.updatedAt,
         speaker: "observed",
         salience: "medium",
@@ -841,7 +963,193 @@ async function loadScopedMemoryDocuments(input: {
     }
   }
 
+  if (wants("chat_history") && input.chatHistory && input.chatHistory.length > 0) {
+    for (const snippet of input.chatHistory) {
+      // Enforce strict scope: side chats may ONLY search their own thread history.
+      if (isSide && snippet.threadId !== threadId) continue;
+      const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
+      if (
+        exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+        exclusions.contentHashes.has(fingerprintMemoryContent(snippet.text))
+      ) {
+        continue;
+      }
+      docs.push({
+        ref: `chat:${snippet.threadId}:${snippet.messageId}`,
+        sourceKind: "chat_history",
+        text: snippet.text.slice(0, 1_500),
+        observedAt: snippet.observedAt,
+        speaker: snippet.role === "user" ? "user" : "observed",
+        salience: "low",
+      });
+    }
+  }
+
   return docs;
+}
+
+/**
+ * Ensures every document in `docs` has a unit-normalized vector in the persistent sidecar
+ * index for the active embedding model. Only uncached/changed content hashes are embedded,
+ * in bounded batches of 16 so CPU-only local models (e.g. Spark bge-m3) never time out.
+ */
+async function ensureIndexedEmbeddings(input: {
+  readonly stateDir: string;
+  readonly bindingId: string;
+  readonly endpoint: { readonly baseUrl: string; readonly model: string; readonly apiKey?: string };
+  readonly docs: readonly RetrievalDocument[];
+  readonly nowIso: string;
+  readonly fetchImpl: RetrievalFetch;
+  readonly forceRebuild?: boolean;
+}): Promise<{
+  readonly vectorMap: ReadonlyMap<string, Float32Array>;
+  readonly stats: PavraRetrievalIndexStats;
+}> {
+  const indexStore = memoryEmbeddingIndexStore(input.stateDir);
+  const modelKey = buildEmbeddingModelKey(input.endpoint.baseUrl, input.endpoint.model);
+  const existing = input.forceRebuild ? null : await indexStore.read(input.bindingId);
+  const byHash = new Map<string, IndexedVectorEntry>();
+  if (existing && existing.modelKey === modelKey) {
+    for (const entry of existing.entries) {
+      byHash.set(entry.contentHash, entry);
+    }
+  }
+
+  const docHashes = new Map<string, string>();
+  const missing: Array<{ readonly contentHash: string; readonly text: string }> = [];
+  const seenMissing = new Set<string>();
+  for (const doc of input.docs) {
+    const hash = fingerprintMemoryContent(doc.text);
+    docHashes.set(doc.ref, hash);
+    if (!byHash.has(hash) && !seenMissing.has(hash)) {
+      seenMissing.add(hash);
+      missing.push({ contentHash: hash, text: doc.text.slice(0, MAX_HYBRID_DOC_CHARS) });
+    }
+  }
+
+  let dim = existing && existing.modelKey === modelKey ? existing.embeddingDim : 0;
+  let dirty = Boolean(input.forceRebuild) || !existing || existing.modelKey !== modelKey;
+
+  for (let offset = 0; offset < missing.length; offset += EMBEDDING_BATCH_SIZE) {
+    const batch = missing.slice(offset, offset + EMBEDDING_BATCH_SIZE);
+    const vectors = await fetchEmbeddings(
+      input.endpoint,
+      batch.map((item) => item.text),
+      input.fetchImpl,
+      RETRIEVAL_INDEX_BATCH_TIMEOUT_MS,
+    );
+    for (let i = 0; i < batch.length; i += 1) {
+      const vec = vectors[i]!;
+      dim = vec.length;
+      byHash.set(batch[i]!.contentHash, {
+        contentHash: batch[i]!.contentHash,
+        dim: vec.length,
+        vectorB64: encodeFloat32Vector(vec),
+        updatedAt: input.nowIso,
+      });
+    }
+    dirty = true;
+  }
+
+  // Prune stale hashes on full rebuild so forgotten/deleted entries leave zero residue.
+  const entriesToSave = input.forceRebuild
+    ? Array.from(new Set(docHashes.values()))
+        .map((h) => byHash.get(h))
+        .filter((e): e is IndexedVectorEntry => e !== undefined)
+    : Array.from(byHash.values());
+
+  if (dirty) {
+    const nextIndex: StoredEmbeddingIndex = {
+      version: 1,
+      bindingId: input.bindingId,
+      modelKey,
+      embeddingModel: input.endpoint.model.trim() || "default",
+      embeddingDim: dim,
+      lastReindexedAt: input.nowIso,
+      totalEntries: input.docs.length,
+      entries: entriesToSave,
+    };
+    await indexStore.write(nextIndex).catch(() => {});
+  }
+
+  const vectorMap = new Map<string, Float32Array>();
+  for (const doc of input.docs) {
+    const hash = docHashes.get(doc.ref)!;
+    const cached = byHash.get(hash);
+    if (!cached) continue;
+    const decoded = decodeFloat32Vector(cached.vectorB64, cached.dim);
+    if (decoded) vectorMap.set(doc.ref, decoded);
+  }
+
+  return {
+    vectorMap,
+    stats: {
+      indexedEntries: vectorMap.size,
+      totalEntries: input.docs.length,
+      ...(input.endpoint.model.trim() ? { embeddingModel: input.endpoint.model.trim() } : {}),
+      ...(dim > 0 ? { embeddingDim: dim } : {}),
+      lastReindexedAt: input.nowIso,
+    },
+  };
+}
+
+export async function reindexScopedMemory(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly threadId: ThreadId;
+  readonly nowMs?: number;
+  readonly nowIso?: string;
+  readonly fetchImpl?: RetrievalFetch;
+  readonly chatHistory?: readonly ScopedChatHistorySnippet[];
+}): Promise<PavraRetrievalIndexStats> {
+  const now = DateTime.nowUnsafe();
+  const nowMs = input.nowMs ?? DateTime.toEpochMillis(now);
+  const nowIso = input.nowIso ?? DateTime.formatIso(now);
+  const store = memoryVersionStore(input.stateDir);
+  const indexStore = memoryEmbeddingIndexStore(input.stateDir);
+  const docs = await loadScopedMemoryDocuments({
+    stateDir: input.stateDir,
+    binding: input.binding,
+    threadId: input.threadId,
+    nowMs,
+    nowIso,
+    ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
+  });
+
+  const { config: retrievalConfig } = await store.readRetrievalConfigSafe(input.binding.id);
+  const useEmbedding =
+    retrievalConfig.embedding.enabled &&
+    validateRetrievalBaseUrl(retrievalConfig.embedding.baseUrl) !== null;
+  if (!useEmbedding) {
+    await indexStore.clear(input.binding.id);
+    return {
+      indexedEntries: 0,
+      totalEntries: docs.length,
+      lastReindexedAt: nowIso,
+    };
+  }
+
+  const bound = resolveOriginBoundApiKey({
+    nextBaseUrl: retrievalConfig.embedding.baseUrl,
+    savedBaseUrl: retrievalConfig.embedding.baseUrl,
+    savedApiKey: retrievalConfig.embedding.apiKey,
+    savedApiKeyOrigin: retrievalConfig.embedding.apiKeyOrigin,
+  });
+
+  const { stats } = await ensureIndexedEmbeddings({
+    stateDir: input.stateDir,
+    bindingId: input.binding.id,
+    endpoint: {
+      baseUrl: retrievalConfig.embedding.baseUrl,
+      model: retrievalConfig.embedding.model,
+      ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+    },
+    docs,
+    nowIso,
+    fetchImpl: input.fetchImpl ?? globalThis.fetch,
+    forceRebuild: true,
+  });
+  return stats;
 }
 
 export async function searchScopedMemory(input: {
@@ -854,6 +1162,7 @@ export async function searchScopedMemory(input: {
   readonly nowMs?: number;
   readonly nowIso?: string;
   readonly fetchImpl?: RetrievalFetch;
+  readonly chatHistory?: readonly ScopedChatHistorySnippet[];
 }): Promise<
   RetrievalSearchResponse & { readonly lastError?: string; readonly lastErrorCode?: string }
 > {
@@ -866,22 +1175,28 @@ export async function searchScopedMemory(input: {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
 
+  const startExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
   const docs = await loadScopedMemoryDocuments({
     stateDir: input.stateDir,
     binding: input.binding,
     threadId: input.threadId,
+    nowMs,
     nowIso,
     ...(input.kinds ? { kinds: input.kinds } : {}),
+    ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
   });
   const lexical = scoreLexicalDocuments(input.query, docs, nowMs);
-  const retrievalConfig = await store.readRetrievalConfig(input.binding.id);
+  const { config: retrievalConfig, corrupted: configCorrupted } =
+    await store.readRetrievalConfigSafe(input.binding.id);
   const configRevision = retrievalConfig.configRevision ?? 0;
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
 
   const useEmbedding =
+    !configCorrupted &&
     retrievalConfig.embedding.enabled &&
     validateRetrievalBaseUrl(retrievalConfig.embedding.baseUrl) !== null;
   const useRerank =
+    !configCorrupted &&
     retrievalConfig.rerank.enabled &&
     validateRetrievalBaseUrl(retrievalConfig.rerank.baseUrl) !== null;
 
@@ -889,7 +1204,15 @@ export async function searchScopedMemory(input: {
     return {
       paused: false,
       retrievalMode: "lexical",
-      degradedToLexical: false,
+      degradedToLexical: configCorrupted,
+      ...(configCorrupted
+        ? {
+            lastErrorCode: "invalid_payload",
+            lastError:
+              retrievalConfig.lastError ??
+              "Retrieval configuration file is invalid; falling back to lexical search.",
+          }
+        : {}),
       results: lexical.slice(0, limit).map(({ doc, score }) => ({
         ref: doc.ref,
         sourceKind: doc.sourceKind,
@@ -902,28 +1225,6 @@ export async function searchScopedMemory(input: {
     };
   }
 
-  const candidateMap = new Map<string, { doc: RetrievalDocument; lexicalScore: number }>();
-  for (const hit of lexical.slice(0, MAX_HYBRID_CANDIDATES)) {
-    candidateMap.set(hit.doc.ref, { doc: hit.doc, lexicalScore: hit.score });
-  }
-  if (useEmbedding && candidateMap.size < MAX_HYBRID_CANDIDATES) {
-    const recentDocs = [...docs].sort(
-      (a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt),
-    );
-    for (const doc of recentDocs) {
-      if (candidateMap.size >= MAX_HYBRID_CANDIDATES) break;
-      if (!candidateMap.has(doc.ref)) {
-        candidateMap.set(doc.ref, { doc, lexicalScore: 0 });
-      }
-    }
-  }
-  const candidates = Array.from(candidateMap.values());
-  if (candidates.length === 0) {
-    return { paused: false, retrievalMode: "hybrid", degradedToLexical: false, results: [] };
-  }
-
-  const maxLexical = Math.max(1e-6, ...candidates.map((c) => c.lexicalScore));
-  const scores = candidates.map((c) => c.lexicalScore / maxLexical);
   let degradedToLexical = false;
   let lastError: string | undefined;
   let lastErrorCode: RetrievalErrorCode | undefined;
@@ -931,31 +1232,38 @@ export async function searchScopedMemory(input: {
   let embeddingStatus: "idle" | "ok" | "degraded" = "idle";
   let rerankStatus: "idle" | "ok" | "degraded" = "idle";
 
-  if (useEmbedding) {
+  // Full-corpus persistent dense retrieval: embed only missing chunks once, then embed query
+  // (1 string) and score 100% of authorized scoped documents via cosine similarity.
+  const denseScores = new Map<string, number>();
+  if (useEmbedding && docs.length > 0) {
     const bound = resolveOriginBoundApiKey({
       nextBaseUrl: retrievalConfig.embedding.baseUrl,
       savedBaseUrl: retrievalConfig.embedding.baseUrl,
       savedApiKey: retrievalConfig.embedding.apiKey,
       savedApiKeyOrigin: retrievalConfig.embedding.apiKeyOrigin,
     });
+    const endpoint = {
+      baseUrl: retrievalConfig.embedding.baseUrl,
+      model: retrievalConfig.embedding.model,
+      ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
+    };
     try {
-      const payload = [
-        input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS),
-        ...candidates.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
-      ];
-      const vectors = await fetchEmbeddings(
-        {
-          baseUrl: retrievalConfig.embedding.baseUrl,
-          model: retrievalConfig.embedding.model,
-          ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
-        },
-        payload,
-        fetchImpl,
-      );
-      const queryVec = vectors[0]!;
-      for (let i = 0; i < candidates.length; i += 1) {
-        const sim = cosineSimilarity(queryVec, vectors[i + 1]!);
-        scores[i] = 0.55 * sim + 0.45 * scores[i]!;
+      const [{ vectorMap }, queryVectors] = await Promise.all([
+        ensureIndexedEmbeddings({
+          stateDir: input.stateDir,
+          bindingId: input.binding.id,
+          endpoint,
+          docs,
+          nowIso,
+          fetchImpl,
+        }),
+        fetchEmbeddings(endpoint, [input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS)], fetchImpl),
+      ]);
+      const queryUnit = normalizeQueryVector(queryVectors[0]!);
+      for (const doc of docs) {
+        const docVec = vectorMap.get(doc.ref);
+        if (!docVec) continue;
+        denseScores.set(doc.ref, dotCosineNormalized(queryUnit, docVec));
       }
       hybridSucceeded = true;
       embeddingStatus = "ok";
@@ -968,6 +1276,69 @@ export async function searchScopedMemory(input: {
     }
   }
 
+  // Build fused candidate pool: lexical top-24 UNION dense top-24 (no lexical bottleneck!).
+  const candidateMap = new Map<
+    string,
+    { readonly doc: RetrievalDocument; readonly lexicalScore: number; readonly denseScore: number }
+  >();
+  for (const hit of lexical.slice(0, MAX_HYBRID_CANDIDATES)) {
+    candidateMap.set(hit.doc.ref, {
+      doc: hit.doc,
+      lexicalScore: hit.score,
+      denseScore: denseScores.get(hit.doc.ref) ?? 0,
+    });
+  }
+  if (denseScores.size > 0) {
+    const topDense = [...docs]
+      .filter((doc) => denseScores.has(doc.ref))
+      .sort(
+        (a, b) =>
+          (denseScores.get(b.ref) ?? 0) - (denseScores.get(a.ref) ?? 0) ||
+          Date.parse(b.observedAt) - Date.parse(a.observedAt),
+      )
+      .slice(0, MAX_HYBRID_CANDIDATES);
+    for (const doc of topDense) {
+      if (!candidateMap.has(doc.ref)) {
+        candidateMap.set(doc.ref, {
+          doc,
+          lexicalScore: 0,
+          denseScore: denseScores.get(doc.ref) ?? 0,
+        });
+      }
+    }
+  } else if (useRerank && candidateMap.size < MAX_HYBRID_CANDIDATES) {
+    const recentDocs = [...docs].sort(
+      (a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt),
+    );
+    for (const doc of recentDocs) {
+      if (candidateMap.size >= MAX_HYBRID_CANDIDATES) break;
+      if (!candidateMap.has(doc.ref)) {
+        candidateMap.set(doc.ref, { doc, lexicalScore: 0, denseScore: 0 });
+      }
+    }
+  }
+
+  if (candidateMap.size === 0) {
+    return { paused: false, retrievalMode: "hybrid", degradedToLexical, results: [] };
+  }
+
+  const maxLexical = Math.max(
+    1e-6,
+    ...Array.from(candidateMap.values()).map((c) => c.lexicalScore),
+  );
+  // Pre-rank the fused union and cap rerank batch at MAX_FUSED_RERANK_CANDIDATES (24).
+  const preRanked = Array.from(candidateMap.values())
+    .map((entry) => {
+      const normLex = entry.lexicalScore / maxLexical;
+      const preScore =
+        denseScores.size > 0 ? 0.65 * entry.denseScore + 0.35 * normLex : normLex;
+      return { ...entry, preScore };
+    })
+    .sort((a, b) => b.preScore - a.preScore)
+    .slice(0, MAX_FUSED_RERANK_CANDIDATES);
+
+  const scores = preRanked.map((c) => c.preScore);
+
   if (useRerank) {
     const bound = resolveOriginBoundApiKey({
       nextBaseUrl: retrievalConfig.rerank.baseUrl,
@@ -976,23 +1347,25 @@ export async function searchScopedMemory(input: {
       savedApiKeyOrigin: retrievalConfig.rerank.apiKeyOrigin,
     });
     try {
-      const reranked = await fetchRerank(
+      // Request scores for ALL candidates (never limit top_n < candidates.length so un-reranked
+      // items can never outrank negatively-scored items on a mismatched scale!).
+      const rawReranked = await fetchRerank(
         {
           baseUrl: retrievalConfig.rerank.baseUrl,
           model: retrievalConfig.rerank.model,
           ...(bound.apiKey ? { apiKey: bound.apiKey } : {}),
         },
         input.query.trim().slice(0, MAX_HYBRID_DOC_CHARS),
-        candidates.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
-        Math.min(limit, candidates.length),
+        preRanked.map((c) => c.doc.text.slice(0, MAX_HYBRID_DOC_CHARS)),
+        preRanked.length,
         fetchImpl,
       );
-      if (reranked.size > 0) {
-        for (let i = 0; i < candidates.length; i += 1) {
-          const rScore = reranked.get(i);
-          if (rScore !== undefined) {
-            scores[i] = 0.7 * rScore + 0.3 * scores[i]!;
-          }
+      if (rawReranked.size > 0) {
+        const normalizedRerank = normalizeRerankScores(rawReranked);
+        for (let i = 0; i < preRanked.length; i += 1) {
+          const rScore = normalizedRerank.get(i);
+          scores[i] =
+            rScore !== undefined ? 0.7 * rScore + 0.3 * preRanked[i]!.preScore : 0.3 * preRanked[i]!.preScore;
         }
         hybridSucceeded = true;
         rerankStatus = "ok";
@@ -1011,13 +1384,18 @@ export async function searchScopedMemory(input: {
     }
   }
 
-  // Re-check memoryPaused after network I/O before recording health or returning results.
+  // Re-check BOTH memoryPaused AND exclusionEpoch after network I/O so an in-flight search
+  // can NEVER leak lines or claims that were forgotten while HTTP calls were running!
   if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
+  const endExclusionEpoch = await readExclusionEpoch(input.stateDir, input.binding.id);
+  const liveExclusions =
+    endExclusionEpoch !== startExclusionEpoch
+      ? buildExclusionLookup(await store.readExclusions(input.binding.id))
+      : null;
 
-  // Persist mutable health ONLY to retrieval-health.json fenced by configRevision (NEVER writes
-  // retrieval-config.json so disabled settings or cleared API keys can never be undone!).
+  // Persist mutable health ONLY to retrieval-health.json fenced by configRevision.
   await store.writeRetrievalHealth({
     version: 1,
     bindingId: input.binding.id,
@@ -1031,13 +1409,23 @@ export async function searchScopedMemory(input: {
   });
 
   const mode: "lexical" | "hybrid" = hybridSucceeded ? "hybrid" : "lexical";
-  const ranked = candidates
+  const ranked = preRanked
     .map((entry, idx) => ({
       doc: entry.doc,
       score: scores[idx]!,
       lexicalScore: entry.lexicalScore,
     }))
-    .filter((entry) => (mode === "lexical" ? entry.lexicalScore > 0 : entry.score > 0.05))
+    .filter((entry) => {
+      if (liveExclusions) {
+        if (liveExclusions.contentHashes.has(fingerprintMemoryContent(entry.doc.text))) {
+          return false;
+        }
+        if (liveExclusions.sourceHandleHashes.has(fingerprintSourceHandle(entry.doc.ref))) {
+          return false;
+        }
+      }
+      return mode === "lexical" ? entry.lexicalScore > 0 : entry.score > 0.05;
+    })
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
@@ -1089,7 +1477,10 @@ export async function getScopedMemoryRef(input: {
   readonly ref: string;
   readonly startLine?: number;
   readonly endLine?: number;
+  readonly nowMs?: number;
+  readonly chatHistory?: readonly ScopedChatHistorySnippet[];
 }): Promise<RetrievalGetResponse> {
+  const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
   const store = memoryVersionStore(input.stateDir);
   if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return {
@@ -1112,14 +1503,32 @@ export async function getScopedMemoryRef(input: {
     }
     const home = assistantHome(input.stateDir, "personal");
     const { content: rawContent } = await home.readMemory(input.binding);
-    const content = filterExcludedMemoryLines(rawContent, exclusions).content;
+    // Preserve exact 1-based line numbers when masking excluded lines so `memory:L2` returned
+    // by search ALWAYS maps to original line 2 instead of shifting off by 1!
+    const rawLines = rawContent.split(/\r\n?|\n/u);
     const lineMatch = /^memory:L(\d+)$/u.exec(ref);
+    if (lineMatch) {
+      const targetIdx = Number(lineMatch[1]) - 1;
+      const targetLine = rawLines[targetIdx];
+      if (
+        targetLine === undefined ||
+        (targetLine.trim().length > 0 &&
+          exclusions.contentHashes.has(fingerprintMemoryContent(targetLine)))
+      ) {
+        return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+      }
+    }
+    const maskedContent = rawLines
+      .map((line) =>
+        line.trim().length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(line))
+          ? ""
+          : line,
+      )
+      .join("\n");
     const defaultStart = lineMatch ? Number(lineMatch[1]) : input.startLine;
-    const defaultEnd = lineMatch
-      ? Math.min(defaultStart! + 15, content.split(/\r\n?|\n/u).length)
-      : input.endLine;
+    const defaultEnd = lineMatch ? Math.min(defaultStart! + 15, rawLines.length) : input.endLine;
     const bounded = sliceLinesBounded(
-      content,
+      maskedContent,
       input.startLine ?? defaultStart,
       input.endLine ?? defaultEnd,
     );
@@ -1133,7 +1542,7 @@ export async function getScopedMemoryRef(input: {
     const claimId = ref.slice("claim:".length);
     const claims = await store.readClaims(input.binding.id);
     const claim = claims.claims.find(
-      (c) => c.claimId === claimId && c.status === "active" && !isClaimExcluded(c, exclusions),
+      (c) => c.claimId === claimId && isClaimEffective(c, nowMs) && !isClaimExcluded(c, exclusions),
     );
     if (!claim) {
       return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
@@ -1146,6 +1555,10 @@ export async function getScopedMemoryRef(input: {
       speaker: claim.speaker,
       text: claim.text,
       quote: claim.quote,
+      ...(claim.sourcePath ? { sourcePath: claim.sourcePath } : {}),
+      ...(claim.sourceLine ? { sourceLine: claim.sourceLine } : {}),
+      ...(claim.validUntil ? { validUntil: claim.validUntil } : {}),
+      ...(claim.supersedesClaimId ? { supersedesClaimId: claim.supersedesClaimId } : {}),
       observedAt: claim.updatedAt,
       evidenceHandles: claim.evidenceHandles,
     });
@@ -1155,6 +1568,23 @@ export async function getScopedMemoryRef(input: {
       ref,
       sourceKind: "claim",
       ...sliceLinesBounded(text, input.startLine, input.endLine),
+    };
+  }
+
+  // Legacy numeric `saved_excerpt:<idx>` compatibility fallback
+  const legacySavedMatch = /^saved_excerpt:(\d+)$/u.exec(ref);
+  if (legacySavedMatch) {
+    const workspace = await assistantWorkspaceStore(input.stateDir).read(input.binding);
+    const item = workspace.saved[Number(legacySavedMatch[1])];
+    if (!item || exclusions.contentHashes.has(fingerprintMemoryContent(item.text))) {
+      return { paused: false, found: false, ref, content: "", truncated: false, totalLines: 0 };
+    }
+    return {
+      paused: false,
+      found: true,
+      ref,
+      sourceKind: "saved_excerpt",
+      ...sliceLinesBounded(item.text, input.startLine, input.endLine),
     };
   }
 
@@ -1193,6 +1623,8 @@ export async function getScopedMemoryRef(input: {
     stateDir: input.stateDir,
     binding: input.binding,
     threadId: input.threadId,
+    nowMs,
+    ...(input.chatHistory ? { chatHistory: input.chatHistory } : {}),
   });
   const doc = docs.find((entry) => entry.ref === ref);
   if (!doc) {
@@ -1218,9 +1650,13 @@ export async function explainScopedClaims(input: {
   readonly paused: boolean;
   readonly claims: readonly {
     readonly claim: PavraMemoryClaim;
+    readonly effectiveStatus: PavraMemoryClaim["status"];
     readonly hasConflict: boolean;
+    readonly predecessorChain: readonly PavraMemoryClaim[];
+    readonly supersededByClaimIds: readonly string[];
   }[];
 }> {
+  const nowMs = input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe());
   const store = memoryVersionStore(input.stateDir);
   if (await readMemoryPaused(input.stateDir, input.binding.id)) {
     return { paused: true, claims: [] };
@@ -1237,9 +1673,12 @@ export async function explainScopedClaims(input: {
   const exclusions = buildExclusionLookup(exclusionsStore);
   const conflicts = manifest?.pendingConflicts ?? [];
 
-  let matched = claimsStore.claims.filter(
+  const visibleClaims = claimsStore.claims.filter(
     (c) => c.status !== "forgotten" && !isClaimExcluded(c, exclusions),
   );
+  const claimById = new Map(visibleClaims.map((c) => [c.claimId, c]));
+
+  let matched = visibleClaims;
   if (input.claimId) {
     matched = matched.filter((c) => c.claimId === input.claimId);
   } else if (input.query?.trim()) {
@@ -1254,12 +1693,11 @@ export async function explainScopedClaims(input: {
         speaker: c.speaker,
         salience: c.salience,
       })),
-      input.nowMs ?? DateTime.toEpochMillis(DateTime.nowUnsafe()),
+      nowMs,
     );
-    const byId = new Map(matched.map((c) => [c.claimId, c]));
     matched = scored
       .slice(0, 6)
-      .map((hit) => byId.get(hit.doc.ref))
+      .map((hit) => claimById.get(hit.doc.ref))
       .filter((c): c is PavraMemoryClaim => c !== undefined);
   } else {
     matched = matched.slice(0, 6);
@@ -1267,9 +1705,29 @@ export async function explainScopedClaims(input: {
 
   return {
     paused: false,
-    claims: matched.map((claim) => ({
-      claim,
-      hasConflict: conflicts.some((conflict) => conflict.existingClaimId === claim.claimId),
-    })),
+    claims: matched.map((claim) => {
+      const predecessorChain: PavraMemoryClaim[] = [];
+      const visited = new Set<string>([claim.claimId]);
+      let cursorId = claim.supersedesClaimId;
+      while (cursorId && !visited.has(cursorId) && predecessorChain.length < 8) {
+        visited.add(cursorId);
+        const prev = claimById.get(cursorId);
+        if (!prev) break;
+        predecessorChain.push(prev);
+        cursorId = prev.supersedesClaimId;
+      }
+      const supersededByClaimIds = visibleClaims
+        .filter((other) => other.supersedesClaimId === claim.claimId)
+        .map((other) => other.claimId);
+      const effectiveStatus: PavraMemoryClaim["status"] =
+        claim.status === "active" && !isClaimEffective(claim, nowMs) ? "expired" : claim.status;
+      return {
+        claim,
+        effectiveStatus,
+        hasConflict: conflicts.some((conflict) => conflict.existingClaimId === claim.claimId),
+        predecessorChain,
+        supersededByClaimIds,
+      };
+    }),
   };
 }

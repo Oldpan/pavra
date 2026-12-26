@@ -11,11 +11,14 @@ import {
   PavraDreamRunSummary,
   PavraMemoryActor,
   PavraMemoryClaim,
+  type PavraMemoryClaimConfidence,
+  type PavraMemoryClaimSalience,
   PavraMemoryConflict,
   PavraMemoryVersionDetail,
   PavraMemoryVersionSummary,
   type PavraRetrievalConfigPublic,
   type PavraRetrievalHealthStatus,
+  type PavraRetrievalIndexStats,
 } from "@t3tools/contracts/pavraMemory";
 import * as Schema from "effect/Schema";
 import {
@@ -282,9 +285,30 @@ function defaultRetrievalConfig(bindingId: string): StoredRetrievalConfig {
   };
 }
 
+export function confidenceForSalience(
+  salience: PavraMemoryClaimSalience,
+): PavraMemoryClaimConfidence {
+  if (salience === "high") return 0.9;
+  if (salience === "medium") return 0.7;
+  return 0.5;
+}
+
+/**
+ * Returns true iff a claim is currently active and NOT past its `validUntil` expiry timestamp.
+ * (Muse 05-vm-memory-db §1.4: expired events must never be recalled as active facts.)
+ */
+export function isClaimEffective(claim: PavraMemoryClaim, nowMs: number): boolean {
+  if (claim.status !== "active") return false;
+  if (!claim.validUntil) return true;
+  const expiryMs = Date.parse(claim.validUntil);
+  if (!Number.isFinite(expiryMs)) return true;
+  return expiryMs > nowMs;
+}
+
 export function toPublicRetrievalConfig(
   stored: StoredRetrievalConfig,
   health?: StoredRetrievalHealth | null,
+  indexStats?: PavraRetrievalIndexStats | null,
 ): PavraRetrievalConfigPublic {
   const embeddingEnabled = stored.embedding.enabled && Boolean(stored.embedding.baseUrl.trim());
   const rerankEnabled = stored.rerank.enabled && Boolean(stored.rerank.baseUrl.trim());
@@ -339,6 +363,7 @@ export function toPublicRetrievalConfig(
     healthStatus,
     ...(lastErrorCode ? { lastErrorCode } : {}),
     ...(lastError ? { lastError } : {}),
+    ...(indexStats ? { indexStats } : {}),
   };
 }
 
@@ -495,6 +520,49 @@ export async function readMemoryPaused(stateDir: string, bindingId: string): Pro
   }
 }
 
+/**
+ * Returns persisted paused intervals for a binding. Missing manifest returns empty array;
+ * corrupted manifest fails closed by returning an open range from epoch 0 so paused-window
+ * guards never accidentally capture protected conversations.
+ */
+export async function readPausedRanges(
+  stateDir: string,
+  bindingId: string,
+): Promise<readonly PausedRange[]> {
+  if (!isUuid(bindingId)) return [{ from: "1970-01-01T00:00:00.000Z", until: null }];
+  try {
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+    const raw = await readPrivateFile(paths.manifestFile, {
+      maxBytes: MAX_MANIFEST_BYTES,
+      privateMode: true,
+    });
+    const manifest = decodeManifest(raw);
+    if (manifest.bindingId !== bindingId) {
+      return [{ from: "1970-01-01T00:00:00.000Z", until: null }];
+    }
+    return manifest.pausedRanges ?? [];
+  } catch (cause) {
+    if (isMissingFileError(cause)) return [];
+    return [{ from: "1970-01-01T00:00:00.000Z", until: null }];
+  }
+}
+
+export async function readExclusionEpoch(stateDir: string, bindingId: string): Promise<number> {
+  if (!isUuid(bindingId)) return -1;
+  try {
+    const paths = await ensureMemoryDirectoryChain(stateDir, bindingId, false);
+    const raw = await readPrivateFile(paths.manifestFile, {
+      maxBytes: MAX_MANIFEST_BYTES,
+      privateMode: true,
+    });
+    const manifest = decodeManifest(raw);
+    if (manifest.bindingId !== bindingId) return -1;
+    return manifest.exclusionEpoch ?? 0;
+  } catch (cause) {
+    if (isMissingFileError(cause)) return 0;
+    return -1;
+  }
+}
 async function cleanupTmpInDir(dir: string): Promise<void> {
   try {
     await ensureLocalDirectory(dir, false, { privateMode: true });
@@ -684,7 +752,7 @@ export function memoryVersionStore(stateDir: string) {
     );
   }
 
-  async function readVersion(
+  async function readVersionRaw(
     bindingId: string,
     versionId: string,
   ): Promise<PavraMemoryVersionDetail | null> {
@@ -699,6 +767,30 @@ export function memoryVersionStore(stateDir: string) {
       if (isMissingFileError(cause)) return null;
       throw cause;
     }
+  }
+
+  /**
+   * Reads a historical memory version and ALWAYS strips lines matching active Forget tombstones
+   * so forgotten plaintext can never be surfaced again through version preview or rollback.
+   */
+  async function readVersion(
+    bindingId: string,
+    versionId: string,
+  ): Promise<PavraMemoryVersionDetail | null> {
+    const detail = await readVersionRaw(bindingId, versionId);
+    if (!detail) return null;
+    const exclusionsStore = await readExclusions(bindingId);
+    const filtered = filterExcludedMemoryLines(
+      detail.content,
+      buildExclusionLookup(exclusionsStore),
+    );
+    if (filtered.removedCount === 0) return detail;
+    return {
+      ...detail,
+      content: filtered.content,
+      lineCount: countMemoryLines(filtered.content),
+      charCount: filtered.content.length,
+    };
   }
 
   async function writeVersionSnapshotUnlocked(
@@ -811,31 +903,53 @@ export function memoryVersionStore(stateDir: string) {
     await recoverPendingTxUnlocked(binding);
     const disk = await readDiskMemory(binding);
     const existing = await readManifestRaw(binding.id);
+    if (existing && existing.currentRevision === disk.revision) {
+      return existing;
+    }
+    // Enforce exclusion tombstones and secret redaction on external disk edits BEFORE importing
+    // so external edits (e.g. file tools) can NEVER resurrect forgotten content into MEMORY.md!
+    const exclusionsStore = await readExclusions(binding.id);
+    const redactedExternal = redactMemorySecrets(disk.content);
+    const filteredExternal = filterExcludedMemoryLines(
+      redactedExternal.text,
+      buildExclusionLookup(exclusionsStore),
+    );
+    const effectiveContent = filteredExternal.content;
+    let effectiveRevision = disk.revision;
+    if (effectiveContent !== disk.content) {
+      const memoryPath = NodePath.join(home.directory(binding), "MEMORY.md");
+      await replacePrivateFile(memoryPath, effectiveContent, { syncDir: true });
+      effectiveRevision = sha256Hex(effectiveContent);
+      if (existing && existing.currentRevision === effectiveRevision) {
+        return existing;
+      }
+    }
+
     if (!existing) {
-      if (!disk.content) {
-        return defaultManifest(binding.id, disk.revision);
+      if (!effectiveContent) {
+        return defaultManifest(binding.id, effectiveRevision);
       }
       const versionId = NodeCrypto.randomUUID();
       const summary: PavraMemoryVersionSummary = {
         versionId,
-        revision: disk.revision,
+        revision: effectiveRevision,
         createdAt: nowIso,
         actor: "import",
         summary: "Imported existing MEMORY.md",
-        lineCount: countMemoryLines(disk.content),
-        charCount: disk.content.length,
+        lineCount: countMemoryLines(effectiveContent),
+        charCount: effectiveContent.length,
       };
-      const detail: PavraMemoryVersionDetail = { ...summary, content: disk.content };
+      const detail: PavraMemoryVersionDetail = { ...summary, content: effectiveContent };
       await writeVersionSnapshotUnlocked(binding.id, detail);
       const manifest: MemoryManifest = {
-        ...defaultManifest(binding.id, disk.revision),
+        ...defaultManifest(binding.id, effectiveRevision),
         activeVersionId: versionId,
         versions: [summary],
       };
       await writeManifestUnlocked(manifest);
       return manifest;
     }
-    if (existing.currentRevision === disk.revision) {
+    if (existing.currentRevision === effectiveRevision) {
       return existing;
     }
     // External edit (for example via agent file tools): capture it as an immutable version
@@ -843,19 +957,19 @@ export function memoryVersionStore(stateDir: string) {
     const versionId = NodeCrypto.randomUUID();
     const summary: PavraMemoryVersionSummary = {
       versionId,
-      revision: disk.revision,
+      revision: effectiveRevision,
       createdAt: nowIso,
       actor: "import",
       summary: "Captured external MEMORY.md edit",
-      lineCount: countMemoryLines(disk.content),
-      charCount: disk.content.length,
+      lineCount: countMemoryLines(effectiveContent),
+      charCount: effectiveContent.length,
     };
-    await writeVersionSnapshotUnlocked(binding.id, { ...summary, content: disk.content });
+    await writeVersionSnapshotUnlocked(binding.id, { ...summary, content: effectiveContent });
     const versions = [summary, ...existing.versions].slice(0, PAVRA_MEMORY_VERSIONS_MAX);
     const updated: MemoryManifest = {
       ...existing,
       activeVersionId: versionId,
-      currentRevision: disk.revision,
+      currentRevision: effectiveRevision,
       versions,
     };
     await writeManifestUnlocked(updated);
@@ -945,7 +1059,7 @@ export function memoryVersionStore(stateDir: string) {
       const manifest = await readManifestRaw(store.bindingId);
       if (manifest) {
         for (const versionSummary of manifest.versions) {
-          const detail = await readVersion(store.bindingId, versionSummary.versionId);
+          const detail = await readVersionRaw(store.bindingId, versionSummary.versionId);
           if (!detail) continue;
           for (const line of detail.content.split(/\r\n?|\n/u)) {
             const trimmed = line.trim();
@@ -1023,6 +1137,24 @@ export function memoryVersionStore(stateDir: string) {
     } catch (cause) {
       if (isMissingFileError(cause)) return defaultRetrievalConfig(bindingId);
       throw cause;
+    }
+  }
+
+  async function readRetrievalConfigSafe(bindingId: string): Promise<{
+    readonly config: StoredRetrievalConfig;
+    readonly corrupted: boolean;
+  }> {
+    try {
+      return { config: await readRetrievalConfig(bindingId), corrupted: false };
+    } catch {
+      return {
+        config: {
+          ...defaultRetrievalConfig(bindingId),
+          degradedToLexical: true,
+          lastError: "Retrieval configuration file is invalid; falling back to lexical search.",
+        },
+        corrupted: true,
+      };
     }
   }
 
@@ -1347,7 +1479,7 @@ export function memoryVersionStore(stateDir: string) {
     readonly nowIso: string;
   }) {
     return withBindingMemoryLock(stateDir, input.binding.id, async () => {
-      const target = await readVersion(input.binding.id, input.versionId);
+      const target = await readVersionRaw(input.binding.id, input.versionId);
       if (!target) {
         throw new AssistantFileError({
           message: "Selected memory version is no longer available.",
@@ -1382,6 +1514,7 @@ export function memoryVersionStore(stateDir: string) {
     validateExclusionsCapacity,
     writeExclusions,
     readRetrievalConfig,
+    readRetrievalConfigSafe,
     readRetrievalHealth,
     writeRetrievalConfig,
     writeRetrievalHealth,

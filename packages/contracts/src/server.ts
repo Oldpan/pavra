@@ -1263,6 +1263,7 @@ export const ServerConfig = Schema.Struct({
   pavraJournal: Schema.optionalKey(Schema.Literal(true)),
   pavraMemory: Schema.optionalKey(Schema.Literal(true)),
   pavraProactive: Schema.optionalKey(Schema.Literal(true)),
+  pavraMuse: Schema.optionalKey(Schema.Literal(true)),
   pavraFamily: Schema.optionalKey(Schema.Literal(true)),
   pavraFamilyChat: Schema.optionalKey(Schema.Literal(true)),
   pavraFamilyWorkers: Schema.optionalKey(Schema.Literal(true)),

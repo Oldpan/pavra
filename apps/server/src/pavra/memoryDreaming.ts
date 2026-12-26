@@ -34,8 +34,14 @@ import {
   type ExclusionLookup,
 } from "./memoryRedaction.ts";
 import {
+  appendDailyMemoryEntry,
+  writeDreamReflectionFiles,
+} from "./memoryStandingFiles.ts";
+import {
   buildExclusionLookup,
+  confidenceForSalience,
   countMemoryLines,
+  isClaimEffective,
   isClaimExcluded,
   isConflictExcluded,
   isTimestampInPausedRange,
@@ -258,6 +264,7 @@ export async function buildDreamingSnapshot(input: {
   const signals: DreamingSignal[] = sliced.map((row, index) => ({ ...row, index }));
   const newest = signals[signals.length - 1]!;
 
+  const nowMs = Date.parse(input.nowIso);
   return {
     jobId: NodeCrypto.randomUUID(),
     bindingId: input.binding.id,
@@ -273,7 +280,9 @@ export async function buildDreamingSnapshot(input: {
     nextCursorLastId: newest.signalId,
     signals,
     activeClaims: claimsStore.claims.filter(
-      (c) => c.status === "active" && !isClaimExcluded(c, exclusions),
+      (c) =>
+        isClaimEffective(c, Number.isFinite(nowMs) ? nowMs : Date.now()) &&
+        !isClaimExcluded(c, exclusions),
     ),
     exclusions,
     rejectedFingerprints: new Set(manifest.dreaming.rejectedCandidates.map((r) => r.fingerprint)),
@@ -323,13 +332,6 @@ const VALID_KINDS = new Set<PavraMemoryClaimKind>([
 ]);
 const VALID_SALIENCE = new Set<PavraMemoryClaimSalience>(["high", "medium", "low"]);
 const VALID_SPEAKER = new Set<PavraMemoryClaimSpeaker>(["user", "observed"]);
-
-function parseConfidence(raw: string | undefined): PavraMemoryClaimConfidence {
-  const num = Number(raw);
-  if (num >= 0.85) return 0.9;
-  if (num >= 0.6) return 0.7;
-  return 0.5;
-}
 
 /**
  * Verifies that the extraction model returned a well-formed, complete index coverage for every
@@ -399,7 +401,9 @@ export function parseDreamCandidates(
     )
       ? (parts[1] as PavraMemoryClaimSalience)
       : "medium";
-    const confidence = parseConfidence(parts[2]);
+    // Muse 05-vm-memory-db §1.3: confidence is a deterministic mapping of salience
+    // (high -> 0.9, medium -> 0.7, low -> 0.5).
+    const confidence = confidenceForSalience(salience);
     const requestedSpeaker: PavraMemoryClaimSpeaker = VALID_SPEAKER.has(
       parts[3] as PavraMemoryClaimSpeaker,
     )
@@ -418,15 +422,17 @@ export function parseDreamCandidates(
     const quoteInUser = Boolean(normQuote && normUser.includes(normQuote));
     const quoteInAssistant = Boolean(normQuote && normAssistant.includes(normQuote));
     const verifiedQuote = quoteInUser || quoteInAssistant ? rawQuote : undefined;
+    const groundedInUser = quoteInUser || overlapsSource(rawText, signal.userText);
+    const groundedInAssistant =
+      quoteInAssistant ||
+      (signal.assistantText ? overlapsSource(rawText, signal.assistantText) : false);
+    const isGrounded = groundedInUser || groundedInAssistant;
 
     // Server-side speaker derivation/clamping based on the actual referenced signal role.
     let speaker: PavraMemoryClaimSpeaker;
     if (signal.evidenceHandle.sourceKind === "note") {
       speaker = "observed";
-    } else if (
-      requestedSpeaker === "user" &&
-      (quoteInUser || overlapsSource(rawText, signal.userText))
-    ) {
+    } else if (requestedSpeaker === "user" && groundedInUser) {
       speaker = "user";
     } else {
       speaker = "observed";
@@ -438,7 +444,10 @@ export function parseDreamCandidates(
       : undefined;
     if (cleanedLine && isForbiddenDreamMutation(cleanedLine)) continue;
 
+    // Route BOTH sensitive behavior/authority proposals AND ungrounded model claims to human
+    // conflict review so Dreaming never silently commits hallucinated `observed` facts!
     const requiresHumanReview =
+      !isGrounded ||
       isSensitiveBehaviorOrAuthorityEdit(rawText) ||
       (cleanedLine !== undefined && isSensitiveBehaviorOrAuthorityEdit(cleanedLine));
 
@@ -513,7 +522,9 @@ export function consolidateDreamCandidates(
 
   const newClaims: PavraMemoryClaim[] = [];
   const conflicts: PavraMemoryConflict[] = [];
-  const memoryLinesToAdd: string[] = [];
+  const memoryLinesToAdd: Array<{ readonly claimId: string; readonly line: string }> = [];
+  const supersededNormTexts = new Set<string>();
+  const supersededClaimIds = new Set<string>();
   let supersededCount = 0;
 
   const existingMemoryLines = snapshot.currentMemory
@@ -556,6 +567,8 @@ export function consolidateDreamCandidates(
     const norm = normalizeMemoryMatchText(candidate.text);
     if (!norm || existingByNorm.has(norm)) continue;
 
+    let createdClaimId = "";
+
     // Check against active claims for contradiction or explicit user correction precedence.
     const overlapping = claimsList.find(
       (c) =>
@@ -575,12 +588,19 @@ export function consolidateDreamCandidates(
       const existingIsUserAuthored = overlapping.speaker === "user";
 
       if (candidateIsExplicitCorrection && !existingIsUserAuthored) {
-        // Explicit user correction strictly supersedes inferred claim.
+        // Explicit user correction strictly supersedes inferred claim — update BOTH claimsList
+        // AND any same-batch entry in newClaims, plus scrub its superseded MEMORY.md line!
         const idx = claimsList.findIndex((c) => c.claimId === overlapping.claimId);
         if (idx >= 0) {
           claimsList[idx] = { ...overlapping, status: "superseded", updatedAt: nowIso };
           supersededCount += 1;
         }
+        const newIdx = newClaims.findIndex((c) => c.claimId === overlapping.claimId);
+        if (newIdx >= 0) {
+          newClaims[newIdx] = { ...newClaims[newIdx]!, status: "superseded", updatedAt: nowIso };
+        }
+        supersededClaimIds.add(overlapping.claimId);
+        supersededNormTexts.add(normalizeMemoryMatchText(overlapping.text));
         const created: PavraMemoryClaim = {
           claimId: NodeCrypto.randomUUID(),
           kind: candidate.kind,
@@ -596,6 +616,7 @@ export function consolidateDreamCandidates(
           createdAt: nowIso,
           updatedAt: nowIso,
         };
+        createdClaimId = created.claimId;
         claimsList.unshift(created);
         newClaims.push(created);
         existingByNorm.set(norm, created);
@@ -660,6 +681,7 @@ export function consolidateDreamCandidates(
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+      createdClaimId = created.claimId;
       claimsList.unshift(created);
       newClaims.push(created);
       existingByNorm.set(norm, created);
@@ -674,16 +696,37 @@ export function consolidateDreamCandidates(
         const formatted = candidate.memoryLine.startsWith("- ")
           ? candidate.memoryLine
           : `- ${candidate.memoryLine}`;
-        memoryLinesToAdd.push(formatted);
+        memoryLinesToAdd.push({ claimId: createdClaimId, line: formatted });
         existingMemoryNorms.add(normalizedLine);
       }
     }
   }
 
+  const filteredMemoryAdditions = memoryLinesToAdd
+    .filter((entry) => {
+      if (supersededClaimIds.has(entry.claimId)) return false;
+      const normLine = normalizeMemoryMatchText(entry.line);
+      for (const sup of supersededNormTexts) {
+        if (sup && (normLine === sup || normLine.includes(sup) || sup.includes(normLine))) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .map((entry) => entry.line);
+
   let nextMemoryContent = snapshot.currentMemory;
-  if (memoryLinesToAdd.length > 0) {
+  if (filteredMemoryAdditions.length > 0 || supersededNormTexts.size > 0) {
     const base = snapshot.currentMemory.trimEnd();
-    const candidateLines = [...(base ? base.split(/\r\n?|\n/u) : []), ...memoryLinesToAdd];
+    const keptExisting = (base ? base.split(/\r\n?|\n/u) : []).filter((line) => {
+      const normLine = normalizeMemoryMatchText(line);
+      if (!normLine) return true;
+      for (const sup of supersededNormTexts) {
+        if (sup && (normLine === sup || normLine.includes(sup))) return false;
+      }
+      return true;
+    });
+    const candidateLines = [...keptExisting, ...filteredMemoryAdditions];
     const fitted: string[] = [];
     let totalChars = 0;
     for (const line of candidateLines) {
@@ -802,21 +845,66 @@ export async function commitDreamingPlan(input: {
       ...existingConflicts,
     ].slice(0, PAVRA_MEMORY_CONFLICTS_MAX);
 
+    // Persist daily raw memory entries (`memory/YYYY-MM-DD.md`) BEFORE committing claims so
+    // every new claim carries real `sourcePath` and `sourceLine` (Muse 05-vm-memory-db §1.5).
+    const anchoredNewClaims: PavraMemoryClaim[] = [];
+    for (const claim of allowedNewClaims) {
+      let sourcePath = claim.sourcePath;
+      let sourceLine = claim.sourceLine;
+      if (!sourcePath && claim.evidenceHandles[0]) {
+        try {
+          const handle = claim.evidenceHandles[0];
+          const anchored = await appendDailyMemoryEntry({
+            stateDir: input.stateDir,
+            binding: input.binding,
+            threadId: input.binding.threadId,
+            observedAt: handle.observedAt,
+            speaker: claim.speaker,
+            kind: claim.kind,
+            text: claim.text,
+            ...(claim.quote ? { quote: claim.quote } : {}),
+            handleKey: canonicalEvidenceHandleKey(handle),
+          });
+          sourcePath = anchored.sourcePath;
+          sourceLine = anchored.sourceLine;
+        } catch {
+          // Never fail commit if daily log append hits a permissions edge case.
+        }
+      }
+      anchoredNewClaims.push({
+        ...claim,
+        ...(sourcePath ? { sourcePath } : {}),
+        ...(sourceLine !== undefined ? { sourceLine } : {}),
+      });
+    }
+
     let nextClaimsStore: Awaited<ReturnType<typeof store.readClaims>> | undefined;
-    if (allowedNewClaims.length > 0 || input.plan.supersededCount > 0) {
-      const currentClaimsStore = await store.readClaims(input.binding.id);
+    const nowMs = Date.parse(input.nowIso);
+    const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const currentClaimsStore = await store.readClaims(input.binding.id);
+    const hasExpiredExisting = currentClaimsStore.claims.some(
+      (c) => c.status === "active" && !isClaimEffective(c, effectiveNowMs),
+    );
+    if (anchoredNewClaims.length > 0 || input.plan.supersededCount > 0 || hasExpiredExisting) {
       const supersededIds = new Set(
         input.plan.updatedClaims.filter((c) => c.status === "superseded").map((c) => c.claimId),
       );
+      const finalNewClaims = anchoredNewClaims.map((c) =>
+        supersededIds.has(c.claimId) ? { ...c, status: "superseded" as const, updatedAt: input.nowIso } : c,
+      );
       const mergedClaims: PavraMemoryClaim[] = [
-        ...allowedNewClaims,
+        ...finalNewClaims,
         ...currentClaimsStore.claims
           .filter((c) => !isClaimExcluded(c, liveExclusions))
-          .map((c) =>
-            supersededIds.has(c.claimId)
-              ? { ...c, status: "superseded" as const, updatedAt: input.nowIso }
-              : c,
-          ),
+          .map((c) => {
+            if (supersededIds.has(c.claimId)) {
+              return { ...c, status: "superseded" as const, updatedAt: input.nowIso };
+            }
+            if (c.status === "active" && !isClaimEffective(c, effectiveNowMs)) {
+              return { ...c, status: "expired" as const, updatedAt: input.nowIso };
+            }
+            return c;
+          }),
       ].slice(0, PAVRA_MEMORY_CLAIMS_MAX);
       nextClaimsStore = { version: 1, bindingId: input.binding.id, claims: mergedClaims };
     }
@@ -926,6 +1014,26 @@ export async function commitDreamingPlan(input: {
       };
       await store.writeManifest(fallbackManifest);
       return { summary: conflictSummary, manifest: fallbackManifest };
+    }
+
+    // Write Muse nightly reflection & alignment synthesis sidecar when durable claims landed.
+    if (anchoredNewClaims.length > 0) {
+      const activeDurable = anchoredNewClaims.filter(
+        (c) =>
+          c.status === "active" &&
+          (c.kind === "preference" || c.kind === "boundary" || c.kind === "correction"),
+      );
+      const reflectionLines = anchoredNewClaims.map(
+        (c) => `- (${c.kind}/${c.speaker}${c.status === "superseded" ? "/superseded" : ""}) ${c.text}`,
+      );
+      const synthesisLines = activeDurable.map((c) => `- ${c.text}`);
+      await writeDreamReflectionFiles({
+        stateDir: input.stateDir,
+        binding: input.binding,
+        nowIso: input.nowIso,
+        reflectionLines,
+        synthesisLines,
+      }).catch(() => {});
     }
 
     return { summary, manifest: tx.manifest };

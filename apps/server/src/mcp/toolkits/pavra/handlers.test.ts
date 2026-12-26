@@ -693,6 +693,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
 
       expect((yield* assistantDeferred.listTools).map((t) => t.name).sort()).toEqual([
         PAVRA_GOAL_TOOL_NAME,
+        PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
         PAVRA_ROUTINE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,
@@ -700,6 +701,7 @@ it.effect("limits HTTP MCP discovery and calls to the right Pavra role", () =>
       ]);
       expect((yield* assistantProxy.listTools).map((t) => t.name).sort()).toEqual([
         PAVRA_GOAL_TOOL_NAME,
+        PAVRA_MEMORY_TOOL_NAME,
         PAVRA_REMINDER_TOOL_NAME,
         PAVRA_ROUTINE_TOOL_NAME,
         PAVRA_TASK_TOOL_NAME,

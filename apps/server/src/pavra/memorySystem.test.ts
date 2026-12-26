@@ -521,26 +521,30 @@ describe("Pavra Phase 3 Memory System", () => {
           );
 
           // Healthy mock hybrid adapter returns hybrid mode.
-          const healthyFetch: RetrievalFetch = async (url) => {
+          const healthyFetch: RetrievalFetch = async (url, initReq) => {
             const urlStr = String(url);
+            const body = initReq?.body
+              ? (JSON.parse(String(initReq.body)) as { input?: string[]; documents?: string[] })
+              : {};
             if (urlStr.endsWith("/embeddings")) {
+              const inputs = Array.isArray(body.input) ? body.input : [""];
               return new Response(
                 JSON.stringify({
-                  data: [
-                    { index: 0, embedding: [1, 0] },
-                    { index: 1, embedding: [0.95, 0.05] },
-                    { index: 2, embedding: [0.1, 0.9] },
-                  ],
+                  data: inputs.map((text, index) => ({
+                    index,
+                    embedding: /coffee|pour-over|kyoto/iu.test(text) ? [0.95, 0.05] : [0.1, 0.9],
+                  })),
                 }),
                 { status: 200, headers: { "Content-Type": "application/json" } },
               );
             }
+            const docs = Array.isArray(body.documents) ? body.documents : [];
             return new Response(
               JSON.stringify({
-                results: [
-                  { index: 0, relevance_score: 0.92 },
-                  { index: 1, relevance_score: 0.15 },
-                ],
+                results: docs.map((text, index) => ({
+                  index,
+                  relevance_score: /coffee|pour-over|kyoto/iu.test(text) ? 0.92 : 0.15,
+                })),
               }),
               { status: 200, headers: { "Content-Type": "application/json" } },
             );
@@ -1323,16 +1327,21 @@ describe("Pavra Phase 3 Memory System", () => {
               binding,
               threadId: binding.threadId,
               query: "Spark",
-              fetchImpl: async () =>
-                new Response(
+              fetchImpl: async (_url, initReq) => {
+                const body = initReq?.body
+                  ? (JSON.parse(String(initReq.body)) as { input?: string[] })
+                  : {};
+                const inputs = Array.isArray(body.input) ? body.input : [""];
+                return new Response(
                   JSON.stringify({
-                    data: [
-                      { index: 0, embedding: [1, 0] },
-                      { index: 1, embedding: [0.9, 0.1] },
-                    ],
+                    data: inputs.map((_, index) => ({
+                      index,
+                      embedding: index === 0 ? [1, 0] : [0.9, 0.1],
+                    })),
                   }),
                   { status: 200 },
-                ),
+                );
+              },
             }),
           );
           expect(recoveredRes.degradedToLexical).toBe(false);

@@ -291,21 +291,23 @@ const PavraMemorySourceKind = Schema.Literals([
   "memory",
   "claim",
   "home_note",
+  "daily_note",
   "private_note",
   "shared_summary",
   "saved_excerpt",
   "goal",
   "result",
+  "chat_history",
 ]);
 
 const PavraMemoryTool = Tool.make(PAVRA_MEMORY_TOOL_NAME, {
   description:
-    "Read-only scoped memory lookup. `search` (`query`, optional `limit` 1-10, `kinds`); `get` (`ref`, optional `startLine`/`endLine`, <=4k chars); `explain` (`claimId` or `query` for provenance). Side chats see only their own notes/results plus shared summaries/goals/excerpts.",
+    "Read-only scoped memory lookup. `search` (`query`, optional `limit` 1-10, `kinds`); `get` (`ref`, optional `startLine`/`endLine`, <=4k chars); `explain` (`claimId` or `query` for provenance). Main chat searches MEMORY.md, standing files, daily logs, claims, notes, goals, and authorized chat history; side chats see only their own notes/logs/results/history plus shared summaries/goals/excerpts.",
   parameters: Schema.Struct({
     action: PavraMemoryAction,
     query: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
     limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))),
-    kinds: Schema.optional(Schema.Array(PavraMemorySourceKind).check(Schema.isMaxLength(8))),
+    kinds: Schema.optional(Schema.Array(PavraMemorySourceKind).check(Schema.isMaxLength(10))),
     ref: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
     startLine: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     endLine: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),

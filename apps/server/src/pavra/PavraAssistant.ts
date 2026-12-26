@@ -108,6 +108,7 @@ export class PavraAssistant extends Context.Service<
       | "pavraJournal"
       | "pavraMemory"
       | "pavraProactive"
+      | "pavraMuse"
       | "pavraAssistantModelSettings"
     >;
     readonly resolve: (
@@ -1481,6 +1482,7 @@ export const make = Effect.gen(function* () {
             pavraJournal: true as const,
             pavraMemory: true as const,
             pavraProactive: true as const,
+            pavraMuse: true as const,
             pavraAssistantModelSettings: { projectId: personalProjectId },
           }),
       ...(network?.role === "coordinator"

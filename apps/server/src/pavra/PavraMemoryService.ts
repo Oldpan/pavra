@@ -3,7 +3,9 @@ import * as NodeCrypto from "node:crypto";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { PAVRA_MEMORY_CHARS, PAVRA_MEMORY_LINES } from "@t3tools/contracts/pavraAssistant";
 import {
+  type PavraChatSearchHit,
   PavraMemoryCommandInput,
   type PavraMemoryCommandResult,
   PavraMemorySnapshot,
@@ -23,7 +25,9 @@ import * as Stream from "effect/Stream";
 import { ServerConfig } from "../config.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { isAssistantFileError, type Binding } from "./assistantHome.ts";
+import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { completedExchanges } from "./journalDigest.ts";
+import { pageFile } from "./journalStore.ts";
 import * as JournalWriter from "./JournalWriter.ts";
 import {
   buildDreamingExtractionPrompt,
@@ -36,20 +40,42 @@ import {
   type DreamingSnapshot,
 } from "./memoryDreaming.ts";
 import {
+  buildEmbeddingModelKey,
+  memoryEmbeddingIndexStore,
+} from "./memoryEmbeddingIndex.ts";
+import {
   buildForgetPlan,
   executeForgetSweep,
   type JournalForgetRequest,
   type StoredForgetPlan,
 } from "./memoryForget.ts";
 import {
+  filterExcludedMemoryLines,
+  fingerprintMemoryContent,
+  fingerprintSourceHandle,
+} from "./memoryRedaction.ts";
+import {
   explainScopedClaims,
   getScopedMemoryRef,
+  reindexScopedMemory,
   resolveOriginBoundApiKey,
   searchScopedMemory,
   testRetrievalEndpoints,
   validateRetrievalBaseUrl,
   type RetrievalSourceKind,
+  type ScopedChatHistorySnippet,
 } from "./memoryRetrieval.ts";
+import {
+  deleteAssistantLibraryFile,
+  listAssistantLibraryFiles,
+  listStandingIdentityFiles,
+  mkdirAssistantLibrary,
+  readAssistantLibraryFile,
+  readStandingIdentityFile,
+  renameAssistantLibraryFile,
+  saveStandingIdentityFile,
+  writeAssistantLibraryFile,
+} from "./memoryStandingFiles.ts";
 import {
   applyPauseTransition,
   buildExclusionLookup,
@@ -106,6 +132,136 @@ const decodeCommand = Schema.decodeUnknownEffect(PavraMemoryCommandInput);
 const encodeJsonUnknown = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const sameSnapshot = Schema.toEquivalence(PavraMemorySnapshot);
 const MAX_FORGET_PLANS = 32;
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/gu, "&amp;")
+    .replace(/</gu, "&lt;")
+    .replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;")
+    .replace(/'/gu, "&#39;");
+}
+
+function safeHtmlFilename(title: string): string {
+  const cleaned = title
+    .trim()
+    .replace(/[\\/:*?"<>|]+/gu, "-")
+    .replace(/\s+/gu, "-")
+    .replace(/-+/gu, "-")
+    .replace(/^-|-$/gu, "")
+    .slice(0, 80);
+  return `${cleaned || "pavra-space"}.html`;
+}
+
+function renderSpacePageHtml(title: string, markdown: string, updatedAt: string | null): string {
+  const lines = markdown.split(/\r\n?|\n/u);
+  const blocks: string[] = [];
+  let inList = false;
+  let inCode = false;
+  let codeLines: string[] = [];
+
+  const closeList = () => {
+    if (inList) {
+      blocks.push("</ul>");
+      inList = false;
+    }
+  };
+
+  for (const rawLine of lines) {
+    if (rawLine.trim().startsWith("```")) {
+      closeList();
+      if (inCode) {
+        blocks.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+        codeLines = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(rawLine);
+      continue;
+    }
+    const line = rawLine.trim();
+    if (!line) {
+      closeList();
+      continue;
+    }
+    const heading = /^(#{1,4})\s+(.+)$/u.exec(line);
+    if (heading) {
+      closeList();
+      const level = Math.min(4, heading[1]!.length);
+      blocks.push(`<h${level}>${escapeHtml(heading[2]!)}</h${level}>`);
+      continue;
+    }
+    const check = /^[-*]\s+\[([ xX])\]\s+(.+)$/u.exec(line);
+    if (check) {
+      if (!inList) {
+        blocks.push('<ul class="checklist">');
+        inList = true;
+      }
+      const checked = check[1]!.toLowerCase() === "x";
+      blocks.push(
+        `<li class="${checked ? "done" : "todo"}"><span class="box">${checked ? "✓" : ""}</span><span>${escapeHtml(check[2]!)}</span></li>`,
+      );
+      continue;
+    }
+    const bullet = /^[-*•]\s+(.+)$/u.exec(line);
+    if (bullet) {
+      if (!inList) {
+        blocks.push("<ul>");
+        inList = true;
+      }
+      blocks.push(`<li>${escapeHtml(bullet[1]!)}</li>`);
+      continue;
+    }
+    const quote = /^>\s+(.+)$/u.exec(line);
+    if (quote) {
+      closeList();
+      blocks.push(`<blockquote>${escapeHtml(quote[1]!)}</blockquote>`);
+      continue;
+    }
+    closeList();
+    blocks.push(`<p>${escapeHtml(line)}</p>`);
+  }
+  if (inCode && codeLines.length > 0) {
+    blocks.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+  }
+  closeList();
+
+  const metaLine = updatedAt ? `<p class="meta">Exported from Pavra · ${escapeHtml(updatedAt)}</p>` : "";
+  return [
+    "<!doctype html>",
+    '<html lang="en">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">',
+    `<title>${escapeHtml(title)}</title>`,
+    "<style>",
+    "body{margin:0;padding:32px 20px;background:#faf9f6;color:#1b1a17;font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}",
+    "main{max-width:760px;margin:0 auto;background:#fff;border:1px solid #e7e5e0;border-radius:16px;padding:32px 36px;box-shadow:0 2px 12px rgba(0,0,0,0.03);}",
+    "h1,h2,h3,h4{line-height:1.3;margin:1.4em 0 0.5em;font-weight:650;}",
+    "h1{margin-top:0;font-size:1.75rem;}",
+    ".meta{color:#6f6b63;font-size:0.85rem;margin-top:-0.25rem;margin-bottom:1.5rem;}",
+    "ul{padding-left:1.3rem;}",
+    "ul.checklist{list-style:none;padding-left:0;}",
+    "ul.checklist li{display:flex;align-items:flex-start;gap:10px;margin:6px 0;}",
+    "ul.checklist li.done span:last-child{text-decoration:line-through;color:#6f6b63;}",
+    ".box{width:18px;height:18px;border:1.5px solid #9b958b;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;flex:none;margin-top:3px;}",
+    "blockquote{margin:1em 0;padding:8px 16px;border-left:3px solid #d4cfc4;color:#4f4b44;background:#faf9f6;border-radius:0 8px 8px 0;}",
+    "pre{background:#f4f2ec;padding:14px;border-radius:10px;overflow-x:auto;font-size:0.9rem;}",
+    "</style>",
+    "</head>",
+    "<body>",
+    `<main><h1>${escapeHtml(title)}</h1>${metaLine}${blocks.join("\n")}</main>`,
+    "</body>",
+    "</html>",
+  ]
+    .join("\n")
+    .slice(0, 256 * 1024);
+}
 
 const files = <A>(load: () => Promise<A>) =>
   Effect.tryPromise({
@@ -183,17 +339,25 @@ export const make = Effect.gen(function* () {
   const buildSnapshot = Effect.fnUntraced(function* (threadId: ThreadId) {
     const { binding } = yield* resolvePersonal(threadId);
     const nowIso = DateTime.formatIso(yield* DateTime.now);
-    const [manifest, disk, claimsStore, exclusionsStore, retrievalConfig, retrievalHealth] =
-      yield* files(() =>
-        Promise.all([
-          store.reconcileWithDisk(binding, nowIso),
-          store.readDiskMemory(binding),
-          store.readClaims(binding.id),
-          store.readExclusions(binding.id),
-          store.readRetrievalConfig(binding.id),
-          store.readRetrievalHealth(binding.id),
-        ]),
-      );
+    const [
+      manifest,
+      disk,
+      claimsStore,
+      exclusionsStore,
+      retrievalLoaded,
+      retrievalHealth,
+      indexStats,
+    ] = yield* files(() =>
+      Promise.all([
+        store.reconcileWithDisk(binding, nowIso),
+        store.readDiskMemory(binding),
+        store.readClaims(binding.id),
+        store.readExclusions(binding.id),
+        store.readRetrievalConfigSafe(binding.id),
+        store.readRetrievalHealth(binding.id),
+        memoryEmbeddingIndexStore(stateDir).readStats(binding.id),
+      ]),
+    );
     const scope: "main" | "side" =
       isPavraSideChat(threadId) && threadId !== binding.threadId ? "side" : "main";
     const exclusions = buildExclusionLookup(exclusionsStore);
@@ -215,10 +379,57 @@ export const make = Effect.gen(function* () {
         lastRunAt: manifest.dreaming.lastRunAt,
         lastRunSummary: manifest.dreaming.lastRunSummary,
       },
-      retrieval: toPublicRetrievalConfig(retrievalConfig, retrievalHealth),
+      retrieval: toPublicRetrievalConfig(
+        retrievalLoaded.config,
+        retrievalHealth,
+        indexStats ?? undefined,
+      ),
       exclusionCount: exclusionsStore.exclusions.length,
     };
     return snapshot;
+  });
+
+  const loadScopedChatHistory = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    limit = 120,
+  ): Effect.fn.Return<readonly ScopedChatHistorySnippet[]> {
+    const page = yield* threads
+      .getTimelinePage(threadId, {
+        view: "messages",
+        limit,
+        beforePosition: Number.POSITIVE_INFINITY,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (!page) return [];
+    const snippets: ScopedChatHistorySnippet[] = [];
+    for (const row of page.items) {
+      const item = row.item;
+      if (
+        row.visibility !== "local" ||
+        row.sourceThreadId !== threadId ||
+        item.threadId !== threadId ||
+        (item.type !== "user_message" && item.type !== "assistant_message")
+      ) {
+        continue;
+      }
+      if (item.type === "user_message" && item.status === "cancelled") continue;
+      if (
+        item.type === "assistant_message" &&
+        (item.streaming || item.phase === "commentary" || item.phase === "partial_answer")
+      ) {
+        continue;
+      }
+      const text = item.text.trim();
+      if (!text) continue;
+      snippets.push({
+        threadId,
+        messageId: item.messageId,
+        role: item.type === "user_message" ? "user" : "assistant",
+        text,
+        observedAt: DateTime.formatIso(item.updatedAt),
+      });
+    }
+    return snippets;
   });
 
   const subscribe = (threadId: ThreadId): Stream.Stream<PavraMemorySnapshot, Failure> =>
@@ -455,9 +666,29 @@ export const make = Effect.gen(function* () {
       const snapshot = yield* lock(buildSnapshot(input.threadId));
       return { kind: "dreaming" as const, status, snapshot };
     }
+    if (input.action === "reindexMemory") {
+      const { binding } = yield* resolvePersonal(input.threadId);
+      const now = yield* DateTime.now;
+      const chatHistory = yield* loadScopedChatHistory(binding.threadId, 120);
+      const stats = yield* Effect.tryPromise({
+        try: () =>
+          reindexScopedMemory({
+            stateDir,
+            binding,
+            threadId: binding.threadId,
+            nowMs: DateTime.toEpochMillis(now),
+            nowIso: DateTime.formatIso(now),
+            chatHistory,
+          }),
+        catch: () => failed("Could not reindex assistant memory."),
+      });
+      yield* notify;
+      const snapshot = yield* lock(buildSnapshot(input.threadId));
+      return { kind: "reindex" as const, stats, snapshot };
+    }
     if (input.action === "testRetrievalAdapter") {
       const { binding } = yield* resolvePersonal(input.threadId);
-      const stored = yield* files(() => store.readRetrievalConfig(binding.id));
+      const { config: stored } = yield* files(() => store.readRetrievalConfigSafe(binding.id));
       const result = yield* Effect.tryPromise({
         try: () =>
           testRetrievalEndpoints({
@@ -644,19 +875,38 @@ export const make = Effect.gen(function* () {
                 yield* files(() => store.writeClaims({ ...claimsStore, claims: nextClaims }));
 
                 const disk = yield* files(() => store.readDiskMemory(binding));
-                const lines = disk.content.split(/\r\n?|\n/u);
+                const lines = disk.content ? disk.content.split(/\r\n?|\n/u) : [];
+                const bullet = target.candidateText.startsWith("- ")
+                  ? target.candidateText
+                  : `- ${target.candidateText}`;
                 const matchIdx = target.currentText.trim()
                   ? lines.findIndex((line) => line.trim() === target.currentText.trim())
                   : -1;
+                let nextMemoryContent: string | null = null;
                 if (matchIdx >= 0) {
-                  lines[matchIdx] = target.candidateText.startsWith("- ")
-                    ? target.candidateText
-                    : `- ${target.candidateText}`;
+                  lines[matchIdx] = bullet;
+                  nextMemoryContent = lines.join("\n");
+                } else {
+                  const alreadyPresent = lines.some(
+                    (line) => line.trim() === bullet.trim() || line.trim() === target.candidateText.trim(),
+                  );
+                  if (!alreadyPresent) {
+                    const candidateLines = [...lines.filter((l, i) => l.length > 0 || i < lines.length - 1), bullet];
+                    const joined = candidateLines.join("\n");
+                    if (
+                      candidateLines.length <= PAVRA_MEMORY_LINES &&
+                      joined.length <= PAVRA_MEMORY_CHARS
+                    ) {
+                      nextMemoryContent = joined;
+                    }
+                  }
+                }
+                if (nextMemoryContent !== null) {
                   yield* files(() =>
                     store.commitMemoryWrite({
                       binding,
                       baseRevision: disk.revision,
-                      content: lines.join("\n"),
+                      content: nextMemoryContent!,
                       actor: "user",
                       operator: "owner",
                       summary: "Accepted proposed memory update",
@@ -690,27 +940,45 @@ export const make = Effect.gen(function* () {
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
           }
           case "explainClaim": {
-            const [manifest, claimsStore, exclusionsStore] = yield* files(() =>
+            const isSide =
+              isPavraSideChat(input.threadId) && input.threadId !== binding.threadId;
+            if (isSide) {
+              return {
+                kind: "claimDetail" as const,
+                claim: null,
+                relatedConflicts: [],
+                predecessorChain: [],
+                supersededByClaimIds: [],
+              };
+            }
+            const [manifest, explained, exclusionsStore] = yield* files(() =>
               Promise.all([
                 store.reconcileWithDisk(binding, nowIso),
-                store.readClaims(binding.id),
+                explainScopedClaims({
+                  stateDir,
+                  binding,
+                  threadId: binding.threadId,
+                  claimId: input.claimId,
+                  nowMs,
+                }),
                 store.readExclusions(binding.id),
               ]),
             );
             const exclusions = buildExclusionLookup(exclusionsStore);
-            const claim =
-              claimsStore.claims.find(
-                (c) =>
-                  c.claimId === input.claimId &&
-                  c.status !== "forgotten" &&
-                  !isClaimExcluded(c, exclusions),
-              ) ?? null;
+            const match = explained.claims[0];
+            const claim = match ? match.claim : null;
             const relatedConflicts = claim
               ? manifest.pendingConflicts.filter(
                   (c) => c.existingClaimId === input.claimId && !isConflictExcluded(c, exclusions),
                 )
               : [];
-            return { kind: "claimDetail" as const, claim, relatedConflicts };
+            return {
+              kind: "claimDetail" as const,
+              claim,
+              relatedConflicts,
+              predecessorChain: match ? match.predecessorChain : [],
+              supersededByClaimIds: match ? match.supersededByClaimIds : [],
+            };
           }
           case "planForget": {
             pruneForgetPlans(nowMs);
@@ -734,7 +1002,11 @@ export const make = Effect.gen(function* () {
           case "executeForget": {
             pruneForgetPlans(nowMs);
             const storedPlan = forgetPlans.get(input.planId);
-            if (!storedPlan || storedPlan.bindingId !== binding.id) {
+            if (
+              !storedPlan ||
+              storedPlan.bindingId !== binding.id ||
+              storedPlan.threadId !== input.threadId
+            ) {
               return yield* failed("This forget preview expired. Run a new preview first.");
             }
             // Invalidate any in-flight Dreaming job immediately so forgotten content can never be
@@ -767,7 +1039,9 @@ export const make = Effect.gen(function* () {
             };
           }
           case "updateRetrievalConfig": {
-            const current = yield* files(() => store.readRetrievalConfig(binding.id));
+            const { config: current } = yield* files(() =>
+              store.readRetrievalConfigSafe(binding.id),
+            );
             const validateEndpoint = (
               label: string,
               next: typeof input.config.embedding,
@@ -810,8 +1084,243 @@ export const make = Effect.gen(function* () {
                 degradedToLexical: false,
               }),
             );
+            const prevModelKey = buildEmbeddingModelKey(
+              current.embedding.baseUrl,
+              current.embedding.model,
+            );
+            const nextModelKey = buildEmbeddingModelKey(embedding.baseUrl, embedding.model);
+            if (!embedding.enabled || prevModelKey !== nextModelKey) {
+              yield* files(() => memoryEmbeddingIndexStore(stateDir).clear(binding.id)).pipe(
+                Effect.ignore,
+              );
+            }
             yield* notify;
             return { kind: "state" as const, snapshot: yield* buildSnapshot(input.threadId) };
+          }
+          case "listIdentityFiles": {
+            const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            const list = yield* files(() =>
+              listStandingIdentityFiles({ stateDir, binding, exclusions }),
+            );
+            return { kind: "identityFiles" as const, files: list };
+          }
+          case "readIdentityFile": {
+            const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            const detail = yield* files(() =>
+              readStandingIdentityFile({
+                stateDir,
+                binding,
+                fileName: input.fileName,
+                exclusions,
+              }),
+            );
+            return { kind: "identityFile" as const, file: detail };
+          }
+          case "saveIdentityFile": {
+            const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            if (input.fileName === "MEMORY.md") {
+              const outcome = yield* files(() =>
+                store.commitMemoryWrite({
+                  binding,
+                  baseRevision: input.baseRevision,
+                  content: input.content.slice(0, PAVRA_MEMORY_CHARS),
+                  actor: "user",
+                  operator: "owner",
+                  summary: "Manual MEMORY.md edit via Identity",
+                  nowIso,
+                  enforceExclusions: true,
+                }),
+              );
+              if (!outcome.conflict) yield* notify;
+              const detail = yield* files(() =>
+                readStandingIdentityFile({
+                  stateDir,
+                  binding,
+                  fileName: "MEMORY.md",
+                  exclusions,
+                }),
+              );
+              return {
+                kind: "identityFileSaved" as const,
+                file: detail,
+                conflict: outcome.conflict,
+              };
+            }
+            const saved = yield* files(() =>
+              saveStandingIdentityFile({
+                stateDir,
+                binding,
+                fileName: input.fileName,
+                baseRevision: input.baseRevision,
+                content: input.content,
+                exclusions,
+              }),
+            );
+            if (!saved.conflict) yield* notify;
+            return {
+              kind: "identityFileSaved" as const,
+              file: saved.file,
+              conflict: saved.conflict,
+            };
+          }
+          case "listLibraryFiles": {
+            const listed = yield* files(() =>
+              listAssistantLibraryFiles({
+                stateDir,
+                binding,
+                ...(input.subpath !== undefined ? { subpath: input.subpath } : {}),
+                ...(input.query !== undefined ? { query: input.query } : {}),
+                ...(input.limit !== undefined ? { limit: input.limit } : {}),
+              }),
+            );
+            return { kind: "libraryFiles" as const, ...listed };
+          }
+          case "readLibraryFile": {
+            const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            const read = yield* files(() =>
+              readAssistantLibraryFile({
+                stateDir,
+                binding,
+                path: input.path,
+                exclusions,
+              }),
+            );
+            return { kind: "libraryFileContent" as const, ...read };
+          }
+          case "writeLibraryFile": {
+            const exclusionsStore = yield* files(() => store.readExclusions(binding.id));
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            const written = yield* files(() =>
+              writeAssistantLibraryFile({
+                stateDir,
+                binding,
+                path: input.path,
+                ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}),
+                content: input.content,
+                exclusions,
+              }),
+            );
+            if (!written.conflict) yield* notify;
+            return { kind: "libraryFileSaved" as const, ...written };
+          }
+          case "mkdirLibrary": {
+            const createdPath = yield* files(() =>
+              mkdirAssistantLibrary({ stateDir, binding, path: input.path }),
+            );
+            yield* notify;
+            return { kind: "libraryDirCreated" as const, path: createdPath };
+          }
+          case "renameLibraryFile": {
+            const renamed = yield* files(() =>
+              renameAssistantLibraryFile({
+                stateDir,
+                binding,
+                fromPath: input.fromPath,
+                toPath: input.toPath,
+              }),
+            );
+            yield* notify;
+            return { kind: "libraryFileRenamed" as const, ...renamed };
+          }
+          case "deleteLibraryFile": {
+            const deletedPath = yield* files(() =>
+              deleteAssistantLibraryFile({ stateDir, binding, path: input.path }),
+            );
+            yield* notify;
+            return { kind: "libraryFileDeleted" as const, path: deletedPath };
+          }
+          case "searchChats": {
+            const normalizedQuery = input.query.trim().toLowerCase();
+            const maxHits = Math.max(1, Math.min(50, input.limit ?? 20));
+            const cursorMatch = input.cursor ? /^offset:(\d+)$/u.exec(input.cursor) : null;
+            const offset = cursorMatch ? Number(cursorMatch[1]) : 0;
+            const [workspace, exclusionsStore] = yield* files(() =>
+              Promise.all([
+                assistantWorkspaceStore(stateDir).read(binding),
+                store.readExclusions(binding.id),
+              ]),
+            );
+            const exclusions = buildExclusionLookup(exclusionsStore);
+            const candidateChats: Array<{
+              readonly threadId: ThreadId;
+              readonly title: string;
+              readonly isMain: boolean;
+              readonly archived: boolean;
+            }> = [
+              {
+                threadId: binding.threadId,
+                title: workspace.displayName?.trim() || "Pavra",
+                isMain: true,
+                archived: false,
+              },
+              ...workspace.chats
+                .filter((chat) => input.includeArchived || !chat.archived)
+                .map((chat) => ({
+                  threadId: chat.threadId,
+                  title: chat.title,
+                  isMain: false,
+                  archived: chat.archived,
+                })),
+            ];
+            const allHits: PavraChatSearchHit[] = [];
+            for (const chat of candidateChats) {
+              const snippets = yield* loadScopedChatHistory(chat.threadId, 160);
+              for (const snippet of snippets) {
+                const msgHandle = `message:${snippet.threadId}:${snippet.messageId}`;
+                if (
+                  exclusions.sourceHandleHashes.has(fingerprintSourceHandle(msgHandle)) ||
+                  exclusions.contentHashes.has(fingerprintMemoryContent(snippet.text))
+                ) {
+                  continue;
+                }
+                const cleaned = filterExcludedMemoryLines(snippet.text, exclusions).content;
+                const lower = cleaned.toLowerCase();
+                const idx = lower.indexOf(normalizedQuery);
+                if (idx < 0) continue;
+                const start = Math.max(0, idx - 60);
+                const end = Math.min(cleaned.length, idx + normalizedQuery.length + 120);
+                const excerpt = `${start > 0 ? "…" : ""}${cleaned.slice(start, end).replace(/\s+/gu, " ").trim()}${end < cleaned.length ? "…" : ""}`;
+                allHits.push({
+                  threadId: chat.threadId,
+                  threadTitle: chat.title.slice(0, 160),
+                  isMain: chat.isMain,
+                  archived: chat.archived,
+                  messageId: snippet.messageId,
+                  role: snippet.role,
+                  excerpt: excerpt.slice(0, 400),
+                  updatedAt: snippet.observedAt,
+                });
+              }
+            }
+            allHits.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+            const pageHits = allHits.slice(offset, offset + maxHits);
+            const hasMore = offset + pageHits.length < allHits.length;
+            return {
+              kind: "chatSearch" as const,
+              query: input.query.trim(),
+              hits: pageHits,
+              hasMore,
+              nextCursor: hasMore ? `offset:${offset + pageHits.length}` : null,
+            };
+          }
+          case "exportSpaceHtml": {
+            const workspace = yield* files(() => assistantWorkspaceStore(stateDir).read(binding));
+            const space = workspace.spaces.find((item) => item.id === input.spaceId);
+            if (!space) return yield* failed("That space could not be found.");
+            const page = yield* files(() => pageFile(stateDir, binding, space).read());
+            const latest = page.versions[0];
+            const content = latest?.content ?? space.note ?? "";
+            const html = renderSpacePageHtml(space.title, content, latest?.updatedAt ?? space.updatedAt);
+            return {
+              kind: "spaceHtml" as const,
+              spaceId: space.id,
+              filename: safeHtmlFilename(space.title),
+              html,
+            };
           }
         }
       }),
@@ -839,6 +1348,9 @@ export const make = Effect.gen(function* () {
         });
       }
       const now = yield* DateTime.now;
+      const wantsChatHistory =
+        !input.kinds || input.kinds.length === 0 || input.kinds.includes("chat_history");
+      const chatHistory = wantsChatHistory ? yield* loadScopedChatHistory(callerThreadId, 100) : [];
       const response = yield* Effect.tryPromise({
         try: () =>
           searchScopedMemory({
@@ -850,6 +1362,7 @@ export const make = Effect.gen(function* () {
             nowIso: DateTime.formatIso(now),
             ...(input.limit !== undefined ? { limit: input.limit } : {}),
             ...(input.kinds !== undefined ? { kinds: input.kinds } : {}),
+            ...(chatHistory.length > 0 ? { chatHistory } : {}),
           }),
         catch: () =>
           new OrchestratorMcpFailure({
@@ -875,6 +1388,10 @@ export const make = Effect.gen(function* () {
           message: "Provide a `ref` from `search` to read.",
         });
       }
+      const now = yield* DateTime.now;
+      const chatHistory = ref.startsWith("chat:")
+        ? yield* loadScopedChatHistory(callerThreadId, 160)
+        : [];
       const response = yield* Effect.tryPromise({
         try: () =>
           getScopedMemoryRef({
@@ -882,8 +1399,10 @@ export const make = Effect.gen(function* () {
             binding,
             threadId: callerThreadId,
             ref,
+            nowMs: DateTime.toEpochMillis(now),
             ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
             ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
+            ...(chatHistory.length > 0 ? { chatHistory } : {}),
           }),
         catch: () =>
           new OrchestratorMcpFailure({
@@ -914,19 +1433,35 @@ export const make = Effect.gen(function* () {
     return {
       message: encodeJsonUnknown({
         ...(explained.paused ? { paused: true } : {}),
-        claims: explained.claims.map(({ claim, hasConflict }) => ({
-          claimId: claim.claimId,
-          kind: claim.kind,
-          salience: claim.salience,
-          confidence: claim.confidence,
-          speaker: claim.speaker,
-          text: claim.text,
-          status: claim.status,
-          ...(claim.supersedesClaimId ? { supersedesClaimId: claim.supersedesClaimId } : {}),
-          observedAt: claim.updatedAt,
-          evidenceHandles: claim.evidenceHandles,
-          hasConflict,
-        })),
+        claims: explained.claims.map(
+          ({ claim, effectiveStatus, hasConflict, predecessorChain, supersededByClaimIds }) => ({
+            claimId: claim.claimId,
+            kind: claim.kind,
+            salience: claim.salience,
+            confidence: claim.confidence,
+            speaker: claim.speaker,
+            text: claim.text,
+            status: effectiveStatus,
+            ...(claim.sourcePath ? { sourcePath: claim.sourcePath } : {}),
+            ...(claim.sourceLine ? { sourceLine: claim.sourceLine } : {}),
+            ...(claim.validUntil ? { validUntil: claim.validUntil } : {}),
+            ...(claim.supersedesClaimId ? { supersedesClaimId: claim.supersedesClaimId } : {}),
+            observedAt: claim.updatedAt,
+            evidenceHandles: claim.evidenceHandles,
+            hasConflict,
+            ...(predecessorChain.length > 0
+              ? {
+                  predecessorChain: predecessorChain.map((prev) => ({
+                    claimId: prev.claimId,
+                    text: prev.text,
+                    status: prev.status,
+                    updatedAt: prev.updatedAt,
+                  })),
+                }
+              : {}),
+            ...(supersededByClaimIds.length > 0 ? { supersededByClaimIds } : {}),
+          }),
+        ),
       }),
     };
   });

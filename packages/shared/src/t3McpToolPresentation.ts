@@ -487,6 +487,13 @@ const T3_MCP_TOOL_DEFINITIONS = {
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
   pavra_task: tool(["Manage", "Managing", "Managed", "a Pavra task"], "delegate"),
+  pavra_memory: tool(["Search", "Searching", "Searched", "assistant memory"], "thread-search"),
+  pavra_goal: tool(["Update", "Updating", "Updated", "goals"], "project-update"),
+  pavra_reminder: tool(["Schedule", "Scheduling", "Scheduled", "a reminder"], "schedule-create"),
+  pavra_routine: tool(
+    ["Schedule", "Scheduling", "Scheduled", "a recurring routine"],
+    "schedule-create",
+  ),
   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
   tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
 } satisfies Record<string, T3McpToolDefinition>;

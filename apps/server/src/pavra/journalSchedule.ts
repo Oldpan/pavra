@@ -30,7 +30,7 @@ import {
   feedBriefFile,
 } from "./feedBriefStore.ts";
 import { conversationFile, pageForEditor, type Conversation } from "./journalStore.ts";
-import { readMemoryPaused } from "./memoryVersioning.ts";
+import { readMemoryPaused, readPausedRanges } from "./memoryVersioning.ts";
 import { fetchTopicNews } from "./topicNews.ts";
 import type { JournalWriter } from "./JournalWriter.ts";
 import type { PavraAssistant } from "./PavraAssistant.ts";
@@ -58,6 +58,17 @@ interface ScheduleInput {
 
 const idleMs = 5 * 60_000;
 const topicCheckMs = 15 * 60_000;
+const sameJournalItems = (a: Conversation["feed"], b: Conversation["feed"]) =>
+  a.length === b.length &&
+  a.every(
+    (item, idx) =>
+      item.id === b[idx]?.id &&
+      item.title === b[idx]?.title &&
+      item.detail === b[idx]?.detail &&
+      item.updatedAt === b[idx]?.updatedAt,
+  );
+const didFeedOrIdeasChange = (prev: Conversation, next: Conversation) =>
+  !sameJournalItems(prev.feed, next.feed) || !sameJournalItems(prev.ideas, next.ideas);
 const time = (value: DateTime.Utc | null | undefined) =>
   value ? DateTime.toEpochMillis(value) : 0;
 const stamp = (shell: OrchestrationV2ThreadShell) =>
@@ -131,9 +142,13 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
     // resolve never provisions a home or starts a conversation.
     const binding = yield* assistant.resolve("personal");
     if (lastBinding !== binding.id) {
+      const switchedBinding = lastBinding !== null;
       scheduled.clear();
       dirty.clear();
+      const hadPendingRegen = switchedBinding && regenerateRequested.size > 0;
+      if (switchedBinding) regenerateRequested.clear();
       lastBinding = binding.id;
+      if (hadPendingRegen) yield* input.notify;
     }
     const workspace = yield* file(() => store.read(binding));
     const ids = [
@@ -141,12 +156,27 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
       ...workspace.chats.filter((chat) => !chat.archived).map((chat) => chat.threadId),
     ];
     const allowed = new Set(ids);
+    let prunedRegen = false;
     for (const id of scheduled.keys()) if (!allowed.has(id)) scheduled.delete(id);
     for (const id of dirty) if (!allowed.has(id)) dirty.delete(id);
+    for (const id of regenerateRequested) {
+      if (!allowed.has(id)) {
+        regenerateRequested.delete(id);
+        prunedRegen = true;
+      }
+    }
     const snapshot = yield* threads.getShellSnapshot({ threadIds: ids, location: "active" });
     const shells = snapshot.threads.filter(
       (shell) => allowed.has(shell.id) && !shell.archivedAt && !shell.deletedAt,
     );
+    const activeShellIds = new Set(shells.map((shell) => shell.id));
+    for (const id of regenerateRequested) {
+      if (!activeShellIds.has(id)) {
+        regenerateRequested.delete(id);
+        prunedRegen = true;
+      }
+    }
+    if (prunedRegen) yield* input.notify;
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     let fetchBudget = 1;
     let writerBudget = 1;
@@ -232,6 +262,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         const before = yield* file(localFile.read);
         const storedBrief = yield* file(briefStore.read);
         const memoryPaused = yield* file(() => readMemoryPaused(stateDir, binding.id));
+        const pausedRanges = yield* file(() => readPausedRanges(stateDir, binding.id));
         const nowUtc = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(nowUtc);
         const nowIso = DateTime.formatIso(nowUtc);
@@ -302,10 +333,12 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
         const process =
           !!through &&
           (!before.processedAt || Date.parse(through) > Date.parse(before.processedAt));
-        const fresh = process ? eligibleExchanges(before, pairs) : [];
+        const fresh = process ? eligibleExchanges(before, pairs, pausedRanges) : [];
         const batch = digestBatch(before, fresh, started - idleMs, guidance);
         const regenBatch =
-          manualRegenerate && !batch ? regenerateDigestBatch(before, pairs, guidance) : null;
+          manualRegenerate && !batch
+            ? regenerateDigestBatch(before, pairs, guidance, pausedRanges)
+            : null;
         const deferred = !manualRegenerate && batch !== null && writerBudget === 0;
         const nextWake = Math.min(
           due.length > (topic ? 1 : 0) || deferred ? nowMs : Number.POSITIVE_INFINITY,
@@ -370,8 +403,9 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                   return false;
               }
               const next = apply(latest);
+              const feedChanged = didFeedOrIdeasChange(latest, next);
               if (next !== latest) yield* input.saveLocal(next, localFile.write);
-              return next;
+              return { next, feedChanged } as const;
             }),
           );
 
@@ -390,7 +424,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               finishTopic(local, topic.id, articles, checked),
             );
             if (!refreshed) return;
-            if (articles?.length) updatedAnything = true;
+            if (refreshed.feedChanged) updatedAnything = true;
             // Public news synthesis strictly excludes private saved excerpts & chat guidance,
             // and is fenced on live memoryPaused state before model invocation AND commit.
             if (!batch && (writerBudget > 0 || manualRegenerate) && articles?.length) {
@@ -398,19 +432,23 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               if (pausedNow) {
                 pausedMidFlight = true;
               } else {
-                const news = topicBatch(before, refreshed, topic.id);
+                const news = topicBatch(before, refreshed.next, topic.id);
                 if (news) {
                   if (writerBudget > 0) writerBudget--;
                   const entries = yield* input.writer.write(binding.projectId, news.prompt);
                   if (entries === null) {
                     modelUnavailable = true;
-                  } else if (
-                    !(yield* commit({ checkPaused: true }, (local) => news.apply(local, entries)))
-                  ) {
-                    if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
-                      pausedMidFlight = true;
+                  } else {
+                    const newsCommitted = yield* commit({ checkPaused: true }, (local) =>
+                      news.apply(local, entries),
+                    );
+                    if (!newsCommitted) {
+                      if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
+                        pausedMidFlight = true;
+                      }
+                      return;
                     }
-                    return;
+                    if (newsCommitted.feedChanged) updatedAnything = true;
                   }
                 }
               }
@@ -430,17 +468,16 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
               if (batch && rawEntries === null) modelUnavailable = true;
               const digests = batch ? batch.match(rawEntries) : undefined;
               const finishedAt = DateTime.formatIso(yield* DateTime.now);
-              if (
-                !(yield* commit({ digest: true, checkPaused: true }, (local) =>
-                  appendDigests(local, fresh, digests, through, finishedAt),
-                ))
-              ) {
+              const digestCommitted = yield* commit({ digest: true, checkPaused: true }, (local) =>
+                appendDigests(local, fresh, digests, through, finishedAt),
+              );
+              if (!digestCommitted) {
                 if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
                   pausedMidFlight = true;
                 }
                 return;
               }
-              if (fresh.length > 0) updatedAnything = true;
+              if (digestCommitted.feedChanged) updatedAnything = true;
             }
           } else if (!pausedMidFlight && manualRegenerate && regenBatch) {
             if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
@@ -458,7 +495,7 @@ export const makeSchedule = Effect.fn("PavraJournal.makeSchedule")(function* (
                 }),
               );
               if (committed) {
-                updatedAnything = true;
+                if (committed.feedChanged) updatedAnything = true;
               } else if (yield* file(() => readMemoryPaused(stateDir, binding.id))) {
                 pausedMidFlight = true;
               }

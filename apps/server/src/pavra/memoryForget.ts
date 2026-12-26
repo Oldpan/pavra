@@ -20,7 +20,9 @@ import {
   readPrivateFile,
   replacePrivateFile,
 } from "./assistantHome.ts";
+import { assistantWorkspaceStore } from "./assistantWorkspace.ts";
 import { conversationFile, sharedFile } from "./journalStore.ts";
+import { memoryEmbeddingIndexStore } from "./memoryEmbeddingIndex.ts";
 import {
   canonicalEvidenceHandleKey,
   fingerprintMemoryContent,
@@ -42,6 +44,7 @@ export interface InternalForgetTarget extends PavraMemoryForgetTarget {
   readonly privateNoteThreadId?: ThreadId;
   readonly expectedNoteSummary?: string;
   readonly homeNoteFile?: string;
+  readonly homeNoteSubdir?: "notes" | "memory" | "dreams";
   readonly homeNoteLineIndex?: number;
   readonly sharedSummaryId?: string;
   readonly expectedSharedSummary?: string;
@@ -110,16 +113,23 @@ export async function buildForgetPlan(input: {
   const { stateDir, binding, threadId, nowIso } = input;
   const store = memoryVersionStore(stateDir);
 
-  const [manifest, claimsStore, diskMemory, shared, currentConv, mainConv] = await Promise.all([
+  const [manifest, claimsStore, diskMemory, shared, workspace] = await Promise.all([
     store.reconcileWithDisk(binding, nowIso),
     store.readClaims(binding.id),
     store.readDiskMemory(binding),
     sharedFile(stateDir, binding).read(),
-    conversationFile(stateDir, binding, threadId).read(),
-    threadId === binding.threadId
-      ? Promise.resolve(null)
-      : conversationFile(stateDir, binding, binding.threadId).read(),
+    assistantWorkspaceStore(stateDir).read(binding),
   ]);
+
+  // Scan current chat, main chat, AND all registered side chats so forgotten content never
+  // survives inside another side chat's private notes!
+  const convThreadIds = new Set<ThreadId>([threadId, binding.threadId]);
+  for (const chat of workspace.chats) {
+    convThreadIds.add(chat.threadId);
+  }
+  const convList = await Promise.all(
+    Array.from(convThreadIds).map((tid) => conversationFile(stateDir, binding, tid).read()),
+  );
 
   const targetClaim = input.claimId
     ? claimsStore.claims.find((c) => c.claimId === input.claimId && c.status !== "forgotten")
@@ -135,17 +145,21 @@ export async function buildForgetPlan(input: {
   }
 
   const targets: InternalForgetTarget[] = [];
+  let totalMatched = 0;
   const push = (target: InternalForgetTarget) => {
+    totalMatched += 1;
     if (targets.length < PAVRA_MEMORY_FORGET_TARGETS_MAX) targets.push(target);
   };
 
-  // 1. Scan MEMORY.md lines
+  // 1. Scan MEMORY.md lines (supports query, targetClaim text, AND direct `memory:L<n>` handle!)
   const memLines = diskMemory.content.split(/\r\n?|\n/u);
   for (let i = 0; i < memLines.length; i += 1) {
     const rawLine = memLines[i]!;
     const line = rawLine.trim();
     if (!line) continue;
+    const lineHandle = `memory:L${i + 1}`;
     const hit =
+      effectiveHandles.has(lineHandle) ||
       (effectiveQuery && matchesQuery(line, effectiveQuery)) ||
       (targetClaim &&
         fingerprintMemoryContent(line) === fingerprintMemoryContent(targetClaim.text));
@@ -155,7 +169,7 @@ export async function buildForgetPlan(input: {
         locationKind: "memory_line",
         label: `MEMORY.md:${i + 1}`,
         excerpt: line.slice(0, 400),
-        sourceHandle: `memory:L${i + 1}`,
+        sourceHandle: lineHandle,
         contentHash: fingerprintMemoryContent(line),
         memoryLineIndex: i,
         expectedLineText: rawLine,
@@ -191,49 +205,71 @@ export async function buildForgetPlan(input: {
     }
   }
 
-  // 3. Scan assistants/<bindingId>/notes/* after validating full parent directory chain.
+  // 3. Scan assistants/<bindingId>/{notes,memory,dreams}/* after validating full parent chain.
   const homeNoteRevisions: Record<string, string> = {};
-  try {
-    const notesDir = await ensureHomeNotesDirChain(stateDir, binding);
-    const entries = await NodeFSP.readdir(notesDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile() || !SAFE_NOTE_FILENAME_RE.test(entry.name)) continue;
-      try {
-        const text = await readPrivateFile(NodePath.join(notesDir, entry.name), {
-          maxBytes: 64 * 1024,
-        });
-        const fileHash = sha256Hex(text);
-        const lines = text.split(/\r\n?|\n/u);
-        for (let i = 0; i < lines.length; i += 1) {
-          const rawLine = lines[i]!;
-          const line = rawLine.trim();
-          if (!line) continue;
-          if (effectiveQuery && matchesQuery(line, effectiveQuery)) {
-            homeNoteRevisions[entry.name] = fileHash;
-            push({
-              targetId: `home_note:${entry.name}:${i + 1}`,
-              locationKind: "home_note",
-              label: `notes/${entry.name}:${i + 1}`,
-              excerpt: line.slice(0, 400),
-              sourceHandle: `home_note:${entry.name}:L${i + 1}`,
-              contentHash: fingerprintMemoryContent(line),
-              homeNoteFile: entry.name,
-              homeNoteLineIndex: i,
-              expectedLineText: rawLine,
-            });
-          }
-        }
-      } catch {
-        // Ignore unreadable or linked files during preview scan.
+  const homeDir = assistantHome(stateDir, "personal").directory(binding);
+  for (const subdir of ["notes", "memory", "dreams"] as const) {
+    try {
+      const targetDir =
+        subdir === "notes"
+          ? await ensureHomeNotesDirChain(stateDir, binding)
+          : NodePath.join(homeDir, subdir);
+      if (subdir !== "notes") {
+        await ensureLocalDirectory(targetDir, false);
       }
+      const entries = await NodeFSP.readdir(targetDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !SAFE_NOTE_FILENAME_RE.test(entry.name)) continue;
+        try {
+          const text = await readPrivateFile(NodePath.join(targetDir, entry.name), {
+            maxBytes: 128 * 1024,
+          });
+          const fileHash = sha256Hex(text);
+          const revKey = `${subdir}/${entry.name}`;
+          const lines = text.split(/\r\n?|\n/u);
+          for (let i = 0; i < lines.length; i += 1) {
+            const rawLine = lines[i]!;
+            const line = rawLine.trim();
+            if (!line) continue;
+            const handleA =
+              subdir === "notes"
+                ? `home_note:${entry.name}:L${i + 1}`
+                : subdir === "memory"
+                  ? `daily_note:${entry.name}:L${i + 1}`
+                  : `dream:${entry.name}:L${i + 1}`;
+            const handleB =
+              subdir === "notes" ? `home_note:${entry.name}` : `${subdir}/${entry.name}`;
+            const hit =
+              effectiveHandles.has(handleA) ||
+              effectiveHandles.has(handleB) ||
+              (effectiveQuery && matchesQuery(line, effectiveQuery));
+            if (hit) {
+              homeNoteRevisions[revKey] = fileHash;
+              push({
+                targetId: `home_note:${subdir}:${entry.name}:${i + 1}`,
+                locationKind: "home_note",
+                label: `${subdir}/${entry.name}:${i + 1}`,
+                excerpt: line.slice(0, 400),
+                sourceHandle: handleA,
+                contentHash: fingerprintMemoryContent(line),
+                homeNoteFile: entry.name,
+                homeNoteSubdir: subdir,
+                homeNoteLineIndex: i,
+                expectedLineText: rawLine,
+              });
+            }
+          }
+        } catch {
+          // Ignore unreadable or linked files during preview scan.
+        }
+      }
+    } catch (cause) {
+      if (!isMissingFileError(cause)) throw cause;
     }
-  } catch (cause) {
-    if (!isMissingFileError(cause)) throw cause;
   }
 
-  // 4. Scan private notes (current chat + main chat)
+  // 4. Scan private notes across ALL personal conversations (current + main + every side chat)
   const journalSequences: Record<string, number> = {};
-  const convList = mainConv ? [currentConv, mainConv] : [currentConv];
   for (const conv of convList) {
     journalSequences[conv.threadId] = conv.sequence;
     for (const note of conv.notes) {
@@ -323,6 +359,7 @@ export async function buildForgetPlan(input: {
         contentHash,
       }),
     ),
+    ...(totalMatched > targets.length ? { truncated: true, totalMatched } : { totalMatched }),
   };
 
   return {
@@ -348,6 +385,10 @@ export async function executeForgetSweep(input: {
   const { stateDir, binding, storedPlan, nowIso } = input;
   const selectedIds = new Set(input.targetIds);
   const selected = storedPlan.targets.filter((t) => selectedIds.has(t.targetId));
+  // Fail closed when the caller passes unknown/stale targetIds instead of returning a 0-removal success!
+  if (selected.length === 0 || selected.length !== selectedIds.size) {
+    throw stalePreviewError("One or more selected forget targets do not match this preview.");
+  }
 
   return withBindingMemoryLock(stateDir, binding.id, async () => {
     const store = memoryVersionStore(stateDir);
@@ -427,30 +468,47 @@ export async function executeForgetSweep(input: {
 
     const homeNoteFiles = new Map<
       string,
-      { readonly text: string; readonly indices: Set<number> }
+      {
+        readonly subdir: "notes" | "memory" | "dreams";
+        readonly fileName: string;
+        readonly text: string;
+        readonly indices: Set<number>;
+      }
     >();
     if (homeNoteTargets.length > 0) {
-      const notesDir = await ensureHomeNotesDirChain(stateDir, binding);
+      const homeDir = assistantHome(stateDir, "personal").directory(binding);
       const byFile = new Map<string, InternalForgetTarget[]>();
       for (const target of homeNoteTargets) {
-        const list = byFile.get(target.homeNoteFile!) ?? [];
+        const subdir = target.homeNoteSubdir ?? "notes";
+        const key = `${subdir}/${target.homeNoteFile!}`;
+        const list = byFile.get(key) ?? [];
         list.push(target);
-        byFile.set(target.homeNoteFile!, list);
+        byFile.set(key, list);
       }
-      for (const [fileName, fileTargets] of byFile) {
-        const filePath = NodePath.join(notesDir, fileName);
+      for (const [revKey, fileTargets] of byFile) {
+        const subdir = fileTargets[0]!.homeNoteSubdir ?? "notes";
+        const fileName = fileTargets[0]!.homeNoteFile!;
+        const targetDir =
+          subdir === "notes"
+            ? await ensureHomeNotesDirChain(stateDir, binding)
+            : NodePath.join(homeDir, subdir);
+        if (subdir !== "notes") {
+          await ensureLocalDirectory(targetDir, false);
+        }
+        const filePath = NodePath.join(targetDir, fileName);
         let text: string;
         try {
-          text = await readPrivateFile(filePath, { maxBytes: 64 * 1024 });
+          text = await readPrivateFile(filePath, { maxBytes: 128 * 1024 });
         } catch (cause) {
           if (isMissingFileError(cause)) {
-            throw stalePreviewError(`notes/${fileName} changed since preview.`);
+            throw stalePreviewError(`${revKey} changed since preview.`);
           }
           throw cause;
         }
-        const expectedFileHash = storedPlan.homeNoteRevisions[fileName];
+        const expectedFileHash =
+          storedPlan.homeNoteRevisions[revKey] ?? storedPlan.homeNoteRevisions[fileName];
         if (!expectedFileHash || sha256Hex(text) !== expectedFileHash) {
-          throw stalePreviewError(`notes/${fileName} changed since preview.`);
+          throw stalePreviewError(`${revKey} changed since preview.`);
         }
         const lines = text.split(/\r\n?|\n/u);
         const indices = new Set<number>();
@@ -461,11 +519,11 @@ export async function executeForgetSweep(input: {
             (target.expectedLineText !== undefined && currentLine !== target.expectedLineText) ||
             fingerprintMemoryContent(currentLine) !== target.contentHash
           ) {
-            throw stalePreviewError(`A selected line in notes/${fileName} changed since preview.`);
+            throw stalePreviewError(`A selected line in ${revKey} changed since preview.`);
           }
           indices.add(target.homeNoteLineIndex!);
         }
-        homeNoteFiles.set(fileName, { text, indices });
+        homeNoteFiles.set(revKey, { subdir, fileName, text, indices });
       }
     }
 
@@ -679,12 +737,16 @@ export async function executeForgetSweep(input: {
       }
     }
 
-    // 5. Remove lines from assistants/<bindingId>/notes/* (propagate write failures cleanly!).
+    // 5. Remove lines from assistants/<bindingId>/{notes,memory,dreams}/* (propagate failures!).
     let removedHomeNotes = 0;
     if (homeNoteFiles.size > 0) {
-      const notesDir = await ensureHomeNotesDirChain(stateDir, binding);
-      for (const [fileName, { text, indices }] of homeNoteFiles) {
-        const filePath = NodePath.join(notesDir, fileName);
+      const homeDir = assistantHome(stateDir, "personal").directory(binding);
+      for (const [, { subdir, fileName, text, indices }] of homeNoteFiles) {
+        const targetDir =
+          subdir === "notes"
+            ? await ensureHomeNotesDirChain(stateDir, binding)
+            : NodePath.join(homeDir, subdir);
+        const filePath = NodePath.join(targetDir, fileName);
         const lines = text.split(/\r\n?|\n/u);
         const kept = lines.filter((_, idx) => !indices.has(idx));
         removedHomeNotes += lines.length - kept.length;
@@ -695,6 +757,14 @@ export async function executeForgetSweep(input: {
           await replacePrivateFile(filePath, nextText + "\n", { syncDir: true });
         }
       }
+    }
+
+    // 6. Scrub forgotten content hashes from the persistent embedding index sidecar.
+    const forgottenContentHashes = new Set(selected.map((t) => t.contentHash));
+    if (forgottenContentHashes.size > 0) {
+      await memoryEmbeddingIndexStore(stateDir)
+        .scrubContentHashes(binding.id, forgottenContentHashes)
+        .catch(() => {});
     }
 
     return {

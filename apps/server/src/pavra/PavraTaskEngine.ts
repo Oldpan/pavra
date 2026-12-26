@@ -1266,9 +1266,19 @@ export const make = Effect.gen(function* () {
   const readHandoffState = (bindingId: string) =>
     Effect.tryPromise({
       try: () => handoffStorage.read(bindingId),
-      catch: () => defaultTaskHandoffState(bindingId),
+      catch: (cause) => cause,
     }).pipe(
-      Effect.orElseSucceed(() => defaultTaskHandoffState(bindingId)),
+      Effect.catch(() => {
+        // Fail closed on corrupted handoff config: never downgrade a user's `silent` preference
+        // into noisy `immediate` deliveries. Reuse last valid cached state or default to silent.
+        if (cachedHandoffState && cachedHandoffState.bindingId === bindingId) {
+          return Effect.succeed(cachedHandoffState);
+        }
+        return Effect.succeed({
+          ...defaultTaskHandoffState(bindingId),
+          defaultHandoffMode: "silent" as const,
+        });
+      }),
       Effect.tap((state) =>
         Effect.sync(() => {
           cachedHandoffState = state;

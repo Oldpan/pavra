@@ -1,0 +1,723 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Controlled Muse standing files (SOUL/USER/IDENTITY/AGENTS/PROACTIVE_PREFERENCES/HEARTBEAT), daily memory logs (memory/YYYY-MM-DD.md), nightly dreams, and safe assistant Library file operations.
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  PAVRA_IDENTITY_FILE_MAX_CHARS,
+  type PavraIdentityFileDetail,
+  type PavraIdentityFileName,
+  type PavraIdentityFileSummary,
+  type PavraLibraryFileEntry,
+} from "@t3tools/contracts/pavraMemory";
+import { isPavraSideChat } from "@t3tools/contracts/pavraWorkspace";
+import * as DateTime from "effect/DateTime";
+import {
+  AssistantFileError,
+  assistantHome,
+  type Binding,
+  ensureLocalDirectory,
+  isMissingFileError,
+  readPrivateFile,
+  replacePrivateFile,
+  sideChatHome,
+} from "./assistantHome.ts";
+import {
+  filterExcludedMemoryLines,
+  redactMemorySecrets,
+  sha256Hex,
+  type ExclusionLookup,
+} from "./memoryRedaction.ts";
+import { countMemoryLines } from "./memoryVersioning.ts";
+
+export const STANDING_IDENTITY_FILES: readonly Exclude<PavraIdentityFileName, "MEMORY.md">[] = [
+  "SOUL.md",
+  "USER.md",
+  "IDENTITY.md",
+  "AGENTS.md",
+  "PROACTIVE_PREFERENCES.md",
+  "HEARTBEAT.md",
+];
+
+export const ALL_IDENTITY_FILES: readonly PavraIdentityFileName[] = [
+  "SOUL.md",
+  "MEMORY.md",
+  "USER.md",
+  "IDENTITY.md",
+  "AGENTS.md",
+  "PROACTIVE_PREFERENCES.md",
+  "HEARTBEAT.md",
+];
+
+const DAILY_LOG_FILE_RE = /^\d{4}-\d{2}-\d{2}\.md$/u;
+const MAX_DAILY_LOG_BYTES = 128 * 1024;
+const MAX_LIBRARY_FILE_BYTES = 64 * 1024;
+const MAX_LIBRARY_WALK_ENTRIES = 200;
+const SAFE_SEGMENT_RE = /^[A-Za-z0-9._\-\u4E00-\u9FFF][A-Za-z0-9 ._\-\u4E00-\u9FFF]{0,119}$/u;
+
+const EMPTY_REVISION = sha256Hex("");
+
+function assistantRootDir(stateDir: string, binding: Binding): string {
+  return assistantHome(stateDir, "personal").directory(binding);
+}
+
+async function ensureAssistantRootChain(
+  stateDir: string,
+  binding: Binding,
+  create: boolean,
+): Promise<string> {
+  const pavraRoot = NodePath.join(stateDir, "pavra");
+  const assistantsRoot = NodePath.join(pavraRoot, "assistants");
+  const homeDir = assistantRootDir(stateDir, binding);
+  for (const dir of [pavraRoot, assistantsRoot, homeDir]) {
+    await ensureLocalDirectory(dir, create);
+  }
+  return homeDir;
+}
+
+async function ensureSubdirChain(
+  rootDir: string,
+  segments: readonly string[],
+  create: boolean,
+): Promise<string> {
+  let current = rootDir;
+  for (const segment of segments) {
+    current = NodePath.join(current, segment);
+    await ensureLocalDirectory(current, create);
+  }
+  return current;
+}
+
+export function localDateSlug(isoTimestamp: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2})/u.exec(isoTimestamp.trim());
+  if (match) return match[1]!;
+  return DateTime.formatIso(DateTime.nowUnsafe()).slice(0, 10);
+}
+
+/**
+ * Reads a Muse standing identity file (`SOUL.md`, `USER.md`, `IDENTITY.md`, `AGENTS.md`,
+ * `PROACTIVE_PREFERENCES.md`, `HEARTBEAT.md`, or `MEMORY.md`) with exclusion filtering.
+ */
+export async function readStandingIdentityFile(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly fileName: PavraIdentityFileName;
+  readonly exclusions?: ExclusionLookup;
+}): Promise<PavraIdentityFileDetail> {
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false).catch(
+    (cause) => {
+      if (isMissingFileError(cause)) return null;
+      throw cause;
+    },
+  );
+  if (!homeDir) {
+    return {
+      fileName: input.fileName,
+      exists: false,
+      content: "",
+      revision: EMPTY_REVISION,
+      updatedAt: null,
+      lineCount: 0,
+      charCount: 0,
+    };
+  }
+  const filePath = NodePath.join(homeDir, input.fileName);
+  try {
+    const raw = await readPrivateFile(filePath, { maxBytes: PAVRA_IDENTITY_FILE_MAX_CHARS * 4 });
+    const stat = await NodeFSP.lstat(filePath);
+    const filtered = input.exclusions
+      ? filterExcludedMemoryLines(raw, input.exclusions).content
+      : raw;
+    const bounded = filtered.slice(0, PAVRA_IDENTITY_FILE_MAX_CHARS);
+    return {
+      fileName: input.fileName,
+      exists: true,
+      content: bounded,
+      revision: sha256Hex(raw),
+      updatedAt: stat.mtime.toISOString(),
+      lineCount: countMemoryLines(bounded),
+      charCount: bounded.length,
+    };
+  } catch (cause) {
+    if (isMissingFileError(cause)) {
+      return {
+        fileName: input.fileName,
+        exists: false,
+        content: "",
+        revision: EMPTY_REVISION,
+        updatedAt: null,
+        lineCount: 0,
+        charCount: 0,
+      };
+    }
+    throw cause;
+  }
+}
+
+export async function listStandingIdentityFiles(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly exclusions?: ExclusionLookup;
+}): Promise<readonly PavraIdentityFileSummary[]> {
+  const details = await Promise.all(
+    ALL_IDENTITY_FILES.map((fileName) =>
+      readStandingIdentityFile({
+        stateDir: input.stateDir,
+        binding: input.binding,
+        fileName,
+        ...(input.exclusions ? { exclusions: input.exclusions } : {}),
+      }),
+    ),
+  );
+  return details.map(({ fileName, exists, updatedAt, lineCount, charCount }) => ({
+    fileName,
+    exists,
+    updatedAt,
+    lineCount,
+    charCount,
+  }));
+}
+
+/**
+ * Writes a non-MEMORY standing file (`SOUL.md`, `USER.md`, `IDENTITY.md`, `AGENTS.md`,
+ * `PROACTIVE_PREFERENCES.md`, `HEARTBEAT.md`) with optimistic revision checking and secret redaction.
+ * Note: `MEMORY.md` must ALWAYS go through `memoryVersionStore.commitMemoryWrite`.
+ */
+export async function saveStandingIdentityFile(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly fileName: Exclude<PavraIdentityFileName, "MEMORY.md">;
+  readonly baseRevision: string;
+  readonly content: string;
+  readonly exclusions?: ExclusionLookup;
+}): Promise<{ readonly file: PavraIdentityFileDetail; readonly conflict: boolean }> {
+  const current = await readStandingIdentityFile({
+    stateDir: input.stateDir,
+    binding: input.binding,
+    fileName: input.fileName,
+    ...(input.exclusions ? { exclusions: input.exclusions } : {}),
+  });
+  if (input.baseRevision !== current.revision) {
+    return { file: current, conflict: true };
+  }
+  const redacted = redactMemorySecrets(input.content).text;
+  const filtered = input.exclusions
+    ? filterExcludedMemoryLines(redacted, input.exclusions).content
+    : redacted;
+  if (filtered.length > PAVRA_IDENTITY_FILE_MAX_CHARS) {
+    throw new AssistantFileError({
+      message: `${input.fileName} exceeds ${PAVRA_IDENTITY_FILE_MAX_CHARS} characters.`,
+    });
+  }
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const filePath = NodePath.join(homeDir, input.fileName);
+  await replacePrivateFile(filePath, filtered, { syncDir: true });
+  const saved = await readStandingIdentityFile({
+    stateDir: input.stateDir,
+    binding: input.binding,
+    fileName: input.fileName,
+    ...(input.exclusions ? { exclusions: input.exclusions } : {}),
+  });
+  return { file: saved, conflict: false };
+}
+
+/**
+ * Appends a single attributed entry to Muse's daily raw memory log (`memory/YYYY-MM-DD.md`)
+ * strictly scoped to main chat or side chat home, returning the exact 1-based sourcePath & sourceLine.
+ */
+export async function appendDailyMemoryEntry(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly threadId: ThreadId;
+  readonly observedAt: string;
+  readonly speaker: "user" | "observed";
+  readonly kind: string;
+  readonly text: string;
+  readonly quote?: string;
+  readonly handleKey: string;
+}): Promise<{ readonly sourcePath: string; readonly sourceLine: number }> {
+  const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+  const rootDir = isSide
+    ? await sideChatHome(input.stateDir, input.binding, input.threadId, true)
+    : await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const memoryDir = await ensureSubdirChain(rootDir, ["memory"], true);
+  const dateSlug = localDateSlug(input.observedAt);
+  const fileName = `${dateSlug}.md`;
+  const filePath = NodePath.join(memoryDir, fileName);
+
+  let existing = "";
+  try {
+    existing = await readPrivateFile(filePath, { maxBytes: MAX_DAILY_LOG_BYTES });
+  } catch (cause) {
+    if (!isMissingFileError(cause)) throw cause;
+  }
+
+  const sanitizedText = redactMemorySecrets(input.text.replace(/\r?\n/gu, " ").trim()).text.slice(
+    0,
+    500,
+  );
+  const sanitizedQuote = input.quote
+    ? redactMemorySecrets(input.quote.replace(/\r?\n/gu, " ").trim()).text.slice(0, 200)
+    : "";
+  const timeTag = input.observedAt.slice(11, 19) || "00:00:00";
+  const line = sanitizedQuote
+    ? `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} — "${sanitizedQuote}" <!-- ${input.handleKey} -->`
+    : `- [${timeTag}] (${input.speaker}/${input.kind}) ${sanitizedText} <!-- ${input.handleKey} -->`;
+
+  const existingLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# ${dateSlug}`];
+  // Deduplicate if the same handleKey + normalized text was already appended today.
+  const existingIdx = existingLines.findIndex(
+    (row) => row.includes(`<!-- ${input.handleKey} -->`) && row.includes(sanitizedText.slice(0, 60)),
+  );
+  if (existingIdx >= 0) {
+    return { sourcePath: `memory/${fileName}`, sourceLine: existingIdx + 1 };
+  }
+
+  const nextLines = [...existingLines, line];
+  let nextContent = nextLines.join("\n") + "\n";
+  if (Buffer.byteLength(nextContent, "utf8") > MAX_DAILY_LOG_BYTES) {
+    // Keep header + most recent entries within bound.
+    const trimmed = [existingLines[0]!, ...nextLines.slice(-180)];
+    nextContent = trimmed.join("\n") + "\n";
+    await replacePrivateFile(filePath, nextContent, { syncDir: true });
+    return { sourcePath: `memory/${fileName}`, sourceLine: trimmed.length };
+  }
+
+  await replacePrivateFile(filePath, nextContent, { syncDir: true });
+  return { sourcePath: `memory/${fileName}`, sourceLine: nextLines.length };
+}
+
+export interface DailyMemoryChunk {
+  readonly fileName: string;
+  readonly relativePath: string;
+  readonly lineNumber: number;
+  readonly text: string;
+  readonly observedAt: string;
+}
+
+export async function readDailyMemoryChunks(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly threadId: ThreadId;
+  readonly exclusions: ExclusionLookup;
+  readonly maxFiles?: number;
+}): Promise<readonly DailyMemoryChunk[]> {
+  const isSide = isPavraSideChat(input.threadId) && input.threadId !== input.binding.threadId;
+  let rootDir: string;
+  try {
+    rootDir = isSide
+      ? await sideChatHome(input.stateDir, input.binding, input.threadId, false)
+      : await ensureAssistantRootChain(input.stateDir, input.binding, false);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return [];
+    throw cause;
+  }
+  const memoryDir = NodePath.join(rootDir, "memory");
+  let entries: Awaited<ReturnType<typeof NodeFSP.readdir>>;
+  try {
+    await ensureLocalDirectory(memoryDir, false);
+    entries = await NodeFSP.readdir(memoryDir, { withFileTypes: true });
+  } catch (cause) {
+    if (isMissingFileError(cause)) return [];
+    throw cause;
+  }
+
+  const files = entries
+    .filter((entry) => entry.isFile() && DAILY_LOG_FILE_RE.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => b.localeCompare(a))
+    .slice(0, input.maxFiles ?? 90);
+
+  const chunks: DailyMemoryChunk[] = [];
+  for (const fileName of files) {
+    const filePath = NodePath.join(memoryDir, fileName);
+    try {
+      const raw = await readPrivateFile(filePath, { maxBytes: MAX_DAILY_LOG_BYTES });
+      const stat = await NodeFSP.lstat(filePath);
+      const fallbackDate = `${fileName.slice(0, 10)}T12:00:00.000Z`;
+      const lines = raw.split(/\r\n?|\n/u);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!.trim();
+        if (!line || line.startsWith("# ")) continue;
+        const cleaned = line.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+        if (!cleaned) continue;
+        if (filterExcludedMemoryLines(cleaned, input.exclusions).removedCount > 0) continue;
+        const timeMatch = /^-\s*\[(\d{2}:\d{2}:\d{2})\]/u.exec(cleaned);
+        const observedAt = timeMatch
+          ? `${fileName.slice(0, 10)}T${timeMatch[1]}.000Z`
+          : Number.isFinite(stat.mtimeMs)
+            ? stat.mtime.toISOString()
+            : fallbackDate;
+        chunks.push({
+          fileName,
+          relativePath: `memory/${fileName}`,
+          lineNumber: i + 1,
+          text: cleaned,
+          observedAt,
+        });
+      }
+    } catch {
+      // Ignore symlinks or oversized files safely.
+    }
+  }
+  return chunks;
+}
+
+/**
+ * Writes nightly Dreaming reflection (`dreams/YYYY-MM-DD.md`) and updates compact
+ * `dreams/alignment/derived/ALIGNMENT_SYNTHESIS.md` (Muse 04 §1.1 & §1.5).
+ */
+export async function writeDreamReflectionFiles(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly nowIso: string;
+  readonly reflectionLines: readonly string[];
+  readonly synthesisLines: readonly string[];
+}): Promise<void> {
+  if (input.reflectionLines.length === 0 && input.synthesisLines.length === 0) return;
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const dateSlug = localDateSlug(input.nowIso);
+
+  if (input.reflectionLines.length > 0) {
+    const dreamsDir = await ensureSubdirChain(homeDir, ["dreams"], true);
+    const reflectionPath = NodePath.join(dreamsDir, `${dateSlug}.md`);
+    let existing = "";
+    try {
+      existing = await readPrivateFile(reflectionPath, { maxBytes: 64 * 1024 });
+    } catch (cause) {
+      if (!isMissingFileError(cause)) throw cause;
+    }
+    const baseLines = existing ? existing.trimEnd().split(/\r\n?|\n/u) : [`# Dreaming ${dateSlug}`];
+    const additions = input.reflectionLines
+      .map((line) => redactMemorySecrets(line.trim()).text)
+      .filter((line) => line.length > 0 && !baseLines.includes(line));
+    if (additions.length > 0) {
+      const merged = [...baseLines, ...additions].slice(-120).join("\n") + "\n";
+      await replacePrivateFile(reflectionPath, merged, { syncDir: true });
+    }
+  }
+
+  if (input.synthesisLines.length > 0) {
+    const derivedDir = await ensureSubdirChain(homeDir, ["dreams", "alignment", "derived"], true);
+    const synthesisPath = NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md");
+    const safeLines = input.synthesisLines
+      .map((line) => redactMemorySecrets(line.trim()).text)
+      .filter(Boolean)
+      .slice(0, 24);
+    if (safeLines.length > 0) {
+      const content =
+        [`# Alignment Synthesis (${dateSlug})`, ...safeLines.map((l) => (l.startsWith("- ") ? l : `- ${l}`))].join(
+          "\n",
+        ) + "\n";
+      await replacePrivateFile(synthesisPath, content.slice(0, 4_000), { syncDir: true });
+    }
+  }
+}
+
+export async function readAlignmentSynthesis(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly exclusions: ExclusionLookup;
+}): Promise<string> {
+  try {
+    const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+    const derivedDir = await ensureSubdirChain(
+      homeDir,
+      ["dreams", "alignment", "derived"],
+      false,
+    );
+    const raw = await readPrivateFile(NodePath.join(derivedDir, "ALIGNMENT_SYNTHESIS.md"), {
+      maxBytes: 16 * 1024,
+    });
+    return filterExcludedMemoryLines(raw, input.exclusions).content.trim().slice(0, 2_400);
+  } catch (cause) {
+    if (isMissingFileError(cause)) return "";
+    throw cause;
+  }
+}
+
+/**
+ * Validates and normalizes a relative path strictly inside `<assistantHome>/`.
+ * Blocks path traversal, leading slashes, NUL bytes, hidden dotfiles, and unsafe segments.
+ */
+export function normalizeAssistantLibraryPath(rawPath: string): readonly string[] {
+  const trimmed = rawPath.trim().replace(/^\/+|\/+$/gu, "");
+  if (!trimmed) return [];
+  if (trimmed.includes("\u0000") || trimmed.includes("\\")) {
+    throw new AssistantFileError({ message: "Invalid library file path." });
+  }
+  const parts = trimmed.split("/");
+  if (parts.length > 6) {
+    throw new AssistantFileError({ message: "Library directory depth limit exceeded." });
+  }
+  for (const part of parts) {
+    if (
+      !part ||
+      part === "." ||
+      part === ".." ||
+      part.startsWith(".") ||
+      !SAFE_SEGMENT_RE.test(part)
+    ) {
+      throw new AssistantFileError({ message: "Invalid library file or folder name." });
+    }
+  }
+  return parts;
+}
+
+const STANDING_READ_ONLY_DELETE = new Set<string>([
+  "MEMORY.md",
+  "SOUL.md",
+  "USER.md",
+  "IDENTITY.md",
+  "AGENTS.md",
+  "PROACTIVE_PREFERENCES.md",
+  "HEARTBEAT.md",
+]);
+
+export async function listAssistantLibraryFiles(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly subpath?: string;
+  readonly query?: string;
+  readonly limit?: number;
+}): Promise<{
+  readonly dir: string;
+  readonly entries: readonly PavraLibraryFileEntry[];
+  readonly total: number;
+  readonly truncated: boolean;
+}> {
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const parts = input.subpath?.trim() ? normalizeAssistantLibraryPath(input.subpath) : [];
+  const targetDir = parts.length > 0 ? await ensureSubdirChain(homeDir, parts, false) : homeDir;
+  const maxEntries = Math.max(1, Math.min(200, input.limit ?? 100));
+  const normalizedQuery = input.query?.trim().toLowerCase() ?? "";
+
+  const collected: PavraLibraryFileEntry[] = [];
+  let total = 0;
+
+  const visit = async (dirPath: string, relPrefix: string, recursive: boolean, depth: number) => {
+    if (depth > 5) return;
+    let dirents: Awaited<ReturnType<typeof NodeFSP.readdir>>;
+    try {
+      dirents = await NodeFSP.readdir(dirPath, { withFileTypes: true });
+    } catch (cause) {
+      if (isMissingFileError(cause)) return;
+      throw cause;
+    }
+    for (const dirent of dirents) {
+      if (dirent.name.startsWith(".") || dirent.isSymbolicLink()) continue;
+      if (!SAFE_SEGMENT_RE.test(dirent.name)) continue;
+      const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      const full = NodePath.join(dirPath, dirent.name);
+      let stat: Awaited<ReturnType<typeof NodeFSP.lstat>>;
+      try {
+        stat = await NodeFSP.lstat(full);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      const isDir = stat.isDirectory();
+      const isFile = stat.isFile();
+      if (!isDir && !isFile) continue;
+
+      const matches = !normalizedQuery || rel.toLowerCase().includes(normalizedQuery);
+      if (matches) {
+        total += 1;
+        if (collected.length < MAX_LIBRARY_WALK_ENTRIES) {
+          const ext = isFile ? NodePath.extname(dirent.name).slice(1).toLowerCase() : "";
+          collected.push({
+            path: rel,
+            name: dirent.name,
+            kind: isDir ? "directory" : "file",
+            sizeBytes: isFile ? Math.max(0, stat.size) : 0,
+            updatedAt: stat.mtime.toISOString(),
+            ...(ext ? { extension: ext.slice(0, 32) } : {}),
+            ...(STANDING_READ_ONLY_DELETE.has(rel) ? { readOnly: true } : {}),
+          });
+        }
+      }
+      if (recursive && isDir) {
+        await visit(full, rel, true, depth + 1);
+      }
+    }
+  };
+
+  await visit(targetDir, parts.join("/"), normalizedQuery.length > 0, 0);
+
+  // Directories first, then most recently modified files.
+  collected.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.name.localeCompare(b.name);
+  });
+
+  const sliced = collected.slice(0, maxEntries);
+  return {
+    dir: parts.join("/"),
+    entries: sliced,
+    total,
+    truncated: total > sliced.length,
+  };
+}
+
+export async function readAssistantLibraryFile(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly path: string;
+  readonly exclusions: ExclusionLookup;
+}): Promise<{
+  readonly path: string;
+  readonly content: string;
+  readonly revision: string;
+  readonly sizeBytes: number;
+  readonly updatedAt: string;
+  readonly truncated: boolean;
+}> {
+  const parts = normalizeAssistantLibraryPath(input.path);
+  if (parts.length === 0) {
+    throw new AssistantFileError({ message: "Select a file to read." });
+  }
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+  const parentDir =
+    parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), false) : homeDir;
+  const filePath = NodePath.join(parentDir, parts[parts.length - 1]!);
+  const stat = await NodeFSP.lstat(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new AssistantFileError({ message: "That item cannot be opened as a file." });
+  }
+  const raw = await readPrivateFile(filePath, { maxBytes: MAX_LIBRARY_FILE_BYTES * 2 });
+  const filtered = filterExcludedMemoryLines(raw, input.exclusions).content;
+  const truncated = filtered.length > MAX_LIBRARY_FILE_BYTES;
+  const content = truncated ? filtered.slice(0, MAX_LIBRARY_FILE_BYTES) : filtered;
+  return {
+    path: parts.join("/"),
+    content,
+    revision: sha256Hex(raw),
+    sizeBytes: Math.max(0, stat.size),
+    updatedAt: stat.mtime.toISOString(),
+    truncated,
+  };
+}
+
+export async function writeAssistantLibraryFile(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly path: string;
+  readonly baseRevision?: string;
+  readonly content: string;
+  readonly exclusions: ExclusionLookup;
+}): Promise<{ readonly path: string; readonly revision: string; readonly conflict: boolean }> {
+  const parts = normalizeAssistantLibraryPath(input.path);
+  if (parts.length === 0) {
+    throw new AssistantFileError({ message: "Provide a valid file path." });
+  }
+  const normalizedPath = parts.join("/");
+  if (normalizedPath === "MEMORY.md") {
+    throw new AssistantFileError({
+      message: "MEMORY.md must be saved via the versioned memory editor.",
+    });
+  }
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  const parentDir =
+    parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), true) : homeDir;
+  const filePath = NodePath.join(parentDir, parts[parts.length - 1]!);
+  let currentRev = EMPTY_REVISION;
+  try {
+    const existing = await readPrivateFile(filePath, { maxBytes: MAX_LIBRARY_FILE_BYTES * 2 });
+    currentRev = sha256Hex(existing);
+  } catch (cause) {
+    if (!isMissingFileError(cause)) throw cause;
+  }
+  if (input.baseRevision !== undefined && input.baseRevision !== currentRev) {
+    return { path: normalizedPath, revision: currentRev, conflict: true };
+  }
+  const redacted = redactMemorySecrets(input.content).text;
+  const cleaned = filterExcludedMemoryLines(redacted, input.exclusions).content;
+  if (Buffer.byteLength(cleaned, "utf8") > MAX_LIBRARY_FILE_BYTES) {
+    throw new AssistantFileError({ message: "File exceeds maximum size limit." });
+  }
+  await replacePrivateFile(filePath, cleaned, { syncDir: true });
+  return { path: normalizedPath, revision: sha256Hex(cleaned), conflict: false };
+}
+
+export async function mkdirAssistantLibrary(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly path: string;
+}): Promise<string> {
+  const parts = normalizeAssistantLibraryPath(input.path);
+  if (parts.length === 0) {
+    throw new AssistantFileError({ message: "Provide a folder name." });
+  }
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, true);
+  await ensureSubdirChain(homeDir, parts, true);
+  return parts.join("/");
+}
+
+export async function renameAssistantLibraryFile(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly fromPath: string;
+  readonly toPath: string;
+}): Promise<{ readonly fromPath: string; readonly toPath: string }> {
+  const fromParts = normalizeAssistantLibraryPath(input.fromPath);
+  const toParts = normalizeAssistantLibraryPath(input.toPath);
+  if (fromParts.length === 0 || toParts.length === 0) {
+    throw new AssistantFileError({ message: "Provide valid source and destination paths." });
+  }
+  const fromRel = fromParts.join("/");
+  const toRel = toParts.join("/");
+  if (STANDING_READ_ONLY_DELETE.has(fromRel) || STANDING_READ_ONLY_DELETE.has(toRel)) {
+    throw new AssistantFileError({ message: "System identity files cannot be renamed." });
+  }
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+  const fromParent =
+    fromParts.length > 1
+      ? await ensureSubdirChain(homeDir, fromParts.slice(0, -1), false)
+      : homeDir;
+  const toParent =
+    toParts.length > 1 ? await ensureSubdirChain(homeDir, toParts.slice(0, -1), true) : homeDir;
+  const sourceFull = NodePath.join(fromParent, fromParts[fromParts.length - 1]!);
+  const destFull = NodePath.join(toParent, toParts[toParts.length - 1]!);
+  const stat = await NodeFSP.lstat(sourceFull);
+  if (stat.isSymbolicLink()) {
+    throw new AssistantFileError({ message: "Links cannot be renamed." });
+  }
+  try {
+    await NodeFSP.lstat(destFull);
+    throw new AssistantFileError({ message: "An item with that name already exists." });
+  } catch (cause) {
+    if (!isMissingFileError(cause)) throw cause;
+  }
+  await NodeFSP.rename(sourceFull, destFull);
+  return { fromPath: fromRel, toPath: toRel };
+}
+
+export async function deleteAssistantLibraryFile(input: {
+  readonly stateDir: string;
+  readonly binding: Binding;
+  readonly path: string;
+}): Promise<string> {
+  const parts = normalizeAssistantLibraryPath(input.path);
+  if (parts.length === 0) {
+    throw new AssistantFileError({ message: "Provide a path to delete." });
+  }
+  const rel = parts.join("/");
+  if (STANDING_READ_ONLY_DELETE.has(rel)) {
+    throw new AssistantFileError({
+      message: "System identity files cannot be deleted from Library.",
+    });
+  }
+  const homeDir = await ensureAssistantRootChain(input.stateDir, input.binding, false);
+  const parentDir =
+    parts.length > 1 ? await ensureSubdirChain(homeDir, parts.slice(0, -1), false) : homeDir;
+  const targetFull = NodePath.join(parentDir, parts[parts.length - 1]!);
+  const stat = await NodeFSP.lstat(targetFull);
+  if (stat.isSymbolicLink()) {
+    throw new AssistantFileError({ message: "Links cannot be deleted." });
+  }
+  if (stat.isDirectory()) {
+    await NodeFSP.rm(targetFull, { recursive: true, force: false });
+  } else {
+    await NodeFSP.unlink(targetFull);
+  }
+  return rel;
+}

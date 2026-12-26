@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import type { MenuAction } from "@react-native-menu/menu";
 import {
   applyGoalStarterToDraft,
@@ -26,7 +27,7 @@ import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Keyboard, Modal, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import {
   GestureDetector,
@@ -55,6 +56,8 @@ import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { cn } from "../../lib/cn";
 import { uuidv4 } from "../../lib/uuid";
 import { useProjects } from "../../state/entities";
+import { environmentPresentations } from "../../state/presentation";
+import { projectEnvironment } from "../../state/projects";
 import { AssistantSpacePageDrawerSection, AssistantSpacePageSheet } from "./AssistantSpacePage";
 import { usePersonalChatTheme } from "./PersonalChatTheme";
 import { GoalScheduleEditor } from "./AssistantGoals";
@@ -108,7 +111,27 @@ export function AssistantDrawer({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const pcopy = pavraProactiveCopy(m);
+  const registry = useContext(RegistryContext);
   const { workspace, openChat, threadRef } = session;
+  const liveDeleteGuardRef = useRef({
+    mounted: true,
+    museSupported: session.museSupported === true,
+    workspace,
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest capability and workspace state for native destructive confirmation callbacks that outlive the drawer render.
+  useEffect(() => {
+    liveDeleteGuardRef.current = {
+      mounted: true,
+      museSupported: session.museSupported === true,
+      workspace,
+    };
+    return () => {
+      liveDeleteGuardRef.current = {
+        ...liveDeleteGuardRef.current,
+        mounted: false,
+      };
+    };
+  }, [session.museSupported, workspace]);
   const theme = usePersonalChatTheme();
   const { width: windowWidth } = useWindowDimensions();
   const drawerWidth = Math.min(400, Math.round(windowWidth * 0.84));
@@ -652,6 +675,50 @@ export function AssistantDrawer({
                                                   cancelText: copy.cancel,
                                                   destructive: true,
                                                   onConfirm: () => {
+                                                    if (
+                                                      !liveDeleteGuardRef.current.mounted ||
+                                                      !liveDeleteGuardRef.current.museSupported
+                                                    ) {
+                                                      return;
+                                                    }
+                                                    const presentation = registry
+                                                      .get(
+                                                        environmentPresentations.presentationsAtom,
+                                                      )
+                                                      .get(threadRef.environmentId);
+                                                    if (
+                                                      presentation &&
+                                                      presentation.serverConfig?.pavraMuse !== true
+                                                    ) {
+                                                      return;
+                                                    }
+                                                    if (
+                                                      !registry.get(
+                                                        projectEnvironment.pavraUpdateWorkspace.permissionAtom(
+                                                          threadRef.environmentId,
+                                                        ),
+                                                      )
+                                                    ) {
+                                                      return;
+                                                    }
+                                                    const wsResult = registry.get(
+                                                      projectEnvironment.pavraWorkspaceAtom(
+                                                        threadRef,
+                                                      ),
+                                                    );
+                                                    const liveWs =
+                                                      wsResult._tag === "Success" &&
+                                                      wsResult.value.mainThreadId ===
+                                                        liveDeleteGuardRef.current.workspace
+                                                          .mainThreadId
+                                                        ? wsResult.value
+                                                        : liveDeleteGuardRef.current.workspace;
+                                                    const liveTarget = liveWs.chats.find(
+                                                      (item) => item.threadId === chat.threadId,
+                                                    );
+                                                    if (!liveTarget || liveTarget.pageEditor) {
+                                                      return;
+                                                    }
                                                     void session
                                                       .save({
                                                         action: "deleteChat",
@@ -662,7 +729,7 @@ export function AssistantDrawer({
                                                           ok &&
                                                           chat.threadId === threadRef.threadId
                                                         ) {
-                                                          openChat(workspace.mainThreadId);
+                                                          openChat(liveWs.mainThreadId);
                                                         }
                                                       });
                                                   },

@@ -56,6 +56,7 @@ import { projectEnvironment } from "~/state/projects";
 import { environmentSession } from "~/state/session";
 import { render } from "../../test/render";
 import { AssistantActivityDialog } from "./AssistantActivity";
+import { AssistantIdentityView } from "./AssistantIdentityFiles";
 import { AssistantEditor } from "./AssistantDrawer";
 import { AssistantGoals } from "./AssistantGoals";
 import { AssistantJournalFeedPage } from "./AssistantJournal";
@@ -1949,6 +1950,327 @@ describe("Muse 16.1 strict alignment (Web browser)", () => {
           .not.toBeInTheDocument();
       } finally {
         noPermFocusSpy.mockRestore();
+      }
+    }
+  });
+
+  it("Round 4 UI/UX regressions: truncated Identity read-only, Identity capability loss, mid-flight activateIdea downgrade, Status tab fallback, synthetic card non-button, and explicit visitFeed", async () => {
+    await page.viewport(960, 900);
+
+    // 1. P1 (truncated oversized SOUL.md is read-only & hides Save) + P2 (late read after capability loss never opens editor, open editor closes on memory downgrade)
+    {
+      let savedCount = 0;
+      let releaseLateRead: (() => void) | undefined;
+      const lateReadPromise = new Promise<void>((resolve) => {
+        releaseLateRead = resolve;
+      });
+      const { registry, setMuseSupported } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        liveServerConfig: true,
+        memoryHandler: async (input): Promise<PavraMemoryCommandResult> => {
+          if (input.action === "listIdentityFiles") {
+            return {
+              kind: "identityFiles",
+              files: [
+                {
+                  fileName: "SOUL.md",
+                  exists: true,
+                  lineCount: 400,
+                  charCount: 18_101,
+                  updatedAt: ISO,
+                },
+                {
+                  fileName: "MEMORY.md",
+                  exists: true,
+                  lineCount: 10,
+                  charCount: 120,
+                  updatedAt: ISO,
+                },
+              ],
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "SOUL.md") {
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "SOUL.md",
+                exists: true,
+                content: "# Truncated Soul",
+                revision: "a".repeat(64),
+                lineCount: 400,
+                charCount: 18_101,
+                updatedAt: ISO,
+                truncated: true,
+              },
+            };
+          }
+          if (input.action === "readIdentityFile" && input.fileName === "MEMORY.md") {
+            await lateReadPromise;
+            return {
+              kind: "identityFile",
+              file: {
+                fileName: "MEMORY.md",
+                exists: true,
+                content: "# Late Memory",
+                revision: "b".repeat(64),
+                lineCount: 10,
+                charCount: 120,
+                updatedAt: ISO,
+              },
+            };
+          }
+          if (input.action === "saveIdentityFile") {
+            savedCount += 1;
+          }
+          return { kind: "identityFiles", files: [] };
+        },
+      });
+
+      const screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantIdentityView
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              displayName="Pavra"
+              sideChatTitle={null}
+              identityLabel="Identity"
+              onEditIdentity={() => {}}
+              onCloseDialog={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      try {
+        await page.getByRole("button", { name: /SOUL/ }).click();
+        await expect
+          .element(page.getByText("This file exceeds the safe edit limit and is opened read-only."))
+          .toBeVisible();
+        await expect.element(page.getByRole("button", { name: "Save" })).not.toBeInTheDocument();
+        const soulTextbox = page.getByRole("textbox", { name: "SOUL.md" });
+        await expect.element(soulTextbox).toBeDisabled();
+
+        // Downgrading memorySupported immediately closes open editor dialog
+        await screen.rerender(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantIdentityView
+                session={makeSession({ museSupported: true, memorySupported: false })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await expect
+          .element(page.getByRole("textbox", { name: "SOUL.md" }))
+          .not.toBeInTheDocument();
+
+        // Re-enable, start slow read of MEMORY.md, then downgrade pavraMuse before read resolves
+        await screen.rerender(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantIdentityView
+                session={makeSession({ museSupported: true, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        await page.getByRole("button", { name: /MEMORY/ }).click();
+        setMuseSupported(false);
+        await screen.rerender(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantIdentityView
+                session={makeSession({ museSupported: false, memorySupported: true })}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                displayName="Pavra"
+                sideChatTitle={null}
+                identityLabel="Identity"
+                onEditIdentity={() => {}}
+                onCloseDialog={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        releaseLateRead?.();
+        await Promise.resolve();
+        await Promise.resolve();
+        await expect
+          .element(page.getByRole("textbox", { name: "MEMORY.md" }))
+          .not.toBeInTheDocument();
+        expect(savedCount).toBe(0);
+      } finally {
+        await screen[Symbol.asyncDispose]();
+      }
+    }
+
+    // 2. P3 Status downgrade: removing selected Identity tab selects Activity with tabIndex=0
+    {
+      const { registry } = createHarness({ initialWorkspace: makeWorkspace({ revision: 1 }) });
+      const screen = await render(
+        <RegistryContext value={registry}>
+          <ToastProvider>
+            <AssistantActivityDialog
+              session={makeSession({ museSupported: true, memorySupported: true })}
+              tasksSupported={false}
+              timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+              onClose={() => {}}
+              editIdentity={() => {}}
+            />
+          </ToastProvider>
+        </RegistryContext>,
+      );
+      try {
+        const identityTab = page.getByRole("tab", { name: "Identity" });
+        await identityTab.click();
+        await expect.element(identityTab).toHaveAttribute("aria-selected", "true");
+
+        await screen.rerender(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantActivityDialog
+                session={makeSession({ museSupported: false, memorySupported: true })}
+                tasksSupported={false}
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onClose={() => {}}
+                editIdentity={() => {}}
+              />
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        const activityTab = page.getByRole("tab", { name: "Activity" });
+        await expect.element(activityTab).toHaveAttribute("aria-selected", "true");
+        await expect.element(activityTab).toHaveAttribute("tabindex", "0");
+      } finally {
+        await screen[Symbol.asyncDispose]();
+      }
+    }
+
+    // 3. P3 Synthetic briefing card renders non-button container (no clickable source button) + P2 activateIdea mid-flight failure toast suppressed after downgrade + explicit visitFeed only on Feed open
+    {
+      const journalChanges: PavraJournalChange[] = [];
+      let rejectActivation: (() => void) | undefined;
+      const activationGate = new Promise<void>((_, reject) => {
+        rejectActivation = () => reject(new Error("activation failed"));
+      });
+      const starterJournal: PavraJournal = {
+        threadId: MAIN_THREAD,
+        revision: "j-rev-r4",
+        preferences: {
+          autoNotes: true,
+          autoBriefs: true,
+          importantReminders: true,
+          quietFrom: 0,
+          quietUntil: 0,
+        },
+        notes: [],
+        shared: [],
+        topics: [],
+        feed: [
+          {
+            id: "starter-feed-1",
+            title: "Shape your daily Feed instructions",
+            detail: "Tell Pavra your topics.",
+            reason: "topic",
+            origin: "onboarding",
+            source: {
+              kind: "message",
+              threadId: MAIN_THREAD,
+              messageId: "pavra-starter:daily-brief",
+            },
+            updatedAt: ISO,
+          },
+        ],
+        ideas: [
+          {
+            id: "idea-r4",
+            title: "Build a garden sensor",
+            detail: "Track moisture daily.",
+            reason: "topic",
+            source: { kind: "message", threadId: MAIN_THREAD, messageId: "m-real-idea" },
+            updatedAt: ISO,
+          },
+        ],
+        reminders: [],
+        briefing: {
+          focus: "",
+          read: [],
+          feedback: [],
+        },
+      };
+      const { registry, setMuseSupported } = createHarness({
+        initialWorkspace: makeWorkspace({ revision: 1 }),
+        initialJournal: starterJournal,
+        liveServerConfig: true,
+        journalHandler: async (change) => {
+          journalChanges.push(change);
+          if (change.action === "activateIdea") {
+            await activationGate;
+          }
+          return starterJournal;
+        },
+      });
+      const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        await using _wsScreen = await render(
+          <RegistryContext value={registry}>
+            <ToastProvider>
+              <AssistantWorkspace
+                threadRef={{ environmentId: ENV_ID, threadId: MAIN_THREAD }}
+                tasksSupported={false}
+                journalSupported
+                timestampFormat={DEFAULT_CLIENT_SETTINGS.timestampFormat}
+                onOpenThread={() => {}}
+                onDraft={() => true}
+                onRevealMessage={() => false}
+                onSettings={() => {}}
+              >
+                <AssistantChatBody>
+                  <div>Main Chat Body</div>
+                </AssistantChatBody>
+              </AssistantWorkspace>
+            </ToastProvider>
+          </RegistryContext>,
+        );
+        // Opening Chat must NOT send visitFeed
+        expect(journalChanges.some((c) => c.action === "visitFeed")).toBe(false);
+
+        // Switching to Feed sends explicit visitFeed ONCE and renders synthetic starter without clickable source button
+        await page.getByRole("button", { name: "Activity feed" }).click();
+        await expect
+          .element(page.getByText("Shape your daily Feed instructions").last())
+          .toBeVisible();
+        expect(journalChanges.filter((c) => c.action === "visitFeed").length).toBe(1);
+        const starterCard = document.querySelector("#brief-item-starter-feed-1");
+        expect(starterCard).not.toBeNull();
+        const cardTitleButtons = Array.from(starterCard?.querySelectorAll("button") ?? []).filter(
+          (btn) => btn.textContent?.includes("Shape your daily Feed instructions"),
+        );
+        expect(cardTitleButtons).toHaveLength(0);
+
+        // Start chat on an Idea -> activateIdea starts -> downgrade pavraMuse -> reject activation -> NO error toast
+        await page.getByRole("button", { name: "Ideas" }).click();
+        await expect.element(page.getByText("Build a garden sensor")).toBeVisible();
+        await page.getByRole("button", { name: "Start chat" }).first().click();
+        await expect.poll(() => journalChanges.some((c) => c.action === "activateIdea")).toBe(true);
+        setMuseSupported(false);
+        rejectActivation?.();
+        await Promise.resolve();
+        await Promise.resolve();
+        await expect.element(page.getByText("Could not save changes.")).not.toBeInTheDocument();
+      } finally {
+        focusSpy.mockRestore();
       }
     }
   });

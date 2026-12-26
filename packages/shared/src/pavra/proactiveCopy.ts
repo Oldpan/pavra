@@ -196,6 +196,9 @@ export function pavraProactiveCopy(resolve: M) {
     identityConflictWarning: resolve(
       msg("This file changed elsewhere. Reload the latest version before saving."),
     ),
+    identityTruncatedReadOnly: resolve(
+      msg("This file exceeds the safe edit limit and is opened read-only."),
+    ),
     reindexMemory: resolve(msg("Rebuild semantic index")),
     reindexingMemory: resolve(msg("Reindexing…")),
     indexStatsLabel: resolve(msg("Semantic index")),

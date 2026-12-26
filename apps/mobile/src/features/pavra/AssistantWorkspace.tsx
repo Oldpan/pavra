@@ -218,7 +218,34 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     state._tag === "Success" && workspaceMatchesThread(state.value, threadId) ? state.value : null;
   const acknowledgedSeenMarkersRef = useRef<Set<string>>(new Set());
   const inFlightSeenMarkersRef = useRef<Set<string>>(new Set());
+  const feedVisitSignaledRef = useRef<string | null>(null);
   const isMainChat = workspace !== null && threadId === workspace.mainThreadId;
+  const isViewingMainFeed =
+    tab === "feed" &&
+    appActive &&
+    focused &&
+    isMainChat &&
+    museSupported &&
+    screen.serverConfig?.pavraJournal === true &&
+    canUseJournal;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Signal an explicit Feed visit only when the user actually views the main Feed tab, never on generic journal badge subscriptions.
+  useEffect(() => {
+    if (!isViewingMainFeed) {
+      feedVisitSignaledRef.current = null;
+      return;
+    }
+    const visitKey = `${environmentId}:${threadId}`;
+    if (feedVisitSignaledRef.current === visitKey) return;
+    feedVisitSignaledRef.current = visitKey;
+    void updateJournal({
+      environmentId,
+      input: {
+        threadId,
+        revision: "0",
+        change: { action: "visitFeed" },
+      },
+    });
+  }, [environmentId, isViewingMainFeed, threadId, updateJournal]);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
   const mainActivityToken = `${selectedThread.latestRun?.runId ?? "none"}:${selectedThread.visibleItemCount}:${selectedThread.itemCount}:${selectedThread.updatedAt}`;
   const observedMainSeenAt = (() => {
@@ -479,14 +506,18 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     target: "chat" | "goal" | "space",
     journalRevision: string,
   ): Promise<boolean> => {
-    const liveServerConfig =
-      registry.get(environmentPresentations.presentationsAtom).get(environmentId)?.serverConfig ??
-      screen.serverConfig;
-    if (
-      liveServerConfig?.pavraMuse !== true ||
-      liveServerConfig?.pavraJournal !== true ||
-      !registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId))
-    ) {
+    const canActivateNow = () => {
+      const presentation = registry
+        .get(environmentPresentations.presentationsAtom)
+        .get(environmentId);
+      const liveServerConfig = presentation ? presentation.serverConfig : screen.serverConfig;
+      return (
+        liveServerConfig?.pavraMuse === true &&
+        liveServerConfig?.pavraJournal === true &&
+        registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId))
+      );
+    };
+    if (!canActivateNow()) {
       return false;
     }
     let outcome: Awaited<ReturnType<typeof updateJournal>>;
@@ -500,7 +531,12 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         },
       });
     } catch {
-      if (navigation.isFocused()) Dialog.alert(copy.saveError);
+      if (canActivateNow() && navigation.isFocused()) {
+        Dialog.alert(copy.saveError);
+      }
+      return false;
+    }
+    if (!canActivateNow()) {
       return false;
     }
     if (outcome._tag !== "Success") {

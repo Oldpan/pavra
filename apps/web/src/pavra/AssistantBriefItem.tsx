@@ -624,6 +624,8 @@ export function AssistantBriefItem({
           ) : (
             <div className="w-full text-start wrap-anywhere">{body}</div>
           )
+        ) : presentation.syntheticSource ? (
+          <div className="w-full text-start wrap-anywhere">{body}</div>
         ) : (
           <button
             type="button"

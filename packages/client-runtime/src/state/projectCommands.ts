@@ -7,6 +7,7 @@ import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
 import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import type { ProjectReadFileResult } from "@t3tools/contracts/project";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -18,6 +19,7 @@ import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import {
+  EnvironmentRpcUnavailableError,
   type EnvironmentRpcInput,
   type EnvironmentRpcSuccess,
   request,
@@ -112,8 +114,58 @@ export function createProjectEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | SecureRandom.SecureRandom | R, E>,
   options: {
     readonly projectAtom: (ref: ScopedProjectRef) => Atom.Atom<EnvironmentProject | null>;
+    readonly serverConfigValueAtom?: (
+      environmentId: EnvironmentId,
+    ) => Atom.Atom<ServerConfig | null>;
   },
 ) {
+  const requireCapability = (
+    registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+    check: (config: ServerConfig) => boolean,
+    reason: string,
+  ): Effect.Effect<void, EnvironmentRpcUnavailableError> => {
+    if (!options.serverConfigValueAtom) return Effect.void;
+    const liveConfig = registry.get(options.serverConfigValueAtom(environmentId));
+    if (liveConfig !== null && !check(liveConfig)) {
+      return Effect.fail(
+        new EnvironmentRpcUnavailableError({
+          environmentId,
+          message: reason,
+        }),
+      );
+    }
+    return Effect.void;
+  };
+  const MUSE_JOURNAL_ACTIONS = new Set([
+    "setFeedBrief",
+    "regenerateFeed",
+    "visitFeed",
+    "feedReaction",
+    "deleteFeedItem",
+    "reorderFeed",
+    "ideaFeedback",
+    "activateIdea",
+    "resetIdeas",
+  ]);
+  const MUSE_WORKSPACE_ACTIONS = new Set([
+    "pinChat",
+    "reorderPinnedChats",
+    "deleteChat",
+    "setGoalMeta",
+  ]);
+  const MUSE_MEMORY_ACTIONS = new Set([
+    "listIdentityFiles",
+    "readIdentityFile",
+    "saveIdentityFile",
+    "listLibraryFiles",
+    "readLibraryFile",
+    "writeLibraryFile",
+    "mkdirLibrary",
+    "renameLibraryFile",
+    "deleteLibraryFile",
+    "reindexMemory",
+  ]);
   const fileMetadata = createFileMetadataAtoms(runtime);
   const projectScheduler = createAtomCommandScheduler();
   const pavraWorkspace = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
@@ -352,6 +404,16 @@ export function createProjectEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) =>
           input.change.action === "markChatSeen" ? `${environmentId}:pavra-seen` : environmentId,
       },
+      execute: (input, registry, environmentId) =>
+        (MUSE_WORKSPACE_ACTIONS.has(input.change.action)
+          ? requireCapability(
+              registry,
+              environmentId,
+              (config) => config.pavraMuse === true,
+              "Muse workspace capability is unavailable.",
+            )
+          : Effect.void
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraUpdateWorkspace, input))),
     }),
     pavraRoutinesAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
       pavraRoutines({ environmentId, input: { threadId } }),
@@ -381,7 +443,30 @@ export function createProjectEnvironmentAtoms<R, E>(
       label: "environment-data:pavra:update-journal",
       tag: WS_METHODS.pavraUpdateJournal,
       scheduler: projectScheduler,
-      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          input.change.action === "activateIdea"
+            ? `${environmentId}:pavra-activate`
+            : input.change.action === "visitFeed"
+              ? `${environmentId}:pavra-visit`
+              : environmentId,
+      },
+      execute: (input, registry, environmentId) =>
+        (MUSE_JOURNAL_ACTIONS.has(input.change.action)
+          ? requireCapability(
+              registry,
+              environmentId,
+              (config) => config.pavraMuse === true && config.pavraJournal === true,
+              "Muse journal capability is unavailable.",
+            )
+          : requireCapability(
+              registry,
+              environmentId,
+              (config) => config.pavraJournal === true,
+              "Journal capability is unavailable.",
+            )
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraUpdateJournal, input))),
     }),
     pavraMemoryAtom: ({ environmentId, threadId }: ScopedThreadRef) =>
       pavraMemory({ environmentId, input: { threadId } }),
@@ -398,6 +483,21 @@ export function createProjectEnvironmentAtoms<R, E>(
               ? `${environmentId}:retrieval-test`
               : environmentId,
       },
+      execute: (input, registry, environmentId) =>
+        (MUSE_MEMORY_ACTIONS.has(input.action)
+          ? requireCapability(
+              registry,
+              environmentId,
+              (config) => config.pavraMuse === true && config.pavraMemory === true,
+              "Muse memory capability is unavailable.",
+            )
+          : requireCapability(
+              registry,
+              environmentId,
+              (config) => config.pavraMemory === true,
+              "Memory capability is unavailable.",
+            )
+        ).pipe(Effect.andThen(() => requestGuarded(WS_METHODS.pavraMemoryCommand, input))),
     }),
     pavraSpacePageAtom: ({ environmentId, threadId }: ScopedThreadRef, spaceId: string) =>
       pavraSpacePage({ environmentId, input: { threadId, spaceId } }),

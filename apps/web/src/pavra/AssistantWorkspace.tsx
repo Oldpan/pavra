@@ -226,6 +226,37 @@ function PersonalWorkspace({
   const threadShell = useQuietThreadShell(threadRef);
   const acknowledgedSeenMarkersRef = useRef<Set<string>>(new Set());
   const inFlightSeenMarkersRef = useRef<Set<string>>(new Set());
+  const feedVisitSignaledRef = useRef<string | null>(null);
+  const isViewingMainFeed =
+    tab === "feed" &&
+    workspace !== null &&
+    threadRef.threadId === workspace.mainThreadId &&
+    hostCaps.muse &&
+    journalSupported === true &&
+    canUseJournal;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Signal an explicit Feed visit only when the user actually views the main Feed tab, never on generic journal badge subscriptions.
+  useEffect(() => {
+    if (!isViewingMainFeed) {
+      feedVisitSignaledRef.current = null;
+      return;
+    }
+    const visitKey = `${threadRef.environmentId}:${threadRef.threadId}`;
+    if (feedVisitSignaledRef.current === visitKey) return;
+    const isVisibleAndFocused =
+      typeof document === "undefined" ||
+      (document.visibilityState === "visible" &&
+        (typeof document.hasFocus !== "function" || document.hasFocus()));
+    if (!isVisibleAndFocused) return;
+    feedVisitSignaledRef.current = visitKey;
+    void updateJournal({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        revision: "0",
+        change: { action: "visitFeed" },
+      },
+    });
+  }, [isViewingMainFeed, threadRef.environmentId, threadRef.threadId, updateJournal]);
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadRef.threadId);
   const isViewingMainChat =
     tab === "chat" && workspace !== null && threadRef.threadId === workspace.mainThreadId;
@@ -420,15 +451,18 @@ function PersonalWorkspace({
     target: "chat" | "goal" | "space",
     journalRevision: string,
   ): Promise<boolean> => {
-    const liveServerConfig = registry
-      .get(environmentPresentations.presentationsAtom)
-      .get(threadRef.environmentId)?.serverConfig;
-    const liveCaps = pavraHostCapabilities(liveServerConfig);
-    if (
-      !liveCaps.muse ||
-      liveServerConfig?.pavraJournal !== true ||
-      !registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId))
-    ) {
+    const canActivateNow = () => {
+      const liveServerConfig = registry
+        .get(environmentPresentations.presentationsAtom)
+        .get(threadRef.environmentId)?.serverConfig;
+      const liveCaps = pavraHostCapabilities(liveServerConfig);
+      return (
+        liveCaps.muse &&
+        liveServerConfig?.pavraJournal === true &&
+        registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId))
+      );
+    };
+    if (!canActivateNow()) {
       return false;
     }
     const outcome = await updateJournal({
@@ -439,6 +473,9 @@ function PersonalWorkspace({
         change: { action: "activateIdea", itemId, target },
       },
     });
+    if (!canActivateNow()) {
+      return false;
+    }
     if (outcome._tag !== "Success") {
       toastManager.add({ type: "error", title: copy.saveError });
       return false;

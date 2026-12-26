@@ -170,6 +170,13 @@ function ActivityDialogView({
   const wcopy = pavraWorkCopy(m);
   const idPrefix = useId();
   const [tab, setTab] = useState<ActivityTab>("activity");
+  const [prevMuseSupported, setPrevMuseSupported] = useState(session.museSupported === true);
+  if (prevMuseSupported !== (session.museSupported === true)) {
+    setPrevMuseSupported(session.museSupported === true);
+    if (!session.museSupported && (tab === "approvals" || tab === "identity")) {
+      setTab("activity");
+    }
+  }
   const [page, setPage] = useState<ActivityPage | null>(null);
   // Keep the reviewed suggestion stable across appends and remote decisions.
   const proposals = pendingReviewsForChat(session);
@@ -193,18 +200,22 @@ function ActivityDialogView({
   const hasEnhancedStatus = hasTracking || hasResults;
   const canViewMachines =
     hasEnhancedStatus && tasksSupported && session.tasksSupported === true && canReadWorkOverview;
+  const visibleTabs: readonly ActivityTab[] = session.museSupported
+    ? ["activity", "approvals", "upcoming", "identity"]
+    : ["activity", "upcoming"];
+  const effectiveTab: ActivityTab = visibleTabs.includes(tab) ? tab : "activity";
   const detail = hasEnhancedStatus && (page !== "machines" || canViewMachines) ? page : null;
-  const activeTab = detail ?? tab;
+  const activeTab = detail ?? effectiveTab;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Move DOM focus when the status view replaces the focused button, including on permission loss.
   useLayoutEffect(() => {
     const previous = previousPage.current;
     if (detail) backRef.current?.focus();
     else if (previous) {
       const button = previous === "machines" ? machinesRef.current : profileRef.current;
-      (button ?? (tab === "activity" ? activityTabRef : upcomingTabRef).current)?.focus();
+      (button ?? (effectiveTab === "activity" ? activityTabRef : upcomingTabRef).current)?.focus();
     }
     previousPage.current = detail;
-  }, [detail, tab]);
+  }, [detail, effectiveTab]);
 
   const { archived, attention, running, timeline, upcoming } = activityForChat(session, tasks);
   const watches = hasTracking ? upcomingWatches(session) : [];
@@ -237,9 +248,6 @@ function ActivityDialogView({
     timeline.length === 0 &&
     !tasksError;
 
-  const visibleTabs: readonly ActivityTab[] = session.museSupported
-    ? ["activity", "approvals", "upcoming", "identity"]
-    : ["activity", "upcoming"];
   const activityTabId = `${idPrefix}-tab-activity`;
   const approvalsTabId = `${idPrefix}-tab-approvals`;
   const upcomingTabId = `${idPrefix}-tab-upcoming`;
@@ -259,7 +267,7 @@ function ActivityDialogView({
           : identityTabRef;
 
   const switchTabByKey = (event: KeyboardEvent<HTMLButtonElement>) => {
-    const index = visibleTabs.indexOf(tab);
+    const index = visibleTabs.indexOf(effectiveTab);
     let next: ActivityTab | null = null;
     if (event.key === "ArrowRight") {
       next = visibleTabs[(index + 1) % visibleTabs.length] ?? null;

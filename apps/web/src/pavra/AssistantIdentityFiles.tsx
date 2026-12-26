@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import {
   PAVRA_IDENTITY_FILE_MAX_CHARS,
@@ -22,7 +22,7 @@ import {
   ShieldAlertIcon,
   SlidersHorizontalIcon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useContext, useEffect, useEffectEvent, useRef, useState } from "react";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -37,6 +37,7 @@ import {
 } from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
 import { toastManager } from "~/components/ui/toast";
+import { environmentPresentations } from "~/state/presentation";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 
@@ -76,6 +77,7 @@ export function AssistantIdentityView({
   const jcopy = pavraJournalCopy(m);
   const tcopy = pavraTrackingCopy(m);
   const pcopy = pavraProactiveCopy(m);
+  const registry = useContext(RegistryContext);
   const isMainChat = session.threadRef.threadId === session.workspace.mainThreadId;
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
@@ -94,6 +96,49 @@ export function AssistantIdentityView({
     readonly files: readonly PavraIdentityFileSummary[];
   }>({ key: "", files: [] });
   const [editing, setEditing] = useState<IdentityEditorState | null>(null);
+  const [prevCanInspect, setPrevCanInspect] = useState(canInspectIdentityFiles);
+  if (prevCanInspect !== canInspectIdentityFiles) {
+    setPrevCanInspect(canInspectIdentityFiles);
+    if (!canInspectIdentityFiles) {
+      setEditing(null);
+    }
+  }
+  const inspectScopeKey = canInspectIdentityFiles
+    ? `${session.threadRef.environmentId}:${session.threadRef.threadId}`
+    : null;
+  const capabilityGenRef = useRef(0);
+  const liveInspectScopeRef = useRef<string | null>(inspectScopeKey);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track live capability state and invalidate in-flight reads/writes on capability loss or thread change.
+  useEffect(() => {
+    liveInspectScopeRef.current = inspectScopeKey;
+    capabilityGenRef.current += 1;
+    return () => {
+      liveInspectScopeRef.current = null;
+      capabilityGenRef.current += 1;
+    };
+  }, [inspectScopeKey]);
+
+  const isIdentityInspectLive = () => {
+    if (liveInspectScopeRef.current === null) return false;
+    if (
+      !registry.get(
+        projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+      )
+    ) {
+      return false;
+    }
+    const presentation = registry
+      .get(environmentPresentations.presentationsAtom)
+      .get(session.threadRef.environmentId);
+    if (
+      presentation &&
+      (presentation.serverConfig?.pavraMuse !== true ||
+        presentation.serverConfig?.pavraMemory !== true)
+    ) {
+      return false;
+    }
+    return true;
+  };
 
   const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${reloadTick}`;
   const loading = canInspectIdentityFiles && loadState.key !== fetchKey;
@@ -130,7 +175,8 @@ export function AssistantIdentityView({
   }, [canInspectIdentityFiles, fetchKey]);
 
   const openIdentityFile = async (fileName: PavraIdentityFileName) => {
-    if (!canInspectIdentityFiles || busy) return;
+    if (!canInspectIdentityFiles || !isIdentityInspectLive() || busy) return;
+    const gen = capabilityGenRef.current;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -141,6 +187,9 @@ export function AssistantIdentityView({
       },
     });
     setBusy(false);
+    if (gen !== capabilityGenRef.current || !isIdentityInspectLive()) {
+      return;
+    }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFile") {
       setEditing({
         file: outcome.value.file,
@@ -153,7 +202,16 @@ export function AssistantIdentityView({
   };
 
   const saveIdentityFile = async () => {
-    if (!editing || busy) return;
+    if (
+      !editing ||
+      editing.file.truncated === true ||
+      busy ||
+      !canInspectIdentityFiles ||
+      !isIdentityInspectLive()
+    ) {
+      return;
+    }
+    const gen = capabilityGenRef.current;
     setBusy(true);
     const outcome = await runCommand({
       environmentId: session.threadRef.environmentId,
@@ -166,9 +224,18 @@ export function AssistantIdentityView({
       },
     });
     setBusy(false);
+    if (gen !== capabilityGenRef.current || !isIdentityInspectLive()) {
+      setEditing(null);
+      return;
+    }
     if (outcome._tag === "Success" && outcome.value.kind === "identityFileSaved") {
       if (outcome.value.conflict) {
-        setEditing({ ...editing, file: outcome.value.file, conflict: true });
+        setEditing({
+          ...editing,
+          file: outcome.value.file,
+          draft: outcome.value.file.truncated ? outcome.value.file.content : editing.draft,
+          conflict: !outcome.value.file.truncated,
+        });
         return;
       }
       setEditing(null);
@@ -353,7 +420,7 @@ export function AssistantIdentityView({
         )}
       </div>
 
-      {editing && (
+      {canInspectIdentityFiles && editing && (
         <Dialog
           open
           onOpenChange={(open) => {
@@ -379,7 +446,15 @@ export function AssistantIdentityView({
               </DialogDescription>
             </DialogHeader>
             <DialogPanel>
-              {editing.conflict && (
+              {editing.file.truncated && (
+                <div
+                  role="status"
+                  className="mb-3 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
+                >
+                  {pcopy.identityTruncatedReadOnly}
+                </div>
+              )}
+              {editing.conflict && !editing.file.truncated && (
                 <div
                   role="alert"
                   className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2 text-xs text-warning-foreground"
@@ -405,9 +480,13 @@ export function AssistantIdentityView({
                 rows={14}
                 maxLength={PAVRA_IDENTITY_FILE_MAX_CHARS}
                 value={editing.draft}
-                disabled={busy}
+                readOnly={editing.file.truncated === true}
+                disabled={busy || editing.file.truncated === true}
                 aria-label={editing.file.fileName}
-                onChange={(event) => setEditing({ ...editing, draft: event.target.value })}
+                onChange={(event) => {
+                  if (editing.file.truncated) return;
+                  setEditing({ ...editing, draft: event.target.value });
+                }}
               />
               <div className="mt-1.5 flex justify-end text-xs text-muted-foreground tabular-nums">
                 {editing.draft.length} / {PAVRA_IDENTITY_FILE_MAX_CHARS}
@@ -415,11 +494,13 @@ export function AssistantIdentityView({
             </DialogPanel>
             <DialogFooter>
               <Button variant="outline" disabled={busy} onClick={() => setEditing(null)}>
-                {copy.cancel}
+                {editing.file.truncated ? copy.close : copy.cancel}
               </Button>
-              <Button disabled={busy || editing.conflict} onClick={() => void saveIdentityFile()}>
-                {copy.save}
-              </Button>
+              {!editing.file.truncated && (
+                <Button disabled={busy || editing.conflict} onClick={() => void saveIdentityFile()}>
+                  {copy.save}
+                </Button>
+              )}
             </DialogFooter>
           </DialogPopup>
         </Dialog>

@@ -13,4 +13,5 @@ export const environmentProjects = createEnvironmentProjectAtoms({
 });
 export const projectEnvironment = createProjectEnvironmentAtoms(connectionAtomRuntime, {
   projectAtom: environmentProjects.projectAtom,
+  serverConfigValueAtom: serverEnvironment.configValueAtom,
 });

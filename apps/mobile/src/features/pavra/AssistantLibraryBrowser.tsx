@@ -1,10 +1,10 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { AssistantSession } from "@t3tools/client-runtime/pavra/workspace";
 import type { PavraLibraryFileEntry } from "@t3tools/contracts/pavraMemory";
 import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react-native";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useContext, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -14,6 +14,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { environmentPresentations } from "../../state/presentation";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
@@ -398,8 +399,30 @@ function AuthorizedMobileLibraryBrowser({
     }
   };
 
+  const registry = useContext(RegistryContext);
+  const allowed = useAtomValue(
+    projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+  );
+  const canDeleteLibraryNow =
+    session.museSupported === true && session.memorySupported === true && allowed;
+  const liveDeleteGuardRef = useRef({ mounted: true, canDelete: canDeleteLibraryNow, busy: false });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest capability and busy state for native destructive confirmation callbacks that outlive the component render.
+  useEffect(() => {
+    liveDeleteGuardRef.current = { mounted: true, canDelete: canDeleteLibraryNow, busy };
+    return () => {
+      liveDeleteGuardRef.current = { ...liveDeleteGuardRef.current, mounted: false };
+    };
+  }, [busy, canDeleteLibraryNow]);
+
   const confirmDelete = (entry: PavraLibraryFileEntry) => {
-    if (busy) return;
+    if (
+      busy ||
+      !canDeleteLibraryNow ||
+      entry.readOnly ||
+      isReservedStandingLibraryPath(entry.path)
+    ) {
+      return;
+    }
     void Dialog.confirm({
       title: pcopy.deleteFileConfirm,
       message: entry.path,
@@ -407,6 +430,33 @@ function AuthorizedMobileLibraryBrowser({
       cancelText: copy.cancel,
       destructive: true,
       onConfirm: () => {
+        if (
+          !liveDeleteGuardRef.current.mounted ||
+          !liveDeleteGuardRef.current.canDelete ||
+          liveDeleteGuardRef.current.busy
+        ) {
+          return;
+        }
+        if (entry.readOnly || isReservedStandingLibraryPath(entry.path)) {
+          return;
+        }
+        const presentation = registry
+          .get(environmentPresentations.presentationsAtom)
+          .get(session.threadRef.environmentId);
+        if (
+          presentation &&
+          (presentation.serverConfig?.pavraMuse !== true ||
+            presentation.serverConfig?.pavraMemory !== true)
+        ) {
+          return;
+        }
+        if (
+          !registry.get(
+            projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
+          )
+        ) {
+          return;
+        }
         void (async () => {
           setBusy(true);
           const outcome = await runCommand({

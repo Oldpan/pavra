@@ -77,6 +77,7 @@ export function useProjectIconFallbacks(
 
 export const projectEnvironment = createProjectEnvironmentAtoms(connectionAtomRuntime, {
   projectAtom: environmentProjects.projectAtom,
+  serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
 export const projectContentSearch = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "environment-data:projects:search-contents",

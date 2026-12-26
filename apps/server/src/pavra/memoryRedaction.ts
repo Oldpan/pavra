@@ -257,14 +257,53 @@ export function filterExcludedMemoryLines(
   content: string,
   exclusions: ExclusionLookup,
 ): { readonly content: string; readonly removedCount: number } {
-  if (exclusions.contentHashes.size === 0 || !content) {
+  if (
+    (exclusions.contentHashes.size === 0 && exclusions.sourceHandleHashes.size === 0) ||
+    !content
+  ) {
     return { content, removedCount: 0 };
   }
   const lines = content.split(/\r\n?|\n/u);
   const directExcluded = new Set<number>();
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i]!.trim();
-    if (trimmed.length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(trimmed))) {
+    if (trimmed.length === 0) continue;
+    let excluded = false;
+    if (exclusions.contentHashes.size > 0) {
+      const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+      const strippedBullet = withoutComment.replace(/^[-*•]\s+/u, "").trim();
+      const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
+      const dailyCore = dailyBody.replace(/\s+[—-]\s+"[^"]*"\s*$/u, "").trim();
+      for (const cand of [trimmed, withoutComment, strippedBullet, dailyBody, dailyCore]) {
+        if (cand.length > 0 && exclusions.contentHashes.has(fingerprintMemoryContent(cand))) {
+          excluded = true;
+          break;
+        }
+      }
+    }
+    if (!excluded && exclusions.sourceHandleHashes.size > 0) {
+      const commentMatch = /<!--\s*([^>]+?)\s*-->\s*$/u.exec(trimmed);
+      if (commentMatch) {
+        for (const rawPart of commentMatch[1]!.split("|")) {
+          const part = rawPart.trim();
+          if (!part) continue;
+          if (exclusions.sourceHandleHashes.has(fingerprintSourceHandle(part))) {
+            excluded = true;
+            break;
+          }
+          if (
+            part.startsWith("message:") &&
+            exclusions.sourceHandleHashes.has(
+              fingerprintSourceHandle(`chat:${part.slice("message:".length)}`),
+            )
+          ) {
+            excluded = true;
+            break;
+          }
+        }
+      }
+    }
+    if (excluded) {
       directExcluded.add(i);
     }
   }

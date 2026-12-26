@@ -1153,7 +1153,7 @@ export async function readAssistantLibraryFile(input: {
   const lowerRel = parts.join("/").toLowerCase();
   const isClaimBackedMemoryPath =
     lowerRel === "memory.md" ||
-    lowerRel === "dreams/alignment/derived/alignment_synthesis.md" ||
+    lowerRel.startsWith("dreams/") ||
     (parts.length === 2 &&
       parts[0]!.toLowerCase() === "memory" &&
       parts[1]!.toLowerCase().endsWith(".md"));

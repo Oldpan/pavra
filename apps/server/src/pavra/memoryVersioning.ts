@@ -521,11 +521,13 @@ export function filterExpiredClaimLines(
   extraMetaEntries?: readonly ClaimMetaEntry[],
 ): { readonly content: string; readonly removedCount: number } {
   const expiredNorms = new Set<string>();
+  const expiredClaimIds = new Set<string>();
   for (const claim of claims) {
     const expiresAt = claim.validUntil ? Date.parse(claim.validUntil) : Number.NaN;
     const isExpired =
       claim.status === "expired" || (Number.isFinite(expiresAt) && expiresAt <= nowMs);
     if (!isExpired) continue;
+    expiredClaimIds.add(claim.claimId.toLowerCase());
     const textNorm = fingerprintMemoryContent(claim.text);
     if (textNorm) expiredNorms.add(textNorm);
     if (claim.memoryLine) {
@@ -541,13 +543,14 @@ export function filterExpiredClaimLines(
     const expiresAt = meta.validUntil ? Date.parse(meta.validUntil) : Number.NaN;
     const isExpired = meta.expired === true || (Number.isFinite(expiresAt) && expiresAt <= nowMs);
     if (!isExpired) continue;
+    expiredClaimIds.add(meta.claimId.toLowerCase());
     if (meta.textHash) expiredNorms.add(meta.textHash);
     if (meta.memoryLine) {
       const lineNorm = fingerprintMemoryContent(meta.memoryLine);
       if (lineNorm) expiredNorms.add(lineNorm);
     }
   }
-  if (expiredNorms.size === 0 || !content.trim()) {
+  if ((expiredNorms.size === 0 && expiredClaimIds.size === 0) || !content.trim()) {
     return { content, removedCount: 0 };
   }
   const lines = content.split(/\r\n?|\n/u);
@@ -559,10 +562,23 @@ export function filterExpiredClaimLines(
       kept.push(line);
       continue;
     }
-    const strippedBullet = trimmed.replace(/^[-*•]\s+/u, "").trim();
+    let matchedClaimId = false;
+    if (expiredClaimIds.size > 0) {
+      for (const match of trimmed.matchAll(/claim:([0-9a-f-]{36})/giu)) {
+        if (expiredClaimIds.has(match[1]!.toLowerCase())) {
+          matchedClaimId = true;
+          break;
+        }
+      }
+    }
+    const withoutComment = trimmed.replace(/\s*<!--[^>]*-->\s*$/u, "").trim();
+    const strippedBullet = withoutComment.replace(/^[-*•]\s+/u, "").trim();
+    const dailyBody = strippedBullet.replace(/^\[\d{2}:\d{2}:\d{2}\]\s+\([^)]+\)\s+/u, "").trim();
+    const dailyCore = dailyBody.replace(/\s+[—-]\s+"[^"]*"\s*$/u, "").trim();
+    const candidates = [trimmed, withoutComment, strippedBullet, dailyBody, dailyCore];
     if (
-      expiredNorms.has(fingerprintMemoryContent(trimmed)) ||
-      (strippedBullet && expiredNorms.has(fingerprintMemoryContent(strippedBullet)))
+      matchedClaimId ||
+      candidates.some((cand) => cand.length > 0 && expiredNorms.has(fingerprintMemoryContent(cand)))
     ) {
       removedCount += 1;
       continue;

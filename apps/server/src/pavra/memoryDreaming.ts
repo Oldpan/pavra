@@ -626,7 +626,7 @@ function supportedIanaRegionTokens(
 }
 
 const EVIDENCE_CLAUSE_SPLIT_RE =
-  /(?:\b(?:and|but|while|whereas)\b|[;,，；!?！？。]|(?<!\d)\.(?!\d))/iu;
+  /(?:\b(?:and|but|while|whereas)\b|[\r\n;,，；!?！？。]|\.(?!\d))/iu;
 const THIRD_PARTY_CLAUSE_SUBJECT_RE =
   /^\s*(?:(?:my|our)\s+(?:friend|partner|wife|husband|sister|brother|mom|mother|dad|father|colleague|coworker|boss|roommate|neighbor|son|daughter|uncle|aunt|cousin|team|manager)\b|(?:he|she|they)\b)/iu;
 const COMPARATIVE_PREF_RE =

@@ -4349,6 +4349,8 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
           ["I moved from New York to New Jersey", "I moved to New York"],
           ["I live in Paris. My sister lives in Madrid.", "I live in Madrid"],
           ["I run 5 miles on Monday. I run 9 miles on Friday.", "I run 9 miles on Monday"],
+          ["On Monday I run 5. On Friday I run 9.", "On Monday I run 9"],
+          ["I ran 5. My sister lives in Madrid.", "I live in Madrid"],
           ["I prefer coffee over tea", "I prefer tea"],
         ];
         for (const [idx, [userText, note]] of adversarialDreamCases.entries()) {
@@ -4433,15 +4435,27 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         const recoveredMeta = yield* Effect.promise(() => meta.read(binding.id, 2));
         expect(recoveredMeta.entries).toHaveLength(0);
 
-        // 4. Library read of MEMORY.md filters expired rolled-off claims beyond 200-claim cap
+        // 4. Library read of MEMORY.md and memory/YYYY-MM-DD.md filters expired rolled-off claims beyond 200-claim cap
         const expiredLine = "OrchidPastEvent rolled off";
+        const expiredDailyLine = "DailyExpiredToken milestone";
+        const expiredClaimId = NodeCrypto.randomUUID();
         yield* Effect.promise(() =>
           NodeFSP.writeFile(NodePath.join(homeDir, "MEMORY.md"), `- ${expiredLine}\n`, {
             mode: 0o600,
           }),
         );
+        yield* Effect.promise(() =>
+          NodeFSP.mkdir(NodePath.join(homeDir, "memory"), { recursive: true, mode: 0o700 }),
+        );
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            NodePath.join(homeDir, "memory", "2026-12-27.md"),
+            `- [08:15:00] (user/fact) ${expiredDailyLine} <!-- entry:e1 | claim:${expiredClaimId} | message:${binding.threadId}:m9 -->\n- [08:16:00] (user/fact) Active daily entry <!-- entry:e2 -->\n`,
+            { mode: 0o600 },
+          ),
+        );
         const rolledClaims = Array.from({ length: 201 }, (_, i) => ({
-          claimId: NodeCrypto.randomUUID(),
+          claimId: i === 200 ? expiredClaimId : NodeCrypto.randomUUID(),
           text: i === 200 ? expiredLine : `Active fact ${i}`,
           kind: "fact" as const,
           salience: "high" as const,
@@ -4456,15 +4470,30 @@ describe("Muse Strict Alignment — Slice 1 Backend P0 Regressions & Standing Fi
         yield* Effect.promise(() =>
           store.writeClaims({ version: 1, bindingId: binding.id, claims: rolledClaims }),
         );
+        const emptyExclLookup = buildExclusionLookup({
+          version: 1,
+          bindingId: binding.id,
+          exclusions: [],
+        });
         const libMem = yield* Effect.promise(() =>
           readAssistantLibraryFile({
             stateDir,
             binding,
             path: "MEMORY.md",
-            exclusions: buildExclusionLookup({ version: 1, bindingId: binding.id, exclusions: [] }),
+            exclusions: emptyExclLookup,
           }),
         );
         expect(libMem.content).not.toContain(expiredLine);
+        const libDaily = yield* Effect.promise(() =>
+          readAssistantLibraryFile({
+            stateDir,
+            binding,
+            path: "memory/2026-12-27.md",
+            exclusions: emptyExclLookup,
+          }),
+        );
+        expect(libDaily.content).not.toContain(expiredDailyLine);
+        expect(libDaily.content).toContain("Active daily entry");
 
         // 5. Long 300-char messageId handle (358 chars) passes PavraMemoryCommandInput planForget schema
         const longHandle = `chat:${binding.threadId}:${"x".repeat(300)}`;

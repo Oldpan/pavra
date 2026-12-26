@@ -273,8 +273,14 @@ export function BriefChangesSummary({
         <View className="gap-1">
           {summary.highlights.map((highlight) => {
             const { item } = highlight;
+            const pCopy = pavraProactiveCopy(messages);
+            const presentation = resolveJournalItemPresentation(item, {
+              pcopy: pCopy,
+              fallbackWhy: "",
+            });
             const isNews = item.source.kind === "news";
             const trustedNews = !isNews || safeNewsExternalUrl(item.source) !== null;
+            const canOpenHighlight = !presentation.syntheticSource && trustedNews;
             const sourceLabel = briefSourceDisplayLabel(item.source, session, tasks, messages);
             const tag = highlight.urgent
               ? bCopy.important
@@ -293,8 +299,8 @@ export function BriefChangesSummary({
               <View key={item.id} className="flex-row items-start gap-1">
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityHint={copy.source}
-                  disabled={!trustedNews}
+                  accessibilityHint={canOpenHighlight ? copy.source : undefined}
+                  disabled={!canOpenHighlight}
                   onPress={() => onOpenSource(item)}
                   className={cn(
                     "min-h-11 min-w-0 flex-1 flex-row items-start gap-2.5 py-1 active:opacity-60",
@@ -307,7 +313,7 @@ export function BriefChangesSummary({
                       numberOfLines={2}
                       className="font-t3-medium text-sm leading-snug text-foreground"
                     >
-                      {item.title}
+                      {presentation.title}
                     </Text>
                     <Text numberOfLines={2} className="text-xs text-foreground-muted">
                       {[tag, sourceLabel].filter(Boolean).join(" · ")}
@@ -316,7 +322,7 @@ export function BriefChangesSummary({
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`${bCopy.markRead} · ${item.title}`}
+                  accessibilityLabel={`${bCopy.markRead} · ${presentation.title}`}
                   accessibilityState={{ disabled: busy }}
                   disabled={busy}
                   onPress={() => onMarkItemRead(item.id)}
@@ -542,9 +548,9 @@ export function BriefItemRow({
   const isLoved = item.loved === true;
   const canDiscuss = Boolean(session.draft || activity);
   const label = briefSourceDisplayLabel(source, session, tasks, messages);
+  const kickerBadge = presentation.kicker;
   const editionBadge =
-    presentation.kicker ||
-    (item.editionKind === "morning"
+    item.editionKind === "morning"
       ? pCopy.editionMorning
       : item.editionKind === "midday"
         ? pCopy.editionMidday
@@ -552,7 +558,7 @@ export function BriefItemRow({
           ? pCopy.editionEvening
           : item.editionKind === "adhoc"
             ? pCopy.editionAdhoc
-            : null);
+            : null;
 
   const isUnread = isBriefItemUnread(journal, view, item.id);
   const activeFeedback = activeItemFeedback(journal.briefing, item.id, nowMs);
@@ -737,9 +743,16 @@ export function BriefItemRow({
         borderColor: theme.assistantBubbleBorder,
       }}
     >
-      {editionBadge || item.featured || item.activationStatus === "activated" ? (
+      {kickerBadge || editionBadge || item.featured || item.activationStatus === "activated" ? (
         <View className="mb-1.5 flex-row flex-wrap items-center gap-1.5">
-          {editionBadge ? (
+          {kickerBadge ? (
+            <View className="rounded-full bg-subtle px-2 py-0.5">
+              <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                {kickerBadge}
+              </Text>
+            </View>
+          ) : null}
+          {editionBadge && editionBadge !== kickerBadge ? (
             <View className="rounded-full bg-subtle px-2 py-0.5">
               <Text className="font-t3-medium text-2xs text-foreground-secondary">
                 {editionBadge}
@@ -908,7 +921,7 @@ export function BriefItemRow({
               ) : null}
             </View>
             <Menu
-              accessibilityLabel={`${bCopy.feedback} · ${item.title}`}
+              accessibilityLabel={`${bCopy.feedback} · ${displayItem.title}`}
               title={bCopy.feedback}
               actions={menuActions}
               onPressAction={({ nativeEvent: { event } }) => handleMenuAction(event)}
@@ -1019,7 +1032,7 @@ export function BriefItemRow({
             ) : null}
 
             <Menu
-              accessibilityLabel={`${bCopy.feedback} · ${item.title}`}
+              accessibilityLabel={`${bCopy.feedback} · ${displayItem.title}`}
               title={bCopy.feedback}
               actions={menuActions}
               onPressAction={({ nativeEvent: { event } }) => handleMenuAction(event)}

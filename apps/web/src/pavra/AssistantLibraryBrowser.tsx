@@ -62,12 +62,20 @@ interface OpenedLibraryFile {
   readonly conflict: boolean;
 }
 
+export interface LibraryRevealTarget {
+  readonly path: string;
+  readonly kind?: "file" | "directory";
+  readonly token: number;
+}
+
 export function AssistantLibraryBrowser({
   session,
   timestampFormat,
+  revealTarget = null,
 }: {
   readonly session: AssistantSession;
   readonly timestampFormat: TimestampFormat;
+  readonly revealTarget?: LibraryRevealTarget | null | undefined;
 }) {
   const allowed = useAtomValue(
     projectEnvironment.pavraMemoryCommand.permissionAtom(session.threadRef.environmentId),
@@ -76,15 +84,23 @@ export function AssistantLibraryBrowser({
   if (!allowed || !isMainChat || !session.museSupported || !session.memorySupported) {
     return null;
   }
-  return <AuthorizedLibraryBrowser session={session} timestampFormat={timestampFormat} />;
+  return (
+    <AuthorizedLibraryBrowser
+      session={session}
+      timestampFormat={timestampFormat}
+      revealTarget={revealTarget}
+    />
+  );
 }
 
 function AuthorizedLibraryBrowser({
   session,
   timestampFormat,
+  revealTarget = null,
 }: {
   readonly session: AssistantSession;
   readonly timestampFormat: TimestampFormat;
+  readonly revealTarget?: LibraryRevealTarget | null | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -94,7 +110,11 @@ function AuthorizedLibraryBrowser({
     reportFailure: false,
   });
 
-  const [dir, setDir] = useState("");
+  const [dir, setDir] = useState(() => {
+    const clean = revealTarget?.path.trim().replace(/^\/+|\/+$/gu, "") ?? "";
+    if (!clean) return "";
+    return revealTarget?.kind === "directory" ? clean : parentLibraryDir(clean);
+  });
   const [searchQuery, setSearchQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
@@ -115,7 +135,9 @@ function AuthorizedLibraryBrowser({
   const [deletingEntry, setDeletingEntry] = useState<PavraLibraryFileEntry | null>(null);
 
   const requestSeqRef = useRef(0);
-  const trimmedSearch = searchQuery.trim();
+  const openFileSeqRef = useRef(0);
+  const handledRevealTokenRef = useRef(0);
+  const trimmedSearch = searchQuery.trim().slice(0, 160);
   const fetchKey = `${session.threadRef.environmentId}:${session.threadRef.threadId}:${dir}:${trimmedSearch}:${reloadTick}`;
   const loading = loadState.key !== fetchKey;
   const loadFailed = !loading && loadState.failed;
@@ -163,6 +185,52 @@ function AuthorizedLibraryBrowser({
     const seq = ++requestSeqRef.current;
     fetchDirectory(fetchKey, dir, trimmedSearch, seq);
   }, [dir, fetchKey, trimmedSearch]);
+
+  const revealFilePath = useEffectEvent((target: LibraryRevealTarget) => {
+    const clean = target.path.trim().replace(/^\/+|\/+$/gu, "");
+    if (!clean) return;
+    setSearchQuery("");
+    if (target.kind === "directory") {
+      setOpenedFile(null);
+      setDir(clean);
+      return;
+    }
+    setDir(parentLibraryDir(clean));
+    const seq = ++openFileSeqRef.current;
+    void runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "readLibraryFile",
+        threadId: session.threadRef.threadId,
+        path: clean,
+      },
+    }).then((outcome) => {
+      if (openFileSeqRef.current !== seq) return;
+      if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+        setOpenedFile({
+          path: outcome.value.path,
+          content: outcome.value.content,
+          draft: outcome.value.content,
+          revision: outcome.value.revision,
+          readOnly: outcome.value.truncated,
+          truncated: outcome.value.truncated,
+          editing: false,
+          conflict: false,
+        });
+      } else if (target.kind === undefined) {
+        setDir(clean);
+      } else {
+        toastManager.add({ type: "error", title: copy.loadError });
+      }
+    });
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Navigate to and open a library path requested from Quick Search.
+  useEffect(() => {
+    if (!revealTarget || revealTarget.token === handledRevealTokenRef.current) return;
+    handledRevealTokenRef.current = revealTarget.token;
+    revealFilePath(revealTarget);
+  }, [revealTarget]);
 
   const refresh = () => setReloadTick((n) => n + 1);
 
@@ -244,13 +312,15 @@ function AuthorizedLibraryBrowser({
     });
     setBusy(false);
     if (outcome._tag === "Success" && outcome.value.kind === "libraryFileContent") {
+      const nextReadOnly = openedFile.readOnly || outcome.value.truncated;
       setOpenedFile({
         ...openedFile,
         content: outcome.value.content,
         draft: outcome.value.content,
         revision: outcome.value.revision,
         truncated: outcome.value.truncated,
-        readOnly: openedFile.readOnly || outcome.value.truncated,
+        readOnly: nextReadOnly,
+        editing: nextReadOnly ? false : openedFile.editing,
         conflict: false,
       });
     } else {
@@ -352,6 +422,7 @@ function AuthorizedLibraryBrowser({
         <div className="min-w-44 flex-1">
           <Input
             type="search"
+            maxLength={160}
             value={searchQuery}
             placeholder={gt`Filter files…`}
             aria-label={gt`Filter files`}

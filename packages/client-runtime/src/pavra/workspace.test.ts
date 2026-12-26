@@ -721,9 +721,10 @@ describe("personal assistant workspace", () => {
     expect(
       initialWorkspaceForm(workspace, { type: "goal", activity: fromSide.feed[0]! }),
     ).toMatchObject({ title: "", detail: "" });
-    expect(initialWorkspaceForm(workspace, { type: "goal", activity: shared }).detail).toBe(
-      "Selected excerpt",
-    );
+    expect(initialWorkspaceForm(workspace, { type: "goal", activity: shared })).toMatchObject({
+      title: "Selected excerpt",
+      detail: "Selected excerpt",
+    });
     expect(clipped("abc😊xyz", 5)).toBe("abc…");
   });
 

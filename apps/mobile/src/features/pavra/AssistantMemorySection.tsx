@@ -126,6 +126,13 @@ function AuthorizedMobileMemorySection({
     return () => clearTimeout(timer);
   }, [statusBanner]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Invalidate in-flight claim explanation requests on unmount so stale failures never alert later.
+  useEffect(() => {
+    return () => {
+      explainReqGenRef.current += 1;
+    };
+  }, []);
+
   const [forgetQuery, setForgetQuery] = useState("");
   const [forgetPlan, setForgetPlan] = useState<PavraMemoryForgetPlan | null>(null);
   const [selectedForgetIds, setSelectedForgetIds] = useState<readonly string[]>([]);
@@ -262,13 +269,21 @@ function AuthorizedMobileMemorySection({
         : null,
     );
     if (session.museSupported !== true) return;
-    const res = await send({
-      action: "explainClaim",
-      threadId: reqThreadId,
-      claimId: claim.claimId,
+    const outcome = await runCommand({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        action: "explainClaim",
+        threadId: reqThreadId,
+        claimId: claim.claimId,
+      },
     });
     if (explainReqGenRef.current !== gen || session.threadRef.threadId !== reqThreadId) return;
-    if (res?.kind === "claimDetail" && res.claim) {
+    if (outcome._tag !== "Success") {
+      Dialog.alert(wcopy.saveError);
+      return;
+    }
+    const res = outcome.value;
+    if (res.kind === "claimDetail" && res.claim) {
       setExplainedClaim(res.claim);
       setExplainedPredecessors(res.predecessorChain ?? []);
       setExplainedSourceRef(
@@ -1153,11 +1168,14 @@ function AuthorizedMobileMemorySection({
               ) : null}
               <AppTextInput
                 multiline
+                editable={!busy}
                 maxLength={PAVRA_MEMORY_CHARS}
                 className="min-h-48 rounded-xl border p-3 text-sm text-foreground"
                 style={{ borderColor: theme.controlBorder, textAlignVertical: "top" }}
                 value={editingIndex.draft}
-                onChangeText={(draft) => setEditingIndex({ ...editingIndex, draft })}
+                onChangeText={(draft) =>
+                  setEditingIndex((current) => (current ? { ...current, draft } : null))
+                }
               />
               <Text className="text-xs text-foreground-muted">
                 {editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length}/{PAVRA_MEMORY_LINES} ·{" "}
@@ -1171,26 +1189,37 @@ function AuthorizedMobileMemorySection({
                   editingIndex.draft.trimEnd().split(/\r\n?|\n/u).length > PAVRA_MEMORY_LINES
                 }
                 label={wcopy.save}
-                onPress={() =>
+                onPress={() => {
+                  const submittedBaseRevision = editingIndex.baseRevision;
+                  const submittedDraft = editingIndex.draft;
                   void send({
                     action: "saveMemory",
                     threadId: session.threadRef.threadId,
-                    baseRevision: editingIndex.baseRevision,
-                    content: editingIndex.draft,
+                    baseRevision: submittedBaseRevision,
+                    content: submittedDraft,
                   }).then((res) => {
                     if (res?.kind !== "save") return;
-                    if (res.conflict) {
-                      setEditingIndex({
-                        ...editingIndex,
-                        conflict: true,
-                        latestRevision: res.snapshot.revision,
-                        latestContent: res.snapshot.content,
-                      });
-                      return;
-                    }
-                    setEditingIndex(null);
-                  })
-                }
+                    setEditingIndex((current) => {
+                      if (!current) return null;
+                      if (res.conflict) {
+                        return {
+                          ...current,
+                          conflict: true,
+                          latestRevision: res.snapshot.revision,
+                          latestContent: res.snapshot.content,
+                        };
+                      }
+                      if (current.draft !== submittedDraft) {
+                        return {
+                          ...current,
+                          baseRevision: res.snapshot.revision,
+                          conflict: false,
+                        };
+                      }
+                      return null;
+                    });
+                  });
+                }}
               />
             </View>
           </SheetScrollView>

@@ -343,7 +343,7 @@ export function AssistantQuickSearchSheet({
                 onPress={() => {
                   Keyboard.dismiss();
                   onClose();
-                  session.openLibrary?.();
+                  session.openLibrary?.(entry.path, entry.kind);
                 }}
               >
                 <SymbolView

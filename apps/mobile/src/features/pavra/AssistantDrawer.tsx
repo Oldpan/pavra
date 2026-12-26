@@ -516,6 +516,8 @@ export function AssistantDrawer({
                           : partitionedSidebarChats(chats);
                         const pinnedChats = partitioned.pinned;
                         const unpinnedChats = partitioned.active.slice(0, limit);
+                        const hasMoreRows =
+                          partitioned.active.length > limit || goals.length > limit;
                         const sections =
                           pinnedChats.length > 0
                             ? [
@@ -537,191 +539,200 @@ export function AssistantDrawer({
                             beforeThreadId,
                           });
                         };
-                        return sections.map((section) =>
-                          section.rows.length === 0 ? null : (
-                            <View key={section.key}>
-                              {section.label ? (
-                                <Text className="mt-2 mb-1 px-3 font-t3-medium text-xs text-foreground-muted">
-                                  {section.label}
-                                </Text>
-                              ) : null}
-                              {section.rows.map((chat, rowIndex) => {
-                                const isPinnedRow = section.key === "pinned";
-                                const chatMenuActions: MenuAction[] = [
-                                  { id: "edit", title: copy.editChat, image: "pencil" },
-                                  ...(session.museSupported === true && !archived
-                                    ? [
-                                        {
-                                          id: "toggle-pin",
-                                          title: chat.pinned ? pcopy.unpinChat : pcopy.pinChat,
-                                          image: chat.pinned ? "pin.slash" : "pin",
-                                        },
-                                      ]
-                                    : []),
-                                  ...(session.museSupported === true && isPinnedRow && rowIndex > 0
-                                    ? [
-                                        {
-                                          id: "pin-move-up",
-                                          title: pcopy.moveUp,
-                                          image: "arrow.up",
-                                        },
-                                      ]
-                                    : []),
-                                  ...(session.museSupported === true &&
-                                  isPinnedRow &&
-                                  rowIndex < pinnedChats.length - 1
-                                    ? [
-                                        {
-                                          id: "pin-move-down",
-                                          title: pcopy.moveDown,
-                                          image: "arrow.down",
-                                        },
-                                      ]
-                                    : []),
-                                  ...(onShareChat && !archived
-                                    ? [
-                                        {
-                                          id: "share-family",
-                                          title: gt`Share to family topic`,
-                                          image: "square.and.arrow.up",
-                                        },
-                                      ]
-                                    : []),
-                                  ...(session.museSupported === true && !chat.pageEditor
-                                    ? [
-                                        {
-                                          id: "delete-chat",
-                                          title: pcopy.deleteChat,
-                                          image: "trash",
-                                          attributes: { destructive: true },
-                                        },
-                                      ]
-                                    : []),
-                                ];
-                                return (
-                                  <View
-                                    key={chat.threadId}
-                                    style={{
-                                      backgroundColor:
-                                        threadRef.threadId === chat.threadId
-                                          ? theme.controlFill
-                                          : "transparent",
-                                    }}
-                                    className="flex-row items-center rounded-full"
-                                  >
-                                    <Pressable
-                                      accessibilityRole="button"
-                                      accessibilityState={{
-                                        selected: threadRef.threadId === chat.threadId,
-                                      }}
-                                      onPress={() =>
-                                        archived
-                                          ? edit({ type: "chat", chat })
-                                          : openChat(chat.threadId)
-                                      }
-                                      className="min-h-12 min-w-0 flex-1 flex-row items-center gap-2 px-3 active:opacity-60"
-                                    >
-                                      {!archived && chat.unread === true ? (
-                                        <View className="h-2 w-2 shrink-0 rounded-full bg-primary" />
-                                      ) : null}
-                                      {!archived && chat.pinned === true ? (
-                                        <SymbolView
-                                          name="pin"
-                                          size={13}
-                                          tintColorClassName="accent-foreground-muted"
-                                        />
-                                      ) : null}
-                                      <Text numberOfLines={1} className="min-w-0 flex-1 text-base">
-                                        {chat.title}
-                                      </Text>
-                                      {!archived && chat.unread === true && chat.unreadCount ? (
-                                        <View className="rounded-full bg-primary px-1.5 py-0.5">
-                                          <Text className="text-2xs font-t3-semibold text-primary-foreground tabular-nums">
-                                            {chat.unreadCount}
-                                          </Text>
-                                        </View>
-                                      ) : null}
-                                    </Pressable>
-                                    {chatMenuActions.length > 1 ? (
-                                      <Menu
-                                        accessibilityLabel={copy.editChat + " · " + chat.title}
-                                        actions={chatMenuActions}
-                                        onPressAction={({ nativeEvent }) => {
-                                          if (nativeEvent.event === "share-family") {
-                                            onShareChat?.(chat.threadId);
-                                          } else if (nativeEvent.event === "toggle-pin") {
-                                            void session.save({
-                                              action: "pinChat",
-                                              targetThreadId: chat.threadId,
-                                              pinned: chat.pinned !== true,
-                                            });
-                                          } else if (nativeEvent.event === "pin-move-up") {
-                                            movePinnedChat(rowIndex, -1);
-                                          } else if (nativeEvent.event === "pin-move-down") {
-                                            movePinnedChat(rowIndex, 1);
-                                          } else if (
-                                            nativeEvent.event === "delete-chat" &&
-                                            !chat.pageEditor
-                                          ) {
-                                            void Dialog.confirm({
-                                              title: pcopy.deleteChatConfirmTitle,
-                                              message: pcopy.deleteChatConfirmBody,
-                                              confirmText: pcopy.deleteChat,
-                                              cancelText: copy.cancel,
-                                              destructive: true,
-                                              onConfirm: () => {
-                                                void session
-                                                  .save({
-                                                    action: "deleteChat",
-                                                    targetThreadId: chat.threadId,
-                                                  })
-                                                  .then((ok) => {
-                                                    if (
-                                                      ok &&
-                                                      chat.threadId === threadRef.threadId
-                                                    ) {
-                                                      openChat(workspace.mainThreadId);
-                                                    }
-                                                  });
-                                              },
-                                            });
-                                          } else {
-                                            edit({ type: "chat", chat });
-                                          }
+                        return (
+                          <>
+                            {sections.map((section) =>
+                              section.rows.length === 0 ? null : (
+                                <View key={section.key}>
+                                  {section.label ? (
+                                    <Text className="mt-2 mb-1 px-3 font-t3-medium text-xs text-foreground-muted">
+                                      {section.label}
+                                    </Text>
+                                  ) : null}
+                                  {section.rows.map((chat, rowIndex) => {
+                                    const isPinnedRow = section.key === "pinned";
+                                    const chatMenuActions: MenuAction[] = [
+                                      { id: "edit", title: copy.editChat, image: "pencil" },
+                                      ...(session.museSupported === true && !archived
+                                        ? [
+                                            {
+                                              id: "toggle-pin",
+                                              title: chat.pinned ? pcopy.unpinChat : pcopy.pinChat,
+                                              image: chat.pinned ? "pin.slash" : "pin",
+                                            },
+                                          ]
+                                        : []),
+                                      ...(session.museSupported === true &&
+                                      isPinnedRow &&
+                                      rowIndex > 0
+                                        ? [
+                                            {
+                                              id: "pin-move-up",
+                                              title: pcopy.moveUp,
+                                              image: "arrow.up",
+                                            },
+                                          ]
+                                        : []),
+                                      ...(session.museSupported === true &&
+                                      isPinnedRow &&
+                                      rowIndex < pinnedChats.length - 1
+                                        ? [
+                                            {
+                                              id: "pin-move-down",
+                                              title: pcopy.moveDown,
+                                              image: "arrow.down",
+                                            },
+                                          ]
+                                        : []),
+                                      ...(onShareChat && !archived
+                                        ? [
+                                            {
+                                              id: "share-family",
+                                              title: gt`Share to family topic`,
+                                              image: "square.and.arrow.up",
+                                            },
+                                          ]
+                                        : []),
+                                      ...(session.museSupported === true && !chat.pageEditor
+                                        ? [
+                                            {
+                                              id: "delete-chat",
+                                              title: pcopy.deleteChat,
+                                              image: "trash",
+                                              attributes: { destructive: true },
+                                            },
+                                          ]
+                                        : []),
+                                    ];
+                                    return (
+                                      <View
+                                        key={chat.threadId}
+                                        style={{
+                                          backgroundColor:
+                                            threadRef.threadId === chat.threadId
+                                              ? theme.controlFill
+                                              : "transparent",
                                         }}
+                                        className="flex-row items-center rounded-full"
                                       >
-                                        <View className="h-12 w-12 items-center justify-center rounded-full active:opacity-60">
-                                          <SymbolView
-                                            name="ellipsis"
-                                            size={21}
-                                            tintColorClassName="accent-foreground-secondary"
+                                        <Pressable
+                                          accessibilityRole="button"
+                                          accessibilityState={{
+                                            selected: threadRef.threadId === chat.threadId,
+                                          }}
+                                          onPress={() =>
+                                            archived
+                                              ? edit({ type: "chat", chat })
+                                              : openChat(chat.threadId)
+                                          }
+                                          className="min-h-12 min-w-0 flex-1 flex-row items-center gap-2 px-3 active:opacity-60"
+                                        >
+                                          {!archived && chat.unread === true ? (
+                                            <View className="h-2 w-2 shrink-0 rounded-full bg-primary" />
+                                          ) : null}
+                                          {!archived && chat.pinned === true ? (
+                                            <SymbolView
+                                              name="pin"
+                                              size={13}
+                                              tintColorClassName="accent-foreground-muted"
+                                            />
+                                          ) : null}
+                                          <Text
+                                            numberOfLines={1}
+                                            className="min-w-0 flex-1 text-base"
+                                          >
+                                            {chat.title}
+                                          </Text>
+                                          {!archived && chat.unread === true && chat.unreadCount ? (
+                                            <View className="rounded-full bg-primary px-1.5 py-0.5">
+                                              <Text className="text-2xs font-t3-semibold text-primary-foreground tabular-nums">
+                                                {chat.unreadCount}
+                                              </Text>
+                                            </View>
+                                          ) : null}
+                                        </Pressable>
+                                        {chatMenuActions.length > 1 ? (
+                                          <Menu
+                                            accessibilityLabel={copy.editChat + " · " + chat.title}
+                                            actions={chatMenuActions}
+                                            onPressAction={({ nativeEvent }) => {
+                                              if (nativeEvent.event === "share-family") {
+                                                onShareChat?.(chat.threadId);
+                                              } else if (nativeEvent.event === "toggle-pin") {
+                                                void session.save({
+                                                  action: "pinChat",
+                                                  targetThreadId: chat.threadId,
+                                                  pinned: chat.pinned !== true,
+                                                });
+                                              } else if (nativeEvent.event === "pin-move-up") {
+                                                movePinnedChat(rowIndex, -1);
+                                              } else if (nativeEvent.event === "pin-move-down") {
+                                                movePinnedChat(rowIndex, 1);
+                                              } else if (
+                                                nativeEvent.event === "delete-chat" &&
+                                                !chat.pageEditor
+                                              ) {
+                                                void Dialog.confirm({
+                                                  title: pcopy.deleteChatConfirmTitle,
+                                                  message: pcopy.deleteChatConfirmBody,
+                                                  confirmText: pcopy.deleteChat,
+                                                  cancelText: copy.cancel,
+                                                  destructive: true,
+                                                  onConfirm: () => {
+                                                    void session
+                                                      .save({
+                                                        action: "deleteChat",
+                                                        targetThreadId: chat.threadId,
+                                                      })
+                                                      .then((ok) => {
+                                                        if (
+                                                          ok &&
+                                                          chat.threadId === threadRef.threadId
+                                                        ) {
+                                                          openChat(workspace.mainThreadId);
+                                                        }
+                                                      });
+                                                  },
+                                                });
+                                              } else {
+                                                edit({ type: "chat", chat });
+                                              }
+                                            }}
+                                          >
+                                            <View className="h-12 w-12 items-center justify-center rounded-full active:opacity-60">
+                                              <SymbolView
+                                                name="ellipsis"
+                                                size={21}
+                                                tintColorClassName="accent-foreground-secondary"
+                                              />
+                                            </View>
+                                          </Menu>
+                                        ) : (
+                                          <Action
+                                            icon="ellipsis"
+                                            label={copy.editChat + " · " + chat.title}
+                                            onPress={() => edit({ type: "chat", chat })}
                                           />
-                                        </View>
-                                      </Menu>
-                                    ) : (
-                                      <Action
-                                        icon="ellipsis"
-                                        label={copy.editChat + " · " + chat.title}
-                                        onPress={() => edit({ type: "chat", chat })}
-                                      />
-                                    )}
-                                  </View>
-                                );
-                              })}
-                            </View>
-                          ),
+                                        )}
+                                      </View>
+                                    );
+                                  })}
+                                </View>
+                              ),
+                            )}
+                            {emptySearch ? (
+                              <Text className="p-3 text-foreground-muted">{copy.emptySearch}</Text>
+                            ) : null}
+                            {hasMoreRows ? (
+                              <Button
+                                tone="text"
+                                label={copy.more}
+                                onPress={() => setLimit(limit + 24)}
+                              />
+                            ) : null}
+                          </>
                         );
                       })()}
-                      {emptySearch ? (
-                        <Text className="p-3 text-foreground-muted">{copy.emptySearch}</Text>
-                      ) : null}
-                      {chats.length > limit || goals.length > limit ? (
-                        <Button
-                          tone="text"
-                          label={copy.more}
-                          onPress={() => setLimit(limit + 24)}
-                        />
-                      ) : null}
                     </ScrollView>
                     <View className="flex-row items-center gap-2 px-3 py-3">
                       <Action active icon="gearshape" label={copy.settings} onPress={onSettings} />
@@ -923,11 +934,13 @@ export function AssistantEditor({
                     tone="text"
                     label={pcopy.discussWithAssistant}
                     onPress={() => {
+                      const clearedAppliedStarter =
+                        appliedTemplate !== null && !form.title.trim() && !form.detail.trim();
                       const prompt = buildStarterDiscussPrompt({
                         title: form.title,
                         detail: form.detail,
                         starter:
-                          appliedTemplate && activeStarter
+                          !clearedAppliedStarter && appliedTemplate && activeStarter
                             ? {
                                 title: appliedTemplate.title,
                                 detail: appliedTemplate.detail,
@@ -937,7 +950,9 @@ export function AssistantEditor({
                         fallbackPrompt:
                           form.title.trim() || form.detail.trim()
                             ? pcopy.starterDiscussTemplate
-                            : (activeStarter?.discussPrompt ?? pcopy.starterDiscussNeutral),
+                            : clearedAppliedStarter
+                              ? pcopy.starterDiscussNeutral
+                              : (activeStarter?.discussPrompt ?? pcopy.starterDiscussNeutral),
                       });
                       if (session.draft?.(prompt) !== false) onClose();
                     }}

@@ -41,7 +41,7 @@ import {
 } from "./AssistantJournal";
 import { AssistantAvatar } from "./AssistantAvatar";
 import { AssistantGoals } from "./AssistantGoals";
-import { AssistantLibraryBrowser } from "./AssistantLibraryBrowser";
+import { AssistantLibraryBrowser, type LibraryRevealTarget } from "./AssistantLibraryBrowser";
 import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { AssistantMemorySection } from "./AssistantMemorySection";
 import { AssistantResults } from "./AssistantResults";
@@ -53,6 +53,7 @@ interface Props {
   readonly tasksSupported: boolean;
   readonly openPreferencesNonce?: number;
   readonly openMemoryNonce?: number;
+  readonly libraryReveal?: LibraryRevealTarget | null;
 }
 const noTasks: readonly PavraTaskSummary[] = [];
 const noTasksAtom = Atom.make(AsyncResult.success(noTasks));
@@ -72,6 +73,7 @@ interface PageProps {
   readonly tasksSupported: boolean;
   readonly openPreferencesNonce?: number;
   readonly openMemoryNonce?: number;
+  readonly libraryReveal?: LibraryRevealTarget | null;
 }
 function Pages({
   tab,
@@ -80,6 +82,7 @@ function Pages({
   tasksSupported,
   openPreferencesNonce = 0,
   openMemoryNonce = 0,
+  libraryReveal = null,
 }: PageProps & Pick<Props, "tab">) {
   const copy = pavraWorkspaceCopy(useMessages());
   const [saved, setSaved] = useState(false);
@@ -161,6 +164,7 @@ function Pages({
             tasksSupported={tasksSupported}
             saved={saved}
             openMemoryNonce={openMemoryNonce}
+            libraryReveal={libraryReveal}
           />
         )}
       </View>
@@ -411,6 +415,7 @@ function Content({
   tab,
   saved,
   openMemoryNonce = 0,
+  libraryReveal = null,
 }: PageProps & {
   readonly tab: "feed" | "ideas" | "library";
   readonly saved: boolean;
@@ -432,7 +437,7 @@ function Content({
         session={session}
         messages={messages}
         tasks={tasks}
-        clearToken={openMemoryNonce}
+        clearToken={openMemoryNonce + (libraryReveal?.token ?? 0)}
       >
         <Library
           files={files}
@@ -441,6 +446,7 @@ function Content({
           tasks={tasks}
           tasksSupported={tasksSupported}
           openMemoryNonce={openMemoryNonce}
+          libraryReveal={libraryReveal}
         />
       </AssistantLibrarySearch>
     );
@@ -475,6 +481,7 @@ function Library({
   tasks,
   tasksSupported,
   openMemoryNonce,
+  libraryReveal,
 }: {
   readonly files: readonly AssistantFile[];
   readonly messages: ReturnType<typeof assistantMessages>;
@@ -482,6 +489,7 @@ function Library({
   readonly tasks: readonly PavraTaskSummary[];
   readonly tasksSupported: boolean;
   readonly openMemoryNonce: number;
+  readonly libraryReveal: LibraryRevealTarget | null;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -494,13 +502,21 @@ function Library({
     session.museSupported === true &&
     session.memorySupported === true &&
     session.threadRef.threadId === session.workspace.mainThreadId;
-  const [segment, setSegment] = useState<LibrarySegment>("files");
+  const revealToken = libraryReveal?.token ?? 0;
+  const [segment, setSegment] = useState<LibrarySegment>(() =>
+    libraryReveal && hasAllFiles ? "allFiles" : "files",
+  );
   const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [prevMemoryNonce, setPrevMemoryNonce] = useState(openMemoryNonce);
+  const [prevRevealToken, setPrevRevealToken] = useState(revealToken);
   const [limit, setLimit] = useState(24);
   if (prevMemoryNonce !== openMemoryNonce) {
     setPrevMemoryNonce(openMemoryNonce);
     if (openMemoryNonce > 0) setSegment("files");
+  }
+  if (prevRevealToken !== revealToken) {
+    setPrevRevealToken(revealToken);
+    if (revealToken > 0 && hasAllFiles) setSegment("allFiles");
   }
   const activeSegment: LibrarySegment =
     (segment === "results" && !hasResults) || (segment === "allFiles" && !hasAllFiles)
@@ -580,7 +596,7 @@ function Library({
       {activeSegment === "results" ? (
         <AssistantResults session={session} messages={messages} tasksSupported={tasksSupported} />
       ) : activeSegment === "allFiles" ? (
-        <AssistantLibraryBrowser session={session} />
+        <AssistantLibraryBrowser session={session} revealTarget={libraryReveal} />
       ) : (
         <>
           {activeSegment === "files" ? (

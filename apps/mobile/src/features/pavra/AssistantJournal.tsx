@@ -9,6 +9,7 @@ import {
   journalItemToActivity,
   journalGoal,
   mergeFilteredFeedReorder,
+  resolveJournalItemPresentation,
   topicRefreshState,
   journalEntries,
 } from "@t3tools/client-runtime/pavra/journal";
@@ -245,6 +246,18 @@ interface FailedStreamAction {
   readonly revision: string;
   readonly threadId: ThreadId;
   readonly change: PavraJournalChange;
+  readonly dismissedIdea?: PavraJournalItem;
+}
+
+function isMuseOnlyJournalAction(action: PavraJournalChange["action"]): boolean {
+  return (
+    action === "feedReaction" ||
+    action === "deleteFeedItem" ||
+    action === "reorderFeed" ||
+    action === "ideaFeedback" ||
+    action === "activateIdea" ||
+    action === "resetIdeas"
+  );
 }
 
 export function AssistantJournalStream(props: FeedProps) {
@@ -288,6 +301,18 @@ function JournalStreamInner({
   const [ideaFeedbackNote, setIdeaFeedbackNote] = useState("");
   const theme = usePersonalChatTheme();
   const museSupported = session.museSupported === true;
+  const [prevMuseSupported, setPrevMuseSupported] = useState(museSupported);
+  if (prevMuseSupported !== museSupported) {
+    setPrevMuseSupported(museSupported);
+    if (!museSupported) {
+      setDismissedIdeaBanner(null);
+      setIdeaFeedbackTarget(null);
+      setIdeaFeedbackNote("");
+      setFailedAction((current) =>
+        current && isMuseOnlyJournalAction(current.change.action) ? null : current,
+      );
+    }
+  }
 
   const journal =
     state._tag === "Success"
@@ -301,15 +326,20 @@ function JournalStreamInner({
     key: string,
     revision: string,
     change: PavraJournalChange,
+    options?: { readonly dismissedIdea?: PavraJournalItem },
   ): Promise<"ok" | "failed" | "aborted"> => {
+    if (isMuseOnlyJournalAction(change.action) && !museSupported) return "aborted";
     setFailedAction(null);
     const status = await mutation.run(key, revision, change);
-    if (status === "failed") {
+    if (status === "ok" && options?.dismissedIdea && museSupported) {
+      setDismissedIdeaBanner(options.dismissedIdea);
+    } else if (status === "failed") {
       setFailedAction({
         key,
         revision,
         threadId: session.threadRef.threadId,
         change,
+        ...(options?.dismissedIdea ? { dismissedIdea: options.dismissedIdea } : {}),
       });
     }
     return status;
@@ -340,7 +370,7 @@ function JournalStreamInner({
   };
 
   const toggleLove = (itemId: string, love: boolean) => {
-    if (!journal) return;
+    if (!journal || !museSupported) return;
     void submitStreamAction(`feedReaction:${itemId}`, journal.revision, {
       action: "feedReaction",
       itemId,
@@ -349,7 +379,7 @@ function JournalStreamInner({
   };
 
   const deleteFeedItem = (itemId: string) => {
-    if (!journal) return;
+    if (!journal || !museSupported) return;
     void submitStreamAction(`deleteFeedItem:${itemId}`, journal.revision, {
       action: "deleteFeedItem",
       itemId,
@@ -375,17 +405,21 @@ function JournalStreamInner({
   };
 
   const dismissIdeaWithBanner = (item: PavraJournalItem) => {
-    if (!journal) return;
-    void submitStreamAction(`ideaDismiss:${item.id}`, journal.revision, {
-      action: "ideaFeedback",
-      itemId: item.id,
-      reason: "just_hide",
-    }).then((status) => {
-      if (status === "ok") setDismissedIdeaBanner(item);
-    });
+    if (!journal || !museSupported) return;
+    void submitStreamAction(
+      `ideaDismiss:${item.id}`,
+      journal.revision,
+      {
+        action: "ideaFeedback",
+        itemId: item.id,
+        reason: "just_hide",
+      },
+      { dismissedIdea: item },
+    );
   };
 
   const openIdeaFeedbackSheet = (item: PavraJournalItem) => {
+    if (!museSupported) return;
     setDismissedIdeaBanner(null);
     setIdeaFeedbackTarget(item);
     setIdeaFeedbackReason("not_relevant");
@@ -393,7 +427,7 @@ function JournalStreamInner({
   };
 
   const submitIdeaFeedback = async () => {
-    if (!journal || !ideaFeedbackTarget) return;
+    if (!journal || !ideaFeedbackTarget || !museSupported) return;
     const target = ideaFeedbackTarget;
     const note = ideaFeedbackNote.trim();
     const status = await mutation.run(`ideaFeedback:${target.id}`, journal.revision, {
@@ -421,13 +455,17 @@ function JournalStreamInner({
   };
 
   const resetIdeas = () => {
-    if (!journal) return;
+    if (!journal || !museSupported) return;
     setDismissedIdeaBanner(null);
     void submitStreamAction("resetIdeas", journal.revision, { action: "resetIdeas" });
   };
 
   const activateIdea = (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
     if (!journal || !museSupported) return;
+    if (session.activateIdea) {
+      void session.activateIdea(item.id, target, journal.revision);
+      return;
+    }
     void submitStreamAction(`activateIdea:${item.id}:${target}`, journal.revision, {
       action: "activateIdea",
       itemId: item.id,
@@ -539,7 +577,7 @@ function JournalStreamInner({
           />
         </View>
       ) : null}
-      {tab === "ideas" && dismissedIdeaBanner ? (
+      {tab === "ideas" && museSupported && dismissedIdeaBanner ? (
         <View
           className="mb-3 flex-row flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5"
           style={{ backgroundColor: theme.controlFill, borderColor: theme.controlBorder }}
@@ -571,7 +609,10 @@ function JournalStreamInner({
           format={format}
         />
       ) : null}
-      {!showSavedOnly && failedAction && retryState !== "unavailable" ? (
+      {!showSavedOnly &&
+      failedAction &&
+      retryState !== "unavailable" &&
+      (museSupported || !isMuseOnlyJournalAction(failedAction.change.action)) ? (
         <View className="mb-3 gap-2">
           <Notice
             tone="danger"
@@ -590,6 +631,9 @@ function JournalStreamInner({
                   failedAction.key,
                   failedAction.revision,
                   failedAction.change,
+                  failedAction.dismissedIdea
+                    ? { dismissedIdea: failedAction.dismissedIdea }
+                    : undefined,
                 )
               }
             />
@@ -692,7 +736,7 @@ function JournalStreamInner({
               }
             />
           ))}
-          {ideaFeedbackTarget ? (
+          {museSupported && ideaFeedbackTarget ? (
             <Sheet
               title={pCopy.ideaFeedbackTitle}
               dismissDisabled={mutation.busy}
@@ -709,7 +753,12 @@ function JournalStreamInner({
                 }}
               >
                 <Text className="font-t3-medium text-sm text-foreground">
-                  {ideaFeedbackTarget.title}
+                  {
+                    resolveJournalItemPresentation(ideaFeedbackTarget, {
+                      pcopy: pCopy,
+                      fallbackWhy: "",
+                    }).title
+                  }
                 </Text>
                 <View className="gap-2">
                   {(
@@ -865,10 +914,17 @@ function JournalItemCard({
   const messages = useMessages();
   const copy = pavraWorkspaceCopy(messages);
   const jCopy = pavraJournalCopy(messages);
+  const pCopy = pavraProactiveCopy(messages);
   const theme = usePersonalChatTheme();
+  const presentation = resolveJournalItemPresentation(item, { pcopy: pCopy, fallbackWhy: "" });
+  const displayItem: PavraJournalItem =
+    presentation.title === item.title && presentation.detail === item.detail
+      ? item
+      : { ...item, title: presentation.title, detail: presentation.detail };
   const source = item.source;
   const isNews = source.kind === "news";
   const trustedNews = !isNews || safeNewsExternalUrl(source) !== null;
+  const canOpenSource = !presentation.syntheticSource && trustedNews;
   const label = briefSourceDisplayLabel(source, session, tasks, messages);
   const reasonLabel = jCopy[item.reason];
   const reasonTone =
@@ -878,24 +934,27 @@ function JournalItemCard({
         ? "text-warning-foreground"
         : "text-foreground-secondary";
 
-  const openSource = () => openBriefItemSource(item, session, copy.unavailable);
+  const openSource = () => {
+    if (!canOpenSource) return;
+    openBriefItemSource(displayItem, session, copy.unavailable);
+  };
 
   const toggleSave = () => {
-    if (source.kind === "news") return;
-    const activity = journalItemToActivity(item, saved);
+    if (source.kind === "news" || presentation.syntheticSource) return;
+    const activity = journalItemToActivity(displayItem, saved);
     if (activity) void session.save(saveChange(source, activity.text, saved));
   };
 
   const discuss = () => {
     if (session.draft) {
-      session.draft(journalDraft(copy.discussPrompt, item));
+      session.draft(journalDraft(copy.discussPrompt, displayItem));
       return;
     }
-    const activity = journalItemToActivity(item, saved);
+    const activity = journalItemToActivity(displayItem, saved);
     if (activity) session.discuss(activity);
   };
 
-  const createGoal = () => session.edit(journalGoal(item, saved));
+  const createGoal = () => session.edit(journalGoal(displayItem, saved));
 
   return (
     <View className="flex-row items-start gap-3 border-b border-border-subtle pt-4 pb-2">
@@ -917,8 +976,8 @@ function JournalItemCard({
       <View className="min-w-0 flex-1">
         <Pressable
           accessibilityRole="button"
-          accessibilityHint={copy.source}
-          disabled={isNews && !trustedNews}
+          accessibilityHint={canOpenSource ? copy.source : undefined}
+          disabled={!canOpenSource}
           onPress={openSource}
           className="gap-1.5 active:opacity-60"
         >
@@ -926,7 +985,7 @@ function JournalItemCard({
             className={cn("font-t3-semibold", ideas ? "text-lg" : "text-base")}
             numberOfLines={3}
           >
-            {item.title}
+            {displayItem.title}
           </Text>
           <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
             <Text
@@ -945,17 +1004,17 @@ function JournalItemCard({
               <Text className="text-xs text-foreground-muted tabular-nums">{time}</Text>
             ) : null}
           </View>
-          {item.detail ? (
+          {displayItem.detail ? (
             <Text
               className="text-base leading-relaxed text-foreground-secondary"
               numberOfLines={ideas ? 4 : 6}
             >
-              {item.detail}
+              {displayItem.detail}
             </Text>
           ) : null}
         </Pressable>
         <View className="mt-1 flex-row flex-wrap items-center">
-          {!isNews ? (
+          {!isNews && !presentation.syntheticSource ? (
             <Pressable
               accessibilityRole="button"
               accessibilityState={{ selected: saved }}

@@ -419,7 +419,7 @@ export function AssistantBriefItem({
   const menuEntries = buildBriefItemMenuEntries({
     ideas,
     canReviewWork,
-    canSaveExcerpt: canSave && canLove,
+    canSaveExcerpt: canSave && (canLove || Boolean(ideas && onActivateIdea)),
     canMoveUp: Boolean(canMoveUp && onMoveItem),
     canMoveDown: Boolean(canMoveDown && onMoveItem),
     canDelete: Boolean(onDeleteItem) && !ideas,
@@ -713,7 +713,7 @@ export function AssistantBriefItem({
             >
               <HeartIcon aria-hidden fill={isLoved ? "currentColor" : "none"} />
             </Button>
-          ) : !ideas && canSave ? (
+          ) : canSave && (!ideas || !onActivateIdea) ? (
             <Button
               size="icon-sm"
               variant="ghost"
@@ -750,7 +750,7 @@ export function AssistantBriefItem({
               size="icon-sm"
               variant="ghost-muted"
               disabled={busy}
-              aria-label={bcopy.hide + " · " + item.title}
+              aria-label={bcopy.hide + " · " + displayItem.title}
               onClick={() => onDismissIdea(item)}
             >
               <XIcon aria-hidden />
@@ -775,7 +775,7 @@ export function AssistantBriefItem({
                 <Button
                   size="icon-sm"
                   variant="ghost-muted"
-                  aria-label={bcopy.feedback + " · " + item.title}
+                  aria-label={bcopy.feedback + " · " + displayItem.title}
                 />
               }
             >

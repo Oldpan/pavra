@@ -47,10 +47,14 @@ import { AssistantLibrarySearch } from "./AssistantLibrarySearch";
 import { AssistantMemoryPanel } from "./AssistantMemoryPanel";
 import { AssistantJournalFeedPage, AssistantJournalLibrarySections } from "./AssistantJournal";
 
-export interface AssistantPageFocus {
-  readonly target: "feed-prefs" | "library-memory";
-  readonly token: number;
-}
+export type AssistantPageFocus =
+  | { readonly target: "feed-prefs" | "library-memory"; readonly token: number }
+  | {
+      readonly target: "library-file";
+      readonly path: string;
+      readonly kind?: "file" | "directory";
+      readonly token: number;
+    };
 
 type LibrarySection = "files" | "spaces" | "media" | "results" | "allFiles";
 
@@ -127,11 +131,21 @@ function Pages({
   const { workspace, edit, openSource } = session;
   const openMemory = tab === "library" && pageFocus?.target === "library-memory";
   const memoryFocusToken = openMemory ? (pageFocus?.token ?? 0) : 0;
-  const [section, setSection] = useState<LibrarySection>("files");
+  const revealLibraryFile =
+    tab === "library" && pageFocus?.target === "library-file" ? pageFocus : null;
+  const revealFileToken = revealLibraryFile?.token ?? 0;
+  const [section, setSection] = useState<LibrarySection>(() =>
+    revealLibraryFile ? "allFiles" : "files",
+  );
   const [prevMemoryFocusToken, setPrevMemoryFocusToken] = useState(memoryFocusToken);
   if (prevMemoryFocusToken !== memoryFocusToken) {
     setPrevMemoryFocusToken(memoryFocusToken);
     if (memoryFocusToken > 0) setSection("files");
+  }
+  const [prevRevealFileToken, setPrevRevealFileToken] = useState(revealFileToken);
+  if (prevRevealFileToken !== revealFileToken) {
+    setPrevRevealFileToken(revealFileToken);
+    if (revealFileToken > 0) setSection("allFiles");
   }
   const [layoutMode, setLayoutMode] = useState<"list" | "grid">("list");
   const [limit, setLimit] = useState(12);
@@ -305,7 +319,9 @@ function Pages({
             messages={messages}
             tasks={tasks}
             timestampFormat={timestampFormat}
-            {...(openMemory && pageFocus ? { clearSearchToken: pageFocus.token } : {})}
+            {...((openMemory || revealLibraryFile) && pageFocus
+              ? { clearSearchToken: pageFocus.token }
+              : {})}
           >
             <div className="mb-4 flex items-center gap-2">
               <div className="flex flex-1 overflow-x-auto rounded-full bg-muted p-1">
@@ -352,7 +368,11 @@ function Pages({
                 timestampFormat={timestampFormat}
               />
             ) : activeSection === "allFiles" ? (
-              <AssistantLibraryBrowser session={session} timestampFormat={timestampFormat} />
+              <AssistantLibraryBrowser
+                session={session}
+                timestampFormat={timestampFormat}
+                revealTarget={revealLibraryFile}
+              />
             ) : activeSection === "spaces" ? (
               workspace.spaces.length === 0 ? (
                 <p className="mt-6 text-sm text-muted-foreground">{copy.emptyFiles}</p>

@@ -320,7 +320,7 @@ export function AssistantQuickSearchDialog({
                     className="flex min-h-9 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-start text-sm hover:bg-accent"
                     onClick={() => {
                       onClose();
-                      session.openLibrary?.();
+                      session.openLibrary?.(entry.path, entry.kind);
                     }}
                   >
                     {entry.kind === "directory" ? (

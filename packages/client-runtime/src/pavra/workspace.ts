@@ -76,8 +76,13 @@ export interface AssistantSession {
   readonly openGoal?: (id: string) => void;
   /** Prefill this conversation without submitting or replacing existing drafts. Returns false if composer already has a draft. */
   readonly draft?: (text: string) => boolean | void;
+  readonly activateIdea?: (
+    itemId: string,
+    target: "chat" | "goal" | "space",
+    journalRevision: string,
+  ) => Promise<boolean>;
   readonly openQuickSearch?: () => void;
-  readonly openLibrary?: () => void;
+  readonly openLibrary?: (path?: string, kind?: "file" | "directory") => void;
   readonly workspace: PavraWorkspace;
   readonly save: (change: PavraWorkspaceChange) => Promise<boolean>;
   readonly edit: (editor: WorkspaceEditor) => void;
@@ -823,7 +828,10 @@ export function initialWorkspaceForm(workspace: PavraWorkspace, editor: Workspac
         ? (editor.space?.title ?? clipped(editor.draftTitle ?? "", 80))
         : editor.type === "chat"
           ? editor.chat?.title
-          : (editor.goal?.title ?? editor.newsDraft?.title ?? editor.ideaDraft?.title);
+          : (editor.goal?.title ??
+            editor.newsDraft?.title ??
+            editor.ideaDraft?.title ??
+            clipped(quote.split("\n")[0] ?? "", 120));
   return {
     title: title ?? "",
     detail:

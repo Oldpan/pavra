@@ -1019,11 +1019,13 @@ export function AssistantEditor({
                         size="xs"
                         variant="ghost-muted"
                         onClick={() => {
+                          const clearedAppliedStarter =
+                            appliedTemplate !== null && !form.title.trim() && !form.detail.trim();
                           const prompt = buildStarterDiscussPrompt({
                             title: form.title,
                             detail: form.detail,
                             starter:
-                              appliedTemplate && activeStarter
+                              !clearedAppliedStarter && appliedTemplate && activeStarter
                                 ? {
                                     title: appliedTemplate.title,
                                     detail: appliedTemplate.detail,
@@ -1033,7 +1035,9 @@ export function AssistantEditor({
                             fallbackPrompt:
                               form.title.trim() || form.detail.trim()
                                 ? pcopy.starterDiscussTemplate
-                                : (activeStarter?.discussPrompt ?? pcopy.starterDiscussNeutral),
+                                : clearedAppliedStarter
+                                  ? pcopy.starterDiscussNeutral
+                                  : (activeStarter?.discussPrompt ?? pcopy.starterDiscussNeutral),
                           });
                           if (session.draft?.(prompt) !== false) {
                             onClose();

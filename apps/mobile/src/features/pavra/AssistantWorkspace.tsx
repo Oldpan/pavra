@@ -44,7 +44,7 @@ import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { pavraJournalCopy } from "@t3tools/shared/pavra/journalCopy";
 import { useMessages } from "gt-react-native";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Keyboard, Pressable, View } from "react-native";
+import { AppState, Keyboard, Pressable, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
   FadeIn,
@@ -148,6 +148,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const state = useAtomValue(atom);
   const retry = useAtomRefresh(atom);
   const update = useAtomCommand(projectEnvironment.pavraUpdateWorkspace, { reportFailure: false });
+  const updateJournal = useAtomCommand(projectEnvironment.pavraUpdateJournal, {
+    reportFailure: false,
+  });
   const canReadTasks = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(environmentId),
   );
@@ -190,8 +193,22 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const [activitySheet, setActivitySheet] = useState<ActivitySheetState | null>(null);
   const [openPreferencesNonce, setOpenPreferencesNonce] = useState(0);
   const [openMemoryNonce, setOpenMemoryNonce] = useState(0);
+  const [libraryReveal, setLibraryReveal] = useState<{
+    readonly path: string;
+    readonly kind?: "file" | "directory";
+    readonly token: number;
+  } | null>(null);
+  const libraryRevealTokenRef = useRef(0);
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Track OS app foreground state so backgrounded sessions never mark incoming chat messages seen.
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      setAppActive(nextState === "active");
+    });
+    return () => subscription.remove();
+  }, []);
   const { ref: draft, insert } = useAssistantDraft();
   const hostCaps = pavraHostCapabilities(screen.serverConfig);
   const museSupported = screen.serverConfig?.pavraMuse === true;
@@ -203,9 +220,9 @@ function PersonalWorkspace({ header, children, screen }: Props) {
   const currentSideChat = workspace?.chats.find((chat) => chat.threadId === threadId);
   const mainActivityToken = `${selectedThread.latestRun?.runId ?? "none"}:${selectedThread.visibleItemCount}:${selectedThread.itemCount}:${selectedThread.updatedAt}`;
   const currentChatSeenMarker =
-    hostCaps.proactive && focused && tab === "chat" && workspace
+    hostCaps.proactive && appActive && focused && tab === "chat" && workspace
       ? isMainChat
-        ? `${threadId}:main:${mainActivityToken}:${workspace.mainUnreadCount ?? 0}`
+        ? `${threadId}:main:${mainActivityToken}`
         : currentSideChat && !currentSideChat.archived && currentSideChat.unread === true
           ? `${threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
           : null
@@ -337,7 +354,10 @@ function PersonalWorkspace({ header, children, screen }: Props) {
     }
     setTab(next);
     if (next !== "feed") setOpenPreferencesNonce(0);
-    if (next !== "library") setOpenMemoryNonce(0);
+    if (next !== "library") {
+      setOpenMemoryNonce(0);
+      setLibraryReveal(null);
+    }
     setQuickSearchOpen(false);
     setSelectedTask(null);
     setSelectedGoalId(null);
@@ -431,6 +451,53 @@ function PersonalWorkspace({ header, children, screen }: Props) {
       : baseActions
         ? { ...baseActions, openQuickSearch }
         : null;
+  const activateIdea = async (
+    itemId: string,
+    target: "chat" | "goal" | "space",
+    journalRevision: string,
+  ): Promise<boolean> => {
+    if (
+      !museSupported ||
+      screen.serverConfig?.pavraJournal !== true ||
+      !registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(environmentId))
+    ) {
+      return false;
+    }
+    let outcome: Awaited<ReturnType<typeof updateJournal>>;
+    try {
+      outcome = await updateJournal({
+        environmentId,
+        input: {
+          threadId,
+          revision: journalRevision,
+          change: { action: "activateIdea", itemId, target },
+        },
+      });
+    } catch {
+      if (navigation.isFocused()) Dialog.alert(copy.saveError);
+      return false;
+    }
+    if (outcome._tag !== "Success") {
+      if (navigation.isFocused()) Dialog.alert(copy.saveError);
+      return false;
+    }
+    return true;
+  };
+  const openLibrary = (path?: string, kind?: "file" | "directory") => {
+    if (path) {
+      libraryRevealTokenRef.current += 1;
+      setLibraryReveal({
+        path,
+        ...(kind ? { kind } : {}),
+        token: libraryRevealTokenRef.current,
+      });
+      setOpenMemoryNonce(0);
+      show("library");
+      return;
+    }
+    setLibraryReveal(null);
+    show("library");
+  };
   const session: AssistantSession | null = workspace
     ? {
         threadRef,
@@ -447,7 +514,10 @@ function PersonalWorkspace({ header, children, screen }: Props) {
         museSupported,
         tasksSupported,
         openQuickSearch,
-        openLibrary: () => setTab("library"),
+        openLibrary,
+        ...(museSupported && screen.serverConfig?.pavraJournal === true && canUseJournal
+          ? { activateIdea }
+          : {}),
         ...(hasTracking
           ? {
               openGoal: (id: string) => {
@@ -679,6 +749,7 @@ function PersonalWorkspace({ header, children, screen }: Props) {
                   tasksSupported={tasksSupported && focused}
                   openPreferencesNonce={openPreferencesNonce}
                   openMemoryNonce={openMemoryNonce}
+                  libraryReveal={libraryReveal}
                 />
               </Animated.View>
             ) : null}

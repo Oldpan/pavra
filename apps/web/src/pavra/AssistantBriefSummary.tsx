@@ -1,4 +1,7 @@
-import { type BriefingView } from "@t3tools/client-runtime/pavra/journal";
+import {
+  resolveJournalItemPresentation,
+  type BriefingView,
+} from "@t3tools/client-runtime/pavra/journal";
 import { clipped } from "@t3tools/client-runtime/pavra/workspace";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { PavraTaskSummary } from "@t3tools/contracts/pavraAssistant";
@@ -16,6 +19,7 @@ import {
 import type { PavraWorkspace } from "@t3tools/contracts/pavraWorkspace";
 import { pavraBriefingCopy } from "@t3tools/shared/pavra/briefingCopy";
 import { pavraNewsUrl } from "@t3tools/shared/pavra/news";
+import { pavraProactiveCopy } from "@t3tools/shared/pavra/proactiveCopy";
 import { pavraWorkspaceCopy } from "@t3tools/shared/pavra/workspaceCopy";
 import { useGT, useMessages } from "gt-react";
 import { useState, useId } from "react";
@@ -377,7 +381,11 @@ export function AssistantBriefSummary({
         <ul id={highlightsId} hidden={!expanded} className="mt-1.5 m-0 list-none p-0">
           {summary.highlights.map((highlight) => {
             const { item } = highlight;
+            const pcopy = pavraProactiveCopy(m);
+            const presentation = resolveJournalItemPresentation(item, { pcopy, fallbackWhy: "" });
             const safeNewsUrl = item.source.kind === "news" ? pavraNewsUrl(item.source.url) : null;
+            const nonNavigableSynthetic =
+              presentation.syntheticSource && highlight.originTab !== tab;
             const rowContent = (
               <span className="flex min-w-0 flex-1 items-center gap-2">
                 {highlight.important ? (
@@ -395,7 +403,7 @@ export function AssistantBriefSummary({
                   dir="auto"
                   className="min-w-0 flex-1 text-sm leading-snug text-foreground wrap-anywhere line-clamp-2 @max-[18rem]:text-xs"
                 >
-                  {item.title}
+                  {presentation.title}
                 </span>
                 {safeNewsUrl && (
                   <ExternalLinkIcon
@@ -421,6 +429,8 @@ export function AssistantBriefSummary({
                   ) : (
                     <div className="flex w-full items-center py-1 text-start">{rowContent}</div>
                   )
+                ) : nonNavigableSynthetic ? (
+                  <div className="flex w-full items-center py-1 text-start">{rowContent}</div>
                 ) : (
                   <button
                     type="button"

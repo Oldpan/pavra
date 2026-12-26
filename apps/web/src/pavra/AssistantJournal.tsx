@@ -1,11 +1,13 @@
 import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   briefingForChat,
+  isSyntheticJournalMessageSource,
   journalDraft,
   journalEntries,
   journalGoal,
   journalItemToActivity,
   mergeFilteredFeedReorder,
+  resolveJournalItemPresentation,
 } from "@t3tools/client-runtime/pavra/journal";
 import {
   saveChange,
@@ -43,7 +45,7 @@ import {
   SlidersHorizontalIcon,
   XIcon,
 } from "lucide-react";
-import { useContext, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { TimelineRowTimestamp } from "~/components/chat/TimelineRowParts";
 import { Button } from "~/components/ui/button";
@@ -149,8 +151,31 @@ function AuthorizedJournalFeedPage({
 
   const briefing = journal?.briefing;
   const briefingEnabled = journal !== null && briefing !== undefined;
+  const museSupported = session.museSupported === true;
+  const museSupportedRef = useRef(museSupported);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keep latest Muse capability visible to asynchronous toast callbacks so downgrades cannot open Muse-only dialogs.
+  useEffect(() => {
+    museSupportedRef.current = museSupported;
+  }, [museSupported]);
+  const [prevMuseSupported, setPrevMuseSupported] = useState(museSupported);
+  if (prevMuseSupported !== museSupported) {
+    setPrevMuseSupported(museSupported);
+    if (!museSupported) {
+      setIdeaFeedbackTarget(null);
+      setIdeaFeedbackNote("");
+    }
+  }
+
+  const isMuseOnlyChange = (action: PavraJournalChange["action"]) =>
+    action === "feedReaction" ||
+    action === "deleteFeedItem" ||
+    action === "reorderFeed" ||
+    action === "ideaFeedback" ||
+    action === "activateIdea" ||
+    action === "resetIdeas";
 
   const submitUpdate = async (revision: string, change: PavraJournalChange) => {
+    if (isMuseOnlyChange(change.action) && !museSupported) return false;
     const latestProgress = registry.get(journalAtom);
     const latestJournal =
       latestProgress._tag === "Success" &&
@@ -231,7 +256,7 @@ function AuthorizedJournalFeedPage({
   };
 
   const toggleLove = async (itemId: string, love: boolean) => {
-    if (!journal || busy) return;
+    if (!journal || busy || !museSupported) return;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
       action: "feedReaction",
@@ -244,7 +269,7 @@ function AuthorizedJournalFeedPage({
   };
 
   const deleteFeedItem = async (itemId: string) => {
-    if (!journal || busy) return;
+    if (!journal || busy || !museSupported) return;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
       action: "deleteFeedItem",
@@ -256,7 +281,7 @@ function AuthorizedJournalFeedPage({
   };
 
   const moveFeedItem = async (itemId: string, direction: "up" | "down") => {
-    if (!journal || busy || session.museSupported !== true) return;
+    if (!journal || busy || !museSupported) return;
     const visibleIds = briefItems.map((row) => row.id);
     const idx = visibleIds.indexOf(itemId);
     const targetIdx = direction === "up" ? idx - 1 : idx + 1;
@@ -278,7 +303,7 @@ function AuthorizedJournalFeedPage({
   };
 
   const dismissIdeaImmediate = async (item: PavraJournalItem) => {
-    if (!journal || busy) return;
+    if (!journal || busy || !museSupported) return;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
       action: "ideaFeedback",
@@ -292,6 +317,7 @@ function AuthorizedJournalFeedPage({
         actionProps: {
           children: pcopy.giveFeedback,
           onClick: () => {
+            if (!sectionRef.current?.isConnected || !museSupportedRef.current) return;
             setIdeaFeedbackReason("not_relevant");
             setIdeaFeedbackNote("");
             setIdeaFeedbackTarget(item);
@@ -304,7 +330,7 @@ function AuthorizedJournalFeedPage({
   };
 
   const submitDetailedIdeaFeedback = async () => {
-    if (!journal || !ideaFeedbackTarget || busy) return;
+    if (!journal || !ideaFeedbackTarget || busy || !museSupported) return;
     const note = ideaFeedbackNote.trim();
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, {
@@ -322,20 +348,29 @@ function AuthorizedJournalFeedPage({
   };
 
   const activateIdea = async (item: PavraJournalItem, target: "chat" | "goal" | "space") => {
-    if (!journal || busy || session.museSupported !== true) return;
+    if (!journal || !museSupported) return;
+    if (session.activateIdea) {
+      await session.activateIdea(item.id, target, journal.revision);
+      return;
+    }
+    if (busy) return;
     setActionFailed(false);
-    const ok = await submitUpdate(journal.revision, {
-      action: "activateIdea",
-      itemId: item.id,
-      target,
+    const outcome = await updateJournal({
+      environmentId: session.threadRef.environmentId,
+      input: {
+        threadId: session.threadRef.threadId,
+        revision: journal.revision,
+        change: { action: "activateIdea", itemId: item.id, target },
+      },
     });
-    if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
-      setActionFailed(true);
+    if (outcome._tag !== "Success" && registry.get(permissionAtom)) {
+      if (sectionRef.current?.isConnected) setActionFailed(true);
+      else toastManager.add({ type: "error", title: copy.saveError });
     }
   };
 
   const resetIdeas = async () => {
-    if (!journal || busy) return;
+    if (!journal || busy || !museSupported) return;
     setActionFailed(false);
     const ok = await submitUpdate(journal.revision, { action: "resetIdeas" });
     if (!ok && sectionRef.current?.isConnected && registry.get(permissionAtom)) {
@@ -418,7 +453,11 @@ function AuthorizedJournalFeedPage({
 
   const selectHighlight = (highlight: BriefHighlight) => {
     if (highlight.originTab !== tab) {
-      if (highlight.item.source.kind !== "news") {
+      if (
+        highlight.item.source.kind !== "news" &&
+        highlight.item.origin !== "onboarding" &&
+        !isSyntheticJournalMessageSource(highlight.item.source)
+      ) {
         session.openSource(highlight.item.source, highlight.item.detail || highlight.item.title);
       }
       return;
@@ -728,7 +767,7 @@ function AuthorizedJournalFeedPage({
                   </>
                 )}
 
-                {ideaFeedbackTarget && (
+                {museSupported && ideaFeedbackTarget && (
                   <Dialog
                     open
                     onOpenChange={(open) => {
@@ -742,7 +781,12 @@ function AuthorizedJournalFeedPage({
                       <DialogPanel>
                         <div className="flex flex-col gap-3">
                           <p className="m-0 text-sm font-medium text-foreground">
-                            {ideaFeedbackTarget.title}
+                            {
+                              resolveJournalItemPresentation(ideaFeedbackTarget, {
+                                pcopy,
+                                fallbackWhy: "",
+                              }).title
+                            }
                           </p>
                           <div className="flex flex-col gap-1.5">
                             {(
@@ -868,11 +912,17 @@ export function JournalItemCard({
   const m = useMessages();
   const copy = pavraWorkspaceCopy(m);
   const jcopy = pavraJournalCopy(m);
+  const pcopy = pavraProactiveCopy(m);
   const taskCopy = pavraTaskCopy(m);
 
+  const presentation = resolveJournalItemPresentation(item, { pcopy, fallbackWhy: "" });
+  const displayItem: PavraJournalItem =
+    presentation.title === item.title && presentation.detail === item.detail
+      ? item
+      : { ...item, title: presentation.title, detail: presentation.detail };
   const isNews = item.source.kind === "news";
   const safeNewsUrl = item.source.kind === "news" ? pavraNewsUrl(item.source.url) : null;
-  const activity = journalItemToActivity(item, saved);
+  const activity = journalItemToActivity(displayItem, saved);
   const reasonLabel = jcopy[item.reason];
   const sourceLabel = journalSourceLabel(item, session.workspace, tasks, {
     savedExcerpt: copy.savedExcerpt,
@@ -886,22 +936,24 @@ export function JournalItemCard({
 
   const discuss = () => {
     if (session.draft) {
-      session.draft(journalDraft(copy.discussPrompt, item));
+      session.draft(journalDraft(copy.discussPrompt, displayItem));
     } else if (activity) {
       session.discuss(activity);
     }
   };
 
   const toggleSave = () => {
-    if (activity) void session.save(saveChange(activity.source, activity.text, saved));
+    if (activity && !presentation.syntheticSource) {
+      void session.save(saveChange(activity.source, activity.text, saved));
+    }
   };
 
-  const createGoal = () => session.edit(journalGoal(item, saved));
+  const createGoal = () => session.edit(journalGoal(displayItem, saved));
 
   const body = (
     <>
       <span dir="auto" className="block text-base leading-snug font-semibold wrap-anywhere">
-        {item.title}
+        {displayItem.title}
       </span>
       <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
         <span className="min-w-0 truncate font-medium text-foreground/80">{sourceLabel}</span>
@@ -916,7 +968,7 @@ export function JournalItemCard({
           />
         </span>
       </span>
-      {item.detail.trim() && (
+      {displayItem.detail.trim() && (
         <span
           dir="auto"
           className={cn(
@@ -924,7 +976,7 @@ export function JournalItemCard({
             ideas ? "line-clamp-4 text-muted-foreground" : "line-clamp-6 text-foreground/90",
           )}
         >
-          {item.detail}
+          {displayItem.detail}
         </span>
       )}
     </>
@@ -958,13 +1010,15 @@ export function JournalItemCard({
           ) : (
             <div className="w-full text-start wrap-anywhere">{body}</div>
           )
+        ) : presentation.syntheticSource ? (
+          <div className="w-full text-start wrap-anywhere">{body}</div>
         ) : (
           <button
             type="button"
             className="block w-full cursor-pointer rounded-lg text-start wrap-anywhere outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             onClick={() => {
               if (item.source.kind !== "news") {
-                session.openSource(item.source, item.detail || item.title);
+                session.openSource(item.source, displayItem.detail || displayItem.title);
               }
             }}
           >

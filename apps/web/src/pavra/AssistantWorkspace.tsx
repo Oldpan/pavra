@@ -161,6 +161,9 @@ function PersonalWorkspace({
   const progress = useAtomValue(atom);
   const retry = useAtomRefresh(atom);
   const update = useAtomCommand(projectEnvironment.pavraUpdateWorkspace, { reportFailure: false });
+  const updateJournal = useAtomCommand(projectEnvironment.pavraUpdateJournal, {
+    reportFailure: false,
+  });
   const canReadTasks = useAtomValue(
     projectEnvironment.pavraTaskDetails.permissionAtom(threadRef.environmentId),
   );
@@ -235,13 +238,20 @@ function PersonalWorkspace({
     currentSideChat.unread === true
       ? `${threadRef.threadId}:${currentSideChat.lastActivityAt ?? currentSideChat.updatedAt}`
       : isViewingMainChat && hostCaps.proactive
-        ? `${workspace.mainThreadId}:main:${mainActivityToken}:${workspace.mainUnreadCount ?? 0}`
+        ? `${workspace.mainThreadId}:main:${mainActivityToken}`
         : null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread chat seen on server ONLY when tab === "chat" and document is visible, committing marker after RPC succeeds.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Mark active unread chat seen on server ONLY when tab === "chat", document is visible, and window is focused, committing marker after RPC succeeds.
   useEffect(() => {
     if (!workspace || !currentSideChatSeenMarker) return;
+    let cancelled = false;
     const attemptMarkSeen = () => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (
+        typeof document !== "undefined" &&
+        (document.visibilityState !== "visible" ||
+          (typeof document.hasFocus === "function" && !document.hasFocus()))
+      ) {
+        return;
+      }
       if (
         lastMarkedSeenRef.current === currentSideChatSeenMarker ||
         markSeenInFlightRef.current === currentSideChatSeenMarker
@@ -264,7 +274,7 @@ function PersonalWorkspace({
         if (markSeenInFlightRef.current === currentSideChatSeenMarker) {
           markSeenInFlightRef.current = null;
         }
-        if (outcome._tag === "Success") {
+        if (!cancelled && outcome._tag === "Success") {
           lastMarkedSeenRef.current = currentSideChatSeenMarker;
         }
       });
@@ -272,7 +282,12 @@ function PersonalWorkspace({
     attemptMarkSeen();
     if (typeof document === "undefined") return;
     document.addEventListener("visibilitychange", attemptMarkSeen);
-    return () => document.removeEventListener("visibilitychange", attemptMarkSeen);
+    window.addEventListener("focus", attemptMarkSeen);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", attemptMarkSeen);
+      window.removeEventListener("focus", attemptMarkSeen);
+    };
   }, [
     currentSideChat,
     currentSideChatSeenMarker,
@@ -346,6 +361,50 @@ function PersonalWorkspace({
     setPageFocus({ target: "library-memory", token: focusTokenRef.current, threadKey });
     show("library");
   };
+  const openLibrary = (path?: string, kind?: "file" | "directory") => {
+    if (path) {
+      focusTokenRef.current += 1;
+      closeDrawer();
+      setActivityThread(null);
+      setGoalDetail(null);
+      setPageFocus({
+        target: "library-file",
+        path,
+        ...(kind ? { kind } : {}),
+        token: focusTokenRef.current,
+        threadKey,
+      });
+      show("library");
+      return;
+    }
+    showTab("library");
+  };
+  const activateIdea = async (
+    itemId: string,
+    target: "chat" | "goal" | "space",
+    journalRevision: string,
+  ): Promise<boolean> => {
+    if (
+      !hostCaps.muse ||
+      journalSupported !== true ||
+      !registry.get(projectEnvironment.pavraUpdateJournal.permissionAtom(threadRef.environmentId))
+    ) {
+      return false;
+    }
+    const outcome = await updateJournal({
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        revision: journalRevision,
+        change: { action: "activateIdea", itemId, target },
+      },
+    });
+    if (outcome._tag !== "Success") {
+      toastManager.add({ type: "error", title: copy.saveError });
+      return false;
+    }
+    return true;
+  };
   const save = async (change: PavraWorkspaceChange) => {
     if (!workspace) return false;
     const ok = await saveWorkspaceChange(
@@ -416,7 +475,8 @@ function PersonalWorkspace({
         memorySupported: hostCaps.memory,
         museSupported: hostCaps.muse,
         openQuickSearch: () => setQuickSearchOpen(true),
-        openLibrary: () => showTab("library"),
+        openLibrary,
+        ...(hostCaps.muse && journalSupported === true && canUseJournal ? { activateIdea } : {}),
         ...(hasTracking ? { openGoal } : {}),
         save,
         edit,

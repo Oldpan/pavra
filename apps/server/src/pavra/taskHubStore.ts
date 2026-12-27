@@ -21,7 +21,8 @@ import { withBindingHubLock } from "./memoryWriteCoordinator.ts";
 
 const uuid = Schema.String.check(Schema.isUUID());
 const MAX_BYTES = 1024 * 1024;
-const MAX_DELIVERED_NOTICES = 512;
+export const TASK_HUB_MAX_DELIVERED = 512;
+const MAX_DELIVERED_NOTICES = TASK_HUB_MAX_DELIVERED;
 const MAX_PENDING_NOTICES = 128;
 const MAX_HUB_SUMMARY_CHARS = 800;
 
@@ -171,19 +172,24 @@ export function taskHubStore(stateDir: string) {
     }
   };
 
-  const readUnlocked = async (bindingId: string): Promise<StoredTaskHubState> => {
+  const readUnlockedWithStatus = async (
+    bindingId: string,
+  ): Promise<{ readonly state: StoredTaskHubState; readonly exists: boolean }> => {
     const filePath = fileFor(bindingId);
     try {
       await ensureDirs(false);
       const raw = await readPrivateFile(filePath, { maxBytes: MAX_BYTES, privateMode: true });
       const parsed = decode(raw);
       if (parsed.bindingId !== bindingId) throw invalid();
-      return parsed;
+      return { state: parsed, exists: true };
     } catch (cause) {
-      if (isMissingFileError(cause)) return defaultHubState(bindingId);
+      if (isMissingFileError(cause)) return { state: defaultHubState(bindingId), exists: false };
       throw invalid();
     }
   };
+
+  const readUnlocked = async (bindingId: string): Promise<StoredTaskHubState> =>
+    (await readUnlockedWithStatus(bindingId)).state;
 
   const writeUnlocked = async (state: StoredTaskHubState): Promise<void> => {
     const filePath = fileFor(state.bindingId);
@@ -200,6 +206,11 @@ export function taskHubStore(stateDir: string) {
 
   const read = (bindingId: string): Promise<StoredTaskHubState> =>
     withBindingHubLock(stateDir, bindingId, () => readUnlocked(bindingId));
+
+  const readWithStatus = (
+    bindingId: string,
+  ): Promise<{ readonly state: StoredTaskHubState; readonly exists: boolean }> =>
+    withBindingHubLock(stateDir, bindingId, () => readUnlockedWithStatus(bindingId));
 
   const enqueuePending = (
     bindingId: string,
@@ -290,6 +301,7 @@ export function taskHubStore(stateDir: string) {
 
   return {
     read,
+    readWithStatus,
     enqueuePending,
     markDelivered,
     dropPending,

@@ -133,6 +133,7 @@ import {
   type StoredTaskHandoffState,
 } from "./taskHandoffStore.ts";
 import {
+  TASK_HUB_MAX_DELIVERED,
   buildHubEventKey,
   buildHubReceiptKey,
   compactHubText,
@@ -1323,6 +1324,12 @@ export const make = Effect.gen(function* () {
       catch: () => failed("Task hub state unavailable."),
     }).pipe(Effect.orElseSucceed(() => null));
 
+  const readHubStateWithStatus = (bindingId: string) =>
+    Effect.tryPromise({
+      try: () => hubStorage.readWithStatus(bindingId),
+      catch: () => failed("Task hub state unavailable."),
+    }).pipe(Effect.orElseSucceed(() => null));
+
   // Resolves registered non-deleted side chats belonging to `binding` without acquiring
   // PavraAssistant's write lock. Tracks `authoritative` so transient lookup failures never
   // cause pending hub briefings to be pruned erroneously.
@@ -1483,35 +1490,78 @@ export const make = Effect.gen(function* () {
     binding: Binding,
     row: Outbox,
     ledger: Ledger,
-  ): Effect.fn.Return<boolean> {
+  ): Effect.fn.Return<{ readonly ok: boolean; readonly pendingEventKey?: string }> {
     if (
       row.assistant === binding.threadId ||
       !isPavraSideChat(row.assistant) ||
       row.routine === true
     ) {
-      return true;
+      return { ok: true };
     }
-    if (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) return true;
+    if (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) return { ok: true };
     const event = resolveHubBriefingEvent({
       status: row.status,
       pendingAttention: row.pendingAttention,
     });
-    if (event !== "completed" && event !== "failed") return true;
+    if (event !== "completed" && event !== "failed") return { ok: true };
     const { sideChats, authoritative } = yield* resolveHubSideChats(binding, ledger);
     const originInfo = sideChats.get(row.assistant);
     if (!originInfo) {
       // Transient lookup failure -> defer; confirmed deletion -> no briefing needed.
-      return authoritative;
+      return { ok: authoritative };
     }
     const notice = buildPendingHubNoticeForRow(row, event, originInfo.title, yield* nowIso);
     const enqueued = yield* Effect.tryPromise({
       try: () => hubStorage.enqueuePending(binding.id, notice),
       catch: () => null,
     }).pipe(Effect.orElseSucceed(() => null));
-    return enqueued !== null && enqueued.accepted;
+    if (enqueued === null || !enqueued.accepted) return { ok: false };
+    const alreadyDelivered = enqueued.state.delivered.some(
+      (item) => item.eventKey === notice.eventKey,
+    );
+    return alreadyDelivered ? { ok: true } : { ok: true, pendingEventKey: notice.eventKey };
   });
 
-  const syncMainChatHubBriefings = Effect.fnUntraced(function* (binding: Binding, ledger: Ledger) {
+  const isPendingHubEntryStale = (
+    entry: PendingHubNotice,
+    liveRow: Outbox | undefined,
+    handoffState: StoredTaskHandoffState,
+  ): boolean => {
+    if (!liveRow) return true;
+    const currentTurnEventKey = buildHubEventKey({
+      taskId: liveRow.id,
+      activeRequestKey: liveRow.activeRequestKey,
+      turnSeq: liveRow.turnSeq,
+      event: entry.event,
+    });
+    const isCurrentTurn = entry.eventKey === currentTurnEventKey;
+    if (
+      liveRow.assistant !== entry.originChatId ||
+      liveRow.routine === true ||
+      (isCurrentTurn && liveRow.silentReturnKey !== undefined && isSilentReturnOutbox(liveRow)) ||
+      resolveEffectiveHandoffMode(handoffState, entry.taskId) === "silent"
+    ) {
+      return true;
+    }
+    if (entry.event === "waiting_approval" || entry.event === "waiting_input") {
+      const liveEvent = resolveHubBriefingEvent({
+        status: liveRow.status,
+        pendingAttention: liveRow.pendingAttention,
+      });
+      const liveEventKey = liveEvent
+        ? buildHubEventKey({
+            taskId: liveRow.id,
+            activeRequestKey: liveRow.activeRequestKey,
+            turnSeq: liveRow.turnSeq,
+            event: liveEvent,
+          })
+        : null;
+      return liveEvent !== entry.event || liveEventKey !== entry.eventKey;
+    }
+    return false;
+  };
+
+  const syncMainChatHubBriefings = Effect.fnUntraced(function* (binding: Binding) {
     const mainConv = yield* assistant
       .resolvePersonalConversation(binding.threadId)
       .pipe(Effect.result);
@@ -1528,11 +1578,13 @@ export const make = Effect.gen(function* () {
     const initialHub = yield* readHubState(binding.id);
     if (!handoffState || !initialHub) return;
     let hubState = initialHub;
-
-    const { sideChats, authoritative } = yield* resolveHubSideChats(binding, ledger);
+    // Load the live ledger AFTER resolving Main and hub state so an older paused tick never
+    // evaluates newly enqueued pending notices against a stale outbox snapshot.
+    const step1Ledger = yield* locked(load);
+    let { sideChats, authoritative } = yield* resolveHubSideChats(binding, step1Ledger);
 
     // 1. Enqueue live waiting_approval / waiting_input alerts for active non-deleted side chats.
-    for (const row of ledger.outbox) {
+    for (const row of step1Ledger.outbox) {
       if (row.assistant === binding.threadId || row.returned || terminal(row.status)) continue;
       if (!isPavraSideChat(row.assistant) || row.routine === true) continue;
       if (row.silentReturnKey !== undefined && isSilentReturnOutbox(row)) continue;
@@ -1587,58 +1639,50 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    if (hubState.pending.length === 0) return;
+    // Reload fresh ledger & handoff strictly AFTER the final hub snapshot so any task written
+    // while earlier steps awaited is guaranteed present before classifying pending entries.
+    const step3Ledger = yield* locked(load);
+    const step3Handoff = yield* readHandoffState(binding.id);
+    if (!step3Handoff) return;
+
+    const clearedHubEventKeys = new Set<string>();
+    const deliveredSet = new Set(hubState.delivered.map((item) => item.eventKey));
+    for (const row of step3Ledger.outbox) {
+      if (row.pendingHubEventKey !== undefined && deliveredSet.has(row.pendingHubEventKey)) {
+        clearedHubEventKeys.add(row.pendingHubEventKey);
+      }
+    }
+
+    if (hubState.pending.some((entry) => !sideChats.has(entry.originChatId))) {
+      const refreshed = yield* resolveHubSideChats(binding, step3Ledger);
+      sideChats = refreshed.sideChats;
+      authoritative = refreshed.authoritative;
+    }
 
     // 3. Deliver each eligible pending hub briefing idempotently to Main Chat, dropping obsolete
     // waiting alerts (including superseded earlier turns) or muted/retired notices without spam.
-    const stalePending = new Set<string>();
-    const outboxById = new Map(ledger.outbox.map((row) => [row.id, row] as const));
+    const staleCandidates: PendingHubNotice[] = [];
+    const outboxById = new Map(step3Ledger.outbox.map((row) => [row.id, row] as const));
     for (const entry of hubState.pending) {
       const originInfo = sideChats.get(entry.originChatId);
       if (!originInfo || originInfo.archived) continue;
       const liveRow = outboxById.get(entry.taskId);
-      if (!liveRow) {
-        stalePending.add(entry.eventKey);
+      if (isPendingHubEntryStale(entry, liveRow, step3Handoff)) {
+        staleCandidates.push(entry);
         continue;
       }
-      const currentTurnEventKey = buildHubEventKey({
-        taskId: liveRow.id,
-        activeRequestKey: liveRow.activeRequestKey,
-        turnSeq: liveRow.turnSeq,
-        event: entry.event,
-      });
-      const isCurrentTurn = entry.eventKey === currentTurnEventKey;
-      if (
-        liveRow.assistant !== entry.originChatId ||
-        liveRow.routine === true ||
-        (isCurrentTurn && liveRow.silentReturnKey !== undefined && isSilentReturnOutbox(liveRow)) ||
-        resolveEffectiveHandoffMode(handoffState, entry.taskId) === "silent"
-      ) {
-        stalePending.add(entry.eventKey);
-        continue;
-      }
-      if (entry.event === "waiting_approval" || entry.event === "waiting_input") {
-        const liveEvent = resolveHubBriefingEvent({
-          status: liveRow.status,
-          pendingAttention: liveRow.pendingAttention,
-        });
-        const liveEventKey = liveEvent
-          ? buildHubEventKey({
-              taskId: liveRow.id,
-              activeRequestKey: liveRow.activeRequestKey,
-              turnSeq: liveRow.turnSeq,
-              event: liveEvent,
-            })
-          : null;
-        if (liveEvent !== entry.event || liveEventKey !== entry.eventKey) {
-          stalePending.add(entry.eventKey);
-          continue;
-        }
-      } else {
+      if (!liveRow) continue;
+      if (entry.event === "completed" || entry.event === "failed") {
         // Hold completion/failure briefings for the current turn until the originating side chat
         // has closed its own delivery/buffering step so crashes never post prematurely to Main.
         // Earlier turns whose follow-up already started have already settled `returned: true`.
-        if (isCurrentTurn && !liveRow.returned) continue;
+        const currentTurnEventKey = buildHubEventKey({
+          taskId: liveRow.id,
+          activeRequestKey: liveRow.activeRequestKey,
+          turnSeq: liveRow.turnSeq,
+          event: entry.event,
+        });
+        if (entry.eventKey === currentTurnEventKey && !liveRow.returned) continue;
       }
       // Re-verify Main Chat FIRST and originating side chat SECOND so deleting the origin during
       // Main authorization is always observed before queuing a hub briefing.
@@ -1676,7 +1720,7 @@ export const make = Effect.gen(function* () {
       );
       if (Result.isFailure(tellResult)) continue;
       const deliveredAt = yield* nowIso;
-      yield* Effect.tryPromise({
+      const marked = yield* Effect.tryPromise({
         try: () =>
           hubStorage.markDelivered(binding.id, {
             eventKey: entry.eventKey,
@@ -1686,16 +1730,57 @@ export const make = Effect.gen(function* () {
             deliveredAt,
           }),
         catch: () => null,
-      }).pipe(Effect.ignore);
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (marked !== null) {
+        clearedHubEventKeys.add(entry.eventKey);
+      }
       if (assistant.notifyChatActivity) {
         yield* assistant.notifyChatActivity(binding.threadId).pipe(Effect.ignore);
       }
     }
-    if (stalePending.size > 0) {
-      yield* Effect.tryPromise({
-        try: () => hubStorage.dropPending(binding.id, stalePending),
-        catch: () => null,
-      }).pipe(Effect.ignore);
+    if (staleCandidates.length > 0) {
+      // Re-verify every stale candidate against a fresh ledger & handoff snapshot immediately
+      // before dropping so concurrent task creation or mode changes are never discarded.
+      const confirmLedger = yield* locked(load);
+      const confirmHandoff = yield* readHandoffState(binding.id);
+      if (confirmHandoff) {
+        const confirmById = new Map(confirmLedger.outbox.map((row) => [row.id, row] as const));
+        const confirmedStale = new Set<string>();
+        for (const candidate of staleCandidates) {
+          if (
+            isPendingHubEntryStale(candidate, confirmById.get(candidate.taskId), confirmHandoff)
+          ) {
+            confirmedStale.add(candidate.eventKey);
+          }
+        }
+        if (confirmedStale.size > 0) {
+          const dropped = yield* Effect.tryPromise({
+            try: () => hubStorage.dropPending(binding.id, confirmedStale),
+            catch: () => null,
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (dropped !== null) {
+            for (const eventKey of confirmedStale) {
+              clearedHubEventKeys.add(eventKey);
+            }
+          }
+        }
+      }
+    }
+    if (clearedHubEventKeys.size > 0) {
+      yield* locked(
+        Effect.gen(function* () {
+          const latest = yield* load;
+          for (const row of latest.outbox) {
+            if (
+              row.pendingHubEventKey !== undefined &&
+              clearedHubEventKeys.has(row.pendingHubEventKey)
+            ) {
+              const { pendingHubEventKey: _cleared, ...rest } = row;
+              yield* putOutbox(rest, false);
+            }
+          }
+        }),
+      ).pipe(Effect.ignore);
     }
   });
 
@@ -1720,14 +1805,23 @@ export const make = Effect.gen(function* () {
     });
     for (const row of unreturnedBuffered) {
       const resultKey = personalTurnDeliveryKey(row.id, row.activeRequestKey, row.turnSeq);
+      let pendingHubEventKey: string | undefined;
       if (resolveEffectiveHandoffMode(state, row.id) !== "silent") {
-        const hubOk = yield* enqueueMainChatHubCompletion(binding, row, ledger);
-        if (!hubOk) {
+        const hubRes = yield* enqueueMainChatHubCompletion(binding, row, ledger);
+        if (!hubRes.ok) {
           blockedResultKeys.add(resultKey);
           continue;
         }
+        pendingHubEventKey = hubRes.pendingEventKey;
       }
-      yield* putOutbox({ ...row, returned: true }, false);
+      yield* putOutbox(
+        {
+          ...row,
+          returned: true,
+          ...(pendingHubEventKey !== undefined ? { pendingHubEventKey } : {}),
+        },
+        false,
+      );
       if (row.activeRequestKey !== undefined) {
         yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
       }
@@ -1851,11 +1945,20 @@ export const make = Effect.gen(function* () {
     // before a crash prior to marking ledger.returned, ensure hub intent is persisted first,
     // then reconcile without re-delivering individually.
     if (handoffState && isResultKeyBufferedOrInFlight(handoffState, resultKey)) {
+      let pendingHubEventKey: string | undefined;
       if (mode !== "silent" && Option.isSome(binding)) {
-        const hubOk = yield* enqueueMainChatHubCompletion(binding.value, row, ledger);
-        if (!hubOk) return;
+        const hubRes = yield* enqueueMainChatHubCompletion(binding.value, row, ledger);
+        if (!hubRes.ok) return;
+        pendingHubEventKey = hubRes.pendingEventKey;
       }
-      yield* putOutbox({ ...row, returned: true }, false);
+      yield* putOutbox(
+        {
+          ...row,
+          returned: true,
+          ...(pendingHubEventKey !== undefined ? { pendingHubEventKey } : {}),
+        },
+        false,
+      );
       if (row.activeRequestKey !== undefined) {
         yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
       }
@@ -1876,9 +1979,11 @@ export const make = Effect.gen(function* () {
     // Persist the Main Chat hub completion intent BEFORE delivering/buffering or marking
     // returned:true so crashes, transient hub disk failures, or pending backpressure defer
     // cleanly without losing the briefing or duplicating side-chat notifications.
+    let pendingHubEventKey: string | undefined;
     if (Option.isSome(binding)) {
-      const hubOk = yield* enqueueMainChatHubCompletion(binding.value, row, ledger);
-      if (!hubOk) return;
+      const hubRes = yield* enqueueMainChatHubCompletion(binding.value, row, ledger);
+      if (!hubRes.ok) return;
+      pendingHubEventKey = hubRes.pendingEventKey;
     }
 
     if (mode === "batch" && Option.isSome(binding) && handoffState) {
@@ -1918,7 +2023,14 @@ export const make = Effect.gen(function* () {
         }).pipe(Effect.orElseSucceed(() => null));
         if (nextState) {
           cachedHandoffState = nextState;
-          const updatedRow = yield* putOutbox({ ...row, returned: true }, false);
+          const updatedRow = yield* putOutbox(
+            {
+              ...row,
+              returned: true,
+              ...(pendingHubEventKey !== undefined ? { pendingHubEventKey } : {}),
+            },
+            false,
+          );
           if (row.activeRequestKey !== undefined) {
             yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(
               Effect.ignore,
@@ -1957,7 +2069,14 @@ export const make = Effect.gen(function* () {
       resultKey,
       preamble + stringify(view(row, machineNames)),
     );
-    yield* putOutbox({ ...row, returned: true }, false);
+    yield* putOutbox(
+      {
+        ...row,
+        returned: true,
+        ...(pendingHubEventKey !== undefined ? { pendingHubEventKey } : {}),
+      },
+      false,
+    );
     if (row.activeRequestKey !== undefined) {
       yield* deleteRoomWorkerDeliveryReceipt(row.activeRequestKey, row.id).pipe(Effect.ignore);
     }
@@ -4022,7 +4141,7 @@ export const make = Effect.gen(function* () {
                         task.routine === true ||
                         task.silentReturnKey !== undefined ||
                         task.activeRequestKey === sendKey ||
-                        task.pendingSendKey !== undefined ||
+                        (task.pendingSendKey !== undefined && task.pendingSendKey !== sendKey) ||
                         isDirectSendInFlight(task.id) ||
                         isRemoteCancelInFlight(task.id)
                       ) {
@@ -4269,12 +4388,13 @@ export const make = Effect.gen(function* () {
                         );
                       }
                       if (resolveEffectiveHandoffMode(handoffState, task.id) !== "silent") {
-                        const hubState = yield* readHubState(liveCaller.binding.id);
-                        if (!hubState) {
+                        const hubResult = yield* readHubStateWithStatus(liveCaller.binding.id);
+                        if (!hubResult) {
                           return yield* failed(
                             "Main chat briefing storage is temporarily unavailable. Try again shortly.",
                           );
                         }
+                        const { state: hubState, exists: hubExists } = hubResult;
                         const hasPendingCompletionBriefing = hubState.pending.some(
                           (entry) =>
                             entry.taskId === task.id &&
@@ -4286,12 +4406,29 @@ export const make = Effect.gen(function* () {
                             return {
                               kind: "flush_hub" as const,
                               binding: liveCaller.binding,
-                              ledger,
                             };
                           }
                           return yield* failed(
                             "Previous task briefing to Main Chat is still pending delivery. Try again shortly.",
                           );
+                        }
+                        if (task.pendingHubEventKey !== undefined) {
+                          const deliveredInHub =
+                            hubExists &&
+                            hubState.delivered.some(
+                              (entry) => entry.eventKey === task.pendingHubEventKey,
+                            );
+                          if (deliveredInHub) {
+                            const { pendingHubEventKey: _clearedHubKey, ...rest } = task;
+                            task = yield* putOutbox(rest, false);
+                          } else if (
+                            !hubExists ||
+                            hubState.delivered.length < TASK_HUB_MAX_DELIVERED
+                          ) {
+                            return yield* failed(
+                              "Main chat briefing storage is temporarily unavailable. Try again shortly.",
+                            );
+                          }
                         }
                       }
                     }
@@ -4335,7 +4472,7 @@ export const make = Effect.gen(function* () {
               );
 
               if (target.kind === "flush_hub") {
-                yield* syncMainChatHubBriefings(target.binding, target.ledger).pipe(Effect.ignore);
+                yield* syncMainChatHubBriefings(target.binding).pipe(Effect.ignore);
                 continue;
               }
 
@@ -4545,6 +4682,7 @@ export const make = Effect.gen(function* () {
                     pendingSendKey: _existingPendingKey,
                     pendingSendMinGeneration: _existingPendingMinGen,
                     silentReturnKey: _clearedSilentReturnKey,
+                    pendingHubEventKey: _clearedHubKey,
                     ...rest
                   } = current;
                   const wasReturned = current.returned || terminal(current.status);
@@ -5810,7 +5948,7 @@ export const make = Effect.gen(function* () {
               current.pendingSendKey === startPendingSendKey &&
               !wasDirectSendInFlightBeforePoll &&
               !isDirectSendInFlight(id) &&
-              terminal(reply.status) &&
+              (terminal(reply.status) || !terminal(current.status)) &&
               reply.activeRequestKey !== current.pendingSendKey &&
               (reply.activeRequestKey !== undefined ||
                 current.pendingSendMinGeneration === undefined ||
@@ -5865,6 +6003,7 @@ export const make = Effect.gen(function* () {
                 pendingSendKey: _oldPendingKey,
                 pendingSendMinGeneration: _oldPendingMinGen,
                 silentReturnKey: _oldSilentKey,
+                pendingHubEventKey: _oldPendingHubKey,
                 ...rest
               } = current;
               const bumpTurnSeq =
@@ -5876,6 +6015,9 @@ export const make = Effect.gen(function* () {
                   : currentGen);
               const saved = yield* putOutbox({
                 ...rest,
+                ...(!adoptedNewerGeneration && current.pendingHubEventKey !== undefined
+                  ? { pendingHubEventKey: current.pendingHubEventKey }
+                  : {}),
                 ...(keepSilentKey ? { silentReturnKey: current.silentReturnKey } : {}),
                 ...(!clearPending && current.pendingSendKey !== undefined
                   ? {
@@ -6310,7 +6452,7 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      yield* syncMainChatHubBriefings(personalBinding.value, afterSync).pipe(Effect.ignore);
+      yield* syncMainChatHubBriefings(personalBinding.value).pipe(Effect.ignore);
     }
   }).pipe(Effect.ignore);
 

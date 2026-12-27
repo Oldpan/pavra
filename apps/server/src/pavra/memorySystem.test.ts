@@ -3557,4 +3557,225 @@ describe("Pavra Phase 3 Memory System", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
+
+  it.effect(
+    "Astra Round 6 regressions: late archival during async clock lookup or pre-query-embed suppresses outbound requests, and archived fallback scores full own-chat corpus past 30 higher-ranked shared docs",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "pavra-mem-r6-" });
+          const home = assistantHome(stateDir, "personal");
+          const binding = yield* Effect.promise(home.initialize);
+          const wsStore = assistantWorkspaceStore(stateDir);
+          const store = memoryVersionStore(stateDir);
+          const sideA = sideChatThreadId("aaaaaaaa-6666-4aaa-8aaa-aaaaaaaaaaaa");
+          yield* Effect.promise(async () => {
+            await sideChatHome(stateDir, binding, sideA, true);
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              revision: 1,
+              chats: [
+                ...ws.chats,
+                {
+                  threadId: sideA,
+                  title: "Side A R6",
+                  spaceId: null,
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                  archived: false,
+                },
+              ],
+            });
+            const convA = await conversationFile(stateDir, binding, sideA).read();
+            await conversationFile(stateDir, binding, sideA).write({
+              ...convA,
+              sequence: 1,
+              notes: [
+                {
+                  id: "e".repeat(64),
+                  summary: "Confidential side note mentioning cobalt-signal-99 once.",
+                  source: { kind: "message", threadId: sideA, messageId: "r6-note-1" },
+                  updatedAt: "2026-12-25T00:00:00.000Z",
+                },
+              ],
+            });
+            // Seed 30 higher-ranked shared home notes so all 24 rerank slots fill with shared docs!
+            const notesDir = NodePath.join(home.directory(binding), "notes");
+            await NodeFSP.mkdir(notesDir, { recursive: true, mode: 0o700 });
+            for (let i = 1; i <= 30; i += 1) {
+              await NodeFSP.writeFile(
+                NodePath.join(notesDir, `shared-${String(i).padStart(2, "0")}.md`),
+                `Shared doc ${i}: cobalt-signal-99 cobalt-signal-99 cobalt-signal-99 high rank.\n`,
+                { mode: 0o600 },
+              );
+            }
+            await store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              configRevision: 1,
+              embedding: { enabled: false, baseUrl: "", model: "" },
+              rerank: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:19997/v1",
+                model: "test-rerank",
+              },
+              degradedToLexical: false,
+            });
+          });
+
+          // 1a. Archiving via resolver DURING the final async clock lookup before rerank MUST
+          //     suppress outbound fetchRerank AND still return own private_note past 30 shared docs!
+          let rerankCalls = 0;
+          let clockCalls = 0;
+          let resolverArchived = false;
+          const clockResolverArch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "cobalt-signal-99",
+              getNowMs: async () => {
+                clockCalls += 1;
+                // Call 1 = search start, Call 2 = preAuth, Call 3 = preRerankLive.
+                if (clockCalls >= 3) resolverArchived = true;
+                return Date.parse("2026-12-25T01:00:00.000Z");
+              },
+              resolveSideThreadState: async () => (resolverArchived ? "archived" : "active"),
+              fetchImpl: (async () => {
+                rerankCalls += 1;
+                throw new Error("should not dispatch outbound rerank after clock-time archival");
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(rerankCalls).toBe(0);
+          expect(clockResolverArch.results.some((r) => r.sourceKind === "private_note")).toBe(true);
+          expect(clockResolverArch.results.every((r) => r.sourceKind === "private_note")).toBe(
+            true,
+          );
+
+          // 1b. Archiving via persisted workspace DURING the final async clock lookup MUST ALSO
+          //     suppress outbound fetchRerank AND return own private_note past 30 shared docs!
+          rerankCalls = 0;
+          clockCalls = 0;
+          const clockWorkspaceArch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "cobalt-signal-99",
+              getNowMs: async () => {
+                clockCalls += 1;
+                if (clockCalls === 3) {
+                  const ws = await wsStore.read(binding);
+                  await wsStore.write(binding, {
+                    ...ws,
+                    chats: ws.chats.map((c) =>
+                      c.threadId === sideA ? { ...c, archived: true } : c,
+                    ),
+                  });
+                }
+                return Date.parse("2026-12-25T01:00:00.000Z");
+              },
+              fetchImpl: (async () => {
+                rerankCalls += 1;
+                throw new Error(
+                  "should not dispatch outbound rerank after workspace clock-time archival",
+                );
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(rerankCalls).toBe(0);
+          expect(clockWorkspaceArch.results.some((r) => r.sourceKind === "private_note")).toBe(
+            true,
+          );
+          expect(clockWorkspaceArch.results.every((r) => r.sourceKind === "private_note")).toBe(
+            true,
+          );
+
+          // Restore sideA active in workspace for post-rerank archival & embedding checks.
+          yield* Effect.promise(async () => {
+            const ws = await wsStore.read(binding);
+            await wsStore.write(binding, {
+              ...ws,
+              chats: ws.chats.map((c) => (c.threadId === sideA ? { ...c, archived: false } : c)),
+            });
+          });
+
+          // 2. Archiving DURING `fetchRerank` (so `finalLive` observes archived after top-24 shared
+          //    docs were reranked) MUST still return the own private_note from the full corpus!
+          let postRerankArchived = false;
+          const archDuringRerank = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "cobalt-signal-99",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              resolveSideThreadState: async () => (postRerankArchived ? "archived" : "active"),
+              fetchImpl: (async (_url, init) => {
+                postRerankArchived = true;
+                const body = JSON.parse(String(init?.body ?? "{}")) as {
+                  readonly documents?: readonly string[];
+                };
+                const count = body.documents?.length ?? 0;
+                return new Response(
+                  JSON.stringify({
+                    results: Array.from({ length: count }, (_, index) => ({
+                      index,
+                      relevance_score: 0.9 - index * 0.01,
+                    })),
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(postRerankArchived).toBe(true);
+          expect(archDuringRerank.results.some((r) => r.sourceKind === "private_note")).toBe(true);
+          expect(archDuringRerank.results.every((r) => r.sourceKind === "private_note")).toBe(true);
+
+          // 3. Embedding search where caller archives during clock lookup right before query
+          //    embedding MUST suppress outbound fetchEmbeddings and return own private_note!
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              configRevision: 2,
+              embedding: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:19996/v1",
+                model: "test-embed",
+              },
+              rerank: { enabled: false, baseUrl: "", model: "" },
+              degradedToLexical: false,
+            }),
+          );
+          let embedCalls = 0;
+          let embedClockCalls = 0;
+          let embedArchived = false;
+          const embedClockArch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "cobalt-signal-99",
+              getNowMs: async () => {
+                embedClockCalls += 1;
+                if (embedClockCalls >= 3) embedArchived = true;
+                return Date.parse("2026-12-25T01:00:00.000Z");
+              },
+              resolveSideThreadState: async () => (embedArchived ? "archived" : "active"),
+              fetchImpl: (async () => {
+                embedCalls += 1;
+                throw new Error("should not dispatch outbound embed after clock-time archival");
+              }) as RetrievalFetch,
+            }),
+          );
+          expect(embedCalls).toBe(0);
+          expect(embedClockArch.results.some((r) => r.sourceKind === "private_note")).toBe(true);
+          expect(embedClockArch.results.every((r) => r.sourceKind === "private_note")).toBe(true);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
 });

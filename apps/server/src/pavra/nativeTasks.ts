@@ -643,11 +643,14 @@ export const makeNativeTasks = Effect.gen(function* () {
       if (currentRun(runs, message(requestKey))) return { settledBeforeSend: false as const };
       return yield* denied("The previous follow-up delivery cannot be confirmed.");
     }
-    if (options?.requireNonTerminal === true && shell.archivedAt !== null) {
-      const { runs: postUnarchiveRuns } = yield* threads.getThreadRecords(record.threadId, [
-        "runs",
-      ]);
-      const postActiveRun = currentRun(postUnarchiveRuns, message(record.activeRequestKey));
+    if (options?.requireNonTerminal === true) {
+      const { runs: postReceiptRuns } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
+      const postActiveRun = currentRun(postReceiptRuns, message(record.activeRequestKey));
+      if (postActiveRun?.status === "waiting") {
+        return yield* badRequest(
+          "This worker is waiting for approval or input. Respond in the worker thread or cancel it before sending a follow-up.",
+        );
+      }
       if (isTerminalRun(postActiveRun?.status)) {
         return { settledBeforeSend: true as const };
       }

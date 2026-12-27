@@ -255,6 +255,7 @@ interface HarnessOptions {
   readonly onResolvePersonalConversation?: (threadId: ThreadId) => Effect.Effect<void>;
   readonly onActiveSideChats?: () => Effect.Effect<void>;
   readonly onGetProject?: (projectId: ProjectId) => Effect.Effect<void>;
+  readonly onHasReceipt?: (commandId: CommandId) => Effect.Effect<void>;
   readonly onGetThreadProjection?: (
     threadId: ThreadId,
   ) => Effect.Effect<void, OrchestrationDispatchCommandError>;
@@ -557,7 +558,13 @@ const makeHarness = Effect.fn("PavraTaskEngineTest.makeHarness")(function* (
   };
 
   const threadService = {
-    hasReceipt: (commandId: CommandId) => Effect.sync(() => receipts.has(commandId)),
+    hasReceipt: (commandId: CommandId) =>
+      Effect.gen(function* () {
+        if (options.onHasReceipt) {
+          yield* options.onHasReceipt(commandId);
+        }
+        return receipts.has(commandId);
+      }),
     getThreadShell: (threadId: ThreadId) =>
       Effect.sync(() => {
         const thread = threadMap.get(threadId);
@@ -13344,6 +13351,504 @@ it.effect(
           text: "Legacy 2.17 turn 2",
         });
         expect(legacyDirectSendCount).toBe(1);
+      }),
+    ),
+);
+
+it.effect(
+  "Astra Round 6 regressions: completion during hasReceipt (local & remote), paused older hub sync preserves newer completion, temporarily moved task-hub directory blocks premature turn 2, and current-member retries after transient/lost guarded send succeed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProj = ProjectId.make("proj-spark-r6");
+        const macProj = ProjectId.make("proj-mac-r6");
+        const macSecret = "b6".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac Studio R6", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac Studio R6",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+
+        let localHasReceiptHook: ((commandId: CommandId) => void) | null = null;
+        let memberHasReceiptHook: ((commandId: CommandId) => void) | null = null;
+        let failMemberProjection = false;
+        let failMainTell = false;
+        let mainThreadId: ThreadId | null = null;
+        let onResolveMainHook: (() => Effect.Effect<void>) | null = null;
+        let dropNextRemoteDirectSend = false;
+
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac App R6",
+              workspaceRoot: "/tmp/mac-r6",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          onHasReceipt: (cmdId) =>
+            Effect.sync(() => {
+              memberHasReceiptHook?.(cmdId);
+            }),
+          onGetThreadProjection: () =>
+            failMemberProjection
+              ? Effect.fail(
+                  new OrchestrationDispatchCommandError({
+                    message: "Member transient projection failure",
+                  }),
+                )
+              : Effect.void,
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark App R6",
+              workspaceRoot: "/tmp/spark-r6",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          onHasReceipt: (cmdId) =>
+            Effect.sync(() => {
+              localHasReceiptHook?.(cmdId);
+            }),
+          onResolvePersonalConversation: (tid) =>
+            tid === mainThreadId && onResolveMainHook ? onResolveMainHook() : Effect.void,
+          onSendToThread: ({ threadId }) =>
+            failMainTell && threadId === mainThreadId
+              ? Effect.fail(
+                  new OrchestrationDispatchCommandError({
+                    message: "Main temporarily offline",
+                  }),
+                )
+              : Effect.void,
+          peerSender: (_peer, body) => {
+            const parsed = decodeJson(body) as { readonly action?: string };
+            if (dropNextRemoteDirectSend && parsed.action === "directSend") {
+              dropNextRemoteDirectSend = false;
+              return Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: "Simulated transport drop during directSend.",
+                }),
+              );
+            }
+            return member.engine.receive(body);
+          },
+        });
+        const personal = coordinator.personalBinding!;
+        mainThreadId = personal.threadId;
+        const hubDir = NodePath.join(coordinator.serverConfig.stateDir, "pavra", "task-hub");
+        const movedHubDir = NodePath.join(
+          coordinator.serverConfig.stateDir,
+          "pavra",
+          "task-hub.moved",
+        );
+
+        // 1a. Unarchived LOCAL worker: completing turn 1 DURING `hasReceipt` preserves turn 1!
+        const side1 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-6666-4111-8111-111111111111`,
+        );
+        coordinator.registerSideChat(
+          side1,
+          ProjectId.make(`pavra-home-side-${personal.id}-11116666`),
+          { title: "Local hasReceipt Race" },
+        );
+        const t1 = decodeJson(
+          (yield* coordinator.engine.run(side1, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "local-receipt-w",
+            requestId: "r6-loc-1",
+            text: "Local receipt turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        let localCompletedDuringReceipt = false;
+        localHasReceiptHook = () => {
+          if (!localCompletedDuringReceipt) {
+            localCompletedDuringReceipt = true;
+            coordinator.setRunStatus(
+              ThreadId.make("pavra-worker-" + t1.taskId),
+              taskKey("direct-start", t1.taskId),
+              "completed",
+              "Local turn 1 settled during hasReceipt",
+            );
+          }
+        };
+        yield* coordinator.engine.run(side1, {
+          action: "send",
+          taskId: t1.taskId,
+          requestId: "r6-loc-2",
+          text: "Local receipt turn 2",
+        });
+        localHasReceiptHook = null;
+        expect(localCompletedDuringReceipt).toBe(true);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === side1 && m.text.includes("Local turn 1 settled during hasReceipt"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Local turn 1 settled during hasReceipt"),
+          ),
+        ).toHaveLength(1);
+
+        // 1b. Unarchived REMOTE worker: completing turn 1 DURING member's `hasReceipt` preserves turn 1!
+        const side2 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-6666-4222-8222-222222222222`,
+        );
+        coordinator.registerSideChat(
+          side2,
+          ProjectId.make(`pavra-home-side-${personal.id}-22226666`),
+          { title: "Remote hasReceipt Race" },
+        );
+        const t2 = decodeJson(
+          (yield* coordinator.engine.run(side2, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "remote-receipt-w",
+            requestId: "r6-rem-1",
+            text: "Remote receipt turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        let remoteCompletedDuringReceipt = false;
+        memberHasReceiptHook = () => {
+          if (!remoteCompletedDuringReceipt) {
+            remoteCompletedDuringReceipt = true;
+            member.setRunStatus(
+              ThreadId.make("pavra-worker-" + t2.taskId),
+              taskKey("direct-start", t2.taskId),
+              "completed",
+              "Remote turn 1 settled during hasReceipt",
+            );
+          }
+        };
+        yield* coordinator.engine.run(side2, {
+          action: "send",
+          taskId: t2.taskId,
+          requestId: "r6-rem-2",
+          text: "Remote receipt turn 2",
+        });
+        memberHasReceiptHook = null;
+        expect(remoteCompletedDuringReceipt).toBe(true);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === side2 && m.text.includes("Remote turn 1 settled during hasReceipt"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Remote turn 1 settled during hasReceipt"),
+          ),
+        ).toHaveLength(1);
+
+        // 2. Paused older `syncMainChatHubBriefings` tick MUST NOT drop a newly completed task's
+        //    pending hub notice when resuming!
+        const pauseStarted = yield* Deferred.make<void>();
+        const releaseOlderTick = yield* Deferred.make<void>();
+        let pausedOnce = false;
+        onResolveMainHook = () => {
+          if (!pausedOnce) {
+            pausedOnce = true;
+            return Deferred.succeed(pauseStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseOlderTick)),
+            );
+          }
+          return Effect.void;
+        };
+        const olderTickFiber = yield* Effect.forkScoped(coordinator.engine.tick);
+        yield* Deferred.await(pauseStarted);
+        onResolveMainHook = null;
+
+        // Dispatch & complete a brand-new task while the older tick is paused, with Main offline.
+        const side3 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}33333333-6666-4333-8333-333333333333`,
+        );
+        coordinator.registerSideChat(
+          side3,
+          ProjectId.make(`pavra-home-side-${personal.id}-33336666`),
+          { title: "Concurrent Sync Newer Task" },
+        );
+        const t3 = decodeJson(
+          (yield* coordinator.engine.run(side3, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "newer-sync-w",
+            requestId: "r6-sync-1",
+            text: "Newer task turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t3.taskId),
+          taskKey("direct-start", t3.taskId),
+          "completed",
+          "Newer task turn 1 must survive older tick",
+        );
+        failMainTell = true;
+        yield* coordinator.engine.tick;
+        // Resume the older tick whose earlier snapshot lacked `t3`.
+        yield* Deferred.succeed(releaseOlderTick, undefined);
+        yield* Fiber.join(olderTickFiber);
+
+        // Turn 2 MUST STILL be blocked while Main is offline (pending notice was NOT dropped)!
+        const blockedAfterOlderTick = yield* coordinator.engine
+          .run(side3, {
+            action: "send",
+            taskId: t3.taskId,
+            requestId: "r6-sync-2",
+            text: "Newer task turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(blockedAfterOlderTick)).toBe(true);
+        expect(coordinator.sentMessages.some((m) => m.text.includes("Newer task turn 2"))).toBe(
+          false,
+        );
+
+        // Restore Main -> recovery delivers turn 1 to Main BEFORE turn 2!
+        failMainTell = false;
+        yield* coordinator.engine.run(side3, {
+          action: "send",
+          taskId: t3.taskId,
+          requestId: "r6-sync-2",
+          text: "Newer task turn 2",
+        });
+        const t3MainIdx = coordinator.sentMessages.findIndex(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("Newer task turn 1 must survive older tick"),
+        );
+        const t3Turn2Idx = coordinator.sentMessages.findIndex((m) =>
+          m.text.includes("Newer task turn 2"),
+        );
+        expect(t3MainIdx).toBeGreaterThanOrEqual(0);
+        expect(t3Turn2Idx).toBeGreaterThan(t3MainIdx);
+
+        // 3. Temporarily moving the `task-hub` directory immediately after side delivery MUST
+        //    block turn 2 until hub storage is restored (`SIDE -> MAIN -> TURN 2`)!
+        const side4 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}44444444-6666-4444-8444-444444444444`,
+        );
+        coordinator.registerSideChat(
+          side4,
+          ProjectId.make(`pavra-home-side-${personal.id}-44446666`),
+          { title: "Moved Hub Dir Chat" },
+        );
+        const t4 = decodeJson(
+          (yield* coordinator.engine.run(side4, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "moved-hub-w",
+            requestId: "r6-move-1",
+            text: "Moved hub turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t4.taskId),
+          taskKey("direct-start", t4.taskId),
+          "completed",
+          "Moved hub turn 1 must brief Main first",
+        );
+        failMainTell = true;
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === side4 && m.text.includes("Moved hub turn 1 must brief Main first"),
+          ),
+        ).toHaveLength(1);
+        // Move `task-hub` directory away while Main comes back online -> turn 2 MUST fail!
+        failMainTell = false;
+        yield* Effect.promise(() => NodeFSP.rename(hubDir, movedHubDir));
+        const blockedWhileHubMoved = yield* coordinator.engine
+          .run(side4, {
+            action: "send",
+            taskId: t4.taskId,
+            requestId: "r6-move-2",
+            text: "Moved hub turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(blockedWhileHubMoved)).toBe(true);
+        expect(coordinator.sentMessages.some((m) => m.text.includes("Moved hub turn 2"))).toBe(
+          false,
+        );
+        // Restore `task-hub` directory -> retry flushes Main briefing FIRST, then launches turn 2!
+        yield* Effect.promise(() => NodeFSP.rename(movedHubDir, hubDir));
+        yield* coordinator.engine.run(side4, {
+          action: "send",
+          taskId: t4.taskId,
+          requestId: "r6-move-2",
+          text: "Moved hub turn 2",
+        });
+        const t4MainIdx = coordinator.sentMessages.findIndex(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("Moved hub turn 1 must brief Main first"),
+        );
+        const t4Turn2Idx = coordinator.sentMessages.findIndex((m) =>
+          m.text.includes("Moved hub turn 2"),
+        );
+        expect(t4MainIdx).toBeGreaterThanOrEqual(0);
+        expect(t4Turn2Idx).toBeGreaterThan(t4MainIdx);
+
+        // 4a. Current-member same-ID retry after a transient guarded-send inspection failure MUST
+        //     succeed (NOT falsely reject as an older member)!
+        const side5 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}55555555-6666-4555-8555-555555555555`,
+        );
+        coordinator.registerSideChat(
+          side5,
+          ProjectId.make(`pavra-home-side-${personal.id}-55556666`),
+          { title: "Transient Guard Retry Chat" },
+        );
+        const t5 = decodeJson(
+          (yield* coordinator.engine.run(side5, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "retry-inspect-w",
+            requestId: "r6-insp-1",
+            text: "Inspect retry turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        let trippedInspectFail = false;
+        memberHasReceiptHook = () => {
+          if (!trippedInspectFail) {
+            trippedInspectFail = true;
+            member.setRunStatus(
+              ThreadId.make("pavra-worker-" + t5.taskId),
+              taskKey("direct-start", t5.taskId),
+              "completed",
+              "Turn 1 survived transient member inspection",
+            );
+            failMemberProjection = true;
+          }
+        };
+        const failedTransientGuard = yield* coordinator.engine
+          .run(side5, {
+            action: "send",
+            taskId: t5.taskId,
+            requestId: "r6-insp-2",
+            text: "Inspect retry turn 2",
+          })
+          .pipe(Effect.result);
+        memberHasReceiptHook = null;
+        failMemberProjection = false;
+        expect(Result.isFailure(failedTransientGuard)).toBe(true);
+        // Same-ID retry MUST succeed cleanly without reporting an older member!
+        yield* coordinator.engine.run(side5, {
+          action: "send",
+          taskId: t5.taskId,
+          requestId: "r6-insp-2",
+          text: "Inspect retry turn 2",
+        });
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === side5 &&
+              m.text.includes("Turn 1 survived transient member inspection"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Turn 1 survived transient member inspection"),
+          ),
+        ).toHaveLength(1);
+
+        // 4b. Current-member same-ID retry after a lost transmission while turn 1 stays active
+        //     MUST succeed immediately AND expiring `pendingSendKey` after 180s unlocks new IDs!
+        const side6 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}66666666-6666-4666-8666-666666666666`,
+        );
+        coordinator.registerSideChat(
+          side6,
+          ProjectId.make(`pavra-home-side-${personal.id}-66666666`),
+          { title: "Lost Send Retry Chat" },
+        );
+        const t6 = decodeJson(
+          (yield* coordinator.engine.run(side6, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "lost-send-w",
+            requestId: "r6-lost-1",
+            text: "Lost send turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        dropNextRemoteDirectSend = true;
+        const lostFirstTry = yield* coordinator.engine
+          .run(side6, {
+            action: "send",
+            taskId: t6.taskId,
+            requestId: "r6-lost-2",
+            text: "Lost send turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(lostFirstTry)).toBe(true);
+        // Immediate same-ID retry succeeds without reporting an older member!
+        yield* coordinator.engine.run(side6, {
+          action: "send",
+          taskId: t6.taskId,
+          requestId: "r6-lost-2",
+          text: "Lost send turn 2",
+        });
+
+        // 4c. Drop a second send while active, advance 180s + tick -> clears uncommitted
+        //     `pendingSendKey` so even a distinct follow-up `requestId` succeeds while active!
+        dropNextRemoteDirectSend = true;
+        const lostThirdTry = yield* coordinator.engine
+          .run(side6, {
+            action: "send",
+            taskId: t6.taskId,
+            requestId: "r6-lost-3",
+            text: "Lost send turn 3",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(lostThirdTry)).toBe(true);
+        yield* TestClock.adjust(Duration.seconds(185));
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.run(side6, {
+          action: "send",
+          taskId: t6.taskId,
+          requestId: "r6-lost-4",
+          text: "Fresh request after 180s expiry",
+        });
       }),
     ),
 );

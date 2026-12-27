@@ -169,6 +169,11 @@ const Outbox = Schema.Struct({
   // When matching `activeRequestKey`, suppresses posting completion back into the owner's personal chat
   // because the follow-up originated from a family/collaboration room `@workerName` invocation.
   silentReturnKey: Schema.optionalKey(PavraTaskId),
+  // Tracks an unconfirmed Main Chat hub completion/failure briefing for a side-chat turn so
+  // temporarily missing hub storage cannot be mistaken for a drained queue.
+  pendingHubEventKey: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(260)),
+  ),
   verbatimUserExcerpt: Schema.optionalKey(taskText),
   constraints: Schema.optionalKey(briefItemList),
   acceptance: Schema.optionalKey(briefItemList),

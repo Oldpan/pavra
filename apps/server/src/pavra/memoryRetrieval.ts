@@ -927,6 +927,8 @@ async function filterLiveAuthorizedDocs(input: {
   readonly docs: readonly RetrievalDocument[];
   readonly nowMs?: number;
   readonly getNowMs?: () => number | Promise<number>;
+  readonly expectedConfig?: { readonly revision: number; readonly fingerprint: string };
+  readonly verifyCallerBeforeOutbound?: boolean;
   readonly isBindingLive?: () => Promise<boolean>;
   readonly isSideThreadLive?: (threadId: ThreadId) => Promise<boolean>;
   readonly resolveSideThreadState?: (threadId: ThreadId) => Promise<SideThreadLiveState>;
@@ -942,6 +944,10 @@ async function filterLiveAuthorizedDocs(input: {
   try {
     const isSideCaller =
       isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
+
+    // 0. Resolve the clock BEFORE async ownership callbacks and disk reads so any archival,
+    // pause, or Forget triggered during an async clock lookup is observed before dispatch.
+    const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
 
     // 1. Run ALL async binding & side-chat ownership callbacks FIRST so any pause, Forget,
     // config revocation, archive, or side deletion completed during authorization is ALWAYS
@@ -986,8 +992,8 @@ async function filterLiveAuthorizedDocs(input: {
     }
 
     // 2. AFTER all async ownership callbacks resolve, read pause, live binding, workspace,
-    // tombstones, exclusions, and claim expiry state together so no concurrent Pause, Forget,
-    // or expiry can ever slip past!
+    // tombstones, exclusions, config, and claim expiry state together so no concurrent Pause,
+    // Forget, config change, or expiry can ever slip past!
     const versionStore = memoryVersionStore(input.stateDir);
     const [
       pausedNow,
@@ -997,6 +1003,7 @@ async function filterLiveAuthorizedDocs(input: {
       exclusionsStore,
       claimsStore,
       claimMetaEntries,
+      configCheck,
     ] = await Promise.all([
       readMemoryPaused(input.stateDir, input.binding.id),
       assistantHome(input.stateDir, "personal").readBinding(),
@@ -1005,6 +1012,9 @@ async function filterLiveAuthorizedDocs(input: {
       versionStore.readExclusions(input.binding.id),
       versionStore.readClaims(input.binding.id),
       versionStore.readClaimMetaEntries(input.binding.id),
+      input.expectedConfig
+        ? versionStore.readRetrievalConfigSafe(input.binding.id)
+        : Promise.resolve(null),
     ]);
     if (pausedNow) {
       return { paused: true, invalidated: true, docs: [] };
@@ -1017,12 +1027,21 @@ async function filterLiveAuthorizedDocs(input: {
     ) {
       return { paused: false, invalidated: true, docs: [] };
     }
+    if (
+      input.expectedConfig &&
+      (!configCheck ||
+        configCheck.corrupted ||
+        (configCheck.config.configRevision ?? 0) !== input.expectedConfig.revision ||
+        retrievalConfigFingerprint(configCheck.config) !== input.expectedConfig.fingerprint)
+    ) {
+      return { paused: false, invalidated: true, docs: [] };
+    }
     // Match legacy side chats by exact threadId casing so uppercase/lowercase UUID siblings
     // never collide in isolation or deletion checks.
     const deletedSet = new Set(pinState.deletedThreadIds);
     const chatById = new Map(workspace.chats.map((chat) => [chat.threadId, chat] as const));
     const callerLiveState = sideLiveState.get(input.callerThreadId);
-    const callerIsArchivedSide =
+    let callerIsArchivedSide =
       isSideCaller &&
       (input.callerArchived === true ||
         callerLiveState === "archived" ||
@@ -1044,6 +1063,47 @@ async function filterLiveAuthorizedDocs(input: {
     if (isSideCaller && !isSideAuthorized(input.callerThreadId)) {
       return { paused: false, invalidated: true, docs: [] };
     }
+    // When dispatching outbound HTTP (embed/rerank) for an active side chat, perform one final
+    // caller archival/pause/deletion check AFTER reading retrieval config so archiving during
+    // config inspection never sends private notes to an outbound endpoint.
+    if (input.verifyCallerBeforeOutbound === true && isSideCaller && !callerIsArchivedSide) {
+      if (input.resolveSideThreadState) {
+        const finalCallerState = await input
+          .resolveSideThreadState(input.callerThreadId)
+          .catch(() => "retired" as const);
+        if (finalCallerState === "retired") {
+          return { paused: false, invalidated: true, docs: [] };
+        }
+        if (finalCallerState === "archived") {
+          callerIsArchivedSide = true;
+        }
+      } else if (input.isSideThreadLive) {
+        const stillLive = await input.isSideThreadLive(input.callerThreadId).catch(() => false);
+        if (!stillLive) {
+          return { paused: false, invalidated: true, docs: [] };
+        }
+      }
+      if (!callerIsArchivedSide) {
+        const [finalPaused, finalPins, finalWorkspace] = await Promise.all([
+          readMemoryPaused(input.stateDir, input.binding.id),
+          chatPinStore(input.stateDir).read(input.binding.id),
+          assistantWorkspaceStore(input.stateDir).read(input.binding),
+        ]);
+        if (finalPaused) {
+          return { paused: true, invalidated: true, docs: [] };
+        }
+        const finalDeleted = new Set(finalPins.deletedThreadIds);
+        const finalCaller = finalWorkspace.chats.find(
+          (chat) => chat.threadId === input.callerThreadId,
+        );
+        if (finalDeleted.has(input.callerThreadId) || !finalCaller) {
+          return { paused: false, invalidated: true, docs: [] };
+        }
+        if (finalCaller.archived) {
+          callerIsArchivedSide = true;
+        }
+      }
+    }
     const lookupCache = new Map<string, ExclusionLookup>();
     const lookupForOrigin = (originTid: ThreadId | undefined): ExclusionLookup => {
       const scopeTid = originTid ?? input.callerThreadId;
@@ -1055,7 +1115,6 @@ async function filterLiveAuthorizedDocs(input: {
       return cached;
     };
     const callerLookup = lookupForOrigin(input.callerThreadId);
-    const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
     const expiredIndex =
       claimsStore && claimMetaEntries
         ? buildExpiredClaimIndex(claimsStore.claims, effectiveNowMs, claimMetaEntries)
@@ -1820,8 +1879,12 @@ async function ensureIndexedEmbeddings(input: {
     isPavraSideChat(input.callerThreadId) && input.callerThreadId !== input.binding.threadId;
 
   const validateFence = async (): Promise<"ok" | "archived_caller_shared" | "invalid"> => {
-    // Always await async binding & side ownership authorization FIRST (siblings before caller) so
-    // any pause, Forget, disable, side deletion, or late caller archival is observed immediately.
+    // Resolve clock FIRST, then async ownership callbacks (siblings before caller), then disk
+    // state so any pause, Forget, disable, deletion, or late archival is observed immediately.
+    const effectiveNowMs =
+      input.expectedExpiredFingerprint !== null
+        ? await resolveRetrievalNowMs(input.nowMs, input.getNowMs)
+        : 0;
     if (input.isBindingLive && !(await input.isBindingLive())) return "invalid";
     let callerArchivedByResolver = input.callerArchived === true;
     if (input.resolveSideThreadState) {
@@ -1878,7 +1941,6 @@ async function ensureIndexedEmbeddings(input: {
     if (!sameSideEpochMap(sideEpochs, input.expectedSideEpochs)) return "invalid";
     if (input.expectedExpiredFingerprint !== null) {
       if (!claimsStore || !claimMetaEntries) return "invalid";
-      const effectiveNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
       const liveExpiredFp = buildExpiredClaimFingerprint(
         claimsStore.claims,
         effectiveNowMs,
@@ -1910,6 +1972,35 @@ async function ensureIndexedEmbeddings(input: {
         const entry = chatById.get(tid);
         if (!entry) return "invalid";
         if (tid !== input.callerThreadId && entry.archived) return "invalid";
+      }
+    }
+    if (isSideCaller && !callerArchived) {
+      // Re-verify caller archival/pause/deletion AFTER reading retrieval config so archiving
+      // during config inspection cannot dispatch private notes to an embedding endpoint.
+      if (input.resolveSideThreadState) {
+        const finalCallerState = await input
+          .resolveSideThreadState(input.callerThreadId)
+          .catch(() => "retired" as const);
+        if (finalCallerState === "retired") return "invalid";
+        if (finalCallerState === "archived") callerArchived = true;
+      }
+      if (!callerArchived) {
+        const [finalPaused, finalPins, finalWorkspace] = await Promise.all([
+          readMemoryPaused(input.stateDir, bindingId),
+          chatPinStore(input.stateDir)
+            .read(bindingId)
+            .catch(() => null),
+          assistantWorkspaceStore(input.stateDir)
+            .read(input.binding)
+            .catch(() => null),
+        ]);
+        if (finalPaused || !finalPins || !finalWorkspace) return "invalid";
+        const finalDeleted = new Set(finalPins.deletedThreadIds);
+        const finalCaller = finalWorkspace.chats.find(
+          (chat) => chat.threadId === input.callerThreadId,
+        );
+        if (finalDeleted.has(input.callerThreadId) || !finalCaller) return "invalid";
+        if (finalCaller.archived) callerArchived = true;
       }
     }
     if (isSideCaller && callerArchived) {
@@ -2013,7 +2104,7 @@ async function ensureIndexedEmbeddings(input: {
         stale: true,
         ...(!liveCheck.paused &&
         !liveCheck.invalidated &&
-        postBatchFence === "archived_caller_shared"
+        (liveCheck.callerArchived === true || postBatchFence === "archived_caller_shared")
           ? { archivedCallerOnly: true }
           : {}),
         dimMismatch: false,
@@ -2399,15 +2490,57 @@ export async function searchScopedMemory(input: {
   const configRevision = retrievalConfig.configRevision ?? 0;
   const configEpoch = retrievalConfig.configEpoch;
   const configFingerprint = retrievalConfigFingerprint(retrievalConfig);
+  const expectedConfig = { revision: configRevision, fingerprint: configFingerprint };
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
 
-  const isSearchConfigStillCurrent = async (): Promise<boolean> => {
-    const { config: current, corrupted } = await store.readRetrievalConfigSafe(input.binding.id);
-    if (corrupted) return false;
-    return (
-      (current.configRevision ?? 0) === configRevision &&
-      retrievalConfigFingerprint(current) === configFingerprint
-    );
+  const runArchivedOwnChatLexicalFallback = async (): Promise<
+    RetrievalSearchResponse & { readonly lastError?: string; readonly lastErrorCode?: string }
+  > => {
+    const ownLive = await filterLiveAuthorizedDocs({
+      stateDir: input.stateDir,
+      binding: input.binding,
+      callerThreadId: input.threadId,
+      callerArchived: true,
+      docs,
+      ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+      ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
+      ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+      ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+      ...(input.resolveSideThreadState
+        ? { resolveSideThreadState: input.resolveSideThreadState }
+        : {}),
+    });
+    if (ownLive.paused) {
+      return {
+        paused: true,
+        retrievalMode: "lexical",
+        degradedToLexical: false,
+        results: [],
+      };
+    }
+    if (ownLive.invalidated) {
+      return {
+        paused: false,
+        retrievalMode: "lexical",
+        degradedToLexical: false,
+        results: [],
+      };
+    }
+    const ownLexical = scoreLexicalDocuments(safeOutboundQuery || input.query, ownLive.docs, nowMs);
+    return {
+      paused: false,
+      retrievalMode: "lexical",
+      degradedToLexical: false,
+      results: ownLexical.slice(0, limit).map(({ doc, score }) => ({
+        ref: doc.ref,
+        sourceKind: doc.sourceKind,
+        score: Number(score.toFixed(4)),
+        observedAt: doc.observedAt,
+        speaker: doc.speaker,
+        excerpt: buildExcerpt(doc.text, safeOutboundQuery),
+        retrievalMode: "lexical",
+      })),
+    };
   };
 
   const useEmbedding =
@@ -2495,6 +2628,8 @@ export async function searchScopedMemory(input: {
     callerThreadId: input.threadId,
     ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
     docs,
+    expectedConfig,
+    verifyCallerBeforeOutbound: true,
     ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
     ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2506,7 +2641,7 @@ export async function searchScopedMemory(input: {
   if (preAuth.paused) {
     return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
-  if (preAuth.invalidated || !(await isSearchConfigStillCurrent())) {
+  if (preAuth.invalidated) {
     return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
   }
   const isSideCallerSearch =
@@ -2536,18 +2671,18 @@ export async function searchScopedMemory(input: {
     authorizedDocs,
     nowMs,
   );
-  const preAuthNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
-  const preAuthExpiredFingerprint = await Promise.all([
-    store.readClaims(input.binding.id),
-    store.readClaimMetaEntries(input.binding.id),
-  ])
-    .then(([c, m]) => buildExpiredClaimFingerprint(c.claims, preAuthNowMs, m))
-    .catch(() => startExpiredFingerprint);
 
-  // Full-corpus persistent dense retrieval: embed only missing chunks once, then verify pause &
-  // endpoint config AGAIN immediately before sending the redacted query vector request!
+  // Full-corpus persistent dense retrieval: embed only missing chunks once, then verify pause,
+  // caller archival, and endpoint config AGAIN immediately before sending the query vector!
   const denseScores = new Map<string, number>();
   if (useEmbedding && authorizedDocs.length > 0) {
+    const preAuthNowMs = await resolveRetrievalNowMs(input.nowMs, input.getNowMs);
+    const preAuthExpiredFingerprint = await Promise.all([
+      store.readClaims(input.binding.id),
+      store.readClaimMetaEntries(input.binding.id),
+    ])
+      .then(([c, m]) => buildExpiredClaimFingerprint(c.claims, preAuthNowMs, m))
+      .catch(() => startExpiredFingerprint);
     const bound = resolveOriginBoundApiKey({
       nextBaseUrl: retrievalConfig.embedding.baseUrl,
       savedBaseUrl: retrievalConfig.embedding.baseUrl,
@@ -2592,57 +2727,7 @@ export async function searchScopedMemory(input: {
           return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
         }
         if (archivedCallerOnly === true) {
-          // Caller side chat transitioned to archived mid-flight: skip outbound embeddings and
-          // return strictly own-chat lexical matches (e.g. own private notes) without shared docs.
-          const ownLive = await filterLiveAuthorizedDocs({
-            stateDir: input.stateDir,
-            binding: input.binding,
-            callerThreadId: input.threadId,
-            callerArchived: true,
-            docs: authorizedDocs,
-            ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
-            ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
-            ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
-            ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
-            ...(input.resolveSideThreadState
-              ? { resolveSideThreadState: input.resolveSideThreadState }
-              : {}),
-          });
-          if (ownLive.paused) {
-            return {
-              paused: true,
-              retrievalMode: "lexical",
-              degradedToLexical: false,
-              results: [],
-            };
-          }
-          if (ownLive.invalidated) {
-            return {
-              paused: false,
-              retrievalMode: "lexical",
-              degradedToLexical: false,
-              results: [],
-            };
-          }
-          const ownLexical = scoreLexicalDocuments(
-            safeOutboundQuery || input.query,
-            ownLive.docs,
-            nowMs,
-          );
-          return {
-            paused: false,
-            retrievalMode: "lexical",
-            degradedToLexical: false,
-            results: ownLexical.slice(0, limit).map(({ doc, score }) => ({
-              ref: doc.ref,
-              sourceKind: doc.sourceKind,
-              score: Number(score.toFixed(4)),
-              observedAt: doc.observedAt,
-              speaker: doc.speaker,
-              excerpt: buildExcerpt(doc.text, safeOutboundQuery),
-              retrievalMode: "lexical",
-            })),
-          };
+          return await runArchivedOwnChatLexicalFallback();
         }
         return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
       }
@@ -2652,12 +2737,32 @@ export async function searchScopedMemory(input: {
         lastErrorCode = "invalid_payload";
         lastError = "Embedding dimension changed; cache cleared for rebuild.";
       } else {
-        // Revalidate pause & config immediately before sending the query embedding HTTP request!
-        if (await readMemoryPaused(input.stateDir, input.binding.id)) {
+        // Revalidate pause, config, AND live caller archival immediately before sending the
+        // query embedding HTTP request!
+        const preQueryLive = await filterLiveAuthorizedDocs({
+          stateDir: input.stateDir,
+          binding: input.binding,
+          callerThreadId: input.threadId,
+          ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
+          docs: [],
+          expectedConfig,
+          verifyCallerBeforeOutbound: true,
+          ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+          ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
+          ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
+          ...(input.isSideThreadLive ? { isSideThreadLive: input.isSideThreadLive } : {}),
+          ...(input.resolveSideThreadState
+            ? { resolveSideThreadState: input.resolveSideThreadState }
+            : {}),
+        });
+        if (preQueryLive.paused) {
           return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
         }
-        if (!(await isSearchConfigStillCurrent())) {
+        if (preQueryLive.invalidated) {
           return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+        }
+        if (preQueryLive.callerArchived === true) {
+          return await runArchivedOwnChatLexicalFallback();
         }
         const queryVectors = await fetchEmbeddings(endpoint, [safeOutboundQuery], fetchImpl);
         const queryUnit = normalizeQueryVector(queryVectors[0]!);
@@ -2781,17 +2886,16 @@ export async function searchScopedMemory(input: {
   let scores = preRanked.map((c) => c.preScore);
 
   if (useRerank && preRanked.length > 0) {
-    // Recheck pause, live binding, live side ownership, per-origin exclusions, AND endpoint config
-    // IMMEDIATELY BEFORE sending ANY candidate document to the remote reranker!
-    if (!(await isSearchConfigStillCurrent())) {
-      return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
-    }
+    // Recheck pause, live binding, live side ownership, per-origin exclusions, endpoint config,
+    // AND post-config caller archival IMMEDIATELY BEFORE sending ANY candidate to the reranker!
     const preRerankLive = await filterLiveAuthorizedDocs({
       stateDir: input.stateDir,
       binding: input.binding,
       callerThreadId: input.threadId,
       ...(input.callerArchived !== undefined ? { callerArchived: input.callerArchived } : {}),
       docs: preRanked.map((entry) => entry.doc),
+      expectedConfig,
+      verifyCallerBeforeOutbound: true,
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
       ...(input.getNowMs ? { getNowMs: input.getNowMs } : {}),
       ...(input.isBindingLive ? { isBindingLive: input.isBindingLive } : {}),
@@ -2803,31 +2907,13 @@ export async function searchScopedMemory(input: {
     if (preRerankLive.paused) {
       return { paused: true, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
-    if (preRerankLive.invalidated || !(await isSearchConfigStillCurrent())) {
+    if (preRerankLive.invalidated) {
       return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
     if (preRerankLive.callerArchived === true) {
-      // Caller transitioned to archived before rerank: skip outbound fetchRerank and serve
-      // strictly own-chat lexical matches!
-      const ownLexical = scoreLexicalDocuments(
-        safeOutboundQuery || input.query,
-        preRerankLive.docs,
-        nowMs,
-      );
-      return {
-        paused: false,
-        retrievalMode: "lexical",
-        degradedToLexical: false,
-        results: ownLexical.slice(0, limit).map(({ doc, score }) => ({
-          ref: doc.ref,
-          sourceKind: doc.sourceKind,
-          score: Number(score.toFixed(4)),
-          observedAt: doc.observedAt,
-          speaker: doc.speaker,
-          excerpt: buildExcerpt(doc.text, safeOutboundQuery),
-          retrievalMode: "lexical",
-        })),
-      };
+      // Caller transitioned to archived before rerank: skip outbound fetchRerank and score the
+      // FULL own-chat corpus lexically so capped shared candidates never hide a valid private note.
+      return await runArchivedOwnChatLexicalFallback();
     }
     const preRerankByRef = new Map(preRerankLive.docs.map((d) => [d.ref, d] as const));
     preRanked = preRanked.flatMap((entry) => {
@@ -2923,6 +3009,9 @@ export async function searchScopedMemory(input: {
   }
   if (finalLive.invalidated) {
     return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
+  }
+  if (finalLive.callerArchived === true) {
+    return await runArchivedOwnChatLexicalFallback();
   }
   const finalByRef = new Map(finalLive.docs.map((d) => [d.ref, d] as const));
 

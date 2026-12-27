@@ -681,6 +681,7 @@ export const make = Effect.gen(function* () {
     readonly probe: boolean;
     readonly roomWorkerPrompts: boolean;
     readonly directCancelFenced: boolean;
+    readonly directSendGuarded: boolean;
   }
   const FULL_PEER_CAPABILITIES: PeerCapabilities = {
     directWorkers: true,
@@ -688,6 +689,7 @@ export const make = Effect.gen(function* () {
     probe: true,
     roomWorkerPrompts: false,
     directCancelFenced: false,
+    directSendGuarded: false,
   };
   const LEGACY_PEER_CAPABILITIES: PeerCapabilities = {
     directWorkers: false,
@@ -695,6 +697,7 @@ export const make = Effect.gen(function* () {
     probe: false,
     roomWorkerPrompts: false,
     directCancelFenced: false,
+    directSendGuarded: false,
   };
   const PEER_CAPABILITY_CACHE_TTL_MS = 60_000;
   const peerCapabilities = new Map<
@@ -2466,7 +2469,22 @@ export const make = Effect.gen(function* () {
       }),
     );
     if (shouldAdvanceBeforeSend) {
-      yield* advanceDirectWorker(req.id).pipe(Effect.ignore);
+      if (req.requireNonTerminal === true) {
+        yield* advanceDirectWorker(req.id).pipe(
+          Effect.tapError((cause) =>
+            Effect.logDebug("PavraTaskEngine.localDirectSend advance failed", { cause }),
+          ),
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Could not verify previous worker turn state. Try again shortly.",
+              }),
+          ),
+        );
+      } else {
+        yield* advanceDirectWorker(req.id).pipe(Effect.ignore);
+      }
     }
     const promptDigest = directFollowUpTextDigest(req.text);
     const persistedText = truncateTaskTextSafely(req.text, LEGACY_PEER_DIRECT_SEND_MAX_CHARS);
@@ -2599,6 +2617,7 @@ export const make = Effect.gen(function* () {
           restore(
             native.sendDirectFollowUp(staged.record, staged.requestKey, req.text, {
               roomTrigger: req.roomTrigger,
+              requireNonTerminal: req.requireNonTerminal,
             }),
           ),
         );
@@ -2620,6 +2639,13 @@ export const make = Effect.gen(function* () {
             yield* restore(reconcilePendingDispatches(staged.record.id)).pipe(Effect.ignore);
           }
           return yield* sendOutcome.failure;
+        }
+        if (sendOutcome.success.settledBeforeSend) {
+          yield* locked(clearPendingDispatch(staged.record.id, staged.requestKey)).pipe(
+            Effect.ignore,
+          );
+          clearInFlightReservation();
+          return { kind: "settled_before_send" as const, workerId: staged.record.id };
         }
 
         const updated = yield* locked(
@@ -2680,6 +2706,30 @@ export const make = Effect.gen(function* () {
       }).pipe(Effect.ensuring(Effect.sync(clearInFlightReservation))),
     );
     if (dispatchOutcome.kind === "reply") return dispatchOutcome.reply;
+    if (dispatchOutcome.kind === "settled_before_send") {
+      yield* advanceDirectWorker(dispatchOutcome.workerId).pipe(
+        Effect.tapError((cause) =>
+          Effect.logDebug("PavraTaskEngine.localDirectSend post-settle advance failed", { cause }),
+        ),
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not verify previous worker turn state. Try again shortly.",
+            }),
+        ),
+      );
+      return yield* locked(
+        Effect.gen(function* () {
+          const ledger = yield* load;
+          const record = (ledger.directWorkers ?? []).find(
+            (row) => row.id === dispatchOutcome.workerId,
+          );
+          if (!record) return yield* badRequest("Unknown worker task.");
+          return directReplyOf(record);
+        }),
+      );
+    }
     if (dispatchOutcome.updated.status === "cancelling") {
       return yield* localDirectCancel(dispatchOutcome.updated.id, dispatchOutcome.requestKey);
     }
@@ -2695,7 +2745,18 @@ export const make = Effect.gen(function* () {
       }),
     );
     if (shouldAdvance) {
-      yield* advanceDirectWorker(id).pipe(Effect.ignore);
+      yield* advanceDirectWorker(id).pipe(
+        Effect.tapError((cause) =>
+          Effect.logDebug("PavraTaskEngine.localDirectStatus advance failed", { cause }),
+        ),
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not verify worker turn state. Try again shortly.",
+            }),
+        ),
+      );
     }
     return yield* locked(
       Effect.gen(function* () {
@@ -3035,6 +3096,7 @@ export const make = Effect.gen(function* () {
           probe: true,
           roomWorkerPrompts: true,
           directCancelFenced: true,
+          directSendGuarded: true,
         });
       }
       case "listProjects": {
@@ -3230,6 +3292,7 @@ export const make = Effect.gen(function* () {
         probe: capsOutcome.success.probe,
         roomWorkerPrompts: capsOutcome.success.roomWorkerPrompts === true,
         directCancelFenced: capsOutcome.success.directCancelFenced === true,
+        directSendGuarded: capsOutcome.success.directSendGuarded === true,
       };
       yield* recordPeerCapabilities(remote.id, capabilities, true);
       return { reachable: true, capabilities };
@@ -3905,7 +3968,9 @@ export const make = Effect.gen(function* () {
             }
           };
           return Effect.gen(function* () {
-            for (let attempt = 0; attempt < 3; attempt += 1) {
+            let flushedPendingHubForTask = false;
+            let remoteGuardedConfirmed = false;
+            for (let attempt = 0; attempt < 4; attempt += 1) {
               // Phase A: materialize any natively finished turn 1 on local or remote workers
               // BEFORE staging turn 2 so turn 1 is delivered (side + Main) or cleanly deferred.
               if (attempt === 0) {
@@ -3926,7 +3991,21 @@ export const make = Effect.gen(function* () {
                     }),
                   );
                   if (shouldAdvanceLocal) {
-                    yield* advanceDirectWorker(input.taskId!).pipe(Effect.ignore);
+                    yield* advanceDirectWorker(input.taskId!).pipe(
+                      Effect.tapError((cause) =>
+                        Effect.logDebug("PavraTaskEngine.executePersonalSend advance failed", {
+                          cause,
+                        }),
+                      ),
+                      Effect.mapError(
+                        () =>
+                          new OrchestratorMcpFailure({
+                            code: "orchestration_error",
+                            message:
+                              "Could not verify previous worker turn state. Try again shortly.",
+                          }),
+                      ),
+                    );
                   }
                 } else {
                   const remotePrePoll = yield* locked(
@@ -3956,6 +4035,15 @@ export const make = Effect.gen(function* () {
                     }),
                   );
                   if (remotePrePoll !== null) {
+                    const probed = yield* probePeerCapabilities(remotePrePoll.remote, {
+                      forceRefresh: true,
+                      requireCapabilitiesProbe: true,
+                    });
+                    if (!probed.reachable) {
+                      contacts.recordFailure(caller, remotePrePoll.remote.id);
+                      return yield* failed("Target machine is temporarily unreachable.");
+                    }
+                    remoteGuardedConfirmed = probed.capabilities.directSendGuarded === true;
                     const statusOutcome = yield* Effect.result(
                       sendPeerTyped(
                         remotePrePoll.remote,
@@ -4019,6 +4107,13 @@ export const make = Effect.gen(function* () {
                               : {}),
                           });
                         }),
+                      );
+                    } else if (!remoteGuardedConfirmed) {
+                      // Legacy member (e.g. 2.17.0) does not advance on `directStatus` or honor
+                      // `requireNonTerminal` on `directSend`: wait until its current turn settles
+                      // so an unticked or racing completion can never be overwritten silently.
+                      return yield* failed(
+                        "Wait for this older member machine to finish its current turn before sending a follow-up.",
                       );
                     }
                   }
@@ -4153,11 +4248,52 @@ export const make = Effect.gen(function* () {
                           "Previous task completion is still pending delivery. Try again shortly.",
                         );
                       }
-                      return {
-                        kind: "flush_hub" as const,
-                        binding: liveCaller.binding,
-                        ledger,
-                      };
+                      task = refreshed;
+                    }
+                    // Guarantee Main Chat receives any pending turn-1 completion/failure briefing
+                    // BEFORE turn 2 starts (covering Main outages, post-side hub outages, and
+                    // earlier ticks that delivered the side report while Main remained pending).
+                    const needsSideHubCheck =
+                      task.assistant !== liveCaller.binding.threadId &&
+                      isPavraSideChat(task.assistant) &&
+                      task.routine !== true &&
+                      task.silentReturnKey === undefined &&
+                      task.activeRequestKey !== sendKey &&
+                      terminal(task.status) &&
+                      task.returned;
+                    if (needsSideHubCheck) {
+                      const handoffState = yield* readHandoffState(liveCaller.binding.id);
+                      if (!handoffState) {
+                        return yield* failed(
+                          "Handoff preferences are temporarily unavailable. Try again shortly.",
+                        );
+                      }
+                      if (resolveEffectiveHandoffMode(handoffState, task.id) !== "silent") {
+                        const hubState = yield* readHubState(liveCaller.binding.id);
+                        if (!hubState) {
+                          return yield* failed(
+                            "Main chat briefing storage is temporarily unavailable. Try again shortly.",
+                          );
+                        }
+                        const hasPendingCompletionBriefing = hubState.pending.some(
+                          (entry) =>
+                            entry.taskId === task.id &&
+                            (entry.event === "completed" || entry.event === "failed"),
+                        );
+                        if (hasPendingCompletionBriefing) {
+                          if (!flushedPendingHubForTask) {
+                            flushedPendingHubForTask = true;
+                            return {
+                              kind: "flush_hub" as const,
+                              binding: liveCaller.binding,
+                              ledger,
+                            };
+                          }
+                          return yield* failed(
+                            "Previous task briefing to Main Chat is still pending delivery. Try again shortly.",
+                          );
+                        }
+                      }
                     }
                     const requireNonTerminal =
                       !terminal(task.status) &&
@@ -4165,6 +4301,11 @@ export const make = Effect.gen(function* () {
                       task.routine !== true &&
                       task.silentReturnKey === undefined &&
                       task.activeRequestKey !== sendKey;
+                    if (!machine.isLocal && requireNonTerminal && !remoteGuardedConfirmed) {
+                      return yield* failed(
+                        "Wait for this older member machine to finish its current turn before sending a follow-up.",
+                      );
+                    }
                     let persisted = task;
                     if (!machine.isLocal) {
                       if (task.activeRequestKey !== sendKey && task.pendingSendKey !== sendKey) {

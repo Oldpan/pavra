@@ -12916,3 +12916,434 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "Astra Round 5 regressions: transient inspection failure & project-auth late settle preserve turn 1, Main briefing ordering blocks turn 2 during outages/pending briefings, and legacy 2.17.0 member without directSendGuarded never loses turn 1",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sparkProj = ProjectId.make("proj-spark-r5");
+        const macProj = ProjectId.make("proj-mac-r5");
+        const macSecret = "a5".repeat(32);
+        const coordinatorNetwork = buildNetwork({
+          role: "coordinator",
+          name: "Spark",
+          projects: [sparkProj],
+          coordinatorGrantsV2: true,
+          members: [{ name: "Mac", secretHex: macSecret }],
+        });
+        const mac = coordinatorNetwork.members[0]!;
+        const memberNetwork = buildNetwork({
+          role: "member",
+          name: "Mac",
+          secretHex: macSecret,
+          projects: [macProj],
+          coordinatorDigest: coordinatorNetwork.id,
+        });
+
+        let failMainTell = false;
+        let failLocalProjection = false;
+        let onGetProjectHook: ((projectId: ProjectId) => void) | null = null;
+        let onSideTellHook: ((threadId: ThreadId) => Effect.Effect<void>) | null = null;
+        let legacy217MemberMode = false;
+        let legacyDirectSendCount = 0;
+
+        const member = yield* makeHarness({
+          network: memberNetwork,
+          supervisorBinding: null,
+          projects: [
+            {
+              id: macProj,
+              title: "Mac App",
+              workspaceRoot: "/tmp/mac-r5",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+        });
+        const coordinator = yield* makeHarness({
+          network: coordinatorNetwork,
+          projects: [
+            {
+              id: sparkProj,
+              title: "Spark App",
+              workspaceRoot: "/tmp/spark-r5",
+              deletedAt: null,
+              archivedAt: null,
+            },
+          ],
+          onGetProject: (pid) =>
+            Effect.sync(() => {
+              onGetProjectHook?.(pid);
+            }),
+          onGetThreadProjection: () =>
+            failLocalProjection
+              ? Effect.fail(
+                  new OrchestrationDispatchCommandError({
+                    message: "Transient projection failure",
+                  }),
+                )
+              : Effect.void,
+          onSendToThread: ({ threadId }) =>
+            Effect.gen(function* () {
+              if (failMainTell && threadId === coordinator.personalBinding?.threadId) {
+                return yield* new OrchestrationDispatchCommandError({
+                  message: "Main temporarily failed",
+                });
+              }
+              if (onSideTellHook) {
+                yield* onSideTellHook(threadId);
+              }
+            }),
+          peerSender: (_peer, body) => {
+            if (legacy217MemberMode) {
+              const parsed = decodeJson(body) as { readonly action?: string };
+              if (parsed.action === "capabilities") {
+                return Effect.succeed(
+                  encodeJson({
+                    ok: true,
+                    directWorkers: true,
+                    machineNotes: true,
+                    probe: true,
+                    roomWorkerPrompts: true,
+                    directCancelFenced: true,
+                  }),
+                );
+              }
+              if (parsed.action === "directSend") {
+                legacyDirectSendCount += 1;
+              }
+              // Simulate legacy 2.17.0 member `directStatus` returning raw persisted status
+              // without calling `advanceDirectWorker` first!
+              if (parsed.action === "directStatus") {
+                return Effect.gen(function* () {
+                  const raw = (yield* member.readRawLedger()) as {
+                    readonly directWorkers?: ReadonlyArray<DirectWorkerRecord>;
+                  };
+                  const rec = (raw.directWorkers ?? []).find(
+                    (row) => row.id === (parsed as { readonly id?: string }).id,
+                  )!;
+                  return encodeJson({
+                    ok: true,
+                    id: rec.id,
+                    workerName: rec.workerName,
+                    threadId: rec.threadId,
+                    projectId: rec.projectId,
+                    kind: rec.kind,
+                    status: rec.status,
+                    runGeneration: rec.runGeneration ?? 0,
+                    activeRequestKey: rec.activeRequestKey,
+                    ...(rec.result !== undefined ? { result: rec.result } : {}),
+                  });
+                });
+              }
+            }
+            return member.engine.receive(body);
+          },
+        });
+        const personal = coordinator.personalBinding!;
+        const hubBlockerPath = NodePath.join(
+          coordinator.serverConfig.stateDir,
+          "pavra",
+          "task-hub",
+        );
+
+        // 1a. Transient projection failure after native completion must NOT let guarded send overwrite turn 1!
+        const side1 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}11111111-5555-4111-8111-111111111111`,
+        );
+        coordinator.registerSideChat(
+          side1,
+          ProjectId.make(`pavra-home-side-${personal.id}-11115555`),
+          { title: "Projection Fail Chat" },
+        );
+        const t1 = decodeJson(
+          (yield* coordinator.engine.run(side1, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "proj-fail-w",
+            requestId: "r5-proj-1",
+            text: "Projection fail turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t1.taskId),
+          taskKey("direct-start", t1.taskId),
+          "completed",
+          "Turn 1 survived projection failure",
+        );
+        failLocalProjection = true;
+        const failedSend = yield* coordinator.engine
+          .run(side1, {
+            action: "send",
+            taskId: t1.taskId,
+            requestId: "r5-proj-2",
+            text: "Should defer during projection failure",
+          })
+          .pipe(Effect.result);
+        failLocalProjection = false;
+        expect(Result.isFailure(failedSend)).toBe(true);
+        // Recovery delivers turn 1 to BOTH side chat and Main!
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === side1 && m.text.includes("Turn 1 survived projection failure"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Turn 1 survived projection failure"),
+          ),
+        ).toHaveLength(1);
+
+        // 1b. Completing turn 1 DURING project authorization inside `sendDirectFollowUp` (after
+        //     pre-advance) is caught at the final dispatch boundary -> turn 1 delivered before turn 2!
+        const side2 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}22222222-5555-4222-8222-222222222222`,
+        );
+        coordinator.registerSideChat(
+          side2,
+          ProjectId.make(`pavra-home-side-${personal.id}-22225555`),
+          { title: "Project Auth Race Chat" },
+        );
+        const t2 = decodeJson(
+          (yield* coordinator.engine.run(side2, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "proj-auth-race-w",
+            requestId: "r5-auth-1",
+            text: "Project auth race turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        let completedDuringAuth = false;
+        onGetProjectHook = (pid) => {
+          if (pid === sparkProj && !completedDuringAuth) {
+            completedDuringAuth = true;
+            coordinator.setRunStatus(
+              ThreadId.make("pavra-worker-" + t2.taskId),
+              taskKey("direct-start", t2.taskId),
+              "completed",
+              "Turn 1 settled during project auth",
+            );
+          }
+        };
+        yield* coordinator.engine.run(side2, {
+          action: "send",
+          taskId: t2.taskId,
+          requestId: "r5-auth-2",
+          text: "Project auth race turn 2",
+        });
+        onGetProjectHook = null;
+        expect(completedDuringAuth).toBe(true);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === side2 && m.text.includes("Turn 1 settled during project auth"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Turn 1 settled during project auth"),
+          ),
+        ).toHaveLength(1);
+
+        // 2. Main briefing ordering blocks turn 2 during ALL 3 outage scenarios:
+        //    (a) Main sendToThread fails, (b) hub unavailable after side delivery,
+        //    (c) earlier tick delivered side report while Main remained pending!
+        const side3 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}33333333-5555-4333-8333-333333333333`,
+        );
+        coordinator.registerSideChat(
+          side3,
+          ProjectId.make(`pavra-home-side-${personal.id}-33335555`),
+          { title: "Main Outage Order Chat" },
+        );
+        const t3 = decodeJson(
+          (yield* coordinator.engine.run(side3, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "main-outage-w",
+            requestId: "r5-order-1",
+            text: "Order turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t3.taskId),
+          taskKey("direct-start", t3.taskId),
+          "completed",
+          "Order turn 1 must reach Main first",
+        );
+        // (a) Main fails during send -> turn 2 blocked!
+        failMainTell = true;
+        const blockedByMainOutage = yield* coordinator.engine
+          .run(side3, {
+            action: "send",
+            taskId: t3.taskId,
+            requestId: "r5-order-2",
+            text: "Order turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(blockedByMainOutage)).toBe(true);
+        // (c) Side report is now already delivered (`returned: true`), while Main is still pending!
+        // Retrying send while Main is still down MUST STILL fail without starting turn 2!
+        const stillBlockedWhilePending = yield* coordinator.engine
+          .run(side3, {
+            action: "send",
+            taskId: t3.taskId,
+            requestId: "r5-order-2",
+            text: "Order turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(stillBlockedWhilePending)).toBe(true);
+        expect(coordinator.sentMessages.some((m) => m.text.includes("Order turn 2"))).toBe(false);
+
+        // Restore Main -> send flushes Main briefing FIRST, then starts turn 2!
+        failMainTell = false;
+        yield* coordinator.engine.run(side3, {
+          action: "send",
+          taskId: t3.taskId,
+          requestId: "r5-order-2",
+          text: "Order turn 2",
+        });
+        const mainIdx = coordinator.sentMessages.findIndex(
+          (m) =>
+            m.threadId === personal.threadId &&
+            String(m.messageId).startsWith("pavra-message-hub-") &&
+            m.text.includes("Order turn 1 must reach Main first"),
+        );
+        const turn2WorkerIdx = coordinator.sentMessages.findIndex((m) =>
+          m.text.includes("Order turn 2"),
+        );
+        expect(mainIdx).toBeGreaterThanOrEqual(0);
+        expect(turn2WorkerIdx).toBeGreaterThan(mainIdx);
+
+        // (b) Hub becomes unavailable immediately AFTER side delivery -> turn 2 blocked!
+        const side4 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}44444444-5555-4444-8444-444444444444`,
+        );
+        coordinator.registerSideChat(
+          side4,
+          ProjectId.make(`pavra-home-side-${personal.id}-44445555`),
+          { title: "Post-Side Hub Fail Chat" },
+        );
+        const t4 = decodeJson(
+          (yield* coordinator.engine.run(side4, {
+            action: "dispatch",
+            machineId: coordinatorNetwork.id,
+            projectId: sparkProj,
+            workerName: "post-side-hub-w",
+            requestId: "r5-hub-1",
+            text: "Post-side hub turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        coordinator.setRunStatus(
+          ThreadId.make("pavra-worker-" + t4.taskId),
+          taskKey("direct-start", t4.taskId),
+          "completed",
+          "Post-side hub turn 1 report",
+        );
+        onSideTellHook = (tid) =>
+          tid === side4
+            ? Effect.promise(async () => {
+                await NodeFSP.rm(hubBlockerPath, { recursive: true, force: true });
+                await NodeFSP.writeFile(hubBlockerPath, "hub-blocker", { mode: 0o600 });
+              })
+            : Effect.void;
+        const blockedByPostSideHubOutage = yield* coordinator.engine
+          .run(side4, {
+            action: "send",
+            taskId: t4.taskId,
+            requestId: "r5-hub-2",
+            text: "Post-side hub turn 2",
+          })
+          .pipe(Effect.result);
+        onSideTellHook = null;
+        expect(Result.isFailure(blockedByPostSideHubOutage)).toBe(true);
+        expect(coordinator.sentMessages.some((m) => m.text.includes("Post-side hub turn 2"))).toBe(
+          false,
+        );
+        yield* Effect.promise(() => NodeFSP.rm(hubBlockerPath, { force: true }));
+
+        // 3. Legacy 2.17.0 member without `directSendGuarded`: refuses blind send while working so
+        //    an unticked native completion is NEVER overwritten; succeeds cleanly once settled!
+        legacy217MemberMode = true;
+        legacyDirectSendCount = 0;
+        const side5 = ThreadId.make(
+          `${PAVRA_SIDE_CHAT_PREFIX}55555555-5555-4555-8555-555555555555`,
+        );
+        coordinator.registerSideChat(
+          side5,
+          ProjectId.make(`pavra-home-side-${personal.id}-55555555`),
+          { title: "Legacy 2.17 Member Chat" },
+        );
+        const t5 = decodeJson(
+          (yield* coordinator.engine.run(side5, {
+            action: "dispatch",
+            machineId: mac.id,
+            projectId: macProj,
+            workerName: "legacy-217-w",
+            requestId: "r5-leg-1",
+            text: "Legacy 2.17 turn 1",
+          })).message,
+        ) as { readonly taskId: string };
+        yield* coordinator.engine.tick;
+        const t5Worker = ThreadId.make("pavra-worker-" + t5.taskId);
+        // Complete natively on legacy member BEFORE member.engine.tick!
+        member.setRunStatus(
+          t5Worker,
+          taskKey("direct-start", t5.taskId),
+          "completed",
+          "Legacy 2.17 turn 1 preserved",
+        );
+        const legacyBlocked = yield* coordinator.engine
+          .run(side5, {
+            action: "send",
+            taskId: t5.taskId,
+            requestId: "r5-leg-2",
+            text: "Legacy 2.17 turn 2",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(legacyBlocked)).toBe(true);
+        expect(legacyDirectSendCount).toBe(0);
+
+        // Once legacy member ticks and settles turn 1, coordinator delivers turn 1 (1 side + 1 Main)
+        // AND subsequent follow-up send succeeds!
+        yield* member.engine.tick;
+        yield* TestClock.adjust(Duration.seconds(10));
+        yield* coordinator.engine.tick;
+        yield* coordinator.engine.tick;
+        expect(
+          coordinator.sentMessages.filter(
+            (m) => m.threadId === side5 && m.text.includes("Legacy 2.17 turn 1 preserved"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          coordinator.sentMessages.filter(
+            (m) =>
+              m.threadId === personal.threadId &&
+              String(m.messageId).startsWith("pavra-message-hub-") &&
+              m.text.includes("Legacy 2.17 turn 1 preserved"),
+          ),
+        ).toHaveLength(1);
+        yield* coordinator.engine.run(side5, {
+          action: "send",
+          taskId: t5.taskId,
+          requestId: "r5-leg-2",
+          text: "Legacy 2.17 turn 2",
+        });
+        expect(legacyDirectSendCount).toBe(1);
+      }),
+    ),
+);

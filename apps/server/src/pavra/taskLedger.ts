@@ -317,6 +317,7 @@ export const peerCapabilitiesReplySchema = Schema.Union([
     probe: Schema.Boolean,
     roomWorkerPrompts: Schema.optionalKey(Schema.Boolean),
     directCancelFenced: Schema.optionalKey(Schema.Boolean),
+    directSendGuarded: Schema.optionalKey(Schema.Boolean),
   }),
   peerErrorReply,
 ]);

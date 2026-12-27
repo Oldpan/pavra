@@ -2806,6 +2806,29 @@ export async function searchScopedMemory(input: {
     if (preRerankLive.invalidated || !(await isSearchConfigStillCurrent())) {
       return { paused: false, retrievalMode: "lexical", degradedToLexical: false, results: [] };
     }
+    if (preRerankLive.callerArchived === true) {
+      // Caller transitioned to archived before rerank: skip outbound fetchRerank and serve
+      // strictly own-chat lexical matches!
+      const ownLexical = scoreLexicalDocuments(
+        safeOutboundQuery || input.query,
+        preRerankLive.docs,
+        nowMs,
+      );
+      return {
+        paused: false,
+        retrievalMode: "lexical",
+        degradedToLexical: false,
+        results: ownLexical.slice(0, limit).map(({ doc, score }) => ({
+          ref: doc.ref,
+          sourceKind: doc.sourceKind,
+          score: Number(score.toFixed(4)),
+          observedAt: doc.observedAt,
+          speaker: doc.speaker,
+          excerpt: buildExcerpt(doc.text, safeOutboundQuery),
+          retrievalMode: "lexical",
+        })),
+      };
+    }
     const preRerankByRef = new Map(preRerankLive.docs.map((d) => [d.ref, d] as const));
     preRanked = preRanked.flatMap((entry) => {
       const liveDoc = preRerankByRef.get(entry.doc.ref);

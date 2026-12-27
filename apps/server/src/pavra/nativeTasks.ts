@@ -583,6 +583,7 @@ export const makeNativeTasks = Effect.gen(function* () {
     text: string,
     options?: {
       readonly roomTrigger?: DirectWorkerRoomTrigger | undefined;
+      readonly requireNonTerminal?: boolean | undefined;
     },
   ) {
     if (!network) return yield* denied("Bind this machine to a Pavra network first.");
@@ -612,6 +613,12 @@ export const makeNativeTasks = Effect.gen(function* () {
         return yield* denied("Isolated worker directory is unavailable.");
       }
     }
+    const isTerminalRun = (status: OrchestrationV2Run["status"] | undefined): boolean =>
+      status === "completed" ||
+      status === "failed" ||
+      status === "interrupted" ||
+      status === "cancelled" ||
+      status === "rolled_back";
     const { runs: liveRuns } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
     const activeRun = currentRun(liveRuns, message(record.activeRequestKey));
     const blockingPendingReq = blockingUserRuntimeRequest(shell.pendingRuntimeRequest);
@@ -619,6 +626,9 @@ export const makeNativeTasks = Effect.gen(function* () {
       return yield* badRequest(
         "This worker is waiting for approval or input. Respond in the worker thread or cancel it before sending a follow-up.",
       );
+    }
+    if (options?.requireNonTerminal === true && isTerminalRun(activeRun?.status)) {
+      return { settledBeforeSend: true as const };
     }
     if (shell.archivedAt !== null) {
       yield* threads.dispatch({
@@ -630,8 +640,17 @@ export const makeNativeTasks = Effect.gen(function* () {
     const commandId = command(requestKey);
     if (yield* threads.hasReceipt(commandId)) {
       const { runs } = yield* threads.getThreadRecords(record.threadId, ["runs"]);
-      if (currentRun(runs, message(requestKey))) return;
+      if (currentRun(runs, message(requestKey))) return { settledBeforeSend: false as const };
       return yield* denied("The previous follow-up delivery cannot be confirmed.");
+    }
+    if (options?.requireNonTerminal === true && shell.archivedAt !== null) {
+      const { runs: postUnarchiveRuns } = yield* threads.getThreadRecords(record.threadId, [
+        "runs",
+      ]);
+      const postActiveRun = currentRun(postUnarchiveRuns, message(record.activeRequestKey));
+      if (isTerminalRun(postActiveRun?.status)) {
+        return { settledBeforeSend: true as const };
+      }
     }
     const deliveredText = (() => {
       if (options?.roomTrigger?.authorKind !== "member") return text;
@@ -654,6 +673,7 @@ export const makeNativeTasks = Effect.gen(function* () {
         creationSource: "server",
       })
       .pipe(Effect.provideService(DispatchModeLimit, modes));
+    return { settledBeforeSend: false as const };
   });
 
   const start = Effect.fn("Pavra.startWorker")(function* (

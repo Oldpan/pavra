@@ -3469,6 +3469,91 @@ describe("Pavra Phase 3 Memory System", () => {
               (r) => r.sourceKind !== "memory" && r.sourceKind !== "shared_summary",
             ),
           ).toBe(true);
+
+          // 4. Rerank-only hybrid search (embedding disabled, rerank enabled) must ALSO skip
+          //    outbound fetchRerank and return own private_note lexically when caller transitions
+          //    to archived before rerank (via resolver OR persisted workspace archival)!
+          yield* Effect.promise(() =>
+            store.writeRetrievalConfig({
+              version: 1,
+              bindingId: binding.id,
+              configRevision: 2,
+              embedding: { enabled: false, baseUrl: "", model: "" },
+              rerank: {
+                enabled: true,
+                baseUrl: "http://127.0.0.1:19998/v1",
+                model: "test-rerank",
+              },
+              degradedToLexical: false,
+            }),
+          );
+          let rerankFetches = 0;
+          let rerankAuthChecks = 0;
+          const rerankResolverArch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "orchid-88",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              fetchImpl: (async () => {
+                rerankFetches += 1;
+                throw new Error("should not call outbound rerank endpoint when archived");
+              }) as RetrievalFetch,
+              resolveSideThreadState: async () => {
+                rerankAuthChecks += 1;
+                // Active during preAuth (#1), archived during preRerankLive (#2).
+                return rerankAuthChecks === 1 ? "active" : "archived";
+              },
+            }),
+          );
+          expect(rerankFetches).toBe(0);
+          expect(rerankResolverArch.results.some((r) => r.sourceKind === "private_note")).toBe(
+            true,
+          );
+          expect(
+            rerankResolverArch.results.every(
+              (r) => r.sourceKind !== "memory" && r.sourceKind !== "shared_summary",
+            ),
+          ).toBe(true);
+
+          rerankFetches = 0;
+          rerankAuthChecks = 0;
+          const rerankWorkspaceArch = yield* Effect.promise(() =>
+            searchScopedMemory({
+              stateDir,
+              binding,
+              threadId: sideA,
+              query: "orchid-88",
+              nowMs: Date.parse("2026-12-25T01:00:00.000Z"),
+              fetchImpl: (async () => {
+                rerankFetches += 1;
+                throw new Error("should not call outbound rerank endpoint after workspace archive");
+              }) as RetrievalFetch,
+              isSideThreadLive: async () => {
+                rerankAuthChecks += 1;
+                if (rerankAuthChecks === 2) {
+                  const ws = await wsStore.read(binding);
+                  await wsStore.write(binding, {
+                    ...ws,
+                    chats: ws.chats.map((c) =>
+                      c.threadId === sideA ? { ...c, archived: true } : c,
+                    ),
+                  });
+                }
+                return true;
+              },
+            }),
+          );
+          expect(rerankFetches).toBe(0);
+          expect(rerankWorkspaceArch.results.some((r) => r.sourceKind === "private_note")).toBe(
+            true,
+          );
+          expect(
+            rerankWorkspaceArch.results.every(
+              (r) => r.sourceKind !== "memory" && r.sourceKind !== "shared_summary",
+            ),
+          ).toBe(true);
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
   );
